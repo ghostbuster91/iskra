@@ -230,6 +230,25 @@ impl Pty {
         let res = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
         res == self.child_pid
     }
+
+    /// Best-effort current working directory of the foreground process group (or shell child)
+    /// via Linux `/proc/<pid>/cwd`, used to inherit CWD on split/new-tab when OSC 7 is absent.
+    pub fn current_cwd(&self) -> Option<String> {
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        if fg_pgrp > 0
+            && let Ok(path) = std::fs::read_link(format!("/proc/{fg_pgrp}/cwd"))
+            && path.is_dir()
+        {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        if self.child_pid > 0
+            && let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", self.child_pid))
+            && path.is_dir()
+        {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        None
+    }
 }
 
 impl Drop for Pty {

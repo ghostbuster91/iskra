@@ -20,6 +20,8 @@ pub enum GhosttyRenderStateRowIteratorImpl {}
 pub enum GhosttyRenderStateRowCellsImpl {}
 pub enum GhosttyKeyEncoderImpl {}
 pub enum GhosttyKeyEventImpl {}
+pub enum GhosttyMouseEncoderImpl {}
+pub enum GhosttyMouseEventImpl {}
 
 pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
 pub type GhosttyRenderState = *mut GhosttyRenderStateImpl;
@@ -27,6 +29,8 @@ pub type GhosttyRenderStateRowIterator = *mut GhosttyRenderStateRowIteratorImpl;
 pub type GhosttyRenderStateRowCells = *mut GhosttyRenderStateRowCellsImpl;
 pub type GhosttyKeyEncoder = *mut GhosttyKeyEncoderImpl;
 pub type GhosttyKeyEvent = *mut GhosttyKeyEventImpl;
+pub type GhosttyMouseEncoder = *mut GhosttyMouseEncoderImpl;
+pub type GhosttyMouseEvent = *mut GhosttyMouseEventImpl;
 
 pub type GhosttyCell = u64;
 pub type GhosttyRow = u64;
@@ -245,7 +249,9 @@ pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: c_int = 28;
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
 pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS: c_int = 8;
+pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: c_int = 11;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
+pub const GHOSTTY_TERMINAL_DATA_PWD: c_int = 13;
 pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
 
 // RenderState dirty values
@@ -313,6 +319,47 @@ pub const GHOSTTY_MODS_SUPER_SIDE: GhosttyMods = 1 << 9;
 // Focus events
 pub const GHOSTTY_FOCUS_GAINED: c_int = 0;
 pub const GHOSTTY_FOCUS_LOST: c_int = 1;
+
+// Mouse event & encoder types
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhosttyMousePosition {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyMouseEncoderSize {
+    pub size: usize,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub padding_top: u32,
+    pub padding_bottom: u32,
+    pub padding_right: u32,
+    pub padding_left: u32,
+}
+
+pub const GHOSTTY_MOUSE_ACTION_PRESS: c_int = 0;
+pub const GHOSTTY_MOUSE_ACTION_RELEASE: c_int = 1;
+pub const GHOSTTY_MOUSE_ACTION_MOTION: c_int = 2;
+
+pub const GHOSTTY_MOUSE_BUTTON_UNKNOWN: c_int = 0;
+pub const GHOSTTY_MOUSE_BUTTON_LEFT: c_int = 1;
+pub const GHOSTTY_MOUSE_BUTTON_RIGHT: c_int = 2;
+pub const GHOSTTY_MOUSE_BUTTON_MIDDLE: c_int = 3;
+pub const GHOSTTY_MOUSE_BUTTON_FOUR: c_int = 4;
+pub const GHOSTTY_MOUSE_BUTTON_FIVE: c_int = 5;
+pub const GHOSTTY_MOUSE_BUTTON_SIX: c_int = 6;
+pub const GHOSTTY_MOUSE_BUTTON_SEVEN: c_int = 7;
+
+pub const GHOSTTY_MOUSE_ENCODER_OPT_EVENT: c_int = 0;
+pub const GHOSTTY_MOUSE_ENCODER_OPT_FORMAT: c_int = 1;
+pub const GHOSTTY_MOUSE_ENCODER_OPT_SIZE: c_int = 2;
+pub const GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED: c_int = 3;
+pub const GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL: c_int = 4;
 
 // Callback function types
 pub type GhosttyTerminalWritePtyFn =
@@ -465,4 +512,41 @@ unsafe extern "C" {
         buf_len: usize,
         out_written: *mut usize,
     ) -> GhosttyResult;
+
+    pub fn ghostty_mouse_encoder_new(
+        allocator: *const GhosttyAllocator,
+        encoder: *mut GhosttyMouseEncoder,
+    ) -> GhosttyResult;
+    pub fn ghostty_mouse_encoder_free(encoder: GhosttyMouseEncoder);
+    pub fn ghostty_mouse_encoder_setopt(
+        encoder: GhosttyMouseEncoder,
+        option: c_int,
+        value: *const c_void,
+    );
+    pub fn ghostty_mouse_encoder_setopt_from_terminal(
+        encoder: GhosttyMouseEncoder,
+        terminal: GhosttyTerminal,
+    );
+    pub fn ghostty_mouse_encoder_reset(encoder: GhosttyMouseEncoder);
+    pub fn ghostty_mouse_encoder_encode(
+        encoder: GhosttyMouseEncoder,
+        event: GhosttyMouseEvent,
+        out_buf: *mut c_char,
+        out_buf_size: usize,
+        out_len: *mut usize,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_mouse_event_new(
+        allocator: *const GhosttyAllocator,
+        event: *mut GhosttyMouseEvent,
+    ) -> GhosttyResult;
+    pub fn ghostty_mouse_event_free(event: GhosttyMouseEvent);
+    pub fn ghostty_mouse_event_set_action(event: GhosttyMouseEvent, action: c_int);
+    pub fn ghostty_mouse_event_set_button(event: GhosttyMouseEvent, button: c_int);
+    pub fn ghostty_mouse_event_clear_button(event: GhosttyMouseEvent);
+    pub fn ghostty_mouse_event_set_mods(event: GhosttyMouseEvent, mods: GhosttyMods);
+    pub fn ghostty_mouse_event_set_position(
+        event: GhosttyMouseEvent,
+        position: GhosttyMousePosition,
+    );
 }

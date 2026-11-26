@@ -1,27 +1,31 @@
-//! `iskra-gui` Slice 2B entrypoint: multi-pane Wayland + `wgpu` client attached to `iskra-server`.
+//! `iskra-gui` Slice 3A entrypoint: multi-pane Wayland + `wgpu` client attached to `iskra-server`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, to_wire_key_event,
+    translate_mods,
 };
 use iskra_gui::renderer::{GpuRenderer, SceneChrome, TabHitbox, tab_bar_height};
+use iskra_gui::selection::{Selection, SelectionMode};
 use iskra_gui::text::TextEngine;
 use iskra_proto::{
-    ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction,
-    default_socket_path,
+    ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId, WireKeyAction,
+    WireMouseAction, WireMouseButton, WireMouseEvent, default_socket_path,
 };
-use iskra_vt::{Frame, Theme};
+use iskra_vt::{Frame, Key, Theme};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
-use smithay_client_toolkit::data_device_manager::data_source::DataSourceHandler;
+use smithay_client_toolkit::data_device_manager::data_source::{
+    CopyPasteSource, DataSourceHandler,
+};
 use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
@@ -37,7 +41,7 @@ use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keysym, Modifiers, RepeatInfo,
 };
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -62,6 +66,10 @@ struct App {
     shm: Shm,
     data_device_manager: DataDeviceManagerState,
     data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
+    copy_source: Option<CopyPasteSource>,
+    clipboard_text: String,
+    qh: QueueHandle<App>,
+    last_serial: u32,
     window: Window,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -74,10 +82,18 @@ struct App {
     focused_pane: Option<PaneId>,
     layout: Option<LayoutSnapshot>,
     frames: HashMap<PaneId, Frame>,
+    pane_mouse_tracking: HashMap<PaneId, bool>,
     fallback_frame: Frame,
     tab_hitboxes: Vec<TabHitbox>,
     kitty_flags: u8,
     last_title: String,
+
+    selection: Option<Selection>,
+    selecting: bool,
+    last_click: Option<(Instant, PaneId, u16, u16, u8)>,
+    pointer_buttons_down: u8,
+    mouse_captured_pane: Option<PaneId>,
+    rename_tab: Option<(TabId, String)>,
 
     logical_width: u32,
     logical_height: u32,
@@ -86,6 +102,7 @@ struct App {
     focused: bool,
     show_overlay: bool,
     debug_keys: bool,
+    debug_mouse: bool,
     modifiers: Modifiers,
     keys: KeyDispatcher,
     needs_redraw: bool,
@@ -151,6 +168,8 @@ impl App {
             leader_active: self.keys.is_leader_active(),
             kitty_flags: self.kitty_flags,
             session_name: &self.session_name,
+            selection: self.selection,
+            rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
         };
         if let Some(renderer) = self.renderer.as_mut() {
             self.tab_hitboxes = renderer.render_scene(
@@ -163,7 +182,20 @@ impl App {
         }
     }
 
-    fn pane_at_physical(&self, px: f32, py: f32) -> Option<PaneId> {
+    fn pane_origin_and_size(&self, pane: PaneId) -> Option<(f32, f32, u16, u16)> {
+        let layout = self.layout.as_ref()?;
+        let pad = self.padding_px();
+        let m = self.text.metrics();
+        let p = layout.panes.iter().find(|p| p.pane == pane)?;
+        Some((
+            pad + p.rect.x as f32 * m.width,
+            pad + p.rect.y as f32 * m.height,
+            p.rect.cols,
+            p.rect.rows,
+        ))
+    }
+
+    fn pane_hit_at_physical(&self, px: f32, py: f32) -> Option<(PaneId, f32, f32, u16, u16)> {
         let layout = self.layout.as_ref()?;
         let pad = self.padding_px();
         let m = self.text.metrics();
@@ -174,10 +206,52 @@ impl App {
             let x1 = x0 + p.rect.cols as f32 * m.width;
             let y1 = y0 + p.rect.rows as f32 * m.height;
             if px >= x0 && px < x1 && py >= y0 && py < y1 {
-                return Some(p.pane);
+                let lx = (px - x0).max(0.0);
+                let ly = (py - y0).max(0.0);
+                let col = ((lx / m.width).floor() as u16).min(p.rect.cols.saturating_sub(1));
+                let row = ((ly / m.height).floor() as u16).min(p.rect.rows.saturating_sub(1));
+                return Some((p.pane, lx, ly, row, col));
             }
         }
         None
+    }
+
+    fn cell_in_pane_clamped(&self, pane: PaneId, px: f32, py: f32) -> Option<(f32, f32, u16, u16)> {
+        let (x0, y0, cols, rows) = self.pane_origin_and_size(pane)?;
+        let m = self.text.metrics();
+        let max_w = cols as f32 * m.width;
+        let max_h = rows as f32 * m.height;
+        let lx = (px - x0).clamp(0.0, (max_w - 1.0).max(0.0));
+        let ly = (py - y0).clamp(0.0, (max_h - 1.0).max(0.0));
+        let col = ((lx / m.width).floor() as u16).min(cols.saturating_sub(1));
+        let row = ((ly / m.height).floor() as u16).min(rows.saturating_sub(1));
+        Some((lx, ly, row, col))
+    }
+
+    fn pane_at_physical(&self, px: f32, py: f32) -> Option<PaneId> {
+        self.pane_hit_at_physical(px, py).map(|(pid, ..)| pid)
+    }
+
+    fn copy_selection_to_clipboard(&mut self) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let Some(frame) = self.frames.get(&sel.pane) else {
+            return;
+        };
+        let text = sel.extract_text(frame);
+        if text.is_empty() {
+            return;
+        }
+        self.clipboard_text = text;
+        if let Some(dd) = &self.data_device {
+            let source = self.data_device_manager.create_copy_paste_source(
+                &self.qh,
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            );
+            source.set_selection(dd, self.last_serial);
+            self.copy_source = Some(source);
+        }
     }
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
@@ -204,12 +278,21 @@ impl App {
                 self.focused_pane = Some(layout.focused_pane);
                 let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
                 self.frames.retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_mouse_tracking
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
+                if let Some(sel) = self.selection
+                    && !visible_ids.contains(&sel.pane.0)
+                {
+                    self.selection = None;
+                    self.selecting = false;
+                }
                 self.text.prune_panes(&visible_ids);
                 self.layout = Some(layout);
                 self.request_redraw();
             }
             ServerMsg::FrameUpdate(upd) => {
                 let pane_id = upd.pane;
+                self.pane_mouse_tracking.insert(pane_id, upd.mouse_tracking);
                 if self.focused_pane == Some(pane_id) {
                     self.kitty_flags = upd.kitty_flags;
                     if let Some(ref title) = upd.title
@@ -254,7 +337,56 @@ impl App {
         });
     }
 
+    fn handle_rename_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+        if action == WireKeyAction::Release {
+            return;
+        }
+        let key = evdev_to_ghostty_key(event.raw_code);
+        match key {
+            Key::Escape => {
+                self.rename_tab = None;
+                self.request_redraw();
+            }
+            Key::Enter | Key::NumpadEnter => {
+                if let Some((tab, name)) = self.rename_tab.take() {
+                    let trimmed = name.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let _ = self
+                            .client
+                            .send(&ClientMsg::RenameTab { tab, name: trimmed });
+                    }
+                }
+                self.request_redraw();
+            }
+            Key::Backspace => {
+                if let Some((_, ref mut buf)) = self.rename_tab {
+                    buf.pop();
+                    self.request_redraw();
+                }
+            }
+            _ => {
+                if !self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && !self.modifiers.logo
+                    && let Some(ref s) = event.utf8
+                    && let Some((_, ref mut buf)) = self.rename_tab
+                {
+                    for ch in s.chars() {
+                        if !ch.is_control() && buf.chars().count() < 32 {
+                            buf.push(ch);
+                        }
+                    }
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
     fn handle_key(&mut self, event: KeyEvent, action: WireKeyAction) {
+        if self.rename_tab.is_some() {
+            self.handle_rename_key(&event, action);
+            return;
+        }
         let was_leader = self.keys.is_leader_active();
         let disposition = self.keys.process(&event, &self.modifiers, action);
         if self.debug_keys {
@@ -290,6 +422,9 @@ impl App {
                     LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
                         self.show_overlay = !self.show_overlay;
                         self.request_redraw();
+                    }
+                    LocalAction::CopySelection if action == WireKeyAction::Press => {
+                        self.copy_selection_to_clipboard();
                     }
                     LocalAction::PasteClipboard if action == WireKeyAction::Press => {
                         self.paste_from_clipboard();
@@ -346,6 +481,21 @@ impl App {
                             pane: self.focused_pane,
                         });
                     }
+                    LocalAction::ToggleZoom if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
+                    }
+                    LocalAction::StartRenameTab if action == WireKeyAction::Press => {
+                        if let Some(layout) = self.layout.as_ref() {
+                            let cur_name = layout
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == layout.active_tab)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_default();
+                            self.rename_tab = Some((layout.active_tab, cur_name));
+                            self.request_redraw();
+                        }
+                    }
                     LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
                         let _ = self
                             .client
@@ -391,6 +541,10 @@ impl App {
             return;
         };
         if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat) {
+            if self.selection.take().is_some() {
+                self.selecting = false;
+                self.request_redraw();
+            }
             let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
         }
 
@@ -640,9 +794,10 @@ impl KeyboardHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.last_serial = serial;
         self.handle_key(event, WireKeyAction::Press);
     }
 
@@ -705,6 +860,27 @@ impl KeyboardHandler for App {
     }
 }
 
+fn button_to_wire(button: u32) -> Option<(WireMouseButton, u8)> {
+    match button {
+        BTN_LEFT => Some((WireMouseButton::Left, 1 << 0)),
+        BTN_MIDDLE => Some((WireMouseButton::Middle, 1 << 1)),
+        BTN_RIGHT => Some((WireMouseButton::Right, 1 << 2)),
+        _ => None,
+    }
+}
+
+fn active_button_from_mask(mask: u8) -> Option<WireMouseButton> {
+    if (mask & (1 << 0)) != 0 {
+        Some(WireMouseButton::Left)
+    } else if (mask & (1 << 1)) != 0 {
+        Some(WireMouseButton::Middle)
+    } else if (mask & (1 << 2)) != 0 {
+        Some(WireMouseButton::Right)
+    } else {
+        None
+    }
+}
+
 impl PointerHandler for App {
     fn pointer_frame(
         &mut self,
@@ -714,40 +890,256 @@ impl PointerHandler for App {
         events: &[PointerEvent],
     ) {
         let scale = self.scale_factor.max(1) as f32;
+        let mods_bits = translate_mods(&self.modifiers).0;
         for ev in events {
             let px = ev.position.0 as f32 * scale;
             let py = ev.position.1 as f32 * scale;
             match ev.kind {
-                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    // Check bottom tab pills first.
-                    if let Some(hit) = self
-                        .tab_hitboxes
-                        .iter()
-                        .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.last_serial = serial;
+                    // Check bottom tab pills first on left click.
+                    if button == BTN_LEFT
+                        && let Some(hit) = self
+                            .tab_hitboxes
+                            .iter()
+                            .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
                     {
+                        self.selection = None;
+                        self.selecting = false;
                         let _ = self.client.send(&ClientMsg::SelectTab {
                             session: None,
                             index: hit.index,
                             create_if_missing: false,
                         });
-                    } else if let Some(pane) = self.pane_at_physical(px, py)
-                        && self.focused_pane != Some(pane)
-                    {
+                        continue;
+                    }
+
+                    let Some((pane, lx, ly, row, col)) = self.pane_hit_at_physical(px, py) else {
+                        continue;
+                    };
+                    if self.focused_pane != Some(pane) {
                         let _ = self.client.send(&ClientMsg::FocusPane { pane });
                     }
+
+                    let app_wants_mouse = self
+                        .pane_mouse_tracking
+                        .get(&pane)
+                        .copied()
+                        .unwrap_or(false)
+                        && !self.modifiers.shift;
+                    if self.debug_mouse {
+                        eprintln!(
+                            "[iskra:mouse] Press btn={button} pane={} pos=({lx:.1},{ly:.1}) cell=({row},{col}) app_mouse={app_wants_mouse} shift={}",
+                            pane.0, self.modifiers.shift
+                        );
+                    }
+
+                    if app_wants_mouse {
+                        if let Some((wbtn, bit)) = button_to_wire(button) {
+                            self.pointer_buttons_down |= bit;
+                            self.mouse_captured_pane = Some(pane);
+                            if self.selection.take().is_some() {
+                                self.selecting = false;
+                                self.request_redraw();
+                            }
+                            let _ = self.client.send(&ClientMsg::MouseInput {
+                                pane,
+                                event: WireMouseEvent {
+                                    action: WireMouseAction::Press,
+                                    button: Some(wbtn),
+                                    mods: mods_bits,
+                                    x_px: lx,
+                                    y_px: ly,
+                                    any_button_pressed: self.pointer_buttons_down != 0,
+                                },
+                            });
+                        }
+                    } else if button == BTN_LEFT {
+                        let now = Instant::now();
+                        let click_count = match self.last_click {
+                            Some((prev_t, prev_p, prev_r, prev_c, prev_n))
+                                if prev_p == pane
+                                    && prev_r == row
+                                    && prev_c == col
+                                    && now.duration_since(prev_t) <= Duration::from_millis(350) =>
+                            {
+                                (prev_n % 3) + 1
+                            }
+                            _ => 1,
+                        };
+                        self.last_click = Some((now, pane, row, col, click_count));
+                        let mode = match click_count {
+                            2 => SelectionMode::Word,
+                            3 => SelectionMode::Line,
+                            _ => SelectionMode::Char,
+                        };
+                        self.selection = Some(Selection::new(pane, row, col, mode));
+                        self.selecting = true;
+                        self.request_redraw();
+                    }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
-                    let delta = if vertical.discrete != 0 {
-                        vertical.discrete as isize * 3
+                PointerEventKind::Motion { .. } => {
+                    if let Some(pane) = self.mouse_captured_pane {
+                        if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
+                            let _ = self.client.send(&ClientMsg::MouseInput {
+                                pane,
+                                event: WireMouseEvent {
+                                    action: WireMouseAction::Motion,
+                                    button: active_button_from_mask(self.pointer_buttons_down),
+                                    mods: mods_bits,
+                                    x_px: lx,
+                                    y_px: ly,
+                                    any_button_pressed: self.pointer_buttons_down != 0,
+                                },
+                            });
+                        }
+                    } else if self.selecting {
+                        if let Some(mut sel) = self.selection
+                            && let Some((_, _, row, col)) =
+                                self.cell_in_pane_clamped(sel.pane, px, py)
+                            && sel.head != (row, col)
+                        {
+                            sel.update_head(row, col);
+                            self.selection = Some(sel);
+                            self.request_redraw();
+                        }
+                    } else if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py)
+                        && self
+                            .pane_mouse_tracking
+                            .get(&pane)
+                            .copied()
+                            .unwrap_or(false)
+                        && !self.modifiers.shift
+                    {
+                        // Forward hover motion when app requested any-event tracking (mode 1003).
+                        let _ = self.client.send(&ClientMsg::MouseInput {
+                            pane,
+                            event: WireMouseEvent {
+                                action: WireMouseAction::Motion,
+                                button: None,
+                                mods: mods_bits,
+                                x_px: lx,
+                                y_px: ly,
+                                any_button_pressed: false,
+                            },
+                        });
+                    }
+                }
+                PointerEventKind::Release { button, .. } => {
+                    if let Some((wbtn, bit)) = button_to_wire(button)
+                        && (self.pointer_buttons_down & bit) != 0
+                    {
+                        self.pointer_buttons_down &= !bit;
+                        let target = self
+                            .mouse_captured_pane
+                            .or_else(|| self.pane_at_physical(px, py));
+                        if self.pointer_buttons_down == 0 {
+                            self.mouse_captured_pane = None;
+                        }
+                        if let Some(pane) = target
+                            && let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py)
+                        {
+                            if self.debug_mouse {
+                                eprintln!(
+                                    "[iskra:mouse] Release btn={button} pane={} pos=({lx:.1},{ly:.1})",
+                                    pane.0
+                                );
+                            }
+                            let _ = self.client.send(&ClientMsg::MouseInput {
+                                pane,
+                                event: WireMouseEvent {
+                                    action: WireMouseAction::Release,
+                                    button: Some(wbtn),
+                                    mods: mods_bits,
+                                    x_px: lx,
+                                    y_px: ly,
+                                    any_button_pressed: self.pointer_buttons_down != 0,
+                                },
+                            });
+                        }
+                    } else if button == BTN_LEFT && self.selecting {
+                        self.selecting = false;
+                        if let Some(sel) = self.selection
+                            && sel.mode == SelectionMode::Char
+                            && sel.anchor == sel.head
+                        {
+                            // Single click without drag clears any previous highlight.
+                            self.selection = None;
+                            self.request_redraw();
+                        }
+                    }
+                }
+                PointerEventKind::Axis {
+                    vertical,
+                    horizontal,
+                    ..
+                } => {
+                    let v_steps = if vertical.discrete != 0 {
+                        vertical.discrete
                     } else if vertical.absolute.abs() > 0.5 {
-                        (vertical.absolute / 10.0).round() as isize
+                        (vertical.absolute / 15.0).round() as i32
                     } else {
                         0
                     };
-                    if delta != 0
-                        && let Some(pane) = self.pane_at_physical(px, py).or(self.focused_pane)
-                    {
-                        let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+                    let h_steps = if horizontal.discrete != 0 {
+                        horizontal.discrete
+                    } else if horizontal.absolute.abs() > 0.5 {
+                        (horizontal.absolute / 15.0).round() as i32
+                    } else {
+                        0
+                    };
+                    if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
+                        let app_wants_mouse = self
+                            .pane_mouse_tracking
+                            .get(&pane)
+                            .copied()
+                            .unwrap_or(false)
+                            && !self.modifiers.shift;
+                        if app_wants_mouse {
+                            if v_steps != 0 {
+                                let wbtn = if v_steps < 0 {
+                                    WireMouseButton::WheelUp
+                                } else {
+                                    WireMouseButton::WheelDown
+                                };
+                                for _ in 0..v_steps.unsigned_abs().min(5) {
+                                    let _ = self.client.send(&ClientMsg::MouseInput {
+                                        pane,
+                                        event: WireMouseEvent {
+                                            action: WireMouseAction::Press,
+                                            button: Some(wbtn),
+                                            mods: mods_bits,
+                                            x_px: lx,
+                                            y_px: ly,
+                                            any_button_pressed: self.pointer_buttons_down != 0,
+                                        },
+                                    });
+                                }
+                            }
+                            if h_steps != 0 {
+                                let wbtn = if h_steps < 0 {
+                                    WireMouseButton::WheelLeft
+                                } else {
+                                    WireMouseButton::WheelRight
+                                };
+                                for _ in 0..h_steps.unsigned_abs().min(5) {
+                                    let _ = self.client.send(&ClientMsg::MouseInput {
+                                        pane,
+                                        event: WireMouseEvent {
+                                            action: WireMouseAction::Press,
+                                            button: Some(wbtn),
+                                            mods: mods_bits,
+                                            x_px: lx,
+                                            y_px: ly,
+                                            any_button_pressed: self.pointer_buttons_down != 0,
+                                        },
+                                    });
+                                }
+                            }
+                        } else if v_steps != 0 {
+                            let delta = v_steps as isize * 3;
+                            let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+                        }
                     }
                 }
                 _ => {}
@@ -833,8 +1225,9 @@ impl DataSourceHandler for App {
         _: &QueueHandle<Self>,
         _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
         _: String,
-        _: WritePipe,
+        mut write_pipe: WritePipe,
     ) {
+        let _ = write_pipe.write_all(self.clipboard_text.as_bytes());
     }
     fn cancelled(
         &mut self,
@@ -1010,6 +1403,9 @@ fn main() -> std::process::ExitCode {
     let debug_keys = std::env::var("ISKRA_DEBUG_KEYS")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
+    let debug_mouse = std::env::var("ISKRA_DEBUG_MOUSE")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -1018,6 +1414,10 @@ fn main() -> std::process::ExitCode {
         shm,
         data_device_manager,
         data_device: None,
+        copy_source: None,
+        clipboard_text: String::new(),
+        qh,
+        last_serial: 0,
         window,
         keyboard: None,
         pointer: None,
@@ -1029,10 +1429,17 @@ fn main() -> std::process::ExitCode {
         focused_pane: None,
         layout: None,
         frames: HashMap::new(),
+        pane_mouse_tracking: HashMap::new(),
         fallback_frame,
         tab_hitboxes: Vec::new(),
         kitty_flags: 0,
         last_title: String::new(),
+        selection: None,
+        selecting: false,
+        last_click: None,
+        pointer_buttons_down: 0,
+        mouse_captured_pane: None,
+        rename_tab: None,
         logical_width: init_w,
         logical_height: init_h,
         scale_factor: 1,
@@ -1040,6 +1447,7 @@ fn main() -> std::process::ExitCode {
         focused: true,
         show_overlay: false,
         debug_keys,
+        debug_mouse,
         modifiers: Modifiers::default(),
         keys: KeyDispatcher::new(),
         needs_redraw: true,

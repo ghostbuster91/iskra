@@ -14,6 +14,7 @@ use raw_window_handle::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::selection::Selection;
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
 
 const KIND_SOLID: u32 = 0;
@@ -45,6 +46,8 @@ pub struct SceneChrome<'a> {
     pub leader_active: bool,
     pub kitty_flags: u8,
     pub session_name: &'a str,
+    pub selection: Option<Selection>,
+    pub rename_prompt: Option<&'a str>,
 }
 
 #[repr(C)]
@@ -388,6 +391,7 @@ impl GpuRenderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_pane_contents(
         instances: &mut Vec<Instance>,
         glyphs: &mut Vec<PositionedGlyph>,
@@ -396,12 +400,14 @@ impl GpuRenderer {
         text: &mut TextEngine,
         origin: (f32, f32),
         pane_focused: bool,
+        selection: Option<Selection>,
     ) {
         let (origin_x, origin_y) = origin;
         let m = text.metrics();
         let cols = frame.cols as usize;
         let rows = frame.rows as usize;
         let glyph_start = glyphs.len();
+        let pane_sel = selection.filter(|s| s.pane == pane_id);
 
         for r in 0..rows {
             let y = origin_y + r as f32 * m.height;
@@ -452,6 +458,20 @@ impl GpuRenderer {
                         cell.fg.to_f32_rgba(0.9),
                     ));
                 }
+            }
+
+            if let Some(sel) = pane_sel
+                && let Some((c0, c1)) = sel.row_span(frame, r as u16)
+            {
+                let sx = origin_x + c0 as f32 * m.width;
+                let sw = (c1 - c0 + 1) as f32 * m.width;
+                instances.push(Instance::solid(
+                    sx,
+                    y,
+                    sw,
+                    m.height,
+                    [0.176, 0.310, 0.404, 0.65], // Kanagawa waveBlue2 highlight
+                ));
             }
 
             text.shape_row_cached(pane_id.0, r, row_slice, origin_x, y, glyphs);
@@ -556,6 +576,7 @@ impl GpuRenderer {
                         text,
                         (ox, oy),
                         window_focused && p.focused,
+                        chrome.selection,
                     );
                 }
 
@@ -611,94 +632,132 @@ impl GpuRenderer {
             let text_y = bar_y + ((bar_h - m.height) * 0.5).floor();
             let mut cursor_x = 10.0f32;
 
-            // Session badge (highlights warm amber when `Ctrl+b` leader prefix is active)
-            let sess_label = if leader_active {
-                format!(" PREFIX | {} ", layout.session_name)
-            } else {
-                format!(" {} ", layout.session_name)
-            };
-            let sess_w = (sess_label.chars().count() as f32 * m.width).max(m.width * 3.0);
-            let sess_bg = if leader_active {
-                [0.902, 0.765, 0.518, 1.0] // Kanagawa carpYellow #e6c384
-            } else {
-                [0.494, 0.612, 0.847, 1.0] // Kanagawa crystalBlue #7e9cd8
-            };
-            self.instances.push(Instance::solid(
-                cursor_x,
-                bar_y + 3.0,
-                sess_w,
-                bar_h - 6.0,
-                sess_bg,
-            ));
-            text.shape_label(
-                &sess_label,
-                (cursor_x, text_y),
-                true,
-                [0.09, 0.09, 0.12, 1.0],
-                &mut bar_glyphs,
-            );
-            cursor_x += sess_w + 10.0;
+            if let Some(rename_buf) = chrome.rename_prompt {
+                let badge = " RENAME TAB ";
+                let badge_w = badge.chars().count() as f32 * m.width;
+                self.instances.push(Instance::solid(
+                    cursor_x,
+                    bar_y + 3.0,
+                    badge_w,
+                    bar_h - 6.0,
+                    [0.902, 0.765, 0.518, 1.0],
+                ));
+                text.shape_label(
+                    badge,
+                    (cursor_x, text_y),
+                    true,
+                    [0.09, 0.09, 0.12, 1.0],
+                    &mut bar_glyphs,
+                );
+                cursor_x += badge_w + 10.0;
 
-            // Tab pills
-            for t in &layout.tabs {
-                let is_default_name = t.name == t.index.to_string();
-                let label = match (is_default_name, t.pane_count > 1) {
-                    (true, true) => format!(" {} [{}] ", t.index, t.pane_count),
-                    (true, false) => format!(" {} ", t.index),
-                    (false, true) => format!(" {}:{} [{}] ", t.index, t.name, t.pane_count),
-                    (false, false) => format!(" {}:{} ", t.index, t.name),
-                };
-                let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
-                let (pill_bg, pill_fg) = if t.active {
-                    ([0.176, 0.310, 0.404, 1.0], [0.863, 0.843, 0.729, 1.0])
+                let prompt = format!("{rename_buf}_   [Enter save · Esc cancel]");
+                text.shape_label(
+                    &prompt,
+                    (cursor_x, text_y),
+                    false,
+                    [0.863, 0.843, 0.729, 1.0],
+                    &mut bar_glyphs,
+                );
+            } else {
+                // Session badge (highlights warm amber when `Ctrl+b` leader prefix is active)
+                let sess_label = if leader_active {
+                    format!(" PREFIX | {} ", layout.session_name)
                 } else {
-                    ([0.125, 0.125, 0.165, 1.0], [0.576, 0.541, 0.663, 1.0])
+                    format!(" {} ", layout.session_name)
+                };
+                let sess_w = (sess_label.chars().count() as f32 * m.width).max(m.width * 3.0);
+                let sess_bg = if leader_active {
+                    [0.902, 0.765, 0.518, 1.0] // Kanagawa carpYellow #e6c384
+                } else {
+                    [0.494, 0.612, 0.847, 1.0] // Kanagawa crystalBlue #7e9cd8
                 };
                 self.instances.push(Instance::solid(
                     cursor_x,
                     bar_y + 3.0,
-                    pill_w,
+                    sess_w,
                     bar_h - 6.0,
-                    pill_bg,
+                    sess_bg,
                 ));
                 text.shape_label(
-                    &label,
+                    &sess_label,
                     (cursor_x, text_y),
-                    t.active,
-                    pill_fg,
+                    true,
+                    [0.09, 0.09, 0.12, 1.0],
                     &mut bar_glyphs,
                 );
-                tab_hitboxes.push(TabHitbox {
-                    index: t.index,
-                    x0: cursor_x,
-                    x1: cursor_x + pill_w,
-                    y0: bar_y,
-                    y1: vh,
-                });
-                cursor_x += pill_w + 6.0;
-            }
+                cursor_x += sess_w + 10.0;
 
-            // Right-side status hints
-            let status = if floating.is_some() {
-                format!(
-                    "POPUP  pane:{}  kitty:0b{:05b}",
+                // Tab pills
+                for t in &layout.tabs {
+                    let is_default_name = t.name == t.index.to_string();
+                    let suffix = match (t.pane_count > 1, t.zoomed) {
+                        (true, true) => format!(" [{}Z]", t.pane_count),
+                        (true, false) => format!(" [{}]", t.pane_count),
+                        (false, _) => String::new(),
+                    };
+                    let label = if is_default_name {
+                        format!(" {}{suffix} ", t.index)
+                    } else {
+                        format!(" {}:{}{suffix} ", t.index, t.name)
+                    };
+                    let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
+                    let (pill_bg, pill_fg) = if t.active {
+                        ([0.176, 0.310, 0.404, 1.0], [0.863, 0.843, 0.729, 1.0])
+                    } else {
+                        ([0.125, 0.125, 0.165, 1.0], [0.576, 0.541, 0.663, 1.0])
+                    };
+                    self.instances.push(Instance::solid(
+                        cursor_x,
+                        bar_y + 3.0,
+                        pill_w,
+                        bar_h - 6.0,
+                        pill_bg,
+                    ));
+                    text.shape_label(
+                        &label,
+                        (cursor_x, text_y),
+                        t.active,
+                        pill_fg,
+                        &mut bar_glyphs,
+                    );
+                    tab_hitboxes.push(TabHitbox {
+                        index: t.index,
+                        x0: cursor_x,
+                        x1: cursor_x + pill_w,
+                        y0: bar_y,
+                        y1: vh,
+                    });
+                    cursor_x += pill_w + 6.0;
+                }
+
+                // Right-side status hints
+                let mut tags = Vec::new();
+                if floating.is_some() {
+                    tags.push("POPUP");
+                }
+                if layout.zoomed {
+                    tags.push("ZOOM");
+                }
+                let prefix = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}  ", tags.join(" "))
+                };
+                let status = format!(
+                    "{prefix}pane:{}  kitty:0b{:05b}",
                     layout.focused_pane.0, kitty_flags
-                )
-            } else {
-                format!(
-                    "pane:{}  kitty:0b{:05b}",
-                    layout.focused_pane.0, kitty_flags
-                )
-            };
-            let status_w = status.chars().count() as f32 * m.width;
-            if vw - status_w - 12.0 > cursor_x {
-                text.shape_label(
-                    &status,
-                    (vw - status_w - 12.0, text_y),
-                    false,
-                    [0.576, 0.541, 0.663, 0.95],
-                    &mut bar_glyphs,
                 );
+                let status_w = status.chars().count() as f32 * m.width;
+                if vw - status_w - 12.0 > cursor_x {
+                    text.shape_label(
+                        &status,
+                        (vw - status_w - 12.0, text_y),
+                        false,
+                        [0.576, 0.541, 0.663, 0.95],
+                        &mut bar_glyphs,
+                    );
+                }
             }
             for g in &bar_glyphs {
                 self.instances.push(Instance::glyph(g));
@@ -737,6 +796,7 @@ impl GpuRenderer {
                         text,
                         (ox, oy),
                         window_focused,
+                        chrome.selection,
                     );
                 }
             }
@@ -749,6 +809,7 @@ impl GpuRenderer {
                 text,
                 (padding, padding),
                 window_focused,
+                chrome.selection,
             );
         }
 
@@ -798,7 +859,7 @@ impl GpuRenderer {
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Ctrl+b % / \" : split H/V   |  Ctrl+b c / n / p / 1..0 : tabs",
+                "Ctrl+b % / \" : split  |  Ctrl+b z : zoom  |  Ctrl+b , : rename  |  Alt+1..0",
                 (card_x + 20.0, card_y + m.height * 3.1),
                 false,
                 body_fg,
@@ -812,7 +873,7 @@ impl GpuRenderer {
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Ctrl+b f : popup  |  Ctrl+b x : close  |  Ctrl+b d : detach  |  Alt+1..0",
+                "Ctrl+b f : popup  |  Ctrl+b x : close  |  Ctrl+Shift+C/V : copy/paste",
                 (card_x + 20.0, card_y + m.height * 5.5),
                 false,
                 muted_fg,

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -61,6 +61,7 @@ pub struct TabInfo {
     pub index: usize,
     pub name: String,
     pub active: bool,
+    pub zoomed: bool,
     pub pane_count: u16,
     pub active_pane: PaneId,
 }
@@ -75,6 +76,7 @@ pub struct LayoutSnapshot {
     pub tabs: Vec<TabInfo>,
     pub active_tab: TabId,
     pub focused_pane: PaneId,
+    pub zoomed: bool,
     /// Visible tiled panes on `active_tab`, followed by the floating popup pane if open.
     pub panes: Vec<PanePlacement>,
 }
@@ -146,6 +148,7 @@ pub struct WireFrameUpdate {
     pub default_bg: WireRgb,
     pub cursor: Option<WireCursor>,
     pub kitty_flags: u8,
+    pub mouse_tracking: bool,
     pub title: Option<String>,
     /// When `true`, `dirty_rows` contains every row `0..rows` (e.g. attach/resize/full dirty).
     /// When `false`, only rows marked dirty by `libghostty-vt` are present.
@@ -172,6 +175,35 @@ pub struct WireKeyEvent {
     pub composing: bool,
     pub utf8: Option<String>,
     pub unshifted_codepoint: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireMouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireMouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+}
+
+/// Pane-local mouse event forwarded from GUI → Server for `libghostty-vt` mouse encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WireMouseEvent {
+    pub action: WireMouseAction,
+    pub button: Option<WireMouseButton>,
+    pub mods: u16,
+    pub x_px: f32,
+    pub y_px: f32,
+    pub any_button_pressed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +244,10 @@ pub enum ClientMsg {
     KeyInput {
         pane: PaneId,
         event: WireKeyEvent,
+    },
+    MouseInput {
+        pane: PaneId,
+        event: WireMouseEvent,
     },
     /// Outer GUI window focus gained/lost (routed to the session's currently focused pane).
     WindowFocus {
@@ -267,6 +303,9 @@ pub enum ClientMsg {
     ClosePane {
         session: Option<String>,
         pane: Option<PaneId>,
+    },
+    ToggleZoom {
+        session: Option<String>,
     },
     FocusDirection {
         session: Option<String>,

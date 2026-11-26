@@ -21,7 +21,7 @@ use iskra_proto::{
 };
 use iskra_vt::Terminal;
 
-use crate::convert::{dirty_frame_to_wire, wire_to_key_input};
+use crate::convert::{dirty_frame_to_wire, wire_to_key_input, wire_to_mouse_input};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
 
@@ -48,6 +48,7 @@ struct Tab {
     name: String,
     tree: SplitNode,
     active_pane: PaneId,
+    zoomed: bool,
 }
 
 struct FloatingPane {
@@ -97,13 +98,16 @@ impl Session {
 
     fn visible_pane_rects(&self) -> Vec<(PaneId, Rect, bool)> {
         let bounds = self.viewport_bounds();
-        let mut out: Vec<(PaneId, Rect, bool)> = self
-            .active_tab()
-            .tree
-            .compute_rects(bounds)
-            .into_iter()
-            .map(|(id, rect)| (id, rect, false))
-            .collect();
+        let tab = self.active_tab();
+        let mut out: Vec<(PaneId, Rect, bool)> = if tab.zoomed && tab.tree.pane_count() > 1 {
+            vec![(tab.active_pane, bounds, false)]
+        } else {
+            tab.tree
+                .compute_rects(bounds)
+                .into_iter()
+                .map(|(id, rect)| (id, rect, false))
+                .collect()
+        };
         if let Some(ref fl) = self.floating {
             let popup_rect = centered_popup_rect(bounds, fl.width_pct, fl.height_pct);
             out.push((fl.pane_id, popup_rect, true));
@@ -431,6 +435,15 @@ impl ServerState {
                     }
                 }
             }
+            ClientMsg::MouseInput { pane, event } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    let input = wire_to_mouse_input(&event);
+                    let bytes = p.terminal.encode_mouse(&input);
+                    if !bytes.is_empty() {
+                        p.pty.queue_write(&bytes);
+                    }
+                }
+            }
             ClientMsg::WindowFocus { focused } => {
                 if let Some(sid) = self.resolve_session(client_id, None) {
                     let focused_pane = if let Some(s) = self.sessions.get_mut(&sid) {
@@ -728,6 +741,28 @@ impl ServerState {
                     );
                 }
             }
+            ClientMsg::ToggleZoom { session } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    let tab = s.active_tab_mut();
+                    if tab.tree.pane_count() > 1 {
+                        tab.zoomed = !tab.zoomed;
+                    } else {
+                        tab.zoomed = false;
+                    }
+                }
+                self.apply_session_layout_sizes(sid);
+                self.broadcast_layout_and_frames(sid, true);
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
             ClientMsg::FocusDirection { session, dir } => {
                 let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
                     self.send_to_client(
@@ -738,26 +773,31 @@ impl ServerState {
                     );
                     return true;
                 };
-                let (prev, next, moved) = {
+                let (prev, next, moved, unzoomed) = {
                     let s = &mut self.sessions.get_mut(&sid).unwrap();
                     let cur = s.focused_pane();
                     if s.floating.is_some() {
-                        (cur, cur, false)
+                        (cur, cur, false, false)
                     } else {
                         let bounds = s.viewport_bounds();
                         let tab = s.active_tab_mut();
                         if let Some(neighbor) = tab.tree.find_neighbor(bounds, tab.active_pane, dir)
                         {
+                            let was_zoomed = tab.zoomed;
+                            tab.zoomed = false;
                             tab.active_pane = neighbor;
-                            (cur, neighbor, true)
+                            (cur, neighbor, true, was_zoomed)
                         } else {
-                            (cur, cur, false)
+                            (cur, cur, false, false)
                         }
                     }
                 };
                 if moved {
                     self.transition_focus(sid, Some(prev), next);
-                    self.broadcast_layout_and_frames(sid, false);
+                    if unzoomed {
+                        self.apply_session_layout_sizes(sid);
+                    }
+                    self.broadcast_layout_and_frames(sid, unzoomed);
                 }
                 self.send_to_client(client_id, &ServerMsg::FocusMoved { moved, pane: next });
             }
@@ -1006,6 +1046,17 @@ impl ServerState {
         Ok(pane_id)
     }
 
+    /// Resolve the best-known working directory for a pane (preferring OSC 7, falling back to `/proc/<pid>/cwd`).
+    fn pane_cwd(&self, pane_id: PaneId) -> Option<String> {
+        let pane = self.panes.get(&pane_id)?;
+        if let Some(pwd) = pane.terminal.pwd()
+            && std::path::Path::new(&pwd).is_dir()
+        {
+            return Some(pwd);
+        }
+        pane.pty.current_cwd()
+    }
+
     fn create_session(
         &mut self,
         name: String,
@@ -1037,6 +1088,7 @@ impl ServerState {
             name: "1".to_string(),
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
+            zoomed: false,
         };
         self.sessions.insert(
             session_id,
@@ -1078,6 +1130,13 @@ impl ServerState {
                 s.focused_pane(),
             )
         };
+        let inherited_cwd = if cwd.is_none() {
+            self.pane_cwd(prev_focused)
+        } else {
+            None
+        };
+        let effective_cwd = cwd.or(inherited_cwd.as_deref());
+
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let pane_id = self.spawn_pane(
@@ -1088,7 +1147,7 @@ impl ServerState {
             rows,
             cw,
             ch,
-            cwd,
+            effective_cwd,
             command,
         )?;
         let tab = Tab {
@@ -1097,6 +1156,7 @@ impl ServerState {
             name: name.unwrap_or_else(|| target_slot.to_string()),
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
+            zoomed: false,
         };
         let s = self.sessions.get_mut(&session_id).unwrap();
         let insert_pos = s.tabs.partition_point(|t| t.slot < target_slot);
@@ -1142,6 +1202,13 @@ impl ServerState {
             )
         };
 
+        let inherited_cwd = if cwd.is_none() {
+            self.pane_cwd(target_pane)
+        } else {
+            None
+        };
+        let effective_cwd = cwd.or(inherited_cwd.as_deref());
+
         let new_pane = self.spawn_pane(
             session_id,
             &sname,
@@ -1150,13 +1217,14 @@ impl ServerState {
             rows,
             cw,
             ch,
-            cwd,
+            effective_cwd,
             command,
         )?;
 
         {
             let s = self.sessions.get_mut(&session_id).unwrap();
             let tab = &mut s.tabs[tab_idx];
+            tab.zoomed = false;
             tab.tree.split(target_pane, new_pane, axis, ratio);
             if focus {
                 tab.active_pane = new_pane;
@@ -1198,6 +1266,13 @@ impl ServerState {
             )
         };
 
+        let inherited_cwd = if cwd.is_none() {
+            self.pane_cwd(prev_focused)
+        } else {
+            None
+        };
+        let effective_cwd = cwd.or(inherited_cwd.as_deref());
+
         let pane_id = self.spawn_pane(
             session_id,
             &sname,
@@ -1206,7 +1281,7 @@ impl ServerState {
             popup_rect.rows,
             cw,
             ch,
-            cwd,
+            effective_cwd,
             command,
         )?;
 
@@ -1317,10 +1392,12 @@ impl ServerState {
                 index: t.slot,
                 name: t.name.clone(),
                 active: i == s.active_tab_idx,
+                zoomed: t.zoomed && t.tree.pane_count() > 1,
                 pane_count: t.tree.pane_count(),
                 active_pane: t.active_pane,
             })
             .collect();
+        let active_zoomed = s.active_tab().zoomed && s.active_tab().tree.pane_count() > 1;
         let panes = s
             .visible_pane_rects()
             .into_iter()
@@ -1344,6 +1421,7 @@ impl ServerState {
             tabs,
             active_tab: s.active_tab().id,
             focused_pane: focused,
+            zoomed: active_zoomed,
             panes,
         })
     }
@@ -1356,12 +1434,19 @@ impl ServerState {
         let pane = self.panes.get_mut(&pane_id)?;
         let dirty = pane.terminal.snapshot_dirty(force_full)?;
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
+        let mouse_tracking = pane.terminal.mouse_tracking_enabled();
         let title = if pane.title.is_empty() {
             None
         } else {
             Some(pane.title.clone())
         };
-        Some(dirty_frame_to_wire(pane.id, dirty, kitty_flags, title))
+        Some(dirty_frame_to_wire(
+            pane.id,
+            dirty,
+            kitty_flags,
+            mouse_tracking,
+            title,
+        ))
     }
 
     fn send_full_visible_frames_to_client(&mut self, client_id: ClientId, session_id: SessionId) {
@@ -1426,7 +1511,11 @@ impl ServerState {
         // Only send frames for panes currently visible on the active tab or floating layer.
         let is_visible = self.sessions.get(&sid).is_some_and(|s| {
             s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id)
-                || s.active_tab().tree.contains(pane_id)
+                || if s.active_tab().zoomed && s.active_tab().tree.pane_count() > 1 {
+                    s.active_tab().active_pane == pane_id
+                } else {
+                    s.active_tab().tree.contains(pane_id)
+                }
         });
         if !is_visible {
             return;
@@ -1479,6 +1568,11 @@ impl ServerState {
                         }
                     }
                     RemoveOutcome::Removed { next_focus } => {
+                        if s.tabs[tab_idx].tree.pane_count() <= 1
+                            || s.tabs[tab_idx].active_pane == pane_id
+                        {
+                            s.tabs[tab_idx].zoomed = false;
+                        }
                         if s.tabs[tab_idx].active_pane == pane_id {
                             s.tabs[tab_idx].active_pane = next_focus;
                         }
@@ -2134,6 +2228,168 @@ mod tests {
             other => panic!("expected PaneCreated, got {other:?}"),
         }
         assert_eq!(get_slots(&mut c2), (vec![1, 2, 5, 10], 2));
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn zoom_cwd_inheritance_and_sgr_mouse_work() {
+        let sock = temp_sock("zoom-cwd-mouse");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Attach {
+                session: Some("ux".to_string()),
+                cols: 100,
+                rows: 40,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane1 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        // Change working directory in pane1 to `/tmp`, verify inherited CWD on split!
+        // Use `printf 'CD_%s\n' DONE` so the marker cannot match the echoed input line before `cd` runs.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: pane1,
+                text: "cd /tmp && printf 'CD_%s\\n' DONE\n".to_string(),
+            },
+        )
+        .unwrap();
+        wait_capture_contains(&sock, pane1, "CD_DONE");
+
+        let mut c2 = connect_ready(&sock);
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SplitPane {
+                session: Some("ux".to_string()),
+                pane: Some(pane1),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: None,
+                focus: true,
+            },
+        )
+        .unwrap();
+        let pane2 = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SendText {
+                pane: pane2,
+                text: "pwd\n".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        wait_capture_contains(&sock, pane2, "/tmp");
+
+        // ToggleZoom -> pane2 takes the full 100x40 viewport!
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::ToggleZoom {
+                session: Some("ux".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::GetLayout {
+                session: Some("ux".to_string()),
+            },
+        )
+        .unwrap();
+        let zoomed = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert!(zoomed.zoomed);
+        assert_eq!(zoomed.panes.len(), 1);
+        assert_eq!(zoomed.panes[0].pane, pane2);
+        assert_eq!(zoomed.panes[0].rect.cols, 100);
+        assert_eq!(zoomed.panes[0].rect.rows, 40);
+
+        // ToggleZoom again -> restores both panes at 50 cols each.
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::ToggleZoom {
+                session: Some("ux".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::GetLayout {
+                session: Some("ux".to_string()),
+            },
+        )
+        .unwrap();
+        let unzoomed = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert!(!unzoomed.zoomed);
+        assert_eq!(unzoomed.panes.len(), 2);
+
+        // Enable SGR mouse reporting in pane2 and verify MouseInput encodes `\x1b[<0;2;3M`.
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SendText {
+                pane: pane2,
+                text: "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; cat -v\n".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::MouseInput {
+                pane: pane2,
+                event: iskra_proto::WireMouseEvent {
+                    action: iskra_proto::WireMouseAction::Press,
+                    button: Some(iskra_proto::WireMouseButton::Left),
+                    mods: 0,
+                    x_px: 15.0,
+                    y_px: 45.0,
+                    any_button_pressed: true,
+                },
+            },
+        )
+        .unwrap();
+        wait_capture_contains(&sock, pane2, "^[[<0;2;3M");
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();

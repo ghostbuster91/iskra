@@ -10,6 +10,7 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAction {
     ToggleOverlay,
+    CopySelection,
     PasteClipboard,
     Detach,
     ScrollUp(isize),
@@ -21,8 +22,10 @@ pub enum LocalAction {
         index: usize,
         create_if_missing: bool,
     },
+    StartRenameTab,
     Split(SplitAxis),
     ClosePane,
+    ToggleZoom,
     FocusDir(Direction),
     ResizeDir(Direction),
     TogglePopup,
@@ -177,6 +180,8 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "n" => return Some(LocalAction::NextTab),
             "p" => return Some(LocalAction::PrevTab),
             "x" => return Some(LocalAction::ClosePane),
+            "z" => return Some(LocalAction::ToggleZoom),
+            "," => return Some(LocalAction::StartRenameTab),
             "d" => return Some(LocalAction::Detach),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
@@ -263,6 +268,8 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::KeyP, false) => Some(LocalAction::PrevTab),
         (Key::KeyP, true) | (Key::KeyF, false) => Some(LocalAction::TogglePopup),
         (Key::KeyX, false) => Some(LocalAction::ClosePane),
+        (Key::KeyZ, false) => Some(LocalAction::ToggleZoom),
+        (Key::Comma, false) => Some(LocalAction::StartRenameTab),
         (Key::KeyD, false) => Some(LocalAction::Detach),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
         (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
@@ -390,9 +397,10 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
         }
     }
 
-    // Standard Linux terminal paste & diagnostic overlay.
+    // Standard Linux terminal copy/paste & diagnostic overlay.
     if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
         match key {
+            Key::KeyC => return Some(LocalAction::CopySelection),
             Key::KeyV => return Some(LocalAction::PasteClipboard),
             Key::KeyO => return Some(LocalAction::ToggleOverlay),
             _ => {}
@@ -763,6 +771,18 @@ mod tests {
                 utf8: Some("x"),
                 mods: Modifiers::default(),
                 expected: LocalAction::ClosePane,
+            },
+            Case {
+                code: 44,
+                utf8: Some("z"),
+                mods: Modifiers::default(),
+                expected: LocalAction::ToggleZoom,
+            },
+            Case {
+                code: 51,
+                utf8: Some(","),
+                mods: Modifiers::default(),
+                expected: LocalAction::StartRenameTab,
             },
             Case {
                 code: 32,

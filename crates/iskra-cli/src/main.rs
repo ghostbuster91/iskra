@@ -75,8 +75,10 @@ fn usage() {
            iskra ls                                 List active sessions\n  \
            iskra layout [session]                   Show tabs and pane rects for a session\n  \
            iskra new-tab [--name N] [--cwd D] [-- cmd...]   Create a new tab\n  \
-           iskra select-tab <1..N>                  Switch to tab by 1-based index\n  \
+           iskra select-tab <1..N>                  Switch to tab by 1-based slot\n  \
+           iskra rename-tab <name>                  Rename active tab\n  \
            iskra split [-h|-v] [--ratio R] [--cwd D] [-- cmd...]  Split current pane\n  \
+           iskra zoom                               Toggle zoom on active pane\n  \
            iskra focus <left|right|up|down>         Move pane focus directionally\n  \
            iskra resize <left|right|up|down> [0.05] Resize pane boundary\n  \
            iskra close-pane [pane_id]               Close pane\n  \
@@ -216,6 +218,46 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("rename-tab") => {
+            let name = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| fail("usage: iskra rename-tab <name>"));
+            let layout = match rpc(
+                &socket,
+                ClientMsg::GetLayout {
+                    session: env_session(),
+                },
+            ) {
+                Ok(ServerMsg::LayoutUpdate(l)) => l,
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            };
+            match rpc(
+                &socket,
+                ClientMsg::RenameTab {
+                    tab: layout.active_tab,
+                    name,
+                },
+            ) {
+                Ok(ServerMsg::Ok) => {}
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("zoom") => match rpc(
+            &socket,
+            ClientMsg::ToggleZoom {
+                session: env_session(),
+            },
+        ) {
+            Ok(ServerMsg::Ok) => {}
+            Ok(ServerMsg::Error { message }) => fail(message),
+            Ok(other) => fail(format!("unexpected reply: {other:?}")),
+            Err(e) => fail(e),
+        },
         Some("split") => {
             let mut axis = SplitAxis::Horizontal;
             let mut ratio = 0.5f32;

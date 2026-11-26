@@ -215,6 +215,7 @@ impl TextEngine {
         let cols = row_cells.len();
         let mut col = 0;
         let mut run_text = String::with_capacity(cols);
+        let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
 
         while col < cols {
             let cell = &row_cells[col];
@@ -227,13 +228,13 @@ impl TextEngine {
                 continue;
             }
 
-            let start_col = col;
             let bold = cell.bold;
             let italic = cell.italic;
             let faint = cell.faint;
             let fg = cell.fg;
 
             run_text.clear();
+            byte_to_col.clear();
             while col < cols {
                 let c = &row_cells[col];
                 if matches!(c.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
@@ -252,7 +253,9 @@ impl TextEngine {
                 if c.text == " " {
                     break;
                 }
+                let cell_col = col;
                 run_text.push_str(&c.text);
+                byte_to_col.resize(run_text.len(), cell_col);
                 col += 1;
             }
 
@@ -262,8 +265,76 @@ impl TextEngine {
 
             let alpha = if faint { 0.65 } else { 1.0 };
             let color = fg.to_f32_rgba(alpha);
-            let run_x = origin_x + start_col as f32 * self.metrics.width;
-            self.shape_text_run(&run_text, run_x, origin_y, bold, italic, color, out);
+            self.shape_grid_run(
+                &run_text,
+                &byte_to_col,
+                (origin_x, origin_y),
+                (bold, italic),
+                color,
+                out,
+            );
+        }
+    }
+
+    /// Shape a terminal grid run with HarfBuzz (preserving ligatures & combining marks)
+    /// while snapping every cluster strictly to its terminal cell column `origin_x + col * cell_w`.
+    /// This prevents fractional glyph advance drift across long strings and box-drawing borders.
+    fn shape_grid_run(
+        &mut self,
+        text: &str,
+        byte_to_col: &[usize],
+        origin: (f32, f32),
+        style: (bool, bool),
+        color: [f32; 4],
+        out: &mut Vec<PositionedGlyph>,
+    ) {
+        let (origin_x, origin_y) = origin;
+        let (bold, italic) = style;
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family_name))
+            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if italic { Style::Italic } else { Style::Normal });
+
+        self.scratch_buffer
+            .set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        self.scratch_buffer
+            .shape_until_scroll(&mut self.font_system, false);
+
+        let cell_w = self.metrics.width;
+        let mut pending: Vec<(CacheKey, i32, i32)> = Vec::new();
+        for run in self.scratch_buffer.layout_runs() {
+            let mut prev_cluster: Option<usize> = None;
+            let mut cluster_origin_x = 0.0f32;
+            for glyph in run.glyphs.iter() {
+                let cluster = glyph.start;
+                let cell_col = byte_to_col
+                    .get(cluster)
+                    .copied()
+                    .or_else(|| byte_to_col.last().copied())
+                    .unwrap_or(0);
+                let target_x = snapped_cluster_x(
+                    origin_x,
+                    cell_w,
+                    cell_col,
+                    glyph.x,
+                    &mut prev_cluster,
+                    &mut cluster_origin_x,
+                    cluster,
+                );
+                let physical = glyph.physical((target_x - glyph.x, origin_y + run.line_y), 1.0);
+                pending.push((physical.cache_key, physical.x, physical.y));
+            }
+        }
+
+        for (key, px, py) in pending {
+            if let Some(entry) = self.get_or_rasterize(key) {
+                out.push(PositionedGlyph {
+                    x: (px + entry.left) as f32,
+                    y: (py - entry.top) as f32,
+                    entry,
+                    color,
+                });
+            }
         }
     }
 
@@ -469,5 +540,109 @@ fn measure_cell(font_system: &mut FontSystem, family_name: &str, font_px: f32) -
         width: cell_w,
         height: line_height,
         font_size: font_px,
+    }
+}
+
+fn snapped_cluster_x(
+    origin_x: f32,
+    cell_w: f32,
+    cell_col: usize,
+    glyph_x: f32,
+    prev_cluster: &mut Option<usize>,
+    cluster_origin_x: &mut f32,
+    cluster: usize,
+) -> f32 {
+    let rel_x = if *prev_cluster == Some(cluster) {
+        glyph_x - *cluster_origin_x
+    } else {
+        *prev_cluster = Some(cluster);
+        *cluster_origin_x = glyph_x;
+        0.0
+    };
+    origin_x + cell_col as f32 * cell_w + rel_x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_vt::{Rgb, UnderlineStyle};
+
+    fn make_cell(ch: char, fg: Rgb) -> Cell {
+        Cell {
+            text: ch.to_string(),
+            fg,
+            bg: Rgb::default(),
+            has_explicit_bg: false,
+            bold: false,
+            italic: false,
+            faint: false,
+            invisible: false,
+            strikethrough: false,
+            underline: UnderlineStyle::None,
+            width: CellWidth::Narrow,
+        }
+    }
+
+    #[test]
+    fn snapped_cluster_x_eliminates_fractional_advance_drift() {
+        let cell_w = 10.0;
+        let font_advance = 9.6;
+        let mut prev = None;
+        let mut cluster_ox = 0.0;
+
+        // Even after 55 characters where HarfBuzz has drifted by 55 * -0.4 = -22px,
+        // col 55 snaps cleanly to 550.0px (0px drift!).
+        let mut last_x = 0.0;
+        for i in 0..=55 {
+            last_x = snapped_cluster_x(
+                0.0,
+                cell_w,
+                i,
+                i as f32 * font_advance,
+                &mut prev,
+                &mut cluster_ox,
+                i,
+            );
+        }
+        assert!((last_x - 550.0).abs() < 1e-4);
+
+        // Multi-glyph cluster (e.g. combining accent or multi-glyph ligature) preserves relative x.
+        let mut prev2 = None;
+        let mut cluster_ox2 = 0.0;
+        let x0 = snapped_cluster_x(0.0, cell_w, 10, 96.0, &mut prev2, &mut cluster_ox2, 4);
+        let x1 = snapped_cluster_x(0.0, cell_w, 10, 105.6, &mut prev2, &mut cluster_ox2, 4);
+        assert!((x0 - 100.0).abs() < 1e-4);
+        assert!((x1 - 109.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn long_colored_string_does_not_drift_before_punctuation() {
+        if FontSystem::new().db().is_empty() {
+            // Pure Nix sandbox has no installed system fonts; skip raster check there.
+            return;
+        }
+        let mut engine = TextEngine::new(12.0, 1.0);
+        let cell_w = engine.metrics().width;
+
+        let green = Rgb::new(0x98, 0xbb, 0x6c);
+        let punct = Rgb::new(0xdc, 0xd7, 0xba);
+        let s = "\"sha256-0123456789abcdef0123456789abcdef0123456789abcdef=\"";
+        let mut row: Vec<Cell> = s.chars().map(|ch| make_cell(ch, green)).collect();
+        row.push(make_cell(',', punct));
+
+        let mut glyphs = Vec::new();
+        engine.shape_row_cached(1, 0, &row, 0.0, 0.0, &mut glyphs);
+        assert!(glyphs.len() >= 2);
+
+        let last_quote = glyphs[glyphs.len() - 2];
+        let comma = glyphs[glyphs.len() - 1];
+        let dx = comma.x - last_quote.x;
+        // Comma is 1 cell after closing quote; allow glyph left-bearing variance within 1 cell.
+        assert!(
+            dx > 0.0 && dx < cell_w * 1.8,
+            "expected comma ~1 cell ({cell_w}px) after quote, got dx={dx}px (quote_x={}, comma_x={})",
+            last_quote.x,
+            comma.x
+        );
     }
 }

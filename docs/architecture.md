@@ -56,7 +56,8 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 - **Slice 0 (on `main`):** Single-pane Wayland + `wgpu` + `cosmic-text` + `libghostty-vt` spike validated on GNOME Wayland + NVIDIA (`ADR-0003` latency guardrails established).
 - **Slice 1 (on `main`):** Split into `iskra-proto` + `iskra-server` + thin `iskra-gui` + `iskra` CLI with incremental dirty-row streaming, auto-spawning daemon, `Ctrl+Shift+D` detach, and end-to-end detach/reattach integration tests passing inside `nix flake check`.
 - **Slice 2A (on `main`):** Multi-tab, binary `SplitNode` tree, floating popup layer, `FocusLost`/`FocusGained` routing, `ISKRA_*` PTY env injection, `LayoutSnapshot` protocol (v2), and `iskra` CLI mux subcommands ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)).
-- **Slice 2B (`slice2/multipane-gui`):** Multi-pane GPU scene rendering in `iskra-gui` — per-pane `(pane_id, row_idx)` shaping cache, crisp 1–2px split borders, inactive pane dimming, native GPU bottom tab strip with click-to-switch pills and `PREFIX` indicator, floating PTY popup cards, click-to-focus & per-pane scroll, sparse stable tab slots (`1..=9`, `0`→`10`, no renumbering on close), and tmux-compatible `Ctrl+b` leader keybinds (`%`/`"`, `c`/`n`/`p`/`1..0`, `x`, `d`, `f`, arrows/`hjkl`, `Ctrl+Arrows`/`HJKL`, plus direct `Alt+Arrows` pane switching and `Alt+1..0` tab jumping/creation).
+- **Slice 2B (on `main`):** Multi-pane GPU scene rendering in `iskra-gui` — per-pane `(pane_id, row_idx)` shaping cache, crisp 1–2px split borders, inactive pane dimming, native GPU bottom tab strip with click-to-switch pills and `PREFIX` indicator, floating PTY popup cards, click-to-focus & per-pane scroll, sparse stable tab slots (`1..=9`, `0`→`10`, no renumbering on close), and tmux-compatible `Ctrl+b` leader keybinds (`%`/`"`, `c`/`n`/`p`/`1..0`, `x`, `d`, `f`, arrows/`hjkl`, `Ctrl+Arrows`/`HJKL`, plus direct `Alt+Arrows` pane switching and `Alt+1..0` tab jumping/creation).
+- **Slice 3A (`slice3/selection-mouse-ux`):** Daily-driver input & UX — cell-grid text selection (drag, double-click word, triple-click line, GPU highlight) + Wayland clipboard copy (`Ctrl+Shift+C`), SGR/X10 mouse reporting via `libghostty-vt` `GhosttyMouseEncoder` (`Shift` bypasses for local selection), pane zoom (`Ctrl+b z` + `ZOOM` indicator), interactive tab rename (`Ctrl+b ,`), automatic CWD inheritance (OSC 7 + `/proc/<pid>/cwd`), `iskra zoom` / `iskra rename-tab` CLI verbs, and `ISKRA_DEBUG_MOUSE=1` (`PROTOCOL_VERSION = 3`).
 
 ### Upcoming Exploration Branches (for `maker`)
 
@@ -87,6 +88,7 @@ Every subsystem should expose lightweight, **zero-overhead-when-disabled** opt-i
 | Flag | Status | Purpose |
 | :--- | :--- | :--- |
 | `ISKRA_DEBUG_KEYS=1` | Implemented (`iskra-gui`) | Logs Wayland `raw_code`, mapped `Key`, `keysym`, `utf8`, `Modifiers` + raw XKB masks, `Ctrl+b` leader transitions, and `KeyDisposition` to `stderr`. |
+| `ISKRA_DEBUG_MOUSE=1` | Implemented (`iskra-gui`) | Logs pointer button press/release, pane-local coordinates, cell coordinates, `app_mouse` tracking state, and `Shift` bypass to `stderr`. |
 | `ISKRA_DEBUG_IPC=1` | Planned | Logs client/server `ClientMsg` / `ServerMsg` summaries and disconnects (excluding noisy cell payloads). |
 | `ISKRA_DEBUG_LAYOUT=1` | Planned | Logs server split-tree geometry recalculations (`LayoutSnapshot` rects) and focus event routing (`CSI I`/`CSI O`). |
 | `ISKRA_DEBUG_OSC=1` | Planned (Slice 3) | Logs parsed OSC / Kitty graphics / terminal query callbacks inside `iskra-server`. |

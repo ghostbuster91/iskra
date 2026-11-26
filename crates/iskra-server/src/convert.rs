@@ -2,11 +2,11 @@
 
 use iskra_proto::{
     PaneId, WireCell, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireKeyAction,
-    WireKeyEvent, WireRgb, WireUnderline,
+    WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WireRgb, WireUnderline,
 };
 use iskra_vt::{
-    Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods, Rgb,
-    UnderlineStyle,
+    Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods,
+    MouseAction, MouseButton, MouseInput, Rgb, UnderlineStyle,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -64,6 +64,7 @@ pub fn dirty_frame_to_wire(
     pane: PaneId,
     dirty: DirtyFrame,
     kitty_flags: u8,
+    mouse_tracking: bool,
     title: Option<String>,
 ) -> WireFrameUpdate {
     WireFrameUpdate {
@@ -74,6 +75,7 @@ pub fn dirty_frame_to_wire(
         default_bg: rgb_to_wire(dirty.default_bg),
         cursor: dirty.cursor.map(cursor_to_wire),
         kitty_flags,
+        mouse_tracking,
         title,
         full: dirty.full,
         dirty_rows: dirty
@@ -97,5 +99,28 @@ pub fn wire_to_key_input(ev: &WireKeyEvent) -> KeyInput<'_> {
         composing: ev.composing,
         utf8: ev.utf8.as_deref(),
         unshifted_codepoint: ev.unshifted_codepoint,
+    }
+}
+
+pub fn wire_to_mouse_input(ev: &WireMouseEvent) -> MouseInput {
+    MouseInput {
+        action: match ev.action {
+            WireMouseAction::Press => MouseAction::Press,
+            WireMouseAction::Release => MouseAction::Release,
+            WireMouseAction::Motion => MouseAction::Motion,
+        },
+        button: ev.button.map(|b| match b {
+            WireMouseButton::Left => MouseButton::Left,
+            WireMouseButton::Right => MouseButton::Right,
+            WireMouseButton::Middle => MouseButton::Middle,
+            WireMouseButton::WheelUp => MouseButton::WheelUp,
+            WireMouseButton::WheelDown => MouseButton::WheelDown,
+            WireMouseButton::WheelLeft => MouseButton::WheelLeft,
+            WireMouseButton::WheelRight => MouseButton::WheelRight,
+        }),
+        mods: Mods(ev.mods),
+        x_px: ev.x_px,
+        y_px: ev.y_px,
+        any_button_pressed: ev.any_button_pressed,
     }
 }

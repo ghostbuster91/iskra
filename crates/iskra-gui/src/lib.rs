@@ -5,6 +5,7 @@
 pub mod client;
 pub mod keys;
 pub mod renderer;
+pub mod selection;
 pub mod text;
 
 use iskra_proto::PROTOCOL_VERSION;

@@ -205,6 +205,35 @@ pub enum KeyAction {
     Repeat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MouseInput {
+    pub action: MouseAction,
+    pub button: Option<MouseButton>,
+    pub mods: Mods,
+    /// Surface-space position in pixels relative to the pane's top-left corner.
+    pub x_px: f32,
+    pub y_px: f32,
+    pub any_button_pressed: bool,
+}
+
 /// Modifier bitmask matching `GHOSTTY_MODS_*`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mods(pub u16);
@@ -553,6 +582,8 @@ pub struct Terminal {
     row_cells: ffi::GhosttyRenderStateRowCells,
     key_encoder: ffi::GhosttyKeyEncoder,
     key_event: ffi::GhosttyKeyEvent,
+    mouse_encoder: ffi::GhosttyMouseEncoder,
+    mouse_event: ffi::GhosttyMouseEvent,
     callbacks: Box<CallbackState>,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -618,6 +649,43 @@ impl Terminal {
             return Err(res);
         }
 
+        let mut mouse_encoder = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_mouse_encoder_new(ptr::null(), &mut mouse_encoder) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe {
+                ffi::ghostty_key_event_free(key_event);
+                ffi::ghostty_key_encoder_free(key_encoder);
+                ffi::ghostty_render_state_row_cells_free(row_cells);
+                ffi::ghostty_render_state_row_iterator_free(row_iter);
+                ffi::ghostty_render_state_free(render_state);
+                ffi::ghostty_terminal_free(raw);
+            }
+            return Err(res);
+        }
+
+        let mut mouse_event = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_mouse_event_new(ptr::null(), &mut mouse_event) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe {
+                ffi::ghostty_mouse_encoder_free(mouse_encoder);
+                ffi::ghostty_key_event_free(key_event);
+                ffi::ghostty_key_encoder_free(key_encoder);
+                ffi::ghostty_render_state_row_cells_free(row_cells);
+                ffi::ghostty_render_state_row_iterator_free(row_iter);
+                ffi::ghostty_render_state_free(render_state);
+                ffi::ghostty_terminal_free(raw);
+            }
+            return Err(res);
+        }
+        unsafe {
+            let track_last_cell = true;
+            ffi::ghostty_mouse_encoder_setopt(
+                mouse_encoder,
+                ffi::GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
+                (&track_last_cell as *const bool).cast(),
+            );
+        }
+
         let mut callbacks = Box::new(CallbackState {
             pty_writes: Vec::new(),
             title_dirty: false,
@@ -676,6 +744,8 @@ impl Terminal {
             row_cells,
             key_encoder,
             key_event,
+            mouse_encoder,
+            mouse_event,
             callbacks,
             _not_send_sync: PhantomData,
         };
@@ -942,7 +1012,125 @@ impl Terminal {
         }
     }
 
-    /// Update the internal `GhosttyRenderState` from the terminal and report dirty status.
+    /// Returns whether the application inside this terminal currently has any
+    /// mouse tracking mode enabled (X10, Normal, Button, or Any).
+    pub fn mouse_tracking_enabled(&self) -> bool {
+        let mut enabled = false;
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
+                (&mut enabled as *mut bool).cast(),
+            )
+        };
+        res == ffi::GHOSTTY_SUCCESS && enabled
+    }
+
+    /// Returns the working directory reported via OSC 7 / OSC 9 / OSC 1337, if set.
+    /// Strips a leading `file://<host>` URI prefix and percent-decodes it when present.
+    pub fn pwd(&self) -> Option<String> {
+        let mut raw = ffi::GhosttyString::default();
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_PWD,
+                (&mut raw as *mut ffi::GhosttyString).cast(),
+            )
+        };
+        if res != ffi::GHOSTTY_SUCCESS || raw.ptr.is_null() || raw.len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+        let s = String::from_utf8_lossy(bytes);
+        let path = if let Some(rest) = s.strip_prefix("file://") {
+            let idx = rest.find('/')?;
+            percent_decode(&rest[idx..])
+        } else {
+            s.into_owned()
+        };
+        if path.is_empty() { None } else { Some(path) }
+    }
+
+    /// Encode a pane-local mouse event using `libghostty-vt`'s live mouse tracking
+    /// mode & format (X10 / UTF-8 / SGR / URxvt / SGR-Pixels).
+    pub fn encode_mouse(&mut self, input: &MouseInput) -> Vec<u8> {
+        unsafe {
+            ffi::ghostty_mouse_encoder_setopt_from_terminal(self.mouse_encoder, self.raw);
+
+            let cw = self.callbacks.cell_width_px.max(1);
+            let ch = self.callbacks.cell_height_px.max(1);
+            let size = ffi::GhosttyMouseEncoderSize {
+                size: std::mem::size_of::<ffi::GhosttyMouseEncoderSize>(),
+                screen_width: u32::from(self.callbacks.cols.max(1)) * cw,
+                screen_height: u32::from(self.callbacks.rows.max(1)) * ch,
+                cell_width: cw,
+                cell_height: ch,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            };
+            ffi::ghostty_mouse_encoder_setopt(
+                self.mouse_encoder,
+                ffi::GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+                (&size as *const ffi::GhosttyMouseEncoderSize).cast(),
+            );
+            ffi::ghostty_mouse_encoder_setopt(
+                self.mouse_encoder,
+                ffi::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+                (&input.any_button_pressed as *const bool).cast(),
+            );
+
+            let action = match input.action {
+                MouseAction::Press => ffi::GHOSTTY_MOUSE_ACTION_PRESS,
+                MouseAction::Release => ffi::GHOSTTY_MOUSE_ACTION_RELEASE,
+                MouseAction::Motion => ffi::GHOSTTY_MOUSE_ACTION_MOTION,
+            };
+            ffi::ghostty_mouse_event_set_action(self.mouse_event, action);
+
+            match input.button {
+                Some(btn) => {
+                    let raw_btn = match btn {
+                        MouseButton::Left => ffi::GHOSTTY_MOUSE_BUTTON_LEFT,
+                        MouseButton::Right => ffi::GHOSTTY_MOUSE_BUTTON_RIGHT,
+                        MouseButton::Middle => ffi::GHOSTTY_MOUSE_BUTTON_MIDDLE,
+                        MouseButton::WheelUp => ffi::GHOSTTY_MOUSE_BUTTON_FOUR,
+                        MouseButton::WheelDown => ffi::GHOSTTY_MOUSE_BUTTON_FIVE,
+                        MouseButton::WheelLeft => ffi::GHOSTTY_MOUSE_BUTTON_SIX,
+                        MouseButton::WheelRight => ffi::GHOSTTY_MOUSE_BUTTON_SEVEN,
+                    };
+                    ffi::ghostty_mouse_event_set_button(self.mouse_event, raw_btn);
+                }
+                None => ffi::ghostty_mouse_event_clear_button(self.mouse_event),
+            }
+
+            ffi::ghostty_mouse_event_set_mods(self.mouse_event, input.mods.0);
+            ffi::ghostty_mouse_event_set_position(
+                self.mouse_event,
+                ffi::GhosttyMousePosition {
+                    x: input.x_px.max(0.0),
+                    y: input.y_px.max(0.0),
+                },
+            );
+
+            let mut out = vec![0u8; 64];
+            let mut written: usize = 0;
+            let res = ffi::ghostty_mouse_encoder_encode(
+                self.mouse_encoder,
+                self.mouse_event,
+                out.as_mut_ptr() as *mut c_char,
+                out.len(),
+                &mut written,
+            );
+            if res == ffi::GHOSTTY_SUCCESS {
+                out.truncate(written);
+                out
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
     pub fn update_render_state(&mut self) -> DirtyState {
         unsafe {
             let _ = ffi::ghostty_render_state_update(self.render_state, self.raw);
@@ -1284,6 +1472,8 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe {
+            ffi::ghostty_mouse_event_free(self.mouse_event);
+            ffi::ghostty_mouse_encoder_free(self.mouse_encoder);
             ffi::ghostty_key_event_free(self.key_event);
             ffi::ghostty_key_encoder_free(self.key_encoder);
             ffi::ghostty_render_state_row_cells_free(self.row_cells);
@@ -1291,6 +1481,34 @@ impl Drop for Terminal {
             ffi::ghostty_render_state_free(self.render_state);
             ffi::ghostty_terminal_free(self.raw);
         }
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -1366,5 +1584,40 @@ mod tests {
             term.encode_focus(false).as_deref(),
             Some(b"\x1b[O".as_slice())
         );
+    }
+
+    #[test]
+    fn encodes_sgr_mouse_and_tracks_osc7_pwd() {
+        let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
+        assert!(!term.mouse_tracking_enabled());
+
+        // Enable normal mouse tracking (1000) + SGR encoding (1006).
+        term.vt_write(b"\x1b[?1000h\x1b[?1006h");
+        assert!(term.mouse_tracking_enabled());
+
+        // Click at cell (col=2, row=3) -> pixel (25.0, 65.0), 1-based SGR is (3, 4).
+        let press = term.encode_mouse(&MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: Mods::default(),
+            x_px: 25.0,
+            y_px: 65.0,
+            any_button_pressed: true,
+        });
+        assert_eq!(press, b"\x1b[<0;3;4M");
+
+        let release = term.encode_mouse(&MouseInput {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: Mods::default(),
+            x_px: 25.0,
+            y_px: 65.0,
+            any_button_pressed: false,
+        });
+        assert_eq!(release, b"\x1b[<0;3;4m");
+
+        // OSC 7 pwd reporting with percent-encoded space.
+        term.vt_write(b"\x1b]7;file://beast/home/kghost/my%20dir\x07");
+        assert_eq!(term.pwd().as_deref(), Some("/home/kghost/my dir"));
     }
 }
