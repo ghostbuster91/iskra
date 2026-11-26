@@ -73,6 +73,19 @@
         }
       );
 
+      apps = forAllSystems (pkgs: {
+        default = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/bin/iskra-gui";
+          meta.description = "iskra Wayland + GPU terminal emulator";
+        };
+        bench = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/bin/iskra-bench";
+          meta.description = "iskra headless performance benchmark and regression gate";
+        };
+      });
+
       checks = forAllSystems (
         pkgs:
         let

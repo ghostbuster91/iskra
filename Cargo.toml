@@ -6,6 +6,7 @@ members = [
     "crates/iskra-server",
     "crates/iskra-gui",
     "crates/iskra-cli",
+    "crates/iskra-bench",
 ]
 
 [workspace.package]
@@ -16,6 +17,8 @@ publish = false
 [workspace.dependencies]
 iskra-proto = { path = "crates/iskra-proto" }
 iskra-vt = { path = "crates/iskra-vt" }
+iskra-server = { path = "crates/iskra-server" }
+iskra-gui = { path = "crates/iskra-gui" }
 
 [workspace.lints.clippy]
 all = "warn"

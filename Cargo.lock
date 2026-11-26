@@ -567,6 +567,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iskra-bench"
+version = "0.0.0"
+dependencies = [
+ "cosmic-text",
+ "iskra-gui",
+ "iskra-proto",
+ "iskra-server",
+ "iskra-vt",
+]
+
+[[package]]
 name = "iskra-cli"
 version = "0.0.0"
 dependencies = [

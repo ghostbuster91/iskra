@@ -1,0 +1,884 @@
+//! Deterministic headless performance benchmark & regression-gate runner for `iskra`.
+//!
+//! Benchmarks the exact hot paths along the single-parse pipeline:
+//! - `iskra-vt`: `vt_write`, full/sparse/OSC-8 `snapshot_dirty`, `hyperlink_at_viewport`
+//! - `iskra-proto` + `iskra-server` + `iskra-gui`: RLE wire encode, `postcard` frame encode/decode, `apply_dirty_rows`
+//! - `iskra-gui::text::TextEngine`: row-cache hits, vertical scroll reuse, Telescope split-scroll (`ascii_cache`/`char_cache`/`run_cache`)
+//! - `iskra-server`: end-to-end Unix socket + PTY burst under `FrameAck` pacing
+//!
+//! Usage:
+//!   iskra-bench [--iters N] [--filter SUBSTR] [--save PATH] [--check BASELINE.json] [--max-regression PCT]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::hint::black_box;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use cosmic_text::FontSystem;
+use iskra_gui::client::wire_update_to_dirty_frame;
+use iskra_gui::text::TextEngine;
+use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
+use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg};
+use iskra_server::convert::dirty_frame_to_wire;
+use iskra_server::server::run_server;
+use iskra_vt::{Frame, Terminal};
+
+const COLS: u16 = 220;
+const ROWS: u16 = 68;
+const CELL_W_PX: u32 = 10;
+const CELL_H_PX: u32 = 20;
+
+#[derive(Debug, Clone, PartialEq)]
+struct BenchResult {
+    name: String,
+    iters: usize,
+    mean_us: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    note: String,
+}
+
+#[derive(Debug, Clone)]
+struct CliArgs {
+    iters: usize,
+    filter: Option<String>,
+    save: Option<PathBuf>,
+    check: Option<PathBuf>,
+    max_regression_pct: f64,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            iters: 120,
+            filter: None,
+            save: None,
+            check: None,
+            max_regression_pct: 15.0,
+        }
+    }
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut cfg = CliArgs::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--iters" | "-n" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--iters requires a positive integer".to_string())?;
+                cfg.iters = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iters value: {val}"))?
+                    .max(5);
+            }
+            "--filter" | "-f" => {
+                cfg.filter = Some(
+                    args.next()
+                        .ok_or_else(|| "--filter requires a substring".to_string())?,
+                );
+            }
+            "--save" => {
+                cfg.save = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--save requires a file path".to_string())?,
+                ));
+            }
+            "--check" => {
+                cfg.check =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        "--check requires a baseline JSON path".to_string()
+                    })?));
+            }
+            "--max-regression" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--max-regression requires a percentage".to_string())?;
+                cfg.max_regression_pct = val
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --max-regression value: {val}"))?;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "iskra-bench — headless pipeline benchmark & regression gate\n\n\
+                     Options:\n\
+                       --iters, -n <N>           Timed iterations per benchmark (default: 120)\n\
+                       --filter, -f <SUBSTR>     Only run benchmarks whose name contains SUBSTR\n\
+                       --save <FILE.json>        Write results as a JSON baseline\n\
+                       --check <BASELINE.json>   Fail if any p50 regresses beyond --max-regression\n\
+                       --max-regression <PCT>    Allowed p50 slowdown percentage (default: 15.0)"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(cfg)
+}
+
+fn summarize(name: &str, mut samples_us: Vec<f64>, note: String) -> BenchResult {
+    samples_us.sort_by(f64::total_cmp);
+    let n = samples_us.len().max(1);
+    let mean_us = samples_us.iter().sum::<f64>() / n as f64;
+    let pct = |p: f64| -> f64 {
+        let idx = (((n - 1) as f64) * p).round() as usize;
+        samples_us[idx.min(n - 1)]
+    };
+    BenchResult {
+        name: name.to_string(),
+        iters: n,
+        mean_us,
+        p50_us: pct(0.50),
+        p95_us: pct(0.95),
+        p99_us: pct(0.99),
+        note,
+    }
+}
+
+fn measure<F>(name: &str, warmup: usize, iters: usize, note: String, mut f: F) -> BenchResult
+where
+    F: FnMut(usize),
+{
+    for i in 0..warmup {
+        f(i);
+    }
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let t0 = Instant::now();
+        f(warmup + i);
+        samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    summarize(name, samples, note)
+}
+
+/// Build a realistic ~24 KB `220x68` Neovim Telescope picker frame with truecolor SGR,
+/// box-drawing borders (`─`, `│`, `╭`, `╮`), left file list, and right syntax-highlighted
+/// Rust/Nix preview containing programming ligatures (`->`, `::`, `//`, `==`, `!=`).
+fn build_telescope_ansi(step: usize) -> Vec<u8> {
+    let mut out = String::with_capacity(32 * 1024);
+    out.push_str("\x1b[?2026h\x1b[H");
+
+    // Top border row
+    out.push_str("\x1b[38;2;126;156;216m\x1b[48;2;31;31;40m╭");
+    for _ in 0..98 {
+        out.push('─');
+    }
+    out.push_str("╮ ╭");
+    for _ in 0..117 {
+        out.push('─');
+    }
+    out.push_str("╮\x1b[K\r\n");
+
+    let code_lines = [
+        "use std::collections::{HashMap, HashSet}; // zero-copy cache",
+        "fn shape_row(&mut self, cells: &[Cell]) -> Result<usize, io::Error> {",
+        "    if left != right && cur >= limit || count == 0 {",
+        "        self.row_cache.insert(hash, CachedRow { last_used: tick });",
+        "    }",
+        "    let ratio = (avail_w / cell_w).floor().max(1.0) as u16;",
+        "    // sha256-0123456789abcdef0123456789abcdef0123456789abcdef=",
+        "    self.client.send(&ClientMsg::FrameAck { seq })?;",
+    ];
+
+    for r in 1..(ROWS as usize - 4) {
+        let file_idx = r + step;
+        let selected = r == 10;
+        if selected {
+            out.push_str("\x1b[48;2;45;79;103m\x1b[38;2;230;195;132m│ > ");
+        } else {
+            out.push_str("\x1b[48;2;31;31;40m\x1b[38;2;220;215;186m│   ");
+        }
+        let path = format!("crates/iskra-gui/src/module_{file_idx:04}.rs");
+        out.push_str(&path);
+        for _ in path.len()..95 {
+            out.push(' ');
+        }
+        out.push_str("\x1b[48;2;31;31;40m\x1b[38;2;126;156;216m│ │ ");
+
+        let src = code_lines[(r + step / 4) % code_lines.len()];
+        out.push_str(&format!(
+            "\x1b[38;2;114;113;105m{:>3} \x1b[38;2;152;187;108m{src}",
+            r
+        ));
+        let used = 4 + src.len();
+        for _ in used..116 {
+            out.push(' ');
+        }
+        out.push_str("\x1b[38;2;126;156;216m│\x1b[K\r\n");
+    }
+
+    // Bottom border & prompt line
+    out.push_str("\x1b[38;2;126;156;216m╰");
+    for _ in 0..98 {
+        out.push('─');
+    }
+    out.push_str("╯ ╰");
+    for _ in 0..117 {
+        out.push('─');
+    }
+    out.push_str("╯\x1b[K\r\n");
+    out.push_str(&format!(
+        "\x1b[38;2;230;195;132m  Find Files ({}/2400) > iskra\x1b[K\x1b[?2026l",
+        step + 1
+    ));
+    out.into_bytes()
+}
+
+/// Build a 3-row sparse diff (typical Telescope highlight move without scrolling).
+fn build_sparse_ansi(step: usize) -> Vec<u8> {
+    let row = 5 + (step % 40);
+    format!(
+        "\x1b[?2026h\x1b[{};3H\x1b[48;2;31;31;40m\x1b[38;2;220;215;186m  file_{:04}.rs   \
+         \x1b[{};3H\x1b[48;2;45;79;103m\x1b[38;2;230;195;132m> file_{:04}.rs   \
+         \x1b[66;3H\x1b[48;2;31;31;40mCount: {:04}\x1b[?2026l",
+        row,
+        step,
+        row + 1,
+        step + 1,
+        step + 1
+    )
+    .into_bytes()
+}
+
+/// Build a frame with 20 rows containing OSC 8 hyperlinks.
+fn build_osc8_ansi(step: usize) -> Vec<u8> {
+    let mut out = String::with_capacity(8 * 1024);
+    out.push_str("\x1b[H");
+    for r in 0..20 {
+        out.push_str(&format!(
+            "  [{r:02}] \x1b]8;;https://github.com/example/iskra/issues/{}\x07\
+             \x1b[38;2;126;156;216missue #{}\x1b]8;;\x07  build log line {}\x1b[K\r\n",
+            step + r,
+            step + r,
+            step + r
+        ));
+    }
+    out.into_bytes()
+}
+
+fn bench_vt_write(iters: usize) -> BenchResult {
+    let payloads: Vec<Vec<u8>> = (0..8).map(build_telescope_ansi).collect();
+    let avg_kb =
+        payloads.iter().map(Vec::len).sum::<usize>() as f64 / payloads.len() as f64 / 1024.0;
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    measure(
+        "vt_write_telescope_full",
+        10,
+        iters,
+        format!("{avg_kb:.1}KB ANSI"),
+        |i| {
+            term.vt_write(&payloads[i % payloads.len()]);
+        },
+    )
+}
+
+fn bench_vt_snapshot_full(iters: usize) -> BenchResult {
+    let payloads: Vec<Vec<u8>> = (0..8).map(build_telescope_ansi).collect();
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    let mut dirty_rows = 0usize;
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..(10 + iters) {
+        term.vt_write(&payloads[i % payloads.len()]);
+        let t0 = Instant::now();
+        let snap = term.snapshot_dirty(false).expect("dirty frame");
+        let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if i >= 10 {
+            samples.push(elapsed);
+            dirty_rows = snap.dirty_rows.len();
+        }
+        black_box(snap);
+    }
+    summarize(
+        "vt_snapshot_dirty_full",
+        samples,
+        format!("{dirty_rows}/{ROWS} rows"),
+    )
+}
+
+fn bench_vt_snapshot_sparse(iters: usize) -> BenchResult {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    term.vt_write(&build_telescope_ansi(0));
+    let _ = term.snapshot_dirty(true);
+    let mut dirty_rows = 0usize;
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..(10 + iters) {
+        let bytes = build_sparse_ansi(i);
+        term.vt_write(&bytes);
+        let t0 = Instant::now();
+        let snap = term.snapshot_dirty(false).expect("dirty frame");
+        let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if i >= 10 {
+            samples.push(elapsed);
+            dirty_rows = snap.dirty_rows.len();
+        }
+        black_box(snap);
+    }
+    summarize(
+        "vt_snapshot_dirty_sparse",
+        samples,
+        format!("{dirty_rows}/{ROWS} rows"),
+    )
+}
+
+fn bench_vt_snapshot_osc8(iters: usize) -> BenchResult {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..(10 + iters) {
+        let bytes = build_osc8_ansi(i);
+        term.vt_write(&bytes);
+        let t0 = Instant::now();
+        let snap = term.snapshot_dirty(false).expect("dirty frame");
+        let uri = term.hyperlink_at_viewport(10, 5);
+        let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if i >= 10 {
+            samples.push(elapsed);
+        }
+        black_box((snap, uri));
+    }
+    summarize(
+        "vt_snapshot_osc8_hyperlinks",
+        samples,
+        "20 link rows + lookup".to_string(),
+    )
+}
+
+fn bench_ipc_wire(iters: usize) -> (BenchResult, BenchResult) {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    term.vt_write(&build_telescope_ansi(0));
+    let dirty = term.snapshot_dirty(true).expect("full frame");
+    let mut wire_bytes = Vec::with_capacity(64 * 1024);
+
+    let enc = measure(
+        "ipc_wire_encode_telescope",
+        10,
+        iters,
+        String::new(),
+        |_| {
+            wire_bytes.clear();
+            let upd = dirty_frame_to_wire(PaneId(1), dirty.clone(), 0b00011, true, None);
+            encode_frame(&ServerMsg::FrameUpdate(upd), &mut wire_bytes).expect("encode");
+            black_box(wire_bytes.len());
+        },
+    );
+    let wire_len = wire_bytes.len();
+    let enc = BenchResult {
+        note: format!("{:.1}KB wire", wire_len as f64 / 1024.0),
+        ..enc
+    };
+
+    let mut frame = Frame::blank(COLS, ROWS, dirty.default_fg, dirty.default_bg);
+    let mut reader = FrameReader::new();
+    let dec = measure(
+        "ipc_wire_decode_apply",
+        10,
+        iters,
+        format!("{:.1}KB wire", wire_len as f64 / 1024.0),
+        |_| {
+            let mut slice = wire_bytes.as_slice();
+            reader.read_available(&mut slice).expect("read");
+            let Some(ServerMsg::FrameUpdate(upd)) =
+                reader.next_message::<ServerMsg>().expect("dec")
+            else {
+                panic!("expected FrameUpdate");
+            };
+            let d = wire_update_to_dirty_frame(upd);
+            frame.apply_dirty_rows(d);
+            black_box(frame.cells.len());
+        },
+    );
+
+    (enc, dec)
+}
+
+fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
+    if FontSystem::new().db().is_empty() {
+        eprintln!(
+            "[iskra-bench] skipping text_shape_* benchmarks (no system fonts available in this environment)"
+        );
+        return Vec::new();
+    }
+
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    let frames: Vec<Frame> = (0..6)
+        .map(|step| {
+            term.vt_write(&build_telescope_ansi(step));
+            term.snapshot_frame()
+        })
+        .collect();
+
+    let mut engine = TextEngine::new(12.0, 1.0);
+    let m = engine.metrics();
+    let mut glyphs = Vec::with_capacity(16_384);
+
+    let shape_all = |eng: &mut TextEngine, f: &Frame, out: &mut Vec<_>| {
+        out.clear();
+        let cols = f.cols as usize;
+        for r in 0..f.rows as usize {
+            let row = &f.cells[r * cols..(r + 1) * cols];
+            eng.shape_row_cached(1, r, row, 0.0, r as f32 * m.height, out);
+        }
+    };
+
+    // Prime caches once.
+    shape_all(&mut engine, &frames[0], &mut glyphs);
+    let _ = engine.take_stats();
+
+    // 1. All 68 rows hit row_cache.
+    let hit = measure(
+        "text_shape_row_cache_hit",
+        10,
+        iters,
+        format!("{ROWS}/{ROWS} cached"),
+        |_| {
+            shape_all(&mut engine, &frames[0], &mut glyphs);
+            black_box(glyphs.len());
+        },
+    );
+    let _ = engine.take_stats();
+
+    // 2. Vertical half-page scroll (Ctrl+d): rows shift up by 34, testing content-addressed row reuse.
+    let mut shifted = frames[0].clone();
+    let cols = shifted.cols as usize;
+    let half = (ROWS as usize / 2) * cols;
+    shifted.cells.rotate_left(half);
+    let scroll = measure(
+        "text_shape_vertical_scroll",
+        10,
+        iters,
+        "content-addressed Ctrl+d".to_string(),
+        |i| {
+            let f = if i.is_multiple_of(2) {
+                &frames[0]
+            } else {
+                &shifted
+            };
+            shape_all(&mut engine, f, &mut glyphs);
+            black_box(glyphs.len());
+        },
+    );
+    let _ = engine.take_stats();
+
+    // 3. Telescope split-scroll: left filename column changes every iteration (row_cache misses),
+    //    while right preview column reuses ascii_cache + char_cache + ligature run_cache.
+    //    Build unique left-column frames so row_cache genuinely misses every single iteration!
+    let split_iters = iters.min(60);
+    let split_frames: Vec<Frame> = (0..(10 + split_iters))
+        .map(|step| {
+            term.vt_write(&build_telescope_ansi(step));
+            term.snapshot_frame()
+        })
+        .collect();
+    let _ = engine.take_stats();
+    let mut last_hb = 0u32;
+    let mut last_fast = 0u32;
+    let mut samples = Vec::with_capacity(split_iters);
+    for (idx, f) in split_frames.iter().enumerate() {
+        let t0 = Instant::now();
+        shape_all(&mut engine, f, &mut glyphs);
+        let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        let st = engine.take_stats();
+        if idx >= 10 {
+            samples.push(elapsed);
+            last_hb = st.harfbuzz_runs;
+            last_fast = st.ascii_fast_runs;
+        }
+        black_box(glyphs.len());
+    }
+    let split = summarize(
+        "text_shape_telescope_split_scroll",
+        samples,
+        format!("fast={last_fast} hb={last_hb}"),
+    );
+
+    vec![hit, scroll, split]
+}
+
+fn bench_server_e2e(iters: usize) -> BenchResult {
+    let runs = (iters / 12).clamp(5, 15);
+    let sock = std::env::temp_dir().join(format!("iskra-bench-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_shutdown = shutdown.clone();
+    let srv_sock = sock.clone();
+    let srv = std::thread::spawn(move || {
+        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
+    });
+
+    // Wait for server socket.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "bench server socket timeout");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .expect("hello");
+    assert_eq!(
+        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome"),
+        Some(ServerMsg::Welcome {
+            protocol_version: PROTOCOL_VERSION
+        })
+    );
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Attach {
+            session: Some("bench".to_string()),
+            cols: COLS,
+            rows: ROWS,
+            cell_width_px: CELL_W_PX,
+            cell_height_px: CELL_H_PX,
+        },
+    )
+    .expect("attach");
+    let pane = match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("attached") {
+        Some(ServerMsg::Attached { pane, .. }) => pane,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    // Drain initial LayoutUpdate + full FrameUpdate and ack it.
+    let _ = read_frame_blocking::<_, ServerMsg>(&mut stream).expect("layout");
+    if let Some(ServerMsg::FrameUpdate(upd)) =
+        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("init frame")
+        && upd.seq != 0
+    {
+        write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq: upd.seq }).expect("ack");
+    }
+
+    let mut samples = Vec::with_capacity(runs);
+    let mut total_frames = 0usize;
+    for run in 0..(2 + runs) {
+        let marker = format!("BENCH_DONE_{run}");
+        // Split the marker in printf args so shell echo never triggers a false match before execution.
+        let cmd = format!(
+            "i=0; while [ $i -lt 15 ]; do \
+               printf '\\033[?2026h\\033[H'; \
+               j=0; while [ $j -lt 55 ]; do \
+                 printf 'row %02d burst %02d -> foo::bar == baz // sha256-abcdef0123456789\\033[K\\n' \"$j\" \"$i\"; \
+                 j=$((j+1)); \
+               done; \
+               printf '\\033[?2026l'; \
+               i=$((i+1)); \
+             done; printf 'BENCH_%s_%s\\n' DONE {run}\n"
+        );
+        let t0 = Instant::now();
+        write_frame_blocking(&mut stream, &ClientMsg::SendText { pane, text: cmd }).expect("send");
+        let mut frame_buf = Frame::blank(
+            COLS,
+            ROWS,
+            iskra_vt::Rgb::new(220, 215, 186),
+            iskra_vt::Rgb::new(31, 31, 40),
+        );
+        let mut run_frames = 0usize;
+        loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read msg") {
+                Some(ServerMsg::FrameUpdate(upd)) => {
+                    let seq = upd.seq;
+                    let dirty = wire_update_to_dirty_frame(upd);
+                    frame_buf.apply_dirty_rows(dirty);
+                    run_frames += 1;
+                    if seq != 0 {
+                        write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq })
+                            .expect("ack");
+                    }
+                    // Check if sentinel appeared in the viewport.
+                    let found = (0..ROWS as usize).any(|r| {
+                        let start = r * COLS as usize;
+                        let line: String = frame_buf.cells[start..start + COLS as usize]
+                            .iter()
+                            .map(|c| c.text.as_str())
+                            .collect();
+                        line.contains(&marker)
+                    });
+                    if found {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("server closed prematurely"),
+            }
+        }
+        let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if run >= 2 {
+            samples.push(elapsed);
+            total_frames += run_frames;
+        }
+    }
+
+    drop(stream);
+    shutdown.store(true, Ordering::Relaxed);
+    srv.join().expect("server join");
+
+    summarize(
+        "server_e2e_frame_ack_burst",
+        samples,
+        format!("15 bursts (~{} frames/run)", total_frames / runs.max(1)),
+    )
+}
+
+fn serialize_json(results: &[BenchResult]) -> String {
+    let mut out = String::from("{\n  \"benchmarks\": [\n");
+    for (idx, r) in results.iter().enumerate() {
+        let comma = if idx + 1 < results.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"name\": \"{}\", \"iters\": {}, \"mean_us\": {:.3}, \"p50_us\": {:.3}, \"p95_us\": {:.3}, \"p99_us\": {:.3}}}{comma}\n",
+            escape_json(&r.name),
+            r.iters,
+            r.mean_us,
+            r.p50_us,
+            r.p95_us,
+            r.p99_us,
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Minimal zero-dependency parser for baseline JSON files produced by `serialize_json`.
+fn parse_baseline_json(input: &str) -> Result<BTreeMap<String, f64>, String> {
+    let mut map = BTreeMap::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.contains("\"name\"") {
+            continue;
+        }
+        let name = extract_json_str(trimmed, "name")
+            .ok_or_else(|| format!("missing name in line: {trimmed}"))?;
+        let p50 = extract_json_f64(trimmed, "p50_us")
+            .ok_or_else(|| format!("missing p50_us in line: {trimmed}"))?;
+        map.insert(name, p50);
+    }
+    if map.is_empty() {
+        return Err("baseline JSON contained no benchmark entries".to_string());
+    }
+    Ok(map)
+}
+
+fn extract_json_str(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":");
+    let pos = line.find(&pat)? + pat.len();
+    let rest = line[pos..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\":");
+    let pos = line.find(&pat)? + pat.len();
+    let rest = line[pos..].trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
+}
+
+fn check_regressions(
+    results: &[BenchResult],
+    baseline: &BTreeMap<String, f64>,
+    max_regression_pct: f64,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for r in results {
+        let Some(&base_p50) = baseline.get(&r.name) else {
+            continue;
+        };
+        if base_p50 <= 0.0 {
+            continue;
+        }
+        let delta_pct = ((r.p50_us - base_p50) / base_p50) * 100.0;
+        if delta_pct > max_regression_pct {
+            failures.push(format!(
+                "{}: p50 regressed +{delta_pct:.1}% ({:.1}us -> {:.1}us, limit +{max_regression_pct:.1}%)",
+                r.name, base_p50, r.p50_us
+            ));
+        }
+    }
+    failures
+}
+
+fn main() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("iskra-bench: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let want = |name: &str| cfg.filter.as_deref().is_none_or(|sub| name.contains(sub));
+
+    let mut results = Vec::new();
+    if want("vt_write_telescope_full") {
+        results.push(bench_vt_write(cfg.iters));
+    }
+    if want("vt_snapshot_dirty_full") {
+        results.push(bench_vt_snapshot_full(cfg.iters));
+    }
+    if want("vt_snapshot_dirty_sparse") {
+        results.push(bench_vt_snapshot_sparse(cfg.iters));
+    }
+    if want("vt_snapshot_osc8_hyperlinks") {
+        results.push(bench_vt_snapshot_osc8(cfg.iters));
+    }
+    if want("ipc_wire_encode_telescope") || want("ipc_wire_decode_apply") {
+        let (enc, dec) = bench_ipc_wire(cfg.iters);
+        if want("ipc_wire_encode_telescope") {
+            results.push(enc);
+        }
+        if want("ipc_wire_decode_apply") {
+            results.push(dec);
+        }
+    }
+    if want("text_shape_") {
+        for r in bench_text_shaping(cfg.iters) {
+            if want(&r.name) {
+                results.push(r);
+            }
+        }
+    }
+    if want("server_e2e_frame_ack_burst") {
+        results.push(bench_server_e2e(cfg.iters));
+    }
+
+    println!(
+        "{:<35} {:>6} {:>10} {:>10} {:>10} {:>10}  notes",
+        "benchmark", "iters", "mean(us)", "p50(us)", "p95(us)", "p99(us)"
+    );
+    println!("{}", "-".repeat(106));
+    for r in &results {
+        println!(
+            "{:<35} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>10.1}  {}",
+            r.name, r.iters, r.mean_us, r.p50_us, r.p95_us, r.p99_us, r.note
+        );
+    }
+
+    if let Some(ref path) = cfg.save {
+        let json = serialize_json(&results);
+        if let Err(e) = fs::write(path, json) {
+            eprintln!("iskra-bench: failed to write {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+        println!("\nSaved baseline to {}", path.display());
+    }
+
+    if let Some(ref base_path) = cfg.check {
+        let raw = match fs::read_to_string(base_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "iskra-bench: failed to read baseline {}: {e}",
+                    base_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let baseline = match parse_baseline_json(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("iskra-bench: invalid baseline {}: {e}", base_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "\nComparison vs {} (limit +{:.1}%):",
+            base_path.display(),
+            cfg.max_regression_pct
+        );
+        for r in &results {
+            if let Some(&base_p50) = baseline.get(&r.name)
+                && base_p50 > 0.0
+            {
+                let delta_pct = ((r.p50_us - base_p50) / base_p50) * 100.0;
+                println!(
+                    "  {:<35} {:>8.1}us -> {:>8.1}us ({:+.1}%)",
+                    r.name, base_p50, r.p50_us, delta_pct
+                );
+            }
+        }
+        let failures = check_regressions(&results, &baseline, cfg.max_regression_pct);
+        if !failures.is_empty() {
+            eprintln!("\nPERFORMANCE REGRESSION DETECTED:");
+            for f in failures {
+                eprintln!("  - {f}");
+            }
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "All benchmarks within +{:.1}% regression budget.",
+            cfg.max_regression_pct
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_json_roundtrip_and_regression_gate() {
+        let sample = vec![
+            BenchResult {
+                name: "vt_snapshot_dirty_full".to_string(),
+                iters: 50,
+                mean_us: 1200.0,
+                p50_us: 1150.0,
+                p95_us: 1400.0,
+                p99_us: 1500.0,
+                note: "60/68 rows".to_string(),
+            },
+            BenchResult {
+                name: "ipc_wire_decode_apply".to_string(),
+                iters: 50,
+                mean_us: 600.0,
+                p50_us: 580.0,
+                p95_us: 700.0,
+                p99_us: 750.0,
+                note: "20KB wire".to_string(),
+            },
+        ];
+        let json = serialize_json(&sample);
+        let parsed = parse_baseline_json(&json).expect("parse json");
+        assert_eq!(parsed.get("vt_snapshot_dirty_full"), Some(&1150.0));
+        assert_eq!(parsed.get("ipc_wire_decode_apply"), Some(&580.0));
+
+        assert!(check_regressions(&sample, &parsed, 15.0).is_empty());
+
+        let mut slower = sample.clone();
+        slower[0].p50_us = 1400.0; // +21.7%
+        let fails = check_regressions(&slower, &parsed, 15.0);
+        assert_eq!(fails.len(), 1);
+        assert!(fails[0].contains("vt_snapshot_dirty_full"));
+    }
+
+    #[test]
+    fn summarize_computes_ordered_percentiles() {
+        let r = summarize("demo", vec![50.0, 10.0, 30.0, 20.0, 40.0], String::new());
+        assert!((r.mean_us - 30.0).abs() < 1e-6);
+        assert!((r.p50_us - 30.0).abs() < 1e-6);
+        assert!(r.p95_us >= r.p50_us);
+        assert!(r.p99_us >= r.p95_us);
+    }
+}

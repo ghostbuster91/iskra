@@ -46,6 +46,7 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 | **`iskra-server`** | Single-threaded `calloop` headless daemon owning all PTYs, `iskra_vt::Terminal` instances, session/layout state, and the Unix domain socket. Zero Wayland/GPU dependencies. |
 | **`iskra-gui`** | Thin, PTY-free Wayland (`SCTK` + `xkbcommon`) + `wgpu` (`Mailbox`, frame latency 2) + content-addressed row/run/ASCII cached `cosmic-text` client with minimal instanced GPU chrome ([ADR-0003](adr/0003-wayland-sctk-wgpu-cosmic-text.md)). Auto-spawns `iskra-server` if needed. |
 | **`iskra-cli`** | `iskra` binary (`attach`, `ls`, `kill-session`, `server`, and upcoming `ctl` verbs for `workmux` / `smart-splits.nvim`). |
+| **`iskra-bench`** | Deterministic headless benchmark & JSON regression-gate runner (`nix run .#bench -- [--save FILE] [--check BASELINE]`) covering VT parsing/snapshotting, RLE/postcard IPC, `TextEngine` caches, and end-to-end `FrameAck` server throughput. |
 
 ---
 
