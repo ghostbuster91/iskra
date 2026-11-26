@@ -112,10 +112,83 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn blank(cols: u16, rows: u16, default_fg: Rgb, default_bg: Rgb) -> Self {
+        let cell = Cell {
+            text: String::new(),
+            fg: default_fg,
+            bg: default_bg,
+            has_explicit_bg: false,
+            bold: false,
+            italic: false,
+            faint: false,
+            invisible: false,
+            strikethrough: false,
+            underline: UnderlineStyle::None,
+            width: CellWidth::Narrow,
+        };
+        Self {
+            cols,
+            rows,
+            default_fg,
+            default_bg,
+            cursor: None,
+            cells: vec![cell; cols as usize * rows as usize],
+        }
+    }
+
     pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
         let idx = row as usize * self.cols as usize + col as usize;
         self.cells.get(idx)
     }
+
+    pub fn apply_dirty_rows(&mut self, dirty: DirtyFrame) {
+        let resized = self.cols != dirty.cols || self.rows != dirty.rows;
+        self.cols = dirty.cols;
+        self.rows = dirty.rows;
+        self.default_fg = dirty.default_fg;
+        self.default_bg = dirty.default_bg;
+        self.cursor = dirty.cursor;
+
+        let total = self.cols as usize * self.rows as usize;
+        if resized || dirty.full || self.cells.len() != total {
+            let blank = Cell {
+                text: String::new(),
+                fg: self.default_fg,
+                bg: self.default_bg,
+                has_explicit_bg: false,
+                bold: false,
+                italic: false,
+                faint: false,
+                invisible: false,
+                strikethrough: false,
+                underline: UnderlineStyle::None,
+                width: CellWidth::Narrow,
+            };
+            self.cells.clear();
+            self.cells.resize(total, blank);
+        }
+
+        let cols = self.cols as usize;
+        for (row_idx, row_cells) in dirty.dirty_rows {
+            let r = row_idx as usize;
+            if r < self.rows as usize && row_cells.len() == cols {
+                let start = r * cols;
+                self.cells[start..start + cols].clone_from_slice(&row_cells);
+            }
+        }
+    }
+}
+
+/// Incremental viewport snapshot containing only dirty rows (or all rows when `full == true`).
+#[derive(Debug, Clone)]
+pub struct DirtyFrame {
+    pub cols: u16,
+    pub rows: u16,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor: Option<CursorState>,
+    pub full: bool,
+    pub dirty_rows: Vec<(u16, Vec<Cell>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +390,18 @@ pub enum Key {
     PrintScreen,
     ScrollLock,
     Pause,
+}
+
+impl Key {
+    /// Convert a raw `GhosttyKey` `i32` discriminant back into `Key` safely.
+    pub fn from_i32(v: i32) -> Self {
+        if (0..=(Self::Pause as i32)).contains(&v) {
+            // SAFETY: `Key` is `#[repr(i32)]` with contiguous discriminants `0..=Pause`.
+            unsafe { std::mem::transmute::<i32, Self>(v) }
+        } else {
+            Self::Unidentified
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -875,8 +960,26 @@ impl Terminal {
         }
     }
 
-    /// Snapshot the current viewport into a `Frame` and clear dirty flags.
+    /// Extract only dirty rows (or all rows when `force_full` or global dirty is `Full`),
+    /// clearing dirty flags afterward.
+    pub fn snapshot_dirty(&mut self, force_full: bool) -> Option<DirtyFrame> {
+        let dirty_state = self.update_render_state();
+        if !force_full && dirty_state == DirtyState::Clean {
+            return None;
+        }
+        let full = force_full || dirty_state == DirtyState::Full;
+        Some(self.extract_dirty_frame(full))
+    }
+
+    /// Snapshot the current viewport into a full `Frame` and clear dirty flags.
     pub fn snapshot_frame(&mut self) -> Frame {
+        let dirty = self.extract_dirty_frame(true);
+        let mut frame = Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg);
+        frame.apply_dirty_rows(dirty);
+        frame
+    }
+
+    fn extract_dirty_frame(&mut self, full: bool) -> DirtyFrame {
         unsafe {
             let mut cols: u16 = 0;
             let mut rows: u16 = 0;
@@ -954,7 +1057,7 @@ impl Terminal {
                 None
             };
 
-            let mut cells = Vec::with_capacity(cols as usize * rows as usize);
+            let mut dirty_rows: Vec<(u16, Vec<Cell>)> = Vec::new();
             ffi::ghostty_render_state_get(
                 self.render_state,
                 ffi::GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
@@ -963,154 +1066,171 @@ impl Terminal {
 
             let mut utf8_buf = [0u8; 64];
             let clean_bool = false;
+            let mut row_idx: u16 = 0;
             while ffi::ghostty_render_state_row_iterator_next(self.row_iter) {
-                ffi::ghostty_render_state_row_get(
-                    self.row_iter,
-                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-                    (&mut self.row_cells as *mut ffi::GhosttyRenderStateRowCells).cast(),
-                );
-
-                while ffi::ghostty_render_state_row_cells_next(self.row_cells) {
-                    let mut raw_cell: ffi::GhosttyCell = 0;
-                    ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-                        (&mut raw_cell as *mut ffi::GhosttyCell).cast(),
+                let mut row_dirty = full;
+                if !row_dirty {
+                    ffi::ghostty_render_state_row_get(
+                        self.row_iter,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                        (&mut row_dirty as *mut bool).cast(),
                     );
-
-                    let mut wide_raw: c_int = ffi::GHOSTTY_CELL_WIDE_NARROW;
-                    ffi::ghostty_cell_get(
-                        raw_cell,
-                        ffi::GHOSTTY_CELL_DATA_WIDE,
-                        (&mut wide_raw as *mut c_int).cast(),
-                    );
-                    let width = match wide_raw {
-                        ffi::GHOSTTY_CELL_WIDE_WIDE => CellWidth::Wide,
-                        ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => CellWidth::SpacerTail,
-                        ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD => CellWidth::SpacerHead,
-                        _ => CellWidth::Narrow,
-                    };
-
-                    let mut gbuf = ffi::GhosttyBuffer {
-                        ptr: utf8_buf.as_mut_ptr(),
-                        cap: utf8_buf.len(),
-                        len: 0,
-                    };
-                    let gres = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-                        (&mut gbuf as *mut ffi::GhosttyBuffer).cast(),
-                    );
-                    let text = if gres == ffi::GHOSTTY_SUCCESS && gbuf.len > 0 {
-                        String::from_utf8_lossy(&utf8_buf[..gbuf.len]).into_owned()
-                    } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && gbuf.len > 0 {
-                        let mut dyn_buf = vec![0u8; gbuf.len];
-                        let mut gbuf2 = ffi::GhosttyBuffer {
-                            ptr: dyn_buf.as_mut_ptr(),
-                            cap: dyn_buf.len(),
-                            len: 0,
-                        };
-                        if ffi::ghostty_render_state_row_cells_get(
-                            self.row_cells,
-                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-                            (&mut gbuf2 as *mut ffi::GhosttyBuffer).cast(),
-                        ) == ffi::GHOSTTY_SUCCESS
-                        {
-                            String::from_utf8_lossy(&dyn_buf[..gbuf2.len]).into_owned()
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-
-                    let mut fg_raw = ffi::GhosttyColorRgb::default();
-                    let fg_res = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-                        (&mut fg_raw as *mut ffi::GhosttyColorRgb).cast(),
-                    );
-                    let mut fg = if fg_res == ffi::GHOSTTY_SUCCESS {
-                        fg_raw.into()
-                    } else {
-                        default_fg
-                    };
-
-                    let mut bg_raw = ffi::GhosttyColorRgb::default();
-                    let bg_res = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-                        (&mut bg_raw as *mut ffi::GhosttyColorRgb).cast(),
-                    );
-                    let mut has_explicit_bg = bg_res == ffi::GHOSTTY_SUCCESS;
-                    let mut bg = if has_explicit_bg {
-                        bg_raw.into()
-                    } else {
-                        default_bg
-                    };
-
-                    let mut has_styling = false;
-                    ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
-                        (&mut has_styling as *mut bool).cast(),
-                    );
-
-                    let mut bold = false;
-                    let mut italic = false;
-                    let mut faint = false;
-                    let mut invisible = false;
-                    let mut strikethrough = false;
-                    let mut underline = UnderlineStyle::None;
-
-                    if has_styling {
-                        let mut style = ffi::GhosttyStyle::default();
-                        if ffi::ghostty_render_state_row_cells_get(
-                            self.row_cells,
-                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                            (&mut style as *mut ffi::GhosttyStyle).cast(),
-                        ) == ffi::GHOSTTY_SUCCESS
-                        {
-                            bold = style.bold;
-                            italic = style.italic;
-                            faint = style.faint;
-                            invisible = style.invisible;
-                            strikethrough = style.strikethrough;
-                            underline = match style.underline {
-                                ffi::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
-                                ffi::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
-                                ffi::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
-                                ffi::GHOSTTY_SGR_UNDERLINE_DOTTED => UnderlineStyle::Dotted,
-                                ffi::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
-                                _ => UnderlineStyle::None,
-                            };
-                            if style.inverse {
-                                std::mem::swap(&mut fg, &mut bg);
-                                has_explicit_bg = true;
-                            }
-                        }
-                    }
-
-                    cells.push(Cell {
-                        text,
-                        fg,
-                        bg,
-                        has_explicit_bg,
-                        bold,
-                        italic,
-                        faint,
-                        invisible,
-                        strikethrough,
-                        underline,
-                        width,
-                    });
                 }
 
-                ffi::ghostty_render_state_row_set(
-                    self.row_iter,
-                    ffi::GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
-                    (&clean_bool as *const bool).cast(),
-                );
+                if row_dirty {
+                    let mut row_cells_vec = Vec::with_capacity(cols as usize);
+                    ffi::ghostty_render_state_row_get(
+                        self.row_iter,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                        (&mut self.row_cells as *mut ffi::GhosttyRenderStateRowCells).cast(),
+                    );
+
+                    while ffi::ghostty_render_state_row_cells_next(self.row_cells) {
+                        let mut raw_cell: ffi::GhosttyCell = 0;
+                        ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                            (&mut raw_cell as *mut ffi::GhosttyCell).cast(),
+                        );
+
+                        let mut wide_raw: c_int = ffi::GHOSTTY_CELL_WIDE_NARROW;
+                        ffi::ghostty_cell_get(
+                            raw_cell,
+                            ffi::GHOSTTY_CELL_DATA_WIDE,
+                            (&mut wide_raw as *mut c_int).cast(),
+                        );
+                        let width = match wide_raw {
+                            ffi::GHOSTTY_CELL_WIDE_WIDE => CellWidth::Wide,
+                            ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => CellWidth::SpacerTail,
+                            ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD => CellWidth::SpacerHead,
+                            _ => CellWidth::Narrow,
+                        };
+
+                        let mut gbuf = ffi::GhosttyBuffer {
+                            ptr: utf8_buf.as_mut_ptr(),
+                            cap: utf8_buf.len(),
+                            len: 0,
+                        };
+                        let gres = ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                            (&mut gbuf as *mut ffi::GhosttyBuffer).cast(),
+                        );
+                        let text = if gres == ffi::GHOSTTY_SUCCESS && gbuf.len > 0 {
+                            String::from_utf8_lossy(&utf8_buf[..gbuf.len]).into_owned()
+                        } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && gbuf.len > 0 {
+                            let mut dyn_buf = vec![0u8; gbuf.len];
+                            let mut gbuf2 = ffi::GhosttyBuffer {
+                                ptr: dyn_buf.as_mut_ptr(),
+                                cap: dyn_buf.len(),
+                                len: 0,
+                            };
+                            if ffi::ghostty_render_state_row_cells_get(
+                                self.row_cells,
+                                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                                (&mut gbuf2 as *mut ffi::GhosttyBuffer).cast(),
+                            ) == ffi::GHOSTTY_SUCCESS
+                            {
+                                String::from_utf8_lossy(&dyn_buf[..gbuf2.len]).into_owned()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+
+                        let mut fg_raw = ffi::GhosttyColorRgb::default();
+                        let fg_res = ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                            (&mut fg_raw as *mut ffi::GhosttyColorRgb).cast(),
+                        );
+                        let mut fg = if fg_res == ffi::GHOSTTY_SUCCESS {
+                            fg_raw.into()
+                        } else {
+                            default_fg
+                        };
+
+                        let mut bg_raw = ffi::GhosttyColorRgb::default();
+                        let bg_res = ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                            (&mut bg_raw as *mut ffi::GhosttyColorRgb).cast(),
+                        );
+                        let mut has_explicit_bg = bg_res == ffi::GHOSTTY_SUCCESS;
+                        let mut bg = if has_explicit_bg {
+                            bg_raw.into()
+                        } else {
+                            default_bg
+                        };
+
+                        let mut has_styling = false;
+                        ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+                            (&mut has_styling as *mut bool).cast(),
+                        );
+
+                        let mut bold = false;
+                        let mut italic = false;
+                        let mut faint = false;
+                        let mut invisible = false;
+                        let mut strikethrough = false;
+                        let mut underline = UnderlineStyle::None;
+
+                        if has_styling {
+                            let mut style = ffi::GhosttyStyle::default();
+                            if ffi::ghostty_render_state_row_cells_get(
+                                self.row_cells,
+                                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                                (&mut style as *mut ffi::GhosttyStyle).cast(),
+                            ) == ffi::GHOSTTY_SUCCESS
+                            {
+                                bold = style.bold;
+                                italic = style.italic;
+                                faint = style.faint;
+                                invisible = style.invisible;
+                                strikethrough = style.strikethrough;
+                                underline = match style.underline {
+                                    ffi::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_DOTTED => UnderlineStyle::Dotted,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
+                                    _ => UnderlineStyle::None,
+                                };
+                                if style.inverse {
+                                    std::mem::swap(&mut fg, &mut bg);
+                                    has_explicit_bg = true;
+                                }
+                            }
+                        }
+
+                        row_cells_vec.push(Cell {
+                            text,
+                            fg,
+                            bg,
+                            has_explicit_bg,
+                            bold,
+                            italic,
+                            faint,
+                            invisible,
+                            strikethrough,
+                            underline,
+                            width,
+                        });
+                    }
+
+                    dirty_rows.push((row_idx, row_cells_vec));
+
+                    ffi::ghostty_render_state_row_set(
+                        self.row_iter,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                        (&clean_bool as *const bool).cast(),
+                    );
+                }
+
+                row_idx += 1;
             }
 
             let clean_dirty = ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE;
@@ -1120,13 +1240,14 @@ impl Terminal {
                 (&clean_dirty as *const c_int).cast(),
             );
 
-            Frame {
+            DirtyFrame {
                 cols,
                 rows,
                 default_fg,
                 default_bg,
                 cursor,
-                cells,
+                full,
+                dirty_rows,
             }
         }
     }

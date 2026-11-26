@@ -1,12 +1,14 @@
-//! Translation from Wayland/XKB keyboard events to `iskra-vt` `KeyInput`.
+//! Translation from Wayland/XKB keyboard events to `iskra-proto` `WireKeyEvent`.
 
-use iskra_vt::{Key, KeyAction, KeyInput, Mods};
+use iskra_proto::{WireKeyAction, WireKeyEvent};
+use iskra_vt::{Key, Mods};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAction {
     ToggleOverlay,
     PasteClipboard,
+    Detach,
     ScrollUp(isize),
     ScrollDown(isize),
 }
@@ -16,6 +18,7 @@ pub fn check_local_action(event: &KeyEvent, mods: &Modifiers) -> Option<LocalAct
         match evdev_to_ghostty_key(event.raw_code) {
             Key::KeyO => return Some(LocalAction::ToggleOverlay),
             Key::KeyV => return Some(LocalAction::PasteClipboard),
+            Key::KeyD => return Some(LocalAction::Detach),
             _ => {}
         }
     }
@@ -52,24 +55,26 @@ pub fn translate_mods(m: &Modifiers) -> Mods {
     out
 }
 
-/// Build a `KeyInput` suitable for `iskra_vt::Terminal::encode_key`.
-///
-/// Important detail for `libghostty-vt`:
-/// - `utf8` must NOT contain C0 control characters (`U+0000..=U+001F` or `U+007F`).
-/// - Printable UTF-8 produced by AltGr / dead keys (e.g. Polish `ą ć ę ł ń ó ś ź ż`)
-///   passes straight through in `utf8` while `mods` reflects Alt/Shift state.
-pub fn to_key_input<'a>(event: &'a KeyEvent, mods: &Modifiers, action: KeyAction) -> KeyInput<'a> {
+/// Build a structured `WireKeyEvent` sent over IPC so `iskra-server` runs
+/// `libghostty-vt`'s `KeyEncoder` directly against the focused pane's live Kitty flags.
+pub fn to_wire_key_event(
+    event: &KeyEvent,
+    mods: &Modifiers,
+    action: WireKeyAction,
+) -> WireKeyEvent {
     let key = evdev_to_ghostty_key(event.raw_code);
     let ghostty_mods = translate_mods(mods);
 
-    let utf8 = event.utf8.as_deref().filter(|s| is_valid_ghostty_utf8(s));
+    let utf8 = if mods.ctrl {
+        None
+    } else {
+        event
+            .utf8
+            .as_deref()
+            .filter(|s| is_valid_ghostty_utf8(s))
+            .map(ToOwned::to_owned)
+    };
 
-    // When Ctrl or Alt (left Alt) is held without AltGr producing a non-ASCII character,
-    // strip control text so libghostty-vt encodes from physical/unshifted key + mods.
-    let utf8 = if mods.ctrl { None } else { utf8 };
-
-    // If Shift (or AltGr) produced text, mark Shift as consumed so Kitty/legacy
-    // encoders don't double-apply Shift on printable characters.
     let mut consumed_mods = Mods::default();
     if utf8.is_some() && mods.shift && !mods.ctrl && !mods.alt {
         consumed_mods = consumed_mods.union(Mods::SHIFT);
@@ -77,11 +82,11 @@ pub fn to_key_input<'a>(event: &'a KeyEvent, mods: &Modifiers, action: KeyAction
 
     let unshifted_codepoint = keysym_to_unshifted_codepoint(event.keysym, key);
 
-    KeyInput {
+    WireKeyEvent {
         action,
-        key,
-        mods: ghostty_mods,
-        consumed_mods,
+        key: key as i32,
+        mods: ghostty_mods.0,
+        consumed_mods: consumed_mods.0,
         composing: false,
         utf8,
         unshifted_codepoint,
@@ -153,8 +158,6 @@ fn keysym_to_unshifted_codepoint(keysym: Keysym, key: Key) -> u32 {
     }
 }
 
-/// Map Linux evdev keycodes (as delivered in Wayland `wl_keyboard::key`, before +8 XKB offset)
-/// to W3C / `GhosttyKey` physical key codes.
 pub fn evdev_to_ghostty_key(raw_code: u32) -> Key {
     match raw_code {
         1 => Key::Escape,

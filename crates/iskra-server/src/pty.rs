@@ -1,4 +1,4 @@
-//! Linux pseudo-terminal (PTY) lifecycle management.
+//! Linux pseudo-terminal (PTY) lifecycle management owned by `iskra-server`.
 
 use std::ffi::CString;
 use std::io;
@@ -13,6 +13,18 @@ pub struct Pty {
 
 impl Pty {
     pub fn spawn(cols: u16, rows: u16, pixel_w: u16, pixel_h: u16) -> io::Result<Self> {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        Self::spawn_program(cols, rows, pixel_w, pixel_h, &shell, &[])
+    }
+
+    pub fn spawn_program(
+        cols: u16,
+        rows: u16,
+        pixel_w: u16,
+        pixel_h: u16,
+        program: &str,
+        args: &[&str],
+    ) -> io::Result<Self> {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
         let ws = libc::winsize {
@@ -35,9 +47,17 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let shell_c =
-            CString::new(shell.as_str()).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
+        let prog_c =
+            CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").expect("valid cstr"));
+        let mut argv_c: Vec<CString> = Vec::with_capacity(1 + args.len());
+        argv_c.push(prog_c.clone());
+        for a in args {
+            if let Ok(c) = CString::new(*a) {
+                argv_c.push(c);
+            }
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(ptr::null());
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -49,7 +69,6 @@ impl Pty {
         }
 
         if pid == 0 {
-            // Child process
             unsafe {
                 libc::close(master_fd);
                 libc::setsid();
@@ -61,7 +80,6 @@ impl Pty {
                     libc::close(slave_fd);
                 }
 
-                // Reset default signals inherited from parent.
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 libc::signal(libc::SIGTSTP, libc::SIG_DFL);
@@ -78,18 +96,15 @@ impl Pty {
                 set_env("COLORTERM", "truecolor");
                 set_env("TERM_PROGRAM", "iskra");
                 set_env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-                // Avoid auto-attaching tmux inside the Slice 0 spike unless the user wants to.
                 if let Ok(kc) = CString::new("ZSH_TMUX_AUTOSTART") {
                     libc::unsetenv(kc.as_ptr());
                 }
 
-                let argv = [shell_c.as_ptr(), ptr::null()];
-                libc::execvp(shell_c.as_ptr(), argv.as_ptr());
+                libc::execvp(prog_c.as_ptr(), argv_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
 
-        // Parent process
         unsafe {
             libc::close(slave_fd);
             let flags = libc::fcntl(master_fd, libc::F_GETFL);
@@ -148,7 +163,6 @@ impl Pty {
                 match err.kind() {
                     io::ErrorKind::WouldBlock => return Ok(Some(total)),
                     io::ErrorKind::Interrupted => continue,
-                    // Linux returns EIO on PTY master once the slave side closes.
                     _ if err.raw_os_error() == Some(libc::EIO) => {
                         return Ok(if total > 0 { Some(total) } else { None });
                     }

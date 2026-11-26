@@ -360,6 +360,7 @@ impl GpuRenderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         frame: &Frame,
@@ -368,6 +369,7 @@ impl GpuRenderer {
         focused: bool,
         show_overlay: bool,
         kitty_flags: u8,
+        session_name: &str,
     ) {
         self.instances.clear();
         self.glyphs.clear();
@@ -533,8 +535,9 @@ impl GpuRenderer {
             let title_fg = Rgb::new(0x7e, 0x9c, 0xd8).to_f32_rgba(1.0);
             let body_fg = Rgb::new(0xdc, 0xd7, 0xba).to_f32_rgba(1.0);
             let muted_fg = Rgb::new(0x93, 0x8a, 0xa9).to_f32_rgba(1.0);
+            let title_text = format!("iskra — session `{session_name}` (iskra-server)");
             text.shape_label(
-                "iskra — Slice 0 Native GPU Overlay",
+                &title_text,
                 (card_x + 20.0, card_y + m.height * 0.7),
                 true,
                 title_fg,
@@ -552,14 +555,14 @@ impl GpuRenderer {
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Ligatures: -> => != === |> ::   Polish: ą ć ę ł ń ó ś ź ż",
+                "Ctrl+Shift+D detach  |  Ctrl+Shift+V paste  |  Ctrl+Shift+O overlay",
                 (card_x + 20.0, card_y + m.height * 3.4),
                 false,
                 body_fg,
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Press Ctrl+Shift+O to dismiss",
+                "Single-parse IPC active — closing GUI keeps session alive",
                 (card_x + 20.0, card_y + m.height * 4.7),
                 false,
                 muted_fg,

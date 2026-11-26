@@ -1,0 +1,173 @@
+//! Length-prefixed binary framing (`u32 LE` length + `postcard` payload) for non-blocking sockets.
+
+use std::io::{self, Read, Write};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Maximum single wire message size (32 MiB — generous for large viewports / future image chunks).
+pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
+
+pub fn encode_frame<T: Serialize>(msg: &T, out: &mut Vec<u8>) -> io::Result<()> {
+    let payload = postcard::to_stdvec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame exceeds MAX_FRAME_LEN",
+        ));
+    }
+    let len = payload.len() as u32;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(())
+}
+
+/// Blocking read of one framed message (handy for short-lived CLI requests and tests).
+pub fn read_frame_blocking<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incoming frame exceeds MAX_FRAME_LEN",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    let msg = postcard::from_bytes(&payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Some(msg))
+}
+
+/// Blocking write of one framed message.
+pub fn write_frame_blocking<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
+    let mut buf = Vec::new();
+    encode_frame(msg, &mut buf)?;
+    writer.write_all(&buf)?;
+    writer.flush()
+}
+
+/// Incremental non-blocking frame reader backed by a reusable byte buffer.
+#[derive(Default)]
+pub struct FrameReader {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+            offset: 0,
+        }
+    }
+
+    /// Read all currently available bytes from a non-blocking stream.
+    /// Returns `Ok(true)` if the peer closed the connection (EOF).
+    pub fn read_available<R: Read>(&mut self, reader: &mut R) -> io::Result<bool> {
+        let mut tmp = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut tmp) {
+                Ok(0) => return Ok(true),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Pop the next complete decoded message, if enough bytes have arrived.
+    pub fn next_message<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        let avail = self.buf.len() - self.offset;
+        if avail < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([
+            self.buf[self.offset],
+            self.buf[self.offset + 1],
+            self.buf[self.offset + 2],
+            self.buf[self.offset + 3],
+        ]) as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incoming frame exceeds MAX_FRAME_LEN",
+            ));
+        }
+        if avail < 4 + len {
+            return Ok(None);
+        }
+
+        let start = self.offset + 4;
+        let end = start + len;
+        let msg = postcard::from_bytes(&self.buf[start..end])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.offset = end;
+
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        } else if self.offset > 64 * 1024 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        Ok(Some(msg))
+    }
+}
+
+/// Incremental non-blocking frame writer.
+#[derive(Default)]
+pub struct FrameWriter {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl FrameWriter {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+            offset: 0,
+        }
+    }
+
+    pub fn enqueue<T: Serialize>(&mut self, msg: &T) -> io::Result<()> {
+        encode_frame(msg, &mut self.buf)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.offset >= self.buf.len()
+    }
+
+    /// Flush as many queued bytes as possible without blocking.
+    pub fn flush_nonblocking<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        while self.offset < self.buf.len() {
+            match writer.write(&self.buf[self.offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "socket closed during write",
+                    ));
+                }
+                Ok(n) => self.offset += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        } else if self.offset > 64 * 1024 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        Ok(())
+    }
+}

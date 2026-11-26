@@ -1,0 +1,19 @@
+# Architecture Decision Records
+
+Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs are recorded here so every exploration branch (including parallel `maker` nodes) shares the same baseline context.
+
+## Index
+
+| ADR | Title | Status |
+| :--- | :--- | :--- |
+| [0001](0001-single-parse-client-server.md) | Single-Parse Client–Server Architecture over Structured Binary IPC | Accepted |
+| [0002](0002-rust-and-libghostty-vt-c-abi.md) | Rust Workspace Linking `libghostty-vt` via `pkg-config` | Accepted |
+| [0003](0003-wayland-sctk-wgpu-cosmic-text.md) | Native Wayland GUI Stack: SCTK, `wgpu`, `cosmic-text`, and Minimal GPU Chrome | Accepted |
+
+## Adding an ADR
+
+When a `maker` exploration branch converges on a durable architectural choice, add `NNNN-short-kebab-title.md` with:
+1. **Status & Date** (`Proposed`, `Accepted`, `Superseded by NNNN`)
+2. **Context** (constraints and problem statement)
+3. **Decision** (what we chose and key invariants)
+4. **Consequences** (benefits, tradeoffs, and guardrails not to regress)

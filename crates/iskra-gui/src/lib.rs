@@ -1,9 +1,9 @@
 //! Native Linux Wayland + GPU frontend (`iskra-gui`).
 //!
-//! Slice 0 spike: single-pane local PTY + `libghostty-vt` + SCTK/XKB + `wgpu` + `cosmic-text`.
+//! Connects to `iskra-server` over `iskra-proto` with zero local PTY ownership and zero dual parsing.
 
+pub mod client;
 pub mod keys;
-pub mod pty;
 pub mod renderer;
 pub mod text;
 

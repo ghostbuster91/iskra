@@ -1,14 +1,18 @@
-//! `iskra-gui` Slice 0 entrypoint: single-pane native Wayland + `wgpu` + `libghostty-vt` terminal.
+//! `iskra-gui` Slice 1 entrypoint: thin Wayland + `wgpu` client attached to `iskra-server`.
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use iskra_gui::keys::{LocalAction, check_local_action, to_key_input};
-use iskra_gui::pty::Pty;
+use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
+use iskra_gui::keys::{LocalAction, check_local_action, to_wire_key_event};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_gui::text::TextEngine;
-use iskra_vt::{DirtyState, KeyAction, Terminal};
+use iskra_proto::{
+    ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, default_socket_path,
+};
+use iskra_vt::{Frame, Theme};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
@@ -59,8 +63,12 @@ struct App {
 
     renderer: Option<GpuRenderer>,
     text: TextEngine,
-    terminal: Terminal,
-    pty: Pty,
+    client: ServerClient,
+    session_name: String,
+    attached_pane: Option<PaneId>,
+    frame: Frame,
+    kitty_flags: u8,
+    last_title: String,
 
     logical_width: u32,
     logical_height: u32,
@@ -71,7 +79,7 @@ struct App {
     modifiers: Modifiers,
     needs_redraw: bool,
     exit: bool,
-    read_buf: Vec<u8>,
+    incoming: Vec<ServerMsg>,
 }
 
 impl App {
@@ -87,7 +95,7 @@ impl App {
         (PADDING_LOGICAL * self.scale_factor.max(1) as f32).round()
     }
 
-    fn sync_grid_size(&mut self) {
+    fn grid_dimensions(&self) -> (u16, u16, u32, u32) {
         let (pw, ph) = self.physical_size();
         let pad = self.padding_px();
         let m = self.text.metrics();
@@ -95,30 +103,21 @@ impl App {
         let avail_h = (ph as f32 - pad * 2.0).max(m.height);
         let cols = (avail_w / m.width).floor().max(1.0) as u16;
         let rows = (avail_h / m.height).floor().max(1.0) as u16;
-
-        self.terminal
-            .resize(cols, rows, m.width.round() as u32, m.height.round() as u32);
-        self.pty.resize(
-            cols,
-            rows,
-            (cols as f32 * m.width) as u16,
-            (rows as f32 * m.height) as u16,
-        );
-        self.needs_redraw = true;
+        (cols, rows, m.width.round() as u32, m.height.round() as u32)
     }
 
-    fn flush_terminal_responses(&mut self) {
-        for resp in self.terminal.take_pty_writes() {
-            self.pty.queue_write(&resp);
-        }
-        if let Some(title) = self.terminal.take_title_if_changed() {
-            let display = if title.is_empty() {
-                "iskra".to_string()
-            } else {
-                format!("{title} — iskra")
-            };
-            self.window.set_title(display);
-        }
+    fn send_resize(&mut self) {
+        let Some(pane) = self.attached_pane else {
+            return;
+        };
+        let (cols, rows, cw, ch) = self.grid_dimensions();
+        let _ = self.client.send(&ClientMsg::Resize {
+            pane,
+            cols,
+            rows,
+            cell_width_px: cw,
+            cell_height_px: ch,
+        });
     }
 
     fn request_redraw(&mut self) {
@@ -126,67 +125,110 @@ impl App {
     }
 
     fn draw_if_needed(&mut self) {
-        if !self.configured {
-            return;
-        }
-        let dirty = self.terminal.update_render_state();
-        if dirty == DirtyState::Clean && !self.needs_redraw {
+        if !self.configured || !self.needs_redraw {
             return;
         }
         self.needs_redraw = false;
 
-        let frame = self.terminal.snapshot_frame();
         let pad = self.padding_px();
-        let kitty_flags = self.terminal.kitty_keyboard_flags();
-
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.render(
-                &frame,
+                &self.frame,
                 &mut self.text,
                 pad,
                 self.focused,
                 self.show_overlay,
-                kitty_flags,
+                self.kitty_flags,
+                &self.session_name,
             );
         }
     }
 
-    fn handle_key(&mut self, event: KeyEvent, action: KeyAction) {
-        if matches!(action, KeyAction::Press | KeyAction::Repeat)
+    fn handle_server_msg(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Welcome { .. } | ServerMsg::Ok | ServerMsg::Sessions(_) => {}
+            ServerMsg::Attached {
+                session_name, pane, ..
+            } => {
+                self.session_name = session_name;
+                self.attached_pane = Some(pane);
+                self.window
+                    .set_title(format!("iskra [{}]", self.session_name));
+                if self.configured {
+                    self.send_resize();
+                }
+            }
+            ServerMsg::FrameUpdate(upd) => {
+                self.kitty_flags = upd.kitty_flags;
+                if let Some(ref title) = upd.title
+                    && *title != self.last_title
+                {
+                    self.last_title = title.clone();
+                    self.window
+                        .set_title(format!("{title} — iskra [{}]", self.session_name));
+                }
+                let dirty = wire_update_to_dirty_frame(upd);
+                self.frame.apply_dirty_rows(dirty);
+                self.request_redraw();
+            }
+            ServerMsg::PaneExited { .. } => {
+                self.exit = true;
+            }
+            ServerMsg::Error { message } => {
+                eprintln!("iskra-server error: {message}");
+            }
+        }
+    }
+
+    fn handle_key(&mut self, event: KeyEvent, action: WireKeyAction) {
+        if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat)
             && let Some(local) = check_local_action(&event, &self.modifiers)
         {
             match local {
                 LocalAction::ToggleOverlay => {
-                    if action == KeyAction::Press {
+                    if action == WireKeyAction::Press {
                         self.show_overlay = !self.show_overlay;
                         self.request_redraw();
                     }
                 }
                 LocalAction::PasteClipboard => {
-                    if action == KeyAction::Press {
+                    if action == WireKeyAction::Press {
                         self.paste_from_clipboard();
                     }
                 }
+                LocalAction::Detach => {
+                    if action == WireKeyAction::Press {
+                        let _ = self.client.send(&ClientMsg::Detach);
+                        self.exit = true;
+                    }
+                }
                 LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
-                    self.terminal.scroll_delta(d);
-                    self.request_redraw();
+                    if let Some(pane) = self.attached_pane {
+                        let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
+                    }
                 }
             }
             return;
         }
 
-        if matches!(action, KeyAction::Press | KeyAction::Repeat) {
-            self.terminal.scroll_bottom();
+        let Some(pane) = self.attached_pane else {
+            return;
+        };
+        if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat) {
+            let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
         }
 
-        let input = to_key_input(&event, &self.modifiers, action);
-        let bytes = self.terminal.encode_key(&input);
-        if !bytes.is_empty() {
-            self.pty.queue_write(&bytes);
-        }
+        let wire_event = to_wire_key_event(&event, &self.modifiers, action);
+        let _ = self.client.send(&ClientMsg::KeyInput {
+            pane,
+            event: wire_event,
+        });
     }
 
     fn paste_from_clipboard(&mut self) {
+        let Some(pane) = self.attached_pane else {
+            return;
+        };
         let Some(dd) = &self.data_device else {
             return;
         };
@@ -207,8 +249,7 @@ impl App {
         if let Ok(mut pipe) = offer.receive(mime) {
             let mut buf = String::new();
             if pipe.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
-                let encoded = self.terminal.encode_paste(&buf);
-                self.pty.queue_write(&encoded);
+                let _ = self.client.send(&ClientMsg::Paste { pane, text: buf });
             }
         }
     }
@@ -231,7 +272,7 @@ impl CompositorHandler for App {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.resize(pw, ph);
             }
-            self.sync_grid_size();
+            self.send_resize();
             self.request_redraw();
         }
     }
@@ -284,6 +325,8 @@ impl OutputHandler for App {
 
 impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        // Closing the window detaches cleanly; the session stays alive in `iskra-server`.
+        let _ = self.client.send(&ClientMsg::Detach);
         self.exit = true;
     }
 
@@ -318,7 +361,8 @@ impl WindowHandler for App {
             renderer.resize(pw, ph);
         }
 
-        self.sync_grid_size();
+        self.send_resize();
+        self.request_redraw();
         self.draw_if_needed();
     }
 }
@@ -349,7 +393,7 @@ impl SeatHandler for App {
                 None,
                 self.loop_handle.clone(),
                 Box::new(move |state, _wl_kbd, event| {
-                    state.handle_key(event, KeyAction::Repeat);
+                    state.handle_key(event, WireKeyAction::Repeat);
                 }),
             )
         {
@@ -397,8 +441,11 @@ impl KeyboardHandler for App {
         _: &[Keysym],
     ) {
         self.focused = true;
-        if let Some(seq) = self.terminal.encode_focus(true) {
-            self.pty.queue_write(&seq);
+        if let Some(pane) = self.attached_pane {
+            let _ = self.client.send(&ClientMsg::Focus {
+                pane,
+                focused: true,
+            });
         }
         self.request_redraw();
     }
@@ -412,8 +459,11 @@ impl KeyboardHandler for App {
         _: u32,
     ) {
         self.focused = false;
-        if let Some(seq) = self.terminal.encode_focus(false) {
-            self.pty.queue_write(&seq);
+        if let Some(pane) = self.attached_pane {
+            let _ = self.client.send(&ClientMsg::Focus {
+                pane,
+                focused: false,
+            });
         }
         self.request_redraw();
     }
@@ -426,7 +476,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, KeyAction::Press);
+        self.handle_key(event, WireKeyAction::Press);
     }
 
     fn release_key(
@@ -437,7 +487,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, KeyAction::Release);
+        self.handle_key(event, WireKeyAction::Release);
     }
 
     fn update_modifiers(
@@ -461,7 +511,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, KeyAction::Repeat);
+        self.handle_key(event, WireKeyAction::Repeat);
     }
 
     fn update_repeat_info(
@@ -482,6 +532,9 @@ impl PointerHandler for App {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let Some(pane) = self.attached_pane else {
+            return;
+        };
         for ev in events {
             if let PointerEventKind::Axis { vertical, .. } = ev.kind {
                 let delta = if vertical.discrete != 0 {
@@ -492,8 +545,7 @@ impl PointerHandler for App {
                     0
                 };
                 if delta != 0 {
-                    self.terminal.scroll_delta(delta);
-                    self.request_redraw();
+                    let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
                 }
             }
         }
@@ -629,7 +681,30 @@ delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
 
+fn parse_args() -> (String, PathBuf) {
+    let mut args = std::env::args().skip(1);
+    let mut session = "main".to_string();
+    let mut socket: Option<PathBuf> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--session" | "-s" => {
+                if let Some(s) = args.next() {
+                    session = s;
+                }
+            }
+            "--socket" => {
+                socket = args.next().map(PathBuf::from);
+            }
+            _ => {}
+        }
+    }
+    (session, socket.unwrap_or_else(default_socket_path))
+}
+
 fn main() {
+    let (session_name, socket_path) = parse_args();
+
     let conn = Connection::connect_to_env().expect("connect to Wayland display");
     let (globals, event_queue) = registry_queue_init(&conn).expect("init Wayland registry");
     let qh = event_queue.handle();
@@ -645,7 +720,7 @@ fn main() {
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("iskra");
+    window.set_title(format!("iskra [{session_name}]"));
     window.set_app_id("iskra");
     window.set_min_size(Some((240, 160)));
     window.commit();
@@ -661,57 +736,58 @@ fn main() {
         .floor()
         .max(1.0) as u16;
 
-    let terminal = Terminal::new(
-        init_cols,
-        init_rows,
-        m.width.round() as u32,
-        m.height.round() as u32,
-    )
-    .expect("create libghostty-vt terminal");
-    let pty = Pty::spawn(
-        init_cols,
-        init_rows,
-        (init_cols as f32 * m.width) as u16,
-        (init_rows as f32 * m.height) as u16,
-    )
-    .expect("spawn PTY shell");
+    let mut client =
+        ServerClient::connect_or_spawn(&socket_path).expect("connect to or spawn iskra-server");
+    client
+        .send(&ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .expect("send Hello");
+    client
+        .send(&ClientMsg::Attach {
+            session: Some(session_name.clone()),
+            cols: init_cols,
+            rows: init_rows,
+            cell_width_px: m.width.round() as u32,
+            cell_height_px: m.height.round() as u32,
+        })
+        .expect("send Attach");
 
-    let pty_raw_fd = pty.as_fd().as_raw_fd();
-    // Register PTY master fd on the same calloop event loop (zero threads, zero locks).
-    let pty_source = Generic::new(
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(pty_raw_fd) },
+    let server_raw_fd = client.as_fd().as_raw_fd();
+    let server_source = Generic::new(
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(server_raw_fd) },
         Interest::READ,
         Mode::Level,
     );
     loop_handle
-        .insert_source(pty_source, move |_, _, app: &mut App| {
-            app.read_buf.clear();
-            match app.pty.read_available(&mut app.read_buf) {
-                Ok(Some(n)) if n > 0 => {
-                    app.terminal.vt_write(&app.read_buf);
-                    app.flush_terminal_responses();
-                    app.request_redraw();
+        .insert_source(server_source, move |_, _, app: &mut App| {
+            app.incoming.clear();
+            match app.client.read_messages(&mut app.incoming) {
+                Ok(eof) => {
+                    let msgs = std::mem::take(&mut app.incoming);
+                    for msg in msgs {
+                        app.handle_server_msg(msg);
+                    }
+                    if eof {
+                        app.exit = true;
+                        return Ok(PostAction::Remove);
+                    }
                 }
-                Ok(None) => {
-                    app.exit = true;
-                    return Ok(PostAction::Remove);
-                }
-                Ok(Some(_)) => {}
                 Err(_) => {
                     app.exit = true;
                     return Ok(PostAction::Remove);
                 }
             }
-            if app.pty.has_pending_writes() {
-                let _ = app.pty.flush_writes();
-            }
             Ok(PostAction::Continue)
         })
-        .expect("register PTY source");
+        .expect("register server socket source");
 
     WaylandSource::new(conn.clone(), event_queue)
         .insert(loop_handle.clone())
         .expect("register Wayland source");
+
+    let theme = Theme::kanagawa();
+    let frame = Frame::blank(init_cols, init_rows, theme.foreground, theme.background);
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -726,8 +802,12 @@ fn main() {
         loop_handle,
         renderer: None,
         text,
-        terminal,
-        pty,
+        client,
+        session_name,
+        attached_pane: None,
+        frame,
+        kitty_flags: 0,
+        last_title: String::new(),
         logical_width: init_w,
         logical_height: init_h,
         scale_factor: 1,
@@ -737,21 +817,16 @@ fn main() {
         modifiers: Modifiers::default(),
         needs_redraw: true,
         exit: false,
-        read_buf: Vec::with_capacity(64 * 1024),
+        incoming: Vec::with_capacity(32),
     };
 
     while !app.exit {
         event_loop
             .dispatch(Duration::from_millis(250), &mut app)
             .expect("calloop dispatch");
-        if app.pty.has_pending_writes() {
-            let _ = app.pty.flush_writes();
-        }
+        let _ = app.client.flush();
         app.draw_if_needed();
         let _ = conn.flush();
-        if app.pty.child_exited() {
-            app.exit = true;
-        }
     }
 
     // Drop GPU surface before wl_surface/window!

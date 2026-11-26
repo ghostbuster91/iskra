@@ -1,5 +1,9 @@
 //! Headless multiplexer daemon owning PTYs, `libghostty-vt` terminals, and layout state.
 
+pub mod convert;
+pub mod pty;
+pub mod server;
+
 use iskra_proto::PROTOCOL_VERSION;
 
 pub fn banner() -> String {

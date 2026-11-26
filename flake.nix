@@ -67,6 +67,8 @@
                   --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath libs.runtimeLibs}"
               fi
             '';
+
+            meta.mainProgram = "iskra-gui";
           };
         }
       );
