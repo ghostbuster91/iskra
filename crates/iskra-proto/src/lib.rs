@@ -1,7 +1,7 @@
 //! Shared wire protocol types between `iskra-server`, `iskra-gui`, and `iskra-cli`.
 //!
 //! Core invariant: PTY bytes are parsed ONCE inside `iskra-server` by `libghostty-vt`.
-//! Clients exchange structured input events and dirty `RenderState` row diffs—never raw VT streams.
+//! Clients exchange structured input/control messages and dirty `RenderState` row diffs.
 
 pub mod framing;
 
@@ -9,13 +9,75 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
+
+/// Split axis matching `workmux` / `tmux` conventions:
+/// - `Horizontal` splits left/right (`tmux split-window -h`)
+/// - `Vertical` splits top/bottom (`tmux split-window -v`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Cell-coordinate rectangle within a session's viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanePlacement {
+    pub pane: PaneId,
+    pub rect: Rect,
+    pub focused: bool,
+    pub floating: bool,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabInfo {
+    pub id: TabId,
+    pub index: usize,
+    pub name: String,
+    pub active: bool,
+    pub pane_count: u16,
+    pub active_pane: PaneId,
+}
+
+/// Complete layout snapshot for the attached session's visible viewport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    pub session: SessionId,
+    pub session_name: String,
+    pub total_cols: u16,
+    pub total_rows: u16,
+    pub tabs: Vec<TabInfo>,
+    pub active_tab: TabId,
+    pub focused_pane: PaneId,
+    /// Visible tiled panes on `active_tab`, followed by the floating popup pane if open.
+    pub panes: Vec<PanePlacement>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WireRgb {
@@ -116,14 +178,17 @@ pub struct WireKeyEvent {
 pub struct SessionInfo {
     pub id: SessionId,
     pub name: String,
-    pub pane: PaneId,
+    pub active_tab: TabId,
+    pub focused_pane: PaneId,
+    pub tab_count: u16,
+    pub pane_count: u16,
     pub cols: u16,
     pub rows: u16,
     pub attached_clients: u32,
     pub title: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello {
         protocol_version: u32,
@@ -137,8 +202,8 @@ pub enum ClientMsg {
         cell_height_px: u32,
     },
     Detach,
-    Resize {
-        pane: PaneId,
+    /// Resize the attached session's total viewport (recomputes split tree rects).
+    ResizeViewport {
         cols: u16,
         rows: u16,
         cell_width_px: u32,
@@ -148,8 +213,8 @@ pub enum ClientMsg {
         pane: PaneId,
         event: WireKeyEvent,
     },
-    Focus {
-        pane: PaneId,
+    /// Outer GUI window focus gained/lost (routed to the session's currently focused pane).
+    WindowFocus {
         focused: bool,
     },
     Paste {
@@ -163,9 +228,76 @@ pub enum ClientMsg {
     ScrollBottom {
         pane: PaneId,
     },
+
+    // ---- Multiplexer control plane ----
     ListSessions,
     KillSession {
         target: String,
+    },
+    GetLayout {
+        session: Option<String>,
+    },
+    NewTab {
+        session: Option<String>,
+        name: Option<String>,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+        focus: bool,
+    },
+    SelectTab {
+        session: Option<String>,
+        /// 1-based tab index (`1..=N`).
+        index: usize,
+        create_if_missing: bool,
+    },
+    RenameTab {
+        tab: TabId,
+        name: String,
+    },
+    SplitPane {
+        session: Option<String>,
+        pane: Option<PaneId>,
+        axis: SplitAxis,
+        /// Fraction `[0.1..=0.9]` allocated to the *existing* pane (`0.5` = equal split).
+        ratio: f32,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+        focus: bool,
+    },
+    ClosePane {
+        session: Option<String>,
+        pane: Option<PaneId>,
+    },
+    FocusDirection {
+        session: Option<String>,
+        dir: Direction,
+    },
+    FocusPane {
+        pane: PaneId,
+    },
+    ResizePane {
+        session: Option<String>,
+        pane: Option<PaneId>,
+        dir: Direction,
+        /// Fractional ratio adjustment (e.g. `0.05`).
+        delta: f32,
+    },
+    OpenPopup {
+        session: Option<String>,
+        width_pct: u8,
+        height_pct: u8,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+    },
+    ClosePopup {
+        session: Option<String>,
+    },
+    SendText {
+        pane: PaneId,
+        text: String,
+    },
+    CapturePane {
+        pane: PaneId,
     },
 }
 
@@ -177,12 +309,27 @@ pub enum ServerMsg {
     Attached {
         session: SessionId,
         session_name: String,
+        tab: TabId,
         pane: PaneId,
     },
+    LayoutUpdate(LayoutSnapshot),
     FrameUpdate(WireFrameUpdate),
     Sessions(Vec<SessionInfo>),
-    PaneExited {
+    PaneCreated {
+        session: SessionId,
+        tab: TabId,
         pane: PaneId,
+    },
+    FocusMoved {
+        moved: bool,
+        pane: PaneId,
+    },
+    CapturedText {
+        pane: PaneId,
+        text: String,
+    },
+    SessionClosed {
+        session: SessionId,
     },
     Ok,
     Error {
@@ -214,6 +361,7 @@ mod tests {
     fn ids_are_comparable() {
         assert_eq!(PaneId(1), PaneId(1));
         assert_ne!(PaneId(1), PaneId(2));
+        assert_eq!(TabId(3), TabId(3));
         assert_eq!(SessionId(0), SessionId(0));
     }
 
@@ -235,12 +383,10 @@ mod tests {
         encode_frame(&msg, &mut wire).unwrap();
 
         let mut reader = FrameReader::new();
-        // Feed 3 bytes first (incomplete header).
         let mut slice1 = &wire[..3];
         reader.read_available(&mut slice1).unwrap();
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), None);
 
-        // Feed remaining bytes.
         let mut slice2 = &wire[3..];
         reader.read_available(&mut slice2).unwrap();
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(msg));

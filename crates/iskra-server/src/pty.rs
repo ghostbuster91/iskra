@@ -5,6 +5,17 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr;
 
+pub struct PtySpawnConfig<'a> {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_w: u16,
+    pub pixel_h: u16,
+    pub program: Option<&'a str>,
+    pub args: &'a [String],
+    pub cwd: Option<&'a str>,
+    pub extra_env: &'a [(&'a str, String)],
+}
+
 pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
@@ -12,26 +23,14 @@ pub struct Pty {
 }
 
 impl Pty {
-    pub fn spawn(cols: u16, rows: u16, pixel_w: u16, pixel_h: u16) -> io::Result<Self> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        Self::spawn_program(cols, rows, pixel_w, pixel_h, &shell, &[])
-    }
-
-    pub fn spawn_program(
-        cols: u16,
-        rows: u16,
-        pixel_w: u16,
-        pixel_h: u16,
-        program: &str,
-        args: &[&str],
-    ) -> io::Result<Self> {
+    pub fn spawn(cfg: &PtySpawnConfig<'_>) -> io::Result<Self> {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
         let ws = libc::winsize {
-            ws_row: rows.max(1),
-            ws_col: cols.max(1),
-            ws_xpixel: pixel_w,
-            ws_ypixel: pixel_h,
+            ws_row: cfg.rows.max(1),
+            ws_col: cfg.cols.max(1),
+            ws_xpixel: cfg.pixel_w,
+            ws_ypixel: cfg.pixel_h,
         };
 
         let rc = unsafe {
@@ -47,17 +46,26 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
 
+        let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let program = cfg.program.unwrap_or(&default_shell);
         let prog_c =
             CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").expect("valid cstr"));
-        let mut argv_c: Vec<CString> = Vec::with_capacity(1 + args.len());
+        let mut argv_c: Vec<CString> = Vec::with_capacity(1 + cfg.args.len());
         argv_c.push(prog_c.clone());
-        for a in args {
-            if let Ok(c) = CString::new(*a) {
+        for a in cfg.args {
+            if let Ok(c) = CString::new(a.as_str()) {
                 argv_c.push(c);
             }
         }
         let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(ptr::null());
+
+        let cwd_c = cfg.cwd.and_then(|d| CString::new(d).ok());
+        let env_c: Vec<(CString, CString)> = cfg
+            .extra_env
+            .iter()
+            .filter_map(|(k, v)| Some((CString::new(*k).ok()?, CString::new(v.as_str()).ok()?)))
+            .collect();
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -87,6 +95,10 @@ impl Pty {
                 libc::signal(libc::SIGTTOU, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
+                if let Some(ref dir) = cwd_c {
+                    libc::chdir(dir.as_ptr());
+                }
+
                 let set_env = |k: &str, v: &str| {
                     if let (Ok(kc), Ok(vc)) = (CString::new(k), CString::new(v)) {
                         libc::setenv(kc.as_ptr(), vc.as_ptr(), 1);
@@ -98,6 +110,9 @@ impl Pty {
                 set_env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
                 if let Ok(kc) = CString::new("ZSH_TMUX_AUTOSTART") {
                     libc::unsetenv(kc.as_ptr());
+                }
+                for (k, v) in &env_c {
+                    libc::setenv(k.as_ptr(), v.as_ptr(), 1);
                 }
 
                 libc::execvp(prog_c.as_ptr(), argv_ptrs.as_ptr());

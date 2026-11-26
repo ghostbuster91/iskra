@@ -54,7 +54,8 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 ### Completed Slices
 
 - **Slice 0 (on `main`):** Single-pane Wayland + `wgpu` + `cosmic-text` + `libghostty-vt` spike validated on GNOME Wayland + NVIDIA (`ADR-0003` latency guardrails established).
-- **Slice 1 (on `slice1/server-proto`):** Split into `iskra-proto` + `iskra-server` + thin `iskra-gui` + `iskra` CLI with incremental dirty-row streaming, auto-spawning daemon, `Ctrl+Shift+D` detach, and end-to-end detach/reattach integration tests passing inside `nix flake check`.
+- **Slice 1 (on `main`):** Split into `iskra-proto` + `iskra-server` + thin `iskra-gui` + `iskra` CLI with incremental dirty-row streaming, auto-spawning daemon, `Ctrl+Shift+D` detach, and end-to-end detach/reattach integration tests passing inside `nix flake check`.
+- **Slice 2A (`slice2/mux-domain`):** Multi-tab, binary `SplitNode` tree, floating popup layer, `FocusLost`/`FocusGained` routing, `ISKRA_*` PTY env injection, `LayoutSnapshot` protocol (v2), and `iskra` CLI mux subcommands ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)).
 
 ### Upcoming Exploration Branches (for `maker`)
 

@@ -1,5 +1,6 @@
 //! `iskra-gui` Slice 1 entrypoint: thin Wayland + `wgpu` client attached to `iskra-server`.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -10,7 +11,8 @@ use iskra_gui::keys::{LocalAction, check_local_action, to_wire_key_event};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_gui::text::TextEngine;
 use iskra_proto::{
-    ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, default_socket_path,
+    ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction,
+    default_socket_path,
 };
 use iskra_vt::{Frame, Theme};
 
@@ -65,8 +67,11 @@ struct App {
     text: TextEngine,
     client: ServerClient,
     session_name: String,
-    attached_pane: Option<PaneId>,
-    frame: Frame,
+    focused_pane: Option<PaneId>,
+    #[allow(dead_code)] // Consumed by multi-pane rendering in Slice 2B.
+    layout: Option<LayoutSnapshot>,
+    frames: HashMap<PaneId, Frame>,
+    fallback_frame: Frame,
     kitty_flags: u8,
     last_title: String,
 
@@ -107,12 +112,11 @@ impl App {
     }
 
     fn send_resize(&mut self) {
-        let Some(pane) = self.attached_pane else {
+        if self.focused_pane.is_none() {
             return;
-        };
+        }
         let (cols, rows, cw, ch) = self.grid_dimensions();
-        let _ = self.client.send(&ClientMsg::Resize {
-            pane,
+        let _ = self.client.send(&ClientMsg::ResizeViewport {
             cols,
             rows,
             cell_width_px: cw,
@@ -130,10 +134,14 @@ impl App {
         }
         self.needs_redraw = false;
 
+        let active_frame = self
+            .focused_pane
+            .and_then(|pid| self.frames.get(&pid))
+            .unwrap_or(&self.fallback_frame);
         let pad = self.padding_px();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.render(
-                &self.frame,
+                active_frame,
                 &mut self.text,
                 pad,
                 self.focused,
@@ -146,32 +154,51 @@ impl App {
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
         match msg {
-            ServerMsg::Welcome { .. } | ServerMsg::Ok | ServerMsg::Sessions(_) => {}
+            ServerMsg::Welcome { .. }
+            | ServerMsg::Ok
+            | ServerMsg::Sessions(_)
+            | ServerMsg::PaneCreated { .. }
+            | ServerMsg::FocusMoved { .. }
+            | ServerMsg::CapturedText { .. } => {}
             ServerMsg::Attached {
                 session_name, pane, ..
             } => {
                 self.session_name = session_name;
-                self.attached_pane = Some(pane);
+                self.focused_pane = Some(pane);
                 self.window
                     .set_title(format!("iskra [{}]", self.session_name));
                 if self.configured {
                     self.send_resize();
                 }
             }
-            ServerMsg::FrameUpdate(upd) => {
-                self.kitty_flags = upd.kitty_flags;
-                if let Some(ref title) = upd.title
-                    && *title != self.last_title
-                {
-                    self.last_title = title.clone();
-                    self.window
-                        .set_title(format!("{title} — iskra [{}]", self.session_name));
-                }
-                let dirty = wire_update_to_dirty_frame(upd);
-                self.frame.apply_dirty_rows(dirty);
+            ServerMsg::LayoutUpdate(layout) => {
+                self.session_name = layout.session_name.clone();
+                self.focused_pane = Some(layout.focused_pane);
+                let visible: Vec<PaneId> = layout.panes.iter().map(|p| p.pane).collect();
+                self.frames.retain(|pid, _| visible.contains(pid));
+                self.layout = Some(layout);
                 self.request_redraw();
             }
-            ServerMsg::PaneExited { .. } => {
+            ServerMsg::FrameUpdate(upd) => {
+                let pane_id = upd.pane;
+                if self.focused_pane == Some(pane_id) {
+                    self.kitty_flags = upd.kitty_flags;
+                    if let Some(ref title) = upd.title
+                        && *title != self.last_title
+                    {
+                        self.last_title = title.clone();
+                        self.window
+                            .set_title(format!("{title} — iskra [{}]", self.session_name));
+                    }
+                }
+                let dirty = wire_update_to_dirty_frame(upd);
+                let frame = self.frames.entry(pane_id).or_insert_with(|| {
+                    Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg)
+                });
+                frame.apply_dirty_rows(dirty);
+                self.request_redraw();
+            }
+            ServerMsg::SessionClosed { .. } => {
                 self.exit = true;
             }
             ServerMsg::Error { message } => {
@@ -203,7 +230,7 @@ impl App {
                     }
                 }
                 LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
-                    if let Some(pane) = self.attached_pane {
+                    if let Some(pane) = self.focused_pane {
                         let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
                     }
                 }
@@ -211,7 +238,7 @@ impl App {
             return;
         }
 
-        let Some(pane) = self.attached_pane else {
+        let Some(pane) = self.focused_pane else {
             return;
         };
         if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat) {
@@ -226,7 +253,7 @@ impl App {
     }
 
     fn paste_from_clipboard(&mut self) {
-        let Some(pane) = self.attached_pane else {
+        let Some(pane) = self.focused_pane else {
             return;
         };
         let Some(dd) = &self.data_device else {
@@ -441,12 +468,7 @@ impl KeyboardHandler for App {
         _: &[Keysym],
     ) {
         self.focused = true;
-        if let Some(pane) = self.attached_pane {
-            let _ = self.client.send(&ClientMsg::Focus {
-                pane,
-                focused: true,
-            });
-        }
+        let _ = self.client.send(&ClientMsg::WindowFocus { focused: true });
         self.request_redraw();
     }
 
@@ -459,12 +481,7 @@ impl KeyboardHandler for App {
         _: u32,
     ) {
         self.focused = false;
-        if let Some(pane) = self.attached_pane {
-            let _ = self.client.send(&ClientMsg::Focus {
-                pane,
-                focused: false,
-            });
-        }
+        let _ = self.client.send(&ClientMsg::WindowFocus { focused: false });
         self.request_redraw();
     }
 
@@ -532,7 +549,7 @@ impl PointerHandler for App {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let Some(pane) = self.attached_pane else {
+        let Some(pane) = self.focused_pane else {
             return;
         };
         for ev in events {
@@ -787,7 +804,7 @@ fn main() {
         .expect("register Wayland source");
 
     let theme = Theme::kanagawa();
-    let frame = Frame::blank(init_cols, init_rows, theme.foreground, theme.background);
+    let fallback_frame = Frame::blank(init_cols, init_rows, theme.foreground, theme.background);
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -804,8 +821,10 @@ fn main() {
         text,
         client,
         session_name,
-        attached_pane: None,
-        frame,
+        focused_pane: None,
+        layout: None,
+        frames: HashMap::new(),
+        fallback_frame,
         kitty_flags: 0,
         last_title: String::new(),
         logical_width: init_w,

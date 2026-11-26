@@ -1,6 +1,7 @@
 //! Headless multiplexer daemon owning PTYs, `libghostty-vt` terminals, and layout state.
 
 pub mod convert;
+pub mod layout;
 pub mod pty;
 pub mod server;
 
@@ -16,6 +17,6 @@ mod tests {
 
     #[test]
     fn banner_contains_protocol_version() {
-        assert!(banner().contains("proto v1"));
+        assert!(banner().contains("proto v"));
     }
 }

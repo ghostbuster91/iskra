@@ -979,6 +979,34 @@ impl Terminal {
         frame
     }
 
+    /// Capture the current viewport as trimmed plain-text lines (for `iskra capture` / `workmux`).
+    pub fn capture_plain_text(&mut self) -> String {
+        let _ = self.update_render_state();
+        let dirty = self.extract_dirty_frame(true);
+        let mut lines: Vec<String> = dirty
+            .dirty_rows
+            .into_iter()
+            .map(|(_, row)| {
+                let mut line = String::new();
+                for cell in row {
+                    if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                        continue;
+                    }
+                    if cell.text.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&cell.text);
+                    }
+                }
+                line.trim_end().to_string()
+            })
+            .collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
     fn extract_dirty_frame(&mut self, full: bool) -> DirtyFrame {
         unsafe {
             let mut cols: u16 = 0;

@@ -1,6 +1,7 @@
 //! Single-threaded `calloop`-driven headless multiplexer daemon.
 //!
-//! Owns all PTYs and `libghostty-vt` terminals directly with zero mutexes and zero dual parsing.
+//! Domain model: `Session → Vec<Tab> → SplitNode` + optional `FloatingPane` popup layer.
+//! All PTYs and `libghostty-vt` terminals live strictly here with zero mutexes and zero dual parsing.
 
 use std::collections::HashMap;
 use std::io;
@@ -14,17 +15,22 @@ use std::time::Duration;
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use iskra_proto::framing::{FrameReader, FrameWriter};
-use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, SessionId, SessionInfo};
+use iskra_proto::{
+    ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PanePlacement, Rect, ServerMsg, SessionId,
+    SessionInfo, SplitAxis, TabId, TabInfo,
+};
 use iskra_vt::Terminal;
 
 use crate::convert::{dirty_frame_to_wire, wire_to_key_input};
-use crate::pty::Pty;
+use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
+use crate::pty::{Pty, PtySpawnConfig};
 
 type ClientId = u64;
 
 struct Pane {
     id: PaneId,
     session_id: SessionId,
+    tab_id: Option<TabId>,
     pty: Pty,
     terminal: Terminal,
     cols: u16,
@@ -35,26 +41,96 @@ struct Pane {
     pty_token: Option<RegistrationToken>,
 }
 
+struct Tab {
+    id: TabId,
+    name: String,
+    tree: SplitNode,
+    active_pane: PaneId,
+}
+
+struct FloatingPane {
+    pane_id: PaneId,
+    width_pct: u8,
+    height_pct: u8,
+}
+
 struct Session {
     id: SessionId,
     name: String,
-    pane_id: PaneId,
+    tabs: Vec<Tab>,
+    active_tab_idx: usize,
+    floating: Option<FloatingPane>,
+    total_cols: u16,
+    total_rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
+    window_focused: bool,
+}
+
+impl Session {
+    fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active_tab_idx]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab_idx]
+    }
+
+    fn focused_pane(&self) -> PaneId {
+        if let Some(ref fl) = self.floating {
+            fl.pane_id
+        } else {
+            self.active_tab().active_pane
+        }
+    }
+
+    fn viewport_bounds(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            cols: self.total_cols.max(1),
+            rows: self.total_rows.max(1),
+        }
+    }
+
+    fn visible_pane_rects(&self) -> Vec<(PaneId, Rect, bool)> {
+        let bounds = self.viewport_bounds();
+        let mut out: Vec<(PaneId, Rect, bool)> = self
+            .active_tab()
+            .tree
+            .compute_rects(bounds)
+            .into_iter()
+            .map(|(id, rect)| (id, rect, false))
+            .collect();
+        if let Some(ref fl) = self.floating {
+            let popup_rect = centered_popup_rect(bounds, fl.width_pct, fl.height_pct);
+            out.push((fl.pane_id, popup_rect, true));
+        }
+        out
+    }
+
+    fn pane_count(&self) -> u16 {
+        let tiled: u16 = self.tabs.iter().map(|t| t.tree.pane_count()).sum();
+        tiled + u16::from(self.floating.is_some())
+    }
 }
 
 struct ClientConn {
     stream: UnixStream,
     reader: FrameReader,
     writer: FrameWriter,
-    attached_pane: Option<PaneId>,
+    attached_session: Option<SessionId>,
     token: Option<RegistrationToken>,
 }
 
 struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
+    socket_path: PathBuf,
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
     next_session_id: u64,
+    next_tab_id: u64,
     next_pane_id: u64,
     next_client_id: u64,
     read_buf: Vec<u8>,
@@ -62,13 +138,19 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn new(loop_handle: LoopHandle<'static, ServerState>, shell_override: Option<String>) -> Self {
+    fn new(
+        loop_handle: LoopHandle<'static, ServerState>,
+        socket_path: PathBuf,
+        shell_override: Option<String>,
+    ) -> Self {
         Self {
             loop_handle,
+            socket_path,
             sessions: HashMap::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
             next_session_id: 1,
+            next_tab_id: 1,
             next_pane_id: 1,
             next_client_id: 1,
             read_buf: Vec::with_capacity(64 * 1024),
@@ -106,14 +188,13 @@ impl ServerState {
                 stream,
                 reader: FrameReader::new(),
                 writer: FrameWriter::new(),
-                attached_pane: None,
+                attached_session: None,
                 token: Some(token),
             },
         );
         Ok(())
     }
 
-    /// Returns `false` if the client disconnected or errored and should be removed.
     fn handle_client_readable(&mut self, client_id: ClientId) -> bool {
         let mut msgs = Vec::new();
         let eof = {
@@ -180,6 +261,53 @@ impl ServerState {
         }
     }
 
+    fn resolve_session(&self, client_id: ClientId, requested: Option<&str>) -> Option<SessionId> {
+        if let Some(name) = requested {
+            return self
+                .sessions
+                .values()
+                .find(|s| s.name == name || s.id.0.to_string() == name)
+                .map(|s| s.id);
+        }
+        if let Some(sid) = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.attached_session)
+        {
+            return Some(sid);
+        }
+        // Fallback for CLI commands without `--session`: prefer `"main"` or lowest session ID.
+        self.sessions
+            .values()
+            .find(|s| s.name == "main")
+            .or_else(|| self.sessions.values().min_by_key(|s| s.id.0))
+            .map(|s| s.id)
+    }
+
+    fn send_focus_event(&mut self, pane_id: PaneId, focused: bool) {
+        if let Some(pane) = self.panes.get_mut(&pane_id)
+            && let Some(seq) = pane.terminal.encode_focus(focused)
+        {
+            pane.pty.queue_write(&seq);
+        }
+    }
+
+    /// Route `FocusLost` to `prev` and `FocusGained` to `next` when focus transitions inside a
+    /// focused session.
+    fn transition_focus(&mut self, session_id: SessionId, prev: Option<PaneId>, next: PaneId) {
+        let window_focused = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.window_focused);
+        if !window_focused || prev == Some(next) {
+            return;
+        }
+        if let Some(old) = prev {
+            self.send_focus_event(old, false);
+        }
+        self.send_focus_event(next, true);
+    }
+
     fn handle_client_msg(&mut self, client_id: ClientId, msg: ClientMsg) -> bool {
         match msg {
             ClientMsg::Hello { protocol_version } => {
@@ -209,22 +337,21 @@ impl ServerState {
                 cell_height_px,
             } => {
                 let target_name = session.unwrap_or_else(|| "main".to_string());
+                let cols = cols.max(1);
+                let rows = rows.max(1);
+                let cw = cell_width_px.max(1);
+                let ch = cell_height_px.max(1);
+
                 let existing = self
                     .sessions
                     .values()
                     .find(|s| s.name == target_name)
-                    .map(|s| (s.id, s.pane_id, s.name.clone()));
+                    .map(|s| s.id);
 
-                let (session_id, pane_id, session_name) = match existing {
-                    Some(found) => found,
-                    None => match self.create_session(
-                        target_name,
-                        cols.max(1),
-                        rows.max(1),
-                        cell_width_px.max(1),
-                        cell_height_px.max(1),
-                    ) {
-                        Ok(created) => created,
+                let session_id = match existing {
+                    Some(sid) => sid,
+                    None => match self.create_session(target_name, cols, rows, cw, ch) {
+                        Ok(sid) => sid,
                         Err(e) => {
                             self.send_to_client(
                                 client_id,
@@ -238,54 +365,52 @@ impl ServerState {
                 };
 
                 if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.attached_pane = Some(pane_id);
+                    client.attached_session = Some(session_id);
                 }
 
-                // Resize pane to the attaching client's viewport.
-                self.resize_pane(
-                    pane_id,
-                    cols.max(1),
-                    rows.max(1),
-                    cell_width_px.max(1),
-                    cell_height_px.max(1),
-                );
+                self.resize_session_viewport(session_id, cols, rows, cw, ch);
 
+                let (session_name, tab_id, focused_pane) = {
+                    let s = &self.sessions[&session_id];
+                    (s.name.clone(), s.active_tab().id, s.focused_pane())
+                };
                 self.send_to_client(
                     client_id,
                     &ServerMsg::Attached {
                         session: session_id,
                         session_name,
-                        pane: pane_id,
+                        tab: tab_id,
+                        pane: focused_pane,
                     },
                 );
-
-                // Immediately push a full viewport snapshot so reattaching paints instantly.
-                if let Some(update) = self.build_frame_update(pane_id, true) {
-                    self.send_to_client(client_id, &ServerMsg::FrameUpdate(update));
+                if let Some(layout) = self.build_layout_snapshot(session_id) {
+                    self.send_to_client(client_id, &ServerMsg::LayoutUpdate(layout));
                 }
+                self.send_full_visible_frames_to_client(client_id, session_id);
             }
             ClientMsg::Detach => {
                 if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.attached_pane = None;
+                    client.attached_session = None;
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
                 return false;
             }
-            ClientMsg::Resize {
-                pane,
+            ClientMsg::ResizeViewport {
                 cols,
                 rows,
                 cell_width_px,
                 cell_height_px,
             } => {
-                self.resize_pane(
-                    pane,
-                    cols.max(1),
-                    rows.max(1),
-                    cell_width_px.max(1),
-                    cell_height_px.max(1),
-                );
-                self.broadcast_pane_update(pane, true);
+                if let Some(sid) = self.resolve_session(client_id, None) {
+                    self.resize_session_viewport(
+                        sid,
+                        cols.max(1),
+                        rows.max(1),
+                        cell_width_px.max(1),
+                        cell_height_px.max(1),
+                    );
+                    self.broadcast_layout_and_frames(sid, true);
+                }
             }
             ClientMsg::KeyInput { pane, event } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
@@ -296,11 +421,21 @@ impl ServerState {
                     }
                 }
             }
-            ClientMsg::Focus { pane, focused } => {
-                if let Some(p) = self.panes.get_mut(&pane)
-                    && let Some(seq) = p.terminal.encode_focus(focused)
-                {
-                    p.pty.queue_write(&seq);
+            ClientMsg::WindowFocus { focused } => {
+                if let Some(sid) = self.resolve_session(client_id, None) {
+                    let focused_pane = if let Some(s) = self.sessions.get_mut(&sid) {
+                        if s.window_focused == focused {
+                            None
+                        } else {
+                            s.window_focused = focused;
+                            Some(s.focused_pane())
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(pid) = focused_pane {
+                        self.send_focus_event(pid, focused);
+                    }
                 }
             }
             ClientMsg::Paste { pane, text } => {
@@ -315,34 +450,42 @@ impl ServerState {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.terminal.scroll_delta(delta);
                 }
-                self.broadcast_pane_update(pane, true);
+                self.broadcast_pane_frame(pane, true);
             }
             ClientMsg::ScrollBottom { pane } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.terminal.scroll_bottom();
                 }
-                self.broadcast_pane_update(pane, true);
+                self.broadcast_pane_frame(pane, true);
             }
             ClientMsg::ListSessions => {
                 let mut list: Vec<SessionInfo> = self
                     .sessions
                     .values()
-                    .filter_map(|s| {
-                        let pane = self.panes.get(&s.pane_id)?;
+                    .map(|s| {
+                        let focused = s.focused_pane();
+                        let title = self
+                            .panes
+                            .get(&focused)
+                            .map(|p| p.title.clone())
+                            .unwrap_or_default();
                         let attached = self
                             .clients
                             .values()
-                            .filter(|c| c.attached_pane == Some(s.pane_id))
+                            .filter(|c| c.attached_session == Some(s.id))
                             .count() as u32;
-                        Some(SessionInfo {
+                        SessionInfo {
                             id: s.id,
                             name: s.name.clone(),
-                            pane: s.pane_id,
-                            cols: pane.cols,
-                            rows: pane.rows,
+                            active_tab: s.active_tab().id,
+                            focused_pane: focused,
+                            tab_count: s.tabs.len() as u16,
+                            pane_count: s.pane_count(),
+                            cols: s.total_cols,
+                            rows: s.total_rows,
                             attached_clients: attached,
-                            title: pane.title.clone(),
-                        })
+                            title,
+                        }
                     })
                     .collect();
                 list.sort_by_key(|s| s.id.0);
@@ -366,32 +509,453 @@ impl ServerState {
                     );
                 }
             }
+            ClientMsg::GetLayout { session } => {
+                if let Some(sid) = self.resolve_session(client_id, session.as_deref())
+                    && let Some(layout) = self.build_layout_snapshot(sid)
+                {
+                    self.send_to_client(client_id, &ServerMsg::LayoutUpdate(layout));
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                }
+            }
+            ClientMsg::NewTab {
+                session,
+                name,
+                cwd,
+                command,
+                focus,
+            } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                match self.add_tab(sid, name, cwd.as_deref(), command.as_deref(), focus) {
+                    Ok((tab_id, pane_id)) => {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::PaneCreated {
+                                session: sid,
+                                tab: tab_id,
+                                pane: pane_id,
+                            },
+                        );
+                        self.broadcast_layout_and_frames(sid, true);
+                    }
+                    Err(e) => {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!("failed to create tab: {e}"),
+                            },
+                        );
+                    }
+                }
+            }
+            ClientMsg::SelectTab {
+                session,
+                index,
+                create_if_missing,
+            } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                if index == 0 {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "tab index is 1-based".to_string(),
+                        },
+                    );
+                    return true;
+                }
+                let zero_idx = index - 1;
+                let tab_count = self.sessions[&sid].tabs.len();
+                if zero_idx < tab_count {
+                    let prev = self.sessions[&sid].focused_pane();
+                    self.sessions.get_mut(&sid).unwrap().active_tab_idx = zero_idx;
+                    let next = self.sessions[&sid].focused_pane();
+                    self.transition_focus(sid, Some(prev), next);
+                    self.apply_session_layout_sizes(sid);
+                    self.broadcast_layout_and_frames(sid, true);
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                } else if create_if_missing {
+                    match self.add_tab(sid, None, None, None, true) {
+                        Ok((tab_id, pane_id)) => {
+                            self.send_to_client(
+                                client_id,
+                                &ServerMsg::PaneCreated {
+                                    session: sid,
+                                    tab: tab_id,
+                                    pane: pane_id,
+                                },
+                            );
+                            self.broadcast_layout_and_frames(sid, true);
+                        }
+                        Err(e) => {
+                            self.send_to_client(
+                                client_id,
+                                &ServerMsg::Error {
+                                    message: format!("failed to create tab: {e}"),
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("tab {index} out of range (1..={tab_count})"),
+                        },
+                    );
+                }
+            }
+            ClientMsg::RenameTab { tab, name } => {
+                let mut found_sid = None;
+                for s in self.sessions.values_mut() {
+                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.name = name.clone();
+                        found_sid = Some(s.id);
+                        break;
+                    }
+                }
+                if let Some(sid) = found_sid {
+                    self.broadcast_layout_and_frames(sid, false);
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("tab {} not found", tab.0),
+                        },
+                    );
+                }
+            }
+            ClientMsg::SplitPane {
+                session,
+                pane,
+                axis,
+                ratio,
+                cwd,
+                command,
+                focus,
+            } => {
+                let target_sid = pane
+                    .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
+                    .or_else(|| self.resolve_session(client_id, session.as_deref()));
+                let Some(sid) = target_sid else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                let target_pane =
+                    pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
+                match self.split_pane(
+                    sid,
+                    target_pane,
+                    axis,
+                    ratio,
+                    cwd.as_deref(),
+                    command.as_deref(),
+                    focus,
+                ) {
+                    Ok((tab_id, new_pane)) => {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::PaneCreated {
+                                session: sid,
+                                tab: tab_id,
+                                pane: new_pane,
+                            },
+                        );
+                        self.broadcast_layout_and_frames(sid, true);
+                    }
+                    Err(e) => {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!("failed to split pane: {e}"),
+                            },
+                        );
+                    }
+                }
+            }
+            ClientMsg::ClosePane { session, pane } => {
+                let target_pane = pane.or_else(|| {
+                    self.resolve_session(client_id, session.as_deref())
+                        .map(|sid| self.sessions[&sid].focused_pane())
+                });
+                if let Some(pid) = target_pane {
+                    self.handle_pane_exited(pid);
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no pane to close".to_string(),
+                        },
+                    );
+                }
+            }
+            ClientMsg::FocusDirection { session, dir } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                let (prev, next, moved) = {
+                    let s = &mut self.sessions.get_mut(&sid).unwrap();
+                    let cur = s.focused_pane();
+                    if s.floating.is_some() {
+                        (cur, cur, false)
+                    } else {
+                        let bounds = s.viewport_bounds();
+                        let tab = s.active_tab_mut();
+                        if let Some(neighbor) = tab.tree.find_neighbor(bounds, tab.active_pane, dir)
+                        {
+                            tab.active_pane = neighbor;
+                            (cur, neighbor, true)
+                        } else {
+                            (cur, cur, false)
+                        }
+                    }
+                };
+                if moved {
+                    self.transition_focus(sid, Some(prev), next);
+                    self.broadcast_layout_and_frames(sid, false);
+                }
+                self.send_to_client(client_id, &ServerMsg::FocusMoved { moved, pane: next });
+            }
+            ClientMsg::FocusPane { pane } => {
+                let Some(sid) = self.panes.get(&pane).map(|p| p.session_id) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                    return true;
+                };
+                let prev = self.sessions[&sid].focused_pane();
+                let mut found = false;
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    if let Some((idx, tab)) = s
+                        .tabs
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, t)| t.tree.contains(pane))
+                    {
+                        tab.active_pane = pane;
+                        s.active_tab_idx = idx;
+                        found = true;
+                    } else if s.floating.as_ref().is_some_and(|f| f.pane_id == pane) {
+                        found = true;
+                    }
+                }
+                if found {
+                    let next = self.sessions[&sid].focused_pane();
+                    self.transition_focus(sid, Some(prev), next);
+                    self.apply_session_layout_sizes(sid);
+                    self.broadcast_layout_and_frames(sid, true);
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::FocusMoved {
+                            moved: prev != next,
+                            pane: next,
+                        },
+                    );
+                }
+            }
+            ClientMsg::ResizePane {
+                session,
+                pane,
+                dir,
+                delta,
+            } => {
+                let target_sid = pane
+                    .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
+                    .or_else(|| self.resolve_session(client_id, session.as_deref()));
+                let Some(sid) = target_sid else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                let target = pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
+                let changed = self
+                    .sessions
+                    .get_mut(&sid)
+                    .unwrap()
+                    .active_tab_mut()
+                    .tree
+                    .resize_pane(target, dir, delta);
+                if changed {
+                    self.apply_session_layout_sizes(sid);
+                    self.broadcast_layout_and_frames(sid, true);
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
+            ClientMsg::OpenPopup {
+                session,
+                width_pct,
+                height_pct,
+                cwd,
+                command,
+            } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                match self.open_popup(
+                    sid,
+                    width_pct,
+                    height_pct,
+                    cwd.as_deref(),
+                    command.as_deref(),
+                ) {
+                    Ok(pane_id) => {
+                        let tab_id = self.sessions[&sid].active_tab().id;
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::PaneCreated {
+                                session: sid,
+                                tab: tab_id,
+                                pane: pane_id,
+                            },
+                        );
+                        self.broadcast_layout_and_frames(sid, true);
+                    }
+                    Err(e) => {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!("failed to open popup: {e}"),
+                            },
+                        );
+                    }
+                }
+            }
+            ClientMsg::ClosePopup { session } => {
+                if let Some(sid) = self.resolve_session(client_id, session.as_deref())
+                    && let Some(popup_pane) =
+                        self.sessions[&sid].floating.as_ref().map(|f| f.pane_id)
+                {
+                    self.handle_pane_exited(popup_pane);
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
+            ClientMsg::SendText { pane, text } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.pty.queue_write(text.as_bytes());
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                }
+            }
+            ClientMsg::CapturePane { pane } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    let text = p.terminal.capture_plain_text();
+                    self.send_to_client(client_id, &ServerMsg::CapturedText { pane, text });
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                }
+            }
         }
         true
     }
 
-    fn create_session(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_pane(
         &mut self,
-        name: String,
+        session_id: SessionId,
+        session_name: &str,
+        tab_id: Option<TabId>,
         cols: u16,
         rows: u16,
         cell_width_px: u32,
         cell_height_px: u32,
-    ) -> io::Result<(SessionId, PaneId, String)> {
-        let session_id = SessionId(self.next_session_id);
-        self.next_session_id += 1;
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+    ) -> io::Result<PaneId> {
         let pane_id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
 
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         let terminal = Terminal::new(cols, rows, cell_width_px, cell_height_px)
             .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
 
         let pixel_w = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
         let pixel_h = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
-        let pty = match &self.shell_override {
-            Some(prog) => Pty::spawn_program(cols, rows, pixel_w, pixel_h, prog, &[])?,
-            None => Pty::spawn(cols, rows, pixel_w, pixel_h)?,
+
+        let (prog_owned, args_owned): (Option<String>, Vec<String>) = match command {
+            Some(cmd) if !cmd.is_empty() => (Some(cmd[0].clone()), cmd[1..].to_vec()),
+            _ => (self.shell_override.clone(), Vec::new()),
         };
+
+        let mut env = vec![
+            (
+                "ISKRA_SOCKET",
+                self.socket_path.to_string_lossy().into_owned(),
+            ),
+            ("ISKRA_SESSION", session_name.to_string()),
+            ("ISKRA_PANE", pane_id.0.to_string()),
+        ];
+        if let Some(tid) = tab_id {
+            env.push(("ISKRA_TAB", tid.0.to_string()));
+        }
+
+        let pty = Pty::spawn(&PtySpawnConfig {
+            cols,
+            rows,
+            pixel_w,
+            pixel_h,
+            program: prog_owned.as_deref(),
+            args: &args_owned,
+            cwd,
+            extra_env: &env,
+        })?;
 
         let pty_raw_fd = pty.as_fd().as_raw_fd();
         let source = Generic::new(
@@ -416,6 +980,7 @@ impl ServerState {
             Pane {
                 id: pane_id,
                 session_id,
+                tab_id,
                 pty,
                 terminal,
                 cols,
@@ -426,16 +991,243 @@ impl ServerState {
                 pty_token: Some(token),
             },
         );
+        Ok(pane_id)
+    }
+
+    fn create_session(
+        &mut self,
+        name: String,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> io::Result<SessionId> {
+        let session_id = SessionId(self.next_session_id);
+        self.next_session_id += 1;
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+
+        let pane_id = self.spawn_pane(
+            session_id,
+            &name,
+            Some(tab_id),
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            None,
+            None,
+        )?;
+
+        let tab = Tab {
+            id: tab_id,
+            name: "1".to_string(),
+            tree: SplitNode::leaf(pane_id),
+            active_pane: pane_id,
+        };
         self.sessions.insert(
             session_id,
             Session {
                 id: session_id,
-                name: name.clone(),
-                pane_id,
+                name,
+                tabs: vec![tab],
+                active_tab_idx: 0,
+                floating: None,
+                total_cols: cols,
+                total_rows: rows,
+                cell_width_px,
+                cell_height_px,
+                window_focused: true,
             },
         );
+        Ok(session_id)
+    }
 
-        Ok((session_id, pane_id, name))
+    fn add_tab(
+        &mut self,
+        session_id: SessionId,
+        name: Option<String>,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+        focus: bool,
+    ) -> io::Result<(TabId, PaneId)> {
+        let (sname, cols, rows, cw, ch, next_idx, prev_focused) = {
+            let s = &self.sessions[&session_id];
+            (
+                s.name.clone(),
+                s.total_cols,
+                s.total_rows,
+                s.cell_width_px,
+                s.cell_height_px,
+                s.tabs.len() + 1,
+                s.focused_pane(),
+            )
+        };
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        let pane_id = self.spawn_pane(
+            session_id,
+            &sname,
+            Some(tab_id),
+            cols,
+            rows,
+            cw,
+            ch,
+            cwd,
+            command,
+        )?;
+        let tab = Tab {
+            id: tab_id,
+            name: name.unwrap_or_else(|| next_idx.to_string()),
+            tree: SplitNode::leaf(pane_id),
+            active_pane: pane_id,
+        };
+        let s = self.sessions.get_mut(&session_id).unwrap();
+        s.tabs.push(tab);
+        if focus {
+            s.active_tab_idx = s.tabs.len() - 1;
+            let next_focused = s.focused_pane();
+            self.transition_focus(session_id, Some(prev_focused), next_focused);
+        }
+        Ok((tab_id, pane_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_pane(
+        &mut self,
+        session_id: SessionId,
+        target_pane: PaneId,
+        axis: SplitAxis,
+        ratio: f32,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+        focus: bool,
+    ) -> io::Result<(TabId, PaneId)> {
+        let (sname, tab_idx, tab_id, cols, rows, cw, ch, prev_focused) = {
+            let s = &self.sessions[&session_id];
+            let (idx, tab) = s
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.tree.contains(target_pane))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target pane not in tab"))?;
+            (
+                s.name.clone(),
+                idx,
+                tab.id,
+                s.total_cols,
+                s.total_rows,
+                s.cell_width_px,
+                s.cell_height_px,
+                s.focused_pane(),
+            )
+        };
+
+        let new_pane = self.spawn_pane(
+            session_id,
+            &sname,
+            Some(tab_id),
+            cols,
+            rows,
+            cw,
+            ch,
+            cwd,
+            command,
+        )?;
+
+        {
+            let s = self.sessions.get_mut(&session_id).unwrap();
+            let tab = &mut s.tabs[tab_idx];
+            tab.tree.split(target_pane, new_pane, axis, ratio);
+            if focus {
+                tab.active_pane = new_pane;
+                s.active_tab_idx = tab_idx;
+            }
+        }
+        self.apply_session_layout_sizes(session_id);
+        let next_focused = self.sessions[&session_id].focused_pane();
+        self.transition_focus(session_id, Some(prev_focused), next_focused);
+        Ok((tab_id, new_pane))
+    }
+
+    fn open_popup(
+        &mut self,
+        session_id: SessionId,
+        width_pct: u8,
+        height_pct: u8,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+    ) -> io::Result<PaneId> {
+        // Close any existing floating popup first.
+        if let Some(old_popup) = self.sessions[&session_id]
+            .floating
+            .as_ref()
+            .map(|f| f.pane_id)
+        {
+            self.handle_pane_exited(old_popup);
+        }
+
+        let (sname, popup_rect, cw, ch, prev_focused) = {
+            let s = &self.sessions[&session_id];
+            let r = centered_popup_rect(s.viewport_bounds(), width_pct, height_pct);
+            (
+                s.name.clone(),
+                r,
+                s.cell_width_px,
+                s.cell_height_px,
+                s.focused_pane(),
+            )
+        };
+
+        let pane_id = self.spawn_pane(
+            session_id,
+            &sname,
+            None,
+            popup_rect.cols,
+            popup_rect.rows,
+            cw,
+            ch,
+            cwd,
+            command,
+        )?;
+
+        self.sessions.get_mut(&session_id).unwrap().floating = Some(FloatingPane {
+            pane_id,
+            width_pct,
+            height_pct,
+        });
+        self.transition_focus(session_id, Some(prev_focused), pane_id);
+        Ok(pane_id)
+    }
+
+    fn resize_session_viewport(
+        &mut self,
+        session_id: SessionId,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.total_cols = cols.max(1);
+            s.total_rows = rows.max(1);
+            s.cell_width_px = cell_width_px.max(1);
+            s.cell_height_px = cell_height_px.max(1);
+        }
+        self.apply_session_layout_sizes(session_id);
+    }
+
+    fn apply_session_layout_sizes(&mut self, session_id: SessionId) {
+        let Some((cw, ch, rects)) = self
+            .sessions
+            .get(&session_id)
+            .map(|s| (s.cell_width_px, s.cell_height_px, s.visible_pane_rects()))
+        else {
+            return;
+        };
+        for (pid, rect, _) in rects {
+            self.resize_pane(pid, rect.cols, rect.rows, cw, ch);
+        }
     }
 
     fn resize_pane(
@@ -447,6 +1239,8 @@ impl ServerState {
         cell_height_px: u32,
     ) {
         if let Some(pane) = self.panes.get_mut(&pane_id) {
+            let cols = cols.max(1);
+            let rows = rows.max(1);
             if pane.cols == cols
                 && pane.rows == rows
                 && pane.cell_width_px == cell_width_px
@@ -466,7 +1260,6 @@ impl ServerState {
         }
     }
 
-    /// Returns `false` if the pane's PTY reached EOF / exited.
     fn handle_pty_readable(&mut self, pane_id: PaneId) -> bool {
         self.read_buf.clear();
         let read_res = match self.panes.get(&pane_id) {
@@ -477,7 +1270,6 @@ impl ServerState {
         match read_res {
             Ok(Some(n)) if n > 0 => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
-                    // Single-parse invariant: raw PTY bytes are parsed ONCE here.
                     pane.terminal.vt_write(&self.read_buf);
                     for resp in pane.terminal.take_pty_writes() {
                         pane.pty.queue_write(&resp);
@@ -486,12 +1278,55 @@ impl ServerState {
                         pane.title = title;
                     }
                 }
-                self.broadcast_pane_update(pane_id, false);
+                self.broadcast_pane_frame(pane_id, false);
                 true
             }
             Ok(Some(_)) => true,
             Ok(None) | Err(_) => false,
         }
+    }
+
+    fn build_layout_snapshot(&self, session_id: SessionId) -> Option<LayoutSnapshot> {
+        let s = self.sessions.get(&session_id)?;
+        let focused = s.focused_pane();
+        let tabs = s
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TabInfo {
+                id: t.id,
+                index: i + 1,
+                name: t.name.clone(),
+                active: i == s.active_tab_idx,
+                pane_count: t.tree.pane_count(),
+                active_pane: t.active_pane,
+            })
+            .collect();
+        let panes = s
+            .visible_pane_rects()
+            .into_iter()
+            .map(|(pid, rect, floating)| PanePlacement {
+                pane: pid,
+                rect,
+                focused: pid == focused,
+                floating,
+                title: self
+                    .panes
+                    .get(&pid)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        Some(LayoutSnapshot {
+            session: s.id,
+            session_name: s.name.clone(),
+            total_cols: s.total_cols,
+            total_rows: s.total_rows,
+            tabs,
+            active_tab: s.active_tab().id,
+            focused_pane: focused,
+            panes,
+        })
     }
 
     fn build_frame_update(
@@ -510,11 +1345,77 @@ impl ServerState {
         Some(dirty_frame_to_wire(pane.id, dirty, kitty_flags, title))
     }
 
-    fn broadcast_pane_update(&mut self, pane_id: PaneId, force_full: bool) {
+    fn send_full_visible_frames_to_client(&mut self, client_id: ClientId, session_id: SessionId) {
+        let visible: Vec<PaneId> = self
+            .sessions
+            .get(&session_id)
+            .map(|s| {
+                s.visible_pane_rects()
+                    .into_iter()
+                    .map(|(pid, _, _)| pid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for pid in visible {
+            if let Some(upd) = self.build_frame_update(pid, true) {
+                self.send_to_client(client_id, &ServerMsg::FrameUpdate(upd));
+            }
+        }
+    }
+
+    fn broadcast_layout_and_frames(&mut self, session_id: SessionId, force_full_frames: bool) {
+        let clients: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
+            .collect();
+        if clients.is_empty() {
+            return;
+        }
+        if let Some(layout) = self.build_layout_snapshot(session_id) {
+            let msg = ServerMsg::LayoutUpdate(layout);
+            for &cid in &clients {
+                self.send_to_client(cid, &msg);
+            }
+        }
+        if force_full_frames {
+            let visible: Vec<PaneId> = self
+                .sessions
+                .get(&session_id)
+                .map(|s| {
+                    s.visible_pane_rects()
+                        .into_iter()
+                        .map(|(pid, _, _)| pid)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for pid in visible {
+                if let Some(upd) = self.build_frame_update(pid, true) {
+                    let msg = ServerMsg::FrameUpdate(upd);
+                    for &cid in &clients {
+                        self.send_to_client(cid, &msg);
+                    }
+                }
+            }
+        }
+    }
+
+    fn broadcast_pane_frame(&mut self, pane_id: PaneId, force_full: bool) {
+        let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
+            return;
+        };
+        // Only send frames for panes currently visible on the active tab or floating layer.
+        let is_visible = self.sessions.get(&sid).is_some_and(|s| {
+            s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id)
+                || s.active_tab().tree.contains(pane_id)
+        });
+        if !is_visible {
+            return;
+        }
         let targets: Vec<ClientId> = self
             .clients
             .iter()
-            .filter_map(|(&cid, c)| (c.attached_pane == Some(pane_id)).then_some(cid))
+            .filter_map(|(&cid, c)| (c.attached_session == Some(sid)).then_some(cid))
             .collect();
         if targets.is_empty() {
             return;
@@ -529,28 +1430,86 @@ impl ServerState {
     }
 
     fn handle_pane_exited(&mut self, pane_id: PaneId) {
-        if let Some(pane) = self.panes.remove(&pane_id) {
-            if let Some(token) = pane.pty_token {
-                self.loop_handle.remove(token);
-            }
-            self.sessions.remove(&pane.session_id);
+        let Some(pane) = self.panes.remove(&pane_id) else {
+            return;
+        };
+        if let Some(token) = pane.pty_token {
+            self.loop_handle.remove(token);
         }
-        let targets: Vec<ClientId> = self
-            .clients
-            .iter()
-            .filter_map(|(&cid, c)| (c.attached_pane == Some(pane_id)).then_some(cid))
-            .collect();
-        for cid in targets {
-            if let Some(client) = self.clients.get_mut(&cid) {
-                client.attached_pane = None;
+        let sid = pane.session_id;
+        let Some(prev_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) else {
+            return;
+        };
+
+        let mut session_empty = false;
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            if s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id) {
+                s.floating = None;
+            } else if let Some(tid) = pane.tab_id
+                && let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tid)
+            {
+                match s.tabs[tab_idx].tree.remove(pane_id) {
+                    RemoveOutcome::Empty => {
+                        s.tabs.remove(tab_idx);
+                        if s.tabs.is_empty() {
+                            session_empty = true;
+                        } else if s.active_tab_idx >= s.tabs.len() {
+                            s.active_tab_idx = s.tabs.len() - 1;
+                        }
+                    }
+                    RemoveOutcome::Removed { next_focus } => {
+                        if s.tabs[tab_idx].active_pane == pane_id {
+                            s.tabs[tab_idx].active_pane = next_focus;
+                        }
+                    }
+                    RemoveOutcome::NotFound => {}
+                }
             }
-            self.send_to_client(cid, &ServerMsg::PaneExited { pane: pane_id });
+        }
+
+        if session_empty {
+            self.remove_session(sid);
+        } else if let Some(next_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) {
+            // Previous pane is already gone; send FocusGained to the newly active pane if changed.
+            if prev_focused == pane_id && self.sessions[&sid].window_focused {
+                self.send_focus_event(next_focused, true);
+            }
+            self.apply_session_layout_sizes(sid);
+            self.broadcast_layout_and_frames(sid, true);
         }
     }
 
     fn remove_session(&mut self, session_id: SessionId) {
-        if let Some(session) = self.sessions.remove(&session_id) {
-            self.handle_pane_exited(session.pane_id);
+        let Some(session) = self.sessions.remove(&session_id) else {
+            return;
+        };
+        let mut pane_ids: Vec<PaneId> = session.tabs.iter().flat_map(|t| t.tree.panes()).collect();
+        if let Some(fl) = session.floating {
+            pane_ids.push(fl.pane_id);
+        }
+        for pid in pane_ids {
+            if let Some(pane) = self.panes.remove(&pid)
+                && let Some(token) = pane.pty_token
+            {
+                self.loop_handle.remove(token);
+            }
+        }
+
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
+            .collect();
+        for cid in targets {
+            if let Some(client) = self.clients.get_mut(&cid) {
+                client.attached_session = None;
+            }
+            self.send_to_client(
+                cid,
+                &ServerMsg::SessionClosed {
+                    session: session_id,
+                },
+            );
         }
     }
 
@@ -605,7 +1564,6 @@ pub fn run_server(
         Mode::Level,
     );
 
-    // Keep `listener` alive for the lifetime of `event_loop`.
     let _socket_guard = SocketGuard {
         path: socket_path.to_path_buf(),
     };
@@ -625,7 +1583,7 @@ pub fn run_server(
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let mut state = ServerState::new(loop_handle, shell_override);
+    let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), shell_override);
 
     while !shutdown.load(Ordering::Relaxed) {
         event_loop
@@ -652,15 +1610,36 @@ impl Drop for SocketGuard {
 mod tests {
     use super::*;
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
-    use iskra_proto::{WireKeyAction, WireKeyEvent};
+    use iskra_proto::{Direction, WireKeyAction, WireKeyEvent};
     use iskra_vt::Key;
+    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
 
-    fn wait_for_socket(path: &Path) -> UnixStream {
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_sock(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("iskra-{label}-{}-{n}.sock", std::process::id()))
+    }
+
+    fn connect_ready(path: &Path) -> UnixStream {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Ok(s) = UnixStream::connect(path) {
+            if let Ok(mut s) = UnixStream::connect(path) {
                 s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                write_frame_blocking(
+                    &mut s,
+                    &ClientMsg::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    read_frame_blocking::<_, ServerMsg>(&mut s).unwrap(),
+                    Some(ServerMsg::Welcome {
+                        protocol_version: PROTOCOL_VERSION
+                    })
+                );
                 return s;
             }
             assert!(Instant::now() < deadline, "server socket never appeared");
@@ -681,34 +1660,37 @@ mod tests {
         s
     }
 
+    fn wait_capture_contains(sock: &Path, pane: PaneId, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ctl = connect_ready(sock);
+        loop {
+            write_frame_blocking(&mut ctl, &ClientMsg::CapturePane { pane }).unwrap();
+            if let Ok(Some(ServerMsg::CapturedText { text, .. })) =
+                read_frame_blocking::<_, ServerMsg>(&mut ctl)
+                && text.contains(needle)
+            {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pane {} never captured {needle:?}",
+                pane.0
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn detach_and_reattach_preserves_terminal_state() {
-        let sock = std::env::temp_dir().join(format!("iskra-test-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
+        let sock = temp_sock("detach");
         let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_srv = shutdown.clone();
-        let sock_srv = sock.clone();
-
-        let srv_thread = std::thread::spawn(move || {
-            run_server(&sock_srv, shutdown_srv, Some("/bin/sh".to_string())).unwrap();
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
         });
 
-        // Client 1 attaches, runs `echo slice1_ok`, verifies output, then detaches.
-        let mut c1 = wait_for_socket(&sock);
-        write_frame_blocking(
-            &mut c1,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            read_frame_blocking::<_, ServerMsg>(&mut c1).unwrap(),
-            Some(ServerMsg::Welcome {
-                protocol_version: PROTOCOL_VERSION
-            })
-        );
-
+        let mut c1 = connect_ready(&sock);
         write_frame_blocking(
             &mut c1,
             &ClientMsg::Attach {
@@ -725,7 +1707,6 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         };
 
-        // Send `echo slice1_ok` + Enter via structured KeyInput / Paste.
         write_frame_blocking(
             &mut c1,
             &ClientMsg::Paste {
@@ -751,34 +1732,12 @@ mod tests {
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut saw_output = false;
-        while Instant::now() < deadline {
-            if let Ok(Some(ServerMsg::FrameUpdate(upd))) =
-                read_frame_blocking::<_, ServerMsg>(&mut c1)
-                && frame_text(&upd).contains("slice1_ok")
-            {
-                saw_output = true;
-                break;
-            }
-        }
-        assert!(saw_output, "client 1 did not observe echo output");
+        wait_capture_contains(&sock, pane_id, "slice1_ok");
 
-        // Detach Client 1 completely.
         write_frame_blocking(&mut c1, &ClientMsg::Detach).unwrap();
         drop(c1);
 
-        // Client 2 reattaches to the same "work" session and must immediately see `slice1_ok`.
-        let mut c2 = wait_for_socket(&sock);
-        write_frame_blocking(
-            &mut c2,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION,
-            },
-        )
-        .unwrap();
-        let _ = read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap();
-
+        let mut c2 = connect_ready(&sock);
         write_frame_blocking(
             &mut c2,
             &ClientMsg::Attach {
@@ -790,7 +1749,6 @@ mod tests {
             },
         )
         .unwrap();
-
         match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
             Some(ServerMsg::Attached {
                 pane, session_name, ..
@@ -798,22 +1756,232 @@ mod tests {
                 assert_eq!(pane, pane_id);
                 assert_eq!(session_name, "work");
             }
-            other => panic!("expected Attached on reattach, got {other:?}"),
+            other => panic!("expected Attached, got {other:?}"),
         }
-
+        // Next message is LayoutUpdate, followed by full FrameUpdate.
+        let layout = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(layout.panes.len(), 1);
         match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
             Some(ServerMsg::FrameUpdate(upd)) => {
-                assert!(upd.full, "reattach must deliver full viewport frame");
-                let text = frame_text(&upd);
-                assert!(
-                    text.contains("slice1_ok"),
-                    "reattached screen missing preserved state; got:\n{text}"
-                );
+                assert!(upd.full);
+                assert!(frame_text(&upd).contains("slice1_ok"));
             }
-            other => panic!("expected FrameUpdate on reattach, got {other:?}"),
+            other => panic!("expected FrameUpdate, got {other:?}"),
         }
 
         shutdown.store(true, Ordering::Relaxed);
-        srv_thread.join().unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn split_routes_focus_events_and_broadcasts_layout() {
+        let sock = temp_sock("split-focus");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Attach {
+                session: Some("dev".to_string()),
+                cols: 100,
+                rows: 40,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane1 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        // Enable DEC focus reporting (mode 1004) in pane 1 and echo raw stdin via `cat -v`
+        // so FocusLost (`^[[O`) and FocusGained (`^[[I`) become visible in the pane!
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: pane1,
+                text: "printf '\\033[?1004h'; cat -v\n".to_string(),
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Split horizontally → pane2 takes focus, so pane1 must receive FocusLost (`^[[O`).
+        let mut c2 = connect_ready(&sock);
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SplitPane {
+                session: Some("dev".to_string()),
+                pane: Some(pane1),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: None,
+                focus: true,
+            },
+        )
+        .unwrap();
+        let pane2 = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        assert_ne!(pane1, pane2);
+
+        // Verify layout has 2 side-by-side panes (50 + 50 cols) and pane2 is focused.
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::GetLayout {
+                session: Some("dev".to_string()),
+            },
+        )
+        .unwrap();
+        let layout = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(layout.panes.len(), 2);
+        assert_eq!(layout.focused_pane, pane2);
+        assert_eq!(layout.panes[0].rect.cols, 50);
+        assert_eq!(layout.panes[1].rect.x, 50);
+        assert_eq!(layout.panes[1].rect.cols, 50);
+
+        // Pane 1 must have received FocusLost (`^[[O`).
+        wait_capture_contains(&sock, pane1, "^[[O");
+
+        // Move focus Left back to pane 1 → pane 1 must receive FocusGained (`^[[I`).
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::FocusDirection {
+                session: Some("dev".to_string()),
+                dir: Direction::Left,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::FocusMoved {
+                moved: true,
+                pane: pane1
+            })
+        );
+        wait_capture_contains(&sock, pane1, "^[[I");
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn env_vars_and_floating_popup_lifecycle() {
+        let sock = temp_sock("env-popup");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Attach {
+                session: Some("envtest".to_string()),
+                cols: 100,
+                rows: 40,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let (tab1, pane1) = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::Attached { tab, pane, .. }) => (tab, pane),
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        // Verify ISKRA_* env vars are present inside the spawned shell.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: pane1,
+                text: "echo ENV:$ISKRA_SESSION:$ISKRA_TAB:$ISKRA_PANE\n".to_string(),
+            },
+        )
+        .unwrap();
+        let expected = format!("ENV:envtest:{}:{}", tab1.0, pane1.0);
+        wait_capture_contains(&sock, pane1, &expected);
+
+        // Open a floating popup running a shell, verify layout & focus, then close it.
+        let mut c2 = connect_ready(&sock);
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::OpenPopup {
+                session: Some("envtest".to_string()),
+                width_pct: 80,
+                height_pct: 70,
+                cwd: None,
+                command: None,
+            },
+        )
+        .unwrap();
+        let popup_pane = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated for popup, got {other:?}"),
+        };
+
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::GetLayout {
+                session: Some("envtest".to_string()),
+            },
+        )
+        .unwrap();
+        let layout = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(layout.focused_pane, popup_pane);
+        assert_eq!(layout.panes.len(), 2);
+        assert!(layout.panes[1].floating);
+        assert_eq!(layout.panes[1].rect.cols, 80);
+        assert_eq!(layout.panes[1].rect.rows, 28);
+
+        // Close popup → focus returns to pane1.
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::ClosePopup {
+                session: Some("envtest".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::GetLayout {
+                session: Some("envtest".to_string()),
+            },
+        )
+        .unwrap();
+        let after = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(after.focused_pane, pane1);
+        assert_eq!(after.panes.len(), 1);
+        assert!(!after.panes[0].floating);
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }
