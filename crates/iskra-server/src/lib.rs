@@ -1,0 +1,17 @@
+//! Headless multiplexer daemon owning PTYs, `libghostty-vt` terminals, and layout state.
+
+use iskra_proto::PROTOCOL_VERSION;
+
+pub fn banner() -> String {
+    format!("iskra-server (proto v{PROTOCOL_VERSION})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banner_contains_protocol_version() {
+        assert!(banner().contains("proto v1"));
+    }
+}

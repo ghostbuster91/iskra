@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/iskra-proto",
+    "crates/iskra-server",
+    "crates/iskra-gui",
+    "crates/iskra-cli",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+iskra-proto = { path = "crates/iskra-proto" }
+
+[workspace.lints.clippy]
+all = "warn"
