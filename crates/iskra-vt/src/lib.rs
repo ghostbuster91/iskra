@@ -97,8 +97,48 @@ pub struct Cell {
     pub faint: bool,
     pub invisible: bool,
     pub strikethrough: bool,
+    pub has_hyperlink: bool,
     pub underline: UnderlineStyle,
     pub width: CellWidth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardLocation {
+    Standard,
+    Selection,
+    Primary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressState {
+    Remove,
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressReport {
+    pub state: ProgressState,
+    /// `0..=100`, or `None` when omitted by the emitter (e.g. `Remove` / `Indeterminate`).
+    pub progress: Option<u8>,
+}
+
+/// Side-effect events emitted synchronously by `libghostty-vt` during `vt_write`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalEvent {
+    Bell,
+    PwdChanged(Option<String>),
+    ClipboardWrite {
+        location: ClipboardLocation,
+        text: String,
+    },
+    DesktopNotification {
+        title: String,
+        body: String,
+    },
+    ProgressReport(ProgressReport),
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +163,7 @@ impl Frame {
             faint: false,
             invisible: false,
             strikethrough: false,
+            has_hyperlink: false,
             underline: UnderlineStyle::None,
             width: CellWidth::Narrow,
         };
@@ -161,6 +202,7 @@ impl Frame {
                 faint: false,
                 invisible: false,
                 strikethrough: false,
+                has_hyperlink: false,
                 underline: UnderlineStyle::None,
                 width: CellWidth::Narrow,
             };
@@ -485,11 +527,20 @@ impl Theme {
 
 struct CallbackState {
     pty_writes: Vec<Vec<u8>>,
+    events: Vec<TerminalEvent>,
     title_dirty: bool,
     cols: u16,
     rows: u16,
     cell_width_px: u32,
     cell_height_px: u32,
+}
+
+unsafe fn ghostty_str_to_lossy(s: ffi::GhosttyString) -> String {
+    if s.ptr.is_null() || s.len == 0 {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 extern "C" fn on_write_pty(
@@ -506,12 +557,137 @@ extern "C" fn on_write_pty(
     state.pty_writes.push(slice.to_vec());
 }
 
+extern "C" fn on_bell(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    state.events.push(TerminalEvent::Bell);
+}
+
 extern "C" fn on_title_changed(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
     let state = unsafe { &mut *(userdata as *mut CallbackState) };
     state.title_dirty = true;
+}
+
+extern "C" fn on_pwd_changed(terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let pwd = parse_terminal_pwd(terminal);
+    state.events.push(TerminalEvent::PwdChanged(pwd));
+}
+
+extern "C" fn on_color_scheme(
+    _terminal: ffi::GhosttyTerminal,
+    _userdata: *mut c_void,
+    out_scheme: *mut c_int,
+) -> bool {
+    if out_scheme.is_null() {
+        return false;
+    }
+    unsafe {
+        *out_scheme = ffi::GHOSTTY_COLOR_SCHEME_DARK;
+    }
+    true
+}
+
+extern "C" fn on_clipboard_write(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    write: *const ffi::GhosttyClipboardWrite,
+) -> c_int {
+    if userdata.is_null() || write.is_null() {
+        return ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+    }
+    let w = unsafe { &*write };
+    if w.size < std::mem::size_of::<ffi::GhosttyClipboardWrite>() {
+        return ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+    }
+    let location = match w.location {
+        ffi::GHOSTTY_CLIPBOARD_LOCATION_SELECTION => ClipboardLocation::Selection,
+        ffi::GHOSTTY_CLIPBOARD_LOCATION_PRIMARY => ClipboardLocation::Primary,
+        _ => ClipboardLocation::Standard,
+    };
+    let text = if w.contents.is_null() || w.contents_len == 0 {
+        String::new()
+    } else {
+        let items = unsafe { std::slice::from_raw_parts(w.contents, w.contents_len) };
+        let preferred = items
+            .iter()
+            .find(|c| {
+                let mime = unsafe { ghostty_str_to_lossy(c.mime) };
+                mime.eq_ignore_ascii_case("text/plain;charset=utf-8")
+                    || mime.eq_ignore_ascii_case("text/plain")
+                    || mime.is_empty()
+            })
+            .or_else(|| items.first());
+        preferred
+            .map(|c| unsafe { ghostty_str_to_lossy(c.data) })
+            .unwrap_or_default()
+    };
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    state
+        .events
+        .push(TerminalEvent::ClipboardWrite { location, text });
+    ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+}
+
+extern "C" fn on_desktop_notification(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    notif: *const ffi::GhosttyTerminalDesktopNotification,
+) {
+    if userdata.is_null() || notif.is_null() {
+        return;
+    }
+    let n = unsafe { &*notif };
+    if n.size < std::mem::size_of::<ffi::GhosttyTerminalDesktopNotification>() {
+        return;
+    }
+    let title = unsafe { ghostty_str_to_lossy(n.title) };
+    let body = unsafe { ghostty_str_to_lossy(n.body) };
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    state
+        .events
+        .push(TerminalEvent::DesktopNotification { title, body });
+}
+
+extern "C" fn on_progress_report(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const ffi::GhosttyTerminalProgressReport,
+) {
+    if userdata.is_null() || report.is_null() {
+        return;
+    }
+    let r = unsafe { &*report };
+    if r.size < std::mem::size_of::<ffi::GhosttyTerminalProgressReport>() {
+        return;
+    }
+    let state_kind = match r.state {
+        ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_SET => ProgressState::Set,
+        ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_ERROR => ProgressState::Error,
+        ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_INDETERMINATE => ProgressState::Indeterminate,
+        ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_PAUSE => ProgressState::Pause,
+        _ => ProgressState::Remove,
+    };
+    let progress = if r.progress >= 0 {
+        Some((r.progress as u8).min(100))
+    } else {
+        None
+    };
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    state
+        .events
+        .push(TerminalEvent::ProgressReport(ProgressReport {
+            state: state_kind,
+            progress,
+        }));
 }
 
 extern "C" fn on_xtversion(
@@ -690,6 +866,7 @@ impl Terminal {
 
         let mut callbacks = Box::new(CallbackState {
             pty_writes: Vec::new(),
+            events: Vec::new(),
             title_dirty: false,
             cols,
             rows,
@@ -711,8 +888,18 @@ impl Terminal {
             );
             ffi::ghostty_terminal_set(
                 raw,
+                ffi::GHOSTTY_TERMINAL_OPT_BELL,
+                on_bell as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
                 ffi::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
                 on_title_changed as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
+                on_pwd_changed as *const c_void,
             );
             ffi::ghostty_terminal_set(
                 raw,
@@ -726,8 +913,28 @@ impl Terminal {
             );
             ffi::ghostty_terminal_set(
                 raw,
+                ffi::GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                on_color_scheme as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
                 ffi::GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
                 on_device_attributes as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                on_clipboard_write as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                on_desktop_notification as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                on_progress_report as *const c_void,
             );
 
             let scrollback: usize = 100_000;
@@ -801,6 +1008,171 @@ impl Terminal {
 
     pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.callbacks.pty_writes)
+    }
+
+    pub fn take_events(&mut self) -> Vec<TerminalEvent> {
+        std::mem::take(&mut self.callbacks.events)
+    }
+
+    pub fn viewport_active(&self) -> bool {
+        let mut active = true;
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE,
+                (&mut active as *mut bool).cast(),
+            )
+        };
+        res != ffi::GHOSTTY_SUCCESS || active
+    }
+
+    /// Look up the OSC 8 hyperlink URI at a 0-based viewport `(col, row)` cell, if present.
+    pub fn hyperlink_at_viewport(&self, col: u16, row: u16) -> Option<String> {
+        let point = ffi::GhosttyPoint {
+            tag: ffi::GHOSTTY_POINT_TAG_VIEWPORT,
+            value: ffi::GhosttyPointValue {
+                coordinate: ffi::GhosttyPointCoordinate {
+                    x: col,
+                    y: u32::from(row),
+                },
+            },
+        };
+        let mut gref = ffi::GhosttyGridRef::default();
+        let res = unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        let mut out_len: usize = 0;
+        let res = unsafe {
+            ffi::ghostty_grid_ref_hyperlink_uri(&gref, buf.as_mut_ptr(), buf.len(), &mut out_len)
+        };
+        if res == ffi::GHOSTTY_SUCCESS {
+            if out_len == 0 {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&buf[..out_len]).into_owned())
+            }
+        } else if res == ffi::GHOSTTY_OUT_OF_SPACE && out_len > 0 {
+            let mut dyn_buf = vec![0u8; out_len];
+            let mut written: usize = 0;
+            let res2 = unsafe {
+                ffi::ghostty_grid_ref_hyperlink_uri(
+                    &gref,
+                    dyn_buf.as_mut_ptr(),
+                    dyn_buf.len(),
+                    &mut written,
+                )
+            };
+            if res2 == ffi::GHOSTTY_SUCCESS && written > 0 {
+                Some(String::from_utf8_lossy(&dyn_buf[..written]).into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Jump viewport to the previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt row.
+    /// Returns `true` if the viewport scrolled.
+    pub fn jump_to_prompt(&mut self, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let mut sb = ffi::GhosttyTerminalScrollbar::default();
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&mut sb as *mut ffi::GhosttyTerminalScrollbar).cast(),
+            )
+        };
+        if res != ffi::GHOSTTY_SUCCESS || sb.total == 0 {
+            return false;
+        }
+        let max_offset = sb.total.saturating_sub(sb.len);
+        let cur = sb.offset.min(max_offset);
+
+        let is_prompt_row = |y: u64| -> bool {
+            let Ok(y32) = u32::try_from(y) else {
+                return false;
+            };
+            let point = ffi::GhosttyPoint {
+                tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
+                value: ffi::GhosttyPointValue {
+                    coordinate: ffi::GhosttyPointCoordinate { x: 0, y: y32 },
+                },
+            };
+            let mut gref = ffi::GhosttyGridRef::default();
+            if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
+                != ffi::GHOSTTY_SUCCESS
+            {
+                return false;
+            }
+            let mut row: ffi::GhosttyRow = 0;
+            if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut row) } != ffi::GHOSTTY_SUCCESS {
+                return false;
+            }
+            let mut sem: c_int = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
+            unsafe {
+                ffi::ghostty_row_get(
+                    row,
+                    ffi::GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                    (&mut sem as *mut c_int).cast(),
+                );
+            }
+            sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT
+        };
+
+        let target: Option<u64> = if delta < 0 {
+            let mut remaining = delta.unsigned_abs();
+            let mut found = None;
+            let mut y = cur;
+            while y > 0 {
+                y -= 1;
+                if is_prompt_row(y) {
+                    remaining -= 1;
+                    found = Some(y);
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            let mut remaining = delta as usize;
+            let mut found = None;
+            for y in (cur + 1)..sb.total {
+                if is_prompt_row(y) {
+                    remaining -= 1;
+                    found = Some(y.min(max_offset));
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if found.is_none() && cur < max_offset {
+                Some(max_offset)
+            } else {
+                found
+            }
+        };
+
+        if let Some(row) = target
+            && row != cur
+        {
+            let behavior = ffi::GhosttyTerminalScrollViewport {
+                tag: ffi::GHOSTTY_SCROLL_VIEWPORT_ROW,
+                value: ffi::GhosttyTerminalScrollViewportValue { row: row as usize },
+            };
+            unsafe {
+                ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_title_if_changed(&mut self) -> Option<String> {
@@ -1036,26 +1408,7 @@ impl Terminal {
     /// Returns the working directory reported via OSC 7 / OSC 9 / OSC 1337, if set.
     /// Strips a leading `file://<host>` URI prefix and percent-decodes it when present.
     pub fn pwd(&self) -> Option<String> {
-        let mut raw = ffi::GhosttyString::default();
-        let res = unsafe {
-            ffi::ghostty_terminal_get(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_DATA_PWD,
-                (&mut raw as *mut ffi::GhosttyString).cast(),
-            )
-        };
-        if res != ffi::GHOSTTY_SUCCESS || raw.ptr.is_null() || raw.len == 0 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
-        let s = String::from_utf8_lossy(bytes);
-        let path = if let Some(rest) = s.strip_prefix("file://") {
-            let idx = rest.find('/')?;
-            percent_decode(&rest[idx..])
-        } else {
-            s.into_owned()
-        };
-        if path.is_empty() { None } else { Some(path) }
+        parse_terminal_pwd(self.raw)
     }
 
     /// Encode a pane-local mouse event using `libghostty-vt`'s live mouse tracking
@@ -1168,6 +1521,7 @@ impl Terminal {
 
     /// Snapshot the current viewport into a full `Frame` and clear dirty flags.
     pub fn snapshot_frame(&mut self) -> Frame {
+        let _ = self.update_render_state();
         let dirty = self.extract_dirty_frame(true);
         let mut frame = Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg);
         frame.apply_dirty_rows(dirty);
@@ -1301,6 +1655,21 @@ impl Terminal {
                 }
 
                 if row_dirty {
+                    let mut raw_row: ffi::GhosttyRow = 0;
+                    let mut row_has_hyperlink = false;
+                    if ffi::ghostty_render_state_row_get(
+                        self.row_iter,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                        (&mut raw_row as *mut ffi::GhosttyRow).cast(),
+                    ) == ffi::GHOSTTY_SUCCESS
+                    {
+                        ffi::ghostty_row_get(
+                            raw_row,
+                            ffi::GHOSTTY_ROW_DATA_HYPERLINK,
+                            (&mut row_has_hyperlink as *mut bool).cast(),
+                        );
+                    }
+
                     let mut row_cells_vec = Vec::with_capacity(cols as usize);
                     ffi::ghostty_render_state_row_get(
                         self.row_iter,
@@ -1324,7 +1693,7 @@ impl Terminal {
                         );
 
                         // Fast path for plain empty cells (~75% of a typical terminal viewport).
-                        if grapheme_len == 0 && !has_styling {
+                        if grapheme_len == 0 && !has_styling && !row_has_hyperlink {
                             let mut bg_raw = ffi::GhosttyColorRgb::default();
                             let bg_res = ffi::ghostty_render_state_row_cells_get(
                                 self.row_cells,
@@ -1347,6 +1716,7 @@ impl Terminal {
                                 faint: false,
                                 invisible: false,
                                 strikethrough: false,
+                                has_hyperlink: false,
                                 underline: UnderlineStyle::None,
                                 width: CellWidth::Narrow,
                             });
@@ -1359,6 +1729,15 @@ impl Terminal {
                             ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
                             (&mut raw_cell as *mut ffi::GhosttyCell).cast(),
                         );
+
+                        let mut has_hyperlink = false;
+                        if row_has_hyperlink {
+                            ffi::ghostty_cell_get(
+                                raw_cell,
+                                ffi::GHOSTTY_CELL_DATA_HAS_HYPERLINK,
+                                (&mut has_hyperlink as *mut bool).cast(),
+                            );
+                        }
 
                         let mut wide_raw: c_int = ffi::GHOSTTY_CELL_WIDE_NARROW;
                         ffi::ghostty_cell_get(
@@ -1480,6 +1859,7 @@ impl Terminal {
                             faint,
                             invisible,
                             strikethrough,
+                            has_hyperlink,
                             underline,
                             width,
                         });
@@ -1530,6 +1910,29 @@ impl Drop for Terminal {
             ffi::ghostty_terminal_free(self.raw);
         }
     }
+}
+
+fn parse_terminal_pwd(terminal: ffi::GhosttyTerminal) -> Option<String> {
+    let mut raw = ffi::GhosttyString::default();
+    let res = unsafe {
+        ffi::ghostty_terminal_get(
+            terminal,
+            ffi::GHOSTTY_TERMINAL_DATA_PWD,
+            (&mut raw as *mut ffi::GhosttyString).cast(),
+        )
+    };
+    if res != ffi::GHOSTTY_SUCCESS || raw.ptr.is_null() || raw.len == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+    let s = String::from_utf8_lossy(bytes);
+    let path = if let Some(rest) = s.strip_prefix("file://") {
+        let idx = rest.find('/')?;
+        percent_decode(&rest[idx..])
+    } else {
+        s.into_owned()
+    };
+    if path.is_empty() { None } else { Some(path) }
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1667,5 +2070,87 @@ mod tests {
         // OSC 7 pwd reporting with percent-encoded space.
         term.vt_write(b"\x1b]7;file://beast/home/kghost/my%20dir\x07");
         assert_eq!(term.pwd().as_deref(), Some("/home/kghost/my dir"));
+    }
+
+    #[test]
+    fn handles_osc52_osc8_notifications_progress_bell_color_scheme_and_osc133() {
+        let mut term = Terminal::new(80, 5, 10, 20).expect("terminal init");
+
+        // OSC 52 clipboard write ("hello world" = aGVsbG8gd29ybGQ=).
+        term.vt_write(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        // OSC 9 & OSC 777 desktop notifications.
+        term.vt_write(b"\x1b]9;build finished\x07");
+        term.vt_write(b"\x1b]777;notify;cargo;all tests passed\x07");
+        // OSC 9;4 determinate progress (42%) then remove.
+        term.vt_write(b"\x1b]9;4;1;42\x07");
+        term.vt_write(b"\x1b]9;4;0\x07");
+        // BEL.
+        term.vt_write(b"\x07");
+        // OSC 7 pwd change.
+        term.vt_write(b"\x1b]7;file://beast/tmp/demo\x07");
+
+        let events = term.take_events();
+        assert!(events.contains(&TerminalEvent::ClipboardWrite {
+            location: ClipboardLocation::Standard,
+            text: "hello world".to_string(),
+        }));
+        assert!(events.contains(&TerminalEvent::DesktopNotification {
+            title: String::new(),
+            body: "build finished".to_string(),
+        }));
+        assert!(events.contains(&TerminalEvent::DesktopNotification {
+            title: "cargo".to_string(),
+            body: "all tests passed".to_string(),
+        }));
+        assert!(
+            events.contains(&TerminalEvent::ProgressReport(ProgressReport {
+                state: ProgressState::Set,
+                progress: Some(42),
+            }))
+        );
+        assert!(
+            events.contains(&TerminalEvent::ProgressReport(ProgressReport {
+                state: ProgressState::Remove,
+                progress: None,
+            }))
+        );
+        assert!(events.contains(&TerminalEvent::Bell));
+        assert!(events.contains(&TerminalEvent::PwdChanged(Some("/tmp/demo".to_string()))));
+
+        // CSI ? 996 n dark color scheme query -> CSI ? 997 ; 1 n.
+        term.vt_write(b"\x1b[?996n");
+        let writes = term.take_pty_writes();
+        assert!(
+            writes.iter().any(|w| w == b"\x1b[?997;1n"),
+            "expected dark color scheme report, got {writes:?}"
+        );
+
+        // OSC 8 hyperlink: cell metadata + grid_ref URI lookup.
+        term.vt_write(b"\x1b]8;;https://example.org/docs\x07click\x1b]8;;\x07 plain");
+        let frame = term.snapshot_frame();
+        assert!(frame.cell(0, 0).unwrap().has_hyperlink);
+        assert!(frame.cell(0, 4).unwrap().has_hyperlink);
+        assert!(!frame.cell(0, 6).unwrap().has_hyperlink);
+        assert_eq!(
+            term.hyperlink_at_viewport(2, 0).as_deref(),
+            Some("https://example.org/docs")
+        );
+        assert_eq!(term.hyperlink_at_viewport(6, 0), None);
+
+        // OSC 133 semantic prompt marks across scrollback + prompt jump.
+        term.vt_write(b"\r\n\x1b]133;A\x07prompt1$ \x1b]133;B\x07cmd1\r\n");
+        for i in 0..8 {
+            term.vt_write(format!("out {i}\r\n").as_bytes());
+        }
+        term.vt_write(b"\x1b]133;A\x07prompt2$ \x1b]133;B\x07");
+        assert!(term.viewport_active());
+        assert!(term.jump_to_prompt(-1));
+        assert!(!term.viewport_active());
+        let scrolled = term.snapshot_frame();
+        let top_line: String = (0..8)
+            .map(|c| scrolled.cell(0, c).unwrap().text.as_str())
+            .collect();
+        assert_eq!(top_line, "prompt1$");
+        assert!(term.jump_to_prompt(1));
     }
 }

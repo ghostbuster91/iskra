@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -134,8 +134,18 @@ pub struct WireCell {
     pub faint: bool,
     pub invisible: bool,
     pub strikethrough: bool,
+    pub has_hyperlink: bool,
     pub underline: WireUnderline,
     pub width: WireCellWidth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireProgressState {
+    Remove,
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
 }
 
 /// Compact run-length encoded cell element within a `WireFrameUpdate` row.
@@ -275,6 +285,19 @@ pub enum ClientMsg {
     ScrollBottom {
         pane: PaneId,
     },
+    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt.
+    JumpPrompt {
+        pane: PaneId,
+        delta: isize,
+    },
+    /// Query the OSC 8 hyperlink URI at a 0-based viewport `(row, col)` cell.
+    QueryHyperlink {
+        pane: PaneId,
+        row: u16,
+        col: u16,
+        /// When `true`, client intends to open the URL (`Ctrl+click`); when `false`, hover preview.
+        open: bool,
+    },
     /// Acknowledge rendering of a `WireFrameUpdate { seq, .. }` for 1-in-flight backpressure pacing.
     FrameAck {
         seq: u64,
@@ -381,6 +404,35 @@ pub enum ServerMsg {
     CapturedText {
         pane: PaneId,
         text: String,
+    },
+    /// OSC 52 / OSC 1337 clipboard write forwarded to attached GUI clients.
+    ClipboardSet {
+        pane: PaneId,
+        text: String,
+    },
+    /// OSC 9 / OSC 777 desktop notification forwarded to attached GUI clients.
+    DesktopNotification {
+        pane: PaneId,
+        title: String,
+        body: String,
+    },
+    /// OSC 9;4 progress indicator forwarded to attached GUI clients.
+    ProgressReport {
+        pane: PaneId,
+        state: WireProgressState,
+        progress: Option<u8>,
+    },
+    /// Terminal BEL (`0x07`) notification forwarded to attached GUI clients.
+    Bell {
+        pane: PaneId,
+    },
+    /// Response to `ClientMsg::QueryHyperlink`.
+    HyperlinkUri {
+        pane: PaneId,
+        row: u16,
+        col: u16,
+        uri: Option<String>,
+        open: bool,
     },
     SessionClosed {
         session: SessionId,

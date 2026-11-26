@@ -2,12 +2,12 @@
 
 use iskra_proto::{
     PaneId, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
-    WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WireRgb,
-    WireUnderline,
+    WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
+    WireProgressState, WireRgb, WireUnderline,
 };
 use iskra_vt::{
     Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods,
-    MouseAction, MouseButton, MouseInput, Rgb, UnderlineStyle,
+    MouseAction, MouseButton, MouseInput, ProgressState, Rgb, UnderlineStyle,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -44,6 +44,7 @@ pub fn cell_to_wire(c: Cell) -> WireCell {
         faint: c.faint,
         invisible: c.invisible,
         strikethrough: c.strikethrough,
+        has_hyperlink: c.has_hyperlink,
         underline: match c.underline {
             UnderlineStyle::None => WireUnderline::None,
             UnderlineStyle::Single => WireUnderline::Single,
@@ -68,8 +69,19 @@ fn is_plain_blank(c: &Cell) -> bool {
         && !c.faint
         && !c.invisible
         && !c.strikethrough
+        && !c.has_hyperlink
         && c.underline == UnderlineStyle::None
         && c.width == CellWidth::Narrow
+}
+
+pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
+    match s {
+        ProgressState::Remove => WireProgressState::Remove,
+        ProgressState::Set => WireProgressState::Set,
+        ProgressState::Error => WireProgressState::Error,
+        ProgressState::Indeterminate => WireProgressState::Indeterminate,
+        ProgressState::Pause => WireProgressState::Pause,
+    }
 }
 
 fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {

@@ -880,6 +880,7 @@ mod tests {
             faint: false,
             invisible: false,
             strikethrough: false,
+            has_hyperlink: false,
             underline: UnderlineStyle::None,
             width: CellWidth::Narrow,
         }

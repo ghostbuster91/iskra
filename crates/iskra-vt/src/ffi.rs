@@ -233,26 +233,135 @@ pub const GHOSTTY_DA_FEATURE_ANSI_COLOR: u16 = 22;
 pub const GHOSTTY_DA_FEATURE_CLIPBOARD: u16 = 52;
 pub const GHOSTTY_DA_DEVICE_TYPE_VT220: u16 = 1;
 
+pub const GHOSTTY_COLOR_SCHEME_LIGHT: c_int = 0;
+pub const GHOSTTY_COLOR_SCHEME_DARK: c_int = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhosttyTerminalScrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub const GHOSTTY_CLIPBOARD_LOCATION_STANDARD: c_int = 0;
+pub const GHOSTTY_CLIPBOARD_LOCATION_SELECTION: c_int = 1;
+pub const GHOSTTY_CLIPBOARD_LOCATION_PRIMARY: c_int = 2;
+
+pub const GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS: c_int = 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyClipboardContent {
+    pub mime: GhosttyString,
+    pub data: GhosttyString,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyClipboardWrite {
+    pub size: usize,
+    pub location: c_int,
+    pub contents: *const GhosttyClipboardContent,
+    pub contents_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalDesktopNotification {
+    pub size: usize,
+    pub title: GhosttyString,
+    pub body: GhosttyString,
+}
+
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE: c_int = 0;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_SET: c_int = 1;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_ERROR: c_int = 2;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_INDETERMINATE: c_int = 3;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_PAUSE: c_int = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalProgressReport {
+    pub size: usize,
+    pub state: c_int,
+    pub progress: i8,
+}
+
+pub const GHOSTTY_POINT_TAG_ACTIVE: c_int = 0;
+pub const GHOSTTY_POINT_TAG_VIEWPORT: c_int = 1;
+pub const GHOSTTY_POINT_TAG_SCREEN: c_int = 2;
+pub const GHOSTTY_POINT_TAG_HISTORY: c_int = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhosttyPointCoordinate {
+    pub x: u16,
+    pub y: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyPointValue {
+    pub coordinate: GhosttyPointCoordinate,
+    pub _padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyPoint {
+    pub tag: c_int,
+    pub value: GhosttyPointValue,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyGridRef {
+    pub size: usize,
+    pub node: *mut c_void,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Default for GhosttyGridRef {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>(),
+            node: std::ptr::null_mut(),
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
 // Terminal options (GhosttyTerminalOption)
 pub const GHOSTTY_TERMINAL_OPT_USERDATA: c_int = 0;
 pub const GHOSTTY_TERMINAL_OPT_WRITE_PTY: c_int = 1;
+pub const GHOSTTY_TERMINAL_OPT_BELL: c_int = 2;
 pub const GHOSTTY_TERMINAL_OPT_XTVERSION: c_int = 4;
 pub const GHOSTTY_TERMINAL_OPT_TITLE_CHANGED: c_int = 5;
 pub const GHOSTTY_TERMINAL_OPT_SIZE: c_int = 6;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_SCHEME: c_int = 7;
 pub const GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES: c_int = 8;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND: c_int = 11;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: c_int = 12;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_CURSOR: c_int = 13;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: c_int = 14;
+pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: c_int = 25;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE: c_int = 26;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: c_int = 28;
+pub const GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION: c_int = 29;
+pub const GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT: c_int = 30;
 
 // Terminal data (GhosttyTerminalData)
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
 pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS: c_int = 8;
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
 pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: c_int = 11;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
 pub const GHOSTTY_TERMINAL_DATA_PWD: c_int = 13;
+pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: c_int = 32;
 pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
 
 // RenderState dirty values
@@ -282,8 +391,16 @@ pub const GHOSTTY_RENDER_STATE_OPTION_DIRTY: c_int = 0;
 
 // RenderStateRow data & options
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_RAW: c_int = 2;
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
 pub const GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY: c_int = 0;
+
+// Row data & semantic prompt values (screen.h)
+pub const GHOSTTY_ROW_DATA_HYPERLINK: c_int = 5;
+pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: c_int = 6;
+pub const GHOSTTY_ROW_SEMANTIC_NONE: c_int = 0;
+pub const GHOSTTY_ROW_SEMANTIC_PROMPT: c_int = 1;
+pub const GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION: c_int = 2;
 
 // RenderStateRowCells data
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: c_int = 1;
@@ -296,6 +413,7 @@ pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: c_int = 9;
 
 // Cell data & wide values
 pub const GHOSTTY_CELL_DATA_WIDE: c_int = 3;
+pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: c_int = 7;
 pub const GHOSTTY_CELL_WIDE_NARROW: c_int = 0;
 pub const GHOSTTY_CELL_WIDE_WIDE: c_int = 1;
 pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: c_int = 2;
@@ -411,6 +529,21 @@ unsafe extern "C" {
         terminal: GhosttyTerminal,
         behavior: GhosttyTerminalScrollViewport,
     );
+    pub fn ghostty_terminal_grid_ref(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyGridRef,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_row(
+        ref_: *const GhosttyGridRef,
+        out_row: *mut GhosttyRow,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_hyperlink_uri(
+        ref_: *const GhosttyGridRef,
+        buf: *mut u8,
+        buf_len: usize,
+        out_len: *mut usize,
+    ) -> GhosttyResult;
 
     pub fn ghostty_render_state_new(
         allocator: *const GhosttyAllocator,
@@ -466,6 +599,7 @@ unsafe extern "C" {
     ) -> GhosttyResult;
 
     pub fn ghostty_cell_get(cell: GhosttyCell, data: c_int, out: *mut c_void) -> GhosttyResult;
+    pub fn ghostty_row_get(row: GhosttyRow, data: c_int, out: *mut c_void) -> GhosttyResult;
 
     pub fn ghostty_color_palette_default(out: *mut GhosttyColorRgb);
 

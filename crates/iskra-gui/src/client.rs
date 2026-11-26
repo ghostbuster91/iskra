@@ -156,6 +156,7 @@ fn wire_cell(c: WireCell) -> Cell {
         faint: c.faint,
         invisible: c.invisible,
         strikethrough: c.strikethrough,
+        has_hyperlink: c.has_hyperlink,
         underline: match c.underline {
             WireUnderline::None => UnderlineStyle::None,
             WireUnderline::Single => UnderlineStyle::Single,
@@ -198,6 +199,7 @@ fn decode_row_runs(
                         faint: false,
                         invisible: false,
                         strikethrough: false,
+                        has_hyperlink: false,
                         underline: UnderlineStyle::None,
                         width: CellWidth::Narrow,
                     });

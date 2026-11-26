@@ -3,12 +3,12 @@
 //! Renders tiled split trees with crisp 1.5–2px borders, a native bottom tab strip,
 //! floating PTY popup frames, and optional diagnostic overlays in a single instanced pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement};
+use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement, TabId, WireProgressState};
 use iskra_vt::{CursorStyle, Frame, Rgb, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -49,6 +49,10 @@ pub struct SceneChrome<'a> {
     pub session_name: &'a str,
     pub selection: Option<Selection>,
     pub rename_prompt: Option<&'a str>,
+    pub attention_tabs: &'a HashSet<TabId>,
+    pub progress: Option<(WireProgressState, Option<u8>)>,
+    pub hovered_link: Option<(PaneId, u16, u16, &'a str)>,
+    pub toast: Option<(&'a str, &'a str)>,
 }
 
 #[repr(C)]
@@ -430,6 +434,7 @@ impl GpuRenderer {
         origin: (f32, f32),
         pane_focused: bool,
         selection: Option<Selection>,
+        hovered_link: Option<(PaneId, u16, u16, &str)>,
     ) {
         let (origin_x, origin_y) = origin;
         let m = text.metrics();
@@ -437,6 +442,9 @@ impl GpuRenderer {
         let rows = frame.rows as usize;
         let glyph_start = glyphs.len();
         let pane_sel = selection.filter(|s| s.pane == pane_id);
+        let link_row_hover = hovered_link
+            .filter(|(pid, _, _, _)| *pid == pane_id)
+            .map(|(_, r, c, _)| (r as usize, c as usize));
 
         for r in 0..rows {
             let y = origin_y + r as f32 * m.height;
@@ -453,7 +461,23 @@ impl GpuRenderer {
                     ));
                 }
                 match cell.underline {
-                    UnderlineStyle::None => {}
+                    UnderlineStyle::None => {
+                        if cell.has_hyperlink {
+                            let is_hovered = link_row_hover == Some((r, c));
+                            let (thick, col) = if is_hovered {
+                                (1.75, [0.494, 0.612, 0.847, 1.0])
+                            } else {
+                                (1.0, cell.fg.to_f32_rgba(0.4))
+                            };
+                            instances.push(Instance::solid(
+                                x,
+                                y + m.height - 2.0,
+                                m.width,
+                                thick,
+                                col,
+                            ));
+                        }
+                    }
                     UnderlineStyle::Curly => {
                         instances.push(Instance::undercurl(
                             x,
@@ -607,6 +631,7 @@ impl GpuRenderer {
                         (ox, oy),
                         window_focused && p.focused,
                         chrome.selection,
+                        chrome.hovered_link,
                     );
                 }
 
@@ -657,6 +682,32 @@ impl GpuRenderer {
                 1.0,
                 [0.22, 0.24, 0.30, 1.0],
             ));
+
+            // OSC 9;4 progress bar along the top edge of the tab bar.
+            if let Some((prog_state, pct)) = chrome.progress
+                && prog_state != WireProgressState::Remove
+            {
+                let (frac, color) = match prog_state {
+                    WireProgressState::Set => (
+                        (pct.unwrap_or(0) as f32 / 100.0).clamp(0.02, 1.0),
+                        [0.494, 0.612, 0.847, 1.0], // Kanagawa crystalBlue
+                    ),
+                    WireProgressState::Error => (
+                        (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
+                        [0.910, 0.141, 0.141, 1.0], // Kanagawa samuraiRed
+                    ),
+                    WireProgressState::Pause => (
+                        (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
+                        [0.902, 0.765, 0.518, 1.0], // Kanagawa carpYellow
+                    ),
+                    WireProgressState::Indeterminate => (0.35, [0.478, 0.659, 0.624, 1.0]),
+                    WireProgressState::Remove => (0.0, [0.0; 4]),
+                };
+                if frac > 0.0 {
+                    self.instances
+                        .push(Instance::solid(0.0, bar_y, vw * frac, 2.5, color));
+                }
+            }
 
             let mut bar_glyphs = Vec::new();
             let text_y = bar_y + ((bar_h - m.height) * 0.5).floor();
@@ -721,19 +772,23 @@ impl GpuRenderer {
                 // Tab pills
                 for t in &layout.tabs {
                     let is_default_name = t.name == t.index.to_string();
+                    let has_attention = !t.active && chrome.attention_tabs.contains(&t.id);
+                    let attn_mark = if has_attention { " •" } else { "" };
                     let suffix = match (t.pane_count > 1, t.zoomed) {
                         (true, true) => format!(" [{}Z]", t.pane_count),
                         (true, false) => format!(" [{}]", t.pane_count),
                         (false, _) => String::new(),
                     };
                     let label = if is_default_name {
-                        format!(" {}{suffix} ", t.index)
+                        format!(" {}{suffix}{attn_mark} ", t.index)
                     } else {
-                        format!(" {}:{}{suffix} ", t.index, t.name)
+                        format!(" {}:{}{suffix}{attn_mark} ", t.index, t.name)
                     };
                     let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
                     let (pill_bg, pill_fg) = if t.active {
                         ([0.176, 0.310, 0.404, 1.0], [0.863, 0.843, 0.729, 1.0])
+                    } else if has_attention {
+                        ([0.235, 0.200, 0.145, 1.0], [0.902, 0.765, 0.518, 1.0])
                     } else {
                         ([0.125, 0.125, 0.165, 1.0], [0.576, 0.541, 0.663, 1.0])
                     };
@@ -774,17 +829,32 @@ impl GpuRenderer {
                 } else {
                     format!("{}  ", tags.join(" "))
                 };
-                let status = format!(
-                    "{prefix}pane:{}  kitty:0b{:05b}",
-                    layout.focused_pane.0, kitty_flags
-                );
+                let status = if let Some((_, _, _, uri)) = chrome.hovered_link {
+                    let max_chars = 64usize;
+                    let truncated: String = if uri.chars().count() > max_chars {
+                        format!("{}…", uri.chars().take(max_chars - 1).collect::<String>())
+                    } else {
+                        uri.to_string()
+                    };
+                    format!("Ctrl+click: {truncated}")
+                } else {
+                    format!(
+                        "{prefix}pane:{}  kitty:0b{:05b}",
+                        layout.focused_pane.0, kitty_flags
+                    )
+                };
+                let status_fg = if chrome.hovered_link.is_some() {
+                    [0.494, 0.612, 0.847, 1.0]
+                } else {
+                    [0.576, 0.541, 0.663, 0.95]
+                };
                 let status_w = status.chars().count() as f32 * m.width;
                 if vw - status_w - 12.0 > cursor_x {
                     text.shape_label(
                         &status,
                         (vw - status_w - 12.0, text_y),
                         false,
-                        [0.576, 0.541, 0.663, 0.95],
+                        status_fg,
                         &mut bar_glyphs,
                     );
                 }
@@ -827,6 +897,7 @@ impl GpuRenderer {
                         (ox, oy),
                         window_focused,
                         chrome.selection,
+                        chrome.hovered_link,
                     );
                 }
             }
@@ -840,7 +911,66 @@ impl GpuRenderer {
                 (padding, padding),
                 window_focused,
                 chrome.selection,
+                chrome.hovered_link,
             );
+        }
+
+        // 4b. Native GPU notification toast (OSC 9 / OSC 777), top-right.
+        if let Some((title, body)) = chrome.toast {
+            let title_trim: String = title.chars().take(48).collect();
+            let body_trim: String = body.chars().take(64).collect();
+            let has_title = !title_trim.is_empty();
+            let text_cols = title_trim
+                .chars()
+                .count()
+                .max(body_trim.chars().count())
+                .max(12);
+            let toast_w = (text_cols as f32 * m.width + 28.0).clamp(200.0, (vw * 0.45).max(200.0));
+            let toast_h = if has_title {
+                m.height * 2.7 + 12.0
+            } else {
+                m.height * 1.6 + 12.0
+            };
+            let toast_x = (vw - toast_w - 16.0).max(8.0);
+            let toast_y = 14.0;
+            self.instances.push(Instance::rounded(
+                toast_x,
+                toast_y,
+                toast_w,
+                toast_h,
+                [0.125, 0.133, 0.184, 0.96],
+            ));
+            self.instances.push(Instance::solid(
+                toast_x + 4.0,
+                toast_y + 8.0,
+                3.0,
+                (toast_h - 16.0).max(4.0),
+                [0.494, 0.612, 0.847, 1.0],
+            ));
+            let mut toast_glyphs = Vec::new();
+            let mut ty = toast_y + 8.0;
+            if has_title {
+                text.shape_label(
+                    &title_trim,
+                    (toast_x + 14.0, ty),
+                    true,
+                    [0.902, 0.765, 0.518, 1.0],
+                    &mut toast_glyphs,
+                );
+                ty += m.height * 1.15;
+            }
+            if !body_trim.is_empty() {
+                text.shape_label(
+                    &body_trim,
+                    (toast_x + 14.0, ty),
+                    false,
+                    [0.863, 0.843, 0.729, 1.0],
+                    &mut toast_glyphs,
+                );
+            }
+            for g in &toast_glyphs {
+                self.instances.push(Instance::glyph(g));
+            }
         }
 
         // 5. Optional diagnostic overlay card (`Ctrl+Shift+O`).

@@ -16,7 +16,7 @@ use iskra_gui::selection::{Selection, SelectionMode};
 use iskra_gui::text::TextEngine;
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId, WireKeyAction,
-    WireMouseAction, WireMouseButton, WireMouseEvent, default_socket_path,
+    WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState, default_socket_path,
 };
 use iskra_vt::{Frame, Key, Theme};
 
@@ -59,6 +59,12 @@ use smithay_client_toolkit::{
 const FONT_SIZE_PT: f32 = 12.0;
 const PADDING_LOGICAL: f32 = 6.0;
 
+struct Toast {
+    title: String,
+    body: String,
+    expires_at: Instant,
+}
+
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -94,6 +100,11 @@ struct App {
     pointer_buttons_down: u8,
     mouse_captured_pane: Option<PaneId>,
     rename_tab: Option<(TabId, String)>,
+    attention_tabs: HashSet<TabId>,
+    pane_progress: HashMap<PaneId, (WireProgressState, Option<u8>)>,
+    hovered_link: Option<(PaneId, u16, u16, String)>,
+    last_link_query: Option<(PaneId, u16, u16)>,
+    toast: Option<Toast>,
 
     logical_width: u32,
     logical_height: u32,
@@ -173,6 +184,18 @@ impl App {
         };
 
         let pad = self.padding_px();
+        let active_progress = self
+            .focused_pane
+            .and_then(|pid| self.pane_progress.get(&pid).copied());
+        let hovered_link = self
+            .hovered_link
+            .as_ref()
+            .map(|(p, r, c, u)| (*p, *r, *c, u.as_str()));
+        let active_toast = self
+            .toast
+            .as_ref()
+            .filter(|t| t.expires_at > Instant::now())
+            .map(|t| (t.title.as_str(), t.body.as_str()));
         let chrome = SceneChrome {
             padding: pad,
             window_focused: self.focused,
@@ -182,6 +205,10 @@ impl App {
             session_name: &self.session_name,
             selection: self.selection,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
+            attention_tabs: &self.attention_tabs,
+            progress: active_progress,
+            hovered_link,
+            toast: active_toast,
         };
         if let Some(renderer) = self.renderer.as_mut() {
             self.tab_hitboxes = renderer.render_scene(
@@ -279,14 +306,7 @@ impl App {
         self.pane_hit_at_physical(px, py).map(|(pid, ..)| pid)
     }
 
-    fn copy_selection_to_clipboard(&mut self) {
-        let Some(sel) = self.selection else {
-            return;
-        };
-        let Some(frame) = self.frames.get(&sel.pane) else {
-            return;
-        };
-        let text = sel.extract_text(frame);
+    fn set_clipboard_text(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
@@ -299,6 +319,34 @@ impl App {
             source.set_selection(dd, self.last_serial);
             self.copy_source = Some(source);
         }
+    }
+
+    fn copy_selection_to_clipboard(&mut self) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let Some(frame) = self.frames.get(&sel.pane) else {
+            return;
+        };
+        let text = sel.extract_text(frame);
+        self.set_clipboard_text(text);
+    }
+
+    fn mark_background_pane_attention(&mut self, pane: PaneId) {
+        if let Some(layout) = self.layout.as_ref()
+            && !layout.panes.iter().any(|p| p.pane == pane)
+            && let Some(tab) = layout.tabs.iter().find(|t| t.active_pane == pane)
+        {
+            self.attention_tabs.insert(tab.id);
+            self.request_redraw();
+        }
+    }
+
+    fn cell_has_hyperlink(&self, pane: PaneId, row: u16, col: u16) -> bool {
+        self.frames
+            .get(&pane)
+            .and_then(|f| f.cell(row, col))
+            .is_some_and(|c| c.has_hyperlink)
     }
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
@@ -323,6 +371,9 @@ impl App {
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
                 self.focused_pane = Some(layout.focused_pane);
+                self.attention_tabs.remove(&layout.active_tab);
+                let live_tabs: HashSet<TabId> = layout.tabs.iter().map(|t| t.id).collect();
+                self.attention_tabs.retain(|tid| live_tabs.contains(tid));
                 let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
                 self.frames.retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_mouse_tracking
@@ -333,9 +384,59 @@ impl App {
                     self.selection = None;
                     self.selecting = false;
                 }
+                self.hovered_link = None;
+                self.last_link_query = None;
                 self.text.prune_panes(&visible_ids);
                 self.layout = Some(layout);
                 self.request_redraw();
+            }
+            ServerMsg::ClipboardSet { text, .. } => {
+                self.set_clipboard_text(text);
+            }
+            ServerMsg::DesktopNotification { pane, title, body } => {
+                self.mark_background_pane_attention(pane);
+                if !self.focused {
+                    spawn_desktop_notification(&title, &body);
+                }
+                self.toast = Some(Toast {
+                    title,
+                    body,
+                    expires_at: Instant::now() + Duration::from_secs(4),
+                });
+                self.request_redraw();
+            }
+            ServerMsg::ProgressReport {
+                pane,
+                state,
+                progress,
+            } => {
+                if state == WireProgressState::Remove {
+                    self.pane_progress.remove(&pane);
+                } else {
+                    self.pane_progress.insert(pane, (state, progress));
+                }
+                if self.focused_pane == Some(pane) {
+                    self.request_redraw();
+                }
+            }
+            ServerMsg::Bell { pane } => {
+                self.mark_background_pane_attention(pane);
+            }
+            ServerMsg::HyperlinkUri {
+                pane,
+                row,
+                col,
+                uri,
+                open,
+            } => {
+                if open {
+                    if let Some(url) = uri {
+                        spawn_open_url(&url);
+                    }
+                } else if self.modifiers.ctrl {
+                    self.hovered_link = uri.map(|u| (pane, row, col, u));
+                    self.request_redraw();
+                }
             }
             ServerMsg::FrameUpdate(upd) => {
                 let pane_id = upd.pane;
@@ -492,6 +593,11 @@ impl App {
                     LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
                         if let Some(pane) = self.focused_pane {
                             let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
+                        }
+                    }
+                    LocalAction::JumpPrompt(delta) => {
+                        if let Some(pane) = self.focused_pane {
+                            let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
                         }
                     }
                     LocalAction::NewTab if action == WireKeyAction::Press => {
@@ -901,6 +1007,10 @@ impl KeyboardHandler for App {
                 raw_modifiers.locked,
             );
         }
+        if !modifiers.ctrl && self.hovered_link.take().is_some() {
+            self.last_link_query = None;
+            self.request_redraw();
+        }
         self.modifiers = modifiers;
     }
 
@@ -992,6 +1102,20 @@ impl PointerHandler for App {
                         let _ = self.client.send(&ClientMsg::FocusPane { pane });
                     }
 
+                    // Ctrl+Left-Click on an OSC 8 hyperlink opens the URI directly.
+                    if button == BTN_LEFT
+                        && self.modifiers.ctrl
+                        && self.cell_has_hyperlink(pane, row, col)
+                    {
+                        let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                            pane,
+                            row,
+                            col,
+                            open: true,
+                        });
+                        continue;
+                    }
+
                     let app_wants_mouse = self
                         .pane_mouse_tracking
                         .get(&pane)
@@ -1050,6 +1174,25 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Motion { .. } => {
+                    if self.modifiers.ctrl && !self.selecting && self.mouse_captured_pane.is_none()
+                    {
+                        if let Some((pane, _, _, row, col)) = self.pane_hit_at_physical(px, py)
+                            && self.cell_has_hyperlink(pane, row, col)
+                        {
+                            if self.last_link_query != Some((pane, row, col)) {
+                                self.last_link_query = Some((pane, row, col));
+                                let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                                    pane,
+                                    row,
+                                    col,
+                                    open: false,
+                                });
+                            }
+                        } else if self.hovered_link.take().is_some() {
+                            self.last_link_query = None;
+                            self.request_redraw();
+                        }
+                    }
                     if let Some(pane) = self.mouse_captured_pane {
                         if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
                             let _ = self.client.send(&ClientMsg::MouseInput {
@@ -1349,6 +1492,36 @@ delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
 
+fn spawn_open_url(uri: &str) {
+    let allowed = uri.starts_with("https://")
+        || uri.starts_with("http://")
+        || uri.starts_with("file://")
+        || uri.starts_with("mailto:");
+    if !allowed {
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open")
+        .arg(uri)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn spawn_desktop_notification(title: &str, body: &str) {
+    let summary = if title.is_empty() { "iskra" } else { title };
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.arg("-a").arg("iskra").arg(summary);
+    if !body.is_empty() {
+        cmd.arg(body);
+    }
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn parse_args() -> (String, PathBuf) {
     let mut args = std::env::args().skip(1);
     let mut session = "main".to_string();
@@ -1524,6 +1697,11 @@ fn main() -> std::process::ExitCode {
         pointer_buttons_down: 0,
         mouse_captured_pane: None,
         rename_tab: None,
+        attention_tabs: HashSet::new(),
+        pane_progress: HashMap::new(),
+        hovered_link: None,
+        last_link_query: None,
+        toast: None,
         logical_width: init_w,
         logical_height: init_h,
         scale_factor: 1,
@@ -1548,9 +1726,27 @@ fn main() -> std::process::ExitCode {
     };
 
     while !app.exit {
+        let timeout = if let Some(ref t) = app.toast {
+            let now = Instant::now();
+            if t.expires_at <= now {
+                Duration::from_millis(1)
+            } else {
+                t.expires_at
+                    .duration_since(now)
+                    .min(Duration::from_millis(250))
+            }
+        } else {
+            Duration::from_millis(250)
+        };
         event_loop
-            .dispatch(Duration::from_millis(250), &mut app)
+            .dispatch(timeout, &mut app)
             .expect("calloop dispatch");
+        if let Some(ref t) = app.toast
+            && Instant::now() >= t.expires_at
+        {
+            app.toast = None;
+            app.request_redraw();
+        }
         let _ = app.client.flush();
         app.draw_if_needed();
         let _ = conn.flush();

@@ -15,6 +15,7 @@ pub enum LocalAction {
     Detach,
     ScrollUp(isize),
     ScrollDown(isize),
+    JumpPrompt(isize),
     NewTab,
     NextTab,
     PrevTab,
@@ -397,12 +398,14 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
         }
     }
 
-    // Standard Linux terminal copy/paste & diagnostic overlay.
+    // Standard Linux terminal copy/paste, prompt jumping (OSC 133), & diagnostic overlay.
     if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
         match key {
             Key::KeyC => return Some(LocalAction::CopySelection),
             Key::KeyV => return Some(LocalAction::PasteClipboard),
             Key::KeyO => return Some(LocalAction::ToggleOverlay),
+            Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
+            Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
             _ => {}
         }
     }
@@ -893,6 +896,24 @@ mod tests {
         assert_eq!(
             disp.process(&mk_event(108, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FocusDir(Direction::Down))
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_arrows_jump_prompts() {
+        let mut disp = KeyDispatcher::new();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disp.process(&mk_event(103, None), &ctrl_shift, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::JumpPrompt(-1))
+        );
+        assert_eq!(
+            disp.process(&mk_event(108, None), &ctrl_shift, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::JumpPrompt(1))
         );
     }
 }

@@ -19,9 +19,11 @@ use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PanePlacement, Rect, ServerMsg, SessionId,
     SessionInfo, SplitAxis, TabId, TabInfo,
 };
-use iskra_vt::Terminal;
+use iskra_vt::{Terminal, TerminalEvent};
 
-use crate::convert::{dirty_frame_to_wire, wire_to_key_input, wire_to_mouse_input};
+use crate::convert::{
+    dirty_frame_to_wire, progress_state_to_wire, wire_to_key_input, wire_to_mouse_input,
+};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
 
@@ -48,6 +50,7 @@ struct Pane {
     cell_width_px: u32,
     cell_height_px: u32,
     title: String,
+    pwd: Option<String>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     pty_token: Option<RegistrationToken>,
@@ -166,6 +169,7 @@ struct ServerState {
     read_buf: Vec<u8>,
     shell_override: Option<String>,
     debug_render: bool,
+    debug_osc: bool,
     start_time: Instant,
 }
 
@@ -176,6 +180,9 @@ impl ServerState {
         shell_override: Option<String>,
     ) -> Self {
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
+        let debug_osc = std::env::var("ISKRA_DEBUG_OSC")
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
         Self {
@@ -192,6 +199,7 @@ impl ServerState {
             read_buf: Vec::with_capacity(64 * 1024),
             shell_override,
             debug_render,
+            debug_osc,
             start_time: Instant::now(),
         }
     }
@@ -548,6 +556,53 @@ impl ServerState {
                 if was_scrolled {
                     self.broadcast_pane_frame(pane, true);
                 }
+            }
+            ClientMsg::JumpPrompt { pane, delta } => {
+                let moved = if let Some(p) = self.panes.get_mut(&pane) {
+                    let moved = p.terminal.jump_to_prompt(delta);
+                    if moved {
+                        p.scrolled_up = !p.terminal.viewport_active();
+                    }
+                    moved
+                } else {
+                    false
+                };
+                if self.debug_osc {
+                    eprintln!(
+                        "[iskra:osc] pane={} jump_prompt delta={delta} moved={moved}",
+                        pane.0
+                    );
+                }
+                if moved {
+                    self.broadcast_pane_frame(pane, true);
+                }
+            }
+            ClientMsg::QueryHyperlink {
+                pane,
+                row,
+                col,
+                open,
+            } => {
+                let uri = self
+                    .panes
+                    .get(&pane)
+                    .and_then(|p| p.terminal.hyperlink_at_viewport(col, row));
+                if self.debug_osc {
+                    eprintln!(
+                        "[iskra:osc] pane={} osc8 query ({row},{col}) open={open} uri={uri:?}",
+                        pane.0
+                    );
+                }
+                self.send_to_client(
+                    client_id,
+                    &ServerMsg::HyperlinkUri {
+                        pane,
+                        row,
+                        col,
+                        uri,
+                        open,
+                    },
+                );
             }
             ClientMsg::FrameAck { seq } => {
                 if let Some(client) = self.clients.get_mut(&client_id)
@@ -1125,6 +1180,7 @@ impl ServerState {
                 cell_width_px,
                 cell_height_px,
                 title: String::new(),
+                pwd: None,
                 scrolled_up: false,
                 sync_deferred_since: None,
                 pty_token: Some(token),
@@ -1137,6 +1193,11 @@ impl ServerState {
     /// Resolve the best-known working directory for a pane (preferring OSC 7, falling back to `/proc/<pid>/cwd`).
     fn pane_cwd(&self, pane_id: PaneId) -> Option<String> {
         let pane = self.panes.get(&pane_id)?;
+        if let Some(ref pwd) = pane.pwd
+            && std::path::Path::new(pwd).is_dir()
+        {
+            return Some(pwd.clone());
+        }
         if let Some(pwd) = pane.terminal.pwd()
             && std::path::Path::new(&pwd).is_dir()
         {
@@ -1452,33 +1513,41 @@ impl ServerState {
         match read_res {
             Ok(Some(n)) if n > 0 => {
                 let debug_render = self.debug_render;
-                let defer_sync = if let Some(pane) = self.panes.get_mut(&pane_id) {
-                    let vt_t0 = debug_render.then(Instant::now);
-                    pane.terminal.vt_write(&self.read_buf);
-                    if let Some(t0) = vt_t0 {
-                        pane.perf.pty_bytes += n;
-                        pane.perf.pty_reads += 1;
-                        pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    }
-                    for resp in pane.terminal.take_pty_writes() {
-                        pane.pty.queue_write(&resp);
-                    }
-                    if let Some(title) = pane.terminal.take_title_if_changed() {
-                        pane.title = title;
-                    }
-                    if pane.terminal.sync_output_enabled() {
-                        pane.sync_deferred_since.get_or_insert_with(Instant::now);
-                        if debug_render {
-                            pane.perf.sync_defers += 1;
+                let (session_id, events, defer_sync) =
+                    if let Some(pane) = self.panes.get_mut(&pane_id) {
+                        let vt_t0 = debug_render.then(Instant::now);
+                        pane.terminal.vt_write(&self.read_buf);
+                        if let Some(t0) = vt_t0 {
+                            pane.perf.pty_bytes += n;
+                            pane.perf.pty_reads += 1;
+                            pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
                         }
-                        true
+                        for resp in pane.terminal.take_pty_writes() {
+                            pane.pty.queue_write(&resp);
+                        }
+                        if let Some(title) = pane.terminal.take_title_if_changed() {
+                            pane.title = title;
+                        }
+                        let events = pane.terminal.take_events();
+                        let defer = if pane.terminal.sync_output_enabled() {
+                            pane.sync_deferred_since.get_or_insert_with(Instant::now);
+                            if debug_render {
+                                pane.perf.sync_defers += 1;
+                            }
+                            true
+                        } else {
+                            pane.sync_deferred_since = None;
+                            false
+                        };
+                        (Some(pane.session_id), events, defer)
                     } else {
-                        pane.sync_deferred_since = None;
-                        false
-                    }
-                } else {
-                    false
-                };
+                        (None, Vec::new(), false)
+                    };
+                if let Some(sid) = session_id
+                    && !events.is_empty()
+                {
+                    self.dispatch_terminal_events(pane_id, sid, events);
+                }
                 if !defer_sync {
                     if debug_render && let Some(pane) = self.panes.get_mut(&pane_id) {
                         pane.perf.dirty_since.get_or_insert_with(Instant::now);
@@ -1489,6 +1558,93 @@ impl ServerState {
             }
             Ok(Some(_)) => true,
             Ok(None) | Err(_) => false,
+        }
+    }
+
+    fn broadcast_to_session(&mut self, session_id: SessionId, msg: &ServerMsg) {
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
+            .collect();
+        for cid in targets {
+            self.send_to_client(cid, msg);
+        }
+    }
+
+    fn dispatch_terminal_events(
+        &mut self,
+        pane_id: PaneId,
+        session_id: SessionId,
+        events: Vec<TerminalEvent>,
+    ) {
+        for ev in events {
+            match ev {
+                TerminalEvent::PwdChanged(pwd) => {
+                    if self.debug_osc {
+                        eprintln!("[iskra:osc] pane={} osc7 pwd={pwd:?}", pane_id.0);
+                    }
+                    if let Some(pane) = self.panes.get_mut(&pane_id) {
+                        pane.pwd = pwd;
+                    }
+                }
+                TerminalEvent::ClipboardWrite { location, text } => {
+                    if self.debug_osc {
+                        eprintln!(
+                            "[iskra:osc] pane={} osc52 clipboard location={location:?} bytes={}",
+                            pane_id.0,
+                            text.len()
+                        );
+                    }
+                    if !text.is_empty() {
+                        self.broadcast_to_session(
+                            session_id,
+                            &ServerMsg::ClipboardSet {
+                                pane: pane_id,
+                                text,
+                            },
+                        );
+                    }
+                }
+                TerminalEvent::DesktopNotification { title, body } => {
+                    if self.debug_osc {
+                        eprintln!(
+                            "[iskra:osc] pane={} notification title={title:?} body={body:?}",
+                            pane_id.0
+                        );
+                    }
+                    self.broadcast_to_session(
+                        session_id,
+                        &ServerMsg::DesktopNotification {
+                            pane: pane_id,
+                            title,
+                            body,
+                        },
+                    );
+                }
+                TerminalEvent::ProgressReport(report) => {
+                    if self.debug_osc {
+                        eprintln!(
+                            "[iskra:osc] pane={} osc9;4 progress state={:?} pct={:?}",
+                            pane_id.0, report.state, report.progress
+                        );
+                    }
+                    self.broadcast_to_session(
+                        session_id,
+                        &ServerMsg::ProgressReport {
+                            pane: pane_id,
+                            state: progress_state_to_wire(report.state),
+                            progress: report.progress,
+                        },
+                    );
+                }
+                TerminalEvent::Bell => {
+                    if self.debug_osc {
+                        eprintln!("[iskra:osc] pane={} bell", pane_id.0);
+                    }
+                    self.broadcast_to_session(session_id, &ServerMsg::Bell { pane: pane_id });
+                }
+            }
         }
     }
 
@@ -2617,6 +2773,111 @@ mod tests {
         )
         .unwrap();
         wait_capture_contains(&sock, pane2, "^[[<0;2;3M");
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn osc_events_and_hyperlink_query_flow_over_ipc() {
+        let sock = temp_sock("osc-ipc");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("osc".to_string()),
+                cols: 80,
+                rows: 24,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        // Emit OSC 52 ("iskra-osc52" = aXNrcmEtb3NjNTI=), OSC 777 notification, OSC 9;4 progress,
+        // and an OSC 8 hyperlink on row 0 after clearing the screen.
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane,
+                text: concat!(
+                    "printf '\\033[2J\\033[H",
+                    "\\033]52;c;aXNrcmEtb3NjNTI=\\007",
+                    "\\033]777;notify;build;ok\\007",
+                    "\\033]9;4;1;75\\007",
+                    "\\033]8;;https://nixos.org\\007NIXOS\\033]8;;\\007'\n",
+                )
+                .to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let mut got_clip = false;
+        let mut got_notif = false;
+        let mut got_prog = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(got_clip && got_notif && got_prog) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for OSC events (clip={got_clip}, notif={got_notif}, prog={got_prog})"
+            );
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::ClipboardSet { text, .. }) if text == "iskra-osc52" => {
+                    got_clip = true;
+                }
+                Some(ServerMsg::DesktopNotification { title, body, .. })
+                    if title == "build" && body == "ok" =>
+                {
+                    got_notif = true;
+                }
+                Some(ServerMsg::ProgressReport {
+                    state: iskra_proto::WireProgressState::Set,
+                    progress: Some(75),
+                    ..
+                }) => {
+                    got_prog = true;
+                }
+                Some(_) => {}
+                None => panic!("server disconnected unexpectedly"),
+            }
+        }
+
+        // Wait until the OSC 8 hyperlink text is visible, then query row 0 col 1 via IPC.
+        wait_capture_contains(&sock, pane, "NIXOS");
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::QueryHyperlink {
+                pane,
+                row: 0,
+                col: 1,
+                open: true,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::HyperlinkUri {
+                uri, open: true, ..
+            }) => {
+                assert_eq!(uri.as_deref(), Some("https://nixos.org"));
+            }
+            other => panic!("expected HyperlinkUri, got {other:?}"),
+        }
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
