@@ -3,14 +3,14 @@
 //! Domain model: `Session → Vec<Tab> → SplitNode` + optional `FloatingPane` popup layer.
 //! All PTYs and `libghostty-vt` terminals live strictly here with zero mutexes and zero dual parsing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
@@ -27,6 +27,16 @@ use crate::pty::{Pty, PtySpawnConfig};
 
 type ClientId = u64;
 
+#[derive(Default)]
+struct PanePerf {
+    pty_bytes: usize,
+    pty_reads: u32,
+    vt_ms: f64,
+    key_inputs: u32,
+    sync_defers: u32,
+    dirty_since: Option<Instant>,
+}
+
 struct Pane {
     id: PaneId,
     session_id: SessionId,
@@ -38,7 +48,10 @@ struct Pane {
     cell_width_px: u32,
     cell_height_px: u32,
     title: String,
+    scrolled_up: bool,
+    sync_deferred_since: Option<Instant>,
     pty_token: Option<RegistrationToken>,
+    perf: PanePerf,
 }
 
 struct Tab {
@@ -134,6 +147,8 @@ struct ClientConn {
     reader: FrameReader,
     writer: FrameWriter,
     attached_session: Option<SessionId>,
+    in_flight_frame: Option<(u64, Instant)>,
+    next_frame_seq: u64,
     token: Option<RegistrationToken>,
 }
 
@@ -143,12 +158,15 @@ struct ServerState {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
+    dirty_panes: HashSet<PaneId>,
     next_session_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
     next_client_id: u64,
     read_buf: Vec<u8>,
     shell_override: Option<String>,
+    debug_render: bool,
+    start_time: Instant,
 }
 
 impl ServerState {
@@ -157,42 +175,52 @@ impl ServerState {
         socket_path: PathBuf,
         shell_override: Option<String>,
     ) -> Self {
+        let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
         Self {
             loop_handle,
             socket_path,
             sessions: HashMap::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
+            dirty_panes: HashSet::new(),
             next_session_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
             next_client_id: 1,
             read_buf: Vec::with_capacity(64 * 1024),
             shell_override,
+            debug_render,
+            start_time: Instant::now(),
         }
     }
 
     fn accept_client(&mut self, stream: UnixStream) -> io::Result<()> {
         stream.set_nonblocking(true)?;
+        tune_unix_socket_buffers(stream.as_raw_fd());
         let client_id = self.next_client_id;
         self.next_client_id += 1;
 
         let raw_fd = stream.as_raw_fd();
         let source = Generic::new(
             unsafe { BorrowedFd::borrow_raw(raw_fd) },
-            Interest::READ,
-            Mode::Level,
+            Interest::BOTH,
+            Mode::Edge,
         );
 
         let token = self
             .loop_handle
-            .insert_source(source, move |_, _, state: &mut ServerState| {
-                if state.handle_client_readable(client_id) {
-                    Ok(PostAction::Continue)
-                } else {
+            .insert_source(source, move |readiness, _, state: &mut ServerState| {
+                if readiness.writable && !state.handle_client_writable(client_id) {
                     state.disconnect_client(client_id);
-                    Ok(PostAction::Remove)
+                    return Ok(PostAction::Remove);
                 }
+                if readiness.readable && !state.handle_client_readable(client_id) {
+                    state.disconnect_client(client_id);
+                    return Ok(PostAction::Remove);
+                }
+                Ok(PostAction::Continue)
             })
             .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -203,10 +231,22 @@ impl ServerState {
                 reader: FrameReader::new(),
                 writer: FrameWriter::new(),
                 attached_session: None,
+                in_flight_frame: None,
+                next_frame_seq: 1,
                 token: Some(token),
             },
         );
         Ok(())
+    }
+
+    fn handle_client_writable(&mut self, client_id: ClientId) -> bool {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return false;
+        };
+        if client.writer.is_empty() {
+            return true;
+        }
+        client.writer.flush_nonblocking(&mut client.stream).is_ok()
     }
 
     fn handle_client_readable(&mut self, client_id: ClientId) -> bool {
@@ -427,12 +467,29 @@ impl ServerState {
                 }
             }
             ClientMsg::KeyInput { pane, event } => {
+                let mut need_scroll_redraw = false;
                 if let Some(p) = self.panes.get_mut(&pane) {
+                    if p.scrolled_up
+                        && matches!(
+                            event.action,
+                            iskra_proto::WireKeyAction::Press | iskra_proto::WireKeyAction::Repeat
+                        )
+                    {
+                        p.terminal.scroll_bottom();
+                        p.scrolled_up = false;
+                        need_scroll_redraw = true;
+                    }
                     let input = wire_to_key_input(&event);
                     let bytes = p.terminal.encode_key(&input);
                     if !bytes.is_empty() {
                         p.pty.queue_write(&bytes);
+                        if self.debug_render {
+                            p.perf.key_inputs += 1;
+                        }
                     }
+                }
+                if need_scroll_redraw {
+                    self.broadcast_pane_frame(pane, true);
                 }
             }
             ClientMsg::MouseInput { pane, event } => {
@@ -472,14 +529,42 @@ impl ServerState {
             ClientMsg::Scroll { pane, delta } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.terminal.scroll_delta(delta);
+                    p.scrolled_up = true;
                 }
                 self.broadcast_pane_frame(pane, true);
             }
             ClientMsg::ScrollBottom { pane } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    p.terminal.scroll_bottom();
+                let was_scrolled = if let Some(p) = self.panes.get_mut(&pane) {
+                    if p.scrolled_up {
+                        p.terminal.scroll_bottom();
+                        p.scrolled_up = false;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if was_scrolled {
+                    self.broadcast_pane_frame(pane, true);
                 }
-                self.broadcast_pane_frame(pane, true);
+            }
+            ClientMsg::FrameAck { seq } => {
+                if let Some(client) = self.clients.get_mut(&client_id)
+                    && let Some((in_flight, sent_at)) = client.in_flight_frame
+                    && seq >= in_flight
+                {
+                    if self.debug_render {
+                        let rtt = sent_at.elapsed().as_secs_f64() * 1000.0;
+                        if rtt >= 10.0 {
+                            eprintln!(
+                                "[iskra:srv] +{}ms ack seq={seq} rtt={rtt:.2}ms",
+                                self.start_time.elapsed().as_millis()
+                            );
+                        }
+                    }
+                    client.in_flight_frame = None;
+                }
             }
             ClientMsg::ListSessions => {
                 let mut list: Vec<SessionInfo> = self
@@ -1040,7 +1125,10 @@ impl ServerState {
                 cell_width_px,
                 cell_height_px,
                 title: String::new(),
+                scrolled_up: false,
+                sync_deferred_since: None,
                 pty_token: Some(token),
+                perf: PanePerf::default(),
             },
         );
         Ok(pane_id)
@@ -1363,16 +1451,40 @@ impl ServerState {
 
         match read_res {
             Ok(Some(n)) if n > 0 => {
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                let debug_render = self.debug_render;
+                let defer_sync = if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    let vt_t0 = debug_render.then(Instant::now);
                     pane.terminal.vt_write(&self.read_buf);
+                    if let Some(t0) = vt_t0 {
+                        pane.perf.pty_bytes += n;
+                        pane.perf.pty_reads += 1;
+                        pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
                     for resp in pane.terminal.take_pty_writes() {
                         pane.pty.queue_write(&resp);
                     }
                     if let Some(title) = pane.terminal.take_title_if_changed() {
                         pane.title = title;
                     }
+                    if pane.terminal.sync_output_enabled() {
+                        pane.sync_deferred_since.get_or_insert_with(Instant::now);
+                        if debug_render {
+                            pane.perf.sync_defers += 1;
+                        }
+                        true
+                    } else {
+                        pane.sync_deferred_since = None;
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !defer_sync {
+                    if debug_render && let Some(pane) = self.panes.get_mut(&pane_id) {
+                        pane.perf.dirty_since.get_or_insert_with(Instant::now);
+                    }
+                    self.dirty_panes.insert(pane_id);
                 }
-                self.broadcast_pane_frame(pane_id, false);
                 true
             }
             Ok(Some(_)) => true,
@@ -1449,6 +1561,24 @@ impl ServerState {
         ))
     }
 
+    fn send_frame_to_client(
+        &mut self,
+        client_id: ClientId,
+        mut update: iskra_proto::WireFrameUpdate,
+    ) -> u64 {
+        let Some(seq) = self.clients.get_mut(&client_id).map(|c| {
+            let s = c.next_frame_seq;
+            c.next_frame_seq = c.next_frame_seq.wrapping_add(1).max(1);
+            c.in_flight_frame = Some((s, Instant::now()));
+            s
+        }) else {
+            return 0;
+        };
+        update.seq = seq;
+        self.send_to_client(client_id, &ServerMsg::FrameUpdate(update));
+        seq
+    }
+
     fn send_full_visible_frames_to_client(&mut self, client_id: ClientId, session_id: SessionId) {
         let visible: Vec<PaneId> = self
             .sessions
@@ -1462,7 +1592,7 @@ impl ServerState {
             .unwrap_or_default();
         for pid in visible {
             if let Some(upd) = self.build_frame_update(pid, true) {
-                self.send_to_client(client_id, &ServerMsg::FrameUpdate(upd));
+                self.send_frame_to_client(client_id, upd);
             }
         }
     }
@@ -1495,9 +1625,8 @@ impl ServerState {
                 .unwrap_or_default();
             for pid in visible {
                 if let Some(upd) = self.build_frame_update(pid, true) {
-                    let msg = ServerMsg::FrameUpdate(upd);
                     for &cid in &clients {
-                        self.send_to_client(cid, &msg);
+                        self.send_frame_to_client(cid, upd.clone());
                     }
                 }
             }
@@ -1528,12 +1657,37 @@ impl ServerState {
         if targets.is_empty() {
             return;
         }
+        let snap_t0 = self.debug_render.then(Instant::now);
         let Some(update) = self.build_frame_update(pane_id, force_full) else {
             return;
         };
-        let msg = ServerMsg::FrameUpdate(update);
+        let snap_ms = snap_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        let dirty_rows = update.dirty_rows.len();
+        let total_rows = update.rows;
+        let run_count: usize = update.dirty_rows.iter().map(|(_, r)| r.len()).sum();
+
         for cid in targets {
-            self.send_to_client(cid, &msg);
+            let seq = self.send_frame_to_client(cid, update.clone());
+            if let Some(sms) = snap_ms
+                && let Some(pane) = self.panes.get_mut(&pane_id)
+            {
+                let perf = std::mem::take(&mut pane.perf);
+                let wait_ms = perf
+                    .dirty_since
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                eprintln!(
+                    "[iskra:srv] +{}ms seq={seq} pane={} pty={}B({}rd) vt={:.2}ms snap={sms:.2}ms wait={wait_ms:.2}ms rows={dirty_rows}/{total_rows} runs={run_count} keys={} sync_def={} pty_q={}",
+                    self.start_time.elapsed().as_millis(),
+                    pane_id.0,
+                    perf.pty_bytes,
+                    perf.pty_reads,
+                    perf.vt_ms,
+                    perf.key_inputs,
+                    perf.sync_defers,
+                    u8::from(pane.pty.has_pending_writes()),
+                );
+            }
         }
     }
 
@@ -1629,18 +1783,79 @@ impl ServerState {
     }
 
     fn flush_all_ptys_and_reap(&mut self) {
+        let now = Instant::now();
+        let mut sync_timed_out = Vec::new();
         let mut exited = Vec::new();
         for (&pid, pane) in &mut self.panes {
             if pane.pty.has_pending_writes() {
                 let _ = pane.pty.flush_writes();
             }
+            if pane
+                .sync_deferred_since
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(32))
+            {
+                pane.sync_deferred_since = None;
+                sync_timed_out.push(pid);
+            }
             if pane.pty.child_exited() {
                 exited.push(pid);
             }
         }
+        for pid in sync_timed_out {
+            self.dirty_panes.insert(pid);
+        }
         for pid in exited {
+            self.dirty_panes.remove(&pid);
             self.handle_pane_exited(pid);
         }
+    }
+
+    /// Broadcast coalesced dirty panes once per event-loop turn, applying backpressure
+    /// if an attached client still has unsent bytes buffered so stale frames never pile up.
+    fn broadcast_dirty_panes(&mut self) {
+        if self.dirty_panes.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let pending: Vec<PaneId> = self.dirty_panes.drain().collect();
+        for pid in pending {
+            let Some(sid) = self.panes.get(&pid).map(|p| p.session_id) else {
+                continue;
+            };
+            let any_busy = self.clients.values().any(|c| {
+                c.attached_session == Some(sid)
+                    && (!c.writer.is_empty()
+                        || c.in_flight_frame.is_some_and(|(_, sent_at)| {
+                            now.duration_since(sent_at) < Duration::from_millis(50)
+                        }))
+            });
+            if any_busy {
+                // Keep dirty so the latest frame is sent as soon as the client acks / socket drains.
+                self.dirty_panes.insert(pid);
+                continue;
+            }
+            self.broadcast_pane_frame(pid, false);
+        }
+    }
+}
+
+fn tune_unix_socket_buffers(fd: std::os::fd::RawFd) {
+    let size: libc::c_int = 1024 * 1024;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 }
 
@@ -1701,11 +1916,21 @@ pub fn run_server(
     let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), shell_override);
 
     while !shutdown.load(Ordering::Relaxed) {
+        let has_sync_deferred = state
+            .panes
+            .values()
+            .any(|p| p.sync_deferred_since.is_some());
+        let timeout = if state.dirty_panes.is_empty() && !has_sync_deferred {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(4)
+        };
         event_loop
-            .dispatch(Duration::from_millis(50), &mut state)
+            .dispatch(timeout, &mut state)
             .map_err(|e| io::Error::other(e.to_string()))?;
         state.flush_all_ptys_and_reap();
         state.flush_all_clients();
+        state.broadcast_dirty_panes();
     }
 
     Ok(())
@@ -1765,8 +1990,10 @@ mod tests {
     fn frame_text(update: &iskra_proto::WireFrameUpdate) -> String {
         let mut s = String::new();
         for (_, row) in &update.dirty_rows {
-            for cell in row {
-                if !cell.text.is_empty() {
+            for run in row {
+                if let iskra_proto::WireCellRun::Cell(cell) = run
+                    && !cell.text.is_empty()
+                {
                     s.push_str(&cell.text);
                 }
             }

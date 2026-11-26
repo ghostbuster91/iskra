@@ -173,7 +173,9 @@ impl Frame {
             let r = row_idx as usize;
             if r < self.rows as usize && row_cells.len() == cols {
                 let start = r * cols;
-                self.cells[start..start + cols].clone_from_slice(&row_cells);
+                for (dst, src) in self.cells[start..start + cols].iter_mut().zip(row_cells) {
+                    *dst = src;
+                }
             }
         }
     }
@@ -1012,6 +1014,11 @@ impl Terminal {
         }
     }
 
+    /// Returns whether synchronized output mode (DEC mode 2026) is currently active.
+    pub fn sync_output_enabled(&self) -> bool {
+        self.mode_enabled(ffi::GHOSTTY_MODE_SYNC_OUTPUT)
+    }
+
     /// Returns whether the application inside this terminal currently has any
     /// mouse tracking mode enabled (X10, Normal, Button, or Any).
     pub fn mouse_tracking_enabled(&self) -> bool {
@@ -1302,6 +1309,50 @@ impl Terminal {
                     );
 
                     while ffi::ghostty_render_state_row_cells_next(self.row_cells) {
+                        let mut grapheme_len: u32 = 0;
+                        ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
+                            (&mut grapheme_len as *mut u32).cast(),
+                        );
+
+                        let mut has_styling = false;
+                        ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+                            (&mut has_styling as *mut bool).cast(),
+                        );
+
+                        // Fast path for plain empty cells (~75% of a typical terminal viewport).
+                        if grapheme_len == 0 && !has_styling {
+                            let mut bg_raw = ffi::GhosttyColorRgb::default();
+                            let bg_res = ffi::ghostty_render_state_row_cells_get(
+                                self.row_cells,
+                                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                                (&mut bg_raw as *mut ffi::GhosttyColorRgb).cast(),
+                            );
+                            let has_explicit_bg = bg_res == ffi::GHOSTTY_SUCCESS;
+                            let bg = if has_explicit_bg {
+                                bg_raw.into()
+                            } else {
+                                default_bg
+                            };
+                            row_cells_vec.push(Cell {
+                                text: String::new(),
+                                fg: default_fg,
+                                bg,
+                                has_explicit_bg,
+                                bold: false,
+                                italic: false,
+                                faint: false,
+                                invisible: false,
+                                strikethrough: false,
+                                underline: UnderlineStyle::None,
+                                width: CellWidth::Narrow,
+                            });
+                            continue;
+                        }
+
                         let mut raw_cell: ffi::GhosttyCell = 0;
                         ffi::ghostty_render_state_row_cells_get(
                             self.row_cells,
@@ -1322,37 +1373,41 @@ impl Terminal {
                             _ => CellWidth::Narrow,
                         };
 
-                        let mut gbuf = ffi::GhosttyBuffer {
-                            ptr: utf8_buf.as_mut_ptr(),
-                            cap: utf8_buf.len(),
-                            len: 0,
-                        };
-                        let gres = ffi::ghostty_render_state_row_cells_get(
-                            self.row_cells,
-                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-                            (&mut gbuf as *mut ffi::GhosttyBuffer).cast(),
-                        );
-                        let text = if gres == ffi::GHOSTTY_SUCCESS && gbuf.len > 0 {
-                            String::from_utf8_lossy(&utf8_buf[..gbuf.len]).into_owned()
-                        } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && gbuf.len > 0 {
-                            let mut dyn_buf = vec![0u8; gbuf.len];
-                            let mut gbuf2 = ffi::GhosttyBuffer {
-                                ptr: dyn_buf.as_mut_ptr(),
-                                cap: dyn_buf.len(),
+                        let text = if grapheme_len == 0 {
+                            String::new()
+                        } else {
+                            let mut gbuf = ffi::GhosttyBuffer {
+                                ptr: utf8_buf.as_mut_ptr(),
+                                cap: utf8_buf.len(),
                                 len: 0,
                             };
-                            if ffi::ghostty_render_state_row_cells_get(
+                            let gres = ffi::ghostty_render_state_row_cells_get(
                                 self.row_cells,
                                 ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-                                (&mut gbuf2 as *mut ffi::GhosttyBuffer).cast(),
-                            ) == ffi::GHOSTTY_SUCCESS
-                            {
-                                String::from_utf8_lossy(&dyn_buf[..gbuf2.len]).into_owned()
+                                (&mut gbuf as *mut ffi::GhosttyBuffer).cast(),
+                            );
+                            if gres == ffi::GHOSTTY_SUCCESS && gbuf.len > 0 {
+                                String::from_utf8_lossy(&utf8_buf[..gbuf.len]).into_owned()
+                            } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && gbuf.len > 0 {
+                                let mut dyn_buf = vec![0u8; gbuf.len];
+                                let mut gbuf2 = ffi::GhosttyBuffer {
+                                    ptr: dyn_buf.as_mut_ptr(),
+                                    cap: dyn_buf.len(),
+                                    len: 0,
+                                };
+                                if ffi::ghostty_render_state_row_cells_get(
+                                    self.row_cells,
+                                    ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                                    (&mut gbuf2 as *mut ffi::GhosttyBuffer).cast(),
+                                ) == ffi::GHOSTTY_SUCCESS
+                                {
+                                    String::from_utf8_lossy(&dyn_buf[..gbuf2.len]).into_owned()
+                                } else {
+                                    String::new()
+                                }
                             } else {
                                 String::new()
                             }
-                        } else {
-                            String::new()
                         };
 
                         let mut fg_raw = ffi::GhosttyColorRgb::default();
@@ -1379,13 +1434,6 @@ impl Terminal {
                         } else {
                             default_bg
                         };
-
-                        let mut has_styling = false;
-                        ffi::ghostty_render_state_row_cells_get(
-                            self.row_cells,
-                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
-                            (&mut has_styling as *mut bool).cast(),
-                        );
 
                         let mut bold = false;
                         let mut italic = false;

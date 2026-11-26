@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
-    ClientMsg, ServerMsg, WireCell, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
-    WireRgb, WireUnderline,
+    ClientMsg, ServerMsg, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle,
+    WireFrameUpdate, WireRgb, WireUnderline,
 };
 use iskra_vt::{Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Rgb, UnderlineStyle};
 
@@ -173,18 +173,57 @@ fn wire_cell(c: WireCell) -> Cell {
     }
 }
 
+fn decode_row_runs(
+    runs: Vec<WireCellRun>,
+    cols: usize,
+    default_fg: Rgb,
+    default_bg: Rgb,
+) -> Vec<Cell> {
+    let mut row = Vec::with_capacity(cols);
+    for run in runs {
+        match run {
+            WireCellRun::Blank { count, bg } => {
+                let (has_explicit_bg, bg_rgb) = match bg {
+                    Some(c) => (true, wire_rgb(c)),
+                    None => (false, default_bg),
+                };
+                for _ in 0..count {
+                    row.push(Cell {
+                        text: String::new(),
+                        fg: default_fg,
+                        bg: bg_rgb,
+                        has_explicit_bg,
+                        bold: false,
+                        italic: false,
+                        faint: false,
+                        invisible: false,
+                        strikethrough: false,
+                        underline: UnderlineStyle::None,
+                        width: CellWidth::Narrow,
+                    });
+                }
+            }
+            WireCellRun::Cell(c) => row.push(wire_cell(c)),
+        }
+    }
+    row
+}
+
 pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
+    let default_fg = wire_rgb(upd.default_fg);
+    let default_bg = wire_rgb(upd.default_bg);
+    let cols = upd.cols as usize;
     DirtyFrame {
         cols: upd.cols,
         rows: upd.rows,
-        default_fg: wire_rgb(upd.default_fg),
-        default_bg: wire_rgb(upd.default_bg),
+        default_fg,
+        default_bg,
         cursor: upd.cursor.map(wire_cursor),
         full: upd.full,
         dirty_rows: upd
             .dirty_rows
             .into_iter()
-            .map(|(y, row)| (y, row.into_iter().map(wire_cell).collect()))
+            .map(|(y, runs)| (y, decode_row_runs(runs, cols, default_fg, default_bg)))
             .collect(),
     }
 }

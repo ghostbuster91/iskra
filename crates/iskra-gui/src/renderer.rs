@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement};
@@ -118,6 +119,16 @@ impl Instance {
     }
 }
 
+/// Per-frame GPU render phase timings in milliseconds (for `ISKRA_DEBUG_RENDER=1`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderTimings {
+    pub scene_ms: f64,
+    pub acquire_ms: f64,
+    pub submit_ms: f64,
+    pub present_ms: f64,
+    pub instances: usize,
+}
+
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -131,6 +142,8 @@ pub struct GpuRenderer {
     instance_cap: usize,
     instances: Vec<Instance>,
     glyphs: Vec<PositionedGlyph>,
+    backend_summary: String,
+    last_timings: RenderTimings,
 }
 
 impl GpuRenderer {
@@ -176,6 +189,7 @@ impl GpuRenderer {
         }))
         .expect("create wgpu device");
 
+        let adapter_info = adapter.get_info();
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -190,6 +204,11 @@ impl GpuRenderer {
             wgpu::PresentMode::Fifo
         };
 
+        let backend_summary = format!(
+            "adapter={:?} backend={:?} present_mode={:?} available={:?}",
+            adapter_info.name, adapter_info.backend, present_mode, caps.present_modes
+        );
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -198,7 +217,7 @@ impl GpuRenderer {
             present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
@@ -369,7 +388,17 @@ impl GpuRenderer {
             instance_cap,
             instances: Vec::with_capacity(instance_cap),
             glyphs: Vec::with_capacity(4096),
+            backend_summary,
+            last_timings: RenderTimings::default(),
         }
+    }
+
+    pub fn backend_summary(&self) -> &str {
+        &self.backend_summary
+    }
+
+    pub fn last_timings(&self) -> RenderTimings {
+        self.last_timings
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -538,6 +567,7 @@ impl GpuRenderer {
         text: &mut TextEngine,
         chrome: &SceneChrome<'_>,
     ) -> Vec<TabHitbox> {
+        let t_start = Instant::now();
         let padding = chrome.padding;
         let window_focused = chrome.window_focused;
         let show_overlay = chrome.show_overlay;
@@ -925,6 +955,7 @@ impl GpuRenderer {
                 .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.instances));
         }
 
+        let t_scene_done = Instant::now();
         let output = match self.surface.get_current_texture() {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -937,6 +968,7 @@ impl GpuRenderer {
                 | wgpu::SurfaceError::Other,
             ) => return tab_hitboxes,
         };
+        let t_acquired = Instant::now();
 
         let view = output
             .texture
@@ -976,7 +1008,16 @@ impl GpuRenderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        let t_submitted = Instant::now();
         output.present();
+        let t_presented = Instant::now();
+        self.last_timings = RenderTimings {
+            scene_ms: t_scene_done.duration_since(t_start).as_secs_f64() * 1000.0,
+            acquire_ms: t_acquired.duration_since(t_scene_done).as_secs_f64() * 1000.0,
+            submit_ms: t_submitted.duration_since(t_acquired).as_secs_f64() * 1000.0,
+            present_ms: t_presented.duration_since(t_submitted).as_secs_f64() * 1000.0,
+            instances: self.instances.len(),
+        };
         tab_hitboxes
     }
 }

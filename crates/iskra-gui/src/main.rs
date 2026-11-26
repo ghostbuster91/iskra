@@ -103,9 +103,15 @@ struct App {
     show_overlay: bool,
     debug_keys: bool,
     debug_mouse: bool,
+    debug_render: bool,
+    start_time: Instant,
     modifiers: Modifiers,
     keys: KeyDispatcher,
     needs_redraw: bool,
+    pending_frame_ack: Option<u64>,
+    last_ipc_ms: f64,
+    last_ipc_msgs: usize,
+    last_frame_seq: u64,
     exit: bool,
     exit_error: bool,
     detach_requested: bool,
@@ -160,6 +166,12 @@ impl App {
         }
         self.needs_redraw = false;
 
+        let t0 = if self.debug_render {
+            Some(Instant::now())
+        } else {
+            None
+        };
+
         let pad = self.padding_px();
         let chrome = SceneChrome {
             padding: pad,
@@ -179,6 +191,41 @@ impl App {
                 &mut self.text,
                 &chrome,
             );
+        }
+
+        if let Some(seq) = self.pending_frame_ack.take() {
+            self.last_frame_seq = seq;
+            let _ = self.client.send(&ClientMsg::FrameAck { seq });
+            let _ = self.client.flush();
+        }
+
+        if let Some(start) = t0 {
+            let stats = self.text.take_stats();
+            let t = self
+                .renderer
+                .as_ref()
+                .map(|r| r.last_timings())
+                .unwrap_or_default();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let ts = self.start_time.elapsed().as_millis();
+            eprintln!(
+                "[iskra:render] +{ts}ms seq={} frame={ms:.2}ms (scene={:.2} acq={:.2} sub={:.2} pres={:.2} inst={}) ipc={:.2}ms({}) row_cache={}/{} ascii_fast={} hb_runs={} kitty=0b{:05b}",
+                self.last_frame_seq,
+                t.scene_ms,
+                t.acquire_ms,
+                t.submit_ms,
+                t.present_ms,
+                t.instances,
+                self.last_ipc_ms,
+                self.last_ipc_msgs,
+                stats.row_hits,
+                stats.row_hits + stats.row_misses,
+                stats.ascii_fast_runs,
+                stats.harfbuzz_runs,
+                self.kitty_flags,
+            );
+            self.last_ipc_ms = 0.0;
+            self.last_ipc_msgs = 0;
         }
     }
 
@@ -292,6 +339,9 @@ impl App {
             }
             ServerMsg::FrameUpdate(upd) => {
                 let pane_id = upd.pane;
+                if upd.seq != 0 {
+                    self.pending_frame_ack = Some(upd.seq);
+                }
                 self.pane_mouse_tracking.insert(pane_id, upd.mouse_tracking);
                 if self.focused_pane == Some(pane_id) {
                     self.kitty_flags = upd.kitty_flags;
@@ -383,6 +433,10 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent, action: WireKeyAction) {
+        self.handle_key_tagged(event, action, "");
+    }
+
+    fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
         if self.rename_tab.is_some() {
             self.handle_rename_key(&event, action);
             return;
@@ -392,8 +446,9 @@ impl App {
         if self.debug_keys {
             let key = evdev_to_ghostty_key(event.raw_code);
             let m = &self.modifiers;
+            let ts = self.start_time.elapsed().as_millis();
             eprintln!(
-                "[iskra:keys] {action:?} raw={} key={key:?} keysym={:#x} utf8={:?} mods=(c:{} a:{} s:{} l:{} caps:{} num:{}) leader:{}->{} => {disposition:?}",
+                "[iskra:keys] +{ts}ms {action:?}{tag} raw={} key={key:?} keysym={:#x} utf8={:?} mods=(c:{} a:{} s:{} l:{} caps:{} num:{}) leader:{}->{} => {disposition:?}",
                 event.raw_code,
                 event.keysym.raw(),
                 event.utf8,
@@ -540,12 +595,11 @@ impl App {
         let Some(pane) = self.focused_pane else {
             return;
         };
-        if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat) {
-            if self.selection.take().is_some() {
-                self.selecting = false;
-                self.request_redraw();
-            }
-            let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+        if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat)
+            && self.selection.take().is_some()
+        {
+            self.selecting = false;
+            self.request_redraw();
         }
 
         let wire_event = to_wire_key_event(&event, &self.modifiers, action);
@@ -686,7 +740,11 @@ impl WindowHandler for App {
         if self.renderer.is_none() {
             let display_ptr = conn.backend().display_ptr().cast();
             let surface_ptr = self.window.wl_surface().id().as_ptr().cast();
-            self.renderer = Some(unsafe { GpuRenderer::new(display_ptr, surface_ptr, pw, ph) });
+            let gpu = unsafe { GpuRenderer::new(display_ptr, surface_ptr, pw, ph) };
+            if self.debug_render {
+                eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
+            }
+            self.renderer = Some(gpu);
         } else if let Some(renderer) = self.renderer.as_mut() {
             renderer.resize(pw, ph);
         }
@@ -723,10 +781,17 @@ impl SeatHandler for App {
                 None,
                 self.loop_handle.clone(),
                 Box::new(move |state, _wl_kbd, event| {
-                    state.handle_key(event, WireKeyAction::Repeat);
+                    state.handle_key_tagged(event, WireKeyAction::Repeat, "(timer)");
                 }),
             )
         {
+            if self.debug_keys {
+                eprintln!(
+                    "[iskra:keys] +{}ms wl_keyboard bound version={}",
+                    self.start_time.elapsed().as_millis(),
+                    kbd.version()
+                );
+            }
             self.keyboard = Some(kbd);
         }
         if capability == Capability::Pointer
@@ -847,7 +912,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, WireKeyAction::Repeat);
+        self.handle_key_tagged(event, WireKeyAction::Repeat, "(wl)");
     }
 
     fn update_repeat_info(
@@ -855,8 +920,14 @@ impl KeyboardHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _info: RepeatInfo,
+        info: RepeatInfo,
     ) {
+        if self.debug_keys {
+            eprintln!(
+                "[iskra:keys] +{}ms repeat_info={info:?}",
+                self.start_time.elapsed().as_millis()
+            );
+        }
     }
 }
 
@@ -1360,12 +1431,22 @@ fn main() -> std::process::ExitCode {
     let socket_path_log = socket_path.clone();
     loop_handle
         .insert_source(server_source, move |_, _, app: &mut App| {
+            let ipc_t0 = if app.debug_render {
+                Some(Instant::now())
+            } else {
+                None
+            };
             app.incoming.clear();
             match app.client.read_messages(&mut app.incoming) {
                 Ok(eof) => {
                     let msgs = std::mem::take(&mut app.incoming);
+                    let count = msgs.len();
                     for msg in msgs {
                         app.handle_server_msg(msg);
+                    }
+                    if let Some(t0) = ipc_t0 {
+                        app.last_ipc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        app.last_ipc_msgs += count;
                     }
                     if eof {
                         if !app.detach_requested && !app.exit {
@@ -1404,6 +1485,9 @@ fn main() -> std::process::ExitCode {
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
     let debug_mouse = std::env::var("ISKRA_DEBUG_MOUSE")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
 
@@ -1448,9 +1532,15 @@ fn main() -> std::process::ExitCode {
         show_overlay: false,
         debug_keys,
         debug_mouse,
+        debug_render,
+        start_time: Instant::now(),
         modifiers: Modifiers::default(),
         keys: KeyDispatcher::new(),
         needs_redraw: true,
+        pending_frame_ack: None,
+        last_ipc_ms: 0.0,
+        last_ipc_msgs: 0,
+        last_frame_seq: 0,
         exit: false,
         exit_error: false,
         detach_requested: false,

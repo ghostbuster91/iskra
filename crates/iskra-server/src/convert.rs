@@ -1,8 +1,9 @@
 //! Conversions between `iskra-vt` types and `iskra-proto` wire types.
 
 use iskra_proto::{
-    PaneId, WireCell, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireKeyAction,
-    WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WireRgb, WireUnderline,
+    PaneId, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
+    WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WireRgb,
+    WireUnderline,
 };
 use iskra_vt::{
     Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods,
@@ -60,6 +61,37 @@ pub fn cell_to_wire(c: Cell) -> WireCell {
     }
 }
 
+fn is_plain_blank(c: &Cell) -> bool {
+    (c.text.is_empty() || c.text == " ")
+        && !c.bold
+        && !c.italic
+        && !c.faint
+        && !c.invisible
+        && !c.strikethrough
+        && c.underline == UnderlineStyle::None
+        && c.width == CellWidth::Narrow
+}
+
+fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
+    let mut out = Vec::with_capacity(row.len() / 2 + 4);
+    for c in row {
+        if is_plain_blank(&c) {
+            let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
+            if let Some(WireCellRun::Blank { count, bg: prev_bg }) = out.last_mut()
+                && *prev_bg == bg
+                && *count < u16::MAX
+            {
+                *count += 1;
+                continue;
+            }
+            out.push(WireCellRun::Blank { count: 1, bg });
+        } else {
+            out.push(WireCellRun::Cell(cell_to_wire(c)));
+        }
+    }
+    out
+}
+
 pub fn dirty_frame_to_wire(
     pane: PaneId,
     dirty: DirtyFrame,
@@ -68,6 +100,7 @@ pub fn dirty_frame_to_wire(
     title: Option<String>,
 ) -> WireFrameUpdate {
     WireFrameUpdate {
+        seq: 0,
         pane,
         cols: dirty.cols,
         rows: dirty.rows,
@@ -81,7 +114,7 @@ pub fn dirty_frame_to_wire(
         dirty_rows: dirty
             .dirty_rows
             .into_iter()
-            .map(|(y, row)| (y, row.into_iter().map(cell_to_wire).collect()))
+            .map(|(y, row)| (y, encode_row_runs(row)))
             .collect(),
     }
 }

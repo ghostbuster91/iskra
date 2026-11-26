@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -138,9 +138,20 @@ pub struct WireCell {
     pub width: WireCellWidth,
 }
 
+/// Compact run-length encoded cell element within a `WireFrameUpdate` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireCellRun {
+    /// `count` consecutive plain blank cells (no text, default fg, optional explicit bg).
+    Blank { count: u16, bg: Option<WireRgb> },
+    /// A single non-blank or styled cell.
+    Cell(WireCell),
+}
+
 /// Incremental or full viewport update emitted by `iskra-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFrameUpdate {
+    /// Monotonic per-client frame sequence number for 1-in-flight pacing (`ClientMsg::FrameAck`).
+    pub seq: u64,
     pub pane: PaneId,
     pub cols: u16,
     pub rows: u16,
@@ -153,7 +164,7 @@ pub struct WireFrameUpdate {
     /// When `true`, `dirty_rows` contains every row `0..rows` (e.g. attach/resize/full dirty).
     /// When `false`, only rows marked dirty by `libghostty-vt` are present.
     pub full: bool,
-    pub dirty_rows: Vec<(u16, Vec<WireCell>)>,
+    pub dirty_rows: Vec<(u16, Vec<WireCellRun>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +274,10 @@ pub enum ClientMsg {
     },
     ScrollBottom {
         pane: PaneId,
+    },
+    /// Acknowledge rendering of a `WireFrameUpdate { seq, .. }` for 1-in-flight backpressure pacing.
+    FrameAck {
+        seq: u64,
     },
 
     // ---- Multiplexer control plane ----
