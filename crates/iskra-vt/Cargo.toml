@@ -1,0 +1,11 @@
+[package]
+name = "iskra-vt"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[lints]
+workspace = true

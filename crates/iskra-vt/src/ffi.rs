@@ -1,0 +1,468 @@
+//! Raw C ABI bindings for `libghostty-vt`.
+//!
+//! Layout and enum discriminants match `<ghostty/vt/*.h>` from `pkgs.libghostty-vt`.
+
+#![allow(non_camel_case_types, dead_code)]
+
+use std::ffi::{c_char, c_int, c_void};
+
+pub type GhosttyResult = c_int;
+pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
+pub const GHOSTTY_OUT_OF_MEMORY: GhosttyResult = -1;
+pub const GHOSTTY_INVALID_VALUE: GhosttyResult = -2;
+pub const GHOSTTY_OUT_OF_SPACE: GhosttyResult = -3;
+pub const GHOSTTY_NO_VALUE: GhosttyResult = -4;
+
+pub enum GhosttyAllocator {}
+pub enum GhosttyTerminalImpl {}
+pub enum GhosttyRenderStateImpl {}
+pub enum GhosttyRenderStateRowIteratorImpl {}
+pub enum GhosttyRenderStateRowCellsImpl {}
+pub enum GhosttyKeyEncoderImpl {}
+pub enum GhosttyKeyEventImpl {}
+
+pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
+pub type GhosttyRenderState = *mut GhosttyRenderStateImpl;
+pub type GhosttyRenderStateRowIterator = *mut GhosttyRenderStateRowIteratorImpl;
+pub type GhosttyRenderStateRowCells = *mut GhosttyRenderStateRowCellsImpl;
+pub type GhosttyKeyEncoder = *mut GhosttyKeyEncoderImpl;
+pub type GhosttyKeyEvent = *mut GhosttyKeyEventImpl;
+
+pub type GhosttyCell = u64;
+pub type GhosttyRow = u64;
+pub type GhosttyMode = u16;
+pub type GhosttyMods = u16;
+pub type GhosttyKittyKeyFlags = u8;
+
+pub const fn ghostty_mode_new(value: u16, ansi: bool) -> GhosttyMode {
+    (value & 0x7FFF) | ((ansi as u16) << 15)
+}
+
+pub const GHOSTTY_MODE_FOCUS_EVENT: GhosttyMode = ghostty_mode_new(1004, false);
+pub const GHOSTTY_MODE_BRACKETED_PASTE: GhosttyMode = ghostty_mode_new(2004, false);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhosttyString {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyBuffer {
+    pub ptr: *mut u8,
+    pub cap: usize,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GhosttyColorRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyStyleColorValue {
+    pub palette: u8,
+    pub rgb: GhosttyColorRgb,
+    pub _padding: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyStyleColor {
+    pub tag: c_int,
+    pub value: GhosttyStyleColorValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyStyle {
+    pub size: usize,
+    pub fg_color: GhosttyStyleColor,
+    pub bg_color: GhosttyStyleColor,
+    pub underline_color: GhosttyStyleColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub faint: bool,
+    pub blink: bool,
+    pub inverse: bool,
+    pub invisible: bool,
+    pub strikethrough: bool,
+    pub overline: bool,
+    pub underline: c_int,
+}
+
+impl Default for GhosttyStyle {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>(),
+            fg_color: GhosttyStyleColor {
+                tag: 0,
+                value: GhosttyStyleColorValue { _padding: 0 },
+            },
+            bg_color: GhosttyStyleColor {
+                tag: 0,
+                value: GhosttyStyleColorValue { _padding: 0 },
+            },
+            underline_color: GhosttyStyleColor {
+                tag: 0,
+                value: GhosttyStyleColorValue { _padding: 0 },
+            },
+            bold: false,
+            italic: false,
+            faint: false,
+            blink: false,
+            inverse: false,
+            invisible: false,
+            strikethrough: false,
+            overline: false,
+            underline: 0,
+        }
+    }
+}
+
+pub const GHOSTTY_SGR_UNDERLINE_NONE: c_int = 0;
+pub const GHOSTTY_SGR_UNDERLINE_SINGLE: c_int = 1;
+pub const GHOSTTY_SGR_UNDERLINE_DOUBLE: c_int = 2;
+pub const GHOSTTY_SGR_UNDERLINE_CURLY: c_int = 3;
+pub const GHOSTTY_SGR_UNDERLINE_DOTTED: c_int = 4;
+pub const GHOSTTY_SGR_UNDERLINE_DASHED: c_int = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyRenderStateColors {
+    pub size: usize,
+    pub background: GhosttyColorRgb,
+    pub foreground: GhosttyColorRgb,
+    pub cursor: GhosttyColorRgb,
+    pub cursor_has_value: bool,
+    pub palette: [GhosttyColorRgb; 256],
+}
+
+impl Default for GhosttyRenderStateColors {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>(),
+            background: GhosttyColorRgb::default(),
+            foreground: GhosttyColorRgb::default(),
+            cursor: GhosttyColorRgb::default(),
+            cursor_has_value: false,
+            palette: [GhosttyColorRgb::default(); 256],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyTerminalModeConfig {
+    pub mode: GhosttyMode,
+    pub value: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyTerminalScrollViewportValue {
+    pub delta: isize,
+    pub row: usize,
+    pub _padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyTerminalScrollViewport {
+    pub tag: c_int,
+    pub value: GhosttyTerminalScrollViewportValue,
+}
+
+pub const GHOSTTY_SCROLL_VIEWPORT_TOP: c_int = 0;
+pub const GHOSTTY_SCROLL_VIEWPORT_BOTTOM: c_int = 1;
+pub const GHOSTTY_SCROLL_VIEWPORT_DELTA: c_int = 2;
+pub const GHOSTTY_SCROLL_VIEWPORT_ROW: c_int = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttySizeReportSize {
+    pub rows: u16,
+    pub columns: u16,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyDeviceAttributesPrimary {
+    pub conformance_level: u16,
+    pub features: [u16; 64],
+    pub num_features: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyDeviceAttributesSecondary {
+    pub device_type: u16,
+    pub firmware_version: u16,
+    pub rom_cartridge: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyDeviceAttributesTertiary {
+    pub unit_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyDeviceAttributes {
+    pub primary: GhosttyDeviceAttributesPrimary,
+    pub secondary: GhosttyDeviceAttributesSecondary,
+    pub tertiary: GhosttyDeviceAttributesTertiary,
+}
+
+pub const GHOSTTY_DA_CONFORMANCE_VT220: u16 = 62;
+pub const GHOSTTY_DA_FEATURE_ANSI_COLOR: u16 = 22;
+pub const GHOSTTY_DA_FEATURE_CLIPBOARD: u16 = 52;
+pub const GHOSTTY_DA_DEVICE_TYPE_VT220: u16 = 1;
+
+// Terminal options (GhosttyTerminalOption)
+pub const GHOSTTY_TERMINAL_OPT_USERDATA: c_int = 0;
+pub const GHOSTTY_TERMINAL_OPT_WRITE_PTY: c_int = 1;
+pub const GHOSTTY_TERMINAL_OPT_XTVERSION: c_int = 4;
+pub const GHOSTTY_TERMINAL_OPT_TITLE_CHANGED: c_int = 5;
+pub const GHOSTTY_TERMINAL_OPT_SIZE: c_int = 6;
+pub const GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES: c_int = 8;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND: c_int = 11;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: c_int = 12;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_CURSOR: c_int = 13;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: c_int = 14;
+pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: c_int = 28;
+
+// Terminal data (GhosttyTerminalData)
+pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
+pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
+pub const GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS: c_int = 8;
+pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
+pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
+
+// RenderState dirty values
+pub const GHOSTTY_RENDER_STATE_DIRTY_FALSE: c_int = 0;
+pub const GHOSTTY_RENDER_STATE_DIRTY_PARTIAL: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_DIRTY_FULL: c_int = 2;
+
+// RenderState cursor visual style
+pub const GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR: c_int = 0;
+pub const GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW: c_int = 3;
+
+// RenderState data (GhosttyRenderStateData)
+pub const GHOSTTY_RENDER_STATE_DATA_COLS: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_DATA_ROWS: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_DATA_DIRTY: c_int = 3;
+pub const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: c_int = 4;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE: c_int = 10;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE: c_int = 11;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE: c_int = 14;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X: c_int = 15;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y: c_int = 16;
+
+// RenderState options
+pub const GHOSTTY_RENDER_STATE_OPTION_DIRTY: c_int = 0;
+
+// RenderStateRow data & options
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
+pub const GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY: c_int = 0;
+
+// RenderStateRowCells data
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: c_int = 5;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: c_int = 6;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING: c_int = 8;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: c_int = 9;
+
+// Cell data & wide values
+pub const GHOSTTY_CELL_DATA_WIDE: c_int = 3;
+pub const GHOSTTY_CELL_WIDE_NARROW: c_int = 0;
+pub const GHOSTTY_CELL_WIDE_WIDE: c_int = 1;
+pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: c_int = 2;
+pub const GHOSTTY_CELL_WIDE_SPACER_HEAD: c_int = 3;
+
+// Key actions
+pub const GHOSTTY_KEY_ACTION_RELEASE: c_int = 0;
+pub const GHOSTTY_KEY_ACTION_PRESS: c_int = 1;
+pub const GHOSTTY_KEY_ACTION_REPEAT: c_int = 2;
+
+// Key mods
+pub const GHOSTTY_MODS_SHIFT: GhosttyMods = 1 << 0;
+pub const GHOSTTY_MODS_CTRL: GhosttyMods = 1 << 1;
+pub const GHOSTTY_MODS_ALT: GhosttyMods = 1 << 2;
+pub const GHOSTTY_MODS_SUPER: GhosttyMods = 1 << 3;
+pub const GHOSTTY_MODS_CAPS_LOCK: GhosttyMods = 1 << 4;
+pub const GHOSTTY_MODS_NUM_LOCK: GhosttyMods = 1 << 5;
+pub const GHOSTTY_MODS_SHIFT_SIDE: GhosttyMods = 1 << 6;
+pub const GHOSTTY_MODS_CTRL_SIDE: GhosttyMods = 1 << 7;
+pub const GHOSTTY_MODS_ALT_SIDE: GhosttyMods = 1 << 8;
+pub const GHOSTTY_MODS_SUPER_SIDE: GhosttyMods = 1 << 9;
+
+// Focus events
+pub const GHOSTTY_FOCUS_GAINED: c_int = 0;
+pub const GHOSTTY_FOCUS_LOST: c_int = 1;
+
+// Callback function types
+pub type GhosttyTerminalWritePtyFn =
+    extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize);
+pub type GhosttyTerminalTitleChangedFn =
+    extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
+pub type GhosttyTerminalXtversionFn =
+    extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void) -> GhosttyString;
+pub type GhosttyTerminalSizeFn = extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    out_size: *mut GhosttySizeReportSize,
+) -> bool;
+pub type GhosttyTerminalDeviceAttributesFn = extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    out_attrs: *mut GhosttyDeviceAttributes,
+) -> bool;
+
+unsafe extern "C" {
+    pub fn ghostty_terminal_new(
+        allocator: *const GhosttyAllocator,
+        terminal: *mut GhosttyTerminal,
+        cols: u16,
+        rows: u16,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_free(terminal: GhosttyTerminal);
+    pub fn ghostty_terminal_resize(
+        terminal: GhosttyTerminal,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_set(
+        terminal: GhosttyTerminal,
+        option: c_int,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_get(
+        terminal: GhosttyTerminal,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminal, data: *const u8, len: usize);
+    pub fn ghostty_terminal_scroll_viewport(
+        terminal: GhosttyTerminal,
+        behavior: GhosttyTerminalScrollViewport,
+    );
+
+    pub fn ghostty_render_state_new(
+        allocator: *const GhosttyAllocator,
+        state: *mut GhosttyRenderState,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_free(state: GhosttyRenderState);
+    pub fn ghostty_render_state_update(
+        state: GhosttyRenderState,
+        terminal: GhosttyTerminal,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_get(
+        state: GhosttyRenderState,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_set(
+        state: GhosttyRenderState,
+        option: c_int,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_colors_get(
+        state: GhosttyRenderState,
+        out_colors: *mut GhosttyRenderStateColors,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_render_state_row_iterator_new(
+        allocator: *const GhosttyAllocator,
+        out_iterator: *mut GhosttyRenderStateRowIterator,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_iterator_free(iterator: GhosttyRenderStateRowIterator);
+    pub fn ghostty_render_state_row_iterator_next(iterator: GhosttyRenderStateRowIterator) -> bool;
+    pub fn ghostty_render_state_row_get(
+        iterator: GhosttyRenderStateRowIterator,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_set(
+        iterator: GhosttyRenderStateRowIterator,
+        option: c_int,
+        value: *const c_void,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_render_state_row_cells_new(
+        allocator: *const GhosttyAllocator,
+        out_cells: *mut GhosttyRenderStateRowCells,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_row_cells_free(cells: GhosttyRenderStateRowCells);
+    pub fn ghostty_render_state_row_cells_next(cells: GhosttyRenderStateRowCells) -> bool;
+    pub fn ghostty_render_state_row_cells_get(
+        cells: GhosttyRenderStateRowCells,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_cell_get(cell: GhosttyCell, data: c_int, out: *mut c_void) -> GhosttyResult;
+
+    pub fn ghostty_color_palette_default(out: *mut GhosttyColorRgb);
+
+    pub fn ghostty_key_encoder_new(
+        allocator: *const GhosttyAllocator,
+        encoder: *mut GhosttyKeyEncoder,
+    ) -> GhosttyResult;
+    pub fn ghostty_key_encoder_free(encoder: GhosttyKeyEncoder);
+    pub fn ghostty_key_encoder_setopt_from_terminal(
+        encoder: GhosttyKeyEncoder,
+        terminal: GhosttyTerminal,
+    );
+    pub fn ghostty_key_encoder_encode(
+        encoder: GhosttyKeyEncoder,
+        event: GhosttyKeyEvent,
+        out_buf: *mut c_char,
+        out_buf_size: usize,
+        out_len: *mut usize,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_key_event_new(
+        allocator: *const GhosttyAllocator,
+        event: *mut GhosttyKeyEvent,
+    ) -> GhosttyResult;
+    pub fn ghostty_key_event_free(event: GhosttyKeyEvent);
+    pub fn ghostty_key_event_set_action(event: GhosttyKeyEvent, action: c_int);
+    pub fn ghostty_key_event_set_key(event: GhosttyKeyEvent, key: c_int);
+    pub fn ghostty_key_event_set_mods(event: GhosttyKeyEvent, mods: GhosttyMods);
+    pub fn ghostty_key_event_set_consumed_mods(event: GhosttyKeyEvent, consumed_mods: GhosttyMods);
+    pub fn ghostty_key_event_set_composing(event: GhosttyKeyEvent, composing: bool);
+    pub fn ghostty_key_event_set_utf8(event: GhosttyKeyEvent, utf8: *const c_char, len: usize);
+    pub fn ghostty_key_event_set_unshifted_codepoint(event: GhosttyKeyEvent, codepoint: u32);
+
+    pub fn ghostty_focus_encode(
+        event: c_int,
+        buf: *mut c_char,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+
+    pub fn ghostty_paste_encode(
+        data: *mut c_char,
+        data_len: usize,
+        bracketed: bool,
+        buf: *mut c_char,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+}

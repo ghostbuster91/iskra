@@ -1,0 +1,1221 @@
+//! Safe Rust wrapper around `libghostty-vt` for `iskra`.
+//!
+//! All `Terminal` and `RenderState` handles are intentionally `!Send` and `!Sync`,
+//! matching `libghostty-vt`'s single-threaded ownership model.
+
+mod ffi;
+
+use std::ffi::{c_char, c_int, c_void};
+use std::marker::PhantomData;
+use std::ptr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn to_f32_rgba(self, alpha: f32) -> [f32; 4] {
+        [
+            self.r as f32 / 255.0,
+            self.g as f32 / 255.0,
+            self.b as f32 / 255.0,
+            alpha,
+        ]
+    }
+}
+
+impl From<ffi::GhosttyColorRgb> for Rgb {
+    fn from(c: ffi::GhosttyColorRgb) -> Self {
+        Self {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+}
+
+impl From<Rgb> for ffi::GhosttyColorRgb {
+    fn from(c: Rgb) -> Self {
+        Self {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellWidth {
+    Narrow,
+    Wide,
+    SpacerTail,
+    SpacerHead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStyle {
+    Bar,
+    Block,
+    Underline,
+    BlockHollow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorState {
+    pub x: u16,
+    pub y: u16,
+    pub visible: bool,
+    pub style: CursorStyle,
+    pub color: Rgb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub text: String,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub has_explicit_bg: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub faint: bool,
+    pub invisible: bool,
+    pub strikethrough: bool,
+    pub underline: UnderlineStyle,
+    pub width: CellWidth,
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub cols: u16,
+    pub rows: u16,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor: Option<CursorState>,
+    pub cells: Vec<Cell>,
+}
+
+impl Frame {
+    pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
+        let idx = row as usize * self.cols as usize + col as usize;
+        self.cells.get(idx)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyState {
+    Clean,
+    Partial,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Release,
+    Press,
+    Repeat,
+}
+
+/// Modifier bitmask matching `GHOSTTY_MODS_*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mods(pub u16);
+
+impl Mods {
+    pub const SHIFT: Self = Self(ffi::GHOSTTY_MODS_SHIFT);
+    pub const CTRL: Self = Self(ffi::GHOSTTY_MODS_CTRL);
+    pub const ALT: Self = Self(ffi::GHOSTTY_MODS_ALT);
+    pub const SUPER: Self = Self(ffi::GHOSTTY_MODS_SUPER);
+    pub const CAPS_LOCK: Self = Self(ffi::GHOSTTY_MODS_CAPS_LOCK);
+    pub const NUM_LOCK: Self = Self(ffi::GHOSTTY_MODS_NUM_LOCK);
+    pub const SHIFT_SIDE: Self = Self(ffi::GHOSTTY_MODS_SHIFT_SIDE);
+    pub const CTRL_SIDE: Self = Self(ffi::GHOSTTY_MODS_CTRL_SIDE);
+    pub const ALT_SIDE: Self = Self(ffi::GHOSTTY_MODS_ALT_SIDE);
+    pub const SUPER_SIDE: Self = Self(ffi::GHOSTTY_MODS_SUPER_SIDE);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+/// Physical key codes matching `GhosttyKey` in `<ghostty/vt/key/event.h>`.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Unidentified = 0,
+    Backquote,
+    Backslash,
+    BracketLeft,
+    BracketRight,
+    Comma,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Equal,
+    IntlBackslash,
+    IntlRo,
+    IntlYen,
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Minus,
+    Period,
+    Quote,
+    Semicolon,
+    Slash,
+
+    AltLeft,
+    AltRight,
+    Backspace,
+    CapsLock,
+    ContextMenu,
+    ControlLeft,
+    ControlRight,
+    Enter,
+    MetaLeft,
+    MetaRight,
+    ShiftLeft,
+    ShiftRight,
+    Space,
+    Tab,
+    Convert,
+    KanaMode,
+    NonConvert,
+
+    Delete,
+    End,
+    Help,
+    Home,
+    Insert,
+    PageDown,
+    PageUp,
+
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+
+    NumLock,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadAdd,
+    NumpadBackspace,
+    NumpadClear,
+    NumpadClearEntry,
+    NumpadComma,
+    NumpadDecimal,
+    NumpadDivide,
+    NumpadEnter,
+    NumpadEqual,
+    NumpadMemoryAdd,
+    NumpadMemoryClear,
+    NumpadMemoryRecall,
+    NumpadMemoryStore,
+    NumpadMemorySubtract,
+    NumpadMultiply,
+    NumpadParenLeft,
+    NumpadParenRight,
+    NumpadSubtract,
+    NumpadSeparator,
+    NumpadUp,
+    NumpadDown,
+    NumpadRight,
+    NumpadLeft,
+    NumpadBegin,
+    NumpadHome,
+    NumpadEnd,
+    NumpadInsert,
+    NumpadDelete,
+    NumpadPageUp,
+    NumpadPageDown,
+
+    Escape,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    F25,
+    Fn,
+    FnLock,
+    PrintScreen,
+    ScrollLock,
+    Pause,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyInput<'a> {
+    pub action: KeyAction,
+    pub key: Key,
+    pub mods: Mods,
+    pub consumed_mods: Mods,
+    pub composing: bool,
+    pub utf8: Option<&'a str>,
+    pub unshifted_codepoint: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Theme {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub ansi_16: [Rgb; 16],
+}
+
+impl Theme {
+    /// Kanagawa dark palette matching the user's Alacritty/Neovim theme.
+    pub fn kanagawa() -> Self {
+        Self {
+            foreground: Rgb::new(0xdc, 0xd7, 0xba),
+            background: Rgb::new(0x1f, 0x1f, 0x28),
+            cursor: Rgb::new(0xc8, 0xc0, 0x93),
+            ansi_16: [
+                Rgb::new(0x09, 0x06, 0x18), // black
+                Rgb::new(0xc3, 0x40, 0x43), // red
+                Rgb::new(0x76, 0x94, 0x6a), // green
+                Rgb::new(0xc0, 0xa3, 0x6e), // yellow
+                Rgb::new(0x7e, 0x9c, 0xd8), // blue
+                Rgb::new(0x95, 0x7f, 0xb8), // magenta
+                Rgb::new(0x6a, 0x95, 0x89), // cyan
+                Rgb::new(0xc8, 0xc0, 0x93), // white
+                Rgb::new(0x72, 0x71, 0x69), // bright black
+                Rgb::new(0xe8, 0x24, 0x24), // bright red
+                Rgb::new(0x98, 0xbb, 0x6c), // bright green
+                Rgb::new(0xe6, 0xc3, 0x84), // bright yellow
+                Rgb::new(0x7f, 0xb4, 0xca), // bright blue
+                Rgb::new(0x93, 0x8a, 0xa9), // bright magenta
+                Rgb::new(0x7a, 0xa8, 0x9f), // bright cyan
+                Rgb::new(0xdc, 0xd7, 0xba), // bright white
+            ],
+        }
+    }
+}
+
+struct CallbackState {
+    pty_writes: Vec<Vec<u8>>,
+    title_dirty: bool,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
+}
+
+extern "C" fn on_write_pty(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    if userdata.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    state.pty_writes.push(slice.to_vec());
+}
+
+extern "C" fn on_title_changed(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    state.title_dirty = true;
+}
+
+extern "C" fn on_xtversion(
+    _terminal: ffi::GhosttyTerminal,
+    _userdata: *mut c_void,
+) -> ffi::GhosttyString {
+    const VERSION: &[u8] = b"iskra 0.0.0";
+    ffi::GhosttyString {
+        ptr: VERSION.as_ptr(),
+        len: VERSION.len(),
+    }
+}
+
+extern "C" fn on_size(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    out_size: *mut ffi::GhosttySizeReportSize,
+) -> bool {
+    if userdata.is_null() || out_size.is_null() {
+        return false;
+    }
+    let state = unsafe { &*(userdata as *const CallbackState) };
+    unsafe {
+        *out_size = ffi::GhosttySizeReportSize {
+            rows: state.rows,
+            columns: state.cols,
+            cell_width: state.cell_width_px,
+            cell_height: state.cell_height_px,
+        };
+    }
+    true
+}
+
+extern "C" fn on_device_attributes(
+    _terminal: ffi::GhosttyTerminal,
+    _userdata: *mut c_void,
+    out_attrs: *mut ffi::GhosttyDeviceAttributes,
+) -> bool {
+    if out_attrs.is_null() {
+        return false;
+    }
+    let mut features = [0u16; 64];
+    features[0] = ffi::GHOSTTY_DA_FEATURE_ANSI_COLOR;
+    features[1] = ffi::GHOSTTY_DA_FEATURE_CLIPBOARD;
+    unsafe {
+        *out_attrs = ffi::GhosttyDeviceAttributes {
+            primary: ffi::GhosttyDeviceAttributesPrimary {
+                conformance_level: ffi::GHOSTTY_DA_CONFORMANCE_VT220,
+                features,
+                num_features: 2,
+            },
+            secondary: ffi::GhosttyDeviceAttributesSecondary {
+                device_type: ffi::GHOSTTY_DA_DEVICE_TYPE_VT220,
+                firmware_version: 0,
+                rom_cartridge: 0,
+            },
+            tertiary: ffi::GhosttyDeviceAttributesTertiary { unit_id: 0 },
+        };
+    }
+    true
+}
+
+/// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
+///
+/// Intentionally `!Send` / `!Sync`.
+pub struct Terminal {
+    raw: ffi::GhosttyTerminal,
+    render_state: ffi::GhosttyRenderState,
+    row_iter: ffi::GhosttyRenderStateRowIterator,
+    row_cells: ffi::GhosttyRenderStateRowCells,
+    key_encoder: ffi::GhosttyKeyEncoder,
+    key_event: ffi::GhosttyKeyEvent,
+    callbacks: Box<CallbackState>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl Terminal {
+    pub fn new(cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) -> Result<Self, i32> {
+        let mut raw = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            return Err(res);
+        }
+
+        let mut render_state = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_render_state_new(ptr::null(), &mut render_state) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe { ffi::ghostty_terminal_free(raw) };
+            return Err(res);
+        }
+
+        let mut row_iter = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_render_state_row_iterator_new(ptr::null(), &mut row_iter) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe {
+                ffi::ghostty_render_state_free(render_state);
+                ffi::ghostty_terminal_free(raw);
+            }
+            return Err(res);
+        }
+
+        let mut row_cells = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_render_state_row_cells_new(ptr::null(), &mut row_cells) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe {
+                ffi::ghostty_render_state_row_iterator_free(row_iter);
+                ffi::ghostty_render_state_free(render_state);
+                ffi::ghostty_terminal_free(raw);
+            }
+            return Err(res);
+        }
+
+        let mut key_encoder = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_key_encoder_new(ptr::null(), &mut key_encoder) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe {
+                ffi::ghostty_render_state_row_cells_free(row_cells);
+                ffi::ghostty_render_state_row_iterator_free(row_iter);
+                ffi::ghostty_render_state_free(render_state);
+                ffi::ghostty_terminal_free(raw);
+            }
+            return Err(res);
+        }
+
+        let mut key_event = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_key_event_new(ptr::null(), &mut key_event) };
+        if res != ffi::GHOSTTY_SUCCESS {
+            unsafe {
+                ffi::ghostty_key_encoder_free(key_encoder);
+                ffi::ghostty_render_state_row_cells_free(row_cells);
+                ffi::ghostty_render_state_row_iterator_free(row_iter);
+                ffi::ghostty_render_state_free(render_state);
+                ffi::ghostty_terminal_free(raw);
+            }
+            return Err(res);
+        }
+
+        let mut callbacks = Box::new(CallbackState {
+            pty_writes: Vec::new(),
+            title_dirty: false,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+        });
+
+        let userdata_ptr: *mut CallbackState = &mut *callbacks;
+        unsafe {
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_USERDATA,
+                userdata_ptr as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                on_write_pty as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                on_title_changed as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_XTVERSION,
+                on_xtversion as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SIZE,
+                on_size as *const c_void,
+            );
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                on_device_attributes as *const c_void,
+            );
+
+            let scrollback: usize = 100_000;
+            ffi::ghostty_terminal_set(
+                raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                (&scrollback as *const usize).cast(),
+            );
+            ffi::ghostty_terminal_resize(raw, cols, rows, cell_width_px, cell_height_px);
+        }
+
+        let mut term = Self {
+            raw,
+            render_state,
+            row_iter,
+            row_cells,
+            key_encoder,
+            key_event,
+            callbacks,
+            _not_send_sync: PhantomData,
+        };
+        term.set_theme(&Theme::kanagawa());
+        Ok(term)
+    }
+
+    pub fn set_theme(&mut self, theme: &Theme) {
+        let fg: ffi::GhosttyColorRgb = theme.foreground.into();
+        let bg: ffi::GhosttyColorRgb = theme.background.into();
+        let cursor: ffi::GhosttyColorRgb = theme.cursor.into();
+        let mut palette = [ffi::GhosttyColorRgb::default(); 256];
+        unsafe {
+            ffi::ghostty_color_palette_default(palette.as_mut_ptr());
+        }
+        for (i, c) in theme.ansi_16.iter().enumerate() {
+            palette[i] = (*c).into();
+        }
+        unsafe {
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                (&fg as *const ffi::GhosttyColorRgb).cast(),
+            );
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                (&bg as *const ffi::GhosttyColorRgb).cast(),
+            );
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+                (&cursor as *const ffi::GhosttyColorRgb).cast(),
+            );
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                palette.as_ptr().cast(),
+            );
+        }
+    }
+
+    pub fn vt_write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        unsafe {
+            ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
+        }
+    }
+
+    pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.callbacks.pty_writes)
+    }
+
+    pub fn take_title_if_changed(&mut self) -> Option<String> {
+        if !self.callbacks.title_dirty {
+            return None;
+        }
+        self.callbacks.title_dirty = false;
+        let mut title = ffi::GhosttyString::default();
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_TITLE,
+                (&mut title as *mut ffi::GhosttyString).cast(),
+            )
+        };
+        if res == ffi::GHOSTTY_SUCCESS && !title.ptr.is_null() && title.len > 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            Some(String::new())
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        self.callbacks.cols = cols;
+        self.callbacks.rows = rows;
+        self.callbacks.cell_width_px = cell_width_px;
+        self.callbacks.cell_height_px = cell_height_px;
+        unsafe {
+            ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px);
+        }
+    }
+
+    pub fn scroll_delta(&mut self, delta: isize) {
+        let behavior = ffi::GhosttyTerminalScrollViewport {
+            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_DELTA,
+            value: ffi::GhosttyTerminalScrollViewportValue { delta },
+        };
+        unsafe {
+            ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
+        }
+    }
+
+    pub fn scroll_bottom(&mut self) {
+        let behavior = ffi::GhosttyTerminalScrollViewport {
+            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_BOTTOM,
+            value: ffi::GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
+        };
+        unsafe {
+            ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
+        }
+    }
+
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        let mut flags: u8 = 0;
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
+                (&mut flags as *mut u8).cast(),
+            );
+        }
+        flags
+    }
+
+    pub fn focus_reporting_enabled(&self) -> bool {
+        self.mode_enabled(ffi::GHOSTTY_MODE_FOCUS_EVENT)
+    }
+
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.mode_enabled(ffi::GHOSTTY_MODE_BRACKETED_PASTE)
+    }
+
+    fn mode_enabled(&self, mode: ffi::GhosttyMode) -> bool {
+        let mut cfg = ffi::GhosttyTerminalModeConfig { mode, value: false };
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_MODE,
+                (&mut cfg as *mut ffi::GhosttyTerminalModeConfig).cast(),
+            )
+        };
+        res == ffi::GHOSTTY_SUCCESS && cfg.value
+    }
+
+    pub fn encode_key(&mut self, input: &KeyInput<'_>) -> Vec<u8> {
+        let action = match input.action {
+            KeyAction::Release => ffi::GHOSTTY_KEY_ACTION_RELEASE,
+            KeyAction::Press => ffi::GHOSTTY_KEY_ACTION_PRESS,
+            KeyAction::Repeat => ffi::GHOSTTY_KEY_ACTION_REPEAT,
+        };
+        unsafe {
+            ffi::ghostty_key_encoder_setopt_from_terminal(self.key_encoder, self.raw);
+            ffi::ghostty_key_event_set_action(self.key_event, action);
+            ffi::ghostty_key_event_set_key(self.key_event, input.key as c_int);
+            ffi::ghostty_key_event_set_mods(self.key_event, input.mods.0);
+            ffi::ghostty_key_event_set_consumed_mods(self.key_event, input.consumed_mods.0);
+            ffi::ghostty_key_event_set_composing(self.key_event, input.composing);
+            ffi::ghostty_key_event_set_unshifted_codepoint(
+                self.key_event,
+                input.unshifted_codepoint,
+            );
+            match input.utf8 {
+                Some(s) if !s.is_empty() => ffi::ghostty_key_event_set_utf8(
+                    self.key_event,
+                    s.as_ptr() as *const c_char,
+                    s.len(),
+                ),
+                _ => ffi::ghostty_key_event_set_utf8(self.key_event, ptr::null(), 0),
+            }
+
+            let mut buf = [0u8; 128];
+            let mut written: usize = 0;
+            let res = ffi::ghostty_key_encoder_encode(
+                self.key_encoder,
+                self.key_event,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                &mut written,
+            );
+            if res == ffi::GHOSTTY_SUCCESS {
+                buf[..written].to_vec()
+            } else if res == ffi::GHOSTTY_OUT_OF_SPACE && written > 0 {
+                let mut big = vec![0u8; written];
+                let res2 = ffi::ghostty_key_encoder_encode(
+                    self.key_encoder,
+                    self.key_event,
+                    big.as_mut_ptr() as *mut c_char,
+                    big.len(),
+                    &mut written,
+                );
+                if res2 == ffi::GHOSTTY_SUCCESS {
+                    big.truncate(written);
+                    big
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn encode_focus(&self, focused: bool) -> Option<Vec<u8>> {
+        if !self.focus_reporting_enabled() {
+            return None;
+        }
+        let event = if focused {
+            ffi::GHOSTTY_FOCUS_GAINED
+        } else {
+            ffi::GHOSTTY_FOCUS_LOST
+        };
+        let mut buf = [0u8; 16];
+        let mut written: usize = 0;
+        let res = unsafe {
+            ffi::ghostty_focus_encode(
+                event,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                &mut written,
+            )
+        };
+        if res == ffi::GHOSTTY_SUCCESS && written > 0 {
+            Some(buf[..written].to_vec())
+        } else {
+            None
+        }
+    }
+
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let mut input = text.as_bytes().to_vec();
+        let bracketed = self.bracketed_paste_enabled();
+        let mut out = vec![0u8; input.len() + 32];
+        let mut written: usize = 0;
+        let res = unsafe {
+            ffi::ghostty_paste_encode(
+                input.as_mut_ptr() as *mut c_char,
+                input.len(),
+                bracketed,
+                out.as_mut_ptr() as *mut c_char,
+                out.len(),
+                &mut written,
+            )
+        };
+        if res == ffi::GHOSTTY_SUCCESS {
+            out.truncate(written);
+            out
+        } else if res == ffi::GHOSTTY_OUT_OF_SPACE && written > 0 {
+            let mut input2 = text.as_bytes().to_vec();
+            let mut out2 = vec![0u8; written];
+            let res2 = unsafe {
+                ffi::ghostty_paste_encode(
+                    input2.as_mut_ptr() as *mut c_char,
+                    input2.len(),
+                    bracketed,
+                    out2.as_mut_ptr() as *mut c_char,
+                    out2.len(),
+                    &mut written,
+                )
+            };
+            if res2 == ffi::GHOSTTY_SUCCESS {
+                out2.truncate(written);
+                out2
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Update the internal `GhosttyRenderState` from the terminal and report dirty status.
+    pub fn update_render_state(&mut self) -> DirtyState {
+        unsafe {
+            let _ = ffi::ghostty_render_state_update(self.render_state, self.raw);
+            let mut dirty: c_int = ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                (&mut dirty as *mut c_int).cast(),
+            );
+            match dirty {
+                ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE => DirtyState::Clean,
+                ffi::GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => DirtyState::Partial,
+                _ => DirtyState::Full,
+            }
+        }
+    }
+
+    /// Snapshot the current viewport into a `Frame` and clear dirty flags.
+    pub fn snapshot_frame(&mut self) -> Frame {
+        unsafe {
+            let mut cols: u16 = 0;
+            let mut rows: u16 = 0;
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_COLS,
+                (&mut cols as *mut u16).cast(),
+            );
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_ROWS,
+                (&mut rows as *mut u16).cast(),
+            );
+
+            let mut colors = ffi::GhosttyRenderStateColors::default();
+            ffi::ghostty_render_state_colors_get(self.render_state, &mut colors);
+            let default_fg: Rgb = colors.foreground.into();
+            let default_bg: Rgb = colors.background.into();
+
+            let mut cursor_visible = false;
+            let mut cursor_in_viewport = false;
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE,
+                (&mut cursor_visible as *mut bool).cast(),
+            );
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE,
+                (&mut cursor_in_viewport as *mut bool).cast(),
+            );
+
+            let cursor = if cursor_visible && cursor_in_viewport {
+                let mut cx: u16 = 0;
+                let mut cy: u16 = 0;
+                let mut cstyle: c_int = ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK;
+                ffi::ghostty_render_state_get(
+                    self.render_state,
+                    ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X,
+                    (&mut cx as *mut u16).cast(),
+                );
+                ffi::ghostty_render_state_get(
+                    self.render_state,
+                    ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y,
+                    (&mut cy as *mut u16).cast(),
+                );
+                ffi::ghostty_render_state_get(
+                    self.render_state,
+                    ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
+                    (&mut cstyle as *mut c_int).cast(),
+                );
+                let style = match cstyle {
+                    ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR => CursorStyle::Bar,
+                    ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE => {
+                        CursorStyle::Underline
+                    }
+                    ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW => {
+                        CursorStyle::BlockHollow
+                    }
+                    _ => CursorStyle::Block,
+                };
+                let color = if colors.cursor_has_value {
+                    colors.cursor.into()
+                } else {
+                    default_fg
+                };
+                Some(CursorState {
+                    x: cx,
+                    y: cy,
+                    visible: true,
+                    style,
+                    color,
+                })
+            } else {
+                None
+            };
+
+            let mut cells = Vec::with_capacity(cols as usize * rows as usize);
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut self.row_iter as *mut ffi::GhosttyRenderStateRowIterator).cast(),
+            );
+
+            let mut utf8_buf = [0u8; 64];
+            let clean_bool = false;
+            while ffi::ghostty_render_state_row_iterator_next(self.row_iter) {
+                ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&mut self.row_cells as *mut ffi::GhosttyRenderStateRowCells).cast(),
+                );
+
+                while ffi::ghostty_render_state_row_cells_next(self.row_cells) {
+                    let mut raw_cell: ffi::GhosttyCell = 0;
+                    ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                        (&mut raw_cell as *mut ffi::GhosttyCell).cast(),
+                    );
+
+                    let mut wide_raw: c_int = ffi::GHOSTTY_CELL_WIDE_NARROW;
+                    ffi::ghostty_cell_get(
+                        raw_cell,
+                        ffi::GHOSTTY_CELL_DATA_WIDE,
+                        (&mut wide_raw as *mut c_int).cast(),
+                    );
+                    let width = match wide_raw {
+                        ffi::GHOSTTY_CELL_WIDE_WIDE => CellWidth::Wide,
+                        ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => CellWidth::SpacerTail,
+                        ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD => CellWidth::SpacerHead,
+                        _ => CellWidth::Narrow,
+                    };
+
+                    let mut gbuf = ffi::GhosttyBuffer {
+                        ptr: utf8_buf.as_mut_ptr(),
+                        cap: utf8_buf.len(),
+                        len: 0,
+                    };
+                    let gres = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                        (&mut gbuf as *mut ffi::GhosttyBuffer).cast(),
+                    );
+                    let text = if gres == ffi::GHOSTTY_SUCCESS && gbuf.len > 0 {
+                        String::from_utf8_lossy(&utf8_buf[..gbuf.len]).into_owned()
+                    } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && gbuf.len > 0 {
+                        let mut dyn_buf = vec![0u8; gbuf.len];
+                        let mut gbuf2 = ffi::GhosttyBuffer {
+                            ptr: dyn_buf.as_mut_ptr(),
+                            cap: dyn_buf.len(),
+                            len: 0,
+                        };
+                        if ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                            (&mut gbuf2 as *mut ffi::GhosttyBuffer).cast(),
+                        ) == ffi::GHOSTTY_SUCCESS
+                        {
+                            String::from_utf8_lossy(&dyn_buf[..gbuf2.len]).into_owned()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+
+                    let mut fg_raw = ffi::GhosttyColorRgb::default();
+                    let fg_res = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                        (&mut fg_raw as *mut ffi::GhosttyColorRgb).cast(),
+                    );
+                    let mut fg = if fg_res == ffi::GHOSTTY_SUCCESS {
+                        fg_raw.into()
+                    } else {
+                        default_fg
+                    };
+
+                    let mut bg_raw = ffi::GhosttyColorRgb::default();
+                    let bg_res = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                        (&mut bg_raw as *mut ffi::GhosttyColorRgb).cast(),
+                    );
+                    let mut has_explicit_bg = bg_res == ffi::GHOSTTY_SUCCESS;
+                    let mut bg = if has_explicit_bg {
+                        bg_raw.into()
+                    } else {
+                        default_bg
+                    };
+
+                    let mut has_styling = false;
+                    ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+                        (&mut has_styling as *mut bool).cast(),
+                    );
+
+                    let mut bold = false;
+                    let mut italic = false;
+                    let mut faint = false;
+                    let mut invisible = false;
+                    let mut strikethrough = false;
+                    let mut underline = UnderlineStyle::None;
+
+                    if has_styling {
+                        let mut style = ffi::GhosttyStyle::default();
+                        if ffi::ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                            (&mut style as *mut ffi::GhosttyStyle).cast(),
+                        ) == ffi::GHOSTTY_SUCCESS
+                        {
+                            bold = style.bold;
+                            italic = style.italic;
+                            faint = style.faint;
+                            invisible = style.invisible;
+                            strikethrough = style.strikethrough;
+                            underline = match style.underline {
+                                ffi::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
+                                ffi::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
+                                ffi::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
+                                ffi::GHOSTTY_SGR_UNDERLINE_DOTTED => UnderlineStyle::Dotted,
+                                ffi::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
+                                _ => UnderlineStyle::None,
+                            };
+                            if style.inverse {
+                                std::mem::swap(&mut fg, &mut bg);
+                                has_explicit_bg = true;
+                            }
+                        }
+                    }
+
+                    cells.push(Cell {
+                        text,
+                        fg,
+                        bg,
+                        has_explicit_bg,
+                        bold,
+                        italic,
+                        faint,
+                        invisible,
+                        strikethrough,
+                        underline,
+                        width,
+                    });
+                }
+
+                ffi::ghostty_render_state_row_set(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                    (&clean_bool as *const bool).cast(),
+                );
+            }
+
+            let clean_dirty = ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+            ffi::ghostty_render_state_set(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_OPTION_DIRTY,
+                (&clean_dirty as *const c_int).cast(),
+            );
+
+            Frame {
+                cols,
+                rows,
+                default_fg,
+                default_bg,
+                cursor,
+                cells,
+            }
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::ghostty_key_event_free(self.key_event);
+            ffi::ghostty_key_encoder_free(self.key_encoder);
+            ffi::ghostty_render_state_row_cells_free(self.row_cells);
+            ffi::ghostty_render_state_row_iterator_free(self.row_iter);
+            ffi::ghostty_render_state_free(self.render_state);
+            ffi::ghostty_terminal_free(self.raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_polish_utf8_and_reads_render_state() {
+        let mut term = Terminal::new(40, 10, 10, 20).expect("terminal init");
+        term.vt_write("zażółć gęślą jaźń".as_bytes());
+        assert_ne!(term.update_render_state(), DirtyState::Clean);
+
+        let frame = term.snapshot_frame();
+        assert_eq!(frame.cols, 40);
+        assert_eq!(frame.rows, 10);
+        let row0: String = (0..17)
+            .map(|c| frame.cell(0, c).unwrap().text.as_str())
+            .collect();
+        assert_eq!(row0, "zażółć gęślą jaźń");
+        assert_eq!(term.update_render_state(), DirtyState::Clean);
+    }
+
+    #[test]
+    fn encodes_kitty_shift_enter_and_ctrl_enter() {
+        let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
+        // Enable Kitty keyboard protocol disambiguate mode (CSI > 1 u).
+        term.vt_write(b"\x1b[>1u");
+        assert_eq!(term.kitty_keyboard_flags(), 1);
+
+        let shift_enter = term.encode_key(&KeyInput {
+            action: KeyAction::Press,
+            key: Key::Enter,
+            mods: Mods::SHIFT,
+            consumed_mods: Mods::default(),
+            composing: false,
+            utf8: None,
+            unshifted_codepoint: 0,
+        });
+        assert_eq!(shift_enter, b"\x1b[13;2u");
+
+        let ctrl_enter = term.encode_key(&KeyInput {
+            action: KeyAction::Press,
+            key: Key::Enter,
+            mods: Mods::CTRL,
+            consumed_mods: Mods::default(),
+            composing: false,
+            utf8: None,
+            unshifted_codepoint: 0,
+        });
+        assert_eq!(ctrl_enter, b"\x1b[13;5u");
+    }
+
+    #[test]
+    fn responds_to_xtversion_and_focus_reporting() {
+        let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
+        term.vt_write(b"\x1b[>q");
+        let writes = term.take_pty_writes();
+        assert!(
+            writes
+                .iter()
+                .any(|w| w.windows(b"iskra 0.0.0".len()).any(|s| s == b"iskra 0.0.0")),
+            "expected XTVERSION response, got: {writes:?}"
+        );
+
+        assert!(term.encode_focus(true).is_none());
+        term.vt_write(b"\x1b[?1004h");
+        assert_eq!(
+            term.encode_focus(true).as_deref(),
+            Some(b"\x1b[I".as_slice())
+        );
+        assert_eq!(
+            term.encode_focus(false).as_deref(),
+            Some(b"\x1b[O".as_slice())
+        );
+    }
+}

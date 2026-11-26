@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/iskra-proto",
+    "crates/iskra-vt",
     "crates/iskra-server",
     "crates/iskra-gui",
     "crates/iskra-cli",
@@ -14,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 iskra-proto = { path = "crates/iskra-proto" }
+iskra-vt = { path = "crates/iskra-vt" }
 
 [workspace.lints.clippy]
 all = "warn"

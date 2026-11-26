@@ -56,9 +56,17 @@
 
             nativeBuildInputs = [
               pkgs.pkg-config
+              pkgs.makeWrapper
             ];
 
             inherit (libs) buildInputs;
+
+            postFixup = ''
+              if [ -x "$out/bin/iskra-gui" ]; then
+                wrapProgram "$out/bin/iskra-gui" \
+                  --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath libs.runtimeLibs}"
+              fi
+            '';
           };
         }
       );
