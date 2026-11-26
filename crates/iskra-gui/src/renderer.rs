@@ -1,8 +1,13 @@
-//! `wgpu` GPU renderer targeting a raw Wayland `wl_surface` on Linux.
+//! `wgpu` multi-pane GPU renderer targeting a raw Wayland `wl_surface` on Linux.
+//!
+//! Renders tiled split trees with crisp 1.5–2px borders, a native bottom tab strip,
+//! floating PTY popup frames, and optional diagnostic overlays in a single instanced pass.
 
+use std::collections::HashMap;
 use std::ptr::NonNull;
 
 use bytemuck::{Pod, Zeroable};
+use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement};
 use iskra_vt::{CursorStyle, Frame, Rgb, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -16,6 +21,31 @@ const KIND_GLYPH_MASK: u32 = 1;
 const KIND_GLYPH_COLOR: u32 = 2;
 const KIND_ROUNDED_CARD: u32 = 3;
 const KIND_UNDERCURL: u32 = 4;
+
+/// Height in physical pixels reserved for the native bottom tab strip.
+pub fn tab_bar_height(cell_height: f32) -> f32 {
+    (cell_height + 10.0).round()
+}
+
+/// Clickable tab pill hitbox in physical surface pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct TabHitbox {
+    pub index: usize,
+    pub x0: f32,
+    pub x1: f32,
+    pub y0: f32,
+    pub y1: f32,
+}
+
+/// Scene-level UI chrome state passed to `GpuRenderer::render_scene`.
+pub struct SceneChrome<'a> {
+    pub padding: f32,
+    pub window_focused: bool,
+    pub show_overlay: bool,
+    pub leader_active: bool,
+    pub kitty_flags: u8,
+    pub session_name: &'a str,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -144,7 +174,6 @@ impl GpuRenderer {
         .expect("create wgpu device");
 
         let caps = surface.get_capabilities(&adapter);
-        // Prefer non-sRGB swapchain so RGB terminal theme hex colors match Alacritty/Ghostty directly.
         let format = caps
             .formats
             .iter()
@@ -152,7 +181,6 @@ impl GpuRenderer {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        // Mailbox gives tear-free lowest-latency presentation on NVIDIA Vulkan; fall back to Fifo.
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else {
@@ -317,7 +345,7 @@ impl GpuRenderer {
             cache: None,
         });
 
-        let instance_cap = 4096;
+        let instance_cap = 8192;
         let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iskra-instances"),
             size: (instance_cap * std::mem::size_of::<Instance>()) as u64,
@@ -337,7 +365,7 @@ impl GpuRenderer {
             instance_buf,
             instance_cap,
             instances: Vec::with_capacity(instance_cap),
-            glyphs: Vec::with_capacity(2048),
+            glyphs: Vec::with_capacity(4096),
         }
     }
 
@@ -360,32 +388,28 @@ impl GpuRenderer {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        &mut self,
+    fn emit_pane_contents(
+        instances: &mut Vec<Instance>,
+        glyphs: &mut Vec<PositionedGlyph>,
+        pane_id: PaneId,
         frame: &Frame,
         text: &mut TextEngine,
-        padding: f32,
-        focused: bool,
-        show_overlay: bool,
-        kitty_flags: u8,
-        session_name: &str,
+        origin: (f32, f32),
+        pane_focused: bool,
     ) {
-        self.instances.clear();
-        self.glyphs.clear();
-
+        let (origin_x, origin_y) = origin;
         let m = text.metrics();
         let cols = frame.cols as usize;
         let rows = frame.rows as usize;
+        let glyph_start = glyphs.len();
 
-        // 1. Cell backgrounds and text decorations (underlines, undercurls, strikethrough)
         for r in 0..rows {
-            let y = padding + r as f32 * m.height;
+            let y = origin_y + r as f32 * m.height;
             let row_slice = &frame.cells[r * cols..(r + 1) * cols];
             for (c, cell) in row_slice.iter().enumerate() {
-                let x = padding + c as f32 * m.width;
+                let x = origin_x + c as f32 * m.width;
                 if cell.has_explicit_bg {
-                    self.instances.push(Instance::solid(
+                    instances.push(Instance::solid(
                         x,
                         y,
                         m.width,
@@ -396,7 +420,7 @@ impl GpuRenderer {
                 match cell.underline {
                     UnderlineStyle::None => {}
                     UnderlineStyle::Curly => {
-                        self.instances.push(Instance::undercurl(
+                        instances.push(Instance::undercurl(
                             x,
                             y + m.height - 3.5,
                             m.width,
@@ -406,23 +430,11 @@ impl GpuRenderer {
                     }
                     UnderlineStyle::Double => {
                         let col = cell.fg.to_f32_rgba(1.0);
-                        self.instances.push(Instance::solid(
-                            x,
-                            y + m.height - 3.0,
-                            m.width,
-                            1.0,
-                            col,
-                        ));
-                        self.instances.push(Instance::solid(
-                            x,
-                            y + m.height - 1.0,
-                            m.width,
-                            1.0,
-                            col,
-                        ));
+                        instances.push(Instance::solid(x, y + m.height - 3.0, m.width, 1.0, col));
+                        instances.push(Instance::solid(x, y + m.height - 1.0, m.width, 1.0, col));
                     }
                     _ => {
-                        self.instances.push(Instance::solid(
+                        instances.push(Instance::solid(
                             x,
                             y + m.height - 2.0,
                             m.width,
@@ -432,7 +444,7 @@ impl GpuRenderer {
                     }
                 }
                 if cell.strikethrough {
-                    self.instances.push(Instance::solid(
+                    instances.push(Instance::solid(
                         x,
                         y + m.height * 0.5,
                         m.width,
@@ -442,22 +454,19 @@ impl GpuRenderer {
                 }
             }
 
-            // Shape this row's text runs (cached per row so unchanged rows cost ~0).
-            text.shape_row_cached(r, row_slice, padding, y, &mut self.glyphs);
+            text.shape_row_cached(pane_id.0, r, row_slice, origin_x, y, glyphs);
         }
 
-        // 2. Cursor
         if let Some(cur) = frame.cursor {
-            let cx = padding + cur.x as f32 * m.width;
-            let cy = padding + cur.y as f32 * m.height;
-            let color = cur.color.to_f32_rgba(if focused { 0.85 } else { 0.45 });
+            let cx = origin_x + cur.x as f32 * m.width;
+            let cy = origin_y + cur.y as f32 * m.height;
+            let color = cur.color.to_f32_rgba(if pane_focused { 0.85 } else { 0.4 });
             match cur.style {
                 CursorStyle::Bar => {
-                    self.instances
-                        .push(Instance::solid(cx, cy, 2.0, m.height, color));
+                    instances.push(Instance::solid(cx, cy, 2.0, m.height, color));
                 }
                 CursorStyle::Underline => {
-                    self.instances.push(Instance::solid(
+                    instances.push(Instance::solid(
                         cx,
                         cy + m.height - 2.5,
                         m.width,
@@ -465,61 +474,291 @@ impl GpuRenderer {
                         color,
                     ));
                 }
-                CursorStyle::BlockHollow => {
-                    let t = 1.5;
-                    self.instances
-                        .push(Instance::solid(cx, cy, m.width, t, color));
-                    self.instances
-                        .push(Instance::solid(cx, cy + m.height - t, m.width, t, color));
-                    self.instances
-                        .push(Instance::solid(cx, cy, t, m.height, color));
-                    self.instances
-                        .push(Instance::solid(cx + m.width - t, cy, t, m.height, color));
+                CursorStyle::Block if pane_focused => {
+                    instances.push(Instance::solid(cx, cy, m.width, m.height, color));
                 }
-                CursorStyle::Block => {
-                    if focused {
-                        self.instances
-                            .push(Instance::solid(cx, cy, m.width, m.height, color));
-                    } else {
-                        let t = 1.5;
-                        self.instances
-                            .push(Instance::solid(cx, cy, m.width, t, color));
-                        self.instances.push(Instance::solid(
-                            cx,
-                            cy + m.height - t,
-                            m.width,
-                            t,
-                            color,
-                        ));
-                        self.instances
-                            .push(Instance::solid(cx, cy, t, m.height, color));
-                        self.instances.push(Instance::solid(
-                            cx + m.width - t,
-                            cy,
-                            t,
-                            m.height,
-                            color,
-                        ));
-                    }
+                CursorStyle::Block | CursorStyle::BlockHollow => {
+                    let t = 1.5;
+                    instances.push(Instance::solid(cx, cy, m.width, t, color));
+                    instances.push(Instance::solid(cx, cy + m.height - t, m.width, t, color));
+                    instances.push(Instance::solid(cx, cy, t, m.height, color));
+                    instances.push(Instance::solid(cx + m.width - t, cy, t, m.height, color));
                 }
             }
         }
 
-        // 3. Terminal glyphs
-        for g in &self.glyphs {
-            self.instances.push(Instance::glyph(g));
+        for g in &glyphs[glyph_start..] {
+            instances.push(Instance::glyph(g));
+        }
+    }
+
+    fn emit_border(
+        instances: &mut Vec<Instance>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        thickness: f32,
+        color: [f32; 4],
+    ) {
+        instances.push(Instance::solid(x, y, w, thickness, color));
+        instances.push(Instance::solid(x, y + h - thickness, w, thickness, color));
+        instances.push(Instance::solid(x, y, thickness, h, color));
+        instances.push(Instance::solid(x + w - thickness, y, thickness, h, color));
+    }
+
+    /// Render the entire multi-pane scene: tiled panes + borders, bottom tab strip,
+    /// floating PTY popup (if open), and optional diagnostic overlay.
+    /// Returns clickable tab hitboxes for the bottom tab bar.
+    pub fn render_scene(
+        &mut self,
+        layout: Option<&LayoutSnapshot>,
+        frames: &HashMap<PaneId, Frame>,
+        fallback_frame: &Frame,
+        text: &mut TextEngine,
+        chrome: &SceneChrome<'_>,
+    ) -> Vec<TabHitbox> {
+        let padding = chrome.padding;
+        let window_focused = chrome.window_focused;
+        let show_overlay = chrome.show_overlay;
+        let leader_active = chrome.leader_active;
+        let kitty_flags = chrome.kitty_flags;
+        let session_name = chrome.session_name;
+
+        self.instances.clear();
+        self.glyphs.clear();
+        let mut tab_hitboxes = Vec::new();
+
+        let m = text.metrics();
+        let vw = self.config.width as f32;
+        let vh = self.config.height as f32;
+        let bar_h = tab_bar_height(m.height);
+        let clear_bg = fallback_frame.default_bg;
+
+        if let Some(layout) = layout {
+            let tiled: Vec<&PanePlacement> = layout.panes.iter().filter(|p| !p.floating).collect();
+            let floating: Option<&PanePlacement> = layout.panes.iter().find(|p| p.floating);
+            let multi_tiled = tiled.len() > 1;
+
+            // 1. Render all tiled panes.
+            for p in &tiled {
+                let ox = padding + p.rect.x as f32 * m.width;
+                let oy = padding + p.rect.y as f32 * m.height;
+                let pw = p.rect.cols as f32 * m.width;
+                let ph = p.rect.rows as f32 * m.height;
+
+                if let Some(frame) = frames.get(&p.pane) {
+                    Self::emit_pane_contents(
+                        &mut self.instances,
+                        &mut self.glyphs,
+                        p.pane,
+                        frame,
+                        text,
+                        (ox, oy),
+                        window_focused && p.focused,
+                    );
+                }
+
+                // Subtle dim veil on inactive tiled panes when split.
+                if multi_tiled && !p.focused {
+                    self.instances
+                        .push(Instance::solid(ox, oy, pw, ph, [0.04, 0.04, 0.06, 0.22]));
+                }
+            }
+
+            // 2. Crisp 1.5px split borders (inactive first, active pane on top).
+            if multi_tiled {
+                let inactive_border = [0.243, 0.267, 0.322, 0.95]; // #3e4452
+                let active_border = if window_focused {
+                    [0.494, 0.612, 0.847, 0.95] // Kanagawa blue #7e9cd8
+                } else {
+                    [0.35, 0.40, 0.50, 0.8]
+                };
+                for p in tiled.iter().filter(|p| !p.focused) {
+                    let ox = padding + p.rect.x as f32 * m.width;
+                    let oy = padding + p.rect.y as f32 * m.height;
+                    let pw = p.rect.cols as f32 * m.width;
+                    let ph = p.rect.rows as f32 * m.height;
+                    Self::emit_border(&mut self.instances, ox, oy, pw, ph, 1.0, inactive_border);
+                }
+                for p in tiled.iter().filter(|p| p.focused) {
+                    let ox = padding + p.rect.x as f32 * m.width;
+                    let oy = padding + p.rect.y as f32 * m.height;
+                    let pw = p.rect.cols as f32 * m.width;
+                    let ph = p.rect.rows as f32 * m.height;
+                    Self::emit_border(&mut self.instances, ox, oy, pw, ph, 2.0, active_border);
+                }
+            }
+
+            // 3. Native GPU bottom tab bar.
+            let bar_y = (vh - bar_h).max(0.0);
+            self.instances.push(Instance::solid(
+                0.0,
+                bar_y,
+                vw,
+                bar_h,
+                [0.086, 0.086, 0.114, 1.0],
+            ));
+            self.instances.push(Instance::solid(
+                0.0,
+                bar_y,
+                vw,
+                1.0,
+                [0.22, 0.24, 0.30, 1.0],
+            ));
+
+            let mut bar_glyphs = Vec::new();
+            let text_y = bar_y + ((bar_h - m.height) * 0.5).floor();
+            let mut cursor_x = 10.0f32;
+
+            // Session badge (highlights warm amber when `Ctrl+b` leader prefix is active)
+            let sess_label = if leader_active {
+                format!(" PREFIX | {} ", layout.session_name)
+            } else {
+                format!(" {} ", layout.session_name)
+            };
+            let sess_w = (sess_label.chars().count() as f32 * m.width).max(m.width * 3.0);
+            let sess_bg = if leader_active {
+                [0.902, 0.765, 0.518, 1.0] // Kanagawa carpYellow #e6c384
+            } else {
+                [0.494, 0.612, 0.847, 1.0] // Kanagawa crystalBlue #7e9cd8
+            };
+            self.instances.push(Instance::solid(
+                cursor_x,
+                bar_y + 3.0,
+                sess_w,
+                bar_h - 6.0,
+                sess_bg,
+            ));
+            text.shape_label(
+                &sess_label,
+                (cursor_x, text_y),
+                true,
+                [0.09, 0.09, 0.12, 1.0],
+                &mut bar_glyphs,
+            );
+            cursor_x += sess_w + 10.0;
+
+            // Tab pills
+            for t in &layout.tabs {
+                let is_default_name = t.name == t.index.to_string();
+                let label = match (is_default_name, t.pane_count > 1) {
+                    (true, true) => format!(" {} [{}] ", t.index, t.pane_count),
+                    (true, false) => format!(" {} ", t.index),
+                    (false, true) => format!(" {}:{} [{}] ", t.index, t.name, t.pane_count),
+                    (false, false) => format!(" {}:{} ", t.index, t.name),
+                };
+                let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
+                let (pill_bg, pill_fg) = if t.active {
+                    ([0.176, 0.310, 0.404, 1.0], [0.863, 0.843, 0.729, 1.0])
+                } else {
+                    ([0.125, 0.125, 0.165, 1.0], [0.576, 0.541, 0.663, 1.0])
+                };
+                self.instances.push(Instance::solid(
+                    cursor_x,
+                    bar_y + 3.0,
+                    pill_w,
+                    bar_h - 6.0,
+                    pill_bg,
+                ));
+                text.shape_label(
+                    &label,
+                    (cursor_x, text_y),
+                    t.active,
+                    pill_fg,
+                    &mut bar_glyphs,
+                );
+                tab_hitboxes.push(TabHitbox {
+                    index: t.index,
+                    x0: cursor_x,
+                    x1: cursor_x + pill_w,
+                    y0: bar_y,
+                    y1: vh,
+                });
+                cursor_x += pill_w + 6.0;
+            }
+
+            // Right-side status hints
+            let status = if floating.is_some() {
+                format!(
+                    "POPUP  pane:{}  kitty:0b{:05b}",
+                    layout.focused_pane.0, kitty_flags
+                )
+            } else {
+                format!(
+                    "pane:{}  kitty:0b{:05b}",
+                    layout.focused_pane.0, kitty_flags
+                )
+            };
+            let status_w = status.chars().count() as f32 * m.width;
+            if vw - status_w - 12.0 > cursor_x {
+                text.shape_label(
+                    &status,
+                    (vw - status_w - 12.0, text_y),
+                    false,
+                    [0.576, 0.541, 0.663, 0.95],
+                    &mut bar_glyphs,
+                );
+            }
+            for g in &bar_glyphs {
+                self.instances.push(Instance::glyph(g));
+            }
+
+            // 4. Floating PTY popup layer (above tiled panes and tab bar).
+            if let Some(pop) = floating {
+                let ox = padding + pop.rect.x as f32 * m.width;
+                let oy = padding + pop.rect.y as f32 * m.height;
+                let pw = pop.rect.cols as f32 * m.width;
+                let ph = pop.rect.rows as f32 * m.height;
+                let frame_pad = 10.0;
+
+                // Dimmed backdrop
+                self.instances
+                    .push(Instance::solid(0.0, 0.0, vw, vh, [0.03, 0.03, 0.05, 0.55]));
+                // Rounded GPU popup container
+                self.instances.push(Instance::rounded(
+                    (ox - frame_pad).max(0.0),
+                    (oy - frame_pad).max(0.0),
+                    pw + frame_pad * 2.0,
+                    ph + frame_pad * 2.0,
+                    [
+                        clear_bg.r as f32 / 255.0,
+                        clear_bg.g as f32 / 255.0,
+                        clear_bg.b as f32 / 255.0,
+                        0.98,
+                    ],
+                ));
+                if let Some(frame) = frames.get(&pop.pane) {
+                    Self::emit_pane_contents(
+                        &mut self.instances,
+                        &mut self.glyphs,
+                        pop.pane,
+                        frame,
+                        text,
+                        (ox, oy),
+                        window_focused,
+                    );
+                }
+            }
+        } else {
+            Self::emit_pane_contents(
+                &mut self.instances,
+                &mut self.glyphs,
+                PaneId(0),
+                fallback_frame,
+                text,
+                (padding, padding),
+                window_focused,
+            );
         }
 
-        // 4. Optional native GPU floating overlay card (Ctrl+Shift+O)
+        // 5. Optional diagnostic overlay card (`Ctrl+Shift+O`).
         if show_overlay {
-            let vw = self.config.width as f32;
-            let vh = self.config.height as f32;
-            // Dimmed backdrop
             self.instances
                 .push(Instance::solid(0.0, 0.0, vw, vh, [0.04, 0.04, 0.06, 0.45]));
 
-            let card_w = (vw * 0.55).clamp(320.0, 560.0);
-            let card_h = (m.height * 6.0).max(120.0);
+            let card_w = (vw * 0.6).clamp(380.0, 620.0);
+            let card_h = (m.height * 7.2).max(150.0);
             let card_x = ((vw - card_w) * 0.5).round();
             let card_y = ((vh - card_h) * 0.35).round();
 
@@ -535,35 +774,46 @@ impl GpuRenderer {
             let title_fg = Rgb::new(0x7e, 0x9c, 0xd8).to_f32_rgba(1.0);
             let body_fg = Rgb::new(0xdc, 0xd7, 0xba).to_f32_rgba(1.0);
             let muted_fg = Rgb::new(0x93, 0x8a, 0xa9).to_f32_rgba(1.0);
-            let title_text = format!("iskra — session `{session_name}` (iskra-server)");
+
+            let (cols, rows, tab_n, pane_n) = match layout {
+                Some(l) => (l.total_cols, l.total_rows, l.tabs.len(), l.panes.len()),
+                None => (fallback_frame.cols, fallback_frame.rows, 1, 1),
+            };
+            let title_text = format!("iskra — session `{session_name}` (multi-pane GPU)");
             text.shape_label(
                 &title_text,
-                (card_x + 20.0, card_y + m.height * 0.7),
+                (card_x + 20.0, card_y + m.height * 0.6),
                 true,
                 title_fg,
                 &mut overlay_glyphs,
             );
             let info = format!(
-                "Grid: {}x{}  Cell: {}x{}px  Kitty flags: 0b{:05b}",
-                frame.cols, frame.rows, m.width as u32, m.height as u32, kitty_flags
+                "Viewport: {cols}x{rows}  Tabs: {tab_n}  Visible panes: {pane_n}  Kitty: 0b{kitty_flags:05b}"
             );
             text.shape_label(
                 &info,
-                (card_x + 20.0, card_y + m.height * 2.2),
+                (card_x + 20.0, card_y + m.height * 1.9),
                 false,
                 body_fg,
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Ctrl+Shift+D detach  |  Ctrl+Shift+V paste  |  Ctrl+Shift+O overlay",
-                (card_x + 20.0, card_y + m.height * 3.4),
+                "Ctrl+b % / \" : split H/V   |  Ctrl+b c / n / p / 1..0 : tabs",
+                (card_x + 20.0, card_y + m.height * 3.1),
                 false,
                 body_fg,
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Single-parse IPC active — closing GUI keeps session alive",
-                (card_x + 20.0, card_y + m.height * 4.7),
+                "Alt+Arrows (or Ctrl+b hjkl) : focus  |  Ctrl+b Ctrl+Arrows/HJKL : resize",
+                (card_x + 20.0, card_y + m.height * 4.3),
+                false,
+                body_fg,
+                &mut overlay_glyphs,
+            );
+            text.shape_label(
+                "Ctrl+b f : popup  |  Ctrl+b x : close  |  Ctrl+b d : detach  |  Alt+1..0",
+                (card_x + 20.0, card_y + m.height * 5.5),
                 false,
                 muted_fg,
                 &mut overlay_glyphs,
@@ -600,7 +850,6 @@ impl GpuRenderer {
             );
         }
 
-        // Grow instance buffer if needed.
         if self.instances.len() > self.instance_cap {
             self.instance_cap = self.instances.len().next_power_of_two();
             self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -619,16 +868,18 @@ impl GpuRenderer {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                return tab_hitboxes;
             }
-            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::OutOfMemory) => return,
-            Err(wgpu::SurfaceError::Other) => return,
+            Err(
+                wgpu::SurfaceError::Timeout
+                | wgpu::SurfaceError::OutOfMemory
+                | wgpu::SurfaceError::Other,
+            ) => return tab_hitboxes,
         };
 
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = frame.default_bg;
 
         let mut encoder = self
             .device
@@ -643,9 +894,9 @@ impl GpuRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg.r as f64 / 255.0,
-                            g: bg.g as f64 / 255.0,
-                            b: bg.b as f64 / 255.0,
+                            r: clear_bg.r as f64 / 255.0,
+                            g: clear_bg.g as f64 / 255.0,
+                            b: clear_bg.b as f64 / 255.0,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -665,5 +916,6 @@ impl GpuRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
+        tab_hitboxes
     }
 }

@@ -338,6 +338,9 @@ pub enum ServerMsg {
 }
 
 /// Resolve the default Unix socket path for `iskra-server`.
+///
+/// The filename includes `PROTOCOL_VERSION` so a newer client/CLI never
+/// collides with a still-running daemon from an older wire protocol version.
 pub fn default_socket_path() -> PathBuf {
     if let Ok(path) = std::env::var("ISKRA_SOCKET")
         && !path.is_empty()
@@ -347,9 +350,11 @@ pub fn default_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
-        return PathBuf::from(runtime_dir).join("iskra").join("server.sock");
+        return PathBuf::from(runtime_dir)
+            .join("iskra")
+            .join(format!("server-v{PROTOCOL_VERSION}.sock"));
     }
-    PathBuf::from("/tmp").join("iskra-server.sock")
+    PathBuf::from("/tmp").join(format!("iskra-server-v{PROTOCOL_VERSION}.sock"))
 }
 
 #[cfg(test)]

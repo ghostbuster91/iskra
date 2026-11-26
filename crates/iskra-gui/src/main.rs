@@ -1,14 +1,16 @@
-//! `iskra-gui` Slice 1 entrypoint: thin Wayland + `wgpu` client attached to `iskra-server`.
+//! `iskra-gui` Slice 2B entrypoint: multi-pane Wayland + `wgpu` client attached to `iskra-server`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
-use iskra_gui::keys::{LocalAction, check_local_action, to_wire_key_event};
-use iskra_gui::renderer::GpuRenderer;
+use iskra_gui::keys::{
+    KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, to_wire_key_event,
+};
+use iskra_gui::renderer::{GpuRenderer, SceneChrome, TabHitbox, tab_bar_height};
 use iskra_gui::text::TextEngine;
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction,
@@ -34,7 +36,9 @@ use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keysym, Modifiers, RepeatInfo,
 };
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer::{
+    BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
+};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
@@ -68,10 +72,10 @@ struct App {
     client: ServerClient,
     session_name: String,
     focused_pane: Option<PaneId>,
-    #[allow(dead_code)] // Consumed by multi-pane rendering in Slice 2B.
     layout: Option<LayoutSnapshot>,
     frames: HashMap<PaneId, Frame>,
     fallback_frame: Frame,
+    tab_hitboxes: Vec<TabHitbox>,
     kitty_flags: u8,
     last_title: String,
 
@@ -81,9 +85,13 @@ struct App {
     configured: bool,
     focused: bool,
     show_overlay: bool,
+    debug_keys: bool,
     modifiers: Modifiers,
+    keys: KeyDispatcher,
     needs_redraw: bool,
     exit: bool,
+    exit_error: bool,
+    detach_requested: bool,
     incoming: Vec<ServerMsg>,
 }
 
@@ -104,8 +112,9 @@ impl App {
         let (pw, ph) = self.physical_size();
         let pad = self.padding_px();
         let m = self.text.metrics();
+        let bar_h = tab_bar_height(m.height);
         let avail_w = (pw as f32 - pad * 2.0).max(m.width);
-        let avail_h = (ph as f32 - pad * 2.0).max(m.height);
+        let avail_h = (ph as f32 - bar_h - pad * 2.0).max(m.height);
         let cols = (avail_w / m.width).floor().max(1.0) as u16;
         let rows = (avail_h / m.height).floor().max(1.0) as u16;
         (cols, rows, m.width.round() as u32, m.height.round() as u32)
@@ -134,22 +143,41 @@ impl App {
         }
         self.needs_redraw = false;
 
-        let active_frame = self
-            .focused_pane
-            .and_then(|pid| self.frames.get(&pid))
-            .unwrap_or(&self.fallback_frame);
         let pad = self.padding_px();
+        let chrome = SceneChrome {
+            padding: pad,
+            window_focused: self.focused,
+            show_overlay: self.show_overlay,
+            leader_active: self.keys.is_leader_active(),
+            kitty_flags: self.kitty_flags,
+            session_name: &self.session_name,
+        };
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.render(
-                active_frame,
+            self.tab_hitboxes = renderer.render_scene(
+                self.layout.as_ref(),
+                &self.frames,
+                &self.fallback_frame,
                 &mut self.text,
-                pad,
-                self.focused,
-                self.show_overlay,
-                self.kitty_flags,
-                &self.session_name,
+                &chrome,
             );
         }
+    }
+
+    fn pane_at_physical(&self, px: f32, py: f32) -> Option<PaneId> {
+        let layout = self.layout.as_ref()?;
+        let pad = self.padding_px();
+        let m = self.text.metrics();
+        // Check floating popup first, then tiled panes.
+        for p in layout.panes.iter().rev() {
+            let x0 = pad + p.rect.x as f32 * m.width;
+            let y0 = pad + p.rect.y as f32 * m.height;
+            let x1 = x0 + p.rect.cols as f32 * m.width;
+            let y1 = y0 + p.rect.rows as f32 * m.height;
+            if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                return Some(p.pane);
+            }
+        }
+        None
     }
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
@@ -174,8 +202,9 @@ impl App {
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
                 self.focused_pane = Some(layout.focused_pane);
-                let visible: Vec<PaneId> = layout.panes.iter().map(|p| p.pane).collect();
-                self.frames.retain(|pid, _| visible.contains(pid));
+                let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
+                self.frames.retain(|pid, _| visible_ids.contains(&pid.0));
+                self.text.prune_panes(&visible_ids);
                 self.layout = Some(layout);
                 self.request_redraw();
             }
@@ -207,35 +236,155 @@ impl App {
         }
     }
 
+    fn select_relative_tab(&mut self, delta: isize) {
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
+        let count = layout.tabs.len();
+        if count <= 1 {
+            return;
+        }
+        let cur_pos = layout.tabs.iter().position(|t| t.active).unwrap_or(0) as isize;
+        let next_pos = (cur_pos + delta).rem_euclid(count as isize) as usize;
+        let next_index = layout.tabs[next_pos].index;
+        let _ = self.client.send(&ClientMsg::SelectTab {
+            session: None,
+            index: next_index,
+            create_if_missing: false,
+        });
+    }
+
     fn handle_key(&mut self, event: KeyEvent, action: WireKeyAction) {
-        if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat)
-            && let Some(local) = check_local_action(&event, &self.modifiers)
-        {
-            match local {
-                LocalAction::ToggleOverlay => {
-                    if action == WireKeyAction::Press {
+        let was_leader = self.keys.is_leader_active();
+        let disposition = self.keys.process(&event, &self.modifiers, action);
+        if self.debug_keys {
+            let key = evdev_to_ghostty_key(event.raw_code);
+            let m = &self.modifiers;
+            eprintln!(
+                "[iskra:keys] {action:?} raw={} key={key:?} keysym={:#x} utf8={:?} mods=(c:{} a:{} s:{} l:{} caps:{} num:{}) leader:{}->{} => {disposition:?}",
+                event.raw_code,
+                event.keysym.raw(),
+                event.utf8,
+                u8::from(m.ctrl),
+                u8::from(m.alt),
+                u8::from(m.shift),
+                u8::from(m.logo),
+                u8::from(m.caps_lock),
+                u8::from(m.num_lock),
+                u8::from(was_leader),
+                u8::from(self.keys.is_leader_active()),
+            );
+        }
+        match disposition {
+            KeyDisposition::Consumed { redraw } => {
+                if redraw || was_leader != self.keys.is_leader_active() {
+                    self.request_redraw();
+                }
+                return;
+            }
+            KeyDisposition::Action(local) => {
+                if was_leader != self.keys.is_leader_active() {
+                    self.request_redraw();
+                }
+                match local {
+                    LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
                         self.show_overlay = !self.show_overlay;
                         self.request_redraw();
                     }
-                }
-                LocalAction::PasteClipboard => {
-                    if action == WireKeyAction::Press {
+                    LocalAction::PasteClipboard if action == WireKeyAction::Press => {
                         self.paste_from_clipboard();
                     }
-                }
-                LocalAction::Detach => {
-                    if action == WireKeyAction::Press {
+                    LocalAction::Detach if action == WireKeyAction::Press => {
+                        self.detach_requested = true;
                         let _ = self.client.send(&ClientMsg::Detach);
                         self.exit = true;
                     }
-                }
-                LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
-                    if let Some(pane) = self.focused_pane {
-                        let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
+                    LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
+                        if let Some(pane) = self.focused_pane {
+                            let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
+                        }
                     }
+                    LocalAction::NewTab if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::NewTab {
+                            session: None,
+                            name: None,
+                            cwd: None,
+                            command: None,
+                            focus: true,
+                        });
+                    }
+                    LocalAction::NextTab if action == WireKeyAction::Press => {
+                        self.select_relative_tab(1);
+                    }
+                    LocalAction::PrevTab if action == WireKeyAction::Press => {
+                        self.select_relative_tab(-1);
+                    }
+                    LocalAction::SelectTab {
+                        index,
+                        create_if_missing,
+                    } if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::SelectTab {
+                            session: None,
+                            index,
+                            create_if_missing,
+                        });
+                    }
+                    LocalAction::Split(axis) if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::SplitPane {
+                            session: None,
+                            pane: None,
+                            axis,
+                            ratio: 0.5,
+                            cwd: None,
+                            command: None,
+                            focus: true,
+                        });
+                    }
+                    LocalAction::ClosePane if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::ClosePane {
+                            session: None,
+                            pane: self.focused_pane,
+                        });
+                    }
+                    LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
+                        let _ = self
+                            .client
+                            .send(&ClientMsg::FocusDirection { session: None, dir });
+                    }
+                    LocalAction::ResizeDir(dir) => {
+                        let _ = self.client.send(&ClientMsg::ResizePane {
+                            session: None,
+                            pane: self.focused_pane,
+                            dir,
+                            delta: 0.05,
+                        });
+                    }
+                    LocalAction::TogglePopup if action == WireKeyAction::Press => {
+                        let has_popup = self
+                            .layout
+                            .as_ref()
+                            .is_some_and(|l| l.panes.iter().any(|p| p.floating));
+                        if has_popup {
+                            let _ = self.client.send(&ClientMsg::ClosePopup { session: None });
+                        } else {
+                            let _ = self.client.send(&ClientMsg::OpenPopup {
+                                session: None,
+                                width_pct: 85,
+                                height_pct: 80,
+                                cwd: None,
+                                command: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            KeyDisposition::Forward => {
+                if was_leader != self.keys.is_leader_active() {
+                    self.request_redraw();
                 }
             }
-            return;
         }
 
         let Some(pane) = self.focused_pane else {
@@ -352,7 +501,7 @@ impl OutputHandler for App {
 
 impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        // Closing the window detaches cleanly; the session stays alive in `iskra-server`.
+        self.detach_requested = true;
         let _ = self.client.send(&ClientMsg::Detach);
         self.exit = true;
     }
@@ -481,6 +630,7 @@ impl KeyboardHandler for App {
         _: u32,
     ) {
         self.focused = false;
+        self.keys.cancel_leader();
         let _ = self.client.send(&ClientMsg::WindowFocus { focused: false });
         self.request_redraw();
     }
@@ -514,9 +664,23 @@ impl KeyboardHandler for App {
         _: &wl_keyboard::WlKeyboard,
         _: u32,
         modifiers: Modifiers,
-        _raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
-        _layout: u32,
+        raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
+        layout: u32,
     ) {
+        if self.debug_keys {
+            eprintln!(
+                "[iskra:keys] modifiers=(c:{} a:{} s:{} l:{} caps:{} num:{}) raw=(dep:{:#x} lat:{:#x} lck:{:#x}) layout={layout}",
+                u8::from(modifiers.ctrl),
+                u8::from(modifiers.alt),
+                u8::from(modifiers.shift),
+                u8::from(modifiers.logo),
+                u8::from(modifiers.caps_lock),
+                u8::from(modifiers.num_lock),
+                raw_modifiers.depressed,
+                raw_modifiers.latched,
+                raw_modifiers.locked,
+            );
+        }
         self.modifiers = modifiers;
     }
 
@@ -549,21 +713,44 @@ impl PointerHandler for App {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let Some(pane) = self.focused_pane else {
-            return;
-        };
+        let scale = self.scale_factor.max(1) as f32;
         for ev in events {
-            if let PointerEventKind::Axis { vertical, .. } = ev.kind {
-                let delta = if vertical.discrete != 0 {
-                    vertical.discrete as isize * 3
-                } else if vertical.absolute.abs() > 0.5 {
-                    (vertical.absolute / 10.0).round() as isize
-                } else {
-                    0
-                };
-                if delta != 0 {
-                    let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+            let px = ev.position.0 as f32 * scale;
+            let py = ev.position.1 as f32 * scale;
+            match ev.kind {
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    // Check bottom tab pills first.
+                    if let Some(hit) = self
+                        .tab_hitboxes
+                        .iter()
+                        .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                    {
+                        let _ = self.client.send(&ClientMsg::SelectTab {
+                            session: None,
+                            index: hit.index,
+                            create_if_missing: false,
+                        });
+                    } else if let Some(pane) = self.pane_at_physical(px, py)
+                        && self.focused_pane != Some(pane)
+                    {
+                        let _ = self.client.send(&ClientMsg::FocusPane { pane });
+                    }
                 }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let delta = if vertical.discrete != 0 {
+                        vertical.discrete as isize * 3
+                    } else if vertical.absolute.abs() > 0.5 {
+                        (vertical.absolute / 10.0).round() as isize
+                    } else {
+                        0
+                    };
+                    if delta != 0
+                        && let Some(pane) = self.pane_at_physical(px, py).or(self.focused_pane)
+                    {
+                        let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -719,7 +906,7 @@ fn parse_args() -> (String, PathBuf) {
     (session, socket.unwrap_or_else(default_socket_path))
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let (session_name, socket_path) = parse_args();
 
     let conn = Connection::connect_to_env().expect("connect to Wayland display");
@@ -744,12 +931,13 @@ fn main() {
 
     let text = TextEngine::new(FONT_SIZE_PT, 1.0);
     let m = text.metrics();
+    let bar_h = tab_bar_height(m.height);
     let init_w = 1000u32;
     let init_h = 680u32;
     let init_cols = ((init_w as f32 - PADDING_LOGICAL * 2.0) / m.width)
         .floor()
         .max(1.0) as u16;
-    let init_rows = ((init_h as f32 - PADDING_LOGICAL * 2.0) / m.height)
+    let init_rows = ((init_h as f32 - bar_h - PADDING_LOGICAL * 2.0) / m.height)
         .floor()
         .max(1.0) as u16;
 
@@ -776,6 +964,7 @@ fn main() {
         Interest::READ,
         Mode::Level,
     );
+    let socket_path_log = socket_path.clone();
     loop_handle
         .insert_source(server_source, move |_, _, app: &mut App| {
             app.incoming.clear();
@@ -786,11 +975,23 @@ fn main() {
                         app.handle_server_msg(msg);
                     }
                     if eof {
+                        if !app.detach_requested && !app.exit {
+                            eprintln!(
+                                "iskra-gui: server at {} closed the connection unexpectedly",
+                                socket_path_log.display()
+                            );
+                            app.exit_error = true;
+                        }
                         app.exit = true;
                         return Ok(PostAction::Remove);
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    eprintln!(
+                        "iskra-gui: IPC error on {}: {err} (protocol mismatch with running iskra-server?)",
+                        socket_path_log.display()
+                    );
+                    app.exit_error = true;
                     app.exit = true;
                     return Ok(PostAction::Remove);
                 }
@@ -805,6 +1006,10 @@ fn main() {
 
     let theme = Theme::kanagawa();
     let fallback_frame = Frame::blank(init_cols, init_rows, theme.foreground, theme.background);
+
+    let debug_keys = std::env::var("ISKRA_DEBUG_KEYS")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -825,6 +1030,7 @@ fn main() {
         layout: None,
         frames: HashMap::new(),
         fallback_frame,
+        tab_hitboxes: Vec::new(),
         kitty_flags: 0,
         last_title: String::new(),
         logical_width: init_w,
@@ -833,9 +1039,13 @@ fn main() {
         configured: false,
         focused: true,
         show_overlay: false,
+        debug_keys,
         modifiers: Modifiers::default(),
+        keys: KeyDispatcher::new(),
         needs_redraw: true,
         exit: false,
+        exit_error: false,
+        detach_requested: false,
         incoming: Vec::with_capacity(32),
     };
 
@@ -850,4 +1060,9 @@ fn main() {
 
     // Drop GPU surface before wl_surface/window!
     app.renderer.take();
+    if app.exit_error {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
 }

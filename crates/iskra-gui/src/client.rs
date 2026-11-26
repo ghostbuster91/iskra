@@ -27,8 +27,8 @@ impl ServerClient {
         let stream = match UnixStream::connect(socket_path) {
             Ok(s) => s,
             Err(_) => {
-                spawn_server_daemon(socket_path)?;
-                wait_for_server(socket_path, Duration::from_secs(3))?
+                let mut child = spawn_server_daemon(socket_path)?;
+                wait_for_server(socket_path, &mut child, Duration::from_secs(3))?
             }
         };
         stream.set_nonblocking(true)?;
@@ -76,27 +76,52 @@ fn find_sibling_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn spawn_server_daemon(socket_path: &Path) -> io::Result<()> {
+fn spawn_server_daemon(socket_path: &Path) -> io::Result<std::process::Child> {
     let bin = find_sibling_binary("iskra-server");
     let mut cmd = Command::new(&bin);
     cmd.arg("--socket")
         .arg(socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Detach into its own session via pre_exec or standard spawn (Unix: child survives GUI exit).
-    cmd.spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to start {}: {e}", bin.display())))?;
-    Ok(())
+        .stderr(Stdio::inherit());
+    cmd.spawn().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "failed to start {}: {e} (if using cargo, run `cargo build -p iskra-server` first)",
+                bin.display()
+            ),
+        )
+    })
 }
 
-fn wait_for_server(socket_path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+fn wait_for_server(
+    socket_path: &Path,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> io::Result<UnixStream> {
     let deadline = Instant::now() + timeout;
     loop {
         match UnixStream::connect(socket_path) {
             Ok(s) => return Ok(s),
-            Err(e) if Instant::now() >= deadline => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(15)),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "timed out waiting for iskra-server at {}: {e}",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            Err(_) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(io::Error::other(format!(
+                        "iskra-server exited prematurely with {status} before binding {}",
+                        socket_path.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
     }
 }

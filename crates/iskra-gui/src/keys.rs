@@ -1,6 +1,9 @@
-//! Translation from Wayland/XKB keyboard events to `iskra-proto` `WireKeyEvent`.
+//! Translation from Wayland/XKB keyboard events to `iskra-proto` `WireKeyEvent`
+//! plus tmux-compatible `Ctrl+b` leader keybind dispatch.
 
-use iskra_proto::{WireKeyAction, WireKeyEvent};
+use std::collections::HashSet;
+
+use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
 use iskra_vt::{Key, Mods};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
@@ -11,19 +14,393 @@ pub enum LocalAction {
     Detach,
     ScrollUp(isize),
     ScrollDown(isize),
+    NewTab,
+    NextTab,
+    PrevTab,
+    SelectTab {
+        index: usize,
+        create_if_missing: bool,
+    },
+    Split(SplitAxis),
+    ClosePane,
+    FocusDir(Direction),
+    ResizeDir(Direction),
+    TogglePopup,
 }
 
-pub fn check_local_action(event: &KeyEvent, mods: &Modifiers) -> Option<LocalAction> {
-    if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
-        match evdev_to_ghostty_key(event.raw_code) {
-            Key::KeyO => return Some(LocalAction::ToggleOverlay),
-            Key::KeyV => return Some(LocalAction::PasteClipboard),
-            Key::KeyD => return Some(LocalAction::Detach),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDisposition {
+    /// Forward the key event to `iskra-server` / focused PTY.
+    Forward,
+    /// Execute a local GUI / multiplexer action.
+    Action(LocalAction),
+    /// Event was consumed internally (e.g. entering/exiting leader mode or swallowed release).
+    /// `redraw` indicates whether UI chrome (such as the `PREFIX` indicator) changed.
+    Consumed { redraw: bool },
+}
+
+/// Stateful tmux-style `Ctrl+b` prefix/leader dispatcher.
+#[derive(Debug, Default)]
+pub struct KeyDispatcher {
+    leader_active: bool,
+    swallow_releases: HashSet<u32>,
+}
+
+impl KeyDispatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_leader_active(&self) -> bool {
+        self.leader_active
+    }
+
+    pub fn cancel_leader(&mut self) -> bool {
+        std::mem::replace(&mut self.leader_active, false)
+    }
+
+    /// Classify an incoming keyboard event (`Press`, `Repeat`, or `Release`).
+    pub fn process(
+        &mut self,
+        event: &KeyEvent,
+        mods: &Modifiers,
+        action: WireKeyAction,
+    ) -> KeyDisposition {
+        let key = evdev_to_ghostty_key(event.raw_code);
+
+        if action == WireKeyAction::Release {
+            if self.swallow_releases.remove(&event.raw_code) {
+                return KeyDisposition::Consumed { redraw: false };
+            }
+            if self.leader_active && is_modifier_key(key) {
+                return KeyDisposition::Consumed { redraw: false };
+            }
+            return KeyDisposition::Forward;
+        }
+
+        // Leader mode (`Ctrl+b` already pressed).
+        if self.leader_active {
+            if is_modifier_key(key) {
+                // Do not cancel prefix mode when pressing Shift/Ctrl/Alt for `%`, `"`, `Ctrl+Arrows`, etc.
+                return KeyDisposition::Consumed { redraw: false };
+            }
+
+            if action == WireKeyAction::Repeat {
+                return KeyDisposition::Consumed { redraw: false };
+            }
+
+            // `Ctrl+b` pressed twice sends a literal `Ctrl+b` to the PTY (`tmux send-prefix`).
+            if is_leader_trigger(key, mods) {
+                self.leader_active = false;
+                return KeyDisposition::Forward;
+            }
+
+            self.leader_active = false;
+            self.swallow_releases.insert(event.raw_code);
+
+            if key == Key::Escape {
+                return KeyDisposition::Consumed { redraw: true };
+            }
+
+            if let Some(local) = match_leader_action(key, event.utf8.as_deref(), mods) {
+                return KeyDisposition::Action(local);
+            }
+
+            // Unbound key cancels leader mode cleanly without leaking into the PTY.
+            return KeyDisposition::Consumed { redraw: true };
+        }
+
+        // Enter leader mode on `Ctrl+b` press.
+        if action == WireKeyAction::Press && is_leader_trigger(key, mods) {
+            self.leader_active = true;
+            self.swallow_releases.insert(event.raw_code);
+            return KeyDisposition::Consumed { redraw: true };
+        }
+
+        // Direct non-leader bindings (tab jump `Alt+1..0`, clipboard paste, scrollback, overlay).
+        if let Some(local) = check_direct_action(key, mods) {
+            self.swallow_releases.insert(event.raw_code);
+            return KeyDisposition::Action(local);
+        }
+
+        KeyDisposition::Forward
+    }
+}
+
+fn is_leader_trigger(key: Key, mods: &Modifiers) -> bool {
+    key == Key::KeyB && mods.ctrl && !mods.alt && !mods.shift && !mods.logo
+}
+
+fn is_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::AltLeft
+            | Key::AltRight
+            | Key::MetaLeft
+            | Key::MetaRight
+            | Key::CapsLock
+            | Key::NumLock
+    )
+}
+
+fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option<LocalAction> {
+    // Resize with `Ctrl+Arrows` or `Alt+Arrows` after `Ctrl+b`.
+    if mods.ctrl || mods.alt {
+        return match key {
+            Key::ArrowLeft => Some(LocalAction::ResizeDir(Direction::Left)),
+            Key::ArrowRight => Some(LocalAction::ResizeDir(Direction::Right)),
+            Key::ArrowUp => Some(LocalAction::ResizeDir(Direction::Up)),
+            Key::ArrowDown => Some(LocalAction::ResizeDir(Direction::Down)),
+            _ => None,
+        };
+    }
+
+    // Arrows after `Ctrl+b` move pane focus.
+    match key {
+        Key::ArrowLeft => return Some(LocalAction::FocusDir(Direction::Left)),
+        Key::ArrowRight => return Some(LocalAction::FocusDir(Direction::Right)),
+        Key::ArrowUp => return Some(LocalAction::FocusDir(Direction::Up)),
+        Key::ArrowDown => return Some(LocalAction::FocusDir(Direction::Down)),
+        _ => {}
+    }
+
+    // Character-level tmux bindings (layout-aware via `utf8`).
+    if let Some(text) = utf8 {
+        match text {
+            "%" | "|" | "\\" => return Some(LocalAction::Split(SplitAxis::Horizontal)),
+            "\"" | "-" => return Some(LocalAction::Split(SplitAxis::Vertical)),
+            "c" => return Some(LocalAction::NewTab),
+            "n" => return Some(LocalAction::NextTab),
+            "p" => return Some(LocalAction::PrevTab),
+            "x" => return Some(LocalAction::ClosePane),
+            "d" => return Some(LocalAction::Detach),
+            "f" | "P" => return Some(LocalAction::TogglePopup),
+            "?" | "o" => return Some(LocalAction::ToggleOverlay),
+            "h" => return Some(LocalAction::FocusDir(Direction::Left)),
+            "j" => return Some(LocalAction::FocusDir(Direction::Down)),
+            "k" => return Some(LocalAction::FocusDir(Direction::Up)),
+            "l" => return Some(LocalAction::FocusDir(Direction::Right)),
+            "H" => return Some(LocalAction::ResizeDir(Direction::Left)),
+            "J" => return Some(LocalAction::ResizeDir(Direction::Down)),
+            "K" => return Some(LocalAction::ResizeDir(Direction::Up)),
+            "L" => return Some(LocalAction::ResizeDir(Direction::Right)),
+            "1" => {
+                return Some(LocalAction::SelectTab {
+                    index: 1,
+                    create_if_missing: false,
+                });
+            }
+            "2" => {
+                return Some(LocalAction::SelectTab {
+                    index: 2,
+                    create_if_missing: false,
+                });
+            }
+            "3" => {
+                return Some(LocalAction::SelectTab {
+                    index: 3,
+                    create_if_missing: false,
+                });
+            }
+            "4" => {
+                return Some(LocalAction::SelectTab {
+                    index: 4,
+                    create_if_missing: false,
+                });
+            }
+            "5" => {
+                return Some(LocalAction::SelectTab {
+                    index: 5,
+                    create_if_missing: false,
+                });
+            }
+            "6" => {
+                return Some(LocalAction::SelectTab {
+                    index: 6,
+                    create_if_missing: false,
+                });
+            }
+            "7" => {
+                return Some(LocalAction::SelectTab {
+                    index: 7,
+                    create_if_missing: false,
+                });
+            }
+            "8" => {
+                return Some(LocalAction::SelectTab {
+                    index: 8,
+                    create_if_missing: false,
+                });
+            }
+            "9" => {
+                return Some(LocalAction::SelectTab {
+                    index: 9,
+                    create_if_missing: false,
+                });
+            }
+            "0" => {
+                return Some(LocalAction::SelectTab {
+                    index: 10,
+                    create_if_missing: false,
+                });
+            }
             _ => {}
         }
     }
+
+    // Physical-key fallback (in case XKB utf8 is empty).
+    match (key, mods.shift) {
+        (Key::Digit5, true) | (Key::Backslash, _) => {
+            Some(LocalAction::Split(SplitAxis::Horizontal))
+        }
+        (Key::Quote, true) | (Key::Minus, false) => Some(LocalAction::Split(SplitAxis::Vertical)),
+        (Key::KeyC, false) => Some(LocalAction::NewTab),
+        (Key::KeyN, false) => Some(LocalAction::NextTab),
+        (Key::KeyP, false) => Some(LocalAction::PrevTab),
+        (Key::KeyP, true) | (Key::KeyF, false) => Some(LocalAction::TogglePopup),
+        (Key::KeyX, false) => Some(LocalAction::ClosePane),
+        (Key::KeyD, false) => Some(LocalAction::Detach),
+        (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
+        (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
+        (Key::KeyJ, false) => Some(LocalAction::FocusDir(Direction::Down)),
+        (Key::KeyK, false) => Some(LocalAction::FocusDir(Direction::Up)),
+        (Key::KeyL, false) => Some(LocalAction::FocusDir(Direction::Right)),
+        (Key::KeyH, true) => Some(LocalAction::ResizeDir(Direction::Left)),
+        (Key::KeyJ, true) => Some(LocalAction::ResizeDir(Direction::Down)),
+        (Key::KeyK, true) => Some(LocalAction::ResizeDir(Direction::Up)),
+        (Key::KeyL, true) => Some(LocalAction::ResizeDir(Direction::Right)),
+        (Key::Digit1, false) => Some(LocalAction::SelectTab {
+            index: 1,
+            create_if_missing: false,
+        }),
+        (Key::Digit2, false) => Some(LocalAction::SelectTab {
+            index: 2,
+            create_if_missing: false,
+        }),
+        (Key::Digit3, false) => Some(LocalAction::SelectTab {
+            index: 3,
+            create_if_missing: false,
+        }),
+        (Key::Digit4, false) => Some(LocalAction::SelectTab {
+            index: 4,
+            create_if_missing: false,
+        }),
+        (Key::Digit5, false) => Some(LocalAction::SelectTab {
+            index: 5,
+            create_if_missing: false,
+        }),
+        (Key::Digit6, false) => Some(LocalAction::SelectTab {
+            index: 6,
+            create_if_missing: false,
+        }),
+        (Key::Digit7, false) => Some(LocalAction::SelectTab {
+            index: 7,
+            create_if_missing: false,
+        }),
+        (Key::Digit8, false) => Some(LocalAction::SelectTab {
+            index: 8,
+            create_if_missing: false,
+        }),
+        (Key::Digit9, false) => Some(LocalAction::SelectTab {
+            index: 9,
+            create_if_missing: false,
+        }),
+        (Key::Digit0, false) => Some(LocalAction::SelectTab {
+            index: 10,
+            create_if_missing: false,
+        }),
+        _ => None,
+    }
+}
+
+fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
+    // Alt+1..9 / Alt+0 (slot 10): jump to or create sparse tab slot.
+    // Alt+Arrows: direct pane focus (tmux `bind -n M-Left/Right/Up/Down`).
+    if mods.alt && !mods.ctrl && !mods.shift && !mods.logo {
+        match key {
+            Key::Digit1 => {
+                return Some(LocalAction::SelectTab {
+                    index: 1,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit2 => {
+                return Some(LocalAction::SelectTab {
+                    index: 2,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit3 => {
+                return Some(LocalAction::SelectTab {
+                    index: 3,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit4 => {
+                return Some(LocalAction::SelectTab {
+                    index: 4,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit5 => {
+                return Some(LocalAction::SelectTab {
+                    index: 5,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit6 => {
+                return Some(LocalAction::SelectTab {
+                    index: 6,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit7 => {
+                return Some(LocalAction::SelectTab {
+                    index: 7,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit8 => {
+                return Some(LocalAction::SelectTab {
+                    index: 8,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit9 => {
+                return Some(LocalAction::SelectTab {
+                    index: 9,
+                    create_if_missing: true,
+                });
+            }
+            Key::Digit0 => {
+                return Some(LocalAction::SelectTab {
+                    index: 10,
+                    create_if_missing: true,
+                });
+            }
+            Key::ArrowLeft => return Some(LocalAction::FocusDir(Direction::Left)),
+            Key::ArrowRight => return Some(LocalAction::FocusDir(Direction::Right)),
+            Key::ArrowUp => return Some(LocalAction::FocusDir(Direction::Up)),
+            Key::ArrowDown => return Some(LocalAction::FocusDir(Direction::Down)),
+            _ => {}
+        }
+    }
+
+    // Standard Linux terminal paste & diagnostic overlay.
+    if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
+        match key {
+            Key::KeyV => return Some(LocalAction::PasteClipboard),
+            Key::KeyO => return Some(LocalAction::ToggleOverlay),
+            _ => {}
+        }
+    }
+
     if mods.shift && !mods.ctrl && !mods.alt && !mods.logo {
-        match evdev_to_ghostty_key(event.raw_code) {
+        match key {
             Key::PageUp => return Some(LocalAction::ScrollUp(-10)),
             Key::PageDown => return Some(LocalAction::ScrollDown(10)),
             _ => {}
@@ -266,5 +643,236 @@ pub fn evdev_to_ghostty_key(raw_code: u32) -> Key {
         126 => Key::MetaRight,
         127 => Key::ContextMenu,
         _ => Key::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_event(raw_code: u32, utf8: Option<&str>) -> KeyEvent {
+        KeyEvent {
+            raw_code,
+            keysym: Keysym::NoSymbol,
+            utf8: utf8.map(ToOwned::to_owned),
+            time: 0,
+        }
+    }
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_b_prefix_splits_and_ignores_bare_shift() {
+        let mut disp = KeyDispatcher::new();
+
+        // Press Ctrl+b -> enters leader mode
+        let r = disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press);
+        assert_eq!(r, KeyDisposition::Consumed { redraw: true });
+        assert!(disp.is_leader_active());
+
+        // Release b -> swallowed
+        let r = disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Release);
+        assert_eq!(r, KeyDisposition::Consumed { redraw: false });
+        assert!(disp.is_leader_active());
+
+        // Press ShiftLeft -> stays in leader mode
+        let r = disp.process(&mk_event(42, None), &shift(), WireKeyAction::Press);
+        assert_eq!(r, KeyDisposition::Consumed { redraw: false });
+        assert!(disp.is_leader_active());
+
+        // Press '%' (Digit5 + Shift) -> horizontal split
+        let r = disp.process(&mk_event(6, Some("%")), &shift(), WireKeyAction::Press);
+        assert_eq!(
+            r,
+            KeyDisposition::Action(LocalAction::Split(SplitAxis::Horizontal))
+        );
+        assert!(!disp.is_leader_active());
+
+        // Release '%' -> swallowed
+        let r = disp.process(&mk_event(6, Some("%")), &shift(), WireKeyAction::Release);
+        assert_eq!(r, KeyDisposition::Consumed { redraw: false });
+    }
+
+    #[test]
+    fn double_ctrl_b_forwards_literal_prefix() {
+        let mut disp = KeyDispatcher::new();
+        assert_eq!(
+            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Consumed { redraw: true }
+        );
+        assert_eq!(
+            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Release),
+            KeyDisposition::Consumed { redraw: false }
+        );
+        assert_eq!(
+            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Forward
+        );
+        assert!(!disp.is_leader_active());
+    }
+
+    #[test]
+    fn tmux_window_and_pane_chords_work() {
+        struct Case<'a> {
+            code: u32,
+            utf8: Option<&'a str>,
+            mods: Modifiers,
+            expected: LocalAction,
+        }
+
+        let mut disp = KeyDispatcher::new();
+        let cases = [
+            Case {
+                code: 40,
+                utf8: Some("\""),
+                mods: shift(),
+                expected: LocalAction::Split(SplitAxis::Vertical),
+            },
+            Case {
+                code: 46,
+                utf8: Some("c"),
+                mods: Modifiers::default(),
+                expected: LocalAction::NewTab,
+            },
+            Case {
+                code: 49,
+                utf8: Some("n"),
+                mods: Modifiers::default(),
+                expected: LocalAction::NextTab,
+            },
+            Case {
+                code: 25,
+                utf8: Some("p"),
+                mods: Modifiers::default(),
+                expected: LocalAction::PrevTab,
+            },
+            Case {
+                code: 45,
+                utf8: Some("x"),
+                mods: Modifiers::default(),
+                expected: LocalAction::ClosePane,
+            },
+            Case {
+                code: 32,
+                utf8: Some("d"),
+                mods: Modifiers::default(),
+                expected: LocalAction::Detach,
+            },
+            Case {
+                code: 33,
+                utf8: Some("f"),
+                mods: Modifiers::default(),
+                expected: LocalAction::TogglePopup,
+            },
+            Case {
+                code: 105,
+                utf8: None,
+                mods: Modifiers::default(),
+                expected: LocalAction::FocusDir(Direction::Left),
+            },
+            Case {
+                code: 106,
+                utf8: None,
+                mods: ctrl(),
+                expected: LocalAction::ResizeDir(Direction::Right),
+            },
+            Case {
+                code: 35,
+                utf8: Some("H"),
+                mods: shift(),
+                expected: LocalAction::ResizeDir(Direction::Left),
+            },
+            Case {
+                code: 3,
+                utf8: Some("2"),
+                mods: Modifiers::default(),
+                expected: LocalAction::SelectTab {
+                    index: 2,
+                    create_if_missing: false,
+                },
+            },
+        ];
+
+        for c in &cases {
+            assert_eq!(
+                disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+                KeyDisposition::Consumed { redraw: true }
+            );
+            assert_eq!(
+                disp.process(&mk_event(c.code, c.utf8), &c.mods, WireKeyAction::Press),
+                KeyDisposition::Action(c.expected)
+            );
+            assert!(!disp.is_leader_active());
+        }
+    }
+
+    #[test]
+    fn alt_numbers_select_or_create_slots_and_ctrl_alt_numbers_forward() {
+        let mut disp = KeyDispatcher::new();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            disp.process(&mk_event(6, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::SelectTab {
+                index: 5,
+                create_if_missing: true,
+            })
+        );
+        assert_eq!(
+            disp.process(&mk_event(11, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::SelectTab {
+                index: 10,
+                create_if_missing: true,
+            })
+        );
+        assert_eq!(
+            disp.process(&mk_event(2, None), &ctrl_alt, WireKeyAction::Press),
+            KeyDisposition::Forward
+        );
+    }
+
+    #[test]
+    fn alt_arrows_focus_panes_directly() {
+        let mut disp = KeyDispatcher::new();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disp.process(&mk_event(105, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FocusDir(Direction::Left))
+        );
+        assert_eq!(
+            disp.process(&mk_event(106, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FocusDir(Direction::Right))
+        );
+        assert_eq!(
+            disp.process(&mk_event(103, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FocusDir(Direction::Up))
+        );
+        assert_eq!(
+            disp.process(&mk_event(108, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FocusDir(Direction::Down))
+        );
     }
 }

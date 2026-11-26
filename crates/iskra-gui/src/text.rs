@@ -1,6 +1,6 @@
-//! Font discovery, HarfBuzz/rustybuzz ligature shaping, row caching, and RGBA8 glyph atlas.
+//! Font discovery, HarfBuzz/rustybuzz ligature shaping, per-pane row caching, and RGBA8 glyph atlas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cosmic_text::{
@@ -64,8 +64,9 @@ pub struct TextEngine {
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
+    atlas_generation: u64,
     entries: HashMap<CacheKey, Option<AtlasEntry>>,
-    row_cache: Vec<CachedRow>,
+    row_cache: HashMap<(u64, usize), CachedRow>,
 }
 
 impl TextEngine {
@@ -96,8 +97,9 @@ impl TextEngine {
             shelf_x: 1,
             shelf_y: 1,
             shelf_h: 0,
+            atlas_generation: 0,
             entries: HashMap::new(),
-            row_cache: Vec::new(),
+            row_cache: HashMap::new(),
         }
     }
 
@@ -125,10 +127,16 @@ impl TextEngine {
         self.shelf_x = 1;
         self.shelf_y = 1;
         self.shelf_h = 0;
+        self.atlas_generation = self.atlas_generation.wrapping_add(1);
         self.entries.clear();
         self.row_cache.clear();
         self.dirty_y_min = 0;
         self.dirty_y_max = ATLAS_SIZE;
+    }
+
+    pub fn prune_panes(&mut self, keep: &HashSet<u64>) {
+        self.row_cache
+            .retain(|(pane_id, _), _| keep.contains(pane_id));
     }
 
     pub fn take_dirty_atlas(&mut self) -> Option<AtlasDirtyBand<'_>> {
@@ -149,45 +157,51 @@ impl TextEngine {
         }
     }
 
-    /// Shape a single terminal row into positioned glyphs, reusing cached shaped runs
-    /// whenever the row's cells and origin haven't changed.
+    /// Shape a single terminal row for `pane_id`, reusing cached shaped runs whenever
+    /// the row's cells and screen origin haven't changed.
     pub fn shape_row_cached(
         &mut self,
+        pane_id: u64,
         row_idx: usize,
         row_cells: &[Cell],
         origin_x: f32,
         origin_y: f32,
         out: &mut Vec<PositionedGlyph>,
     ) {
-        if self.row_cache.len() <= row_idx {
-            self.row_cache.resize_with(row_idx + 1, CachedRow::default);
-        }
-
+        let key = (pane_id, row_idx);
         let hash = hash_row(row_cells);
         let ox_bits = origin_x.to_bits();
         let oy_bits = origin_y.to_bits();
 
-        if self.row_cache[row_idx].hash == hash
-            && self.row_cache[row_idx].origin_x_bits == ox_bits
-            && self.row_cache[row_idx].origin_y_bits == oy_bits
+        if let Some(cached) = self.row_cache.get(&key)
+            && cached.hash == hash
+            && cached.origin_x_bits == ox_bits
+            && cached.origin_y_bits == oy_bits
         {
-            out.extend_from_slice(&self.row_cache[row_idx].glyphs);
+            out.extend_from_slice(&cached.glyphs);
             return;
         }
 
-        let mut glyphs = std::mem::take(&mut self.row_cache[row_idx].glyphs);
+        let gen_before = self.atlas_generation;
+        let mut glyphs = self
+            .row_cache
+            .remove(&key)
+            .map(|c| c.glyphs)
+            .unwrap_or_default();
         glyphs.clear();
         self.shape_row_uncached(row_cells, origin_x, origin_y, &mut glyphs);
         out.extend_from_slice(&glyphs);
 
-        // If the atlas overflowed and cleared mid-row, invalidate all cached rows so
-        // the next frame re-populates cleanly; otherwise store the shaped row.
-        if self.row_cache.len() > row_idx {
-            let entry = &mut self.row_cache[row_idx];
-            entry.hash = hash;
-            entry.origin_x_bits = ox_bits;
-            entry.origin_y_bits = oy_bits;
-            entry.glyphs = glyphs;
+        if self.atlas_generation == gen_before {
+            self.row_cache.insert(
+                key,
+                CachedRow {
+                    hash,
+                    origin_x_bits: ox_bits,
+                    origin_y_bits: oy_bits,
+                    glyphs,
+                },
+            );
         }
     }
 
@@ -253,7 +267,7 @@ impl TextEngine {
         }
     }
 
-    /// Shape an arbitrary UI chrome label (e.g. floating popup title/body).
+    /// Shape an arbitrary UI chrome label (tab bar, floating popup title/body, status badges).
     pub fn shape_label(
         &mut self,
         text: &str,
@@ -261,8 +275,8 @@ impl TextEngine {
         bold: bool,
         color: [f32; 4],
         out: &mut Vec<PositionedGlyph>,
-    ) {
-        self.shape_text_run(text, pos.0, pos.1, bold, false, color, out);
+    ) -> f32 {
+        self.shape_text_run(text, pos.0, pos.1, bold, false, color, out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -275,7 +289,7 @@ impl TextEngine {
         italic: bool,
         color: [f32; 4],
         out: &mut Vec<PositionedGlyph>,
-    ) {
+    ) -> f32 {
         let attrs = Attrs::new()
             .family(Family::Name(&self.family_name))
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
@@ -286,10 +300,10 @@ impl TextEngine {
         self.scratch_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
-        // Collect cache keys + positions first so we don't hold a borrow on `scratch_buffer`
-        // while mutably accessing the glyph atlas.
         let mut pending: Vec<(CacheKey, i32, i32)> = Vec::new();
+        let mut advance_w = 0.0f32;
         for run in self.scratch_buffer.layout_runs() {
+            advance_w = advance_w.max(run.line_w);
             for glyph in run.glyphs.iter() {
                 let physical = glyph.physical((origin_x, origin_y + run.line_y), 1.0);
                 pending.push((physical.cache_key, physical.x, physical.y));
@@ -306,6 +320,7 @@ impl TextEngine {
                 });
             }
         }
+        advance_w
     }
 
     fn get_or_rasterize(&mut self, key: CacheKey) -> Option<AtlasEntry> {

@@ -55,7 +55,8 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 
 - **Slice 0 (on `main`):** Single-pane Wayland + `wgpu` + `cosmic-text` + `libghostty-vt` spike validated on GNOME Wayland + NVIDIA (`ADR-0003` latency guardrails established).
 - **Slice 1 (on `main`):** Split into `iskra-proto` + `iskra-server` + thin `iskra-gui` + `iskra` CLI with incremental dirty-row streaming, auto-spawning daemon, `Ctrl+Shift+D` detach, and end-to-end detach/reattach integration tests passing inside `nix flake check`.
-- **Slice 2A (`slice2/mux-domain`):** Multi-tab, binary `SplitNode` tree, floating popup layer, `FocusLost`/`FocusGained` routing, `ISKRA_*` PTY env injection, `LayoutSnapshot` protocol (v2), and `iskra` CLI mux subcommands ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)).
+- **Slice 2A (on `main`):** Multi-tab, binary `SplitNode` tree, floating popup layer, `FocusLost`/`FocusGained` routing, `ISKRA_*` PTY env injection, `LayoutSnapshot` protocol (v2), and `iskra` CLI mux subcommands ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)).
+- **Slice 2B (`slice2/multipane-gui`):** Multi-pane GPU scene rendering in `iskra-gui` — per-pane `(pane_id, row_idx)` shaping cache, crisp 1–2px split borders, inactive pane dimming, native GPU bottom tab strip with click-to-switch pills and `PREFIX` indicator, floating PTY popup cards, click-to-focus & per-pane scroll, sparse stable tab slots (`1..=9`, `0`→`10`, no renumbering on close), and tmux-compatible `Ctrl+b` leader keybinds (`%`/`"`, `c`/`n`/`p`/`1..0`, `x`, `d`, `f`, arrows/`hjkl`, `Ctrl+Arrows`/`HJKL`, plus direct `Alt+Arrows` pane switching and `Alt+1..0` tab jumping/creation).
 
 ### Upcoming Exploration Branches (for `maker`)
 
@@ -76,3 +77,19 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 
 5. **Extensibility & Configuration Boundary (Slice 3)**
    - Static config (TOML/KDL) + optional embedded Lua (`mlua` / LuaJIT) strictly on the cold control path (keybinds, layout builders, sidebar/tab formatting, OSC hooks), with hot reload.
+
+---
+
+## Debugging & Diagnostic Hooks (QoL Convention)
+
+Every subsystem should expose lightweight, **zero-overhead-when-disabled** opt-in environment flags (`ISKRA_DEBUG_*=1`, read once at startup) so keyboard, layout, protocol, and rendering issues can be diagnosed live without recompiling:
+
+| Flag | Status | Purpose |
+| :--- | :--- | :--- |
+| `ISKRA_DEBUG_KEYS=1` | Implemented (`iskra-gui`) | Logs Wayland `raw_code`, mapped `Key`, `keysym`, `utf8`, `Modifiers` + raw XKB masks, `Ctrl+b` leader transitions, and `KeyDisposition` to `stderr`. |
+| `ISKRA_DEBUG_IPC=1` | Planned | Logs client/server `ClientMsg` / `ServerMsg` summaries and disconnects (excluding noisy cell payloads). |
+| `ISKRA_DEBUG_LAYOUT=1` | Planned | Logs server split-tree geometry recalculations (`LayoutSnapshot` rects) and focus event routing (`CSI I`/`CSI O`). |
+| `ISKRA_DEBUG_OSC=1` | Planned (Slice 3) | Logs parsed OSC / Kitty graphics / terminal query callbacks inside `iskra-server`. |
+| `ISKRA_DEBUG_RENDER=1` | Planned | Logs frame timings, atlas band uploads, and row-cache hit rates. |
+
+In addition, `Ctrl+b ?` (or `Ctrl+Shift+O`) opens an in-window GPU diagnostic overlay showing the active session, viewport dimensions, tab/pane counts, live Kitty keyboard flags, and keybind reference.

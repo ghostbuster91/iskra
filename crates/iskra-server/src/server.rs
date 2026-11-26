@@ -43,6 +43,8 @@ struct Pane {
 
 struct Tab {
     id: TabId,
+    /// Stable 1-based sparse slot number (never renumbered when other tabs close).
+    slot: usize,
     name: String,
     tree: SplitNode,
     active_pane: PaneId,
@@ -112,6 +114,14 @@ impl Session {
     fn pane_count(&self) -> u16 {
         let tiled: u16 = self.tabs.iter().map(|t| t.tree.pane_count()).sum();
         tiled + u16::from(self.floating.is_some())
+    }
+
+    fn lowest_free_slot(&self) -> usize {
+        let mut slot = 1usize;
+        while self.tabs.iter().any(|t| t.slot == slot) {
+            slot += 1;
+        }
+        slot
     }
 }
 
@@ -539,7 +549,7 @@ impl ServerState {
                     );
                     return true;
                 };
-                match self.add_tab(sid, name, cwd.as_deref(), command.as_deref(), focus) {
+                match self.add_tab(sid, None, name, cwd.as_deref(), command.as_deref(), focus) {
                     Ok((tab_id, pane_id)) => {
                         self.send_to_client(
                             client_id,
@@ -584,18 +594,20 @@ impl ServerState {
                     );
                     return true;
                 }
-                let zero_idx = index - 1;
-                let tab_count = self.sessions[&sid].tabs.len();
-                if zero_idx < tab_count {
+                let existing_pos = self.sessions[&sid]
+                    .tabs
+                    .iter()
+                    .position(|t| t.slot == index);
+                if let Some(pos) = existing_pos {
                     let prev = self.sessions[&sid].focused_pane();
-                    self.sessions.get_mut(&sid).unwrap().active_tab_idx = zero_idx;
+                    self.sessions.get_mut(&sid).unwrap().active_tab_idx = pos;
                     let next = self.sessions[&sid].focused_pane();
                     self.transition_focus(sid, Some(prev), next);
                     self.apply_session_layout_sizes(sid);
                     self.broadcast_layout_and_frames(sid, true);
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 } else if create_if_missing {
-                    match self.add_tab(sid, None, None, None, true) {
+                    match self.add_tab(sid, Some(index), None, None, None, true) {
                         Ok((tab_id, pane_id)) => {
                             self.send_to_client(
                                 client_id,
@@ -620,7 +632,7 @@ impl ServerState {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::Error {
-                            message: format!("tab {index} out of range (1..={tab_count})"),
+                            message: format!("tab {index} not found"),
                         },
                     );
                 }
@@ -1021,6 +1033,7 @@ impl ServerState {
 
         let tab = Tab {
             id: tab_id,
+            slot: 1,
             name: "1".to_string(),
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
@@ -1046,20 +1059,22 @@ impl ServerState {
     fn add_tab(
         &mut self,
         session_id: SessionId,
+        slot: Option<usize>,
         name: Option<String>,
         cwd: Option<&str>,
         command: Option<&[String]>,
         focus: bool,
     ) -> io::Result<(TabId, PaneId)> {
-        let (sname, cols, rows, cw, ch, next_idx, prev_focused) = {
+        let (sname, cols, rows, cw, ch, target_slot, prev_focused) = {
             let s = &self.sessions[&session_id];
+            let target_slot = slot.unwrap_or_else(|| s.lowest_free_slot()).max(1);
             (
                 s.name.clone(),
                 s.total_cols,
                 s.total_rows,
                 s.cell_width_px,
                 s.cell_height_px,
-                s.tabs.len() + 1,
+                target_slot,
                 s.focused_pane(),
             )
         };
@@ -1078,16 +1093,20 @@ impl ServerState {
         )?;
         let tab = Tab {
             id: tab_id,
-            name: name.unwrap_or_else(|| next_idx.to_string()),
+            slot: target_slot,
+            name: name.unwrap_or_else(|| target_slot.to_string()),
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
         };
         let s = self.sessions.get_mut(&session_id).unwrap();
-        s.tabs.push(tab);
+        let insert_pos = s.tabs.partition_point(|t| t.slot < target_slot);
+        s.tabs.insert(insert_pos, tab);
         if focus {
-            s.active_tab_idx = s.tabs.len() - 1;
+            s.active_tab_idx = insert_pos;
             let next_focused = s.focused_pane();
             self.transition_focus(session_id, Some(prev_focused), next_focused);
+        } else if insert_pos <= s.active_tab_idx {
+            s.active_tab_idx += 1;
         }
         Ok((tab_id, pane_id))
     }
@@ -1295,7 +1314,7 @@ impl ServerState {
             .enumerate()
             .map(|(i, t)| TabInfo {
                 id: t.id,
-                index: i + 1,
+                index: t.slot,
                 name: t.name.clone(),
                 active: i == s.active_tab_idx,
                 pane_count: t.tree.pane_count(),
@@ -1453,6 +1472,8 @@ impl ServerState {
                         s.tabs.remove(tab_idx);
                         if s.tabs.is_empty() {
                             session_empty = true;
+                        } else if tab_idx < s.active_tab_idx {
+                            s.active_tab_idx -= 1;
                         } else if s.active_tab_idx >= s.tabs.len() {
                             s.active_tab_idx = s.tabs.len() - 1;
                         }
@@ -1980,6 +2001,139 @@ mod tests {
         assert_eq!(after.focused_pane, pane1);
         assert_eq!(after.panes.len(), 1);
         assert!(!after.panes[0].floating);
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn sparse_stable_tab_slots_preserve_order_and_numbers() {
+        let sock = temp_sock("sparse-tabs");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Attach {
+                session: Some("sparse".to_string()),
+                cols: 80,
+                rows: 24,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::Attached { .. }) => {}
+            other => panic!("expected Attached, got {other:?}"),
+        }
+
+        let mut c2 = connect_ready(&sock);
+        let get_slots = |conn: &mut UnixStream| -> (Vec<usize>, usize) {
+            write_frame_blocking(
+                conn,
+                &ClientMsg::GetLayout {
+                    session: Some("sparse".to_string()),
+                },
+            )
+            .unwrap();
+            match read_frame_blocking::<_, ServerMsg>(conn).unwrap() {
+                Some(ServerMsg::LayoutUpdate(l)) => {
+                    let active = l.tabs.iter().find(|t| t.active).unwrap().index;
+                    let slots = l.tabs.iter().map(|t| t.index).collect();
+                    (slots, active)
+                }
+                other => panic!("expected LayoutUpdate, got {other:?}"),
+            }
+        };
+
+        assert_eq!(get_slots(&mut c2), (vec![1], 1));
+
+        // Open slot 5 directly -> only [1, 5] exist, active = 5.
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SelectTab {
+                session: Some("sparse".to_string()),
+                index: 5,
+                create_if_missing: true,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { .. }) => {}
+            other => panic!("expected PaneCreated, got {other:?}"),
+        }
+        assert_eq!(get_slots(&mut c2), (vec![1, 5], 5));
+
+        // Open slot 2 -> inserted in sorted order between 1 and 5: [1, 2, 5].
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SelectTab {
+                session: Some("sparse".to_string()),
+                index: 2,
+                create_if_missing: true,
+            },
+        )
+        .unwrap();
+        let pane_slot_2 = match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        assert_eq!(get_slots(&mut c2), (vec![1, 2, 5], 2));
+
+        // Open slot 10 (`Ctrl+Alt+0`) -> [1, 2, 5, 10].
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::SelectTab {
+                session: Some("sparse".to_string()),
+                index: 10,
+                create_if_missing: true,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { .. }) => {}
+            other => panic!("expected PaneCreated, got {other:?}"),
+        }
+        assert_eq!(get_slots(&mut c2), (vec![1, 2, 5, 10], 10));
+
+        // Close slot 2 -> slots 5 and 10 keep their numbers, and active stays 10!
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::ClosePane {
+                session: Some("sparse".to_string()),
+                pane: Some(pane_slot_2),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        assert_eq!(get_slots(&mut c2), (vec![1, 5, 10], 10));
+
+        // `NewTab` without an explicit slot fills the lowest free slot (2).
+        write_frame_blocking(
+            &mut c2,
+            &ClientMsg::NewTab {
+                session: Some("sparse".to_string()),
+                name: None,
+                cwd: None,
+                command: None,
+                focus: true,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap() {
+            Some(ServerMsg::PaneCreated { .. }) => {}
+            other => panic!("expected PaneCreated, got {other:?}"),
+        }
+        assert_eq!(get_slots(&mut c2), (vec![1, 2, 5, 10], 2));
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();

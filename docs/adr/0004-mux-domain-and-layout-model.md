@@ -6,7 +6,7 @@
 ## Context
 
 Slice 1 established a 1-session = 1-pane daemon. To replace `tmux` and support `workmux`, `smart-splits.nvim`, `claudecode.nvim`, and `focus-dim.lua`, `iskra-server` needs a clean, deterministic multiplexing domain model that:
-- Organizes panes into named **Sessions**, ordered **Tabs/Windows** (1-based for `M-1..0` switching), and binary **Split Trees** (`H`/`V` with ratios).
+- Organizes panes into named **Sessions**, sparse stable **Tabs/Windows** (1-based slots, `0`→`10`, never renumbered on close), and binary **Split Trees** (`H`/`V` with ratios).
 - Supports a modal **Floating Layer** for popups (`workmux dashboard`, `workmux add`) without mutating the underlying split tree.
 - Routes `FocusLost`/`FocusGained` (`CSI I`/`CSI O`) automatically whenever pane focus changes.
 - Injects pane/session metadata into spawned PTY environments so CLI tools know where they are running.
@@ -15,7 +15,7 @@ Slice 1 established a 1-session = 1-pane daemon. To replace `tmux` and support `
 
 1. **Hierarchy:**
    - `Session { id, name, tabs: Vec<Tab>, active_tab_idx, floating: Option<FloatingPane>, viewport }`
-   - `Tab { id, name, tree: SplitNode, active_pane: PaneId }`
+   - `Tab { id, slot, name, tree: SplitNode, active_pane: PaneId }` — tabs are kept sorted by ascending `slot` (`1..=N`, sparse). `SelectTab { index, create_if_missing: true }` creates only the requested slot if absent; `NewTab` allocates the lowest free slot `>= 1`; closing a tab never renumbers remaining slots.
    - `SplitNode` is a pure algebraic binary tree (`Leaf(PaneId)` | `Split { axis, ratio, first, second }`) in `crates/iskra-server/src/layout.rs`, with ratios clamped to `[0.1, 0.9]`.
 2. **Axis Naming Convention:**
    - `SplitAxis::Horizontal` splits **left/right** (matching `tmux split-window -h` and `workmux`'s `split: horizontal`).
