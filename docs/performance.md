@@ -76,6 +76,42 @@ Recorded with `nix run .#bench` (headless CPU + IPC + PTY + shaping pipeline) an
 
 ---
 
+## External Benchmarks (`vtebench` & `notcurses-demo`)
+
+`flake.nix` exposes two standardized external terminal benchmarks that auto-detect TTYs (running **live** inside `iskra-gui` / `alacritty` / `ghostty` when attached to a terminal, or **headlessly** end-to-end through `iskra-server` + `libghostty-vt` + `WireCellRun::Span` + `FrameAck` + `TextEngine` shaping when `--headless` is passed or stdout is non-TTY):
+
+```bash
+# Run live inside iskra-gui (or any terminal) for side-by-side comparison
+nix run .#vtebench
+nix run .#notcurses-bench
+
+# Run headlessly end-to-end through iskra-server + TextEngine shaping (120x48)
+nix run .#vtebench -- --headless
+nix run .#notcurses-bench -- --headless
+```
+
+### Headless `vtebench 0.3.1` (`beast`, `120×48`, `--max-secs 3`, **554.3 fps**, `563.3 µs/frame` decode+apply+shape)
+
+| `vtebench` workload | samples | min (ms) | p50 (ms) | mean (ms) | max (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `unicode` | 717 | 3.00 | **4.00** | 3.67 | 18.00 |
+| `light_cells` | 568 | 4.00 | **5.00** | 4.92 | 7.00 |
+| `scrolling_fullscreen` | 284 | 9.00 | **10.00** | 10.15 | 21.00 |
+| `cursor_motion` | 215 | 12.00 | **14.00** | 13.50 | 15.00 |
+| `dense_cells` | 143 | 19.00 | **21.00** | 20.64 | 23.00 |
+| `scrolling_bottom_small_region` | 24 | 121.00 | **127.00** | 127.17 | 140.00 |
+| `scrolling_top_small_region` | 24 | 123.00 | **129.00** | 128.75 | 133.00 |
+| `scrolling_bottom_region` | 23 | 123.00 | **130.00** | 130.57 | 139.00 |
+| `scrolling_top_region` | 23 | 125.00 | **131.00** | 131.09 | 141.00 |
+| `scrolling` | 23 | 127.00 | **132.00** | 132.00 | 140.00 |
+
+### Headless `notcurses-demo 3.0.17` (`beast`, `120×48`, `-c -d 0`, all 25 demos)
+
+- **Total:** `34.52 s` wall time, **10,019 demo frames**, **2.90 GiB** raw VT output (~86 MiB/s sustained), **0 failed renders / 0 input errors**, **7,004** paced `iskra` frames (**202.8 fps**, `413.9 µs/frame` decode+apply+shape).
+- Highlights: `highcon` **4,016 fps**, `whiteout` **4,008 fps**, `animate` **3,396 fps**, `fission` **3,174 fps**, `sliders` **3,039 fps**, `mojibake` (emoji) **2,708 fps**, `uniblock` (Unicode) **1,974 fps**, `grid` (128.9 MiB) **245 fps**, `view` (201.9 MiB) **128 fps**.
+
+---
+
 ## Regression Guardrails & Telemetry
 
 - **Headless regression gate:**
@@ -97,3 +133,5 @@ Recorded with `nix run .#bench` (headless CPU + IPC + PTY + shaping pipeline) an
 
 - **[btmux](https://github.com/btmux-dev/btmux):** Inspired our low-latency client–server pipeline audit, contiguous style-span transmission (`WireCellRun::Span`), incremental dirty-row GUI updates, zero-timer local push, and explicit `IUTF8`/`ECHOK`/`IMAXBEL` PTY `termios` setup.
 - **[key-to-photon](https://github.com/buntec/key-to-photon):** Inspired our `server_key_to_frame_single_char` benchmark and end-to-end single-keystroke latency methodology.
+- **[vtebench](https://github.com/alacritty/vtebench):** Standardized terminal PTY/VT throughput benchmark integrated via `nix run .#vtebench`.
+- **[notcurses](https://github.com/dankamongmen/notcurses):** Rich truecolor/Unicode/TUI rendering stress suite (`notcurses-demo`) integrated via `nix run .#notcurses-bench`.

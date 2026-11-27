@@ -73,18 +73,140 @@
         }
       );
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/bin/iskra-gui";
-          meta.description = "iskra Wayland + GPU terminal emulator";
-        };
-        bench = {
-          type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/bin/iskra-bench";
-          meta.description = "iskra headless performance benchmark and regression gate";
-        };
-      });
+      apps = forAllSystems (
+        pkgs:
+        let
+          pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
+
+          vtebenchRunner = pkgs.writeShellScript "iskra-vtebench" ''
+            set -euo pipefail
+            mode="auto"
+            pass=()
+            has_limit=0
+            for arg in "$@"; do
+              case "$arg" in
+                --headless) mode="headless" ;;
+                --live) mode="live" ;;
+                --max-secs|--max-samples)
+                  has_limit=1
+                  pass+=("$arg")
+                  ;;
+                *) pass+=("$arg") ;;
+              esac
+            done
+
+            if [ "$mode" = "auto" ]; then
+              if [ -t 1 ]; then mode="live"; else mode="headless"; fi
+            fi
+
+            if [ "$mode" = "live" ]; then
+              exec ${pkgs.vtebench}/bin/vtebench "''${pass[@]}"
+            fi
+
+            dat=$(mktemp /tmp/iskra-vtebench-XXXXXX.dat)
+            trap 'rm -f "$dat"' EXIT
+            extra=()
+            if [ "$has_limit" -eq 0 ]; then
+              extra+=(--max-secs 3)
+            fi
+
+            ${pkg}/bin/iskra-bench --cols 120 --rows 48 --exec -- \
+              ${pkgs.vtebench}/bin/vtebench --silent --dat "$dat" "''${extra[@]}" "''${pass[@]}"
+
+            if [ ! -s "$dat" ]; then
+              echo "iskra-vtebench: no DAT output produced" >&2
+              exit 1
+            fi
+
+            ${pkgs.gawk}/bin/awk '
+              BEGIN {
+                printf "%-32s %7s %10s %10s %10s %10s\n", "vtebench", "samples", "min(ms)", "p50(ms)", "mean(ms)", "max(ms)"
+                for (i = 0; i < 84; i++) printf "-"
+                printf "\n"
+              }
+              NR == 1 {
+                for (i = 1; i <= NF; i++) {
+                  gsub(/"/, "", $i)
+                  name[i] = $i
+                }
+                ncols = NF
+                next
+              }
+              {
+                for (i = 1; i <= NF; i++) {
+                  # vtebench pads shorter columns with 0 in its multi-column DAT output.
+                  if ($i != "" && $i != "-" && ($i + 0) > 0) {
+                    c = ++cnt[i]
+                    val[i, c] = $i + 0
+                    sum[i] += $i + 0
+                  }
+                }
+              }
+              END {
+                for (i = 1; i <= ncols; i++) {
+                  n = cnt[i]
+                  if (n == 0) continue
+                  for (a = 1; a <= n; a++) {
+                    for (b = a + 1; b <= n; b++) {
+                      if (val[i, b] < val[i, a]) {
+                        t = val[i, a]; val[i, a] = val[i, b]; val[i, b] = t
+                      }
+                    }
+                  }
+                  p50 = val[i, int((n + 1) / 2)]
+                  printf "%-32s %7d %10.2f %10.2f %10.2f %10.2f\n", name[i], n, val[i, 1], p50, sum[i] / n, val[i, n]
+                }
+              }
+            ' "$dat"
+          '';
+
+          notcursesRunner = pkgs.writeShellScript "iskra-notcurses-bench" ''
+            set -euo pipefail
+            mode="auto"
+            pass=()
+            for arg in "$@"; do
+              case "$arg" in
+                --headless) mode="headless" ;;
+                --live) mode="live" ;;
+                *) pass+=("$arg") ;;
+              esac
+            done
+
+            if [ "$mode" = "auto" ]; then
+              if [ -t 1 ]; then mode="live"; else mode="headless"; fi
+            fi
+
+            if [ "$mode" = "live" ]; then
+              exec ${pkgs.notcurses}/bin/notcurses-demo -c -d 0 -p ${pkgs.notcurses}/share/notcurses "''${pass[@]}"
+            fi
+
+            ${pkg}/bin/iskra-bench --cols 120 --rows 48 --dump-screen --exec -- \
+              ${pkgs.notcurses}/bin/notcurses-demo -c -d 0 -p ${pkgs.notcurses}/share/notcurses "''${pass[@]}"
+          '';
+        in
+        {
+          default = {
+            type = "app";
+            program = "${pkg}/bin/iskra-gui";
+            meta.description = "iskra Wayland + GPU terminal emulator";
+          };
+          bench = {
+            type = "app";
+            program = "${pkg}/bin/iskra-bench";
+            meta.description = "iskra headless performance benchmark and regression gate";
+          };
+          vtebench = {
+            type = "app";
+            program = "${vtebenchRunner}";
+            meta.description = "Run alacritty/vtebench live in terminal or headlessly through iskra-server";
+          };
+          notcurses-bench = {
+            type = "app";
+            program = "${notcursesRunner}";
+            meta.description = "Run notcurses-demo (-c -d 0) live in terminal or headlessly through iskra-server";
+          };
+        }
+      );
 
       checks = forAllSystems (
         pkgs:
@@ -134,6 +256,8 @@
               pkgs.pkg-config
               pkgs.clang
               pkgs.git
+              pkgs.vtebench
+              pkgs.notcurses
             ]
             ++ libs.buildInputs;
 

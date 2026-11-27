@@ -52,6 +52,11 @@ struct CliArgs {
     save: Option<PathBuf>,
     check: Option<PathBuf>,
     max_regression_pct: f64,
+    cols: u16,
+    rows: u16,
+    no_shape: bool,
+    dump_screen: bool,
+    exec_cmd: Option<Vec<String>>,
 }
 
 impl Default for CliArgs {
@@ -62,6 +67,11 @@ impl Default for CliArgs {
             save: None,
             check: None,
             max_regression_pct: 15.0,
+            cols: COLS,
+            rows: ROWS,
+            no_shape: false,
+            dump_screen: false,
+            exec_cmd: None,
         }
     }
 }
@@ -106,6 +116,41 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --max-regression value: {val}"))?;
             }
+            "--cols" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--cols requires a positive integer".to_string())?;
+                cfg.cols = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --cols value: {val}"))?
+                    .max(1);
+            }
+            "--rows" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--rows requires a positive integer".to_string())?;
+                cfg.rows = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --rows value: {val}"))?
+                    .max(1);
+            }
+            "--no-shape" => {
+                cfg.no_shape = true;
+            }
+            "--dump-screen" => {
+                cfg.dump_screen = true;
+            }
+            "--exec" => {
+                let mut cmd: Vec<String> = args.collect();
+                if cmd.first().is_some_and(|s| s == "--") {
+                    cmd.remove(0);
+                }
+                if cmd.is_empty() {
+                    return Err("--exec requires a command to run".to_string());
+                }
+                cfg.exec_cmd = Some(cmd);
+                break;
+            }
             "--help" | "-h" => {
                 println!(
                     "iskra-bench — headless pipeline benchmark & regression gate\n\n\
@@ -114,7 +159,12 @@ fn parse_args() -> Result<CliArgs, String> {
                        --filter, -f <SUBSTR>     Only run benchmarks whose name contains SUBSTR\n\
                        --save <FILE.json>        Write results as a JSON baseline\n\
                        --check <BASELINE.json>   Fail if any p50 regresses beyond --max-regression\n\
-                       --max-regression <PCT>    Allowed p50 slowdown percentage (default: 15.0)"
+                       --max-regression <PCT>    Allowed p50 slowdown percentage (default: 15.0)\n\
+                       --cols <N>                Viewport columns for --exec (default: {COLS})\n\
+                       --rows <N>                Viewport rows for --exec (default: {ROWS})\n\
+                       --no-shape                Skip TextEngine shaping in --exec mode\n\
+                       --exec [--] <CMD...>      Run an external benchmark (e.g. vtebench, notcurses-demo)\n\
+                                                 inside a headless iskra-server pane with FrameAck pacing"
                 );
                 std::process::exit(0);
             }
@@ -926,6 +976,216 @@ fn check_regressions(
     failures
 }
 
+/// Run an external terminal benchmark (such as `vtebench` or `notcurses-demo`) inside an
+/// isolated headless `iskra-server` pane, exercising the real PTY -> `libghostty-vt` ->
+/// `WireFrameUpdate` -> decode -> `apply_dirty_rows` -> `TextEngine` shaping -> `FrameAck` loop.
+fn run_external_in_iskra(
+    cols: u16,
+    rows: u16,
+    no_shape: bool,
+    dump_screen: bool,
+    cmd: Vec<String>,
+) -> ExitCode {
+    let sock = std::env::temp_dir().join(format!("iskra-bench-exec-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_shutdown = shutdown.clone();
+    let srv_sock = sock.clone();
+    let srv = std::thread::spawn(move || {
+        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("iskra-bench: timed out waiting for headless server socket");
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = srv.join();
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(180)))
+        .expect("read timeout");
+
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .expect("hello");
+    let _ = read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome");
+
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Attach {
+            session: Some("extbench".to_string()),
+            cols,
+            rows,
+            cell_width_px: CELL_W_PX,
+            cell_height_px: CELL_H_PX,
+        },
+    )
+    .expect("attach");
+    let init_pane = match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("attached") {
+        Some(ServerMsg::Attached { pane, .. }) => pane,
+        other => {
+            eprintln!("iskra-bench: unexpected Attach reply: {other:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Spawn the external benchmark directly on a fresh pane's PTY and close the initial shell pane
+    // so `SessionClosed` fires the instant the benchmark process exits.
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::NewTab {
+            session: None,
+            name: Some("bench".to_string()),
+            cwd: None,
+            command: Some(cmd),
+            focus: true,
+        },
+    )
+    .expect("new tab");
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::ClosePane {
+            session: None,
+            pane: Some(init_pane),
+        },
+    )
+    .expect("close init pane");
+
+    let mut engine =
+        (!no_shape && !FontSystem::new().db().is_empty()).then(|| TextEngine::new(12.0, 1.0));
+    let mut glyphs = Vec::with_capacity(8192);
+    let mut frame_buf = Frame::blank(
+        cols,
+        rows,
+        iskra_vt::Rgb::new(220, 215, 186),
+        iskra_vt::Rgb::new(31, 31, 40),
+    );
+
+    let t_start = Instant::now();
+    let mut total_frames: u64 = 0;
+    let mut total_dirty_rows: u64 = 0;
+    let mut total_wire_runs: u64 = 0;
+    let mut total_client_us: f64 = 0.0;
+
+    loop {
+        match read_frame_blocking::<_, ServerMsg>(&mut stream) {
+            Ok(Some(ServerMsg::FrameUpdate(upd))) => {
+                let seq = upd.seq;
+                let t0 = Instant::now();
+                total_frames += 1;
+                total_dirty_rows += upd.dirty_rows.len() as u64;
+                total_wire_runs += upd
+                    .dirty_rows
+                    .iter()
+                    .map(|(_, r)| r.len() as u64)
+                    .sum::<u64>();
+                let dirty = wire_update_to_dirty_frame(upd);
+                frame_buf.apply_dirty_rows(dirty);
+                if let Some(ref mut eng) = engine {
+                    glyphs.clear();
+                    let m = eng.metrics();
+                    let c = frame_buf.cols as usize;
+                    for r in 0..frame_buf.rows as usize {
+                        let row = &frame_buf.cells[r * c..(r + 1) * c];
+                        eng.shape_row_with_hash(
+                            1,
+                            r,
+                            row,
+                            frame_buf.row_hash(r),
+                            0.0,
+                            r as f32 * m.height,
+                            &mut glyphs,
+                        );
+                    }
+                    black_box(glyphs.len());
+                }
+                total_client_us += t0.elapsed().as_secs_f64() * 1_000_000.0;
+                if seq != 0
+                    && write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq }).is_err()
+                {
+                    break;
+                }
+            }
+            Ok(Some(ServerMsg::SessionClosed { .. })) | Ok(None) => break,
+            Ok(Some(ServerMsg::Error { message })) => {
+                eprintln!("iskra-bench: server error: {message}");
+                break;
+            }
+            Ok(Some(_)) => {}
+            Err(e) => {
+                eprintln!("iskra-bench: IPC read ended: {e}");
+                break;
+            }
+        }
+    }
+
+    let wall_s = t_start.elapsed().as_secs_f64();
+    drop(stream);
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_file(&sock);
+
+    let fps = if wall_s > 0.0 {
+        total_frames as f64 / wall_s
+    } else {
+        0.0
+    };
+    let avg_client_us = if total_frames > 0 {
+        total_client_us / total_frames as f64
+    } else {
+        0.0
+    };
+    let shape_label = if engine.is_some() {
+        "decode+apply+shape"
+    } else {
+        "decode+apply"
+    };
+    eprintln!(
+        "[iskra-bench] exec ({cols}x{rows}) wall={wall_s:.2}s frames={total_frames} ({fps:.1} fps) dirty_rows={total_dirty_rows} wire_runs={total_wire_runs} {shape_label}={:.1}ms ({avg_client_us:.1}us/frame)",
+        total_client_us / 1000.0
+    );
+    if dump_screen {
+        let c = frame_buf.cols as usize;
+        let mut lines: Vec<String> = (0..frame_buf.rows as usize)
+            .map(|r| {
+                let mut line = String::with_capacity(c);
+                for cell in &frame_buf.cells[r * c..(r + 1) * c] {
+                    if matches!(
+                        cell.width,
+                        iskra_vt::CellWidth::SpacerTail | iskra_vt::CellWidth::SpacerHead
+                    ) {
+                        continue;
+                    }
+                    if cell.text.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(cell.text.as_str());
+                    }
+                }
+                line.trim_end().to_string()
+            })
+            .collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -934,6 +1194,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(cmd) = cfg.exec_cmd {
+        return run_external_in_iskra(cfg.cols, cfg.rows, cfg.no_shape, cfg.dump_screen, cmd);
+    }
 
     let want = |name: &str| cfg.filter.as_deref().is_none_or(|sub| name.contains(sub));
 
