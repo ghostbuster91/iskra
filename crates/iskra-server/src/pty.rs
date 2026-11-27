@@ -254,6 +254,29 @@ impl Pty {
         }
         None
     }
+
+    /// Best-effort foreground process name via Linux `/proc/<fg_pgrp>/comm` (queried lazily for
+    /// layout/overview snapshots, never on the hot PTY/render path).
+    pub fn foreground_process(&self) -> Option<String> {
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        if fg_pgrp > 0
+            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{fg_pgrp}/comm"))
+        {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if self.child_pid > 0
+            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", self.child_pid))
+        {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
 }
 
 impl Drop for Pty {

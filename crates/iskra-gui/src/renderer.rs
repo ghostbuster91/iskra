@@ -9,7 +9,9 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use iskra_config::ChromeColors;
-use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement, TabId, WireProgressState, WireScrollbar};
+use iskra_proto::{
+    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireProgressState, WireScrollbar,
+};
 use iskra_vt::{CursorStyle, Frame, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -19,6 +21,7 @@ use wgpu::util::DeviceExt;
 use crate::copymode::CopyMode;
 use crate::flash::FlashMode;
 use crate::selection::{Selection, SelectionMode};
+use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph};
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
 
 const KIND_SOLID: u32 = 0;
@@ -42,6 +45,13 @@ pub struct TabHitbox {
     pub y1: f32,
 }
 
+/// Clickable hitboxes returned by `GpuRenderer::render_scene`.
+#[derive(Debug, Default)]
+pub struct SceneHitboxes {
+    pub tabs: Vec<TabHitbox>,
+    pub sidebar: Vec<SidebarHitbox>,
+}
+
 /// Scene-level UI chrome state passed to `GpuRenderer::render_scene`.
 pub struct SceneChrome<'a> {
     pub padding: f32,
@@ -56,6 +66,7 @@ pub struct SceneChrome<'a> {
     pub chrome_colors: &'a ChromeColors,
     pub selection: Option<Selection>,
     pub copy_mode: Option<&'a CopyMode>,
+    pub sidebar: &'a SidebarState,
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     pub rename_prompt: Option<&'a str>,
     pub attention_tabs: &'a HashSet<TabId>,
@@ -862,9 +873,35 @@ impl GpuRenderer {
         instances.push(Instance::solid(x + w - thickness, y, thickness, h, color));
     }
 
-    /// Render the entire multi-pane scene: tiled panes + borders, bottom tab strip,
-    /// floating PTY popup (if open), and optional diagnostic overlay.
-    /// Returns clickable tab hitboxes for the bottom tab bar.
+    fn agent_status_color(state: WireAgentState, colors: &ChromeColors) -> [f32; 4] {
+        match state {
+            WireAgentState::Working => colors.status_working,
+            WireAgentState::Waiting => colors.status_waiting,
+            WireAgentState::Done => colors.status_done,
+            WireAgentState::Error => colors.status_error,
+            WireAgentState::Idle => colors.status_idle,
+        }
+    }
+
+    fn truncate_chars(s: &str, max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let count = s.chars().count();
+        if count <= max_chars {
+            s.to_string()
+        } else if max_chars == 1 {
+            "…".to_string()
+        } else {
+            let mut out: String = s.chars().take(max_chars - 1).collect();
+            out.push('…');
+            out
+        }
+    }
+
+    /// Render the entire multi-pane scene: optional collapsible GPU sidebar, tiled panes + borders,
+    /// bottom tab strip, floating PTY popup (if open), session switcher, and diagnostic overlay.
+    /// Returns clickable hitboxes for the bottom tab bar and sidebar.
     pub fn render_scene(
         &mut self,
         layout: Option<&LayoutSnapshot>,
@@ -872,7 +909,7 @@ impl GpuRenderer {
         fallback_frame: &Frame,
         text: &mut TextEngine,
         chrome: &SceneChrome<'_>,
-    ) -> Vec<TabHitbox> {
+    ) -> SceneHitboxes {
         let t_start = Instant::now();
         let padding = chrome.padding;
         let window_focused = chrome.window_focused;
@@ -884,12 +921,15 @@ impl GpuRenderer {
 
         self.instances.clear();
         self.glyphs.clear();
-        let mut tab_hitboxes = Vec::new();
+        let mut hitboxes = SceneHitboxes::default();
 
         let m = text.metrics();
         let vw = self.config.width as f32;
         let vh = self.config.height as f32;
         let bar_h = tab_bar_height(m.height);
+        let bar_y = (vh - bar_h).max(0.0);
+        let sidebar_w = chrome.sidebar.width_px(m.width, vw);
+        let content_x = sidebar_w + padding;
         let clear_bg = layout
             .and_then(|l| frames.get(&l.focused_pane))
             .map(|f| f.default_bg)
@@ -900,9 +940,9 @@ impl GpuRenderer {
             let floating: Option<&PanePlacement> = layout.panes.iter().find(|p| p.floating);
             let multi_tiled = tiled.len() > 1;
 
-            // 1. Render all tiled panes.
+            // 1. Render all tiled panes (offset to the right of the collapsible sidebar if open).
             for p in &tiled {
-                let ox = padding + p.rect.x as f32 * m.width;
+                let ox = content_x + p.rect.x as f32 * m.width;
                 let oy = padding + p.rect.y as f32 * m.height;
                 let pw = p.rect.cols as f32 * m.width;
                 let ph = p.rect.rows as f32 * m.height;
@@ -917,7 +957,7 @@ impl GpuRenderer {
                         p.rect.rows,
                         text,
                         (ox, oy),
-                        window_focused && p.focused,
+                        window_focused && p.focused && !chrome.sidebar.captures_keys(),
                         chrome.selection,
                         chrome.copy_mode,
                         chrome.pane_scrollbars.get(&p.pane).copied(),
@@ -936,20 +976,20 @@ impl GpuRenderer {
             // 2. Crisp 1.5px split borders (inactive first, active pane on top).
             if multi_tiled {
                 let inactive_border = colors.inactive_border;
-                let active_border = if window_focused {
+                let active_border = if window_focused && !chrome.sidebar.captures_keys() {
                     colors.active_border
                 } else {
                     colors.unfocused_border
                 };
                 for p in tiled.iter().filter(|p| !p.focused) {
-                    let ox = padding + p.rect.x as f32 * m.width;
+                    let ox = content_x + p.rect.x as f32 * m.width;
                     let oy = padding + p.rect.y as f32 * m.height;
                     let pw = p.rect.cols as f32 * m.width;
                     let ph = p.rect.rows as f32 * m.height;
                     Self::emit_border(&mut self.instances, ox, oy, pw, ph, 1.0, inactive_border);
                 }
                 for p in tiled.iter().filter(|p| p.focused) {
-                    let ox = padding + p.rect.x as f32 * m.width;
+                    let ox = content_x + p.rect.x as f32 * m.width;
                     let oy = padding + p.rect.y as f32 * m.height;
                     let pw = p.rect.cols as f32 * m.width;
                     let ph = p.rect.rows as f32 * m.height;
@@ -957,8 +997,241 @@ impl GpuRenderer {
                 }
             }
 
+            // 2b. Native GPU collapsible left-docked Agent Sidebar (`PinnedDock`).
+            if sidebar_w > 0.0 {
+                self.instances.push(Instance::solid(
+                    0.0,
+                    0.0,
+                    sidebar_w,
+                    bar_y,
+                    colors.sidebar_bg,
+                ));
+                let border_color = if chrome.sidebar.focused {
+                    colors.active_border
+                } else {
+                    colors.sidebar_border
+                };
+                self.instances.push(Instance::solid(
+                    (sidebar_w - 1.5).max(0.0),
+                    0.0,
+                    if chrome.sidebar.focused { 2.0 } else { 1.0 },
+                    bar_y,
+                    border_color,
+                ));
+
+                let max_cols = ((sidebar_w - 18.0) / m.width).floor().max(4.0) as usize;
+                let mut sb_glyphs = Vec::new();
+                let mut y = padding;
+
+                // Header line: WORKSPACES + live agent counts.
+                let (working, waiting, done, error) = chrome.sidebar.agent_summary_counts();
+                let mut header = if chrome.sidebar.focused {
+                    "WORKSPACES *".to_string()
+                } else {
+                    "WORKSPACES".to_string()
+                };
+                if waiting > 0 {
+                    header.push_str(&format!(" ◆{waiting}"));
+                }
+                if working > 0 {
+                    header.push_str(&format!(" ●{working}"));
+                }
+                if error > 0 {
+                    header.push_str(&format!(" !{error}"));
+                }
+                if done > 0 {
+                    header.push_str(&format!(" ✓{done}"));
+                }
+                text.shape_label(
+                    &Self::truncate_chars(&header, max_cols),
+                    (10.0, y),
+                    true,
+                    colors.sidebar_header_fg,
+                    &mut sb_glyphs,
+                );
+                y += m.height + 6.0;
+                self.instances.push(Instance::solid(
+                    8.0,
+                    y - 3.0,
+                    (sidebar_w - 16.0).max(0.0),
+                    1.0,
+                    colors.sidebar_border,
+                ));
+
+                if chrome.sidebar.filtering || !chrome.sidebar.filter.is_empty() {
+                    let fline = if chrome.sidebar.filtering {
+                        format!("/{}_", chrome.sidebar.filter)
+                    } else {
+                        format!("/{}", chrome.sidebar.filter)
+                    };
+                    text.shape_label(
+                        &Self::truncate_chars(&fline, max_cols),
+                        (10.0, y),
+                        false,
+                        colors.leader_bg,
+                        &mut sb_glyphs,
+                    );
+                    y += m.height + 4.0;
+                }
+
+                let rows = chrome.sidebar.visible_rows(session_name);
+                let row_h = (m.height + 5.0).round();
+                let footer_h = m.height + 8.0;
+                let max_y = (bar_y - footer_h).max(y);
+
+                for (idx, row) in rows.iter().enumerate() {
+                    if y + row_h > max_y {
+                        break;
+                    }
+                    let is_selected = chrome.sidebar.focused && idx == chrome.sidebar.selected_idx;
+                    match row {
+                        SidebarRow::Session {
+                            name,
+                            active,
+                            tab_count,
+                            ..
+                        } => {
+                            if is_selected {
+                                self.instances.push(Instance::solid(
+                                    4.0,
+                                    y,
+                                    (sidebar_w - 10.0).max(0.0),
+                                    row_h,
+                                    colors.sidebar_item_selected_bg,
+                                ));
+                            } else if *active {
+                                self.instances.push(Instance::solid(
+                                    4.0,
+                                    y,
+                                    (sidebar_w - 10.0).max(0.0),
+                                    row_h,
+                                    colors.sidebar_item_active_bg,
+                                ));
+                            }
+                            let label = format!("▾ {name} ({tab_count})");
+                            text.shape_label(
+                                &Self::truncate_chars(&label, max_cols),
+                                (8.0, y + 2.0),
+                                true,
+                                if *active {
+                                    colors.tab_active_fg
+                                } else {
+                                    colors.sidebar_header_fg
+                                },
+                                &mut sb_glyphs,
+                            );
+                        }
+                        SidebarRow::Tab {
+                            tab_index,
+                            name,
+                            pane_count,
+                            is_current,
+                            agent,
+                            process,
+                            ..
+                        } => {
+                            if is_selected {
+                                self.instances.push(Instance::solid(
+                                    4.0,
+                                    y,
+                                    (sidebar_w - 10.0).max(0.0),
+                                    row_h,
+                                    colors.sidebar_item_selected_bg,
+                                ));
+                            } else if *is_current {
+                                self.instances.push(Instance::solid(
+                                    4.0,
+                                    y,
+                                    (sidebar_w - 10.0).max(0.0),
+                                    row_h,
+                                    colors.sidebar_item_active_bg,
+                                ));
+                            }
+                            if *is_current {
+                                self.instances.push(Instance::solid(
+                                    4.0,
+                                    y + 2.0,
+                                    2.5,
+                                    (row_h - 4.0).max(4.0),
+                                    colors.active_border,
+                                ));
+                            }
+                            let state = agent
+                                .as_ref()
+                                .map(|a| a.state)
+                                .unwrap_or(WireAgentState::Idle);
+                            let glyph = agent_state_glyph(state);
+                            let glyph_color = Self::agent_status_color(state, colors);
+                            text.shape_label(
+                                glyph,
+                                (14.0, y + 2.0),
+                                true,
+                                glyph_color,
+                                &mut sb_glyphs,
+                            );
+
+                            let suffix = if let Some(st) =
+                                agent.as_ref().filter(|a| !a.message.is_empty())
+                            {
+                                format!(" · {}", st.message)
+                            } else if let Some(proc) = process.as_deref() {
+                                format!(" · {proc}")
+                            } else if *pane_count > 1 {
+                                format!(" [{pane_count}]")
+                            } else {
+                                String::new()
+                            };
+                            let label = if *name == tab_index.to_string() {
+                                format!("{tab_index}{suffix}")
+                            } else {
+                                format!("{tab_index}:{name}{suffix}")
+                            };
+                            text.shape_label(
+                                &Self::truncate_chars(&label, max_cols.saturating_sub(2)),
+                                (14.0 + m.width * 1.8, y + 2.0),
+                                *is_current,
+                                if *is_current {
+                                    colors.tab_active_fg
+                                } else {
+                                    colors.tab_inactive_fg
+                                },
+                                &mut sb_glyphs,
+                            );
+                        }
+                    }
+
+                    hitboxes.sidebar.push(SidebarHitbox {
+                        target: row.target(),
+                        x0: 0.0,
+                        x1: sidebar_w,
+                        y0: y,
+                        y1: y + row_h,
+                    });
+                    y += row_h + 2.0;
+                }
+
+                // Subtle footer legend.
+                let hint = if chrome.sidebar.focused {
+                    "j/k · Enter · Tab:agent · /:find · Esc"
+                } else {
+                    "b:toggle · B:focus · w:switch"
+                };
+                text.shape_label(
+                    &Self::truncate_chars(hint, max_cols),
+                    (8.0, (bar_y - m.height - 4.0).max(padding)),
+                    false,
+                    colors.status_fg,
+                    &mut sb_glyphs,
+                );
+
+                for g in &sb_glyphs {
+                    if g.x + g.entry.width as f32 <= sidebar_w {
+                        self.instances.push(Instance::glyph(g));
+                    }
+                }
+            }
+
             // 3. Native GPU bottom tab bar.
-            let bar_y = (vh - bar_h).max(0.0);
             self.instances
                 .push(Instance::solid(0.0, bar_y, vw, bar_h, colors.tab_bar_bg));
             self.instances
@@ -1154,25 +1427,37 @@ impl GpuRenderer {
                 );
                 cursor_x += sess_w + 10.0;
 
-                // Tab pills
+                // Tab pills (with live agent status glyph when active/waiting/done/error)
                 for t in &layout.tabs {
                     let is_default_name = t.name == t.index.to_string();
                     let has_attention = !t.active && chrome.attention_tabs.contains(&t.id);
-                    let attn_mark = if has_attention { " •" } else { "" };
+                    let agent_state = t
+                        .agent
+                        .as_ref()
+                        .map(|a| a.state)
+                        .filter(|&st| st != WireAgentState::Idle);
+                    let agent_mark = agent_state
+                        .map(|st| format!(" {}", agent_state_glyph(st)))
+                        .unwrap_or_default();
+                    let attn_mark = if has_attention && agent_state.is_none() {
+                        " •"
+                    } else {
+                        ""
+                    };
                     let suffix = match (t.pane_count > 1, t.zoomed) {
                         (true, true) => format!(" [{}Z]", t.pane_count),
                         (true, false) => format!(" [{}]", t.pane_count),
                         (false, _) => String::new(),
                     };
                     let label = if is_default_name {
-                        format!(" {}{suffix}{attn_mark} ", t.index)
+                        format!(" {}{suffix}{agent_mark}{attn_mark} ", t.index)
                     } else {
-                        format!(" {}:{}{suffix}{attn_mark} ", t.index, t.name)
+                        format!(" {}:{}{suffix}{agent_mark}{attn_mark} ", t.index, t.name)
                     };
                     let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
                     let (pill_bg, pill_fg) = if t.active {
                         (colors.tab_active_bg, colors.tab_active_fg)
-                    } else if has_attention {
+                    } else if has_attention || agent_state == Some(WireAgentState::Waiting) {
                         (colors.tab_attention_bg, colors.tab_attention_fg)
                     } else {
                         (colors.tab_inactive_bg, colors.tab_inactive_fg)
@@ -1184,6 +1469,15 @@ impl GpuRenderer {
                         bar_h - 6.0,
                         pill_bg,
                     ));
+                    if let Some(st) = agent_state {
+                        self.instances.push(Instance::solid(
+                            cursor_x,
+                            bar_y + bar_h - 5.0,
+                            pill_w,
+                            2.0,
+                            Self::agent_status_color(st, colors),
+                        ));
+                    }
                     text.shape_label(
                         &label,
                         (cursor_x, text_y),
@@ -1191,7 +1485,7 @@ impl GpuRenderer {
                         pill_fg,
                         &mut bar_glyphs,
                     );
-                    tab_hitboxes.push(TabHitbox {
+                    hitboxes.tabs.push(TabHitbox {
                         index: t.index,
                         x0: cursor_x,
                         x1: cursor_x + pill_w,
@@ -1257,7 +1551,7 @@ impl GpuRenderer {
 
             // 4. Floating PTY popup layer (above tiled panes and tab bar).
             if let Some(pop) = floating {
-                let ox = padding + pop.rect.x as f32 * m.width;
+                let ox = content_x + pop.rect.x as f32 * m.width;
                 let oy = padding + pop.rect.y as f32 * m.height;
                 let pw = pop.rect.cols as f32 * m.width;
                 let ph = pop.rect.rows as f32 * m.height;
@@ -1375,6 +1669,186 @@ impl GpuRenderer {
             }
         }
 
+        // 4c. Modal fuzzy Session / Workspace Switcher (`Ctrl+b w` / `Ctrl+Shift+S`).
+        if chrome.sidebar.switcher_open {
+            self.instances
+                .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
+
+            let rows = chrome.sidebar.visible_rows(session_name);
+            let visible_count = rows.len().clamp(1, 14);
+            let card_w = (vw * 0.56).clamp(380.0, 680.0).min((vw - 24.0).max(240.0));
+            let row_h = (m.height + 6.0).round();
+            let card_h = (m.height * 3.6 + visible_count as f32 * (row_h + 2.0) + 18.0)
+                .min((vh - 48.0).max(160.0));
+            let card_x = ((vw - card_w) * 0.5).round();
+            let card_y = ((vh - card_h) * 0.28).round().max(16.0);
+
+            self.instances.push(Instance::rounded(
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                colors.overlay_bg,
+            ));
+            Self::emit_border(
+                &mut self.instances,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                1.5,
+                colors.active_border,
+            );
+
+            let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
+            let mut sw_glyphs = Vec::new();
+            let mut y = card_y + 12.0;
+
+            text.shape_label(
+                "SWITCH WORKSPACE / SESSION",
+                (card_x + 16.0, y),
+                true,
+                colors.overlay_title_fg,
+                &mut sw_glyphs,
+            );
+            y += m.height + 6.0;
+
+            let filter_prompt = format!("> {}_", chrome.sidebar.filter);
+            self.instances.push(Instance::solid(
+                card_x + 14.0,
+                y - 2.0,
+                (card_w - 28.0).max(0.0),
+                m.height + 6.0,
+                colors.tab_bar_bg,
+            ));
+            text.shape_label(
+                &Self::truncate_chars(&filter_prompt, max_cols),
+                (card_x + 20.0, y + 1.0),
+                false,
+                colors.overlay_body_fg,
+                &mut sw_glyphs,
+            );
+            y += m.height + 12.0;
+
+            if rows.is_empty() {
+                let create_hint = if chrome.sidebar.filter.trim().is_empty() {
+                    "No matching workspaces".to_string()
+                } else {
+                    format!(
+                        "+ Press Enter to create session `{}`",
+                        chrome.sidebar.filter.trim()
+                    )
+                };
+                text.shape_label(
+                    &Self::truncate_chars(&create_hint, max_cols),
+                    (card_x + 18.0, y + 2.0),
+                    false,
+                    colors.leader_bg,
+                    &mut sw_glyphs,
+                );
+            } else {
+                let start_idx = if chrome.sidebar.selected_idx >= visible_count {
+                    chrome.sidebar.selected_idx + 1 - visible_count
+                } else {
+                    0
+                };
+                for (idx, row) in rows.iter().enumerate().skip(start_idx).take(visible_count) {
+                    if y + row_h > card_y + card_h - m.height - 10.0 {
+                        break;
+                    }
+                    let selected = idx == chrome.sidebar.selected_idx;
+                    if selected {
+                        self.instances.push(Instance::solid(
+                            card_x + 12.0,
+                            y,
+                            (card_w - 24.0).max(0.0),
+                            row_h,
+                            colors.sidebar_item_selected_bg,
+                        ));
+                    }
+                    match row {
+                        SidebarRow::Session {
+                            name,
+                            active,
+                            tab_count,
+                            attached_clients,
+                        } => {
+                            let tag = if *active { " (current)" } else { "" };
+                            let line = format!(
+                                "▾ {name}{tag}  [{tab_count} tab(s) · {attached_clients} client(s)]"
+                            );
+                            text.shape_label(
+                                &Self::truncate_chars(&line, max_cols),
+                                (card_x + 18.0, y + 3.0),
+                                true,
+                                colors.sidebar_header_fg,
+                                &mut sw_glyphs,
+                            );
+                        }
+                        SidebarRow::Tab {
+                            tab_index,
+                            name,
+                            pane_count,
+                            is_current,
+                            agent,
+                            process,
+                            ..
+                        } => {
+                            let state = agent
+                                .as_ref()
+                                .map(|a| a.state)
+                                .unwrap_or(WireAgentState::Idle);
+                            let glyph = agent_state_glyph(state);
+                            text.shape_label(
+                                glyph,
+                                (card_x + 28.0, y + 3.0),
+                                true,
+                                Self::agent_status_color(state, colors),
+                                &mut sw_glyphs,
+                            );
+                            let detail = if let Some(st) =
+                                agent.as_ref().filter(|a| !a.message.is_empty())
+                            {
+                                format!("  [{}] {}", st.state.as_str(), st.message)
+                            } else if let Some(st) =
+                                agent.as_ref().filter(|a| a.state != WireAgentState::Idle)
+                            {
+                                format!("  [{}]", st.state.as_str())
+                            } else if let Some(proc) = process.as_deref() {
+                                format!("  {proc}")
+                            } else {
+                                String::new()
+                            };
+                            let line = format!("{tab_index}:{name} ({pane_count}p){detail}");
+                            text.shape_label(
+                                &Self::truncate_chars(&line, max_cols.saturating_sub(3)),
+                                (card_x + 28.0 + m.width * 2.0, y + 3.0),
+                                *is_current || selected,
+                                if *is_current || selected {
+                                    colors.overlay_body_fg
+                                } else {
+                                    colors.overlay_muted_fg
+                                },
+                                &mut sw_glyphs,
+                            );
+                        }
+                    }
+                    y += row_h + 2.0;
+                }
+            }
+
+            text.shape_label(
+                "Type to filter · ↑/↓ select · Enter switch/create · Esc close",
+                (card_x + 16.0, card_y + card_h - m.height - 6.0),
+                false,
+                colors.overlay_muted_fg,
+                &mut sw_glyphs,
+            );
+            for g in &sw_glyphs {
+                self.instances.push(Instance::glyph(g));
+            }
+        }
+
         // 5. Optional diagnostic overlay card (`Ctrl+Shift+O`).
         if show_overlay {
             self.instances
@@ -1465,7 +1939,7 @@ impl GpuRenderer {
                 &mut overlay_glyphs,
             );
             text.shape_label(
-                "Ctrl+=/-/0 : font zoom  |  Ctrl+Shift+R : reload  |  Ctrl+Shift+C/V : copy/paste",
+                "Ctrl+Shift+B (b/B) : sidebar  |  Ctrl+Shift+S (w) : switcher  |  Ctrl+=/-/0 : font",
                 (card_x + 20.0, card_y + m.height * 7.9),
                 false,
                 muted_fg,
@@ -1522,13 +1996,13 @@ impl GpuRenderer {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
-                return tab_hitboxes;
+                return hitboxes;
             }
             Err(
                 wgpu::SurfaceError::Timeout
                 | wgpu::SurfaceError::OutOfMemory
                 | wgpu::SurfaceError::Other,
-            ) => return tab_hitboxes,
+            ) => return hitboxes,
         };
         let t_acquired = Instant::now();
 
@@ -1580,6 +2054,6 @@ impl GpuRenderer {
             present_ms: t_presented.duration_since(t_submitted).as_secs_f64() * 1000.0,
             instances: self.instances.len(),
         };
-        tab_hitboxes
+        hitboxes
     }
 }

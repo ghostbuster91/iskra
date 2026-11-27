@@ -1,0 +1,596 @@
+//! Native GPU collapsible Agent Sidebar (`PinnedDock`) and fuzzy Session/Workspace Switcher.
+//!
+//! Pure state machine + row projection over server-pushed `Vec<SessionOverview>` snapshots.
+//! Zero I/O, zero PTYs — every interaction emits a typed `SidebarCommand`.
+
+use iskra_proto::{SessionOverview, TabId, WireAgentState, WireAgentStatus};
+use iskra_vt::Key;
+use smithay_client_toolkit::seat::keyboard::Modifiers;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarTarget {
+    Session {
+        name: String,
+    },
+    Tab {
+        session_name: String,
+        tab_id: TabId,
+        tab_index: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarRow {
+    Session {
+        name: String,
+        active: bool,
+        tab_count: usize,
+        attached_clients: u32,
+    },
+    Tab {
+        session_name: String,
+        tab_id: TabId,
+        tab_index: usize,
+        name: String,
+        pane_count: usize,
+        active_in_session: bool,
+        is_current: bool,
+        agent: Option<WireAgentStatus>,
+        process: Option<String>,
+    },
+}
+
+impl SidebarRow {
+    pub fn target(&self) -> SidebarTarget {
+        match self {
+            Self::Session { name, .. } => SidebarTarget::Session { name: name.clone() },
+            Self::Tab {
+                session_name,
+                tab_id,
+                tab_index,
+                ..
+            } => SidebarTarget::Tab {
+                session_name: session_name.clone(),
+                tab_id: *tab_id,
+                tab_index: *tab_index,
+            },
+        }
+    }
+
+    pub fn session_name(&self) -> &str {
+        match self {
+            Self::Session { name, .. } => name,
+            Self::Tab { session_name, .. } => session_name,
+        }
+    }
+}
+
+/// Clickable sidebar row hitbox in physical surface pixels.
+#[derive(Debug, Clone)]
+pub struct SidebarHitbox {
+    pub target: SidebarTarget,
+    pub x0: f32,
+    pub x1: f32,
+    pub y0: f32,
+    pub y1: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarCommand {
+    None,
+    Redraw,
+    Unfocus,
+    CloseSwitcher,
+    ToggleDock,
+    SelectTarget(SidebarTarget),
+    CreateSession(String),
+    NewTab { session: String },
+    CloseTab { session: String, tab: TabId },
+}
+
+pub fn agent_state_glyph(state: WireAgentState) -> &'static str {
+    match state {
+        WireAgentState::Working => "●",
+        WireAgentState::Waiting => "◆",
+        WireAgentState::Done => "✓",
+        WireAgentState::Error => "!",
+        WireAgentState::Idle => "·",
+    }
+}
+
+pub struct SidebarState {
+    pub open: bool,
+    pub focused: bool,
+    pub switcher_open: bool,
+    pub width_cols: u16,
+    pub overview: Vec<SessionOverview>,
+    pub selected_idx: usize,
+    pub filter: String,
+    pub filtering: bool,
+}
+
+impl SidebarState {
+    pub fn new(open: bool, width_cols: u16) -> Self {
+        Self {
+            open,
+            focused: false,
+            switcher_open: false,
+            width_cols: width_cols.clamp(16, 60),
+            overview: Vec::new(),
+            selected_idx: 0,
+            filter: String::new(),
+            filtering: false,
+        }
+    }
+
+    pub fn needs_subscription(&self) -> bool {
+        self.open || self.switcher_open
+    }
+
+    pub fn captures_keys(&self) -> bool {
+        self.switcher_open || (self.open && self.focused)
+    }
+
+    pub fn width_px(&self, cell_width: f32, viewport_w: f32) -> f32 {
+        if !self.open {
+            return 0.0;
+        }
+        let wanted = (self.width_cols as f32 * cell_width).round();
+        let max_w = (viewport_w * 0.42).floor().max(cell_width * 12.0);
+        wanted.clamp(cell_width * 12.0, max_w)
+    }
+
+    pub fn set_overview(&mut self, overview: Vec<SessionOverview>, current_session: &str) {
+        self.overview = overview;
+        let len = self.visible_rows(current_session).len();
+        if len == 0 {
+            self.selected_idx = 0;
+        } else if self.selected_idx >= len {
+            self.selected_idx = len - 1;
+        }
+    }
+
+    pub fn open_switcher(&mut self, current_session: &str) {
+        self.switcher_open = true;
+        self.focused = false;
+        self.filter.clear();
+        self.filtering = true;
+        self.select_current(current_session);
+    }
+
+    pub fn close_switcher(&mut self) {
+        self.switcher_open = false;
+        self.filter.clear();
+        self.filtering = false;
+    }
+
+    pub fn focus_dock(&mut self, current_session: &str) {
+        self.open = true;
+        self.focused = true;
+        self.switcher_open = false;
+        self.filter.clear();
+        self.filtering = false;
+        self.select_current(current_session);
+    }
+
+    fn select_current(&mut self, current_session: &str) {
+        let rows = self.visible_rows(current_session);
+        if let Some(pos) = rows.iter().position(|r| {
+            matches!(
+                r,
+                SidebarRow::Tab {
+                    is_current: true,
+                    ..
+                }
+            )
+        }) {
+            self.selected_idx = pos;
+        } else {
+            self.selected_idx = 0;
+        }
+    }
+
+    pub fn visible_rows(&self, current_session: &str) -> Vec<SidebarRow> {
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        for s in &self.overview {
+            let is_cur_sess = s.name == current_session;
+            let sess_matches = needle.is_empty() || s.name.to_ascii_lowercase().contains(&needle);
+            let mut matching_tabs = Vec::new();
+            for t in &s.tabs {
+                let proc_name = t
+                    .panes
+                    .iter()
+                    .find(|p| p.id == t.active_pane)
+                    .or_else(|| t.panes.first())
+                    .and_then(|p| p.process.clone());
+                let tab_matches = sess_matches
+                    || t.name.to_ascii_lowercase().contains(&needle)
+                    || proc_name
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
+                    || t.agent.as_ref().is_some_and(|a| {
+                        a.state.as_str().contains(&needle)
+                            || a.message.to_ascii_lowercase().contains(&needle)
+                    });
+                if tab_matches {
+                    matching_tabs.push(SidebarRow::Tab {
+                        session_name: s.name.clone(),
+                        tab_id: t.id,
+                        tab_index: t.index,
+                        name: t.name.clone(),
+                        pane_count: t.panes.len(),
+                        active_in_session: t.active,
+                        is_current: is_cur_sess && t.active,
+                        agent: t.agent.clone(),
+                        process: proc_name,
+                    });
+                }
+            }
+            if sess_matches || !matching_tabs.is_empty() {
+                rows.push(SidebarRow::Session {
+                    name: s.name.clone(),
+                    active: is_cur_sess,
+                    tab_count: s.tabs.len(),
+                    attached_clients: s.attached_clients,
+                });
+                rows.extend(matching_tabs);
+            }
+        }
+        rows
+    }
+
+    /// Count panes currently in `Working`, `Waiting`, `Done`, or `Error` states across all sessions.
+    pub fn agent_summary_counts(&self) -> (usize, usize, usize, usize) {
+        let (mut working, mut waiting, mut done, mut error) = (0, 0, 0, 0);
+        for s in &self.overview {
+            for t in &s.tabs {
+                for p in &t.panes {
+                    if let Some(ref st) = p.agent {
+                        match st.state {
+                            WireAgentState::Working => working += 1,
+                            WireAgentState::Waiting => waiting += 1,
+                            WireAgentState::Done => done += 1,
+                            WireAgentState::Error => error += 1,
+                            WireAgentState::Idle => {}
+                        }
+                    }
+                }
+            }
+        }
+        (working, waiting, done, error)
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        utf8: Option<&str>,
+        mods: &Modifiers,
+        current_session: &str,
+    ) -> SidebarCommand {
+        let rows = self.visible_rows(current_session);
+        let len = rows.len();
+
+        // Modal Session/Workspace Switcher (`Ctrl+b w` / `Ctrl+Shift+S`).
+        if self.switcher_open {
+            match key {
+                Key::Escape => {
+                    self.close_switcher();
+                    return SidebarCommand::CloseSwitcher;
+                }
+                Key::ArrowDown => {
+                    if len > 0 {
+                        self.selected_idx = (self.selected_idx + 1) % len;
+                    }
+                    return SidebarCommand::Redraw;
+                }
+                Key::ArrowUp => {
+                    if len > 0 {
+                        self.selected_idx = (self.selected_idx + len - 1) % len;
+                    }
+                    return SidebarCommand::Redraw;
+                }
+                Key::KeyN | Key::KeyJ if mods.ctrl => {
+                    if len > 0 {
+                        self.selected_idx = (self.selected_idx + 1) % len;
+                    }
+                    return SidebarCommand::Redraw;
+                }
+                Key::KeyP | Key::KeyK if mods.ctrl => {
+                    if len > 0 {
+                        self.selected_idx = (self.selected_idx + len - 1) % len;
+                    }
+                    return SidebarCommand::Redraw;
+                }
+                Key::Enter | Key::NumpadEnter => {
+                    if let Some(row) = rows.get(self.selected_idx) {
+                        let target = row.target();
+                        self.close_switcher();
+                        return SidebarCommand::SelectTarget(target);
+                    }
+                    let new_name = self.filter.trim().to_string();
+                    self.close_switcher();
+                    if !new_name.is_empty() {
+                        return SidebarCommand::CreateSession(new_name);
+                    }
+                    return SidebarCommand::CloseSwitcher;
+                }
+                Key::Backspace => {
+                    self.filter.pop();
+                    self.selected_idx = 0;
+                    return SidebarCommand::Redraw;
+                }
+                _ => {
+                    if !mods.ctrl
+                        && !mods.alt
+                        && !mods.logo
+                        && let Some(s) = utf8
+                    {
+                        for ch in s.chars() {
+                            if !ch.is_control() && self.filter.chars().count() < 40 {
+                                self.filter.push(ch);
+                            }
+                        }
+                        self.selected_idx = 0;
+                        return SidebarCommand::Redraw;
+                    }
+                    return SidebarCommand::None;
+                }
+            }
+        }
+
+        // Docked Sidebar keyboard navigation mode.
+        if self.filtering {
+            match key {
+                Key::Escape => {
+                    self.filtering = false;
+                    self.filter.clear();
+                    self.selected_idx = 0;
+                    return SidebarCommand::Redraw;
+                }
+                Key::Enter | Key::NumpadEnter => {
+                    self.filtering = false;
+                    return SidebarCommand::Redraw;
+                }
+                Key::Backspace => {
+                    self.filter.pop();
+                    self.selected_idx = 0;
+                    return SidebarCommand::Redraw;
+                }
+                _ => {
+                    if !mods.ctrl
+                        && !mods.alt
+                        && !mods.logo
+                        && let Some(s) = utf8
+                    {
+                        for ch in s.chars() {
+                            if !ch.is_control() && self.filter.chars().count() < 32 {
+                                self.filter.push(ch);
+                            }
+                        }
+                        self.selected_idx = 0;
+                        return SidebarCommand::Redraw;
+                    }
+                    return SidebarCommand::None;
+                }
+            }
+        }
+
+        match key {
+            Key::Escape | Key::KeyQ | Key::KeyH | Key::ArrowLeft => {
+                self.focused = false;
+                SidebarCommand::Unfocus
+            }
+            Key::KeyB if !mods.ctrl && !mods.alt => {
+                self.focused = false;
+                SidebarCommand::ToggleDock
+            }
+            Key::KeyJ | Key::ArrowDown => {
+                if len > 0 {
+                    self.selected_idx = (self.selected_idx + 1) % len;
+                }
+                SidebarCommand::Redraw
+            }
+            Key::KeyK | Key::ArrowUp => {
+                if len > 0 {
+                    self.selected_idx = (self.selected_idx + len - 1) % len;
+                }
+                SidebarCommand::Redraw
+            }
+            Key::Tab => {
+                // Jump to next tab with a non-idle agent status (Waiting/Error/Done/Working).
+                if len > 0 {
+                    for offset in 1..=len {
+                        let idx = (self.selected_idx + offset) % len;
+                        if matches!(
+                            rows[idx],
+                            SidebarRow::Tab {
+                                agent: Some(ref st),
+                                ..
+                            } if st.state != WireAgentState::Idle
+                        ) {
+                            self.selected_idx = idx;
+                            break;
+                        }
+                    }
+                }
+                SidebarCommand::Redraw
+            }
+            Key::Slash => {
+                self.filtering = true;
+                self.filter.clear();
+                self.selected_idx = 0;
+                SidebarCommand::Redraw
+            }
+            Key::Enter | Key::NumpadEnter | Key::Space | Key::KeyL | Key::ArrowRight => {
+                if let Some(row) = rows.get(self.selected_idx) {
+                    let target = row.target();
+                    self.focused = false;
+                    SidebarCommand::SelectTarget(target)
+                } else {
+                    self.focused = false;
+                    SidebarCommand::Unfocus
+                }
+            }
+            Key::KeyN => {
+                let sess = rows
+                    .get(self.selected_idx)
+                    .map(|r| r.session_name().to_string())
+                    .unwrap_or_else(|| current_session.to_string());
+                SidebarCommand::NewTab { session: sess }
+            }
+            Key::KeyX => {
+                if let Some(SidebarRow::Tab {
+                    session_name,
+                    tab_id,
+                    ..
+                }) = rows.get(self.selected_idx)
+                {
+                    SidebarCommand::CloseTab {
+                        session: session_name.clone(),
+                        tab: *tab_id,
+                    }
+                } else {
+                    SidebarCommand::None
+                }
+            }
+            _ => SidebarCommand::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_proto::{PaneId, PaneOverview, SessionId, TabOverview};
+
+    fn sample_overview() -> Vec<SessionOverview> {
+        vec![
+            SessionOverview {
+                id: SessionId(1),
+                name: "iskra".to_string(),
+                active_tab: TabId(1),
+                focused_pane: PaneId(1),
+                cols: 120,
+                rows: 40,
+                attached_clients: 1,
+                tabs: vec![
+                    TabOverview {
+                        id: TabId(1),
+                        index: 1,
+                        name: "main".to_string(),
+                        active: true,
+                        zoomed: false,
+                        active_pane: PaneId(1),
+                        agent: None,
+                        panes: vec![PaneOverview {
+                            id: PaneId(1),
+                            title: "nvim".to_string(),
+                            cwd: Some("/work/iskra".to_string()),
+                            process: Some("nvim".to_string()),
+                            focused: true,
+                            floating: false,
+                            agent: None,
+                        }],
+                    },
+                    TabOverview {
+                        id: TabId(2),
+                        index: 2,
+                        name: "auth-wt".to_string(),
+                        active: false,
+                        zoomed: false,
+                        active_pane: PaneId(2),
+                        agent: Some(WireAgentStatus {
+                            state: WireAgentState::Waiting,
+                            message: "approve edit".to_string(),
+                            updated_at_ms: 100,
+                        }),
+                        panes: vec![PaneOverview {
+                            id: PaneId(2),
+                            title: "claude".to_string(),
+                            cwd: Some("/work/iskra__worktrees/auth-wt".to_string()),
+                            process: Some("claude".to_string()),
+                            focused: false,
+                            floating: false,
+                            agent: Some(WireAgentStatus {
+                                state: WireAgentState::Waiting,
+                                message: "approve edit".to_string(),
+                                updated_at_ms: 100,
+                            }),
+                        }],
+                    },
+                ],
+                floating: None,
+            },
+            SessionOverview {
+                id: SessionId(2),
+                name: "backend".to_string(),
+                active_tab: TabId(3),
+                focused_pane: PaneId(3),
+                cols: 120,
+                rows: 40,
+                attached_clients: 0,
+                tabs: vec![TabOverview {
+                    id: TabId(3),
+                    index: 1,
+                    name: "api".to_string(),
+                    active: true,
+                    zoomed: false,
+                    active_pane: PaneId(3),
+                    agent: Some(WireAgentStatus {
+                        state: WireAgentState::Done,
+                        message: "tests green".to_string(),
+                        updated_at_ms: 200,
+                    }),
+                    panes: vec![PaneOverview {
+                        id: PaneId(3),
+                        title: "codex".to_string(),
+                        cwd: Some("/work/backend".to_string()),
+                        process: Some("codex".to_string()),
+                        focused: true,
+                        floating: false,
+                        agent: Some(WireAgentStatus {
+                            state: WireAgentState::Done,
+                            message: "tests green".to_string(),
+                            updated_at_ms: 200,
+                        }),
+                    }],
+                }],
+                floating: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn filters_rows_and_jumps_between_agent_tabs() {
+        let mut sb = SidebarState::new(true, 28);
+        sb.set_overview(sample_overview(), "iskra");
+        sb.focus_dock("iskra");
+        assert_eq!(sb.visible_rows("iskra").len(), 5);
+        assert_eq!(sb.agent_summary_counts(), (0, 1, 1, 0));
+
+        // Tab jumps to `auth-wt` (Waiting).
+        let mods = Modifiers::default();
+        assert_eq!(
+            sb.handle_key(Key::Tab, None, &mods, "iskra"),
+            SidebarCommand::Redraw
+        );
+        assert_eq!(
+            sb.visible_rows("iskra")[sb.selected_idx].target(),
+            SidebarTarget::Tab {
+                session_name: "iskra".to_string(),
+                tab_id: TabId(2),
+                tab_index: 2,
+            }
+        );
+
+        // Switcher filter matches by agent state/message and creates session on unmatched Enter.
+        sb.open_switcher("iskra");
+        sb.handle_key(Key::KeyA, Some("brand-new"), &mods, "iskra");
+        assert!(sb.visible_rows("iskra").is_empty());
+        assert_eq!(
+            sb.handle_key(Key::Enter, None, &mods, "iskra"),
+            SidebarCommand::CreateSession("brand-new".to_string())
+        );
+    }
+}

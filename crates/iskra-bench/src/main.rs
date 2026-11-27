@@ -641,7 +641,15 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
              done; printf 'BENCH_%s_%s\\n' DONE {run}\n"
         );
         let t0 = Instant::now();
-        write_frame_blocking(&mut stream, &ClientMsg::SendText { pane, text: cmd }).expect("send");
+        write_frame_blocking(
+            &mut stream,
+            &ClientMsg::SendText {
+                pane,
+                text: cmd,
+                refuse_if_waiting: false,
+            },
+        )
+        .expect("send");
         let mut frame_buf = Frame::blank(
             COLS,
             ROWS,
@@ -773,6 +781,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
         &ClientMsg::SendText {
             pane,
             text: "stty -icanon echo; printf 'K2F_%s\\n' READY; cat >/dev/null\n".to_string(),
+            refuse_if_waiting: false,
         },
     )
     .expect("setup echo");

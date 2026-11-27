@@ -39,6 +39,11 @@ pub enum LocalAction {
     StartFlash,
     StartSearch,
     StartHints,
+    ToggleSidebar,
+    FocusSidebar,
+    SessionSwitcher,
+    CloseTab,
+    SwapPane(Direction),
 }
 
 fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
@@ -76,6 +81,11 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::StartFlash => Some(LocalAction::StartFlash),
         ConfigAction::StartSearch => Some(LocalAction::StartSearch),
         ConfigAction::StartHints => Some(LocalAction::StartHints),
+        ConfigAction::ToggleSidebar => Some(LocalAction::ToggleSidebar),
+        ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
+        ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
+        ConfigAction::CloseTab => Some(LocalAction::CloseTab),
+        ConfigAction::SwapPane(dir) => Some(LocalAction::SwapPane(dir)),
     }
 }
 
@@ -436,6 +446,10 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "s" => return Some(LocalAction::StartFlash),
             "/" => return Some(LocalAction::StartSearch),
             "u" => return Some(LocalAction::StartHints),
+            "b" => return Some(LocalAction::ToggleSidebar),
+            "B" => return Some(LocalAction::FocusSidebar),
+            "w" => return Some(LocalAction::SessionSwitcher),
+            "&" => return Some(LocalAction::CloseTab),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
             "h" => return Some(LocalAction::FocusDir(Direction::Left)),
@@ -529,6 +543,10 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::KeyS, false) => Some(LocalAction::StartFlash),
         (Key::Slash, false) => Some(LocalAction::StartSearch),
         (Key::KeyU, false) => Some(LocalAction::StartHints),
+        (Key::KeyB, false) => Some(LocalAction::ToggleSidebar),
+        (Key::KeyB, true) => Some(LocalAction::FocusSidebar),
+        (Key::KeyW, false) => Some(LocalAction::SessionSwitcher),
+        (Key::Digit7, true) => Some(LocalAction::CloseTab),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
         (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
         (Key::KeyJ, false) => Some(LocalAction::FocusDir(Direction::Down)),
@@ -678,6 +696,8 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
             Key::Space => return Some(LocalAction::StartFlash),
             Key::KeyF => return Some(LocalAction::StartSearch),
             Key::KeyH => return Some(LocalAction::StartHints),
+            Key::KeyB => return Some(LocalAction::ToggleSidebar),
+            Key::KeyS => return Some(LocalAction::SessionSwitcher),
             Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
             Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
             _ => {}

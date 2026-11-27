@@ -1,15 +1,15 @@
 //! Conversions between `iskra-vt` types and `iskra-proto` wire types.
 
 use iskra_proto::{
-    PaneId, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
-    WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
+    PaneId, WireAgentState, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle,
+    WireFrameUpdate, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
     WireProgressState, WireRgb, WireScrollbar, WireSearchMatch, WireSelectionMode, WireTheme,
     WireUnderline, pack_cell_flags,
 };
 use iskra_vt::{
-    Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, ExtractMode, Key, KeyAction, KeyInput,
-    Mods, MouseAction, MouseButton, MouseInput, ProgressState, Rgb, Scrollbar, SearchMatch, Theme,
-    UnderlineStyle,
+    AgentState, Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, ExtractMode, Key, KeyAction,
+    KeyInput, Mods, MouseAction, MouseButton, MouseInput, ProgressState, Rgb, Scrollbar,
+    SearchMatch, Theme, UnderlineStyle,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -121,6 +121,16 @@ pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
         ProgressState::Error => WireProgressState::Error,
         ProgressState::Indeterminate => WireProgressState::Indeterminate,
         ProgressState::Pause => WireProgressState::Pause,
+    }
+}
+
+pub fn agent_state_to_wire(s: AgentState) -> WireAgentState {
+    match s {
+        AgentState::Idle => WireAgentState::Idle,
+        AgentState::Working => WireAgentState::Working,
+        AgentState::Waiting => WireAgentState::Waiting,
+        AgentState::Done => WireAgentState::Done,
+        AgentState::Error => WireAgentState::Error,
     }
 }
 

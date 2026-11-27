@@ -72,6 +72,16 @@ pub struct ChromeColors {
     pub copy_cursor_fg: [f32; 4],
     pub scrollbar_track: [f32; 4],
     pub scrollbar_thumb: [f32; 4],
+    pub sidebar_bg: [f32; 4],
+    pub sidebar_border: [f32; 4],
+    pub sidebar_header_fg: [f32; 4],
+    pub sidebar_item_active_bg: [f32; 4],
+    pub sidebar_item_selected_bg: [f32; 4],
+    pub status_working: [f32; 4],
+    pub status_waiting: [f32; 4],
+    pub status_done: [f32; 4],
+    pub status_error: [f32; 4],
+    pub status_idle: [f32; 4],
 }
 
 pub const BUILTIN_THEME_NAMES: &[&str] = &[
@@ -498,6 +508,15 @@ impl ThemePalette {
         let copy_cursor_fg_rgb = contrast_fg(copy_cursor_bg_rgb, dark_text, white);
         let scrollbar_track_rgb = mix(bg, fg, 0.10);
         let scrollbar_thumb_rgb = mix(fg, accent, 0.45);
+        let sidebar_bg_rgb = if is_light {
+            mix(bg, fg, 0.06)
+        } else {
+            mix(bg, black, 0.28)
+        };
+        let sidebar_item_active_rgb =
+            mix(sidebar_bg_rgb, accent, if is_light { 0.22 } else { 0.26 });
+        let sidebar_item_selected_rgb =
+            mix(sidebar_bg_rgb, leader, if is_light { 0.28 } else { 0.24 });
 
         ChromeColors {
             tab_bar_bg: to_rgba(tab_bar_bg_rgb, 1.0),
@@ -552,6 +571,16 @@ impl ThemePalette {
             copy_cursor_fg: to_rgba(copy_cursor_fg_rgb, 1.0),
             scrollbar_track: to_rgba(scrollbar_track_rgb, 0.35),
             scrollbar_thumb: to_rgba(scrollbar_thumb_rgb, 0.75),
+            sidebar_bg: to_rgba(sidebar_bg_rgb, 1.0),
+            sidebar_border: to_rgba(tab_bar_border_rgb, 1.0),
+            sidebar_header_fg: to_rgba(accent, 1.0),
+            sidebar_item_active_bg: to_rgba(sidebar_item_active_rgb, 1.0),
+            sidebar_item_selected_bg: to_rgba(sidebar_item_selected_rgb, 1.0),
+            status_working: to_rgba(cyan, 1.0),
+            status_waiting: to_rgba(leader, 1.0),
+            status_done: to_rgba(green, 1.0),
+            status_error: to_rgba(red, 1.0),
+            status_idle: to_rgba(tab_inactive_fg_rgb, 0.65),
         }
     }
 }

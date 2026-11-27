@@ -8,6 +8,7 @@ pub mod flash;
 pub mod keys;
 pub mod renderer;
 pub mod selection;
+pub mod sidebar;
 pub mod text;
 pub mod watch;
 

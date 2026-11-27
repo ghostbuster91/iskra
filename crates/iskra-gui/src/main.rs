@@ -14,8 +14,9 @@ use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, to_wire_key_event,
     translate_mods,
 };
-use iskra_gui::renderer::{GpuRenderer, SceneChrome, TabHitbox, tab_bar_height};
+use iskra_gui::renderer::{GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, tab_bar_height};
 use iskra_gui::selection::{Selection, SelectionMode};
+use iskra_gui::sidebar::{SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget};
 use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
@@ -102,6 +103,9 @@ struct App {
     pane_mouse_tracking: HashMap<PaneId, bool>,
     fallback_frame: Frame,
     tab_hitboxes: Vec<TabHitbox>,
+    sidebar_hitboxes: Vec<SidebarHitbox>,
+    sidebar: SidebarState,
+    overview_subscribed: bool,
     kitty_flags: u8,
     last_title: String,
 
@@ -201,9 +205,12 @@ impl App {
                 }
                 let pad_changed =
                     (new_cfg.window.padding - self.config.window.padding).abs() >= 0.01;
+                let sidebar_width_changed =
+                    new_cfg.sidebar.width_cols != self.config.sidebar.width_cols;
                 let theme_changed = new_cfg.theme != self.config.theme;
 
                 self.config = new_cfg;
+                self.sidebar.width_cols = self.config.sidebar.width_cols;
                 self.chrome_colors = self.config.chrome_colors();
                 self.keys.set_config(self.config.keys.clone());
 
@@ -227,7 +234,7 @@ impl App {
                     self.config.font.line_height,
                     self.scale_factor as f32,
                 );
-                if font_changed || pad_changed {
+                if font_changed || pad_changed || (self.sidebar.open && sidebar_width_changed) {
                     self.selection = None;
                     self.selecting = false;
                     self.send_resize();
@@ -267,12 +274,93 @@ impl App {
         (self.config.window.padding * self.scale_factor.max(1) as f32).round()
     }
 
+    fn sidebar_width_px(&self) -> f32 {
+        let (pw, _) = self.physical_size();
+        self.sidebar.width_px(self.text.metrics().width, pw as f32)
+    }
+
+    fn content_origin_x(&self) -> f32 {
+        self.sidebar_width_px() + self.padding_px()
+    }
+
+    fn sync_overview_subscription(&mut self) {
+        let wanted = self.sidebar.needs_subscription();
+        if wanted != self.overview_subscribed {
+            self.overview_subscribed = wanted;
+            let _ = self
+                .client
+                .send(&ClientMsg::SubscribeOverview { enabled: wanted });
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar.open = !self.sidebar.open;
+        if !self.sidebar.open {
+            self.sidebar.focused = false;
+            self.sidebar.filtering = false;
+            self.sidebar.filter.clear();
+        }
+        self.sync_overview_subscription();
+        self.selection = None;
+        self.selecting = false;
+        self.send_resize();
+        self.request_redraw();
+    }
+
+    fn execute_sidebar_target(&mut self, target: SidebarTarget) {
+        self.selection = None;
+        self.selecting = false;
+        self.copy_mode = None;
+        let (cols, rows, cw, ch) = self.grid_dimensions();
+        match target {
+            SidebarTarget::Session { name } => {
+                if name != self.session_name {
+                    let _ = self.client.send(&ClientMsg::SwitchSession {
+                        session: name,
+                        create_if_missing: false,
+                        cols,
+                        rows,
+                        cell_width_px: cw,
+                        cell_height_px: ch,
+                    });
+                }
+            }
+            SidebarTarget::Tab {
+                session_name,
+                tab_id,
+                ..
+            } => {
+                if session_name != self.session_name {
+                    let _ = self.client.send(&ClientMsg::SwitchSession {
+                        session: session_name.clone(),
+                        create_if_missing: false,
+                        cols,
+                        rows,
+                        cell_width_px: cw,
+                        cell_height_px: ch,
+                    });
+                    let _ = self.client.send(&ClientMsg::SelectTabById {
+                        session: Some(session_name),
+                        tab: tab_id,
+                    });
+                } else {
+                    let _ = self.client.send(&ClientMsg::SelectTabById {
+                        session: None,
+                        tab: tab_id,
+                    });
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
     fn grid_dimensions(&self) -> (u16, u16, u32, u32) {
         let (pw, ph) = self.physical_size();
         let pad = self.padding_px();
         let m = self.text.metrics();
         let bar_h = tab_bar_height(m.height);
-        let avail_w = (pw as f32 - pad * 2.0).max(m.width);
+        let sidebar_w = self.sidebar.width_px(m.width, pw as f32);
+        let avail_w = (pw as f32 - sidebar_w - pad * 2.0).max(m.width);
         let avail_h = (ph as f32 - bar_h - pad * 2.0).max(m.height);
         let cols = (avail_w / m.width).floor().max(1.0) as u16;
         let rows = (avail_h / m.height).floor().max(1.0) as u16;
@@ -340,6 +428,7 @@ impl App {
             chrome_colors: &self.chrome_colors,
             selection: self.selection,
             copy_mode: self.copy_mode.as_ref(),
+            sidebar: &self.sidebar,
             pane_scrollbars: &self.pane_scrollbars,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             attention_tabs: &self.attention_tabs,
@@ -348,13 +437,15 @@ impl App {
             toast: active_toast,
         };
         if let Some(renderer) = self.renderer.as_mut() {
-            self.tab_hitboxes = renderer.render_scene(
+            let SceneHitboxes { tabs, sidebar } = renderer.render_scene(
                 self.layout.as_ref(),
                 &self.frames,
                 &self.fallback_frame,
                 &mut self.text,
                 &chrome,
             );
+            self.tab_hitboxes = tabs;
+            self.sidebar_hitboxes = sidebar;
         }
 
         if let Some(seq) = self.pending_frame_ack.take() {
@@ -395,11 +486,12 @@ impl App {
 
     fn pane_origin_and_size(&self, pane: PaneId) -> Option<(f32, f32, u16, u16)> {
         let layout = self.layout.as_ref()?;
+        let content_x = self.content_origin_x();
         let pad = self.padding_px();
         let m = self.text.metrics();
         let p = layout.panes.iter().find(|p| p.pane == pane)?;
         Some((
-            pad + p.rect.x as f32 * m.width,
+            content_x + p.rect.x as f32 * m.width,
             pad + p.rect.y as f32 * m.height,
             p.rect.cols,
             p.rect.rows,
@@ -408,11 +500,12 @@ impl App {
 
     fn pane_hit_at_physical(&self, px: f32, py: f32) -> Option<(PaneId, f32, f32, u16, u16)> {
         let layout = self.layout.as_ref()?;
+        let content_x = self.content_origin_x();
         let pad = self.padding_px();
         let m = self.text.metrics();
         // Check floating popup first, then tiled panes.
         for p in layout.panes.iter().rev() {
-            let x0 = pad + p.rect.x as f32 * m.width;
+            let x0 = content_x + p.rect.x as f32 * m.width;
             let y0 = pad + p.rect.y as f32 * m.height;
             let x1 = x0 + p.rect.cols as f32 * m.width;
             let y1 = y0 + p.rect.rows as f32 * m.height;
@@ -493,7 +586,13 @@ impl App {
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }
             | ServerMsg::FocusMoved { .. }
-            | ServerMsg::CapturedText { .. } => {}
+            | ServerMsg::CapturedText { .. }
+            | ServerMsg::WaitResult { .. }
+            | ServerMsg::SendRefused { .. } => {}
+            ServerMsg::OverviewUpdate(overview) => {
+                self.sidebar.set_overview(overview, &self.session_name);
+                self.request_redraw();
+            }
             ServerMsg::Attached {
                 session_name, pane, ..
             } => {
@@ -501,6 +600,7 @@ impl App {
                 self.focused_pane = Some(pane);
                 self.window
                     .set_title(format!("iskra [{}]", self.session_name));
+                self.sync_overview_subscription();
                 if self.configured {
                     self.send_resize();
                 }
@@ -897,9 +997,77 @@ impl App {
         self.execute_copy_command(pane, cmd);
     }
 
+    fn handle_sidebar_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+        if action == WireKeyAction::Release {
+            return;
+        }
+        let key = evdev_to_ghostty_key(event.raw_code);
+        let cmd = self.sidebar.handle_key(
+            key,
+            event.utf8.as_deref(),
+            &self.modifiers,
+            &self.session_name,
+        );
+        match cmd {
+            SidebarCommand::None => {}
+            SidebarCommand::Redraw => self.request_redraw(),
+            SidebarCommand::Unfocus => {
+                self.keys.swallow_release(event.raw_code);
+                self.request_redraw();
+            }
+            SidebarCommand::CloseSwitcher => {
+                self.keys.swallow_release(event.raw_code);
+                self.sync_overview_subscription();
+                self.request_redraw();
+            }
+            SidebarCommand::ToggleDock => {
+                self.keys.swallow_release(event.raw_code);
+                self.toggle_sidebar();
+            }
+            SidebarCommand::SelectTarget(target) => {
+                self.keys.swallow_release(event.raw_code);
+                self.sync_overview_subscription();
+                self.execute_sidebar_target(target);
+            }
+            SidebarCommand::CreateSession(name) => {
+                self.keys.swallow_release(event.raw_code);
+                self.sync_overview_subscription();
+                let (cols, rows, cw, ch) = self.grid_dimensions();
+                let _ = self.client.send(&ClientMsg::SwitchSession {
+                    session: name,
+                    create_if_missing: true,
+                    cols,
+                    rows,
+                    cell_width_px: cw,
+                    cell_height_px: ch,
+                });
+                self.request_redraw();
+            }
+            SidebarCommand::NewTab { session } => {
+                let _ = self.client.send(&ClientMsg::NewTab {
+                    session: Some(session),
+                    name: None,
+                    cwd: None,
+                    command: None,
+                    focus: true,
+                });
+            }
+            SidebarCommand::CloseTab { session, tab } => {
+                let _ = self.client.send(&ClientMsg::CloseTab {
+                    session: Some(session),
+                    tab: Some(tab),
+                });
+            }
+        }
+    }
+
     fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
         if self.rename_tab.is_some() {
             self.handle_rename_key(&event, action);
+            return;
+        }
+        if self.sidebar.captures_keys() {
+            self.handle_sidebar_key(&event, action);
             return;
         }
         if self.copy_mode.is_some() {
@@ -1116,6 +1284,37 @@ impl App {
                                 self.request_redraw();
                             }
                         }
+                    }
+                    LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
+                        self.toggle_sidebar();
+                    }
+                    LocalAction::FocusSidebar if action == WireKeyAction::Press => {
+                        let was_open = self.sidebar.open;
+                        self.sidebar.focus_dock(&self.session_name);
+                        self.sync_overview_subscription();
+                        if !was_open {
+                            self.send_resize();
+                        }
+                        self.request_redraw();
+                    }
+                    LocalAction::SessionSwitcher if action == WireKeyAction::Press => {
+                        self.sidebar.open_switcher(&self.session_name);
+                        self.sync_overview_subscription();
+                        let _ = self.client.send(&ClientMsg::GetOverview);
+                        self.request_redraw();
+                    }
+                    LocalAction::CloseTab if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::CloseTab {
+                            session: None,
+                            tab: None,
+                        });
+                    }
+                    LocalAction::SwapPane(dir) if action == WireKeyAction::Press => {
+                        let _ = self.client.send(&ClientMsg::SwapPane {
+                            session: None,
+                            pane: self.focused_pane,
+                            dir,
+                        });
                     }
                     _ => {}
                 }
@@ -1529,12 +1728,30 @@ impl PointerHandler for App {
                         self.selection = None;
                         self.selecting = false;
                         self.copy_mode = None;
+                        self.sidebar.focused = false;
                         let _ = self.client.send(&ClientMsg::SelectTab {
                             session: None,
                             index: hit.index,
                             create_if_missing: false,
                         });
                         continue;
+                    }
+
+                    // Check collapsible Agent Sidebar rows on left click.
+                    if button == BTN_LEFT
+                        && let Some(target) = self
+                            .sidebar_hitboxes
+                            .iter()
+                            .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                            .map(|h| h.target.clone())
+                    {
+                        self.sidebar.focused = false;
+                        self.execute_sidebar_target(target);
+                        continue;
+                    }
+                    if self.sidebar.focused {
+                        self.sidebar.focused = false;
+                        self.request_redraw();
                     }
 
                     let Some((pane, lx, ly, row, col)) = self.pane_hit_at_physical(px, py) else {
@@ -2206,6 +2423,7 @@ fn main() -> std::process::ExitCode {
             config.theme.background.b,
         ),
     );
+    let sidebar = SidebarState::new(config.sidebar.enabled, config.sidebar.width_cols);
     let keys = KeyDispatcher::with_config(config.keys.clone());
 
     let debug_keys = std::env::var("ISKRA_DEBUG_KEYS")
@@ -2249,6 +2467,9 @@ fn main() -> std::process::ExitCode {
         pane_mouse_tracking: HashMap::new(),
         fallback_frame,
         tab_hitboxes: Vec::new(),
+        sidebar_hitboxes: Vec::new(),
+        sidebar,
+        overview_subscribed: false,
         kitty_flags: 0,
         last_title: String::new(),
         selection: None,

@@ -1,0 +1,121 @@
+# iskra — Agent Sidebar, Worktrees (`iskra wt`), and Neovim Workflows
+
+`iskra` treats **agent orchestration** and **multi-workspace navigation** as first-class primitives inside `iskra-server` and `iskra-gui`, while keeping git worktree automation lightweight and strictly inside `iskra-cli` (zero external `workmux`/`tmux` dependency, zero git I/O on the daemon's render/PTY loop).
+
+---
+
+## 1. Native Agent Status (`iskra set-status` & `OSC 7501`)
+
+Every pane tracked by `iskra-server` has an optional live agent status (`working`, `waiting`, `done`, `error`, `idle`) plus a short message and timestamp.
+
+Two zero-polling ways to report status:
+
+1. **CLI RPC (recommended for agent hooks):**
+   ```bash
+   iskra set-status working --message "running cargo test"
+   iskra set-status waiting --message "approve edit?"
+   iskra set-status done    --message "all tests pass"
+   iskra set-status idle
+   ```
+   (`--pane` defaults to `$ISKRA_PANE` automatically inside any `iskra` pane.)
+
+2. **In-band `OSC 7501` escape sequence (works over SSH / nested shells too):**
+   ```bash
+   printf '\033]7501;working;building release\007'
+   printf '\033]7501;done;tests green\033\\'
+   ```
+
+A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/hooks/agent-status.sh). Example Claude Code hook snippet (`~/.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/hooks/agent-status.sh working" }] }],
+    "Notification":     [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/hooks/agent-status.sh waiting \"needs input\"" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/hooks/agent-status.sh done" }] }]
+  }
+}
+```
+
+---
+
+## 2. Collapsible GPU Agent Sidebar & Live Session Switcher
+
+- **Toggle Sidebar:** `Ctrl+b b` or `Ctrl+Shift+B` (cleanly resizes the tiled viewport so panes never overlap; configurable via `[sidebar]` in `~/.config/iskra/config.toml`).
+- **Focus Sidebar (`Ctrl+b B`):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` to close tab, `Esc`/`h` to return to the terminal.
+- **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
+- **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◆` waiting, `✓` done, `!` error) and matching accent underlines.
+
+---
+
+## 3. Event-Driven Coordinator CLI (`status`, `wait`, `send`, `capture`)
+
+```bash
+# Inspect all sessions/tabs/panes with live process, CWD, and agent status
+iskra status
+iskra status --json
+
+# Zero-polling event-driven wait (exits 0 on match, 124 on timeout, 7 if pane exits)
+iskra wait feat-auth api-tests --any --timeout 1800
+iskra wait feat-auth --status working --timeout 60
+
+# Safe send (refuses panes in `waiting` state with exit 3 unless --force)
+iskra send feat-auth "run cargo test" --enter --wait --timeout 600
+iskra send-keys feat-auth C-c
+
+# Capture visible viewport or trailing N lines of full scrollback
+iskra capture feat-auth -n 80
+```
+
+Targets accept numeric pane IDs (`42` or `%42`), `tab_name`, or `session:tab_name`.
+
+---
+
+## 4. Declarative Layouts & Lightweight Native Git Worktrees (`iskra wt`)
+
+Define reusable multi-pane layouts and worktree defaults in `~/.config/iskra/config.toml` or a project-local `.iskra.toml`:
+
+```toml
+[worktree]
+dir_suffix = "__worktrees"
+default_agent = "claude"
+default_layout = "dev"
+merge_strategy = "rebase"
+copy_files = [".env"]
+symlink_files = ["node_modules"]
+post_create = ["direnv allow"]
+
+[layouts.dev]
+panes = [
+  { command = "nvim", focus = true },
+  { split = "horizontal", ratio = 0.55, command = "<agent>" },
+  { split = "vertical", ratio = 0.65 },
+]
+```
+
+Then manage isolated git worktrees paired with `iskra` tabs:
+
+```bash
+# Create worktree + copy/symlink files + run post_create + open iskra layout tab
+iskra wt add feat/auth -b -p "Implement OAuth token refresh"
+iskra wt add feat/auth --headless --json   # create worktree only, emit JSON receipt
+
+# List worktrees enriched with live iskra tab & agent statuses
+iskra wt list
+iskra wt list --json
+
+# Open/focus, close tab, merge (rebase/squash/merge + cleanup), or remove
+iskra wt open feat-auth
+iskra wt close feat-auth
+iskra wt merge feat-auth --rebase
+iskra wt remove feat-auth --force
+iskra wt path feat-auth
+```
+
+---
+
+## 5. Neovim Integration (`smart-splits.nvim` & `claudecode.nvim`)
+
+Drop-in Lua shims are included under `contrib/nvim/`:
+- **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`).
+- **[contrib/nvim/claudecode-iskra.lua](../contrib/nvim/claudecode-iskra.lua):** `:IskraAgentSplit`, `:IskraAgentPopup`, `:IskraSendSelection`, and `:IskraStatus` commands wired directly to `iskra` CLI (`--json` layout lookup + `iskra send`).

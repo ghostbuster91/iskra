@@ -9,7 +9,59 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum WireAgentState {
+    #[default]
+    Idle,
+    Working,
+    Waiting,
+    Done,
+    Error,
+}
+
+impl WireAgentState {
+    /// Priority used when summarizing multiple panes inside a tab (`Waiting > Error > Working > Done > Idle`).
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Done => 1,
+            Self::Working => 2,
+            Self::Error => 3,
+            Self::Waiting => 4,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "idle" | "clear" | "none" | "reset" => Some(Self::Idle),
+            "working" | "busy" | "running" | "active" => Some(Self::Working),
+            "waiting" | "input" | "blocked" | "needs_input" | "prompt" => Some(Self::Waiting),
+            "done" | "finished" | "complete" | "completed" | "ok" => Some(Self::Done),
+            "error" | "err" | "failed" | "fail" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireAgentStatus {
+    pub state: WireAgentState,
+    pub message: String,
+    /// Unix timestamp in milliseconds when the status was last updated.
+    pub updated_at_ms: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -53,6 +105,9 @@ pub struct PanePlacement {
     pub focused: bool,
     pub floating: bool,
     pub title: String,
+    pub cwd: Option<String>,
+    pub process: Option<String>,
+    pub agent: Option<WireAgentStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +119,7 @@ pub struct TabInfo {
     pub zoomed: bool,
     pub pane_count: u16,
     pub active_pane: PaneId,
+    pub agent: Option<WireAgentStatus>,
 }
 
 /// Complete layout snapshot for the attached session's visible viewport.
@@ -79,6 +135,42 @@ pub struct LayoutSnapshot {
     pub zoomed: bool,
     /// Visible tiled panes on `active_tab`, followed by the floating popup pane if open.
     pub panes: Vec<PanePlacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneOverview {
+    pub id: PaneId,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub process: Option<String>,
+    pub focused: bool,
+    pub floating: bool,
+    pub agent: Option<WireAgentStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabOverview {
+    pub id: TabId,
+    pub index: usize,
+    pub name: String,
+    pub active: bool,
+    pub zoomed: bool,
+    pub active_pane: PaneId,
+    pub agent: Option<WireAgentStatus>,
+    pub panes: Vec<PaneOverview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOverview {
+    pub id: SessionId,
+    pub name: String,
+    pub active_tab: TabId,
+    pub focused_pane: PaneId,
+    pub cols: u16,
+    pub rows: u16,
+    pub attached_clients: u32,
+    pub tabs: Vec<TabOverview>,
+    pub floating: Option<PaneOverview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -490,12 +582,62 @@ pub enum ClientMsg {
     ClosePopup {
         session: Option<String>,
     },
+    /// Switch an attached client live to another session (creating it if `create_if_missing`).
+    SwitchSession {
+        session: String,
+        create_if_missing: bool,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    },
+    /// Query full overview of all sessions, tabs, panes, CWDs, processes, and agent statuses.
+    GetOverview,
+    /// Enable/disable live server pushes of `ServerMsg::OverviewUpdate` (used by sidebar / switcher).
+    SubscribeOverview {
+        enabled: bool,
+    },
+    /// Report or clear (`Idle`) the agent status of a pane.
+    SetAgentStatus {
+        pane: PaneId,
+        state: WireAgentState,
+        message: String,
+    },
+    /// Event-driven wait until target pane(s) reach one of `states` (or vanish).
+    WaitForStatus {
+        targets: Vec<PaneId>,
+        states: Vec<WireAgentState>,
+        any: bool,
+    },
+    CloseTab {
+        session: Option<String>,
+        tab: Option<TabId>,
+    },
+    SelectTabById {
+        session: Option<String>,
+        tab: TabId,
+    },
+    MoveTab {
+        session: Option<String>,
+        tab: TabId,
+        new_slot: usize,
+    },
+    SwapPane {
+        session: Option<String>,
+        pane: Option<PaneId>,
+        dir: Direction,
+    },
     SendText {
         pane: PaneId,
         text: String,
+        /// When `true`, refuse sending if the pane's agent status is `Waiting`.
+        refuse_if_waiting: bool,
     },
     CapturePane {
         pane: PaneId,
+        /// When `Some(n)`, return the last `n` lines from scrollback + active screen;
+        /// when `None`, return the current visible viewport.
+        lines: Option<usize>,
     },
     /// Apply a new terminal color theme live across all panes on the server.
     SetTheme {
@@ -517,6 +659,7 @@ pub enum ServerMsg {
         pane: PaneId,
     },
     LayoutUpdate(LayoutSnapshot),
+    OverviewUpdate(Vec<SessionOverview>),
     FrameUpdate(WireFrameUpdate),
     Sessions(Vec<SessionInfo>),
     PaneCreated {
@@ -531,6 +674,14 @@ pub enum ServerMsg {
     CapturedText {
         pane: PaneId,
         text: String,
+    },
+    WaitResult {
+        matched: Vec<(PaneId, WireAgentStatus)>,
+        gone: Vec<PaneId>,
+    },
+    SendRefused {
+        pane: PaneId,
+        reason: String,
     },
     /// OSC 52 / OSC 1337 clipboard write forwarded to attached GUI clients.
     ClipboardSet {

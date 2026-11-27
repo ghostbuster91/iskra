@@ -1,0 +1,132 @@
+-- Drop-in Neovim <-> `iskra` AI agent bridge (companion for `claudecode.nvim` / terminal agents).
+--
+-- Provides:
+--   * `:IskraAgentSplit`  — open or focus an agent split beside Neovim
+--   * `:IskraAgentPopup`  — open a floating `iskra` PTY popup running the configured agent
+--   * `:IskraSendSelection` — send current file path + visual selection (or line) to the agent pane
+--   * `:IskraStatus`      — show live `iskra status` across all sessions/worktrees
+--
+-- Usage:
+--   dofile("/path/to/iskra/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
+
+local M = {
+  agent = "claude",
+  split_ratio = 0.60,
+  agent_pane = nil,
+}
+
+local function in_iskra()
+  return vim.env.ISKRA_PANE ~= nil and vim.env.ISKRA_PANE ~= ""
+end
+
+local function iskra_exec(args)
+  local cmd = { "iskra" }
+  vim.list_extend(cmd, args)
+  local out = vim.fn.system(cmd)
+  return vim.v.shell_error == 0, vim.trim(out)
+end
+
+local function find_live_agent_pane()
+  local ok, raw = iskra_exec({ "layout", "--json" })
+  if not ok or raw == "" then
+    return nil
+  end
+  local dec_ok, layout = pcall(vim.json.decode, raw)
+  if not dec_ok or type(layout) ~= "table" or type(layout.panes) ~= "table" then
+    return nil
+  end
+  local my_pane = tonumber(vim.env.ISKRA_PANE)
+  if M.agent_pane then
+    for _, p in ipairs(layout.panes) do
+      if p.id == M.agent_pane then
+        return M.agent_pane
+      end
+    end
+    M.agent_pane = nil
+  end
+  for _, p in ipairs(layout.panes) do
+    if p.id ~= my_pane then
+      local proc = (p.process or ""):lower()
+      if proc:find(M.agent:lower(), 1, true) or p.agent ~= vim.NIL then
+        M.agent_pane = p.id
+        return p.id
+      end
+    end
+  end
+  return nil
+end
+
+function M.open_or_focus_split()
+  if not in_iskra() then
+    vim.notify("iskra: not running inside an iskra pane", vim.log.levels.WARN)
+    return
+  end
+  local existing = find_live_agent_pane()
+  if existing then
+    iskra_exec({ "focus", tostring(existing) })
+    return existing
+  end
+  local ok, out = iskra_exec({
+    "split", "-h", "--ratio", tostring(M.split_ratio), "--", M.agent,
+  })
+  if ok then
+    M.agent_pane = tonumber(out)
+    return M.agent_pane
+  end
+  vim.notify("iskra split failed: " .. out, vim.log.levels.ERROR)
+  return nil
+end
+
+function M.open_popup()
+  if not in_iskra() then
+    vim.notify("iskra: not running inside an iskra pane", vim.log.levels.WARN)
+    return
+  end
+  iskra_exec({ "popup", "--width", "85", "--height", "82", "--", M.agent })
+end
+
+function M.send_context(line1, line2)
+  if not in_iskra() then
+    vim.notify("iskra: not running inside an iskra pane", vim.log.levels.WARN)
+    return
+  end
+  local pane = find_live_agent_pane() or M.open_or_focus_split()
+  if not pane then
+    return
+  end
+  local rel = vim.fn.expand("%:.")
+  local lines = vim.api.nvim_buf_get_lines(0, line1 - 1, line2, false)
+  local snippet = table.concat(lines, "\n")
+  local payload = string.format("@%s:%d-%d\n```\n%s\n```\n", rel, line1, line2, snippet)
+  local ok, out = iskra_exec({ "send", tostring(pane), payload })
+  if not ok then
+    vim.notify("iskra send failed: " .. out, vim.log.levels.WARN)
+  else
+    vim.notify(string.format("Sent %s:%d-%d to iskra pane %d", rel, line1, line2, pane))
+  end
+end
+
+function M.setup(opts)
+  opts = opts or {}
+  if opts.agent then M.agent = opts.agent end
+  if opts.split_ratio then M.split_ratio = opts.split_ratio end
+
+  vim.api.nvim_create_user_command("IskraAgentSplit", function()
+    M.open_or_focus_split()
+  end, { desc = "Open or focus AI agent split pane in iskra" })
+
+  vim.api.nvim_create_user_command("IskraAgentPopup", function()
+    M.open_popup()
+  end, { desc = "Open floating AI agent popup in iskra" })
+
+  vim.api.nvim_create_user_command("IskraSendSelection", function(cmd)
+    M.send_context(cmd.line1, cmd.line2)
+  end, { range = true, desc = "Send file range to iskra agent pane" })
+
+  vim.api.nvim_create_user_command("IskraStatus", function()
+    local _, out = iskra_exec({ "status" })
+    vim.notify(out, vim.log.levels.INFO, { title = "iskra status" })
+  end, { desc = "Show iskra workspace and agent statuses" })
+end
+
+return M

@@ -19,6 +19,107 @@ pub const DEFAULT_PADDING_LOGICAL: f32 = 6.0;
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 680;
 pub const DEFAULT_SCROLLBACK_LINES: usize = 100_000;
+pub const DEFAULT_SIDEBAR_WIDTH_COLS: u16 = 28;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarConfig {
+    pub enabled: bool,
+    pub width_cols: u16,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            width_cols: DEFAULT_SIDEBAR_WIDTH_COLS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MergeStrategy {
+    Merge,
+    #[default]
+    Rebase,
+    Squash,
+}
+
+impl MergeStrategy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "merge" => Some(Self::Merge),
+            "rebase" => Some(Self::Rebase),
+            "squash" => Some(Self::Squash),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::Squash => "squash",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutPaneSpec {
+    /// Split axis relative to the target pane (`None` for the initial root pane).
+    pub split: Option<SplitAxis>,
+    /// Optional 0-based index of an earlier pane in the layout to split instead of the previous pane.
+    pub target: Option<usize>,
+    /// Fraction `[0.1..=0.9]` allocated to the existing pane (`0.5` = equal split).
+    pub ratio: f32,
+    /// Command string (`"<agent>"` resolves to the configured agent command).
+    pub command: Option<String>,
+    /// Focus this pane once the layout finishes spawning.
+    pub focus: bool,
+}
+
+impl Default for LayoutPaneSpec {
+    fn default() -> Self {
+        Self {
+            split: None,
+            target: None,
+            ratio: 0.5,
+            command: None,
+            focus: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LayoutSpec {
+    pub panes: Vec<LayoutPaneSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeConfig {
+    pub dir_suffix: String,
+    pub base_branch: Option<String>,
+    pub default_agent: String,
+    pub default_layout: Option<String>,
+    pub merge_strategy: MergeStrategy,
+    pub copy_files: Vec<String>,
+    pub symlink_files: Vec<String>,
+    pub post_create: Vec<String>,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            dir_suffix: "__worktrees".to_string(),
+            base_branch: None,
+            default_agent: "claude".to_string(),
+            default_layout: None,
+            merge_strategy: MergeStrategy::Rebase,
+            copy_files: Vec::new(),
+            symlink_files: Vec::new(),
+            post_create: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontConfig {
@@ -155,6 +256,11 @@ pub enum ConfigAction {
     StartFlash,
     StartSearch,
     StartHints,
+    ToggleSidebar,
+    FocusSidebar,
+    SessionSwitcher,
+    CloseTab,
+    SwapPane(Direction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +299,9 @@ pub struct Config {
     pub theme: ThemePalette,
     pub chrome_overrides: ChromeOverrides,
     pub keys: KeysConfig,
+    pub sidebar: SidebarConfig,
+    pub worktree: WorktreeConfig,
+    pub layouts: BTreeMap<String, LayoutSpec>,
 }
 
 impl Default for Config {
@@ -204,6 +313,9 @@ impl Default for Config {
             theme: ThemePalette::kanagawa(),
             chrome_overrides: ChromeOverrides::default(),
             keys: KeysConfig::default(),
+            sidebar: SidebarConfig::default(),
+            worktree: WorktreeConfig::default(),
+            layouts: BTreeMap::new(),
         }
     }
 }
@@ -270,6 +382,27 @@ impl Config {
                     };
                     parse_keys_section(tbl, &mut cfg.keys, &mut warnings);
                 }
+                "sidebar" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`sidebar` must be a table".to_string());
+                        continue;
+                    };
+                    parse_sidebar_section(tbl, &mut cfg.sidebar, &mut warnings);
+                }
+                "worktree" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`worktree` must be a table".to_string());
+                        continue;
+                    };
+                    parse_worktree_section(tbl, &mut cfg.worktree, &mut warnings);
+                }
+                "layouts" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`layouts` must be a table".to_string());
+                        continue;
+                    };
+                    parse_layouts_section(tbl, &mut cfg.layouts, &mut warnings);
+                }
                 other => {
                     warnings.push(format!("unknown top-level config section `{other}`"));
                 }
@@ -286,6 +419,32 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), Vec::new())),
             Err(e) => Err(format!("failed to read {}: {e}", path.display())),
         }
+    }
+
+    /// Merge a project-local `.iskra.toml` (`[worktree]` and `[layouts.*]`) onto this global config.
+    pub fn apply_project_override(&mut self, path: &Path) -> Result<Vec<String>, String> {
+        let contents = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        };
+        let root = toml::parse(&contents).map_err(|e| format!("TOML syntax error: {e}"))?;
+        let mut warnings = Vec::new();
+        if let Some(val) = root.get("worktree") {
+            if let Some(tbl) = val.as_table() {
+                parse_worktree_section(tbl, &mut self.worktree, &mut warnings);
+            } else {
+                warnings.push("`worktree` must be a table".to_string());
+            }
+        }
+        if let Some(val) = root.get("layouts") {
+            if let Some(tbl) = val.as_table() {
+                parse_layouts_section(tbl, &mut self.layouts, &mut warnings);
+            } else {
+                warnings.push("`layouts` must be a table".to_string());
+            }
+        }
+        Ok(warnings)
     }
 }
 
@@ -454,6 +613,14 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "flash_jump" | "flash" | "start_flash" => Ok(ConfigAction::StartFlash),
         "search_scrollback" | "search" | "start_search" => Ok(ConfigAction::StartSearch),
         "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
+        "toggle_sidebar" | "sidebar" => Ok(ConfigAction::ToggleSidebar),
+        "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
+        "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
+        "close_tab" => Ok(ConfigAction::CloseTab),
+        "swap_left" => Ok(ConfigAction::SwapPane(Direction::Left)),
+        "swap_right" => Ok(ConfigAction::SwapPane(Direction::Right)),
+        "swap_up" => Ok(ConfigAction::SwapPane(Direction::Up)),
+        "swap_down" => Ok(ConfigAction::SwapPane(Direction::Down)),
         _ => Err(format!("unknown action `{spec}`")),
     }
 }
@@ -745,6 +912,193 @@ fn parse_keys_section(
     }
 }
 
+fn parse_string_array(
+    key: &str,
+    v: &toml::Value,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let Some(arr) = v.as_array() else {
+        warnings.push(format!("`{key}` must be an array of strings"));
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        match item.as_str() {
+            Some(s) => out.push(s.to_string()),
+            None => warnings.push(format!("`{key}[{idx}]` must be a string")),
+        }
+    }
+    Some(out)
+}
+
+fn parse_sidebar_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut SidebarConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => match v.as_bool() {
+                Some(b) => out.enabled = b,
+                None => warnings.push("`sidebar.enabled` must be a boolean".to_string()),
+            },
+            "width_cols" => match v.as_i64() {
+                Some(w) if w >= 12 => out.width_cols = (w as u16).clamp(16, 60),
+                _ => warnings.push("`sidebar.width_cols` must be an integer >= 12".to_string()),
+            },
+            other => warnings.push(format!("unknown key `sidebar.{other}`")),
+        }
+    }
+}
+
+fn parse_worktree_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut WorktreeConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "dir_suffix" => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => out.dir_suffix = s.trim().to_string(),
+                _ => warnings.push("`worktree.dir_suffix` must be a non-empty string".to_string()),
+            },
+            "base_branch" => match v.as_str() {
+                Some(s) => {
+                    let t = s.trim();
+                    out.base_branch = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                None => warnings.push("`worktree.base_branch` must be a string".to_string()),
+            },
+            "default_agent" => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => out.default_agent = s.trim().to_string(),
+                _ => {
+                    warnings.push("`worktree.default_agent` must be a non-empty string".to_string())
+                }
+            },
+            "default_layout" => match v.as_str() {
+                Some(s) => {
+                    let t = s.trim();
+                    out.default_layout = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                None => warnings.push("`worktree.default_layout` must be a string".to_string()),
+            },
+            "merge_strategy" => match v.as_str().and_then(MergeStrategy::parse) {
+                Some(st) => out.merge_strategy = st,
+                None => warnings.push(
+                    "`worktree.merge_strategy` must be \"merge\", \"rebase\", or \"squash\""
+                        .to_string(),
+                ),
+            },
+            "copy_files" => {
+                if let Some(items) = parse_string_array("worktree.copy_files", v, warnings) {
+                    out.copy_files = items;
+                }
+            }
+            "symlink_files" => {
+                if let Some(items) = parse_string_array("worktree.symlink_files", v, warnings) {
+                    out.symlink_files = items;
+                }
+            }
+            "post_create" => {
+                if let Some(items) = parse_string_array("worktree.post_create", v, warnings) {
+                    out.post_create = items;
+                }
+            }
+            other => warnings.push(format!("unknown key `worktree.{other}`")),
+        }
+    }
+}
+
+fn parse_layouts_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut BTreeMap<String, LayoutSpec>,
+    warnings: &mut Vec<String>,
+) {
+    for (name, v) in tbl {
+        let Some(ltbl) = v.as_table() else {
+            warnings.push(format!("`layouts.{name}` must be a table"));
+            continue;
+        };
+        let Some(panes_val) = ltbl.get("panes") else {
+            warnings.push(format!("`layouts.{name}` is missing a `panes` array"));
+            continue;
+        };
+        let Some(arr) = panes_val.as_array() else {
+            warnings.push(format!("`layouts.{name}.panes` must be an array"));
+            continue;
+        };
+        let mut panes = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(ptbl) = item.as_table() else {
+                warnings.push(format!("`layouts.{name}.panes[{idx}]` must be a table"));
+                continue;
+            };
+            let mut spec = LayoutPaneSpec::default();
+            for (pk, pv) in ptbl {
+                match pk.as_str() {
+                    "split" => match pv.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                        Some(ref s) if s == "horizontal" || s == "h" => {
+                            spec.split = Some(SplitAxis::Horizontal);
+                        }
+                        Some(ref s) if s == "vertical" || s == "v" => {
+                            spec.split = Some(SplitAxis::Vertical);
+                        }
+                        _ => warnings.push(format!(
+                            "`layouts.{name}.panes[{idx}].split` must be \"horizontal\" or \"vertical\""
+                        )),
+                    },
+                    "target" => match pv.as_i64() {
+                        Some(t) if t >= 0 => spec.target = Some(t as usize),
+                        _ => warnings.push(format!(
+                            "`layouts.{name}.panes[{idx}].target` must be a non-negative integer"
+                        )),
+                    },
+                    "ratio" => match pv.as_f64() {
+                        Some(r) if r.is_finite() => spec.ratio = (r as f32).clamp(0.1, 0.9),
+                        _ => warnings.push(format!(
+                            "`layouts.{name}.panes[{idx}].ratio` must be a number"
+                        )),
+                    },
+                    "command" => match pv.as_str() {
+                        Some(s) => {
+                            let t = s.trim();
+                            spec.command = if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            };
+                        }
+                        None => warnings.push(format!(
+                            "`layouts.{name}.panes[{idx}].command` must be a string"
+                        )),
+                    },
+                    "focus" => match pv.as_bool() {
+                        Some(b) => spec.focus = b,
+                        None => warnings.push(format!(
+                            "`layouts.{name}.panes[{idx}].focus` must be a boolean"
+                        )),
+                    },
+                    other => warnings.push(format!(
+                        "unknown key `layouts.{name}.panes[{idx}].{other}`"
+                    )),
+                }
+            }
+            panes.push(spec);
+        }
+        if !panes.is_empty() {
+            out.insert(name.clone(), LayoutSpec { panes });
+        }
+    }
+}
+
 /// Generate a well-documented starter `config.toml` for `iskra config init`.
 pub fn default_config_toml() -> String {
     r##"# iskra configuration (`~/.config/iskra/config.toml`)
@@ -803,6 +1157,32 @@ leader = "ctrl+b"
 # "s" = "flash_jump"
 # "/" = "search_scrollback"
 # "u" = "hints"
+# "b" = "toggle_sidebar"
+# "B" = "focus_sidebar"
+# "w" = "session_switcher"
+# "&" = "close_tab"
+
+[sidebar]
+enabled = false
+width_cols = 28
+
+[worktree]
+dir_suffix = "__worktrees"
+default_agent = "claude"
+merge_strategy = "rebase"
+# base_branch = "main"
+# default_layout = "dev"
+# copy_files = [".env"]
+# symlink_files = ["node_modules"]
+# post_create = ["direnv allow"]
+
+# Declarative multi-pane layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`:
+# [layouts.dev]
+# panes = [
+#   { command = "nvim", focus = true },
+#   { split = "horizontal", ratio = 0.55, command = "<agent>" },
+#   { split = "vertical", ratio = 0.65 },
+# ]
 "##
     .to_string()
 }
@@ -886,5 +1266,51 @@ leader = "ctrl+a"
         let plus = parse_key_chord("ctrl++").unwrap();
         assert!(plus.mods.ctrl && !plus.mods.shift);
         assert_eq!(plus.key, "equal");
+    }
+
+    #[test]
+    fn parses_sidebar_worktree_and_layouts_sections() {
+        let toml = r##"
+[sidebar]
+enabled = true
+width_cols = 32
+
+[worktree]
+dir_suffix = ".wt"
+base_branch = "develop"
+default_agent = "codex"
+default_layout = "dev"
+merge_strategy = "squash"
+copy_files = [".env", ".envrc"]
+symlink_files = ["node_modules"]
+post_create = ["direnv allow"]
+
+[layouts.dev]
+panes = [
+  { command = "nvim", focus = true },
+  { split = "horizontal", ratio = 0.6, command = "<agent>" },
+  { split = "vertical", target = 1, ratio = 0.7 },
+]
+"##;
+        let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(cfg.sidebar.enabled);
+        assert_eq!(cfg.sidebar.width_cols, 32);
+        assert_eq!(cfg.worktree.dir_suffix, ".wt");
+        assert_eq!(cfg.worktree.base_branch.as_deref(), Some("develop"));
+        assert_eq!(cfg.worktree.default_agent, "codex");
+        assert_eq!(cfg.worktree.default_layout.as_deref(), Some("dev"));
+        assert_eq!(cfg.worktree.merge_strategy, MergeStrategy::Squash);
+        assert_eq!(cfg.worktree.copy_files, vec![".env", ".envrc"]);
+        assert_eq!(cfg.worktree.symlink_files, vec!["node_modules"]);
+        assert_eq!(cfg.worktree.post_create, vec!["direnv allow"]);
+        let dev = cfg.layouts.get("dev").expect("dev layout");
+        assert_eq!(dev.panes.len(), 3);
+        assert_eq!(dev.panes[0].command.as_deref(), Some("nvim"));
+        assert!(dev.panes[0].focus);
+        assert_eq!(dev.panes[1].split, Some(SplitAxis::Horizontal));
+        assert!((dev.panes[1].ratio - 0.6).abs() < 1e-4);
+        assert_eq!(dev.panes[2].split, Some(SplitAxis::Vertical));
+        assert_eq!(dev.panes[2].target, Some(1));
     }
 }

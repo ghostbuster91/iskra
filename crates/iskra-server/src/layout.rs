@@ -100,6 +100,31 @@ impl SplitNode {
         }
     }
 
+    /// Swap the tree positions of two leaves `a` and `b` in place.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.swap_leaves(a, b);
+        true
+    }
+
+    fn swap_leaves(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Self::Leaf(id) => {
+                if *id == a {
+                    *id = b;
+                } else if *id == b {
+                    *id = a;
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_leaves(a, b);
+                second.swap_leaves(a, b);
+            }
+        }
+    }
+
     /// Remove `target` from the tree, collapsing its parent split to the surviving sibling.
     pub fn remove(&mut self, target: PaneId) -> RemoveOutcome {
         match self {

@@ -1,17 +1,22 @@
-//! `iskra` CLI for inspecting and controlling `iskra-server` sessions, tabs, splits, and popups.
+//! `iskra` CLI for inspecting and controlling `iskra-server` sessions, tabs, splits, popups,
+//! agent statuses, declarative layouts, and git worktrees (`iskra wt`).
+
+mod json;
+mod wt;
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iskra_config::{
-    BUILTIN_THEME_NAMES, Config, ThemePalette, default_config_path, default_config_toml,
-    format_hex_rgb,
+    BUILTIN_THEME_NAMES, Config, LayoutSpec, ThemePalette, default_config_path,
+    default_config_toml, format_hex_rgb,
 };
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
-    ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SplitAxis, WireTheme,
-    default_socket_path,
+    ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
+    WireAgentState, WireTheme, default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -26,7 +31,7 @@ fn find_sibling_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn rpc(socket: &Path, msg: ClientMsg) -> Result<ServerMsg, String> {
+fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
     write_frame_blocking(
@@ -37,14 +42,45 @@ fn rpc(socket: &Path, msg: ClientMsg) -> Result<ServerMsg, String> {
     )
     .map_err(|e| e.to_string())?;
     match read_frame_blocking::<_, ServerMsg>(&mut stream).map_err(|e| e.to_string())? {
-        Some(ServerMsg::Welcome { .. }) => {}
-        Some(ServerMsg::Error { message }) => return Err(message),
-        other => return Err(format!("unexpected handshake response: {other:?}")),
+        Some(ServerMsg::Welcome { .. }) => Ok(stream),
+        Some(ServerMsg::Error { message }) => Err(message),
+        other => Err(format!("unexpected handshake response: {other:?}")),
     }
+}
+
+pub(crate) fn rpc(socket: &Path, msg: ClientMsg) -> Result<ServerMsg, String> {
+    let mut stream = connect_handshake(socket)?;
     write_frame_blocking(&mut stream, &msg).map_err(|e| e.to_string())?;
     read_frame_blocking::<_, ServerMsg>(&mut stream)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "server closed connection".to_string())
+}
+
+fn rpc_with_timeout(
+    socket: &Path,
+    msg: ClientMsg,
+    timeout: Option<Duration>,
+) -> Result<ServerMsg, (i32, String)> {
+    let mut stream = connect_handshake(socket).map_err(|e| (1, e))?;
+    if let Some(dur) = timeout {
+        stream
+            .set_read_timeout(Some(dur))
+            .map_err(|e| (1, e.to_string()))?;
+    }
+    write_frame_blocking(&mut stream, &msg).map_err(|e| (1, e.to_string()))?;
+    match read_frame_blocking::<_, ServerMsg>(&mut stream) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err((1, "server closed connection".to_string())),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err((124, "timeout".to_string()))
+        }
+        Err(e) => Err((1, e.to_string())),
+    }
 }
 
 fn env_session() -> Option<String> {
@@ -72,25 +108,277 @@ fn parse_direction(s: &str) -> Result<Direction, String> {
     }
 }
 
+/// Resolve a target string (`42`, `%42`, `session:tab`, or `tab_name`) to one or more pane IDs.
+fn resolve_target_panes(
+    overview: &[SessionOverview],
+    target: &str,
+) -> Result<Vec<PaneId>, (i32, String)> {
+    let stripped = target.strip_prefix('%').unwrap_or(target);
+    if let Ok(id) = stripped.parse::<u64>() {
+        let pid = PaneId(id);
+        let exists = overview.iter().any(|s| {
+            s.tabs.iter().any(|t| t.panes.iter().any(|p| p.id == pid))
+                || s.floating.as_ref().is_some_and(|p| p.id == pid)
+        });
+        if exists {
+            return Ok(vec![pid]);
+        }
+        return Err((5, format!("agent_not_found: pane {id} not found")));
+    }
+
+    let (req_sess, tab_name) = match target.split_once(':') {
+        Some((s, t)) => (Some(s), t),
+        None => (None, target),
+    };
+
+    let mut agent_panes = Vec::new();
+    let mut active_panes = Vec::new();
+    for s in overview {
+        if let Some(rs) = req_sess
+            && s.name != rs
+        {
+            continue;
+        }
+        for t in &s.tabs {
+            if t.name == tab_name || t.index.to_string() == tab_name {
+                for p in &t.panes {
+                    if p.agent
+                        .as_ref()
+                        .is_some_and(|a| a.state != WireAgentState::Idle)
+                    {
+                        agent_panes.push(p.id);
+                    }
+                }
+                active_panes.push(t.active_pane);
+            }
+        }
+    }
+
+    if !agent_panes.is_empty() {
+        Ok(agent_panes)
+    } else if !active_panes.is_empty() {
+        Ok(active_panes)
+    } else {
+        Err((5, format!("agent_not_found: target `{target}` not found")))
+    }
+}
+
+/// Translate tmux-style key names (`Enter`, `Tab`, `Esc`, `C-c`, `Up`, etc.) into terminal bytes.
+pub(crate) fn encode_named_key(token: &str) -> Vec<u8> {
+    match token {
+        "Enter" | "Return" | "CR" => b"\r".to_vec(),
+        "Tab" => b"\t".to_vec(),
+        "BTab" | "S-Tab" => b"\x1b[Z".to_vec(),
+        "Escape" | "Esc" => b"\x1b".to_vec(),
+        "BSpace" | "Backspace" => vec![0x7f],
+        "Space" => b" ".to_vec(),
+        "Up" => b"\x1b[A".to_vec(),
+        "Down" => b"\x1b[B".to_vec(),
+        "Right" => b"\x1b[C".to_vec(),
+        "Left" => b"\x1b[D".to_vec(),
+        "Home" => b"\x1b[H".to_vec(),
+        "End" => b"\x1b[F".to_vec(),
+        "DC" | "Delete" => b"\x1b[3~".to_vec(),
+        "PPage" | "PageUp" => b"\x1b[5~".to_vec(),
+        "NPage" | "PageDown" => b"\x1b[6~".to_vec(),
+        other => {
+            if let Some(rest) = other
+                .strip_prefix("C-")
+                .or_else(|| other.strip_prefix("c-"))
+                && rest.len() == 1
+            {
+                let b = rest.as_bytes()[0].to_ascii_lowercase();
+                if b.is_ascii_lowercase() {
+                    return vec![b - b'a' + 1];
+                }
+                if b == b'[' {
+                    return vec![0x1b];
+                }
+                if b == b']' {
+                    return vec![0x1d];
+                }
+            }
+            if let Some(rest) = other
+                .strip_prefix("M-")
+                .or_else(|| other.strip_prefix("m-"))
+                && !rest.is_empty()
+            {
+                let mut out = vec![0x1b];
+                out.extend_from_slice(rest.as_bytes());
+                return out;
+            }
+            other.as_bytes().to_vec()
+        }
+    }
+}
+
+fn split_shell_words(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+fn resolve_pane_command(
+    raw_cmd: Option<&str>,
+    agent: &str,
+    prompt: Option<&str>,
+) -> Option<Vec<String>> {
+    let raw = raw_cmd?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let is_agent = raw == "<agent>" || raw.starts_with("<agent> ");
+    let expanded = raw.replace("<agent>", agent);
+    let mut argv = split_shell_words(&expanded);
+    if argv.is_empty() {
+        return None;
+    }
+    if is_agent && let Some(p) = prompt {
+        argv.push(p.to_string());
+    }
+    Some(argv)
+}
+
+/// Spawn a multi-pane tab matching `layout` on `iskra-server`, returning `(tab_id, focused_pane)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_layout_tab(
+    socket: &Path,
+    session: Option<&str>,
+    tab_name: &str,
+    cwd: &str,
+    layout: &LayoutSpec,
+    agent: &str,
+    prompt: Option<&str>,
+    focus_tab: bool,
+) -> Result<(TabId, PaneId), String> {
+    let first = layout.panes.first();
+    let first_cmd = resolve_pane_command(first.and_then(|p| p.command.as_deref()), agent, prompt);
+
+    let (tab_id, first_pane) = match rpc(
+        socket,
+        ClientMsg::NewTab {
+            session: session.map(str::to_string),
+            name: Some(tab_name.to_string()),
+            cwd: Some(cwd.to_string()),
+            command: first_cmd,
+            focus: focus_tab,
+        },
+    )? {
+        ServerMsg::PaneCreated { tab, pane, .. } => (tab, pane),
+        ServerMsg::Error { message } => return Err(message),
+        other => return Err(format!("unexpected reply: {other:?}")),
+    };
+
+    let mut panes = vec![first_pane];
+    let mut wanted_focus = first.is_some_and(|p| p.focus).then_some(first_pane);
+
+    for spec in layout.panes.iter().skip(1) {
+        let axis = spec.split.unwrap_or(SplitAxis::Horizontal);
+        let target_pane = spec
+            .target
+            .and_then(|idx| panes.get(idx).copied())
+            .or_else(|| panes.last().copied())
+            .unwrap_or(first_pane);
+        let cmd = resolve_pane_command(spec.command.as_deref(), agent, prompt);
+        match rpc(
+            socket,
+            ClientMsg::SplitPane {
+                session: session.map(str::to_string),
+                pane: Some(target_pane),
+                axis,
+                ratio: spec.ratio,
+                cwd: Some(cwd.to_string()),
+                command: cmd,
+                focus: focus_tab && spec.focus,
+            },
+        )? {
+            ServerMsg::PaneCreated { pane, .. } => {
+                panes.push(pane);
+                if spec.focus {
+                    wanted_focus = Some(pane);
+                }
+            }
+            ServerMsg::Error { message } => return Err(message),
+            other => return Err(format!("unexpected reply: {other:?}")),
+        }
+    }
+
+    let final_pane = wanted_focus.unwrap_or(first_pane);
+    if focus_tab {
+        let _ = rpc(socket, ClientMsg::FocusPane { pane: final_pane });
+    }
+    Ok((tab_id, final_pane))
+}
+
+fn format_age_ms(updated_at_ms: u64) -> String {
+    if updated_at_ms == 0 {
+        return "-".to_string();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let secs = now.saturating_sub(updated_at_ms) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
 fn usage() {
     eprintln!(
         "iskra (proto v{PROTOCOL_VERSION})\n\n\
          Usage:\n  \
            iskra attach [session]                   Open GUI attached to session (default: main)\n  \
-           iskra ls                                 List active sessions\n  \
-           iskra layout [session]                   Show tabs and pane rects for a session\n  \
-           iskra new-tab [--name N] [--cwd D] [-- cmd...]   Create a new tab\n  \
-           iskra select-tab <1..N>                  Switch to tab by 1-based slot\n  \
+           iskra ls [--json]                        List active sessions\n  \
+           iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
+           iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
+           iskra set-status <state> [--pane ID] [--message M]  Report pane agent status (working|waiting|done|error|idle)\n  \
+           iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
+           iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
+           iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename active tab\n  \
-           iskra split [-h|-v] [--ratio R] [--cwd D] [-- cmd...]  Split current pane\n  \
+           iskra close-tab [tab_id|name] [--session S] Close a tab and all its panes\n  \
+           iskra move-tab <new_slot> [--tab ID]     Move tab to a different slot\n  \
+           iskra split [-h|-v] [--ratio R] [--pane ID] [--cwd D] [-b] [-- cmd...]  Split pane\n  \
+           iskra swap <left|right|up|down>          Swap active pane with neighbor\n  \
            iskra zoom                               Toggle zoom on active pane\n  \
-           iskra focus <left|right|up|down>         Move pane focus directionally\n  \
+           iskra focus <left|right|up|down|pane_id> Move focus directionally or to pane ID\n  \
            iskra resize <left|right|up|down> [0.05] Resize pane boundary\n  \
            iskra close-pane [pane_id]               Close pane\n  \
-           iskra popup [--width W] [--height H] [-- cmd...] Open floating PTY popup\n  \
+           iskra popup [--width W] [--height H] [--cwd D] [-- cmd...] Open floating PTY popup\n  \
            iskra close-popup                        Close active floating popup\n  \
-           iskra send <pane_id> <text>              Send raw text to pane\n  \
-           iskra capture <pane_id>                  Capture plain text of pane viewport\n  \
+           iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
+           iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
+           iskra capture <target> [-n LINES]        Capture viewport or last N scrollback lines\n  \
+           iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
+           iskra wt <add|list|open|close|remove|merge|path> ...  Native git worktree manager\n  \
            iskra theme <name|list>                  Switch active theme live or list built-in themes\n  \
            iskra reload-config                      Reload config on server and attached GUIs\n  \
            iskra config <path|init|validate|themes> Manage ~/.config/iskra/config.toml\n  \
@@ -100,8 +388,12 @@ fn usage() {
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
+    fail_code(1, msg)
+}
+
+fn fail_code(code: i32, msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {msg}");
-    std::process::exit(1);
+    std::process::exit(code);
 }
 
 fn print_builtin_themes() {
@@ -118,61 +410,46 @@ fn print_builtin_themes() {
     }
 }
 
+fn get_overview_or_fail(socket: &Path) -> Vec<SessionOverview> {
+    match rpc(socket, ClientMsg::GetOverview) {
+        Ok(ServerMsg::OverviewUpdate(ov)) => ov,
+        Ok(ServerMsg::Error { message }) => fail(message),
+        Ok(other) => fail(format!("unexpected reply: {other:?}")),
+        Err(e) => fail(e),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let socket = default_socket_path();
 
     match args.first().map(String::as_str) {
-        Some("ls") | Some("list-sessions") => match rpc(&socket, ClientMsg::ListSessions) {
-            Ok(ServerMsg::Sessions(sessions)) => {
-                if sessions.is_empty() {
-                    println!("No active sessions.");
-                } else {
-                    for s in sessions {
-                        let title = if s.title.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  \"{}\"", s.title)
-                        };
-                        println!(
-                            "{}\t{}\t{} tab(s)\t{} pane(s)\t{}x{}\t{} client(s){title}",
-                            s.id.0,
-                            s.name,
-                            s.tab_count,
-                            s.pane_count,
-                            s.cols,
-                            s.rows,
-                            s.attached_clients
-                        );
-                    }
-                }
-            }
-            Ok(ServerMsg::Error { message }) => fail(message),
-            Ok(other) => fail(format!("unexpected reply: {other:?}")),
-            Err(e) => fail(e),
-        },
-        Some("layout") => {
-            let session = args.get(1).cloned().or_else(env_session);
-            match rpc(&socket, ClientMsg::GetLayout { session }) {
-                Ok(ServerMsg::LayoutUpdate(l)) => {
-                    println!(
-                        "session {} ({})  {}x{}  focused_pane={}",
-                        l.session.0, l.session_name, l.total_cols, l.total_rows, l.focused_pane.0
-                    );
-                    for t in l.tabs {
-                        let mark = if t.active { "*" } else { " " };
-                        println!(
-                            "  tab {mark} [{}] id={} name=\"{}\" panes={}",
-                            t.index, t.id.0, t.name, t.pane_count
-                        );
-                    }
-                    for p in l.panes {
-                        let kind = if p.floating { "floating" } else { "tiled" };
-                        let foc = if p.focused { "*" } else { " " };
-                        println!(
-                            "  pane {foc} id={} {kind} ({},{} {}x{}) \"{}\"",
-                            p.pane.0, p.rect.x, p.rect.y, p.rect.cols, p.rect.rows, p.title
-                        );
+        Some("ls") | Some("list-sessions") => {
+            let as_json = args.iter().skip(1).any(|a| a == "--json");
+            match rpc(&socket, ClientMsg::ListSessions) {
+                Ok(ServerMsg::Sessions(sessions)) => {
+                    if as_json {
+                        println!("{}", json::sessions(&sessions));
+                    } else if sessions.is_empty() {
+                        println!("No active sessions.");
+                    } else {
+                        for s in sessions {
+                            let title = if s.title.is_empty() {
+                                String::new()
+                            } else {
+                                format!("  \"{}\"", s.title)
+                            };
+                            println!(
+                                "{}\t{}\t{} tab(s)\t{} pane(s)\t{}x{}\t{} client(s){title}",
+                                s.id.0,
+                                s.name,
+                                s.tab_count,
+                                s.pane_count,
+                                s.cols,
+                                s.rows,
+                                s.attached_clients
+                            );
+                        }
                     }
                 }
                 Ok(ServerMsg::Error { message }) => fail(message),
@@ -180,13 +457,292 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("layout") => {
+            let mut as_json = false;
+            let mut session = None;
+            for a in args.iter().skip(1) {
+                if a == "--json" {
+                    as_json = true;
+                } else if !a.starts_with('-') && session.is_none() {
+                    session = Some(a.clone());
+                }
+            }
+            let session = session.or_else(env_session);
+            match rpc(&socket, ClientMsg::GetLayout { session }) {
+                Ok(ServerMsg::LayoutUpdate(l)) => {
+                    if as_json {
+                        println!("{}", json::layout(&l));
+                    } else {
+                        println!(
+                            "session {} ({})  {}x{}  focused_pane={}",
+                            l.session.0,
+                            l.session_name,
+                            l.total_cols,
+                            l.total_rows,
+                            l.focused_pane.0
+                        );
+                        for t in l.tabs {
+                            let mark = if t.active { "*" } else { " " };
+                            let ag = t
+                                .agent
+                                .as_ref()
+                                .map(|a| format!("  [{}]", a.state.as_str()))
+                                .unwrap_or_default();
+                            println!(
+                                "  tab {mark} [{}] id={} name=\"{}\" panes={}{ag}",
+                                t.index, t.id.0, t.name, t.pane_count
+                            );
+                        }
+                        for p in l.panes {
+                            let kind = if p.floating { "floating" } else { "tiled" };
+                            let foc = if p.focused { "*" } else { " " };
+                            let proc_str = p
+                                .process
+                                .as_deref()
+                                .map(|pr| format!(" proc={pr}"))
+                                .unwrap_or_default();
+                            let ag_str = p
+                                .agent
+                                .as_ref()
+                                .map(|a| format!(" agent={}", a.state.as_str()))
+                                .unwrap_or_default();
+                            println!(
+                                "  pane {foc} id={} {kind} ({},{} {}x{}){proc_str}{ag_str} \"{}\"",
+                                p.pane.0, p.rect.x, p.rect.y, p.rect.cols, p.rect.rows, p.title
+                            );
+                        }
+                    }
+                }
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("status") => {
+            let mut as_json = false;
+            let mut filters: Vec<String> = Vec::new();
+            for a in args.iter().skip(1) {
+                if a == "--json" {
+                    as_json = true;
+                } else if !a.starts_with('-') {
+                    filters.push(a.clone());
+                }
+            }
+            let overview = get_overview_or_fail(&socket);
+            let filtered: Vec<SessionOverview> = if filters.is_empty() {
+                overview
+            } else {
+                let mut target_panes = Vec::new();
+                for f in &filters {
+                    if let Ok(pids) = resolve_target_panes(&overview, f) {
+                        target_panes.extend(pids);
+                    }
+                }
+                overview
+                    .into_iter()
+                    .filter_map(|mut s| {
+                        s.tabs.retain_mut(|t| {
+                            t.panes.retain(|p| target_panes.contains(&p.id));
+                            !t.panes.is_empty()
+                        });
+                        if s.tabs.is_empty() { None } else { Some(s) }
+                    })
+                    .collect()
+            };
+            if as_json {
+                println!("{}", json::overview(&filtered));
+            } else if filtered.is_empty() {
+                println!("No matching panes.");
+            } else {
+                println!(
+                    "{:<14} {:<18} {:<6} {:<10} {:<12} {:<6} MESSAGE / CWD",
+                    "SESSION", "TAB", "PANE", "STATUS", "PROCESS", "AGE"
+                );
+                for s in &filtered {
+                    for t in &s.tabs {
+                        for p in &t.panes {
+                            let (st_str, age, msg) = match &p.agent {
+                                Some(a) => (
+                                    a.state.as_str(),
+                                    format_age_ms(a.updated_at_ms),
+                                    if !a.message.is_empty() {
+                                        a.message.as_str()
+                                    } else {
+                                        p.cwd.as_deref().unwrap_or("")
+                                    },
+                                ),
+                                None => ("idle", "-".to_string(), p.cwd.as_deref().unwrap_or("")),
+                            };
+                            let proc_str = p.process.as_deref().unwrap_or("-");
+                            println!(
+                                "{:<14} {:<18} {:<6} {:<10} {:<12} {:<6} {}",
+                                s.name,
+                                format!("{}:{}", t.index, t.name),
+                                p.id.0,
+                                st_str,
+                                proc_str,
+                                age,
+                                msg
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some("set-status") => {
+            let mut state_arg: Option<String> = None;
+            let mut pane: Option<PaneId> = None;
+            let mut message = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pane" | "-p" => {
+                        i += 1;
+                        pane = args
+                            .get(i)
+                            .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
+                            .map(PaneId);
+                    }
+                    "--message" | "-m" => {
+                        i += 1;
+                        if let Some(m) = args.get(i) {
+                            message = m.clone();
+                        }
+                    }
+                    other if !other.starts_with('-') && state_arg.is_none() => {
+                        state_arg = Some(other.to_string());
+                    }
+                    other => fail(format!("unknown argument `{other}` for `iskra set-status`")),
+                }
+                i += 1;
+            }
+            let state_str = state_arg.unwrap_or_else(|| {
+                fail("usage: iskra set-status <working|waiting|done|error|idle> [--pane ID] [--message M]")
+            });
+            let state = WireAgentState::parse(&state_str).unwrap_or_else(|| {
+                fail(format!(
+                    "invalid agent state `{state_str}` (expected working|waiting|done|error|idle)"
+                ))
+            });
+            let pane = pane.or_else(env_pane).unwrap_or_else(|| {
+                fail("no pane specified (pass --pane ID or run inside an iskra pane with $ISKRA_PANE)")
+            });
+            match rpc(
+                &socket,
+                ClientMsg::SetAgentStatus {
+                    pane,
+                    state,
+                    message,
+                },
+            ) {
+                Ok(ServerMsg::Ok) => {}
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("wait") => {
+            let mut targets_raw: Vec<String> = Vec::new();
+            let mut states = vec![
+                WireAgentState::Done,
+                WireAgentState::Waiting,
+                WireAgentState::Error,
+            ];
+            let mut any = false;
+            let mut timeout_secs: Option<u64> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--status" | "-s" => {
+                        i += 1;
+                        let spec = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --status"));
+                        let parsed: Vec<WireAgentState> = spec
+                            .split(',')
+                            .map(|tok| {
+                                WireAgentState::parse(tok).unwrap_or_else(|| {
+                                    fail(format!("invalid status `{tok}` in --status"))
+                                })
+                            })
+                            .collect();
+                        if !parsed.is_empty() {
+                            states = parsed;
+                        }
+                    }
+                    "--any" => any = true,
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        timeout_secs = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or_else(|| fail("invalid integer for --timeout")),
+                        );
+                    }
+                    other if !other.starts_with('-') => targets_raw.push(other.to_string()),
+                    other => fail(format!("unknown flag `{other}` for `iskra wait`")),
+                }
+                i += 1;
+            }
+            if targets_raw.is_empty() {
+                fail(
+                    "usage: iskra wait <target...> [--status done|waiting|working|error] [--any] [--timeout SEC]",
+                );
+            }
+            let overview = get_overview_or_fail(&socket);
+            let mut targets = Vec::new();
+            for raw in &targets_raw {
+                match resolve_target_panes(&overview, raw) {
+                    Ok(pids) => {
+                        for p in pids {
+                            if !targets.contains(&p) {
+                                targets.push(p);
+                            }
+                        }
+                    }
+                    Err((code, msg)) => fail_code(code, msg),
+                }
+            }
+            match rpc_with_timeout(
+                &socket,
+                ClientMsg::WaitForStatus {
+                    targets,
+                    states,
+                    any,
+                },
+                timeout_secs.map(Duration::from_secs),
+            ) {
+                Ok(ServerMsg::WaitResult { matched, gone }) => {
+                    for (pid, st) in &matched {
+                        if st.message.is_empty() {
+                            println!("pane={}\t{}", pid.0, st.state.as_str());
+                        } else {
+                            println!("pane={}\t{}\t{}", pid.0, st.state.as_str(), st.message);
+                        }
+                    }
+                    if !gone.is_empty() && matched.is_empty() {
+                        let ids: Vec<String> = gone.iter().map(|p| p.0.to_string()).collect();
+                        fail_code(7, format!("agent_gone: pane(s) exited: {}", ids.join(",")));
+                    }
+                }
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err((code, msg)) => fail_code(code, msg),
+            }
+        }
         Some("new-tab") => {
+            let mut session = None;
             let mut name = None;
             let mut cwd = None;
+            let mut focus = true;
             let mut cmd: Option<Vec<String>> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = args.get(i).cloned();
+                    }
                     "--name" => {
                         i += 1;
                         name = args.get(i).cloned();
@@ -195,6 +751,7 @@ fn main() {
                         i += 1;
                         cwd = args.get(i).cloned();
                     }
+                    "-b" | "--background" => focus = false,
                     "--" => {
                         cmd = Some(args[i + 1..].to_vec());
                         break;
@@ -206,11 +763,11 @@ fn main() {
             match rpc(
                 &socket,
                 ClientMsg::NewTab {
-                    session: env_session(),
+                    session: session.or_else(env_session),
                     name,
                     cwd,
                     command: cmd,
-                    focus: true,
+                    focus,
                 },
             ) {
                 Ok(ServerMsg::PaneCreated { tab, pane, .. }) => {
@@ -222,19 +779,158 @@ fn main() {
             }
         }
         Some("select-tab") => {
-            let idx: usize = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| fail("usage: iskra select-tab <1..N>"));
+            let mut session = None;
+            let mut target = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = args.get(i).cloned();
+                    }
+                    other if !other.starts_with('-') && target.is_none() => {
+                        target = Some(other.to_string());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let target = target.unwrap_or_else(|| fail("usage: iskra select-tab <slot|name>"));
+            let sess = session.or_else(env_session);
+            if let Ok(idx) = target.parse::<usize>() {
+                match rpc(
+                    &socket,
+                    ClientMsg::SelectTab {
+                        session: sess,
+                        index: idx,
+                        create_if_missing: false,
+                    },
+                ) {
+                    Ok(ServerMsg::Ok) | Ok(ServerMsg::PaneCreated { .. }) => {}
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
+            } else {
+                let overview = get_overview_or_fail(&socket);
+                let found = overview.iter().find_map(|s| {
+                    if let Some(ref rs) = sess
+                        && s.name != *rs
+                    {
+                        return None;
+                    }
+                    s.tabs
+                        .iter()
+                        .find(|t| t.name == target)
+                        .map(|t| (s.name.clone(), t.id))
+                });
+                let Some((sname, tid)) = found else {
+                    fail(format!("tab `{target}` not found"));
+                };
+                match rpc(
+                    &socket,
+                    ClientMsg::SelectTabById {
+                        session: Some(sname),
+                        tab: tid,
+                    },
+                ) {
+                    Ok(ServerMsg::Ok) => {}
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        Some("close-tab") => {
+            let mut session = None;
+            let mut target: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = args.get(i).cloned();
+                    }
+                    other if !other.starts_with('-') && target.is_none() => {
+                        target = Some(other.to_string());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let sess = session.or_else(env_session);
+            let tab = if let Some(ref t) = target {
+                if let Ok(id) = t.parse::<u64>() {
+                    Some(TabId(id))
+                } else {
+                    let overview = get_overview_or_fail(&socket);
+                    let found = overview.iter().find_map(|s| {
+                        if let Some(ref rs) = sess
+                            && s.name != *rs
+                        {
+                            return None;
+                        }
+                        s.tabs.iter().find(|tab| tab.name == *t).map(|tab| tab.id)
+                    });
+                    Some(found.unwrap_or_else(|| fail(format!("tab `{t}` not found"))))
+                }
+            } else {
+                None
+            };
+            match rpc(&socket, ClientMsg::CloseTab { session: sess, tab }) {
+                Ok(ServerMsg::Ok) => {}
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("move-tab") => {
+            let mut new_slot: Option<usize> = None;
+            let mut tab_id: Option<TabId> = None;
+            let mut session = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tab" => {
+                        i += 1;
+                        tab_id = args.get(i).and_then(|s| s.parse::<u64>().ok()).map(TabId);
+                    }
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = args.get(i).cloned();
+                    }
+                    other if !other.starts_with('-') && new_slot.is_none() => {
+                        new_slot = other.parse::<usize>().ok();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let new_slot =
+                new_slot.unwrap_or_else(|| fail("usage: iskra move-tab <new_slot> [--tab ID]"));
+            let sess = session.or_else(env_session);
+            let tab = tab_id.unwrap_or_else(|| {
+                match rpc(
+                    &socket,
+                    ClientMsg::GetLayout {
+                        session: sess.clone(),
+                    },
+                ) {
+                    Ok(ServerMsg::LayoutUpdate(l)) => l.active_tab,
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
+            });
             match rpc(
                 &socket,
-                ClientMsg::SelectTab {
-                    session: env_session(),
-                    index: idx,
-                    create_if_missing: false,
+                ClientMsg::MoveTab {
+                    session: sess,
+                    tab,
+                    new_slot,
                 },
             ) {
-                Ok(ServerMsg::Ok) | Ok(ServerMsg::PaneCreated { .. }) => {}
+                Ok(ServerMsg::Ok) => {}
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
                 Err(e) => fail(e),
@@ -284,6 +980,9 @@ fn main() {
             let mut axis = SplitAxis::Horizontal;
             let mut ratio = 0.5f32;
             let mut cwd = None;
+            let mut session = None;
+            let mut pane = None;
+            let mut focus = true;
             let mut cmd: Option<Vec<String>> = None;
             let mut i = 1;
             while i < args.len() {
@@ -296,10 +995,22 @@ fn main() {
                             ratio = r;
                         }
                     }
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = args.get(i).cloned();
+                    }
+                    "--pane" | "-p" => {
+                        i += 1;
+                        pane = args
+                            .get(i)
+                            .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
+                            .map(PaneId);
+                    }
                     "--cwd" => {
                         i += 1;
                         cwd = args.get(i).cloned();
                     }
+                    "-b" | "--background" => focus = false,
                     "--" => {
                         cmd = Some(args[i + 1..].to_vec());
                         break;
@@ -311,13 +1022,13 @@ fn main() {
             match rpc(
                 &socket,
                 ClientMsg::SplitPane {
-                    session: env_session(),
-                    pane: env_pane(),
+                    session: session.or_else(env_session),
+                    pane: pane.or_else(env_pane),
                     axis,
                     ratio,
                     cwd,
                     command: cmd,
-                    focus: true,
+                    focus,
                 },
             ) {
                 Ok(ServerMsg::PaneCreated { pane, .. }) => println!("{}", pane.0),
@@ -326,27 +1037,57 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
-        Some("focus") => {
+        Some("swap") => {
             let dir_str = args
                 .get(1)
-                .unwrap_or_else(|| fail("usage: iskra focus <left|right|up|down>"));
+                .unwrap_or_else(|| fail("usage: iskra swap <left|right|up|down>"));
             let dir = parse_direction(dir_str).unwrap_or_else(|e| fail(e));
             match rpc(
                 &socket,
-                ClientMsg::FocusDirection {
+                ClientMsg::SwapPane {
                     session: env_session(),
+                    pane: env_pane(),
                     dir,
                 },
             ) {
-                Ok(ServerMsg::FocusMoved { moved, pane }) => {
-                    println!("moved={moved} pane={}", pane.0);
-                    if !moved {
-                        std::process::exit(1);
-                    }
-                }
+                Ok(ServerMsg::Ok) => {}
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
                 Err(e) => fail(e),
+            }
+        }
+        Some("focus") => {
+            let target = args
+                .get(1)
+                .unwrap_or_else(|| fail("usage: iskra focus <left|right|up|down|pane_id>"));
+            if let Ok(pid) = target.strip_prefix('%').unwrap_or(target).parse::<u64>() {
+                match rpc(&socket, ClientMsg::FocusPane { pane: PaneId(pid) }) {
+                    Ok(ServerMsg::FocusMoved { moved, pane }) => {
+                        println!("moved={moved} pane={}", pane.0);
+                    }
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
+            } else {
+                let dir = parse_direction(target).unwrap_or_else(|e| fail(e));
+                match rpc(
+                    &socket,
+                    ClientMsg::FocusDirection {
+                        session: env_session(),
+                        dir,
+                    },
+                ) {
+                    Ok(ServerMsg::FocusMoved { moved, pane }) => {
+                        println!("moved={moved} pane={}", pane.0);
+                        if !moved {
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
             }
         }
         Some("resize") => {
@@ -376,7 +1117,7 @@ fn main() {
         Some("close-pane") => {
             let pane = args
                 .get(1)
-                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
                 .map(PaneId)
                 .or_else(env_pane);
             match rpc(
@@ -452,19 +1193,158 @@ fn main() {
             Err(e) => fail(e),
         },
         Some("send") => {
-            let pane_id: u64 = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| fail("usage: iskra send <pane_id> <text>"));
-            let text = args
-                .get(2)
-                .cloned()
-                .unwrap_or_else(|| fail("usage: iskra send <pane_id> <text>"));
+            let mut target: Option<String> = None;
+            let mut text: Option<String> = None;
+            let mut append_enter = false;
+            let mut force = false;
+            let mut wait_after = false;
+            let mut until_states = vec![
+                WireAgentState::Done,
+                WireAgentState::Waiting,
+                WireAgentState::Error,
+            ];
+            let mut timeout_secs: Option<u64> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-f" | "--file" => {
+                        i += 1;
+                        let path = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing file path after -f/--file"));
+                        text = Some(
+                            std::fs::read_to_string(path)
+                                .unwrap_or_else(|e| fail(format!("failed to read {path}: {e}"))),
+                        );
+                    }
+                    "--enter" => append_enter = true,
+                    "--force" => force = true,
+                    "--wait" => wait_after = true,
+                    "--until" => {
+                        i += 1;
+                        let spec = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing state after --until"));
+                        until_states = spec
+                            .split(',')
+                            .map(|tok| {
+                                WireAgentState::parse(tok)
+                                    .unwrap_or_else(|| fail(format!("invalid status `{tok}`")))
+                            })
+                            .collect();
+                    }
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        timeout_secs = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or_else(|| fail("invalid integer for --timeout")),
+                        );
+                    }
+                    other if !other.starts_with('-') => {
+                        if target.is_none() {
+                            target = Some(other.to_string());
+                        } else if text.is_none() {
+                            text = Some(other.to_string());
+                        }
+                    }
+                    other => fail(format!("unknown flag `{other}` for `iskra send`")),
+                }
+                i += 1;
+            }
+            let target = target.unwrap_or_else(|| {
+                fail("usage: iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait]")
+            });
+            let mut payload = text.unwrap_or_else(|| {
+                fail("usage: iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait]")
+            });
+            if append_enter && !payload.ends_with('\r') && !payload.ends_with('\n') {
+                payload.push('\r');
+            }
+            let overview = get_overview_or_fail(&socket);
+            let panes = resolve_target_panes(&overview, &target)
+                .unwrap_or_else(|(code, msg)| fail_code(code, msg));
+            if panes.len() > 1 {
+                let ids: Vec<String> = panes.iter().map(|p| p.0.to_string()).collect();
+                fail_code(
+                    4,
+                    format!(
+                        "ambiguous_target: `{target}` matches multiple panes ({}); pass a pane ID",
+                        ids.join(", ")
+                    ),
+                );
+            }
+            let pane = panes[0];
             match rpc(
                 &socket,
                 ClientMsg::SendText {
-                    pane: PaneId(pane_id),
+                    pane,
+                    text: payload,
+                    refuse_if_waiting: !force,
+                },
+            ) {
+                Ok(ServerMsg::Ok) => {}
+                Ok(ServerMsg::SendRefused { reason, .. }) => {
+                    fail_code(
+                        3,
+                        format!(
+                            "{reason}: pane {} is waiting for input (pass --force to override)",
+                            pane.0
+                        ),
+                    );
+                }
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+            if wait_after {
+                match rpc_with_timeout(
+                    &socket,
+                    ClientMsg::WaitForStatus {
+                        targets: vec![pane],
+                        states: until_states,
+                        any: false,
+                    },
+                    timeout_secs.map(Duration::from_secs),
+                ) {
+                    Ok(ServerMsg::WaitResult { matched, gone }) => {
+                        for (pid, st) in &matched {
+                            println!("pane={}\t{}", pid.0, st.state.as_str());
+                        }
+                        if !gone.is_empty() && matched.is_empty() {
+                            fail_code(7, format!("agent_gone: pane {} exited", pane.0));
+                        }
+                    }
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err((code, msg)) => fail_code(code, msg),
+                }
+            }
+        }
+        Some("send-keys") => {
+            let target = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| fail("usage: iskra send-keys <target> <key>..."));
+            if args.len() < 3 {
+                fail("usage: iskra send-keys <target> <key>...");
+            }
+            let overview = get_overview_or_fail(&socket);
+            let panes = resolve_target_panes(&overview, &target)
+                .unwrap_or_else(|(code, msg)| fail_code(code, msg));
+            let pane = panes[0];
+            let mut raw = Vec::new();
+            for tok in &args[2..] {
+                raw.extend_from_slice(&encode_named_key(tok));
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            match rpc(
+                &socket,
+                ClientMsg::SendText {
+                    pane,
                     text,
+                    refuse_if_waiting: false,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}
@@ -474,20 +1354,111 @@ fn main() {
             }
         }
         Some("capture") => {
-            let pane_id: u64 = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(|| fail("usage: iskra capture <pane_id>"));
-            match rpc(
-                &socket,
-                ClientMsg::CapturePane {
-                    pane: PaneId(pane_id),
-                },
-            ) {
+            let mut target: Option<String> = None;
+            let mut lines: Option<usize> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-n" | "--lines" => {
+                        i += 1;
+                        lines = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or_else(|| fail("invalid integer for -n/--lines")),
+                        );
+                    }
+                    other if !other.starts_with('-') && target.is_none() => {
+                        target = Some(other.to_string());
+                    }
+                    other => fail(format!("unknown flag `{other}` for `iskra capture`")),
+                }
+                i += 1;
+            }
+            let target = target.unwrap_or_else(|| fail("usage: iskra capture <target> [-n LINES]"));
+            let overview = get_overview_or_fail(&socket);
+            let panes = resolve_target_panes(&overview, &target)
+                .unwrap_or_else(|(code, msg)| fail_code(code, msg));
+            let pane = panes[0];
+            match rpc(&socket, ClientMsg::CapturePane { pane, lines }) {
                 Ok(ServerMsg::CapturedText { text, .. }) => println!("{text}"),
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
                 Err(e) => fail(e),
+            }
+        }
+        Some("layout-apply") => {
+            let mut layout_name: Option<String> = None;
+            let mut session = None;
+            let mut tab_name = None;
+            let mut cwd = None;
+            let mut agent = None;
+            let mut prompt = None;
+            let mut focus = true;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = args.get(i).cloned();
+                    }
+                    "--name" => {
+                        i += 1;
+                        tab_name = args.get(i).cloned();
+                    }
+                    "--cwd" => {
+                        i += 1;
+                        cwd = args.get(i).cloned();
+                    }
+                    "--agent" | "-a" => {
+                        i += 1;
+                        agent = args.get(i).cloned();
+                    }
+                    "-p" | "--prompt" => {
+                        i += 1;
+                        prompt = args.get(i).cloned();
+                    }
+                    "-b" | "--background" => focus = false,
+                    other if !other.starts_with('-') && layout_name.is_none() => {
+                        layout_name = Some(other.to_string());
+                    }
+                    other => fail(format!("unknown flag `{other}` for `iskra layout-apply`")),
+                }
+                i += 1;
+            }
+            let layout_name =
+                layout_name.unwrap_or_else(|| fail("usage: iskra layout-apply <name> [options]"));
+            let cur_dir = cwd.unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| ".".to_string())
+            });
+            let (mut cfg, _) =
+                Config::load_from_path(&default_config_path()).unwrap_or_else(|e| fail(e));
+            let _ = cfg.apply_project_override(&PathBuf::from(&cur_dir).join(".iskra.toml"));
+            let layout = cfg.layouts.get(&layout_name).cloned().unwrap_or_else(|| {
+                fail(format!(
+                    "layout `{layout_name}` not found in config or .iskra.toml"
+                ))
+            });
+            let eff_agent = agent.unwrap_or_else(|| cfg.worktree.default_agent.clone());
+            let tname = tab_name.unwrap_or_else(|| layout_name.clone());
+            match spawn_layout_tab(
+                &socket,
+                session.or_else(env_session).as_deref(),
+                &tname,
+                &cur_dir,
+                &layout,
+                &eff_agent,
+                prompt.as_deref(),
+                focus,
+            ) {
+                Ok((tab, pane)) => println!("tab={} pane={}", tab.0, pane.0),
+                Err(e) => fail(e),
+            }
+        }
+        Some("wt") | Some("worktree") => {
+            if let Err(e) = wt::run_wt(&socket, &args[1..]) {
+                fail(e);
             }
         }
         Some("theme") => {
@@ -565,10 +1536,11 @@ fn main() {
                             .map(|c| c.display_label())
                             .unwrap_or_else(|| "disabled".to_string());
                         println!(
-                            "ok: {}  theme={}  font=\"{family}\" {:.1}pt  leader={leader}  warnings={}",
+                            "ok: {}  theme={}  font=\"{family}\" {:.1}pt  leader={leader}  layouts={}  warnings={}",
                             path.display(),
                             cfg.theme.name,
                             cfg.font.size,
+                            cfg.layouts.len(),
                             warnings.len()
                         );
                     }
@@ -611,5 +1583,28 @@ fn main() {
         _ => {
             usage();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_named_keys_and_ctrl_chords() {
+        assert_eq!(encode_named_key("Enter"), b"\r");
+        assert_eq!(encode_named_key("Escape"), b"\x1b");
+        assert_eq!(encode_named_key("C-c"), vec![0x03]);
+        assert_eq!(encode_named_key("C-d"), vec![0x04]);
+        assert_eq!(encode_named_key("Up"), b"\x1b[A");
+        assert_eq!(encode_named_key("hello"), b"hello");
+    }
+
+    #[test]
+    fn splits_shell_words_with_quotes() {
+        assert_eq!(
+            split_shell_words("claude --model 'sonnet 4' \"--flag=a b\""),
+            vec!["claude", "--model", "sonnet 4", "--flag=a b"]
+        );
     }
 }

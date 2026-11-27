@@ -339,6 +339,28 @@ pub struct ProgressReport {
     pub progress: Option<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    Idle,
+    Working,
+    Waiting,
+    Done,
+    Error,
+}
+
+impl AgentState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "idle" | "clear" | "none" | "reset" => Some(Self::Idle),
+            "working" | "busy" | "running" | "active" => Some(Self::Working),
+            "waiting" | "input" | "blocked" | "needs_input" | "prompt" => Some(Self::Waiting),
+            "done" | "finished" | "complete" | "completed" | "ok" => Some(Self::Done),
+            "error" | "err" | "failed" | "fail" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
 /// Side-effect events emitted synchronously by `libghostty-vt` during `vt_write`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
@@ -353,6 +375,11 @@ pub enum TerminalEvent {
         body: String,
     },
     ProgressReport(ProgressReport),
+    /// Custom agent status sequence (`OSC 7501;<state>[;<message>] ST/BEL`).
+    AgentStatus {
+        state: AgentState,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1060,6 +1087,112 @@ extern "C" fn on_device_attributes(
     true
 }
 
+/// Zero-allocation streaming byte scanner for custom `OSC 7501;<state>[;<message>]` sequences.
+///
+/// Supports both `BEL` (`0x07`) and `ST` (`ESC \`) terminators as well as 8-bit `OSC` (`0x9d`),
+/// and handles sequences arbitrarily split across `vt_write` chunks. When idle and a chunk
+/// contains no `ESC` (`0x1b`) or `0x9d`, scanning exits in a single slice scan with zero overhead.
+#[derive(Debug, Default)]
+struct Osc7501Scanner {
+    phase: Osc7501Phase,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Osc7501Phase {
+    #[default]
+    Ground,
+    SawEsc,
+    /// Matched `ESC ]`, matching prefix bytes `"7501;"` at index `0..5`.
+    Prefix(u8),
+    /// Collecting payload until BEL (`0x07`) or ST (`ESC \`).
+    Payload,
+    /// Saw `ESC` inside payload; waiting for `\` to finalize ST.
+    PayloadEsc,
+}
+
+impl Osc7501Scanner {
+    const PREFIX: &'static [u8] = b"7501;";
+    const MAX_PAYLOAD: usize = 256;
+
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<TerminalEvent>) {
+        if self.phase == Osc7501Phase::Ground && !bytes.iter().any(|&b| b == 0x1b || b == 0x9d) {
+            return;
+        }
+        for &b in bytes {
+            match self.phase {
+                Osc7501Phase::Ground => {
+                    if b == 0x1b {
+                        self.phase = Osc7501Phase::SawEsc;
+                    } else if b == 0x9d {
+                        self.phase = Osc7501Phase::Prefix(0);
+                    }
+                }
+                Osc7501Phase::SawEsc => {
+                    if b == b']' {
+                        self.phase = Osc7501Phase::Prefix(0);
+                    } else if b == 0x1b {
+                        self.phase = Osc7501Phase::SawEsc;
+                    } else {
+                        self.phase = Osc7501Phase::Ground;
+                    }
+                }
+                Osc7501Phase::Prefix(idx) => {
+                    if b == Self::PREFIX[idx as usize] {
+                        let next = idx + 1;
+                        if next as usize == Self::PREFIX.len() {
+                            self.payload.clear();
+                            self.phase = Osc7501Phase::Payload;
+                        } else {
+                            self.phase = Osc7501Phase::Prefix(next);
+                        }
+                    } else if b == 0x1b {
+                        self.phase = Osc7501Phase::SawEsc;
+                    } else {
+                        self.phase = Osc7501Phase::Ground;
+                    }
+                }
+                Osc7501Phase::Payload => {
+                    if b == 0x07 || b == 0x9c {
+                        self.emit(out);
+                        self.phase = Osc7501Phase::Ground;
+                    } else if b == 0x1b {
+                        self.phase = Osc7501Phase::PayloadEsc;
+                    } else if self.payload.len() < Self::MAX_PAYLOAD {
+                        self.payload.push(b);
+                    }
+                }
+                Osc7501Phase::PayloadEsc => {
+                    if b == b'\\' {
+                        self.emit(out);
+                        self.phase = Osc7501Phase::Ground;
+                    } else if b == b']' {
+                        self.phase = Osc7501Phase::Prefix(0);
+                    } else {
+                        self.phase = Osc7501Phase::Ground;
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit(&mut self, out: &mut Vec<TerminalEvent>) {
+        if let Ok(s) = std::str::from_utf8(&self.payload) {
+            let (state_str, msg) = match s.split_once(';') {
+                Some((st, m)) => (st, m.trim()),
+                None => (s, ""),
+            };
+            if let Some(state) = AgentState::parse(state_str) {
+                out.push(TerminalEvent::AgentStatus {
+                    state,
+                    message: msg.to_string(),
+                });
+            }
+        }
+        self.payload.clear();
+    }
+}
+
 /// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
 ///
 /// Intentionally `!Send` / `!Sync`.
@@ -1073,6 +1206,7 @@ pub struct Terminal {
     mouse_encoder: ffi::GhosttyMouseEncoder,
     mouse_event: ffi::GhosttyMouseEvent,
     callbacks: Box<CallbackState>,
+    osc7501: Osc7501Scanner,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -1289,6 +1423,7 @@ impl Terminal {
             mouse_encoder,
             mouse_event,
             callbacks,
+            osc7501: Osc7501Scanner::default(),
             _not_send_sync: PhantomData,
         };
         term.set_theme(theme);
@@ -1349,6 +1484,7 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
+        self.osc7501.feed(bytes, &mut self.callbacks.events);
         unsafe {
             ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
         }
@@ -2279,8 +2415,27 @@ impl Terminal {
         frame
     }
 
-    /// Capture the current viewport as trimmed plain-text lines (for `iskra capture` / `workmux`).
+    /// Capture the current viewport as trimmed plain-text lines (for `iskra capture`).
     pub fn capture_plain_text(&mut self) -> String {
+        self.capture_plain_lines(None)
+    }
+
+    /// Capture either the current viewport (`max_lines: None`) or the trailing `n` lines
+    /// of full scrollback + active screen (`max_lines: Some(n)`) as trimmed plain UTF-8 text.
+    pub fn capture_plain_lines(&mut self, max_lines: Option<usize>) -> String {
+        if let Some(limit) = max_lines {
+            if limit == 0 {
+                return String::new();
+            }
+            if let Some(formatted) = self.format_screen_plain_lines() {
+                let mut lines: Vec<&str> = formatted.split('\n').map(str::trim_end).collect();
+                while lines.last().is_some_and(|l| l.is_empty()) {
+                    lines.pop();
+                }
+                let start = lines.len().saturating_sub(limit);
+                return lines[start..].join("\n");
+            }
+        }
         let _ = self.update_render_state();
         let dirty = self.extract_dirty_frame(true);
         let mut lines: Vec<String> = dirty
@@ -3116,5 +3271,48 @@ mod tests {
 
         let block_txt = term.extract_screen_range(0, 5, 2, 6, ExtractMode::Block);
         assert_eq!(block_txt, "00\n01\n02");
+
+        // Scrollback tail capture.
+        let tail = term.capture_plain_lines(Some(3));
+        assert_eq!(
+            tail,
+            "line 07 alpha Beta 中x\nline 08 alpha Beta 中x\nline 09 alpha Beta 中x"
+        );
+    }
+
+    #[test]
+    fn parses_osc_7501_agent_status_across_chunks_and_terminators() {
+        let mut term = Terminal::new(40, 4, 10, 20).expect("terminal init");
+        // BEL-terminated sequence split across 3 chunks.
+        term.vt_write(b"hello \x1b]75");
+        term.vt_write(b"01;working;running ");
+        term.vt_write(b"cargo test\x07 world");
+        // ST-terminated sequence in one chunk.
+        term.vt_write(b"\x1b]7501;waiting;approve edit?\x1b\\");
+        // Clear/idle sequence.
+        term.vt_write(b"\x1b]7501;done\x07");
+
+        let events: Vec<TerminalEvent> = term
+            .take_events()
+            .into_iter()
+            .filter(|e| matches!(e, TerminalEvent::AgentStatus { .. }))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                TerminalEvent::AgentStatus {
+                    state: AgentState::Working,
+                    message: "running cargo test".to_string(),
+                },
+                TerminalEvent::AgentStatus {
+                    state: AgentState::Waiting,
+                    message: "approve edit?".to_string(),
+                },
+                TerminalEvent::AgentStatus {
+                    state: AgentState::Done,
+                    message: String::new(),
+                },
+            ]
+        );
     }
 }
