@@ -1,4 +1,4 @@
-//! `iskra-gui` Slice 3A entrypoint: multi-pane Wayland + `wgpu` client attached to `iskra-server`.
+//! `iskra-gui` Slice 4A entrypoint: configurable, themed multi-pane Wayland + `wgpu` client attached to `iskra-server`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iskra_config::{ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, default_config_path};
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, to_wire_key_event,
@@ -14,11 +15,12 @@ use iskra_gui::keys::{
 use iskra_gui::renderer::{GpuRenderer, SceneChrome, TabHitbox, tab_bar_height};
 use iskra_gui::selection::{Selection, SelectionMode};
 use iskra_gui::text::TextEngine;
+use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId, WireKeyAction,
     WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState, default_socket_path,
 };
-use iskra_vt::{Frame, Key, Theme};
+use iskra_vt::{Frame, Key, Rgb};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
@@ -56,8 +58,7 @@ use smithay_client_toolkit::{
     delegate_xdg_window, registry_handlers,
 };
 
-const FONT_SIZE_PT: f32 = 12.0;
-const PADDING_LOGICAL: f32 = 6.0;
+const FONT_ZOOM_STEP_PT: f32 = 1.0;
 
 struct Toast {
     title: String,
@@ -80,6 +81,12 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, App>,
+
+    config_path: PathBuf,
+    config: Config,
+    chrome_colors: ChromeColors,
+    font_size_offset_pt: f32,
+    config_watcher: Option<ConfigWatcher>,
 
     renderer: Option<GpuRenderer>,
     text: TextEngine,
@@ -138,8 +145,121 @@ impl App {
         )
     }
 
+    fn effective_font_size_pt(&self) -> f32 {
+        (self.config.font.size + self.font_size_offset_pt).clamp(MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT)
+    }
+
+    fn show_toast(&mut self, title: impl Into<String>, body: impl Into<String>, dur: Duration) {
+        self.toast = Some(Toast {
+            title: title.into(),
+            body: body.into(),
+            expires_at: Instant::now() + dur,
+        });
+        self.request_redraw();
+    }
+
+    fn apply_font_zoom(&mut self, new_offset_pt: f32) {
+        let clamped_size =
+            (self.config.font.size + new_offset_pt).clamp(MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT);
+        let actual_offset = clamped_size - self.config.font.size;
+        if (actual_offset - self.font_size_offset_pt).abs() < 0.01 {
+            return;
+        }
+        self.font_size_offset_pt = actual_offset;
+        let changed = self.text.reconfigure(
+            self.config.font.family.as_deref(),
+            clamped_size,
+            self.config.font.line_height,
+            self.scale_factor as f32,
+        );
+        if changed {
+            self.selection = None;
+            self.selecting = false;
+            self.send_resize();
+        }
+        let body = format!("{clamped_size:.1} pt · {}", self.text.family_name());
+        self.show_toast("Font", body, Duration::from_millis(1400));
+    }
+
+    fn reload_config(&mut self, sync_theme_to_server: bool) {
+        match Config::load_from_path(&self.config_path) {
+            Ok((new_cfg, warnings)) => {
+                for w in &warnings {
+                    eprintln!(
+                        "iskra-gui config warning ({}): {w}",
+                        self.config_path.display()
+                    );
+                }
+                let base_font_changed = (new_cfg.font.size - self.config.font.size).abs() >= 0.01;
+                if base_font_changed {
+                    self.font_size_offset_pt = 0.0;
+                }
+                let pad_changed =
+                    (new_cfg.window.padding - self.config.window.padding).abs() >= 0.01;
+                let theme_changed = new_cfg.theme != self.config.theme;
+
+                self.config = new_cfg;
+                self.chrome_colors = self.config.chrome_colors();
+                self.keys.set_config(self.config.keys.clone());
+
+                let fg = Rgb::new(
+                    self.config.theme.foreground.r,
+                    self.config.theme.foreground.g,
+                    self.config.theme.foreground.b,
+                );
+                let bg = Rgb::new(
+                    self.config.theme.background.r,
+                    self.config.theme.background.g,
+                    self.config.theme.background.b,
+                );
+                self.fallback_frame.default_fg = fg;
+                self.fallback_frame.default_bg = bg;
+
+                let eff_pt = self.effective_font_size_pt();
+                let font_changed = self.text.reconfigure(
+                    self.config.font.family.as_deref(),
+                    eff_pt,
+                    self.config.font.line_height,
+                    self.scale_factor as f32,
+                );
+                if font_changed || pad_changed {
+                    self.selection = None;
+                    self.selecting = false;
+                    self.send_resize();
+                }
+                if sync_theme_to_server && theme_changed {
+                    let _ = self.client.send(&ClientMsg::SetTheme {
+                        theme: self.config.wire_theme(),
+                    });
+                }
+                let warn_note = if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} warning)", warnings.len())
+                };
+                self.show_toast(
+                    "Config reloaded",
+                    format!(
+                        "{} · {:.1}pt {}{warn_note}",
+                        self.config.theme.name,
+                        eff_pt,
+                        self.text.family_name()
+                    ),
+                    Duration::from_millis(2000),
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "iskra-gui config error ({}): {err}",
+                    self.config_path.display()
+                );
+                self.show_toast("Config error", err, Duration::from_secs(4));
+            }
+        }
+    }
+
     fn padding_px(&self) -> f32 {
-        (PADDING_LOGICAL * self.scale_factor.max(1) as f32).round()
+        (self.config.window.padding * self.scale_factor.max(1) as f32).round()
     }
 
     fn grid_dimensions(&self) -> (u16, u16, u32, u32) {
@@ -196,6 +316,12 @@ impl App {
             .as_ref()
             .filter(|t| t.expires_at > Instant::now())
             .map(|t| (t.title.as_str(), t.body.as_str()));
+        let font_info = format!(
+            "{:.1}pt {}",
+            self.effective_font_size_pt(),
+            self.text.family_name()
+        );
+        let leader_label = self.keys.leader_label();
         let chrome = SceneChrome {
             padding: pad,
             window_focused: self.focused,
@@ -203,6 +329,10 @@ impl App {
             leader_active: self.keys.is_leader_active(),
             kitty_flags: self.kitty_flags,
             session_name: &self.session_name,
+            theme_name: &self.config.theme.name,
+            font_info: &font_info,
+            leader_label: &leader_label,
+            chrome_colors: &self.chrome_colors,
             selection: self.selection,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             attention_tabs: &self.attention_tabs,
@@ -464,6 +594,9 @@ impl App {
             ServerMsg::SessionClosed { .. } => {
                 self.exit = true;
             }
+            ServerMsg::ConfigReloaded => {
+                self.reload_config(false);
+            }
             ServerMsg::Error { message } => {
                 eprintln!("iskra-server error: {message}");
             }
@@ -687,6 +820,18 @@ impl App {
                             });
                         }
                     }
+                    LocalAction::FontIncrease => {
+                        self.apply_font_zoom(self.font_size_offset_pt + FONT_ZOOM_STEP_PT);
+                    }
+                    LocalAction::FontDecrease => {
+                        self.apply_font_zoom(self.font_size_offset_pt - FONT_ZOOM_STEP_PT);
+                    }
+                    LocalAction::FontReset if action == WireKeyAction::Press => {
+                        self.apply_font_zoom(0.0);
+                    }
+                    LocalAction::ReloadConfig if action == WireKeyAction::Press => {
+                        self.reload_config(true);
+                    }
                     _ => {}
                 }
                 return;
@@ -762,7 +907,13 @@ impl CompositorHandler for App {
         if self.scale_factor != new_factor {
             self.scale_factor = new_factor;
             self.window.wl_surface().set_buffer_scale(new_factor);
-            self.text.set_scale(FONT_SIZE_PT, new_factor as f32);
+            let eff_pt = self.effective_font_size_pt();
+            self.text.reconfigure(
+                self.config.font.family.as_deref(),
+                eff_pt,
+                self.config.font.line_height,
+                new_factor as f32,
+            );
             let (pw, ph) = self.physical_size();
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.resize(pw, ph);
@@ -1527,10 +1678,11 @@ fn spawn_desktop_notification(title: &str, body: &str) {
         .spawn();
 }
 
-fn parse_args() -> (String, PathBuf) {
+fn parse_args() -> (String, PathBuf, PathBuf, bool) {
     let mut args = std::env::args().skip(1);
     let mut session = "main".to_string();
     let mut socket: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1542,14 +1694,43 @@ fn parse_args() -> (String, PathBuf) {
             "--socket" => {
                 socket = args.next().map(PathBuf::from);
             }
+            "--config" => {
+                config = args.next().map(PathBuf::from);
+            }
             _ => {}
         }
     }
-    (session, socket.unwrap_or_else(default_socket_path))
+    let explicit_config = config.is_some();
+    (
+        session,
+        socket.unwrap_or_else(default_socket_path),
+        config.unwrap_or_else(default_config_path),
+        explicit_config,
+    )
 }
 
 fn main() -> std::process::ExitCode {
-    let (session_name, socket_path) = parse_args();
+    let (session_name, socket_path, config_path, explicit_config) = parse_args();
+    let (config, initial_toast) = match Config::load_from_path(&config_path) {
+        Ok((cfg, warnings)) => {
+            for w in &warnings {
+                eprintln!("iskra-gui config warning ({}): {w}", config_path.display());
+            }
+            (cfg, None)
+        }
+        Err(err) => {
+            eprintln!("iskra-gui config error ({}): {err}", config_path.display());
+            (
+                Config::default(),
+                Some(Toast {
+                    title: "Config error".to_string(),
+                    body: err,
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                }),
+            )
+        }
+    };
+    let chrome_colors = config.chrome_colors();
 
     let conn = Connection::connect_to_env().expect("connect to Wayland display");
     let (globals, event_queue) = registry_queue_init(&conn).expect("init Wayland registry");
@@ -1571,15 +1752,21 @@ fn main() -> std::process::ExitCode {
     window.set_min_size(Some((240, 160)));
     window.commit();
 
-    let text = TextEngine::new(FONT_SIZE_PT, 1.0);
+    let text = TextEngine::with_options(
+        config.font.family.as_deref(),
+        config.font.size,
+        config.font.line_height,
+        1.0,
+    );
     let m = text.metrics();
     let bar_h = tab_bar_height(m.height);
-    let init_w = 1000u32;
-    let init_h = 680u32;
-    let init_cols = ((init_w as f32 - PADDING_LOGICAL * 2.0) / m.width)
+    let init_w = config.window.width;
+    let init_h = config.window.height;
+    let init_pad = config.window.padding;
+    let init_cols = ((init_w as f32 - init_pad * 2.0) / m.width)
         .floor()
         .max(1.0) as u16;
-    let init_rows = ((init_h as f32 - bar_h - PADDING_LOGICAL * 2.0) / m.height)
+    let init_rows = ((init_h as f32 - bar_h - init_pad * 2.0) / m.height)
         .floor()
         .max(1.0) as u16;
 
@@ -1599,6 +1786,40 @@ fn main() -> std::process::ExitCode {
             cell_height_px: m.height.round() as u32,
         })
         .expect("send Attach");
+    if explicit_config {
+        let _ = client.send(&ClientMsg::SetTheme {
+            theme: config.wire_theme(),
+        });
+    }
+
+    let config_watcher = match ConfigWatcher::new(&config_path) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!(
+                "iskra-gui: failed to watch {}: {err}",
+                config_path.display()
+            );
+            None
+        }
+    };
+    if let Some(ref watcher) = config_watcher {
+        let watch_fd = watcher.as_raw_fd();
+        let watch_source = Generic::new(
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(watch_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+        let _ = loop_handle.insert_source(watch_source, move |_, _, app: &mut App| {
+            let changed = app
+                .config_watcher
+                .as_ref()
+                .is_some_and(ConfigWatcher::drain_matches);
+            if changed {
+                app.reload_config(true);
+            }
+            Ok(PostAction::Continue)
+        });
+    }
 
     let server_raw_fd = client.as_fd().as_raw_fd();
     let server_source = Generic::new(
@@ -1656,8 +1877,21 @@ fn main() -> std::process::ExitCode {
         .insert(loop_handle.clone())
         .expect("register Wayland source");
 
-    let theme = Theme::kanagawa();
-    let fallback_frame = Frame::blank(init_cols, init_rows, theme.foreground, theme.background);
+    let fallback_frame = Frame::blank(
+        init_cols,
+        init_rows,
+        Rgb::new(
+            config.theme.foreground.r,
+            config.theme.foreground.g,
+            config.theme.foreground.b,
+        ),
+        Rgb::new(
+            config.theme.background.r,
+            config.theme.background.g,
+            config.theme.background.b,
+        ),
+    );
+    let keys = KeyDispatcher::with_config(config.keys.clone());
 
     let debug_keys = std::env::var("ISKRA_DEBUG_KEYS")
         .map(|v| !v.is_empty() && v != "0")
@@ -1684,6 +1918,11 @@ fn main() -> std::process::ExitCode {
         keyboard: None,
         pointer: None,
         loop_handle,
+        config_path,
+        config,
+        chrome_colors,
+        font_size_offset_pt: 0.0,
+        config_watcher,
         renderer: None,
         text,
         client,
@@ -1706,7 +1945,7 @@ fn main() -> std::process::ExitCode {
         pane_progress: HashMap::new(),
         hovered_link: None,
         last_link_query: None,
-        toast: None,
+        toast: initial_toast,
         logical_width: init_w,
         logical_height: init_h,
         scale_factor: 1,
@@ -1718,7 +1957,7 @@ fn main() -> std::process::ExitCode {
         debug_render,
         start_time: Instant::now(),
         modifiers: Modifiers::default(),
-        keys: KeyDispatcher::new(),
+        keys,
         needs_redraw: true,
         pending_frame_ack: None,
         last_ipc_ms: 0.0,

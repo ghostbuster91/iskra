@@ -1,0 +1,874 @@
+//! Shared static configuration loader, validation, themes, and keybinding specs for `iskra`.
+
+pub mod theme;
+pub mod toml;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use iskra_proto::{Direction, SplitAxis, WireRgb, WireTheme};
+pub use theme::{
+    BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, ThemePalette, format_hex_rgb, parse_hex_rgb,
+};
+
+pub const DEFAULT_FONT_SIZE_PT: f32 = 12.0;
+pub const MIN_FONT_SIZE_PT: f32 = 6.0;
+pub const MAX_FONT_SIZE_PT: f32 = 48.0;
+pub const DEFAULT_LINE_HEIGHT: f32 = 1.25;
+pub const DEFAULT_PADDING_LOGICAL: f32 = 6.0;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1000;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 680;
+pub const DEFAULT_SCROLLBACK_LINES: usize = 100_000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontConfig {
+    pub family: Option<String>,
+    pub size: f32,
+    pub line_height: f32,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            family: None,
+            size: DEFAULT_FONT_SIZE_PT,
+            line_height: DEFAULT_LINE_HEIGHT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowConfig {
+    pub padding: f32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            padding: DEFAULT_PADDING_LOGICAL,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalConfig {
+    pub scrollback_lines: usize,
+    pub shell: Option<String>,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
+            shell: None,
+        }
+    }
+}
+
+/// Modifier flags for a configured key combination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ModSpec {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
+/// Logical key trigger in `config.toml` (e.g. `ctrl+b`, `ctrl+shift+r`, `alt+left`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeyChord {
+    pub mods: ModSpec,
+    /// Normalized lowercase key token (e.g. `"b"`, `"equal"`, `"left"`, `"f1"`, `"space"`).
+    pub key: String,
+}
+
+impl KeyChord {
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.mods.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.mods.alt {
+            parts.push("Alt");
+        }
+        if self.mods.shift {
+            parts.push("Shift");
+        }
+        if self.mods.logo {
+            parts.push("Super");
+        }
+        let key_str = match self.key.as_str() {
+            "equal" => "=",
+            "minus" => "-",
+            "space" => "Space",
+            "enter" => "Enter",
+            "tab" => "Tab",
+            "escape" => "Esc",
+            "left" => "Left",
+            "right" => "Right",
+            "up" => "Up",
+            "down" => "Down",
+            other => other,
+        };
+        if parts.is_empty() {
+            key_str.to_string()
+        } else {
+            format!("{}+{key_str}", parts.join("+"))
+        }
+    }
+}
+
+/// Action name parsed from `[keys.direct]` or `[keys.leader_bindings]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigAction {
+    None,
+    ToggleOverlay,
+    CopySelection,
+    PasteClipboard,
+    Detach,
+    ScrollUp(isize),
+    ScrollDown(isize),
+    JumpPrompt(isize),
+    NewTab,
+    NextTab,
+    PrevTab,
+    SelectTab {
+        index: usize,
+        create_if_missing: bool,
+    },
+    StartRenameTab,
+    Split(SplitAxis),
+    ClosePane,
+    ToggleZoom,
+    FocusDir(Direction),
+    ResizeDir(Direction),
+    TogglePopup,
+    FontIncrease,
+    FontDecrease,
+    FontReset,
+    ReloadConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysConfig {
+    /// Leader/prefix key chord (`None` disables leader mode completely).
+    pub leader: Option<KeyChord>,
+    /// User overrides for direct (non-leader) bindings.
+    pub direct: Vec<(KeyChord, ConfigAction)>,
+    /// User overrides for post-leader bindings (either character/key name or modifier+key).
+    pub leader_bindings: Vec<(String, ConfigAction)>,
+}
+
+impl Default for KeysConfig {
+    fn default() -> Self {
+        Self {
+            leader: Some(KeyChord {
+                mods: ModSpec {
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                    logo: false,
+                },
+                key: "b".to_string(),
+            }),
+            direct: Vec::new(),
+            leader_bindings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub font: FontConfig,
+    pub window: WindowConfig,
+    pub terminal: TerminalConfig,
+    pub theme: ThemePalette,
+    pub chrome_overrides: ChromeOverrides,
+    pub keys: KeysConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            font: FontConfig::default(),
+            window: WindowConfig::default(),
+            terminal: TerminalConfig::default(),
+            theme: ThemePalette::kanagawa(),
+            chrome_overrides: ChromeOverrides::default(),
+            keys: KeysConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn chrome_colors(&self) -> ChromeColors {
+        self.theme.derive_chrome(&self.chrome_overrides)
+    }
+
+    pub fn wire_theme(&self) -> WireTheme {
+        WireTheme {
+            foreground: self.theme.foreground,
+            background: self.theme.background,
+            cursor: self.theme.cursor,
+            ansi_16: self.theme.ansi_16,
+        }
+    }
+
+    /// Parse TOML text into a validated `Config` alongside any non-fatal warnings.
+    pub fn parse_toml(input: &str) -> Result<(Self, Vec<String>), String> {
+        let root = toml::parse(input).map_err(|e| format!("TOML syntax error: {e}"))?;
+        let mut cfg = Self::default();
+        let mut warnings = Vec::new();
+
+        for (section, value) in &root {
+            match section.as_str() {
+                "font" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`font` must be a table".to_string());
+                        continue;
+                    };
+                    parse_font_section(tbl, &mut cfg.font, &mut warnings);
+                }
+                "window" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`window` must be a table".to_string());
+                        continue;
+                    };
+                    parse_window_section(tbl, &mut cfg.window, &mut warnings);
+                }
+                "terminal" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`terminal` must be a table".to_string());
+                        continue;
+                    };
+                    parse_terminal_section(tbl, &mut cfg.terminal, &mut warnings);
+                }
+                "theme" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`theme` must be a table".to_string());
+                        continue;
+                    };
+                    parse_theme_section(
+                        tbl,
+                        &mut cfg.theme,
+                        &mut cfg.chrome_overrides,
+                        &mut warnings,
+                    );
+                }
+                "keys" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`keys` must be a table".to_string());
+                        continue;
+                    };
+                    parse_keys_section(tbl, &mut cfg.keys, &mut warnings);
+                }
+                other => {
+                    warnings.push(format!("unknown top-level config section `{other}`"));
+                }
+            }
+        }
+
+        Ok((cfg, warnings))
+    }
+
+    /// Load `Config` from `path`. If the file does not exist, returns `(Config::default(), vec![])`.
+    pub fn load_from_path(path: &Path) -> Result<(Self, Vec<String>), String> {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Self::parse_toml(&contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), Vec::new())),
+            Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+        }
+    }
+}
+
+/// Resolve the default config file path (`$ISKRA_CONFIG`, else `$XDG_CONFIG_HOME/iskra/config.toml`,
+/// else `$HOME/.config/iskra/config.toml`).
+pub fn default_config_path() -> PathBuf {
+    if let Ok(path) = std::env::var("ISKRA_CONFIG")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("iskra").join("config.toml");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("iskra")
+            .join("config.toml");
+    }
+    PathBuf::from("iskra.toml")
+}
+
+/// Parse a chord string such as `"ctrl+b"`, `"ctrl+shift+r"`, `"alt+left"`, `"ctrl+="`.
+pub fn parse_key_chord(spec: &str) -> Result<KeyChord, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty key binding".to_string());
+    }
+
+    // Handle trailing `+` key (e.g. `ctrl++` or `ctrl+shift++`).
+    let (prefix_part, trailing_plus) = if trimmed == "+" {
+        ("", true)
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix, true)
+    } else {
+        (trimmed, false)
+    };
+
+    let mut mods = ModSpec::default();
+    let mut key: Option<String> = None;
+
+    if !prefix_part.is_empty() {
+        let parts: Vec<&str> = prefix_part.split('+').collect();
+        let last_idx = parts.len() - 1;
+        for (idx, raw_part) in parts.iter().enumerate() {
+            let token = raw_part.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                return Err(format!("invalid key binding `{spec}`"));
+            }
+            if !trailing_plus && idx == last_idx {
+                key = Some(normalize_key_token(&token));
+            } else {
+                match token.as_str() {
+                    "ctrl" | "control" | "c" => mods.ctrl = true,
+                    "alt" | "meta" | "m" => mods.alt = true,
+                    "shift" | "s" => mods.shift = true,
+                    "super" | "logo" | "win" | "cmd" => mods.logo = true,
+                    _ => return Err(format!("unknown modifier `{raw_part}` in `{spec}`")),
+                }
+            }
+        }
+    }
+
+    if trailing_plus {
+        key = Some("equal".to_string());
+    }
+
+    let key = key.ok_or_else(|| format!("missing key in `{spec}`"))?;
+    Ok(KeyChord { mods, key })
+}
+
+pub fn normalize_key_token(tok: &str) -> String {
+    match tok {
+        "=" | "plus" | "+" | "equals" => "equal".to_string(),
+        "-" | "underscore" => "minus".to_string(),
+        " " | "spc" => "space".to_string(),
+        "return" | "cr" => "enter".to_string(),
+        "esc" => "escape".to_string(),
+        "bs" => "backspace".to_string(),
+        "del" => "delete".to_string(),
+        "arrow_left" | "arrowleft" => "left".to_string(),
+        "arrow_right" | "arrowright" => "right".to_string(),
+        "arrow_up" | "arrowup" => "up".to_string(),
+        "arrow_down" | "arrowdown" => "down".to_string(),
+        "pageup" | "pgup" => "page_up".to_string(),
+        "pagedown" | "pgdn" => "page_down".to_string(),
+        "," => "comma".to_string(),
+        "." => "period".to_string(),
+        "/" => "slash".to_string(),
+        "\\" => "backslash".to_string(),
+        ";" => "semicolon".to_string(),
+        "'" => "quote".to_string(),
+        "[" => "bracket_left".to_string(),
+        "]" => "bracket_right".to_string(),
+        "`" => "backquote".to_string(),
+        "kp_add" | "numpad+" => "numpad_add".to_string(),
+        "kp_subtract" | "numpad-" => "numpad_subtract".to_string(),
+        "kp_0" | "numpad0" => "numpad_0".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
+    let norm = spec.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some(rest) = norm.strip_prefix("select_tab_or_create_") {
+        let idx: usize = rest
+            .parse()
+            .map_err(|_| format!("invalid tab index in action `{spec}`"))?;
+        if (1..=10).contains(&idx) {
+            return Ok(ConfigAction::SelectTab {
+                index: idx,
+                create_if_missing: true,
+            });
+        }
+        return Err(format!("tab index out of range 1..=10 in `{spec}`"));
+    }
+    if let Some(rest) = norm.strip_prefix("select_tab_") {
+        let idx: usize = rest
+            .parse()
+            .map_err(|_| format!("invalid tab index in action `{spec}`"))?;
+        if (1..=10).contains(&idx) {
+            return Ok(ConfigAction::SelectTab {
+                index: idx,
+                create_if_missing: false,
+            });
+        }
+        return Err(format!("tab index out of range 1..=10 in `{spec}`"));
+    }
+    match norm.as_str() {
+        "none" | "unbind" | "disabled" => Ok(ConfigAction::None),
+        "toggle_overlay" | "overlay" => Ok(ConfigAction::ToggleOverlay),
+        "copy_selection" | "copy" => Ok(ConfigAction::CopySelection),
+        "paste_clipboard" | "paste" => Ok(ConfigAction::PasteClipboard),
+        "detach" => Ok(ConfigAction::Detach),
+        "scroll_up" => Ok(ConfigAction::ScrollUp(-10)),
+        "scroll_down" => Ok(ConfigAction::ScrollDown(10)),
+        "prompt_prev" | "jump_prompt_prev" => Ok(ConfigAction::JumpPrompt(-1)),
+        "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpPrompt(1)),
+        "new_tab" => Ok(ConfigAction::NewTab),
+        "next_tab" => Ok(ConfigAction::NextTab),
+        "prev_tab" => Ok(ConfigAction::PrevTab),
+        "rename_tab" | "start_rename_tab" => Ok(ConfigAction::StartRenameTab),
+        "split_horizontal" | "split_h" => Ok(ConfigAction::Split(SplitAxis::Horizontal)),
+        "split_vertical" | "split_v" => Ok(ConfigAction::Split(SplitAxis::Vertical)),
+        "close_pane" => Ok(ConfigAction::ClosePane),
+        "toggle_zoom" | "zoom" => Ok(ConfigAction::ToggleZoom),
+        "focus_left" => Ok(ConfigAction::FocusDir(Direction::Left)),
+        "focus_right" => Ok(ConfigAction::FocusDir(Direction::Right)),
+        "focus_up" => Ok(ConfigAction::FocusDir(Direction::Up)),
+        "focus_down" => Ok(ConfigAction::FocusDir(Direction::Down)),
+        "resize_left" => Ok(ConfigAction::ResizeDir(Direction::Left)),
+        "resize_right" => Ok(ConfigAction::ResizeDir(Direction::Right)),
+        "resize_up" => Ok(ConfigAction::ResizeDir(Direction::Up)),
+        "resize_down" => Ok(ConfigAction::ResizeDir(Direction::Down)),
+        "toggle_popup" | "popup" => Ok(ConfigAction::TogglePopup),
+        "font_increase" | "increase_font_size" => Ok(ConfigAction::FontIncrease),
+        "font_decrease" | "decrease_font_size" => Ok(ConfigAction::FontDecrease),
+        "font_reset" | "reset_font_size" => Ok(ConfigAction::FontReset),
+        "reload_config" | "reload" => Ok(ConfigAction::ReloadConfig),
+        _ => Err(format!("unknown action `{spec}`")),
+    }
+}
+
+fn parse_font_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut FontConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "family" => match v.as_str() {
+                Some(s) => {
+                    let t = s.trim();
+                    out.family = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                None => warnings.push("`font.family` must be a string".to_string()),
+            },
+            "size" => match v.as_f64() {
+                Some(sz) if sz.is_finite() => {
+                    out.size = (sz as f32).clamp(MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT);
+                }
+                _ => warnings.push("`font.size` must be a number".to_string()),
+            },
+            "line_height" => match v.as_f64() {
+                Some(lh) if lh.is_finite() => {
+                    out.line_height = (lh as f32).clamp(0.9, 2.5);
+                }
+                _ => warnings.push("`font.line_height` must be a number".to_string()),
+            },
+            other => warnings.push(format!("unknown key `font.{other}`")),
+        }
+    }
+}
+
+fn parse_window_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut WindowConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "padding" => match v.as_f64() {
+                Some(p) if p.is_finite() => out.padding = (p as f32).clamp(0.0, 64.0),
+                _ => warnings.push("`window.padding` must be a number".to_string()),
+            },
+            "width" => match v.as_i64() {
+                Some(w) if w >= 240 => out.width = (w as u32).min(8192),
+                _ => warnings.push("`window.width` must be an integer >= 240".to_string()),
+            },
+            "height" => match v.as_i64() {
+                Some(h) if h >= 160 => out.height = (h as u32).min(8192),
+                _ => warnings.push("`window.height` must be an integer >= 160".to_string()),
+            },
+            other => warnings.push(format!("unknown key `window.{other}`")),
+        }
+    }
+}
+
+fn parse_terminal_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut TerminalConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "scrollback_lines" => match v.as_i64() {
+                Some(n) if n >= 0 => out.scrollback_lines = (n as usize).min(10_000_000),
+                _ => warnings
+                    .push("`terminal.scrollback_lines` must be a non-negative integer".to_string()),
+            },
+            "shell" => match v.as_str() {
+                Some(s) => {
+                    let t = s.trim();
+                    out.shell = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                None => warnings.push("`terminal.shell` must be a string".to_string()),
+            },
+            other => warnings.push(format!("unknown key `terminal.{other}`")),
+        }
+    }
+}
+
+fn parse_rgb_value(key: &str, v: &toml::Value, warnings: &mut Vec<String>) -> Option<WireRgb> {
+    match v.as_str() {
+        Some(s) => match parse_hex_rgb(s) {
+            Ok(rgb) => Some(rgb),
+            Err(e) => {
+                warnings.push(format!("`{key}`: {e}"));
+                None
+            }
+        },
+        None => {
+            warnings.push(format!("`{key}` must be a `#RRGGBB` string"));
+            None
+        }
+    }
+}
+
+fn parse_theme_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut ThemePalette,
+    chrome: &mut ChromeOverrides,
+    warnings: &mut Vec<String>,
+) {
+    // Apply preset `name` first so explicit color overrides take precedence regardless of key order.
+    if let Some(name_val) = tbl.get("name") {
+        match name_val.as_str() {
+            Some(name) => {
+                if let Some(preset) = ThemePalette::by_name(name) {
+                    *out = preset;
+                } else {
+                    warnings.push(format!(
+                        "unknown theme `{name}` (available: {})",
+                        BUILTIN_THEME_NAMES.join(", ")
+                    ));
+                }
+            }
+            None => warnings.push("`theme.name` must be a string".to_string()),
+        }
+    }
+
+    for (k, v) in tbl {
+        match k.as_str() {
+            "name" => {}
+            "foreground" => {
+                if let Some(c) = parse_rgb_value("theme.foreground", v, warnings) {
+                    out.foreground = c;
+                }
+            }
+            "background" => {
+                if let Some(c) = parse_rgb_value("theme.background", v, warnings) {
+                    out.background = c;
+                }
+            }
+            "cursor" => {
+                if let Some(c) = parse_rgb_value("theme.cursor", v, warnings) {
+                    out.cursor = c;
+                }
+            }
+            "palette" => {
+                match v.as_array() {
+                    Some(arr) => {
+                        if arr.len() > 16 {
+                            warnings.push("`theme.palette` supports up to 16 ANSI entries; extra entries ignored".to_string());
+                        }
+                        for (idx, item) in arr.iter().take(16).enumerate() {
+                            if let Some(c) =
+                                parse_rgb_value(&format!("theme.palette[{idx}]"), item, warnings)
+                            {
+                                out.ansi_16[idx] = c;
+                            }
+                        }
+                    }
+                    None => warnings
+                        .push("`theme.palette` must be an array of `#RRGGBB` strings".to_string()),
+                }
+            }
+            "chrome" => match v.as_table() {
+                Some(ctbl) => parse_chrome_section(ctbl, chrome, warnings),
+                None => warnings.push("`theme.chrome` must be a table".to_string()),
+            },
+            other => {
+                if let Some(idx_str) = other.strip_prefix("color")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && idx < 16
+                {
+                    if let Some(c) = parse_rgb_value(&format!("theme.{other}"), v, warnings) {
+                        out.ansi_16[idx] = c;
+                    }
+                } else {
+                    warnings.push(format!("unknown key `theme.{other}`"));
+                }
+            }
+        }
+    }
+}
+
+fn parse_chrome_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut ChromeOverrides,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "tab_bar_bg" => {
+                out.tab_bar_bg = parse_rgb_value("theme.chrome.tab_bar_bg", v, warnings)
+            }
+            "tab_bar_border" => {
+                out.tab_bar_border = parse_rgb_value("theme.chrome.tab_bar_border", v, warnings);
+            }
+            "active_border" => {
+                out.active_border = parse_rgb_value("theme.chrome.active_border", v, warnings);
+            }
+            "inactive_border" => {
+                out.inactive_border = parse_rgb_value("theme.chrome.inactive_border", v, warnings);
+            }
+            "accent" => out.accent = parse_rgb_value("theme.chrome.accent", v, warnings),
+            "leader_bg" => out.leader_bg = parse_rgb_value("theme.chrome.leader_bg", v, warnings),
+            "selection_bg" => {
+                out.selection_bg = parse_rgb_value("theme.chrome.selection_bg", v, warnings);
+            }
+            "inactive_dim_alpha" => match v.as_f64() {
+                Some(a) if a.is_finite() => {
+                    out.inactive_dim_alpha = Some((a as f32).clamp(0.0, 0.65))
+                }
+                _ => {
+                    warnings.push("`theme.chrome.inactive_dim_alpha` must be a number".to_string())
+                }
+            },
+            other => warnings.push(format!("unknown key `theme.chrome.{other}`")),
+        }
+    }
+}
+
+fn parse_keys_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut KeysConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "leader" => match v.as_str() {
+                Some(s) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if norm.is_empty() || norm == "none" || norm == "disabled" {
+                        out.leader = None;
+                    } else {
+                        match parse_key_chord(s) {
+                            Ok(chord) => out.leader = Some(chord),
+                            Err(e) => warnings.push(format!("`keys.leader`: {e}")),
+                        }
+                    }
+                }
+                None => {
+                    warnings.push("`keys.leader` must be a string (e.g. \"ctrl+b\")".to_string())
+                }
+            },
+            "direct" => match v.as_table() {
+                Some(dtbl) => {
+                    for (bind_str, act_val) in dtbl {
+                        let Some(act_str) = act_val.as_str() else {
+                            warnings.push(format!(
+                                "`keys.direct.\"{bind_str}\"` must be a string action"
+                            ));
+                            continue;
+                        };
+                        match (parse_key_chord(bind_str), parse_action(act_str)) {
+                            (Ok(chord), Ok(act)) => out.direct.push((chord, act)),
+                            (Err(e), _) => warnings.push(format!("`keys.direct`: {e}")),
+                            (_, Err(e)) => {
+                                warnings.push(format!("`keys.direct.\"{bind_str}\"`: {e}"))
+                            }
+                        }
+                    }
+                }
+                None => warnings.push("`keys.direct` must be a table".to_string()),
+            },
+            "leader_bindings" => match v.as_table() {
+                Some(ltbl) => {
+                    for (bind_str, act_val) in ltbl {
+                        let Some(act_str) = act_val.as_str() else {
+                            warnings.push(format!(
+                                "`keys.leader_bindings.\"{bind_str}\"` must be a string action"
+                            ));
+                            continue;
+                        };
+                        match parse_action(act_str) {
+                            Ok(act) => out.leader_bindings.push((bind_str.clone(), act)),
+                            Err(e) => {
+                                warnings
+                                    .push(format!("`keys.leader_bindings.\"{bind_str}\"`: {e}"));
+                            }
+                        }
+                    }
+                }
+                None => warnings.push("`keys.leader_bindings` must be a table".to_string()),
+            },
+            other => warnings.push(format!("unknown key `keys.{other}`")),
+        }
+    }
+}
+
+/// Generate a well-documented starter `config.toml` for `iskra config init`.
+pub fn default_config_toml() -> String {
+    r##"# iskra configuration (`~/.config/iskra/config.toml`)
+# Changes are hot-reloaded live by `iskra-gui` (or via `iskra reload-config` / `Ctrl+Shift+R`).
+
+[font]
+# Leave commented to auto-select JetBrains Mono Nerd Font / monospace.
+# family = "JetBrains Mono Nerd Font"
+size = 12.0
+line_height = 1.25
+
+[window]
+padding = 6.0
+width = 1000
+height = 680
+
+[terminal]
+scrollback_lines = 100000
+# shell = "/run/current-system/sw/bin/zsh"
+
+[theme]
+# Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
+# catppuccin-mocha, catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord
+name = "kanagawa"
+# Optional color overrides on top of the selected theme:
+# foreground = "#dcd7ba"
+# background = "#1f1f28"
+# cursor = "#c8c093"
+# color4 = "#7e9cd8"
+
+[theme.chrome]
+# All GPU chrome colors are derived automatically from [theme].
+# Uncomment any field below to override it:
+# active_border = "#7e9cd8"
+# inactive_dim_alpha = 0.22
+
+[keys]
+# Prefix key for tmux-style multiplexing ("ctrl+b", "ctrl+a", "ctrl+space", or "none").
+leader = "ctrl+b"
+
+[keys.direct]
+# Override or add direct keybindings (use "none" to unbind a default):
+# "ctrl+equal" = "font_increase"
+# "ctrl+minus" = "font_decrease"
+# "ctrl+0" = "font_reset"
+# "ctrl+shift+r" = "reload_config"
+
+[keys.leader_bindings]
+# Override or add post-leader keybindings:
+# "r" = "reload_config"
+"##
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_toml_parses_cleanly_with_zero_warnings() {
+        let (cfg, warnings) = Config::parse_toml(&default_config_toml()).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.theme.name, "kanagawa");
+        assert!((cfg.font.size - 12.0).abs() < 1e-4);
+        assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "b");
+    }
+
+    #[test]
+    fn parses_custom_theme_overrides_and_keybinds() {
+        let toml = r##"
+[font]
+family = "Fira Code"
+size = 14.5
+line_height = 1.3
+
+[terminal]
+scrollback_lines = 50000
+
+[theme]
+foreground = "#ffffff"
+name = "tokyo-night"
+color1 = "#ff0000"
+
+[theme.chrome]
+active_border = "#00ff00"
+inactive_dim_alpha = 0.15
+
+[keys]
+leader = "ctrl+a"
+
+[keys.direct]
+"ctrl++" = "font_increase"
+"alt+1" = "none"
+
+[keys.leader_bindings]
+"r" = "reload_config"
+"##;
+        let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.font.family.as_deref(), Some("Fira Code"));
+        assert!((cfg.font.size - 14.5).abs() < 1e-4);
+        assert!((cfg.font.line_height - 1.3).abs() < 1e-4);
+        assert_eq!(cfg.terminal.scrollback_lines, 50_000);
+        // `name = "tokyo-night"` applies before `foreground` override!
+        assert_eq!(cfg.theme.name, "tokyo-night");
+        assert_eq!(
+            cfg.theme.foreground,
+            WireRgb {
+                r: 255,
+                g: 255,
+                b: 255
+            }
+        );
+        assert_eq!(cfg.theme.background, ThemePalette::tokyo_night().background);
+        assert_eq!(cfg.theme.ansi_16[1], WireRgb { r: 255, g: 0, b: 0 });
+        assert_eq!(
+            cfg.chrome_overrides.active_border,
+            Some(WireRgb { r: 0, g: 255, b: 0 })
+        );
+        assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "a");
+        assert_eq!(cfg.keys.direct.len(), 2);
+        assert_eq!(cfg.keys.leader_bindings.len(), 1);
+    }
+
+    #[test]
+    fn key_chord_handles_modifiers_and_plus() {
+        let c = parse_key_chord("ctrl+shift+r").unwrap();
+        assert!(c.mods.ctrl && c.mods.shift && !c.mods.alt);
+        assert_eq!(c.key, "r");
+
+        let plus = parse_key_chord("ctrl++").unwrap();
+        assert!(plus.mods.ctrl && !plus.mods.shift);
+        assert_eq!(plus.key, "equal");
+    }
+}

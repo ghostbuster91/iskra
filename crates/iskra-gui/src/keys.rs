@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use iskra_config::{ConfigAction, KeyChord, KeysConfig, ModSpec, parse_key_chord};
 use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
 use iskra_vt::{Key, Mods};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
@@ -30,6 +31,44 @@ pub enum LocalAction {
     FocusDir(Direction),
     ResizeDir(Direction),
     TogglePopup,
+    FontIncrease,
+    FontDecrease,
+    FontReset,
+    ReloadConfig,
+}
+
+fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
+    match act {
+        ConfigAction::None => None,
+        ConfigAction::ToggleOverlay => Some(LocalAction::ToggleOverlay),
+        ConfigAction::CopySelection => Some(LocalAction::CopySelection),
+        ConfigAction::PasteClipboard => Some(LocalAction::PasteClipboard),
+        ConfigAction::Detach => Some(LocalAction::Detach),
+        ConfigAction::ScrollUp(d) => Some(LocalAction::ScrollUp(d)),
+        ConfigAction::ScrollDown(d) => Some(LocalAction::ScrollDown(d)),
+        ConfigAction::JumpPrompt(d) => Some(LocalAction::JumpPrompt(d)),
+        ConfigAction::NewTab => Some(LocalAction::NewTab),
+        ConfigAction::NextTab => Some(LocalAction::NextTab),
+        ConfigAction::PrevTab => Some(LocalAction::PrevTab),
+        ConfigAction::SelectTab {
+            index,
+            create_if_missing,
+        } => Some(LocalAction::SelectTab {
+            index,
+            create_if_missing,
+        }),
+        ConfigAction::StartRenameTab => Some(LocalAction::StartRenameTab),
+        ConfigAction::Split(axis) => Some(LocalAction::Split(axis)),
+        ConfigAction::ClosePane => Some(LocalAction::ClosePane),
+        ConfigAction::ToggleZoom => Some(LocalAction::ToggleZoom),
+        ConfigAction::FocusDir(dir) => Some(LocalAction::FocusDir(dir)),
+        ConfigAction::ResizeDir(dir) => Some(LocalAction::ResizeDir(dir)),
+        ConfigAction::TogglePopup => Some(LocalAction::TogglePopup),
+        ConfigAction::FontIncrease => Some(LocalAction::FontIncrease),
+        ConfigAction::FontDecrease => Some(LocalAction::FontDecrease),
+        ConfigAction::FontReset => Some(LocalAction::FontReset),
+        ConfigAction::ReloadConfig => Some(LocalAction::ReloadConfig),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,16 +82,45 @@ pub enum KeyDisposition {
     Consumed { redraw: bool },
 }
 
-/// Stateful tmux-style `Ctrl+b` prefix/leader dispatcher.
-#[derive(Debug, Default)]
+/// Stateful configurable tmux-style prefix/leader dispatcher (default `Ctrl+b`).
+#[derive(Debug)]
 pub struct KeyDispatcher {
+    config: KeysConfig,
     leader_active: bool,
     swallow_releases: HashSet<u32>,
+}
+
+impl Default for KeyDispatcher {
+    fn default() -> Self {
+        Self::with_config(KeysConfig::default())
+    }
 }
 
 impl KeyDispatcher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_config(config: KeysConfig) -> Self {
+        Self {
+            config,
+            leader_active: false,
+            swallow_releases: HashSet::new(),
+        }
+    }
+
+    pub fn set_config(&mut self, config: KeysConfig) {
+        self.config = config;
+        if self.config.leader.is_none() {
+            self.leader_active = false;
+        }
+    }
+
+    pub fn leader_label(&self) -> String {
+        match &self.config.leader {
+            Some(chord) => chord.display_label(),
+            None => "disabled".to_string(),
+        }
     }
 
     pub fn is_leader_active(&self) -> bool {
@@ -61,6 +129,13 @@ impl KeyDispatcher {
 
     pub fn cancel_leader(&mut self) -> bool {
         std::mem::replace(&mut self.leader_active, false)
+    }
+
+    fn is_leader_trigger(&self, key: Key, mods: &Modifiers) -> bool {
+        self.config
+            .leader
+            .as_ref()
+            .is_some_and(|chord| matches_chord(chord, key, mods))
     }
 
     /// Classify an incoming keyboard event (`Press`, `Repeat`, or `Release`).
@@ -82,7 +157,7 @@ impl KeyDispatcher {
             return KeyDisposition::Forward;
         }
 
-        // Leader mode (`Ctrl+b` already pressed).
+        // Leader mode (prefix key already pressed).
         if self.leader_active {
             if is_modifier_key(key) {
                 // Do not cancel prefix mode when pressing Shift/Ctrl/Alt for `%`, `"`, `Ctrl+Arrows`, etc.
@@ -93,8 +168,8 @@ impl KeyDispatcher {
                 return KeyDisposition::Consumed { redraw: false };
             }
 
-            // `Ctrl+b` pressed twice sends a literal `Ctrl+b` to the PTY (`tmux send-prefix`).
-            if is_leader_trigger(key, mods) {
+            // Leader pressed twice sends the literal prefix key to the PTY (`tmux send-prefix`).
+            if self.is_leader_trigger(key, mods) {
                 self.leader_active = false;
                 return KeyDisposition::Forward;
             }
@@ -106,6 +181,19 @@ impl KeyDispatcher {
                 return KeyDisposition::Consumed { redraw: true };
             }
 
+            // User-configured post-leader overrides take precedence.
+            if let Some(cfg_act) = match_custom_leader(
+                &self.config.leader_bindings,
+                key,
+                event.utf8.as_deref(),
+                mods,
+            ) {
+                return match config_action_to_local(cfg_act) {
+                    Some(local) => KeyDisposition::Action(local),
+                    None => KeyDisposition::Consumed { redraw: true },
+                };
+            }
+
             if let Some(local) = match_leader_action(key, event.utf8.as_deref(), mods) {
                 return KeyDisposition::Action(local);
             }
@@ -114,14 +202,25 @@ impl KeyDispatcher {
             return KeyDisposition::Consumed { redraw: true };
         }
 
-        // Enter leader mode on `Ctrl+b` press.
-        if action == WireKeyAction::Press && is_leader_trigger(key, mods) {
+        // Enter leader mode on prefix press.
+        if action == WireKeyAction::Press && self.is_leader_trigger(key, mods) {
             self.leader_active = true;
             self.swallow_releases.insert(event.raw_code);
             return KeyDisposition::Consumed { redraw: true };
         }
 
-        // Direct non-leader bindings (tab jump `Alt+1..0`, clipboard paste, scrollback, overlay).
+        // User-configured direct overrides (including `"none"` to unbind defaults).
+        if let Some(cfg_act) = match_custom_direct(&self.config.direct, key, mods) {
+            return match config_action_to_local(cfg_act) {
+                Some(local) => {
+                    self.swallow_releases.insert(event.raw_code);
+                    KeyDisposition::Action(local)
+                }
+                None => KeyDisposition::Forward,
+            };
+        }
+
+        // Built-in direct bindings (tab jump `Alt+1..0`, clipboard, font zoom, reload, overlay).
         if let Some(local) = check_direct_action(key, mods) {
             self.swallow_releases.insert(event.raw_code);
             return KeyDisposition::Action(local);
@@ -131,8 +230,142 @@ impl KeyDispatcher {
     }
 }
 
-fn is_leader_trigger(key: Key, mods: &Modifiers) -> bool {
-    key == Key::KeyB && mods.ctrl && !mods.alt && !mods.shift && !mods.logo
+fn mods_match(spec: ModSpec, mods: &Modifiers) -> bool {
+    spec.ctrl == mods.ctrl
+        && spec.alt == mods.alt
+        && spec.shift == mods.shift
+        && spec.logo == mods.logo
+}
+
+fn matches_chord(chord: &KeyChord, key: Key, mods: &Modifiers) -> bool {
+    mods_match(chord.mods, mods) && key_to_config_token(key) == Some(chord.key.as_str())
+}
+
+fn match_custom_direct(
+    bindings: &[(KeyChord, ConfigAction)],
+    key: Key,
+    mods: &Modifiers,
+) -> Option<ConfigAction> {
+    bindings
+        .iter()
+        .rev()
+        .find(|(chord, _)| matches_chord(chord, key, mods))
+        .map(|(_, act)| *act)
+}
+
+fn match_custom_leader(
+    bindings: &[(String, ConfigAction)],
+    key: Key,
+    utf8: Option<&str>,
+    mods: &Modifiers,
+) -> Option<ConfigAction> {
+    let key_tok = key_to_config_token(key);
+    for (spec, act) in bindings.iter().rev() {
+        if spec.contains('+') {
+            if let Ok(chord) = parse_key_chord(spec)
+                && matches_chord(&chord, key, mods)
+            {
+                return Some(*act);
+            }
+        } else if let Some(text) = utf8
+            && text == spec
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+        {
+            return Some(*act);
+        } else if !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+            && !mods.shift
+            && key_tok.is_some_and(|t| t.eq_ignore_ascii_case(spec))
+        {
+            return Some(*act);
+        }
+    }
+    None
+}
+
+fn key_to_config_token(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::KeyA => "a",
+        Key::KeyB => "b",
+        Key::KeyC => "c",
+        Key::KeyD => "d",
+        Key::KeyE => "e",
+        Key::KeyF => "f",
+        Key::KeyG => "g",
+        Key::KeyH => "h",
+        Key::KeyI => "i",
+        Key::KeyJ => "j",
+        Key::KeyK => "k",
+        Key::KeyL => "l",
+        Key::KeyM => "m",
+        Key::KeyN => "n",
+        Key::KeyO => "o",
+        Key::KeyP => "p",
+        Key::KeyQ => "q",
+        Key::KeyR => "r",
+        Key::KeyS => "s",
+        Key::KeyT => "t",
+        Key::KeyU => "u",
+        Key::KeyV => "v",
+        Key::KeyW => "w",
+        Key::KeyX => "x",
+        Key::KeyY => "y",
+        Key::KeyZ => "z",
+        Key::Digit0 => "0",
+        Key::Digit1 => "1",
+        Key::Digit2 => "2",
+        Key::Digit3 => "3",
+        Key::Digit4 => "4",
+        Key::Digit5 => "5",
+        Key::Digit6 => "6",
+        Key::Digit7 => "7",
+        Key::Digit8 => "8",
+        Key::Digit9 => "9",
+        Key::Equal => "equal",
+        Key::Minus => "minus",
+        Key::Space => "space",
+        Key::Enter | Key::NumpadEnter => "enter",
+        Key::Tab => "tab",
+        Key::Escape => "escape",
+        Key::Backspace => "backspace",
+        Key::Delete => "delete",
+        Key::ArrowLeft => "left",
+        Key::ArrowRight => "right",
+        Key::ArrowUp => "up",
+        Key::ArrowDown => "down",
+        Key::PageUp => "page_up",
+        Key::PageDown => "page_down",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::Comma => "comma",
+        Key::Period => "period",
+        Key::Slash => "slash",
+        Key::Backslash => "backslash",
+        Key::Semicolon => "semicolon",
+        Key::Quote => "quote",
+        Key::BracketLeft => "bracket_left",
+        Key::BracketRight => "bracket_right",
+        Key::Backquote => "backquote",
+        Key::F1 => "f1",
+        Key::F2 => "f2",
+        Key::F3 => "f3",
+        Key::F4 => "f4",
+        Key::F5 => "f5",
+        Key::F6 => "f6",
+        Key::F7 => "f7",
+        Key::F8 => "f8",
+        Key::F9 => "f9",
+        Key::F10 => "f10",
+        Key::F11 => "f11",
+        Key::F12 => "f12",
+        Key::NumpadAdd => "numpad_add",
+        Key::NumpadSubtract => "numpad_subtract",
+        Key::Numpad0 => "numpad_0",
+        _ => return None,
+    })
 }
 
 fn is_modifier_key(key: Key) -> bool {
@@ -184,6 +417,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "z" => return Some(LocalAction::ToggleZoom),
             "," => return Some(LocalAction::StartRenameTab),
             "d" => return Some(LocalAction::Detach),
+            "r" => return Some(LocalAction::ReloadConfig),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
             "h" => return Some(LocalAction::FocusDir(Direction::Left)),
@@ -272,6 +506,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::KeyZ, false) => Some(LocalAction::ToggleZoom),
         (Key::Comma, false) => Some(LocalAction::StartRenameTab),
         (Key::KeyD, false) => Some(LocalAction::Detach),
+        (Key::KeyR, false) => Some(LocalAction::ReloadConfig),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
         (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
         (Key::KeyJ, false) => Some(LocalAction::FocusDir(Direction::Down)),
@@ -398,12 +633,25 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
         }
     }
 
-    // Standard Linux terminal copy/paste, prompt jumping (OSC 133), & diagnostic overlay.
+    // Dynamic font scaling (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0` + numpad variants).
+    if mods.ctrl && !mods.alt && !mods.logo {
+        match (key, mods.shift) {
+            (Key::Equal, _) | (Key::NumpadAdd, false) => return Some(LocalAction::FontIncrease),
+            (Key::Minus, false) | (Key::NumpadSubtract, false) => {
+                return Some(LocalAction::FontDecrease);
+            }
+            (Key::Digit0, false) | (Key::Numpad0, false) => return Some(LocalAction::FontReset),
+            _ => {}
+        }
+    }
+
+    // Standard Linux terminal copy/paste, reload, prompt jumping (OSC 133), & diagnostic overlay.
     if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
         match key {
             Key::KeyC => return Some(LocalAction::CopySelection),
             Key::KeyV => return Some(LocalAction::PasteClipboard),
             Key::KeyO => return Some(LocalAction::ToggleOverlay),
+            Key::KeyR => return Some(LocalAction::ReloadConfig),
             Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
             Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
             _ => {}
@@ -914,6 +1162,70 @@ mod tests {
         assert_eq!(
             disp.process(&mk_event(108, None), &ctrl_shift, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::JumpPrompt(1))
+        );
+    }
+
+    #[test]
+    fn font_zoom_and_custom_keybindings_and_unbind_work() {
+        let mut disp = KeyDispatcher::new();
+        // Built-in Ctrl+= / Ctrl+- / Ctrl+0
+        assert_eq!(
+            disp.process(&mk_event(13, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FontIncrease)
+        );
+        assert_eq!(
+            disp.process(&mk_event(12, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FontDecrease)
+        );
+        assert_eq!(
+            disp.process(&mk_event(11, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::FontReset)
+        );
+
+        // Custom leader (`ctrl+a`), unbinding `alt+1`, and custom leader binding `t -> new_tab`.
+        let (cfg, warnings) = iskra_config::Config::parse_toml(
+            r#"
+[keys]
+leader = "ctrl+a"
+
+[keys.direct]
+"alt+1" = "none"
+
+[keys.leader_bindings]
+"t" = "new_tab"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        disp.set_config(cfg.keys);
+
+        // Old Ctrl+b now forwards directly to the PTY.
+        assert_eq!(
+            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Forward
+        );
+        // Alt+1 was explicitly unbound -> forwards to the PTY.
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disp.process(&mk_event(2, None), &alt, WireKeyAction::Press),
+            KeyDisposition::Forward
+        );
+        // Ctrl+a enters leader mode, then `t` triggers NewTab.
+        assert_eq!(
+            disp.process(&mk_event(30, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Consumed { redraw: true }
+        );
+        assert!(disp.is_leader_active());
+        assert_eq!(
+            disp.process(
+                &mk_event(20, Some("t")),
+                &Modifiers::default(),
+                WireKeyAction::Press
+            ),
+            KeyDisposition::Action(LocalAction::NewTab)
         );
     }
 }

@@ -14,15 +14,17 @@ use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use iskra_config::Config;
 use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PanePlacement, Rect, ServerMsg, SessionId,
     SessionInfo, SplitAxis, TabId, TabInfo,
 };
-use iskra_vt::{Terminal, TerminalEvent};
+use iskra_vt::{Terminal, TerminalEvent, Theme};
 
 use crate::convert::{
-    dirty_frame_to_wire, progress_state_to_wire, wire_to_key_input, wire_to_mouse_input,
+    dirty_frame_to_wire, progress_state_to_wire, wire_theme_to_vt, wire_to_key_input,
+    wire_to_mouse_input,
 };
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
@@ -165,6 +167,10 @@ struct ClientConn {
 struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
     socket_path: PathBuf,
+    config_path: Option<PathBuf>,
+    theme: Theme,
+    scrollback_lines: usize,
+    config_shell: Option<String>,
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
@@ -186,6 +192,7 @@ impl ServerState {
         loop_handle: LoopHandle<'static, ServerState>,
         socket_path: PathBuf,
         shell_override: Option<String>,
+        config_path: Option<PathBuf>,
     ) -> Self {
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
             .map(|v| !v.is_empty() && v != "0")
@@ -193,9 +200,31 @@ impl ServerState {
         let debug_osc = std::env::var("ISKRA_DEBUG_OSC")
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
+        let cfg = match &config_path {
+            Some(path) => match Config::load_from_path(path) {
+                Ok((c, warnings)) => {
+                    for w in warnings {
+                        eprintln!("iskra-server config warning ({}): {w}", path.display());
+                    }
+                    c
+                }
+                Err(err) => {
+                    eprintln!("iskra-server config error ({}): {err}", path.display());
+                    Config::default()
+                }
+            },
+            None => Config::default(),
+        };
+        let theme = wire_theme_to_vt(&cfg.wire_theme());
+        let scrollback_lines = cfg.terminal.scrollback_lines;
+        let config_shell = cfg.terminal.shell;
         Self {
             loop_handle,
             socket_path,
+            config_path,
+            theme,
+            scrollback_lines,
+            config_shell,
             sessions: HashMap::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
@@ -1106,8 +1135,57 @@ impl ServerState {
                     );
                 }
             }
+            ClientMsg::SetTheme { theme } => {
+                let vt_theme = wire_theme_to_vt(&theme);
+                self.apply_theme_to_all_panes(vt_theme);
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
+            ClientMsg::ReloadConfig => {
+                let path = self
+                    .config_path
+                    .clone()
+                    .unwrap_or_else(iskra_config::default_config_path);
+                match Config::load_from_path(&path) {
+                    Ok((cfg, warnings)) => {
+                        for w in warnings {
+                            eprintln!("iskra-server config warning ({}): {w}", path.display());
+                        }
+                        self.scrollback_lines = cfg.terminal.scrollback_lines;
+                        self.config_shell = cfg.terminal.shell.clone();
+                        for pane in self.panes.values_mut() {
+                            pane.terminal.set_scrollback_lines(self.scrollback_lines);
+                        }
+                        self.apply_theme_to_all_panes(wire_theme_to_vt(&cfg.wire_theme()));
+                        let attached: Vec<ClientId> = self
+                            .clients
+                            .iter()
+                            .filter_map(|(&cid, c)| c.attached_session.is_some().then_some(cid))
+                            .collect();
+                        for cid in attached {
+                            self.send_to_client(cid, &ServerMsg::ConfigReloaded);
+                        }
+                        self.send_to_client(client_id, &ServerMsg::Ok);
+                    }
+                    Err(message) => {
+                        self.send_to_client(client_id, &ServerMsg::Error { message });
+                    }
+                }
+            }
         }
         true
+    }
+
+    fn apply_theme_to_all_panes(&mut self, theme: Theme) {
+        self.theme = theme;
+        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        for pid in &pane_ids {
+            if let Some(pane) = self.panes.get_mut(pid) {
+                pane.terminal.set_theme(&self.theme);
+            }
+        }
+        for pid in pane_ids {
+            self.broadcast_pane_frame(pid, true);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1128,15 +1206,27 @@ impl ServerState {
 
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let terminal = Terminal::new(cols, rows, cell_width_px, cell_height_px)
-            .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
+        let terminal = Terminal::new_with_config(
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            &self.theme,
+            self.scrollback_lines,
+        )
+        .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
 
         let pixel_w = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
         let pixel_h = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
 
         let (prog_owned, args_owned): (Option<String>, Vec<String>) = match command {
             Some(cmd) if !cmd.is_empty() => (Some(cmd[0].clone()), cmd[1..].to_vec()),
-            _ => (self.shell_override.clone(), Vec::new()),
+            _ => (
+                self.shell_override
+                    .clone()
+                    .or_else(|| self.config_shell.clone()),
+                Vec::new(),
+            ),
         };
 
         let mut env = vec![
@@ -2084,11 +2174,22 @@ fn tune_unix_socket_buffers(fd: std::os::fd::RawFd) {
 }
 
 /// Bind `socket_path` (cleaning up a stale socket if no live server responds) and run the daemon
-/// until `shutdown` becomes `true`.
+/// until `shutdown` becomes `true`, using default configuration (deterministic for tests/benchmarks).
 pub fn run_server(
     socket_path: &Path,
     shutdown: Arc<AtomicBool>,
     shell_override: Option<String>,
+) -> io::Result<()> {
+    run_server_with_config(socket_path, shutdown, shell_override, None)
+}
+
+/// Bind `socket_path` and run the daemon with an optional `config_path` for initial theme,
+/// scrollback limit, shell, and `ClientMsg::ReloadConfig`.
+pub fn run_server_with_config(
+    socket_path: &Path,
+    shutdown: Arc<AtomicBool>,
+    shell_override: Option<String>,
+    config_path: Option<PathBuf>,
 ) -> io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2137,7 +2238,12 @@ pub fn run_server(
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), shell_override);
+    let mut state = ServerState::new(
+        loop_handle,
+        socket_path.to_path_buf(),
+        shell_override,
+        config_path,
+    );
 
     while !shutdown.load(Ordering::Relaxed) {
         let timeout = state.next_dispatch_timeout(Instant::now());
@@ -2942,6 +3048,90 @@ mod tests {
             other => panic!("expected HyperlinkUri, got {other:?}"),
         }
 
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn live_set_theme_and_reload_config_update_attached_clients() {
+        let sock = temp_sock("theme-reload");
+        let cfg_path = sock.with_extension("toml");
+        std::fs::write(&cfg_path, "[theme]\nname = \"tokyo-night\"\n").unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_sock = sock.clone();
+        let srv_shutdown = shutdown.clone();
+        let srv_cfg = cfg_path.clone();
+        let srv = std::thread::spawn(move || {
+            run_server_with_config(
+                &srv_sock,
+                srv_shutdown,
+                Some("/bin/sh".to_string()),
+                Some(srv_cfg),
+            )
+            .unwrap();
+        });
+
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("cfg".to_string()),
+                cols: 60,
+                rows: 16,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+
+        // Expect initial frame to use Tokyo Night background (#1a1b26).
+        let tokyo_bg = iskra_config::ThemePalette::tokyo_night().background;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_tokyo = false;
+        while !saw_tokyo {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for tokyo-night frame"
+            );
+            if let Some(ServerMsg::FrameUpdate(upd)) = read_frame_blocking(&mut gui).unwrap()
+                && upd.default_bg == tokyo_bg
+            {
+                saw_tokyo = true;
+            }
+        }
+
+        // Update config.toml to Nord (#2e3440) and trigger ReloadConfig from a control client.
+        std::fs::write(&cfg_path, "[theme]\nname = \"nord\"\n").unwrap();
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(&mut ctl, &ClientMsg::ReloadConfig).unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let nord_bg = iskra_config::ThemePalette::nord().background;
+        let mut saw_nord = false;
+        let mut saw_reloaded = false;
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while !(saw_nord && saw_reloaded) {
+            assert!(
+                Instant::now() < deadline2,
+                "timed out waiting for reload (nord={saw_nord}, reloaded={saw_reloaded})"
+            );
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::FrameUpdate(upd)) if upd.default_bg == nord_bg => {
+                    saw_nord = true;
+                }
+                Some(ServerMsg::ConfigReloaded) => {
+                    saw_reloaded = true;
+                }
+                Some(_) => {}
+                None => panic!("server disconnected unexpectedly"),
+            }
+        }
+
+        let _ = std::fs::remove_file(&cfg_path);
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }

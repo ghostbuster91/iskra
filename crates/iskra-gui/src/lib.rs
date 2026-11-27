@@ -7,6 +7,7 @@ pub mod keys;
 pub mod renderer;
 pub mod selection;
 pub mod text;
+pub mod watch;
 
 use iskra_proto::PROTOCOL_VERSION;
 

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -86,6 +86,14 @@ pub struct WireRgb {
     pub r: u8,
     pub g: u8,
     pub b: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTheme {
+    pub foreground: WireRgb,
+    pub background: WireRgb,
+    pub cursor: WireRgb,
+    pub ansi_16: [WireRgb; 16],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +448,12 @@ pub enum ClientMsg {
     CapturePane {
         pane: PaneId,
     },
+    /// Apply a new terminal color theme live across all panes on the server.
+    SetTheme {
+        theme: WireTheme,
+    },
+    /// Reload server configuration from disk and broadcast `ConfigReloaded` to attached clients.
+    ReloadConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +515,8 @@ pub enum ServerMsg {
     SessionClosed {
         session: SessionId,
     },
+    /// Broadcast to attached clients when configuration is reloaded via IPC (`ReloadConfig`).
+    ConfigReloaded,
     Ok,
     Error {
         message: String,

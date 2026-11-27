@@ -3,11 +3,11 @@
 use iskra_proto::{
     PaneId, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
     WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireProgressState, WireRgb, WireUnderline, pack_cell_flags,
+    WireProgressState, WireRgb, WireTheme, WireUnderline, pack_cell_flags,
 };
 use iskra_vt::{
     Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods,
-    MouseAction, MouseButton, MouseInput, ProgressState, Rgb, UnderlineStyle,
+    MouseAction, MouseButton, MouseInput, ProgressState, Rgb, Theme, UnderlineStyle,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -15,6 +15,19 @@ pub fn rgb_to_wire(c: Rgb) -> WireRgb {
         r: c.r,
         g: c.g,
         b: c.b,
+    }
+}
+
+pub fn wire_rgb_to_vt(c: WireRgb) -> Rgb {
+    Rgb::new(c.r, c.g, c.b)
+}
+
+pub fn wire_theme_to_vt(t: &WireTheme) -> Theme {
+    Theme {
+        foreground: wire_rgb_to_vt(t.foreground),
+        background: wire_rgb_to_vt(t.background),
+        cursor: wire_rgb_to_vt(t.cursor),
+        ansi_16: t.ansi_16.map(wire_rgb_to_vt),
     }
 }
 

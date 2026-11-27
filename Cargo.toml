@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/iskra-proto",
+    "crates/iskra-config",
     "crates/iskra-vt",
     "crates/iskra-server",
     "crates/iskra-gui",
@@ -16,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 iskra-proto = { path = "crates/iskra-proto" }
+iskra-config = { path = "crates/iskra-config" }
 iskra-vt = { path = "crates/iskra-vt" }
 iskra-server = { path = "crates/iskra-server" }
 iskra-gui = { path = "crates/iskra-gui" }

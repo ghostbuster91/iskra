@@ -9,6 +9,7 @@ name = "iskra"
 path = "src/main.rs"
 
 [dependencies]
+iskra-config.workspace = true
 iskra-proto.workspace = true
 
 [lints]

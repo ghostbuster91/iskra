@@ -8,8 +8,9 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
+use iskra_config::ChromeColors;
 use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement, TabId, WireProgressState};
-use iskra_vt::{CursorStyle, Frame, Rgb, UnderlineStyle};
+use iskra_vt::{CursorStyle, Frame, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -47,6 +48,10 @@ pub struct SceneChrome<'a> {
     pub leader_active: bool,
     pub kitty_flags: u8,
     pub session_name: &'a str,
+    pub theme_name: &'a str,
+    pub font_info: &'a str,
+    pub leader_label: &'a str,
+    pub chrome_colors: &'a ChromeColors,
     pub selection: Option<Selection>,
     pub rename_prompt: Option<&'a str>,
     pub attention_tabs: &'a HashSet<TabId>,
@@ -435,6 +440,7 @@ impl GpuRenderer {
         pane_focused: bool,
         selection: Option<Selection>,
         hovered_link: Option<(PaneId, u16, u16, &str)>,
+        colors: &ChromeColors,
     ) {
         let (origin_x, origin_y) = origin;
         let m = text.metrics();
@@ -489,7 +495,7 @@ impl GpuRenderer {
                             if cell.has_hyperlink {
                                 let is_hovered = link_row_hover == Some((r, c));
                                 let (thick, col) = if is_hovered {
-                                    (1.75, [0.494, 0.612, 0.847, 1.0])
+                                    (1.75, colors.link_fg)
                                 } else {
                                     (1.0, cell.fg.to_f32_rgba(0.4))
                                 };
@@ -564,13 +570,7 @@ impl GpuRenderer {
             {
                 let sx = origin_x + c0 as f32 * m.width;
                 let sw = (c1 - c0 + 1) as f32 * m.width;
-                instances.push(Instance::solid(
-                    sx,
-                    y,
-                    sw,
-                    m.height,
-                    [0.176, 0.310, 0.404, 0.65], // Kanagawa waveBlue2 highlight
-                ));
+                instances.push(Instance::solid(sx, y, sw, m.height, colors.selection_bg));
             }
 
             text.shape_row_with_hash(
@@ -652,6 +652,7 @@ impl GpuRenderer {
         let leader_active = chrome.leader_active;
         let kitty_flags = chrome.kitty_flags;
         let session_name = chrome.session_name;
+        let colors = chrome.chrome_colors;
 
         self.instances.clear();
         self.glyphs.clear();
@@ -661,7 +662,10 @@ impl GpuRenderer {
         let vw = self.config.width as f32;
         let vh = self.config.height as f32;
         let bar_h = tab_bar_height(m.height);
-        let clear_bg = fallback_frame.default_bg;
+        let clear_bg = layout
+            .and_then(|l| frames.get(&l.focused_pane))
+            .map(|f| f.default_bg)
+            .unwrap_or(fallback_frame.default_bg);
 
         if let Some(layout) = layout {
             let tiled: Vec<&PanePlacement> = layout.panes.iter().filter(|p| !p.floating).collect();
@@ -686,23 +690,24 @@ impl GpuRenderer {
                         window_focused && p.focused,
                         chrome.selection,
                         chrome.hovered_link,
+                        colors,
                     );
                 }
 
                 // Subtle dim veil on inactive tiled panes when split.
-                if multi_tiled && !p.focused {
+                if multi_tiled && !p.focused && colors.inactive_dim[3] > 0.001 {
                     self.instances
-                        .push(Instance::solid(ox, oy, pw, ph, [0.04, 0.04, 0.06, 0.22]));
+                        .push(Instance::solid(ox, oy, pw, ph, colors.inactive_dim));
                 }
             }
 
             // 2. Crisp 1.5px split borders (inactive first, active pane on top).
             if multi_tiled {
-                let inactive_border = [0.243, 0.267, 0.322, 0.95]; // #3e4452
+                let inactive_border = colors.inactive_border;
                 let active_border = if window_focused {
-                    [0.494, 0.612, 0.847, 0.95] // Kanagawa blue #7e9cd8
+                    colors.active_border
                 } else {
-                    [0.35, 0.40, 0.50, 0.8]
+                    colors.unfocused_border
                 };
                 for p in tiled.iter().filter(|p| !p.focused) {
                     let ox = padding + p.rect.x as f32 * m.width;
@@ -722,20 +727,10 @@ impl GpuRenderer {
 
             // 3. Native GPU bottom tab bar.
             let bar_y = (vh - bar_h).max(0.0);
-            self.instances.push(Instance::solid(
-                0.0,
-                bar_y,
-                vw,
-                bar_h,
-                [0.086, 0.086, 0.114, 1.0],
-            ));
-            self.instances.push(Instance::solid(
-                0.0,
-                bar_y,
-                vw,
-                1.0,
-                [0.22, 0.24, 0.30, 1.0],
-            ));
+            self.instances
+                .push(Instance::solid(0.0, bar_y, vw, bar_h, colors.tab_bar_bg));
+            self.instances
+                .push(Instance::solid(0.0, bar_y, vw, 1.0, colors.tab_bar_border));
 
             // OSC 9;4 progress bar along the top edge of the tab bar.
             if let Some((prog_state, pct)) = chrome.progress
@@ -744,17 +739,17 @@ impl GpuRenderer {
                 let (frac, color) = match prog_state {
                     WireProgressState::Set => (
                         (pct.unwrap_or(0) as f32 / 100.0).clamp(0.02, 1.0),
-                        [0.494, 0.612, 0.847, 1.0], // Kanagawa crystalBlue
+                        colors.progress_set,
                     ),
                     WireProgressState::Error => (
                         (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
-                        [0.910, 0.141, 0.141, 1.0], // Kanagawa samuraiRed
+                        colors.progress_error,
                     ),
                     WireProgressState::Pause => (
                         (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
-                        [0.902, 0.765, 0.518, 1.0], // Kanagawa carpYellow
+                        colors.progress_pause,
                     ),
-                    WireProgressState::Indeterminate => (0.35, [0.478, 0.659, 0.624, 1.0]),
+                    WireProgressState::Indeterminate => (0.35, colors.progress_indeterminate),
                     WireProgressState::Remove => (0.0, [0.0; 4]),
                 };
                 if frac > 0.0 {
@@ -775,13 +770,13 @@ impl GpuRenderer {
                     bar_y + 3.0,
                     badge_w,
                     bar_h - 6.0,
-                    [0.902, 0.765, 0.518, 1.0],
+                    colors.leader_bg,
                 ));
                 text.shape_label(
                     badge,
                     (cursor_x, text_y),
                     true,
-                    [0.09, 0.09, 0.12, 1.0],
+                    colors.leader_fg,
                     &mut bar_glyphs,
                 );
                 cursor_x += badge_w + 10.0;
@@ -791,21 +786,21 @@ impl GpuRenderer {
                     &prompt,
                     (cursor_x, text_y),
                     false,
-                    [0.863, 0.843, 0.729, 1.0],
+                    colors.tab_active_fg,
                     &mut bar_glyphs,
                 );
             } else {
-                // Session badge (highlights warm amber when `Ctrl+b` leader prefix is active)
+                // Session badge (highlights when leader prefix is active)
                 let sess_label = if leader_active {
                     format!(" PREFIX | {} ", layout.session_name)
                 } else {
                     format!(" {} ", layout.session_name)
                 };
                 let sess_w = (sess_label.chars().count() as f32 * m.width).max(m.width * 3.0);
-                let sess_bg = if leader_active {
-                    [0.902, 0.765, 0.518, 1.0] // Kanagawa carpYellow #e6c384
+                let (sess_bg, sess_fg) = if leader_active {
+                    (colors.leader_bg, colors.leader_fg)
                 } else {
-                    [0.494, 0.612, 0.847, 1.0] // Kanagawa crystalBlue #7e9cd8
+                    (colors.session_bg, colors.session_fg)
                 };
                 self.instances.push(Instance::solid(
                     cursor_x,
@@ -818,7 +813,7 @@ impl GpuRenderer {
                     &sess_label,
                     (cursor_x, text_y),
                     true,
-                    [0.09, 0.09, 0.12, 1.0],
+                    sess_fg,
                     &mut bar_glyphs,
                 );
                 cursor_x += sess_w + 10.0;
@@ -840,11 +835,11 @@ impl GpuRenderer {
                     };
                     let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
                     let (pill_bg, pill_fg) = if t.active {
-                        ([0.176, 0.310, 0.404, 1.0], [0.863, 0.843, 0.729, 1.0])
+                        (colors.tab_active_bg, colors.tab_active_fg)
                     } else if has_attention {
-                        ([0.235, 0.200, 0.145, 1.0], [0.902, 0.765, 0.518, 1.0])
+                        (colors.tab_attention_bg, colors.tab_attention_fg)
                     } else {
-                        ([0.125, 0.125, 0.165, 1.0], [0.576, 0.541, 0.663, 1.0])
+                        (colors.tab_inactive_bg, colors.tab_inactive_fg)
                     };
                     self.instances.push(Instance::solid(
                         cursor_x,
@@ -898,9 +893,9 @@ impl GpuRenderer {
                     )
                 };
                 let status_fg = if chrome.hovered_link.is_some() {
-                    [0.494, 0.612, 0.847, 1.0]
+                    colors.link_fg
                 } else {
-                    [0.576, 0.541, 0.663, 0.95]
+                    colors.status_fg
                 };
                 let status_w = status.chars().count() as f32 * m.width;
                 if vw - status_w - 12.0 > cursor_x {
@@ -927,7 +922,7 @@ impl GpuRenderer {
 
                 // Dimmed backdrop
                 self.instances
-                    .push(Instance::solid(0.0, 0.0, vw, vh, [0.03, 0.03, 0.05, 0.55]));
+                    .push(Instance::solid(0.0, 0.0, vw, vh, colors.popup_backdrop));
                 // Rounded GPU popup container
                 self.instances.push(Instance::rounded(
                     (ox - frame_pad).max(0.0),
@@ -952,6 +947,7 @@ impl GpuRenderer {
                         window_focused,
                         chrome.selection,
                         chrome.hovered_link,
+                        colors,
                     );
                 }
             }
@@ -966,10 +962,11 @@ impl GpuRenderer {
                 window_focused,
                 chrome.selection,
                 chrome.hovered_link,
+                colors,
             );
         }
 
-        // 4b. Native GPU notification toast (OSC 9 / OSC 777), top-right.
+        // 4b. Native GPU notification toast (OSC 9 / OSC 777 / font zoom / config reload), top-right.
         if let Some((title, body)) = chrome.toast {
             let title_trim: String = title.chars().take(48).collect();
             let body_trim: String = body.chars().take(64).collect();
@@ -992,14 +989,14 @@ impl GpuRenderer {
                 toast_y,
                 toast_w,
                 toast_h,
-                [0.125, 0.133, 0.184, 0.96],
+                colors.toast_bg,
             ));
             self.instances.push(Instance::solid(
                 toast_x + 4.0,
                 toast_y + 8.0,
                 3.0,
                 (toast_h - 16.0).max(4.0),
-                [0.494, 0.612, 0.847, 1.0],
+                colors.toast_accent,
             ));
             let mut toast_glyphs = Vec::new();
             let mut ty = toast_y + 8.0;
@@ -1008,7 +1005,7 @@ impl GpuRenderer {
                     &title_trim,
                     (toast_x + 14.0, ty),
                     true,
-                    [0.902, 0.765, 0.518, 1.0],
+                    colors.toast_title_fg,
                     &mut toast_glyphs,
                 );
                 ty += m.height * 1.15;
@@ -1018,7 +1015,7 @@ impl GpuRenderer {
                     &body_trim,
                     (toast_x + 14.0, ty),
                     false,
-                    [0.863, 0.843, 0.729, 1.0],
+                    colors.toast_body_fg,
                     &mut toast_glyphs,
                 );
             }
@@ -1030,10 +1027,10 @@ impl GpuRenderer {
         // 5. Optional diagnostic overlay card (`Ctrl+Shift+O`).
         if show_overlay {
             self.instances
-                .push(Instance::solid(0.0, 0.0, vw, vh, [0.04, 0.04, 0.06, 0.45]));
+                .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 
-            let card_w = (vw * 0.6).clamp(380.0, 620.0);
-            let card_h = (m.height * 7.2).max(150.0);
+            let card_w = (vw * 0.65).clamp(420.0, 680.0);
+            let card_h = (m.height * 8.4).max(175.0);
             let card_x = ((vw - card_w) * 0.5).round();
             let card_y = ((vh - card_h) * 0.35).round();
 
@@ -1042,13 +1039,13 @@ impl GpuRenderer {
                 card_y,
                 card_w,
                 card_h,
-                [0.09, 0.09, 0.13, 0.96],
+                colors.overlay_bg,
             ));
 
             let mut overlay_glyphs = Vec::new();
-            let title_fg = Rgb::new(0x7e, 0x9c, 0xd8).to_f32_rgba(1.0);
-            let body_fg = Rgb::new(0xdc, 0xd7, 0xba).to_f32_rgba(1.0);
-            let muted_fg = Rgb::new(0x93, 0x8a, 0xa9).to_f32_rgba(1.0);
+            let title_fg = colors.overlay_title_fg;
+            let body_fg = colors.overlay_body_fg;
+            let muted_fg = colors.overlay_muted_fg;
 
             let (cols, rows, tab_n, pane_n) = match layout {
                 Some(l) => (l.total_cols, l.total_rows, l.tabs.len(), l.panes.len()),
@@ -1063,7 +1060,7 @@ impl GpuRenderer {
                 &mut overlay_glyphs,
             );
             let info = format!(
-                "Viewport: {cols}x{rows}  Tabs: {tab_n}  Visible panes: {pane_n}  Kitty: 0b{kitty_flags:05b}"
+                "Viewport: {cols}x{rows}  Tabs: {tab_n}  Panes: {pane_n}  Kitty: 0b{kitty_flags:05b}"
             );
             text.shape_label(
                 &info,
@@ -1072,23 +1069,42 @@ impl GpuRenderer {
                 body_fg,
                 &mut overlay_glyphs,
             );
+            let cfg_info = format!(
+                "Theme: {}  |  Font: {}  |  Leader: {}",
+                chrome.theme_name, chrome.font_info, chrome.leader_label
+            );
             text.shape_label(
-                "Ctrl+b % / \" : split  |  Ctrl+b z : zoom  |  Ctrl+b , : rename  |  Alt+1..0",
+                &cfg_info,
                 (card_x + 20.0, card_y + m.height * 3.1),
                 false,
                 body_fg,
                 &mut overlay_glyphs,
             );
+            let line1 = format!(
+                "{} % / \" : split  |  z : zoom  |  , : rename  |  r : reload  |  Alt+1..0",
+                chrome.leader_label
+            );
             text.shape_label(
-                "Alt+Arrows (or Ctrl+b hjkl) : focus  |  Ctrl+b Ctrl+Arrows/HJKL : resize",
+                &line1,
                 (card_x + 20.0, card_y + m.height * 4.3),
                 false,
                 body_fg,
                 &mut overlay_glyphs,
             );
+            let line2 = format!(
+                "Alt+Arrows ({} hjkl) : focus  |  {} Ctrl+Arrows/HJKL : resize",
+                chrome.leader_label, chrome.leader_label
+            );
             text.shape_label(
-                "Ctrl+b f : popup  |  Ctrl+b x : close  |  Ctrl+Shift+C/V : copy/paste",
+                &line2,
                 (card_x + 20.0, card_y + m.height * 5.5),
+                false,
+                body_fg,
+                &mut overlay_glyphs,
+            );
+            text.shape_label(
+                "Ctrl+=/-/0 : font zoom  |  Ctrl+Shift+R : reload  |  Ctrl+Shift+C/V : copy/paste",
+                (card_x + 20.0, card_y + m.height * 6.7),
                 false,
                 muted_fg,
                 &mut overlay_glyphs,

@@ -5,10 +5,12 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+iskra-config.workspace = true
 iskra-proto.workspace = true
 iskra-vt.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.14"
+libc = "0.2"
 pollster = "0.4"
 raw-window-handle = "0.6"
 smithay-client-toolkit = { version = "0.20", features = ["calloop"] }

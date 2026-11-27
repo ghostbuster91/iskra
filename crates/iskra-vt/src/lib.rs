@@ -761,6 +761,15 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Returns `true` when the theme background has high perceived luminance (light theme).
+    pub fn is_light(&self) -> bool {
+        let luma = (0.2126 * self.background.r as f32
+            + 0.7152 * self.background.g as f32
+            + 0.0722 * self.background.b as f32)
+            / 255.0;
+        luma > 0.5
+    }
+
     /// Kanagawa dark palette matching the user's Alacritty/Neovim theme.
     pub fn kanagawa() -> Self {
         Self {
@@ -797,6 +806,7 @@ struct CallbackState {
     rows: u16,
     cell_width_px: u32,
     cell_height_px: u32,
+    color_scheme: c_int,
 }
 
 unsafe fn ghostty_str_to_lossy(s: ffi::GhosttyString) -> String {
@@ -848,14 +858,20 @@ extern "C" fn on_pwd_changed(terminal: ffi::GhosttyTerminal, userdata: *mut c_vo
 
 extern "C" fn on_color_scheme(
     _terminal: ffi::GhosttyTerminal,
-    _userdata: *mut c_void,
+    userdata: *mut c_void,
     out_scheme: *mut c_int,
 ) -> bool {
     if out_scheme.is_null() {
         return false;
     }
+    let scheme = if userdata.is_null() {
+        ffi::GHOSTTY_COLOR_SCHEME_DARK
+    } else {
+        let state = unsafe { &*(userdata as *const CallbackState) };
+        state.color_scheme
+    };
     unsafe {
-        *out_scheme = ffi::GHOSTTY_COLOR_SCHEME_DARK;
+        *out_scheme = scheme;
     }
     true
 }
@@ -1032,6 +1048,24 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn new(cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) -> Result<Self, i32> {
+        Self::new_with_config(
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            &Theme::kanagawa(),
+            100_000,
+        )
+    }
+
+    pub fn new_with_config(
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        theme: &Theme,
+        scrollback_lines: usize,
+    ) -> Result<Self, i32> {
         let mut raw = ptr::null_mut();
         let res = unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) };
         if res != ffi::GHOSTTY_SUCCESS {
@@ -1136,6 +1170,11 @@ impl Terminal {
             rows,
             cell_width_px,
             cell_height_px,
+            color_scheme: if theme.is_light() {
+                ffi::GHOSTTY_COLOR_SCHEME_LIGHT
+            } else {
+                ffi::GHOSTTY_COLOR_SCHEME_DARK
+            },
         });
 
         let userdata_ptr: *mut CallbackState = &mut *callbacks;
@@ -1201,7 +1240,7 @@ impl Terminal {
                 on_progress_report as *const c_void,
             );
 
-            let scrollback: usize = 100_000;
+            let scrollback: usize = scrollback_lines;
             ffi::ghostty_terminal_set(
                 raw,
                 ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
@@ -1222,11 +1261,26 @@ impl Terminal {
             callbacks,
             _not_send_sync: PhantomData,
         };
-        term.set_theme(&Theme::kanagawa());
+        term.set_theme(theme);
         Ok(term)
     }
 
+    pub fn set_scrollback_lines(&mut self, max_lines: usize) {
+        unsafe {
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                (&max_lines as *const usize).cast(),
+            );
+        }
+    }
+
     pub fn set_theme(&mut self, theme: &Theme) {
+        self.callbacks.color_scheme = if theme.is_light() {
+            ffi::GHOSTTY_COLOR_SCHEME_LIGHT
+        } else {
+            ffi::GHOSTTY_COLOR_SCHEME_DARK
+        };
         let fg: ffi::GhosttyColorRgb = theme.foreground.into();
         let bg: ffi::GhosttyColorRgb = theme.background.into();
         let cursor: ffi::GhosttyColorRgb = theme.cursor.into();
@@ -2556,5 +2610,24 @@ mod tests {
 
         let comb = frame.cell(0, 7).unwrap();
         assert_eq!(comb.text.as_str(), "e\u{0301}");
+    }
+
+    #[test]
+    fn color_scheme_query_tracks_dark_and_light_themes() {
+        let mut term = Terminal::new(40, 4, 10, 20).expect("terminal init");
+        // Default kanagawa is dark: CSI ? 996 n -> CSI ? 997 ; 1 n
+        term.vt_write(b"\x1b[?996n");
+        let dark_resp: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
+        assert_eq!(dark_resp, b"\x1b[?997;1n");
+
+        // Switch to a light background theme -> CSI ? 997 ; 2 n
+        let mut light = Theme::kanagawa();
+        light.background = Rgb::new(0xef, 0xf1, 0xf5);
+        light.foreground = Rgb::new(0x4c, 0x4f, 0x69);
+        assert!(light.is_light());
+        term.set_theme(&light);
+        term.vt_write(b"\x1b[?996n");
+        let light_resp: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
+        assert_eq!(light_resp, b"\x1b[?997;2n");
     }
 }

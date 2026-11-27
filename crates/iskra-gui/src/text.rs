@@ -82,6 +82,7 @@ pub struct TextEngine {
     swash_cache: SwashCache,
     scratch_buffer: Buffer,
     family_name: String,
+    line_height_mult: f32,
     metrics: CellMetrics,
     atlas_pixels: Vec<u8>,
     dirty_y_min: u32,
@@ -108,13 +109,23 @@ pub struct TextEngine {
 
 impl TextEngine {
     pub fn new(font_size_pt: f32, scale_factor: f32) -> Self {
+        Self::with_options(None, font_size_pt, 1.25, scale_factor)
+    }
+
+    pub fn with_options(
+        family_override: Option<&str>,
+        font_size_pt: f32,
+        line_height_mult: f32,
+        scale_factor: f32,
+    ) -> Self {
         let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
-        let family_name = pick_font_family(&font_system);
+        let family_name = pick_font_family(&font_system, family_override);
+        let line_height_mult = line_height_mult.clamp(0.9, 2.5);
         let font_px = (font_size_pt * (96.0 / 72.0) * scale_factor)
             .round()
             .max(8.0);
-        let metrics = measure_cell(&mut font_system, &family_name, font_px);
+        let metrics = measure_cell(&mut font_system, &family_name, font_px, line_height_mult);
         let mut scratch_buffer = Buffer::new(
             &mut font_system,
             Metrics::new(metrics.font_size, metrics.height),
@@ -127,6 +138,7 @@ impl TextEngine {
             swash_cache,
             scratch_buffer,
             family_name,
+            line_height_mult,
             metrics,
             atlas_pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
             dirty_y_min: 0,
@@ -151,23 +163,58 @@ impl TextEngine {
         self.metrics
     }
 
+    pub fn family_name(&self) -> &str {
+        &self.family_name
+    }
+
     pub fn take_stats(&mut self) -> ShapeStats {
         std::mem::take(&mut self.stats)
     }
 
     pub fn set_scale(&mut self, font_size_pt: f32, scale_factor: f32) {
+        let family = self.family_name.clone();
+        self.reconfigure(
+            Some(&family),
+            font_size_pt,
+            self.line_height_mult,
+            scale_factor,
+        );
+    }
+
+    /// Reconfigure font family, point size, line-height multiplier, and HiDPI scale factor.
+    /// Returns `true` when metrics or family changed (and clears/rebuilds the glyph atlas).
+    pub fn reconfigure(
+        &mut self,
+        family_override: Option<&str>,
+        font_size_pt: f32,
+        line_height_mult: f32,
+        scale_factor: f32,
+    ) -> bool {
+        let new_family = pick_font_family(&self.font_system, family_override);
+        let new_lh_mult = line_height_mult.clamp(0.9, 2.5);
         let font_px = (font_size_pt * (96.0 / 72.0) * scale_factor)
             .round()
             .max(8.0);
-        if (font_px - self.metrics.font_size).abs() < 0.25 {
-            return;
+        if new_family == self.family_name
+            && (font_px - self.metrics.font_size).abs() < 0.25
+            && (new_lh_mult - self.line_height_mult).abs() < 0.005
+        {
+            return false;
         }
-        self.metrics = measure_cell(&mut self.font_system, &self.family_name, font_px);
+        self.family_name = new_family;
+        self.line_height_mult = new_lh_mult;
+        self.metrics = measure_cell(
+            &mut self.font_system,
+            &self.family_name,
+            font_px,
+            self.line_height_mult,
+        );
         self.scratch_buffer.set_metrics(
             &mut self.font_system,
             Metrics::new(self.metrics.font_size, self.metrics.height),
         );
         self.clear_atlas();
+        true
     }
 
     pub fn clear_atlas(&mut self) {
@@ -806,7 +853,22 @@ fn single_or_repeated_non_ligature_char(s: &str) -> Option<char> {
     Some(first)
 }
 
-fn pick_font_family(font_system: &FontSystem) -> String {
+fn pick_font_family(font_system: &FontSystem, override_name: Option<&str>) -> String {
+    if let Some(wanted) = override_name.map(str::trim).filter(|s| !s.is_empty()) {
+        for face in font_system.db().faces() {
+            if let Some((exact, _)) = face
+                .families
+                .iter()
+                .find(|(fam, _)| fam.eq_ignore_ascii_case(wanted))
+            {
+                return exact.clone();
+            }
+        }
+        if wanted.eq_ignore_ascii_case("monospace") {
+            return "monospace".to_string();
+        }
+    }
+
     let preferred = [
         "JetBrains Mono Nerd Font",
         "JetBrainsMono Nerd Font",
@@ -825,8 +887,13 @@ fn pick_font_family(font_system: &FontSystem) -> String {
     "monospace".to_string()
 }
 
-fn measure_cell(font_system: &mut FontSystem, family_name: &str, font_px: f32) -> CellMetrics {
-    let line_height = (font_px * 1.25).ceil();
+fn measure_cell(
+    font_system: &mut FontSystem,
+    family_name: &str,
+    font_px: f32,
+    line_height_mult: f32,
+) -> CellMetrics {
+    let line_height = (font_px * line_height_mult).ceil().max(font_px.ceil());
     let mut buffer = Buffer::new(font_system, Metrics::new(font_px, line_height));
     buffer.set_wrap(font_system, Wrap::None);
     buffer.set_size(font_system, None, None);

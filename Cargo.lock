@@ -581,6 +581,14 @@ dependencies = [
 name = "iskra-cli"
 version = "0.0.0"
 dependencies = [
+ "iskra-config",
+ "iskra-proto",
+]
+
+[[package]]
+name = "iskra-config"
+version = "0.0.0"
+dependencies = [
  "iskra-proto",
 ]
 
@@ -590,8 +598,10 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
+ "iskra-config",
  "iskra-proto",
  "iskra-vt",
+ "libc",
  "pollster",
  "raw-window-handle",
  "smithay-client-toolkit",
@@ -612,6 +622,7 @@ name = "iskra-server"
 version = "0.0.0"
 dependencies = [
  "calloop",
+ "iskra-config",
  "iskra-proto",
  "iskra-vt",
  "libc",

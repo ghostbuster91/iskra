@@ -4,9 +4,14 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use iskra_config::{
+    BUILTIN_THEME_NAMES, Config, ThemePalette, default_config_path, default_config_toml,
+    format_hex_rgb,
+};
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
-    ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SplitAxis, default_socket_path,
+    ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SplitAxis, WireTheme,
+    default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -86,14 +91,31 @@ fn usage() {
            iskra close-popup                        Close active floating popup\n  \
            iskra send <pane_id> <text>              Send raw text to pane\n  \
            iskra capture <pane_id>                  Capture plain text of pane viewport\n  \
+           iskra theme <name|list>                  Switch active theme live or list built-in themes\n  \
+           iskra reload-config                      Reload config on server and attached GUIs\n  \
+           iskra config <path|init|validate|themes> Manage ~/.config/iskra/config.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
-           iskra server [--socket PATH]             Run iskra-server in foreground"
+           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground"
     );
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1);
+}
+
+fn print_builtin_themes() {
+    for name in BUILTIN_THEME_NAMES {
+        if let Some(t) = ThemePalette::by_name(name) {
+            let mode = if t.is_light() { "light" } else { "dark " };
+            println!(
+                "{:<18} {mode}  bg={}  fg={}",
+                t.name,
+                format_hex_rgb(t.background),
+                format_hex_rgb(t.foreground)
+            );
+        }
+    }
 }
 
 fn main() {
@@ -468,6 +490,95 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("theme") => {
+            let target = args.get(1).map(String::as_str).unwrap_or("list");
+            if target == "list" || target == "--list" {
+                print_builtin_themes();
+            } else {
+                let palette = ThemePalette::by_name(target).unwrap_or_else(|| {
+                    fail(format!(
+                        "unknown theme `{target}` (available: {})",
+                        BUILTIN_THEME_NAMES.join(", ")
+                    ))
+                });
+                let wire = WireTheme {
+                    foreground: palette.foreground,
+                    background: palette.background,
+                    cursor: palette.cursor,
+                    ansi_16: palette.ansi_16,
+                };
+                match rpc(&socket, ClientMsg::SetTheme { theme: wire }) {
+                    Ok(ServerMsg::Ok) => println!("theme={}", palette.name),
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        Some("reload-config") => match rpc(&socket, ClientMsg::ReloadConfig) {
+            Ok(ServerMsg::Ok) => println!("config reloaded"),
+            Ok(ServerMsg::Error { message }) => fail(message),
+            Ok(other) => fail(format!("unexpected reply: {other:?}")),
+            Err(e) => fail(e),
+        },
+        Some("config") => match args.get(1).map(String::as_str) {
+            Some("path") => {
+                println!("{}", default_config_path().display());
+            }
+            Some("themes") => {
+                print_builtin_themes();
+            }
+            Some("init") => {
+                let force = args.iter().skip(2).any(|a| a == "--force" || a == "-f");
+                let path = default_config_path();
+                if path.exists() && !force {
+                    fail(format!(
+                        "{} already exists (pass --force to overwrite)",
+                        path.display()
+                    ));
+                }
+                if let Some(parent) = path.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    fail(format!("failed to create {}: {e}", parent.display()));
+                }
+                if let Err(e) = std::fs::write(&path, default_config_toml()) {
+                    fail(format!("failed to write {}: {e}", path.display()));
+                }
+                println!("wrote {}", path.display());
+            }
+            Some("validate") => {
+                let path = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_config_path);
+                match Config::load_from_path(&path) {
+                    Ok((cfg, warnings)) => {
+                        for w in &warnings {
+                            eprintln!("warning: {w}");
+                        }
+                        let family = cfg.font.family.as_deref().unwrap_or("auto");
+                        let leader = cfg
+                            .keys
+                            .leader
+                            .as_ref()
+                            .map(|c| c.display_label())
+                            .unwrap_or_else(|| "disabled".to_string());
+                        println!(
+                            "ok: {}  theme={}  font=\"{family}\" {:.1}pt  leader={leader}  warnings={}",
+                            path.display(),
+                            cfg.theme.name,
+                            cfg.font.size,
+                            warnings.len()
+                        );
+                    }
+                    Err(e) => fail(format!("{}: {e}", path.display())),
+                }
+            }
+            _ => {
+                fail("usage: iskra config <path|init [--force]|validate [path]|themes>");
+            }
+        },
         Some("kill-session") => {
             let target = args
                 .get(1)
