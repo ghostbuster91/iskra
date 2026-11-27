@@ -19,16 +19,18 @@ use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, Rect,
     ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview,
-    WireAgentState, WireAgentStatus,
+    WireAgentState, WireAgentStatus, WireBlockedKind,
 };
 use iskra_vt::{Terminal, TerminalEvent, Theme};
 
 use crate::convert::{
-    agent_state_to_wire, dirty_frame_to_wire, progress_state_to_wire, search_match_to_wire,
-    wire_selection_mode_to_extract, wire_theme_to_vt, wire_to_key_input, wire_to_mouse_input,
+    blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
+    progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
+    wire_to_key_input, wire_to_mouse_input,
 };
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
+use crate::status::ProgramStatusStore;
 
 type ClientId = u64;
 
@@ -60,7 +62,7 @@ struct Pane {
     title: String,
     pwd: Option<String>,
     cwd_dirty: bool,
-    agent_status: Option<WireAgentStatus>,
+    status_store: ProgramStatusStore,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
@@ -1295,19 +1297,53 @@ impl ServerState {
             }
             ClientMsg::SetAgentStatus {
                 pane,
+                id,
                 state,
+                kind,
+                progress,
+                app,
+                title,
                 message,
             } => {
-                if self.panes.contains_key(&pane) {
-                    self.set_pane_agent_status(pane, state, message);
-                    self.send_to_client(client_id, &ServerMsg::Ok);
-                } else {
+                if !self.panes.contains_key(&pane) {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::Error {
                             message: format!("pane {} not found", pane.0),
                         },
                     );
+                } else if let Some(ref record_id) = id
+                    && !iskra_vt::osc7501::is_valid_id(record_id)
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("invalid status id `{record_id}`"),
+                        },
+                    );
+                } else if let Some(ref app_name) = app
+                    && !iskra_vt::osc7501::is_valid_app(app_name)
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("invalid status app `{app_name}`"),
+                        },
+                    );
+                } else if let Some(pct) = progress
+                    && pct > 100
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("invalid progress `{pct}` (expected 0..=100)"),
+                        },
+                    );
+                } else {
+                    self.set_pane_agent_status(
+                        pane, id, state, kind, progress, app, title, message,
+                    );
+                    self.send_to_client(client_id, &ServerMsg::Ok);
                 }
             }
             ClientMsg::WaitForStatus {
@@ -1483,8 +1519,8 @@ impl ServerState {
             } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     if refuse_if_waiting
-                        && p.agent_status
-                            .as_ref()
+                        && p.status_store
+                            .effective_status()
                             .is_some_and(|st| st.state == WireAgentState::Waiting)
                     {
                         self.send_to_client(
@@ -1671,7 +1707,7 @@ impl ServerState {
                 title: String::new(),
                 pwd: None,
                 cwd_dirty: false,
-                agent_status: None,
+                status_store: ProgramStatusStore::default(),
                 scrolled_up: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
@@ -2217,15 +2253,32 @@ impl ServerState {
                     }
                     self.broadcast_to_session(session_id, &ServerMsg::Bell { pane: pane_id });
                 }
-                TerminalEvent::AgentStatus { state, message } => {
-                    let wire_state = agent_state_to_wire(state);
+                TerminalEvent::ProgramStatus(rep) => {
+                    let wire_state = program_status_state_to_wire(rep.state);
+                    let wire_kind = rep.kind.map(blocked_kind_to_wire);
+                    let message = rep.message.unwrap_or_default();
                     if self.debug_osc {
                         eprintln!(
-                            "[iskra:osc] pane={} osc7501 state={:?} msg={message:?}",
-                            pane_id.0, wire_state
+                            "[iskra:osc] pane={} osc7501 id={:?} state={:?} kind={:?} progress={:?} app={:?} title={:?} msg={message:?}",
+                            pane_id.0,
+                            rep.id,
+                            rep.state,
+                            wire_kind,
+                            rep.progress,
+                            rep.app,
+                            rep.title
                         );
                     }
-                    self.set_pane_agent_status(pane_id, wire_state, message);
+                    self.set_pane_agent_status(
+                        pane_id,
+                        rep.id,
+                        wire_state,
+                        wire_kind,
+                        rep.progress,
+                        rep.app,
+                        rep.title,
+                        message,
+                    );
                 }
             }
         }
@@ -2238,17 +2291,22 @@ impl ServerState {
             .unwrap_or(0)
     }
 
-    fn set_pane_agent_status(&mut self, pane_id: PaneId, state: WireAgentState, message: String) {
+    #[allow(clippy::too_many_arguments)]
+    fn set_pane_agent_status(
+        &mut self,
+        pane_id: PaneId,
+        id: Option<String>,
+        state: Option<WireAgentState>,
+        kind: Option<WireBlockedKind>,
+        progress: Option<u8>,
+        app: Option<String>,
+        title: Option<String>,
+        message: String,
+    ) {
+        let now = Self::unix_now_ms();
         let Some(sid) = self.panes.get_mut(&pane_id).map(|p| {
-            p.agent_status = if state == WireAgentState::Idle && message.is_empty() {
-                None
-            } else {
-                Some(WireAgentStatus {
-                    state,
-                    message,
-                    updated_at_ms: Self::unix_now_ms(),
-                })
-            };
+            p.status_store
+                .apply(id, state, kind, progress, app, title, message, now);
             p.session_id
         }) else {
             return;
@@ -2279,10 +2337,8 @@ impl ServerState {
                 match self.panes.get(&pid) {
                     None => gone.push(pid),
                     Some(pane) => {
-                        let status = pane.agent_status.clone().unwrap_or(WireAgentStatus {
-                            state: WireAgentState::Idle,
-                            message: String::new(),
-                            updated_at_ms: 0,
+                        let status = pane.status_store.effective_status().unwrap_or_else(|| {
+                            WireAgentStatus::simple(WireAgentState::Idle, "", 0)
                         });
                         if waiter.states.contains(&status.state) {
                             matched.push((pid, status));
@@ -2318,10 +2374,14 @@ impl ServerState {
     }
 
     fn tab_aggregate_agent_status(&self, tab: &Tab) -> Option<WireAgentStatus> {
-        let mut best: Option<&WireAgentStatus> = None;
+        let mut best: Option<WireAgentStatus> = None;
         for pid in tab.tree.panes() {
-            if let Some(st) = self.panes.get(&pid).and_then(|p| p.agent_status.as_ref()) {
-                let replace = match best {
+            if let Some(st) = self
+                .panes
+                .get(&pid)
+                .and_then(|p| p.status_store.effective_status())
+            {
+                let replace = match best.as_ref() {
                     None => true,
                     Some(cur) => {
                         st.state.priority() > cur.state.priority()
@@ -2334,7 +2394,7 @@ impl ServerState {
                 }
             }
         }
-        best.cloned()
+        best
     }
 
     fn pane_overview(&self, pid: PaneId, focused: bool, floating: bool) -> PaneOverview {
@@ -2346,7 +2406,8 @@ impl ServerState {
                 process: p.pty.foreground_process(),
                 focused,
                 floating,
-                agent: p.agent_status.clone(),
+                agent: p.status_store.effective_status(),
+                statuses: p.status_store.all_statuses(),
             },
             None => PaneOverview {
                 id: pid,
@@ -2356,6 +2417,7 @@ impl ServerState {
                 focused,
                 floating,
                 agent: None,
+                statuses: Vec::new(),
             },
         }
     }
@@ -2462,7 +2524,7 @@ impl ServerState {
                     title: p.map(|p| p.title.clone()).unwrap_or_default(),
                     cwd: self.pane_cwd(pid),
                     process: p.and_then(|p| p.pty.foreground_process()),
-                    agent: p.and_then(|p| p.agent_status.clone()),
+                    agent: p.and_then(|p| p.status_store.effective_status()),
                 }
             })
             .collect();
@@ -4068,13 +4130,18 @@ mod tests {
         )
         .unwrap();
 
-        // Set status to `Waiting` via RPC and verify safe `SendText` refuses while forced succeeds.
+        // Set status to `Waiting` (`blocked` / `permission`) via RPC and verify safe `SendText` refuses.
         let mut ctl = connect_ready(&sock);
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SetAgentStatus {
                 pane,
-                state: WireAgentState::Waiting,
+                id: None,
+                state: Some(WireAgentState::Waiting),
+                kind: Some(WireBlockedKind::Permission),
+                progress: None,
+                app: Some("claude-code".to_string()),
+                title: Some("Bash".to_string()),
                 message: "approve tool".to_string(),
             },
         )
@@ -4098,12 +4165,16 @@ mod tests {
             Some(ServerMsg::SendRefused { pane: p, reason }) if p == pane && reason == "agent_waiting"
         ));
 
-        // Emit OSC 7501 `done;all green` through the PTY -> wakes up `waiter` without polling!
+        // Emit standard OSC 7501 `state=done:app=claude-code:msg=<base64("all green")>` through the PTY
+        // -> replaces root record and wakes up `waiter` without polling!
+        let all_green_b64 = iskra_vt::osc7501::encode_b64(b"all green");
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SendText {
                 pane,
-                text: "printf '\\033]7501;done;all green\\007'\n".to_string(),
+                text: format!(
+                    "printf '\\033]7501;state=done:app=claude-code:msg={all_green_b64}\\033\\\\'\n"
+                ),
                 refuse_if_waiting: false,
             },
         )
@@ -4119,6 +4190,8 @@ mod tests {
                 assert_eq!(matched.len(), 1);
                 assert_eq!(matched[0].0, pane);
                 assert_eq!(matched[0].1.state, WireAgentState::Done);
+                assert_eq!(matched[0].1.kind, None);
+                assert_eq!(matched[0].1.app.as_deref(), Some("claude-code"));
                 assert_eq!(matched[0].1.message, "all green");
             }
             other => panic!("expected WaitResult, got {other:?}"),

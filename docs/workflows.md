@@ -4,26 +4,32 @@
 
 ---
 
-## 1. Native Agent Status (`iskra set-status` & `OSC 7501`)
+## 1. Native Agent Status (`iskra set-status` & Program Status Protocol `OSC 7501`)
 
-Every pane tracked by `iskra-server` has an optional live agent status (`working`, `waiting`, `done`, `error`, `idle`) plus a short message and timestamp.
+Every pane tracked by `iskra-server` maintains a hierarchical **Program Status Protocol (`OSC 7501`)** store supporting root and `/`-delimited child records (`working`, `blocked`/`waiting` with optional `kind=permission|question|auth`, `done`, `error`, `idle`, `clear`), optional `progress` (`0..100`), `app` inheritance from ancestors, `title`, and `msg`.
 
 Two zero-polling ways to report status:
 
 1. **CLI RPC (recommended for agent hooks):**
    ```bash
-   iskra set-status working --message "running cargo test"
-   iskra set-status waiting --message "approve edit?"
+   iskra set-status working --app claude-code --progress 40 --message "running cargo test"
+   iskra set-status blocked --kind permission --title "Bash" --message "approve edit?"
    iskra set-status done    --message "all tests pass"
-   iskra set-status idle
+   iskra set-status clear   [--id build/test]
    ```
    (`--pane` defaults to `$ISKRA_PANE` automatically inside any `iskra` pane.)
 
-2. **In-band `OSC 7501` escape sequence (works over SSH / nested shells too):**
+2. **Standard in-band `OSC 7501` escape sequence (compatible with Rex / Ghostty / OSC 7501 tools, works over SSH too):**
    ```bash
-   printf '\033]7501;working;building release\007'
-   printf '\033]7501;done;tests green\033\\'
+   # Wire format: ESC ] 7501 ; key=value[:key=value...] ST (title & msg are Base64-encoded UTF-8)
+   MSG=$(printf '%s' 'building release' | base64 | tr -d '\n')
+   printf '\033]7501;state=working:progress=50:app=cargo:msg=%s\033\\' "$MSG"
+
+   # Hierarchical child record + blocked kind + recursive clear
+   printf '\033]7501;state=blocked:kind=permission:id=build/step-1\033\\'
+   printf '\033]7501;state=clear:id=build\033\\'
    ```
+   `iskra-vt` also answers the standard `OSC 7501 ; ? ST` capability probe with `ESC ] 7501 ; ? ESC \` ahead of any trailing `CSI c` (DA1) query.
 
 A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/hooks/agent-status.sh). Example Claude Code hook snippet (`~/.claude/settings.json`):
 

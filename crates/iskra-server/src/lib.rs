@@ -4,6 +4,7 @@ pub mod convert;
 pub mod layout;
 pub mod pty;
 pub mod server;
+pub mod status;
 
 use iskra_proto::PROTOCOL_VERSION;
 

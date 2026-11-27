@@ -1,15 +1,15 @@
 //! Conversions between `iskra-vt` types and `iskra-proto` wire types.
 
 use iskra_proto::{
-    PaneId, WireAgentState, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle,
-    WireFrameUpdate, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireProgressState, WireRgb, WireScrollbar, WireSearchMatch, WireSelectionMode, WireTheme,
-    WireUnderline, pack_cell_flags,
+    PaneId, WireAgentState, WireBlockedKind, WireCell, WireCellRun, WireCellWidth, WireCursor,
+    WireCursorStyle, WireFrameUpdate, WireKeyAction, WireKeyEvent, WireMouseAction,
+    WireMouseButton, WireMouseEvent, WireProgressState, WireRgb, WireScrollbar, WireSearchMatch,
+    WireSelectionMode, WireTheme, WireUnderline, pack_cell_flags,
 };
 use iskra_vt::{
-    AgentState, Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, ExtractMode, Key, KeyAction,
-    KeyInput, Mods, MouseAction, MouseButton, MouseInput, ProgressState, Rgb, Scrollbar,
-    SearchMatch, Theme, UnderlineStyle,
+    BlockedKind, Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, ExtractMode, Key,
+    KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput, ProgramStatusState,
+    ProgressState, Rgb, Scrollbar, SearchMatch, Theme, UnderlineStyle,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -124,13 +124,22 @@ pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
     }
 }
 
-pub fn agent_state_to_wire(s: AgentState) -> WireAgentState {
+pub fn program_status_state_to_wire(s: ProgramStatusState) -> Option<WireAgentState> {
     match s {
-        AgentState::Idle => WireAgentState::Idle,
-        AgentState::Working => WireAgentState::Working,
-        AgentState::Waiting => WireAgentState::Waiting,
-        AgentState::Done => WireAgentState::Done,
-        AgentState::Error => WireAgentState::Error,
+        ProgramStatusState::Idle => Some(WireAgentState::Idle),
+        ProgramStatusState::Working => Some(WireAgentState::Working),
+        ProgramStatusState::Blocked => Some(WireAgentState::Waiting),
+        ProgramStatusState::Done => Some(WireAgentState::Done),
+        ProgramStatusState::Error => Some(WireAgentState::Error),
+        ProgramStatusState::Clear => None,
+    }
+}
+
+pub fn blocked_kind_to_wire(k: BlockedKind) -> WireBlockedKind {
+    match k {
+        BlockedKind::Permission => WireBlockedKind::Permission,
+        BlockedKind::Question => WireBlockedKind::Question,
+        BlockedKind::Auth => WireBlockedKind::Auth,
     }
 }
 

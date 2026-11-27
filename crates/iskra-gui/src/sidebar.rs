@@ -212,6 +212,16 @@ impl SidebarState {
                     || t.agent.as_ref().is_some_and(|a| {
                         a.state.as_str().contains(&needle)
                             || a.message.to_ascii_lowercase().contains(&needle)
+                            || a.title
+                                .as_deref()
+                                .is_some_and(|ti| ti.to_ascii_lowercase().contains(&needle))
+                            || a.app
+                                .as_deref()
+                                .is_some_and(|ap| ap.to_ascii_lowercase().contains(&needle))
+                            || a.id
+                                .as_deref()
+                                .is_some_and(|id| id.to_ascii_lowercase().contains(&needle))
+                            || a.kind.is_some_and(|k| k.as_str().contains(&needle))
                     });
                 if tab_matches {
                     matching_tabs.push(SidebarRow::Tab {
@@ -491,6 +501,7 @@ mod tests {
                             focused: true,
                             floating: false,
                             agent: None,
+                            statuses: Vec::new(),
                         }],
                     },
                     TabOverview {
@@ -500,11 +511,11 @@ mod tests {
                         active: false,
                         zoomed: false,
                         active_pane: PaneId(2),
-                        agent: Some(WireAgentStatus {
-                            state: WireAgentState::Waiting,
-                            message: "approve edit".to_string(),
-                            updated_at_ms: 100,
-                        }),
+                        agent: Some(WireAgentStatus::simple(
+                            WireAgentState::Waiting,
+                            "approve edit",
+                            100,
+                        )),
                         panes: vec![PaneOverview {
                             id: PaneId(2),
                             title: "claude".to_string(),
@@ -512,11 +523,16 @@ mod tests {
                             process: Some("claude".to_string()),
                             focused: false,
                             floating: false,
-                            agent: Some(WireAgentStatus {
-                                state: WireAgentState::Waiting,
-                                message: "approve edit".to_string(),
-                                updated_at_ms: 100,
-                            }),
+                            agent: Some(WireAgentStatus::simple(
+                                WireAgentState::Waiting,
+                                "approve edit",
+                                100,
+                            )),
+                            statuses: vec![WireAgentStatus::simple(
+                                WireAgentState::Waiting,
+                                "approve edit",
+                                100,
+                            )],
                         }],
                     },
                 ],
@@ -537,11 +553,11 @@ mod tests {
                     active: true,
                     zoomed: false,
                     active_pane: PaneId(3),
-                    agent: Some(WireAgentStatus {
-                        state: WireAgentState::Done,
-                        message: "tests green".to_string(),
-                        updated_at_ms: 200,
-                    }),
+                    agent: Some(WireAgentStatus::simple(
+                        WireAgentState::Done,
+                        "tests green",
+                        200,
+                    )),
                     panes: vec![PaneOverview {
                         id: PaneId(3),
                         title: "codex".to_string(),
@@ -549,11 +565,16 @@ mod tests {
                         process: Some("codex".to_string()),
                         focused: true,
                         floating: false,
-                        agent: Some(WireAgentStatus {
-                            state: WireAgentState::Done,
-                            message: "tests green".to_string(),
-                            updated_at_ms: 200,
-                        }),
+                        agent: Some(WireAgentStatus::simple(
+                            WireAgentState::Done,
+                            "tests green",
+                            200,
+                        )),
+                        statuses: vec![WireAgentStatus::simple(
+                            WireAgentState::Done,
+                            "tests green",
+                            200,
+                        )],
                     }],
                 }],
                 floating: None,

@@ -9,7 +9,34 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
+
+/// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WireBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl WireBlockedKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+            Self::Auth => "auth",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "permission" => Some(Self::Permission),
+            "question" => Some(Self::Question),
+            "auth" => Some(Self::Auth),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub enum WireAgentState {
@@ -58,9 +85,35 @@ impl WireAgentState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireAgentStatus {
     pub state: WireAgentState,
+    /// Blocking reason (`permission` / `question` / `auth`) when `state == Waiting` (`blocked`).
+    pub kind: Option<WireBlockedKind>,
+    /// Optional completion percentage `0..=100` when `state` is `Working` or `Waiting`.
+    pub progress: Option<u8>,
+    /// Stable application identifier (`app=`), including inherited ancestor `app`.
+    pub app: Option<String>,
+    /// Optional single-line status title (`title=`).
+    pub title: Option<String>,
+    /// Single-line status message (`msg=`).
     pub message: String,
+    /// Hierarchical OSC 7501 record ID (`None` for the root record).
+    pub id: Option<String>,
     /// Unix timestamp in milliseconds when the status was last updated.
     pub updated_at_ms: u64,
+}
+
+impl WireAgentStatus {
+    pub fn simple(state: WireAgentState, message: impl Into<String>, updated_at_ms: u64) -> Self {
+        Self {
+            state,
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            message: message.into(),
+            id: None,
+            updated_at_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,6 +199,8 @@ pub struct PaneOverview {
     pub focused: bool,
     pub floating: bool,
     pub agent: Option<WireAgentStatus>,
+    /// All active OSC 7501 status records for this pane (with inherited `app` resolved).
+    pub statuses: Vec<WireAgentStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,10 +652,15 @@ pub enum ClientMsg {
     SubscribeOverview {
         enabled: bool,
     },
-    /// Report or clear (`Idle`) the agent status of a pane.
+    /// Report or clear (`state: None`) a program/agent status record for a pane.
     SetAgentStatus {
         pane: PaneId,
-        state: WireAgentState,
+        id: Option<String>,
+        state: Option<WireAgentState>,
+        kind: Option<WireBlockedKind>,
+        progress: Option<u8>,
+        app: Option<String>,
+        title: Option<String>,
         message: String,
     },
     /// Event-driven wait until target pane(s) reach one of `states` (or vanish).

@@ -873,6 +873,32 @@ impl GpuRenderer {
         instances.push(Instance::solid(x + w - thickness, y, thickness, h, color));
     }
 
+    fn format_agent_badge_text(st: &iskra_proto::WireAgentStatus) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(kind) = st.kind {
+            parts.push(kind.as_str().to_string());
+        }
+        if let Some(pct) = st.progress {
+            parts.push(format!("{pct}%"));
+        }
+        let body = match (st.title.as_deref(), st.message.as_str()) {
+            (Some(t), m) if !t.is_empty() && !m.is_empty() => format!("{t}: {m}"),
+            (Some(t), _) if !t.is_empty() => t.to_string(),
+            (_, m) if !m.is_empty() => m.to_string(),
+            _ => String::new(),
+        };
+        if !body.is_empty() {
+            parts.push(body);
+        } else if let Some(app) = st.app.as_deref() {
+            parts.push(app.to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
     fn agent_status_color(state: WireAgentState, colors: &ChromeColors) -> [f32; 4] {
         match state {
             WireAgentState::Working => colors.status_working,
@@ -1169,10 +1195,10 @@ impl GpuRenderer {
                                 &mut sb_glyphs,
                             );
 
-                            let suffix = if let Some(st) =
-                                agent.as_ref().filter(|a| !a.message.is_empty())
+                            let suffix = if let Some(summary) =
+                                agent.as_ref().and_then(Self::format_agent_badge_text)
                             {
-                                format!(" · {}", st.message)
+                                format!(" · {summary}")
                             } else if let Some(proc) = process.as_deref() {
                                 format!(" · {proc}")
                             } else {
@@ -1798,14 +1824,16 @@ impl GpuRenderer {
                                 Self::agent_status_color(state, colors),
                                 &mut sw_glyphs,
                             );
-                            let detail = if let Some(st) =
-                                agent.as_ref().filter(|a| !a.message.is_empty())
-                            {
-                                format!("  [{}] {}", st.state.as_str(), st.message)
-                            } else if let Some(st) =
-                                agent.as_ref().filter(|a| a.state != WireAgentState::Idle)
-                            {
-                                format!("  [{}]", st.state.as_str())
+                            let detail = if let Some(st) = agent.as_ref() {
+                                if let Some(summary) = Self::format_agent_badge_text(st) {
+                                    format!("  [{}] {summary}", st.state.as_str())
+                                } else if st.state != WireAgentState::Idle {
+                                    format!("  [{}]", st.state.as_str())
+                                } else if let Some(proc) = process.as_deref() {
+                                    format!("  {proc}")
+                                } else {
+                                    String::new()
+                                }
                             } else if let Some(proc) = process.as_deref() {
                                 format!("  {proc}")
                             } else {

@@ -4,6 +4,9 @@
 //! matching `libghostty-vt`'s single-threaded ownership model.
 
 mod ffi;
+pub mod osc7501;
+
+pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
 
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt;
@@ -339,28 +342,6 @@ pub struct ProgressReport {
     pub progress: Option<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentState {
-    Idle,
-    Working,
-    Waiting,
-    Done,
-    Error,
-}
-
-impl AgentState {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "idle" | "clear" | "none" | "reset" => Some(Self::Idle),
-            "working" | "busy" | "running" | "active" => Some(Self::Working),
-            "waiting" | "input" | "blocked" | "needs_input" | "prompt" => Some(Self::Waiting),
-            "done" | "finished" | "complete" | "completed" | "ok" => Some(Self::Done),
-            "error" | "err" | "failed" | "fail" => Some(Self::Error),
-            _ => None,
-        }
-    }
-}
-
 /// Side-effect events emitted synchronously by `libghostty-vt` during `vt_write`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
@@ -375,11 +356,8 @@ pub enum TerminalEvent {
         body: String,
     },
     ProgressReport(ProgressReport),
-    /// Custom agent status sequence (`OSC 7501;<state>[;<message>] ST/BEL`).
-    AgentStatus {
-        state: AgentState,
-        message: String,
-    },
+    /// Standard Program Status Protocol report (`OSC 7501;<key>=<value>[:...] ST/BEL`).
+    ProgramStatus(ProgramStatusReport),
 }
 
 #[derive(Debug, Clone)]
@@ -1087,112 +1065,6 @@ extern "C" fn on_device_attributes(
     true
 }
 
-/// Zero-allocation streaming byte scanner for custom `OSC 7501;<state>[;<message>]` sequences.
-///
-/// Supports both `BEL` (`0x07`) and `ST` (`ESC \`) terminators as well as 8-bit `OSC` (`0x9d`),
-/// and handles sequences arbitrarily split across `vt_write` chunks. When idle and a chunk
-/// contains no `ESC` (`0x1b`) or `0x9d`, scanning exits in a single slice scan with zero overhead.
-#[derive(Debug, Default)]
-struct Osc7501Scanner {
-    phase: Osc7501Phase,
-    payload: Vec<u8>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Osc7501Phase {
-    #[default]
-    Ground,
-    SawEsc,
-    /// Matched `ESC ]`, matching prefix bytes `"7501;"` at index `0..5`.
-    Prefix(u8),
-    /// Collecting payload until BEL (`0x07`) or ST (`ESC \`).
-    Payload,
-    /// Saw `ESC` inside payload; waiting for `\` to finalize ST.
-    PayloadEsc,
-}
-
-impl Osc7501Scanner {
-    const PREFIX: &'static [u8] = b"7501;";
-    const MAX_PAYLOAD: usize = 256;
-
-    fn feed(&mut self, bytes: &[u8], out: &mut Vec<TerminalEvent>) {
-        if self.phase == Osc7501Phase::Ground && !bytes.iter().any(|&b| b == 0x1b || b == 0x9d) {
-            return;
-        }
-        for &b in bytes {
-            match self.phase {
-                Osc7501Phase::Ground => {
-                    if b == 0x1b {
-                        self.phase = Osc7501Phase::SawEsc;
-                    } else if b == 0x9d {
-                        self.phase = Osc7501Phase::Prefix(0);
-                    }
-                }
-                Osc7501Phase::SawEsc => {
-                    if b == b']' {
-                        self.phase = Osc7501Phase::Prefix(0);
-                    } else if b == 0x1b {
-                        self.phase = Osc7501Phase::SawEsc;
-                    } else {
-                        self.phase = Osc7501Phase::Ground;
-                    }
-                }
-                Osc7501Phase::Prefix(idx) => {
-                    if b == Self::PREFIX[idx as usize] {
-                        let next = idx + 1;
-                        if next as usize == Self::PREFIX.len() {
-                            self.payload.clear();
-                            self.phase = Osc7501Phase::Payload;
-                        } else {
-                            self.phase = Osc7501Phase::Prefix(next);
-                        }
-                    } else if b == 0x1b {
-                        self.phase = Osc7501Phase::SawEsc;
-                    } else {
-                        self.phase = Osc7501Phase::Ground;
-                    }
-                }
-                Osc7501Phase::Payload => {
-                    if b == 0x07 || b == 0x9c {
-                        self.emit(out);
-                        self.phase = Osc7501Phase::Ground;
-                    } else if b == 0x1b {
-                        self.phase = Osc7501Phase::PayloadEsc;
-                    } else if self.payload.len() < Self::MAX_PAYLOAD {
-                        self.payload.push(b);
-                    }
-                }
-                Osc7501Phase::PayloadEsc => {
-                    if b == b'\\' {
-                        self.emit(out);
-                        self.phase = Osc7501Phase::Ground;
-                    } else if b == b']' {
-                        self.phase = Osc7501Phase::Prefix(0);
-                    } else {
-                        self.phase = Osc7501Phase::Ground;
-                    }
-                }
-            }
-        }
-    }
-
-    fn emit(&mut self, out: &mut Vec<TerminalEvent>) {
-        if let Ok(s) = std::str::from_utf8(&self.payload) {
-            let (state_str, msg) = match s.split_once(';') {
-                Some((st, m)) => (st, m.trim()),
-                None => (s, ""),
-            };
-            if let Some(state) = AgentState::parse(state_str) {
-                out.push(TerminalEvent::AgentStatus {
-                    state,
-                    message: msg.to_string(),
-                });
-            }
-        }
-        self.payload.clear();
-    }
-}
-
 /// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
 ///
 /// Intentionally `!Send` / `!Sync`.
@@ -1206,7 +1078,7 @@ pub struct Terminal {
     mouse_encoder: ffi::GhosttyMouseEncoder,
     mouse_event: ffi::GhosttyMouseEvent,
     callbacks: Box<CallbackState>,
-    osc7501: Osc7501Scanner,
+    osc7501: osc7501::Osc7501Scanner,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -1423,7 +1295,7 @@ impl Terminal {
             mouse_encoder,
             mouse_event,
             callbacks,
-            osc7501: Osc7501Scanner::default(),
+            osc7501: osc7501::Osc7501Scanner::default(),
             _not_send_sync: PhantomData,
         };
         term.set_theme(theme);
@@ -1484,7 +1356,13 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
-        self.osc7501.feed(bytes, &mut self.callbacks.events);
+        // Scan OSC 7501 BEFORE `ghostty_terminal_vt_write` so a capability probe (`OSC 7501;? ST`)
+        // followed by a DA1 query (`CSI c`) in the same write emits the OSC 7501 reply first.
+        self.osc7501.feed(
+            bytes,
+            &mut self.callbacks.events,
+            &mut self.callbacks.pty_writes,
+        );
         unsafe {
             ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
         }
@@ -3281,37 +3159,74 @@ mod tests {
     }
 
     #[test]
-    fn parses_osc_7501_agent_status_across_chunks_and_terminators() {
+    fn parses_osc_7501_program_status_and_probe_ordering() {
         let mut term = Terminal::new(40, 4, 10, 20).expect("terminal init");
+
+        // Feature detection probe followed by DA1 (`CSI c`) must emit OSC 7501 reply before DA1.
+        term.vt_write(b"\x1b]7501;?\x1b\\\x1b[c");
+        let writes = term.take_pty_writes();
+        assert!(
+            writes.len() >= 2,
+            "expected OSC 7501 + DA1 replies, got {writes:?}"
+        );
+        assert_eq!(writes[0], osc7501::PROBE_RESPONSE);
+        assert!(writes[1].starts_with(b"\x1b[?"));
+
+        let running_b64 = osc7501::encode_b64(b"running cargo test");
+        let approve_b64 = osc7501::encode_b64(b"approve edit?");
+        let title_b64 = osc7501::encode_b64(b"Edit file");
+
         // BEL-terminated sequence split across 3 chunks.
         term.vt_write(b"hello \x1b]75");
-        term.vt_write(b"01;working;running ");
-        term.vt_write(b"cargo test\x07 world");
-        // ST-terminated sequence in one chunk.
-        term.vt_write(b"\x1b]7501;waiting;approve edit?\x1b\\");
-        // Clear/idle sequence.
-        term.vt_write(b"\x1b]7501;done\x07");
+        term.vt_write(
+            format!("01;state=working:progress=42:app=cargo:msg={running_b64}").as_bytes(),
+        );
+        term.vt_write(b"\x07 world");
+        // ST-terminated blocked sequence with kind + title + hierarchical id.
+        term.vt_write(
+            format!(
+                "\x1b]7501;state=blocked:kind=permission:id=agent/tool:title={title_b64}:msg={approve_b64}\x1b\\"
+            )
+            .as_bytes(),
+        );
+        // Clear sequence.
+        term.vt_write(b"\x1b]7501;state=clear:id=agent\x07");
 
         let events: Vec<TerminalEvent> = term
             .take_events()
             .into_iter()
-            .filter(|e| matches!(e, TerminalEvent::AgentStatus { .. }))
+            .filter(|e| matches!(e, TerminalEvent::ProgramStatus(_)))
             .collect();
         assert_eq!(
             events,
             vec![
-                TerminalEvent::AgentStatus {
-                    state: AgentState::Working,
-                    message: "running cargo test".to_string(),
-                },
-                TerminalEvent::AgentStatus {
-                    state: AgentState::Waiting,
-                    message: "approve edit?".to_string(),
-                },
-                TerminalEvent::AgentStatus {
-                    state: AgentState::Done,
-                    message: String::new(),
-                },
+                TerminalEvent::ProgramStatus(ProgramStatusReport {
+                    id: None,
+                    state: ProgramStatusState::Working,
+                    kind: None,
+                    progress: Some(42),
+                    app: Some("cargo".to_string()),
+                    title: None,
+                    message: Some("running cargo test".to_string()),
+                }),
+                TerminalEvent::ProgramStatus(ProgramStatusReport {
+                    id: Some("agent/tool".to_string()),
+                    state: ProgramStatusState::Blocked,
+                    kind: Some(BlockedKind::Permission),
+                    progress: None,
+                    app: None,
+                    title: Some("Edit file".to_string()),
+                    message: Some("approve edit?".to_string()),
+                }),
+                TerminalEvent::ProgramStatus(ProgramStatusReport {
+                    id: Some("agent".to_string()),
+                    state: ProgramStatusState::Clear,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    title: None,
+                    message: None,
+                }),
             ]
         );
     }

@@ -36,12 +36,23 @@ pub fn opt_str(v: Option<&str>) -> String {
 
 pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
     match st {
-        Some(a) => format!(
-            "{{\"state\":{},\"message\":{},\"updated_at_ms\":{}}}",
-            escape_str(a.state.as_str()),
-            escape_str(&a.message),
-            a.updated_at_ms
-        ),
+        Some(a) => {
+            let progress = match a.progress {
+                Some(p) => p.to_string(),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{}}}",
+                opt_str(a.id.as_deref()),
+                escape_str(a.state.as_str()),
+                opt_str(a.kind.map(|k| k.as_str())),
+                progress,
+                opt_str(a.app.as_deref()),
+                opt_str(a.title.as_deref()),
+                escape_str(&a.message),
+                a.updated_at_ms
+            )
+        }
         None => "null".to_string(),
     }
 }
@@ -117,8 +128,9 @@ pub fn layout(l: &LayoutSnapshot) -> String {
 }
 
 fn pane_overview(p: &PaneOverview) -> String {
+    let statuses: Vec<String> = p.statuses.iter().map(|s| agent_status(Some(s))).collect();
     format!(
-        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{}}}",
+        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{},\"statuses\":[{}]}}",
         p.id.0,
         escape_str(&p.title),
         opt_str(p.cwd.as_deref()),
@@ -126,6 +138,7 @@ fn pane_overview(p: &PaneOverview) -> String {
         p.focused,
         p.floating,
         agent_status(p.agent.as_ref()),
+        statuses.join(","),
     )
 }
 

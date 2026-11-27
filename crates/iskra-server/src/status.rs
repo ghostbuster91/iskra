@@ -1,0 +1,252 @@
+//! Per-pane hierarchical Program Status Protocol (`OSC 7501`) record store.
+//!
+//! Tracks root (`""`) and `/`-delimited child records (`"build/test"`), implements whole-record
+//! replacement, recursive `clear`, ancestor `app` inheritance, and priority-based aggregation.
+
+use std::collections::BTreeMap;
+
+use iskra_proto::{WireAgentState, WireAgentStatus, WireBlockedKind};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredRecord {
+    state: WireAgentState,
+    kind: Option<WireBlockedKind>,
+    progress: Option<u8>,
+    app: Option<String>,
+    title: Option<String>,
+    message: String,
+    updated_at_ms: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ProgramStatusStore {
+    /// Key `""` is the root record; non-empty keys are `/`-separated hierarchical IDs.
+    records: BTreeMap<String, StoredRecord>,
+}
+
+impl ProgramStatusStore {
+    /// Apply a status report or a clear command (`state == None`).
+    ///
+    /// - Whole-record replacement: any omitted field is dropped for the addressed record.
+    /// - `clear` on root (`id == None`) clears every record in the pane.
+    /// - `clear` on `id == Some(prefix)` clears `prefix` and all descendants `prefix/...`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(
+        &mut self,
+        id: Option<String>,
+        state: Option<WireAgentState>,
+        kind: Option<WireBlockedKind>,
+        progress: Option<u8>,
+        app: Option<String>,
+        title: Option<String>,
+        message: String,
+        updated_at_ms: u64,
+    ) {
+        let key = id.unwrap_or_default();
+        let Some(state) = state else {
+            if key.is_empty() {
+                self.records.clear();
+            } else {
+                let child_prefix = format!("{key}/");
+                self.records
+                    .retain(|k, _| k != &key && !k.starts_with(&child_prefix));
+            }
+            return;
+        };
+
+        let kind = if state == WireAgentState::Waiting {
+            kind
+        } else {
+            None
+        };
+        let progress = if matches!(state, WireAgentState::Working | WireAgentState::Waiting) {
+            progress.map(|p| p.min(100))
+        } else {
+            None
+        };
+
+        self.records.insert(
+            key,
+            StoredRecord {
+                state,
+                kind,
+                progress,
+                app,
+                title,
+                message,
+                updated_at_ms,
+            },
+        );
+    }
+
+    fn resolve_app(&self, key: &str) -> Option<String> {
+        if let Some(app) = self.records.get(key).and_then(|r| r.app.as_ref()) {
+            return Some(app.clone());
+        }
+        let mut cur = key;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if let Some(app) = self.records.get(parent).and_then(|r| r.app.as_ref()) {
+                return Some(app.clone());
+            }
+            cur = parent;
+        }
+        if !key.is_empty() {
+            return self.records.get("").and_then(|r| r.app.as_ref()).cloned();
+        }
+        None
+    }
+
+    fn materialize(&self, key: &str, rec: &StoredRecord) -> WireAgentStatus {
+        WireAgentStatus {
+            state: rec.state,
+            kind: rec.kind,
+            progress: rec.progress,
+            app: self.resolve_app(key),
+            title: rec.title.clone(),
+            message: rec.message.clone(),
+            id: (!key.is_empty()).then(|| key.to_string()),
+            updated_at_ms: rec.updated_at_ms,
+        }
+    }
+
+    /// Return all active records in deterministic key order with inherited `app` resolved.
+    pub fn all_statuses(&self) -> Vec<WireAgentStatus> {
+        self.records
+            .iter()
+            .map(|(k, rec)| self.materialize(k, rec))
+            .collect()
+    }
+
+    /// Aggregate all active records into the single highest-priority pane status.
+    ///
+    /// Priority order: `Waiting (blocked) > Error > Working > Done > Idle`,
+    /// breaking ties by latest `updated_at_ms`.
+    pub fn effective_status(&self) -> Option<WireAgentStatus> {
+        let mut best: Option<(&str, &StoredRecord)> = None;
+        for (k, rec) in &self.records {
+            let replace = match best {
+                None => true,
+                Some((_, cur)) => {
+                    rec.state.priority() > cur.state.priority()
+                        || (rec.state.priority() == cur.state.priority()
+                            && rec.updated_at_ms >= cur.updated_at_ms)
+                }
+            };
+            if replace {
+                best = Some((k.as_str(), rec));
+            }
+        }
+        let (key, rec) = best?;
+        let status = self.materialize(key, rec);
+        if status.state == WireAgentState::Idle
+            && status.message.is_empty()
+            && status.title.is_none()
+            && status.app.is_none()
+            && status.id.is_none()
+        {
+            None
+        } else {
+            Some(status)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherits_app_from_nearest_ancestor_and_aggregates_by_priority() {
+        let mut store = ProgramStatusStore::default();
+        store.apply(
+            None,
+            Some(WireAgentState::Idle),
+            None,
+            None,
+            Some("claude-code".to_string()),
+            None,
+            String::new(),
+            10,
+        );
+        store.apply(
+            Some("build".to_string()),
+            Some(WireAgentState::Working),
+            None,
+            Some(50),
+            None,
+            Some("Build".to_string()),
+            "compiling".to_string(),
+            20,
+        );
+        store.apply(
+            Some("build/tool".to_string()),
+            Some(WireAgentState::Waiting),
+            Some(WireBlockedKind::Permission),
+            None,
+            None,
+            None,
+            "approve bash".to_string(),
+            30,
+        );
+
+        let eff = store.effective_status().expect("effective status");
+        assert_eq!(eff.state, WireAgentState::Waiting);
+        assert_eq!(eff.kind, Some(WireBlockedKind::Permission));
+        assert_eq!(eff.app.as_deref(), Some("claude-code"));
+        assert_eq!(eff.id.as_deref(), Some("build/tool"));
+        assert_eq!(eff.message, "approve bash");
+
+        // Clearing `build` removes both `build` and `build/tool`, leaving root `claude-code`.
+        store.apply(
+            Some("build".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            String::new(),
+            40,
+        );
+        assert_eq!(store.all_statuses().len(), 1);
+        let eff2 = store.effective_status().expect("root idle with app");
+        assert_eq!(eff2.state, WireAgentState::Idle);
+        assert_eq!(eff2.app.as_deref(), Some("claude-code"));
+
+        // Clearing root removes everything.
+        store.apply(None, None, None, None, None, None, String::new(), 50);
+        assert!(store.all_statuses().is_empty());
+        assert_eq!(store.effective_status(), None);
+    }
+
+    #[test]
+    fn whole_record_replacement_clears_omitted_fields() {
+        let mut store = ProgramStatusStore::default();
+        store.apply(
+            Some("job".to_string()),
+            Some(WireAgentState::Waiting),
+            Some(WireBlockedKind::Auth),
+            Some(75),
+            Some("terraform".to_string()),
+            Some("Login".to_string()),
+            "SSO required".to_string(),
+            100,
+        );
+        store.apply(
+            Some("job".to_string()),
+            Some(WireAgentState::Done),
+            None,
+            None,
+            None,
+            None,
+            String::new(),
+            200,
+        );
+        let eff = store.effective_status().expect("done record");
+        assert_eq!(eff.state, WireAgentState::Done);
+        assert_eq!(eff.kind, None);
+        assert_eq!(eff.progress, None);
+        assert_eq!(eff.app, None);
+        assert_eq!(eff.title, None);
+        assert_eq!(eff.message, "");
+    }
+}

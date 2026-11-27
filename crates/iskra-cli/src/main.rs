@@ -16,7 +16,7 @@ use iskra_config::{
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
-    WireAgentState, WireTheme, default_socket_path,
+    WireAgentState, WireBlockedKind, WireTheme, default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -359,7 +359,7 @@ fn usage() {
            iskra ls [--json]                        List active sessions\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
-           iskra set-status <state> [--pane ID] [--message M]  Report pane agent status (working|waiting|done|error|idle)\n  \
+           iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
@@ -555,27 +555,47 @@ fn main() {
                 println!("No matching panes.");
             } else {
                 println!(
-                    "{:<14} {:<18} {:<6} {:<10} {:<12} {:<6} MESSAGE / CWD",
+                    "{:<14} {:<18} {:<6} {:<18} {:<12} {:<6} MESSAGE / CWD",
                     "SESSION", "TAB", "PANE", "STATUS", "PROCESS", "AGE"
                 );
                 for s in &filtered {
                     for t in &s.tabs {
                         for p in &t.panes {
                             let (st_str, age, msg) = match &p.agent {
-                                Some(a) => (
-                                    a.state.as_str(),
-                                    format_age_ms(a.updated_at_ms),
-                                    if !a.message.is_empty() {
-                                        a.message.as_str()
-                                    } else {
-                                        p.cwd.as_deref().unwrap_or("")
-                                    },
+                                Some(a) => {
+                                    let mut st = a.state.as_str().to_string();
+                                    if let Some(k) = a.kind {
+                                        st.push('(');
+                                        st.push_str(k.as_str());
+                                        st.push(')');
+                                    }
+                                    if let Some(pct) = a.progress {
+                                        st.push_str(&format!(" {pct}%"));
+                                    }
+                                    let text = match (a.title.as_deref(), a.message.as_str()) {
+                                        (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
+                                            format!("{ti}: {m}")
+                                        }
+                                        (Some(ti), _) if !ti.is_empty() => ti.to_string(),
+                                        (_, m) if !m.is_empty() => m.to_string(),
+                                        _ => p.cwd.as_deref().unwrap_or("").to_string(),
+                                    };
+                                    (st, format_age_ms(a.updated_at_ms), text)
+                                }
+                                None => (
+                                    "idle".to_string(),
+                                    "-".to_string(),
+                                    p.cwd.as_deref().unwrap_or("").to_string(),
                                 ),
-                                None => ("idle", "-".to_string(), p.cwd.as_deref().unwrap_or("")),
                             };
-                            let proc_str = p.process.as_deref().unwrap_or("-");
+                            let proc_str = p
+                                .agent
+                                .as_ref()
+                                .and_then(|a| a.app.as_deref())
+                                .or(p.process.as_deref())
+                                .unwrap_or("-");
                             println!(
-                                "{:<14} {:<18} {:<6} {:<10} {:<12} {:<6} {}",
+                                "{:<14} {:<18} {:<6} {:<18} {:<12} {:<6} {}",
                                 s.name,
                                 format!("{}:{}", t.index, t.name),
                                 p.id.0,
@@ -584,6 +604,36 @@ fn main() {
                                 age,
                                 msg
                             );
+                            if p.statuses.len() > 1 {
+                                for sub in &p.statuses {
+                                    let mut sst = sub.state.as_str().to_string();
+                                    if let Some(k) = sub.kind {
+                                        sst.push('(');
+                                        sst.push_str(k.as_str());
+                                        sst.push(')');
+                                    }
+                                    if let Some(pct) = sub.progress {
+                                        sst.push_str(&format!(" {pct}%"));
+                                    }
+                                    let sub_id = sub.id.as_deref().unwrap_or("<root>");
+                                    let sub_text =
+                                        match (sub.title.as_deref(), sub.message.as_str()) {
+                                            (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
+                                                format!("{ti}: {m}")
+                                            }
+                                            (Some(ti), _) if !ti.is_empty() => ti.to_string(),
+                                            (_, m) => m.to_string(),
+                                        };
+                                    println!(
+                                        "  └─ {:<35} {:<18} {:<12} {:<6} {}",
+                                        sub_id,
+                                        sst,
+                                        sub.app.as_deref().unwrap_or("-"),
+                                        format_age_ms(sub.updated_at_ms),
+                                        sub_text
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -592,6 +642,11 @@ fn main() {
         Some("set-status") => {
             let mut state_arg: Option<String> = None;
             let mut pane: Option<PaneId> = None;
+            let mut record_id: Option<String> = None;
+            let mut kind: Option<WireBlockedKind> = None;
+            let mut progress: Option<u8> = None;
+            let mut app: Option<String> = None;
+            let mut title: Option<String> = None;
             let mut message = String::new();
             let mut i = 1;
             while i < args.len() {
@@ -602,6 +657,44 @@ fn main() {
                             .get(i)
                             .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
                             .map(PaneId);
+                    }
+                    "--id" => {
+                        i += 1;
+                        record_id = args.get(i).cloned();
+                    }
+                    "--kind" | "-k" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --kind"));
+                        kind = Some(WireBlockedKind::parse(raw).unwrap_or_else(|| {
+                            fail(format!(
+                                "invalid blocked kind `{raw}` (expected permission|question|auth)"
+                            ))
+                        }));
+                    }
+                    "--progress" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --progress"));
+                        let pct: u8 = raw.parse().unwrap_or_else(|_| {
+                            fail(format!(
+                                "invalid progress `{raw}` (expected integer 0..=100)"
+                            ))
+                        });
+                        if pct > 100 {
+                            fail(format!("invalid progress `{pct}` (expected 0..=100)"));
+                        }
+                        progress = Some(pct);
+                    }
+                    "--app" | "-a" => {
+                        i += 1;
+                        app = args.get(i).cloned();
+                    }
+                    "--title" | "-t" => {
+                        i += 1;
+                        title = args.get(i).cloned();
                     }
                     "--message" | "-m" => {
                         i += 1;
@@ -617,13 +710,17 @@ fn main() {
                 i += 1;
             }
             let state_str = state_arg.unwrap_or_else(|| {
-                fail("usage: iskra set-status <working|waiting|done|error|idle> [--pane ID] [--message M]")
+                fail("usage: iskra set-status <working|blocked|waiting|done|error|idle|clear> [--pane ID] [--id PATH] [--kind permission|question|auth] [--progress 0..100] [--app A] [--title T] [--message M]")
             });
-            let state = WireAgentState::parse(&state_str).unwrap_or_else(|| {
-                fail(format!(
-                    "invalid agent state `{state_str}` (expected working|waiting|done|error|idle)"
-                ))
-            });
+            let state = if state_str.eq_ignore_ascii_case("clear") {
+                None
+            } else {
+                Some(WireAgentState::parse(&state_str).unwrap_or_else(|| {
+                    fail(format!(
+                        "invalid agent state `{state_str}` (expected working|blocked|waiting|done|error|idle|clear)"
+                    ))
+                }))
+            };
             let pane = pane.or_else(env_pane).unwrap_or_else(|| {
                 fail("no pane specified (pass --pane ID or run inside an iskra pane with $ISKRA_PANE)")
             });
@@ -631,7 +728,12 @@ fn main() {
                 &socket,
                 ClientMsg::SetAgentStatus {
                     pane,
+                    id: record_id,
                     state,
+                    kind,
+                    progress,
+                    app,
+                    title,
                     message,
                 },
             ) {
