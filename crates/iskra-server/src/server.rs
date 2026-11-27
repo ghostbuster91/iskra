@@ -29,6 +29,11 @@ use crate::pty::{Pty, PtySpawnConfig};
 
 type ClientId = u64;
 
+/// Minimum interval between consecutive unprompted PTY frame broadcasts during sustained output
+/// floods (~250 fps cap, above 60–240 Hz displays). Idle panes and interactive input (`KeyInput`,
+/// `MouseInput`, `Paste`, `SendText`) bypass this floor completely so key-to-frame stays at 0 ms.
+const BURST_FRAME_MIN_INTERVAL: Duration = Duration::from_millis(4);
+
 #[derive(Default)]
 struct PanePerf {
     pty_bytes: usize,
@@ -53,6 +58,8 @@ struct Pane {
     pwd: Option<String>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
+    last_frame_sent_at: Option<Instant>,
+    immediate_flush_requested: bool,
     pty_token: Option<RegistrationToken>,
     perf: PanePerf,
 }
@@ -493,6 +500,7 @@ impl ServerState {
                     let bytes = p.terminal.encode_key(&input);
                     if !bytes.is_empty() {
                         p.pty.queue_write(&bytes);
+                        p.immediate_flush_requested = true;
                         if self.debug_render {
                             p.perf.key_inputs += 1;
                         }
@@ -508,6 +516,7 @@ impl ServerState {
                     let bytes = p.terminal.encode_mouse(&input);
                     if !bytes.is_empty() {
                         p.pty.queue_write(&bytes);
+                        p.immediate_flush_requested = true;
                     }
                 }
             }
@@ -533,6 +542,7 @@ impl ServerState {
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
+                        p.immediate_flush_requested = true;
                     }
                 }
             }
@@ -1072,6 +1082,7 @@ impl ServerState {
             ClientMsg::SendText { pane, text } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.pty.queue_write(text.as_bytes());
+                    p.immediate_flush_requested = true;
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 } else {
                     self.send_to_client(
@@ -1185,6 +1196,8 @@ impl ServerState {
                 pwd: None,
                 scrolled_up: false,
                 sync_deferred_since: None,
+                last_frame_sent_at: None,
+                immediate_flush_requested: false,
                 pty_token: Some(token),
                 perf: PanePerf::default(),
             },
@@ -1819,6 +1832,10 @@ impl ServerState {
         let Some(update) = self.build_frame_update(pane_id, force_full) else {
             return;
         };
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.last_frame_sent_at = Some(Instant::now());
+            pane.immediate_flush_requested = false;
+        }
         let snap_ms = snap_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let dirty_rows = update.dirty_rows.len();
         let total_rows = update.rows;
@@ -1857,6 +1874,9 @@ impl ServerState {
     }
 
     fn handle_pane_exited(&mut self, pane_id: PaneId) {
+        if self.dirty_panes.remove(&pane_id) {
+            self.broadcast_pane_frame(pane_id, false);
+        }
         let Some(pane) = self.panes.remove(&pane_id) else {
             return;
         };
@@ -1981,8 +2001,9 @@ impl ServerState {
         }
     }
 
-    /// Broadcast coalesced dirty panes once per event-loop turn, applying backpressure
-    /// if an attached client still has unsent bytes buffered so stale frames never pile up.
+    /// Broadcast coalesced dirty panes once per event-loop turn, applying 1-in-flight `FrameAck`
+    /// backpressure and a burst frame-rate cap (~250 fps) so sustained PTY floods never starve
+    /// VT parsing while idle panes and interactive input still flush with 0 ms delay.
     fn broadcast_dirty_panes(&mut self) {
         if self.dirty_panes.is_empty() {
             return;
@@ -1990,9 +2011,18 @@ impl ServerState {
         let now = Instant::now();
         let pending: Vec<PaneId> = self.dirty_panes.drain().collect();
         for pid in pending {
-            let Some(sid) = self.panes.get(&pid).map(|p| p.session_id) else {
+            let Some((sid, immediate, last_sent)) = self.panes.get(&pid).map(|p| {
+                (
+                    p.session_id,
+                    p.immediate_flush_requested,
+                    p.last_frame_sent_at,
+                )
+            }) else {
                 continue;
             };
+            let burst_throttled = !immediate
+                && last_sent
+                    .is_some_and(|sent_at| now.duration_since(sent_at) < BURST_FRAME_MIN_INTERVAL);
             let any_busy = self.clients.values().any(|c| {
                 c.attached_session == Some(sid)
                     && (!c.writer.is_empty()
@@ -2000,13 +2030,36 @@ impl ServerState {
                             now.duration_since(sent_at) < Duration::from_millis(50)
                         }))
             });
-            if any_busy {
-                // Keep dirty so the latest frame is sent as soon as the client acks / socket drains.
+            if burst_throttled || any_busy {
+                // Keep dirty so the latest frame is sent once the pacing window opens / client acks.
                 self.dirty_panes.insert(pid);
                 continue;
             }
             self.broadcast_pane_frame(pid, false);
         }
+    }
+
+    fn next_dispatch_timeout(&self, now: Instant) -> Duration {
+        let has_sync_deferred = self.panes.values().any(|p| p.sync_deferred_since.is_some());
+        if self.dirty_panes.is_empty() && !has_sync_deferred {
+            return Duration::from_millis(50);
+        }
+        let mut timeout = Duration::from_millis(4);
+        for pid in &self.dirty_panes {
+            if let Some(pane) = self.panes.get(pid)
+                && !pane.immediate_flush_requested
+                && let Some(last) = pane.last_frame_sent_at
+            {
+                let elapsed = now.duration_since(last);
+                if elapsed < BURST_FRAME_MIN_INTERVAL {
+                    let rem = (BURST_FRAME_MIN_INTERVAL - elapsed).max(Duration::from_micros(500));
+                    if rem < timeout {
+                        timeout = rem;
+                    }
+                }
+            }
+        }
+        timeout
     }
 }
 
@@ -2087,15 +2140,7 @@ pub fn run_server(
     let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), shell_override);
 
     while !shutdown.load(Ordering::Relaxed) {
-        let has_sync_deferred = state
-            .panes
-            .values()
-            .any(|p| p.sync_deferred_since.is_some());
-        let timeout = if state.dirty_panes.is_empty() && !has_sync_deferred {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(4)
-        };
+        let timeout = state.next_dispatch_timeout(Instant::now());
         event_loop
             .dispatch(timeout, &mut state)
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -2163,6 +2208,7 @@ mod tests {
         for (_, row) in &update.dirty_rows {
             for run in row {
                 match run {
+                    iskra_proto::WireCellRun::Char { ch, .. } => s.push(*ch),
                     iskra_proto::WireCellRun::Span { text, .. } => s.push_str(text),
                     iskra_proto::WireCellRun::Cell(cell) if !cell.text.is_empty() => {
                         s.push_str(&cell.text);

@@ -203,6 +203,24 @@ fn decode_row_runs(
                     row.push(Cell::blank(default_fg, bg_rgb, has_explicit_bg));
                 }
             }
+            WireCellRun::Char { ch, fg, bg, flags } => {
+                let has_explicit_bg = (flags & WIRE_FLAG_HAS_EXPLICIT_BG) != 0 || bg.is_some();
+                let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                row.push(Cell {
+                    text: CellText::from_char(ch),
+                    fg: wire_rgb(fg),
+                    bg: bg_rgb,
+                    has_explicit_bg,
+                    bold: (flags & WIRE_FLAG_BOLD) != 0,
+                    italic: (flags & WIRE_FLAG_ITALIC) != 0,
+                    faint: (flags & WIRE_FLAG_FAINT) != 0,
+                    invisible: (flags & WIRE_FLAG_INVISIBLE) != 0,
+                    strikethrough: (flags & WIRE_FLAG_STRIKETHROUGH) != 0,
+                    has_hyperlink: (flags & WIRE_FLAG_HAS_HYPERLINK) != 0,
+                    underline: wire_underline(unpack_underline(flags)),
+                    width: CellWidth::Narrow,
+                });
+            }
             WireCellRun::Span {
                 text,
                 fg,

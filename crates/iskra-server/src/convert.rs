@@ -89,9 +89,14 @@ fn is_plain_blank(c: &Cell) -> bool {
 }
 
 #[inline]
-fn is_single_scalar(s: &str) -> bool {
+fn single_scalar(s: &str) -> Option<char> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii() {
+        return Some(bytes[0] as char);
+    }
     let mut chars = s.chars();
-    chars.next().is_some() && chars.next().is_none()
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
@@ -104,25 +109,80 @@ pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
     }
 }
 
+fn push_styled_char(
+    out: &mut Vec<WireCellRun>,
+    ch: char,
+    fg: WireRgb,
+    bg: Option<WireRgb>,
+    flags: u16,
+) {
+    match out.last_mut() {
+        Some(WireCellRun::Span {
+            text,
+            fg: prev_fg,
+            bg: prev_bg,
+            flags: prev_flags,
+        }) if *prev_fg == fg && *prev_bg == bg && *prev_flags == flags => {
+            text.push(ch);
+        }
+        Some(last @ WireCellRun::Char { .. }) => {
+            if let WireCellRun::Char {
+                ch: prev_ch,
+                fg: prev_fg,
+                bg: prev_bg,
+                flags: prev_flags,
+            } = *last
+                && prev_fg == fg
+                && prev_bg == bg
+                && prev_flags == flags
+            {
+                let mut text = String::with_capacity(16);
+                text.push(prev_ch);
+                text.push(ch);
+                *last = WireCellRun::Span {
+                    text,
+                    fg,
+                    bg,
+                    flags,
+                };
+                return;
+            }
+            out.push(WireCellRun::Char { ch, fg, bg, flags });
+        }
+        _ => {
+            out.push(WireCellRun::Char { ch, fg, bg, flags });
+        }
+    }
+}
+
 fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
     let mut out = Vec::with_capacity(row.len() / 8 + 4);
     for c in row {
-        // Merge a single space directly into an active matching style span so prose/code runs
+        // Merge a single space directly into an active matching style run so prose/code runs
         // stay contiguous instead of fragmenting at every word boundary.
-        if c.text == " "
-            && c.width == CellWidth::Narrow
-            && let Some(WireCellRun::Span {
-                text,
-                fg,
-                bg,
-                flags,
-            }) = out.last_mut()
-            && *fg == rgb_to_wire(c.fg)
-            && *bg == c.has_explicit_bg.then(|| rgb_to_wire(c.bg))
-            && *flags == cell_flags(&c)
-        {
-            text.push(' ');
-            continue;
+        if c.text == " " && c.width == CellWidth::Narrow {
+            let fg = rgb_to_wire(c.fg);
+            let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
+            let flags = cell_flags(&c);
+            let matches_prev = match out.last() {
+                Some(WireCellRun::Span {
+                    fg: prev_fg,
+                    bg: prev_bg,
+                    flags: prev_flags,
+                    ..
+                })
+                | Some(WireCellRun::Char {
+                    fg: prev_fg,
+                    bg: prev_bg,
+                    flags: prev_flags,
+                    ..
+                }) => *prev_fg == fg && *prev_bg == bg && *prev_flags == flags,
+                _ => false,
+            };
+            if matches_prev {
+                push_styled_char(&mut out, ' ', fg, bg, flags);
+                continue;
+            }
         }
 
         if is_plain_blank(&c) {
@@ -138,31 +198,13 @@ fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
             continue;
         }
 
-        if c.width == CellWidth::Narrow && is_single_scalar(c.text.as_str()) {
+        if c.width == CellWidth::Narrow
+            && let Some(ch) = single_scalar(c.text.as_str())
+        {
             let fg = rgb_to_wire(c.fg);
             let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
             let flags = cell_flags(&c);
-            if let Some(WireCellRun::Span {
-                text,
-                fg: prev_fg,
-                bg: prev_bg,
-                flags: prev_flags,
-            }) = out.last_mut()
-                && *prev_fg == fg
-                && *prev_bg == bg
-                && *prev_flags == flags
-            {
-                text.push_str(c.text.as_str());
-                continue;
-            }
-            let mut text = String::with_capacity(16);
-            text.push_str(c.text.as_str());
-            out.push(WireCellRun::Span {
-                text,
-                fg,
-                bg,
-                flags,
-            });
+            push_styled_char(&mut out, ch, fg, bg, flags);
             continue;
         }
 
@@ -234,5 +276,50 @@ pub fn wire_to_mouse_input(ev: &WireMouseEvent) -> MouseInput {
         x_px: ev.x_px,
         y_px: ev.y_px,
         any_button_pressed: ev.any_button_pressed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_vt::CellText;
+
+    fn styled_cell(ch: char, fg: Rgb, bg: Option<Rgb>) -> Cell {
+        let mut c = Cell::blank(fg, bg.unwrap_or(Rgb::new(0, 0, 0)), bg.is_some());
+        c.text = CellText::from_char(ch);
+        c
+    }
+
+    #[test]
+    fn unique_styled_cells_emit_zero_alloc_char_runs() {
+        let row = vec![
+            styled_cell('A', Rgb::new(1, 2, 3), Some(Rgb::new(10, 20, 30))),
+            styled_cell('B', Rgb::new(4, 5, 6), Some(Rgb::new(11, 21, 31))),
+            styled_cell('C', Rgb::new(7, 8, 9), None),
+        ];
+        let runs = encode_row_runs(row);
+        assert_eq!(runs.len(), 3);
+        assert!(matches!(runs[0], WireCellRun::Char { ch: 'A', .. }));
+        assert!(matches!(runs[1], WireCellRun::Char { ch: 'B', .. }));
+        assert!(matches!(runs[2], WireCellRun::Char { ch: 'C', .. }));
+    }
+
+    #[test]
+    fn adjacent_same_style_char_promotes_to_span_including_spaces() {
+        let fg = Rgb::new(200, 200, 200);
+        let row = vec![
+            styled_cell('h', fg, None),
+            styled_cell('i', fg, None),
+            styled_cell(' ', fg, None),
+            styled_cell('!', fg, None),
+            styled_cell('X', Rgb::new(255, 0, 0), None),
+        ];
+        let runs = encode_row_runs(row);
+        assert_eq!(runs.len(), 2);
+        match &runs[0] {
+            WireCellRun::Span { text, .. } => assert_eq!(text, "hi !"),
+            other => panic!("expected promoted Span, got {other:?}"),
+        }
+        assert!(matches!(runs[1], WireCellRun::Char { ch: 'X', .. }));
     }
 }

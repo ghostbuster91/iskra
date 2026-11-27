@@ -1984,8 +1984,8 @@ impl Terminal {
                     }
 
                     // Page-local style IDs are guaranteed consistent within a single row;
-                    // direct-mapped 16-slot cache avoids redundant STYLE FFI calls across runs.
-                    let mut style_cache: [Option<(u16, ResolvedStyle)>; 16] = [None; 16];
+                    // direct-mapped 64-slot cache avoids redundant STYLE FFI calls across runs.
+                    let mut style_cache: [Option<(u16, ResolvedStyle)>; 64] = [None; 64];
 
                     let mut row_cells_vec = Vec::with_capacity(cols as usize);
                     ffi::ghostty_render_state_row_get(
@@ -2148,7 +2148,7 @@ impl Terminal {
                             continue;
                         }
 
-                        let slot = (style_id as usize) & 15;
+                        let slot = (style_id as usize) & 63;
                         let rs = match style_cache[slot] {
                             Some((cached_id, rs)) if cached_id == style_id => rs,
                             _ => {

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -203,7 +203,14 @@ pub enum WireProgressState {
 pub enum WireCellRun {
     /// `count` consecutive plain blank cells (no text, default fg, optional explicit bg).
     Blank { count: u16, bg: Option<WireRgb> },
-    /// Contiguous narrow single-scalar cells sharing identical `fg`, `bg`, and `flags`.
+    /// A single narrow single-scalar cell (zero heap allocation on encode and decode).
+    Char {
+        ch: char,
+        fg: WireRgb,
+        bg: Option<WireRgb>,
+        flags: u16,
+    },
+    /// Two or more contiguous narrow single-scalar cells sharing identical `fg`, `bg`, and `flags`.
     Span {
         text: String,
         fg: WireRgb,

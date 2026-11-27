@@ -34,7 +34,7 @@ Recorded with `nix run .#bench` (headless CPU + IPC + PTY + shaping pipeline) an
 
 - **Single-parse client–server ([ADR-0001](adr/0001-single-parse-client-server.md)):** PTY bytes are parsed **once** inside `iskra-server` by `libghostty-vt`. Terminal queries (`DA1`/`DA2`/`DA3`, `XTVERSION`, `CSI ? 996 n`, size reports, OSC 7/8/9/52/133/777) are handled directly on the server with zero client round-trip.
 - **Single-threaded zero-lock `calloop` daemon (`crates/iskra-server/src/server.rs`):** All PTY master fds, `libghostty-vt` terminals, layout state, and Unix domain sockets run on one epoll loop with zero mutexes and zero cross-thread hops.
-- **Zero-timer immediate flush on input and echo:** Keystrokes flush non-blocking straight to `iskra-server` inside the Wayland `wl_keyboard::key` callback; `iskra-server` writes straight to the PTY master fd and broadcasts dirty frames on the same event-loop turn without any artificial coalescing sleep.
+- **Zero-timer immediate flush on input + 250 fps burst pacing:** Keystrokes, mouse input, paste, and idle→active output flush immediately on the same event-loop turn (**0 ms delay**, **37.1 µs** key-to-frame p50). During sustained high-volume PTY floods (where `Mailbox` otherwise acks frames at 770–1,458 fps), `iskra-server` caps consecutive unprompted broadcasts to a 4 ms interval (~250 fps, above 60–240 Hz displays) and flushes any final dirty frame immediately on pane exit.
 - **1-in-flight `FrameAck` backpressure pacing:** Each attached client allows at most one unacknowledged `WireFrameUpdate` in flight (50 ms safety fallback). Under heavy TUI bursts (e.g. Neovim Telescope scrolling), intermediate frames coalesce cleanly in `libghostty-vt` instead of queuing stale frames on the socket.
 - **DEC Mode 2026 synchronized output deferral:** While an application brackets a redraw with `CSI ? 2026 h` … `CSI ? 2026 l`, `iskra-server` defers frame snapshotting (up to a 32 ms watchdog timeout, checked with a 4 ms epoll wakeup while deferred) so half-drawn TUI frames are never serialized or rendered.
 - **1 MiB Unix socket buffers & zero local compression:** `SO_SNDBUF` / `SO_RCVBUF` are tuned to 1 MiB, and local Unix domain sockets skip compression and Nagle overhead completely.
@@ -47,15 +47,16 @@ Recorded with `nix run .#bench` (headless CPU + IPC + PTY + shaping pipeline) an
 - **Inline stack `CellText` (`crates/iskra-vt/src/lib.rs`):** 24-byte `CellText` stores up to 15 UTF-8 bytes inline on the stack (covering all ASCII, Polish diacritics, CJK, box-drawing, Nerd Font icons, and standard emoji) and spills to `Box<str>` only for >15-byte ZWJ clusters — eliminating ~28,000 per-frame heap allocations/frees across server and GUI.
 - **Batched `libghostty-vt` FFI (`ghostty_row_get_multi` + `ghostty_cell_get_multi`):** Cuts cell-extraction FFI traffic from up to 9 calls/cell down to 2 calls/cell for blank and same-style cells.
 - **Direct codepoint & background-only fast paths:** Single-codepoint cells (`GHOSTTY_CELL_CONTENT_CODEPOINT`) convert directly from `u32` via `char::from_u32` (bypassing `GRAPHEMES_LEN` / `GRAPHEMES_UTF8`); background-only cells (`BG_COLOR_PALETTE` / `BG_COLOR_RGB`) resolve directly against the frame's `colors.palette`.
-- **Per-row `style_id` direct-mapped cache:** A 16-slot stack cache indexed by page-local `GHOSTTY_CELL_DATA_STYLE_ID` avoids repeated `GhosttyStyle` FFI copies across styled runs (reset at every dirty row to stay 100% sound across Ghostty page boundaries).
+- **Per-row `style_id` direct-mapped cache:** A 64-slot stack cache indexed by page-local `GHOSTTY_CELL_DATA_STYLE_ID` avoids repeated `GhosttyStyle` FFI copies across styled runs (reset at every dirty row to stay 100% sound across Ghostty page boundaries).
 - **Incremental per-row `Frame` metadata:** `Frame::apply_dirty_rows` updates fast 64-bit `row_hashes` and `row_has_decor` flags **only for dirty rows**, giving the GUI O(1) skip for untouched rows.
 
 ### 3. Wire Protocol & Framing (`iskra-proto`, `iskra-server`, `iskra-gui`)
 
-- **Dirty-row diffing + blank RLE + contiguous `WireCellRun::Span` (`PROTOCOL_VERSION = 6`):**
+- **Dirty-row diffing + blank RLE + zero-alloc `WireCellRun::Char` + contiguous `WireCellRun::Span` (`PROTOCOL_VERSION = 7`):**
   - Only rows marked dirty by `libghostty-vt` are transmitted.
   - Plain blanks collapse into `WireCellRun::Blank { count, bg }`.
-  - Contiguous narrow single-scalar cells (including embedded spaces) sharing `fg`, `bg`, and packed `u16` `flags` collapse into a single `WireCellRun::Span`, shrinking a 220×68 Telescope wire frame from **107.2 KB to 18.6 KB** (smaller than the 23.6 KB raw ANSI input).
+  - Single-cell style transitions emit `WireCellRun::Char { ch, fg, bg, flags }` with **zero heap allocation** on both server encode and GUI decode (crucial for high-entropy rainbow/per-cell-colored frames like `dense_cells`).
+  - Two or more contiguous narrow single-scalar cells (including embedded spaces) sharing `fg`, `bg`, and packed `u16` `flags` promote in-place to `WireCellRun::Span`, shrinking a 220×68 Telescope wire frame from **107.2 KB to 18.6 KB** (smaller than the 23.6 KB raw ANSI input).
 - **Zero-copy `postcard::to_io` framing (`crates/iskra-proto/src/framing.rs`):** `encode_frame` serializes directly into `FrameWriter`'s reusable `Vec<u8>` and patches the 4-byte little-endian length prefix in place — zero temporary `Vec<u8>` allocation or memcpy.
 
 ### 4. Text Shaping & Glyph Atlas (`iskra-gui/src/text.rs`)
@@ -89,6 +90,34 @@ nix run .#notcurses-bench
 nix run .#vtebench -- --headless
 nix run .#notcurses-bench -- --headless
 ```
+
+### Live GPU-Included `vtebench 0.3.1` Comparison (`beast`, identical `98×31` viewport, default `--max-secs 10`)
+
+Measured live on `beast` (Intel Core i7-9700K @ 3.60 GHz, NVIDIA GeForce GTX 1060 3GB, GNOME Wayland, JetBrains Mono Nerd Font 12pt) with `stty size` verified at **`98×31`** inside every terminal (`iskra-gui` Vulkan `Mailbox`, bare `alacritty 0.17.0` OpenGL, and `alacritty 0.17.0` + `tmux 3.7b` with `window.dimensions.lines=32` so the inner tmux pane is `98×31`):
+
+| `vtebench` workload | `iskra-gui` p50 (ms) | bare `alacritty` p50 (ms) | `alacritty + tmux` p50 (ms) | `iskra` vs `alacritty + tmux` | `iskra` vs bare `alacritty` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `unicode` | **3.00** | 8.00 | 233.00 | **77.7× faster** | **2.67× faster** |
+| `light_cells` | **3.00** | 8.00 | 18.00 | **6.00× faster** | **2.67× faster** |
+| `scrolling_fullscreen` | **9.00** | 17.00 | 25.00 | **2.78× faster** | **1.89× faster** |
+| `cursor_motion` | **10.00** | 9.00 | 79.00 | **7.90× faster** | 0.90× |
+| `dense_cells` | **14.00** | 8.00 | 83.00 | **5.93× faster** | 0.57× |
+| `scrolling_top_small_region` | **125.00** | 105.00 | 199.00 | **1.59× faster** | 0.84× |
+| `scrolling_bottom_small_region` | **125.00** | 120.00 | 195.00 | **1.56× faster** | 0.96× |
+| `scrolling_top_region` | **125.00** | 119.00 | 200.00 | **1.60× faster** | 0.95× |
+| `scrolling_bottom_region` | **126.00** | 116.00 | 181.00 | **1.44× faster** | 0.92× |
+| `scrolling` | **128.00** | 118.00 | 202.00 | **1.58× faster** | 0.92× |
+
+Key takeaways:
+- **`iskra-gui` beats `alacritty + tmux` on all 10/10 workloads** by **1.44× to 77.7×** while providing full client–server persistence and multiplexing.
+- **Against bare single-process `alacritty`**, `iskra-gui` is **1.89×–2.67× faster** on `unicode`, `light_cells`, and `scrolling_fullscreen`, within **4%–10%** on `cursor_motion` (`10 ms` vs `9 ms`) and 4 of the 5 small-line `scrolling*` workloads, and sits near the pure `libghostty-vt` `vt_write` + Linux PTY floor on `dense_cells` (`14 ms`, `84.7 MiB/s` sustained, ~69% pure `libghostty-vt` parsing and only `3.7%` snapshot/wire encoding).
+- **Live GPU presentation adds no throughput regression:** `1-in-flight FrameAck` backpressure + 4 ms (~250 fps) burst pacing + Vulkan `Mailbox` keeps PTY ingestion decoupled from GPU frame pacing while preserving 0 ms interactive key-to-frame flush (`37.1 µs` p50).
+
+### Live GPU-Included `notcurses-demo 3.0.17` (`beast`, `iskra-gui`, `98×31`, `-c -d 0`, all 25 demos)
+
+- **Total:** `29.60 s` wall time, **7,617 demo frames**, **2.39 GiB** raw VT output (~83 MiB/s sustained), **0 failed renders / 0 failed rasters / 0 input errors** (`7,651` writes in `9.05 s`, avg `1.18 ms`/write).
+- Highlights: `highcon` **6,550 fps**, `whiteout` **6,491 fps**, `sliders` **6,246 fps**, `animate` **5,247 fps**, `fission` **4,974 fps**, `mojibake` (emoji) **4,416 fps**, `luigi` **3,982 fps**, `uniblock` (Unicode) **2,385 fps**, `chunli` **1,437 fps**, `yield` **1.62 s** (`64.1 fps`, `301.7 MiB`), `grid` **480 fps** (`63.9 MiB`), `view` **137.6 fps** (`189.2 MiB`), `xray` **42.5 fps** (`1.77 GiB`, `15.50 s`).
+- Caveat: `notcurses` emitted `2.20 GiB` (`94.4%` of total bytes) of Kitty graphics / bitmap payloads across `xray`/`view`/`yield`; until Slice 4B (Kitty graphics rendering) lands, `libghostty-vt` parses/discards APC image payloads while all cell/truecolor/Unicode/emoji demos render live on Vulkan.
 
 ### Headless `vtebench 0.3.1` (`beast`, `120×48`, `--max-secs 3`, **554.3 fps**, `563.3 µs/frame` decode+apply+shape)
 
