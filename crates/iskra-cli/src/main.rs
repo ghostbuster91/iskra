@@ -4,7 +4,7 @@
 mod json;
 mod wt;
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +17,8 @@ use iskra_config::{
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
-    WireAgentState, WireBlockedKind, WireEvent, WireEventKind, WireTheme, default_socket_path,
+    WireAgentState, WireBlockedKind, WireEvent, WireEventKind, WirePickOption, WireTheme,
+    WireUiPromptKind, WireUiPromptResult, default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -363,6 +364,9 @@ fn usage() {
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
+           iskra input [--title T] [--placeholder P] [--value V] [--confirm C] [--password] [--session S] [--timeout SEC] [--json]  Prompt for text in GUI\n  \
+           iskra pick [--title T] [--placeholder P] [--query Q] [--multi] [--allow-custom] [-d DELIM] [--session S] [--timeout SEC] [--json] [ITEM...]  Fuzzy picker in GUI\n  \
+           iskra ui <input|pick> ...                Alias for `iskra input` / `iskra pick`\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename active tab\n  \
@@ -564,6 +568,288 @@ fn get_overview_or_fail(socket: &Path) -> Vec<SessionOverview> {
         Ok(ServerMsg::Error { message }) => fail(message),
         Ok(other) => fail(format!("unexpected reply: {other:?}")),
         Err(e) => fail(e),
+    }
+}
+
+fn parse_pick_option(raw: &str, delimiter: Option<&str>) -> WirePickOption {
+    if let Some(delim) = delimiter
+        && !delim.is_empty()
+    {
+        let parts: Vec<&str> = raw.splitn(3, delim).collect();
+        return match parts.as_slice() {
+            [value, label, detail] => WirePickOption {
+                value: (*value).to_string(),
+                label: (*label).to_string(),
+                detail: (!detail.is_empty()).then(|| (*detail).to_string()),
+            },
+            [label, detail] => WirePickOption {
+                value: (*label).to_string(),
+                label: (*label).to_string(),
+                detail: (!detail.is_empty()).then(|| (*detail).to_string()),
+            },
+            _ => WirePickOption {
+                value: raw.to_string(),
+                label: raw.to_string(),
+                detail: None,
+            },
+        };
+    }
+    WirePickOption {
+        value: raw.to_string(),
+        label: raw.to_string(),
+        detail: None,
+    }
+}
+
+fn run_ui_input(socket: &Path, args: &[String]) {
+    let mut title = "Input".to_string();
+    let mut placeholder: Option<String> = None;
+    let mut initial_value = String::new();
+    let mut confirm_label: Option<String> = None;
+    let mut password = false;
+    let mut session: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" | "-T" => {
+                i += 1;
+                title = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| fail("missing value after --title"));
+            }
+            "--placeholder" | "-p" => {
+                i += 1;
+                placeholder = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fail("missing value after --placeholder")),
+                );
+            }
+            "--value" | "-v" => {
+                i += 1;
+                initial_value = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| fail("missing value after --value"));
+            }
+            "--confirm" => {
+                i += 1;
+                confirm_label = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fail("missing value after --confirm")),
+                );
+            }
+            "--password" => password = true,
+            "--session" | "-s" => {
+                i += 1;
+                session = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fail("missing value after --session")),
+                );
+            }
+            "--timeout" | "-t" => {
+                i += 1;
+                timeout_secs = Some(
+                    args.get(i)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(|| fail("invalid integer for --timeout")),
+                );
+            }
+            "--json" => as_json = true,
+            other => fail(format!("unknown argument `{other}` for `iskra input`")),
+        }
+        i += 1;
+    }
+
+    let prompt = WireUiPromptKind::Input {
+        title,
+        placeholder,
+        initial_value,
+        confirm_label,
+        password,
+    };
+    match rpc_with_timeout(
+        socket,
+        ClientMsg::RequestUiPrompt {
+            session: session.or_else(env_session),
+            prompt,
+        },
+        timeout_secs.map(Duration::from_secs),
+    ) {
+        Ok(ServerMsg::UiPromptResponse { result, .. }) => {
+            if as_json {
+                println!("{}", json::ui_prompt_result(&result, true));
+                match result {
+                    WireUiPromptResult::Submitted { .. } => {}
+                    WireUiPromptResult::Cancelled { .. } => std::process::exit(1),
+                }
+            } else {
+                match result {
+                    WireUiPromptResult::Submitted { values, .. } => {
+                        if let Some(val) = values.first() {
+                            println!("{val}");
+                        }
+                    }
+                    WireUiPromptResult::Cancelled { .. } => std::process::exit(1),
+                }
+            }
+        }
+        Ok(ServerMsg::Error { message }) => fail_code(2, message),
+        Ok(other) => fail_code(2, format!("unexpected reply: {other:?}")),
+        Err((code, msg)) => fail_code(code, msg),
+    }
+}
+
+fn run_ui_pick(socket: &Path, args: &[String]) {
+    let mut title = "Pick".to_string();
+    let mut placeholder: Option<String> = None;
+    let mut initial_query = String::new();
+    let mut multi = false;
+    let mut allow_custom = false;
+    let mut delimiter: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut as_json = false;
+    let mut raw_items: Vec<String> = Vec::new();
+    let mut positional_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if positional_only {
+            raw_items.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--" => positional_only = true,
+            "--title" | "-T" => {
+                i += 1;
+                title = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| fail("missing value after --title"));
+            }
+            "--placeholder" | "-p" => {
+                i += 1;
+                placeholder = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fail("missing value after --placeholder")),
+                );
+            }
+            "--query" | "-q" => {
+                i += 1;
+                initial_query = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| fail("missing value after --query"));
+            }
+            "--multi" | "-m" => multi = true,
+            "--allow-custom" => allow_custom = true,
+            "--delimiter" | "-d" => {
+                i += 1;
+                delimiter = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fail("missing value after --delimiter")),
+                );
+            }
+            "--session" | "-s" => {
+                i += 1;
+                session = Some(
+                    args.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| fail("missing value after --session")),
+                );
+            }
+            "--timeout" | "-t" => {
+                i += 1;
+                timeout_secs = Some(
+                    args.get(i)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(|| fail("invalid integer for --timeout")),
+                );
+            }
+            "--json" => as_json = true,
+            "-" => raw_items.push("-".to_string()),
+            other if !other.starts_with('-') => raw_items.push(other.to_string()),
+            other => fail(format!("unknown flag `{other}` for `iskra pick`")),
+        }
+        i += 1;
+    }
+
+    let read_stdin = raw_items.is_empty() || (raw_items.len() == 1 && raw_items[0] == "-");
+    if read_stdin {
+        raw_items.clear();
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) => {
+                    let clean = l.trim_end_matches('\r');
+                    if !clean.is_empty() {
+                        raw_items.push(clean.to_string());
+                    }
+                }
+                Err(e) => fail_code(2, format!("failed reading stdin: {e}")),
+            }
+        }
+    }
+
+    let options: Vec<WirePickOption> = raw_items
+        .iter()
+        .map(|raw| parse_pick_option(raw, delimiter.as_deref()))
+        .collect();
+    if options.is_empty() && !allow_custom {
+        fail_code(
+            2,
+            "no options provided (pass items as arguments or pipe newline-delimited lines on stdin)",
+        );
+    }
+
+    let prompt = WireUiPromptKind::Pick {
+        title,
+        placeholder,
+        initial_query,
+        options,
+        allow_custom,
+        multi,
+    };
+    match rpc_with_timeout(
+        socket,
+        ClientMsg::RequestUiPrompt {
+            session: session.or_else(env_session),
+            prompt,
+        },
+        timeout_secs.map(Duration::from_secs),
+    ) {
+        Ok(ServerMsg::UiPromptResponse { result, .. }) => {
+            if as_json {
+                println!("{}", json::ui_prompt_result(&result, false));
+                match result {
+                    WireUiPromptResult::Submitted { .. } => {}
+                    WireUiPromptResult::Cancelled { .. } => std::process::exit(1),
+                }
+            } else {
+                match result {
+                    WireUiPromptResult::Submitted { values, .. } => {
+                        for v in values {
+                            println!("{v}");
+                        }
+                    }
+                    WireUiPromptResult::Cancelled { .. } => std::process::exit(1),
+                }
+            }
+        }
+        Ok(ServerMsg::Error { message }) => fail_code(2, message),
+        Ok(other) => fail_code(2, format!("unexpected reply: {other:?}")),
+        Err((code, msg)) => fail_code(code, msg),
     }
 }
 
@@ -1122,6 +1408,13 @@ fn main() {
                 }
             }
         }
+        Some("input") => run_ui_input(&socket, &args[1..]),
+        Some("pick") => run_ui_pick(&socket, &args[1..]),
+        Some("ui") => match args.get(1).map(String::as_str) {
+            Some("input") => run_ui_input(&socket, &args[2..]),
+            Some("pick") => run_ui_pick(&socket, &args[2..]),
+            _ => fail("usage: iskra ui <input|pick> [options]"),
+        },
         Some("new-tab") => {
             let mut session = None;
             let mut name = None;
@@ -1997,6 +2290,42 @@ mod tests {
         assert_eq!(
             split_shell_words("claude --model 'sonnet 4' \"--flag=a b\""),
             vec!["claude", "--model", "sonnet 4", "--flag=a b"]
+        );
+    }
+
+    #[test]
+    fn parses_pick_options_with_optional_delimiter() {
+        assert_eq!(
+            parse_pick_option("main", None),
+            WirePickOption {
+                value: "main".to_string(),
+                label: "main".to_string(),
+                detail: None,
+            }
+        );
+        assert_eq!(
+            parse_pick_option("feat/auth\t2m ago", Some("\t")),
+            WirePickOption {
+                value: "feat/auth".to_string(),
+                label: "feat/auth".to_string(),
+                detail: Some("2m ago".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_pick_option("42\tauth-wt\tworking", Some("\t")),
+            WirePickOption {
+                value: "42".to_string(),
+                label: "auth-wt".to_string(),
+                detail: Some("working".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_pick_option("42\tauth-wt\t", Some("\t")),
+            WirePickOption {
+                value: "42".to_string(),
+                label: "auth-wt".to_string(),
+                detail: None,
+            }
         );
     }
 }

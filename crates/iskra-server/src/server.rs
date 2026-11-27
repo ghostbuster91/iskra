@@ -19,7 +19,8 @@ use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, Rect,
     ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview,
-    WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
+    UiPromptId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
+    WireUiPromptKind, WireUiPromptResult,
 };
 use iskra_vt::{Terminal, TerminalEvent, Theme};
 
@@ -197,11 +198,21 @@ struct StatusWaiter {
     any: bool,
 }
 
+struct PendingUiPrompt {
+    id: UiPromptId,
+    caller_id: ClientId,
+    gui_id: ClientId,
+    prompt: WireUiPromptKind,
+    dispatched: bool,
+}
+
 struct ClientConn {
     stream: UnixStream,
     reader: FrameReader,
     writer: FrameWriter,
     attached_session: Option<SessionId>,
+    window_focused: bool,
+    last_focus_seq: u64,
     subscribed_overview: bool,
     event_sub: Option<EventSubscription>,
     in_flight_frame: Option<(u64, Instant)>,
@@ -220,6 +231,9 @@ struct ServerState {
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
     waiters: Vec<StatusWaiter>,
+    ui_prompts: Vec<PendingUiPrompt>,
+    next_ui_prompt_id: u64,
+    next_focus_seq: u64,
     event_subscriber_count: usize,
     next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
@@ -277,6 +291,9 @@ impl ServerState {
             panes: HashMap::new(),
             clients: HashMap::new(),
             waiters: Vec::new(),
+            ui_prompts: Vec::new(),
+            next_ui_prompt_id: 1,
+            next_focus_seq: 1,
             event_subscriber_count: 0,
             next_event_seq: 1,
             dirty_panes: HashSet::new(),
@@ -328,6 +345,8 @@ impl ServerState {
                 reader: FrameReader::new(),
                 writer: FrameWriter::new(),
                 attached_session: None,
+                window_focused: true,
+                last_focus_seq: 0,
                 subscribed_overview: false,
                 event_sub: None,
                 in_flight_frame: None,
@@ -378,6 +397,7 @@ impl ServerState {
 
     fn disconnect_client(&mut self, client_id: ClientId) {
         self.waiters.retain(|w| w.client_id != client_id);
+        self.cancel_ui_prompts_for_client(client_id, false);
         let detached_session = if let Some(client) = self.clients.remove(&client_id) {
             if client.event_sub.is_some() {
                 self.event_subscriber_count = self.event_subscriber_count.saturating_sub(1);
@@ -395,6 +415,101 @@ impl ServerState {
             let attached_clients = self.attached_client_count(sid);
             self.emit_session_event(sid, || WireEventKind::ClientDetached { attached_clients });
             self.broadcast_overview_if_needed();
+        }
+    }
+
+    fn bump_client_focus_seq(&mut self, client_id: ClientId, focused: bool) {
+        let seq = self.next_focus_seq;
+        self.next_focus_seq = self.next_focus_seq.wrapping_add(1).max(1);
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.window_focused = focused;
+            if focused {
+                client.last_focus_seq = seq;
+            }
+        }
+    }
+
+    fn pick_ui_prompt_gui(&self, session: Option<&str>) -> Option<ClientId> {
+        let target_sid = if let Some(req) = session {
+            Some(
+                self.sessions
+                    .values()
+                    .find(|s| s.name == req || s.id.0.to_string() == req)?
+                    .id,
+            )
+        } else {
+            None
+        };
+        self.clients
+            .iter()
+            .filter_map(|(&cid, c)| {
+                let sid = c.attached_session?;
+                if target_sid.is_some_and(|want| want != sid) {
+                    return None;
+                }
+                Some((cid, (c.window_focused, c.last_focus_seq, cid)))
+            })
+            .max_by_key(|(_, rank)| *rank)
+            .map(|(cid, _)| cid)
+    }
+
+    fn dispatch_next_ui_prompt_for_gui(&mut self, gui_id: ClientId) {
+        if self
+            .ui_prompts
+            .iter()
+            .any(|p| p.gui_id == gui_id && p.dispatched)
+        {
+            return;
+        }
+        let next = self
+            .ui_prompts
+            .iter_mut()
+            .find(|p| p.gui_id == gui_id && !p.dispatched)
+            .map(|p| {
+                p.dispatched = true;
+                (p.id, p.prompt.clone())
+            });
+        if let Some((id, prompt)) = next {
+            self.send_to_client(gui_id, &ServerMsg::UiPromptRequest { id, prompt });
+        }
+    }
+
+    fn cancel_ui_prompts_for_client(&mut self, client_id: ClientId, detached_only: bool) {
+        if self.ui_prompts.is_empty() {
+            return;
+        }
+        let mut notify_callers: Vec<(ClientId, UiPromptId)> = Vec::new();
+        let mut cancel_guis: Vec<(ClientId, UiPromptId)> = Vec::new();
+        let mut remaining = Vec::with_capacity(self.ui_prompts.len());
+        for p in self.ui_prompts.drain(..) {
+            if p.gui_id == client_id {
+                if p.caller_id != client_id {
+                    notify_callers.push((p.caller_id, p.id));
+                }
+            } else if !detached_only && p.caller_id == client_id {
+                if p.dispatched {
+                    cancel_guis.push((p.gui_id, p.id));
+                }
+            } else {
+                remaining.push(p);
+            }
+        }
+        self.ui_prompts = remaining;
+
+        for (caller_id, id) in notify_callers {
+            self.send_to_client(
+                caller_id,
+                &ServerMsg::UiPromptResponse {
+                    id,
+                    result: WireUiPromptResult::Cancelled {
+                        reason: "client_disconnected".to_string(),
+                    },
+                },
+            );
+        }
+        for (gui_id, id) in cancel_guis {
+            self.send_to_client(gui_id, &ServerMsg::UiPromptCancel { id });
+            self.dispatch_next_ui_prompt_for_gui(gui_id);
         }
     }
 
@@ -650,6 +765,7 @@ impl ServerState {
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
                 }
+                self.bump_client_focus_seq(client_id, true);
                 if prev_session != Some(session_id) {
                     if let Some(old_sid) = prev_session
                         && self.sessions.contains_key(&old_sid)
@@ -687,6 +803,7 @@ impl ServerState {
                 self.broadcast_overview_if_needed();
             }
             ClientMsg::Detach => {
+                self.cancel_ui_prompts_for_client(client_id, true);
                 let prev_session = self
                     .clients
                     .get_mut(&client_id)
@@ -758,6 +875,7 @@ impl ServerState {
                 }
             }
             ClientMsg::WindowFocus { focused } => {
+                self.bump_client_focus_seq(client_id, focused);
                 if let Some(sid) = self.resolve_session(client_id, None) {
                     let focused_pane = if let Some(s) = self.sessions.get_mut(&sid) {
                         if s.window_focused == focused {
@@ -1914,6 +2032,44 @@ impl ServerState {
                     Err(message) => {
                         self.send_to_client(client_id, &ServerMsg::Error { message });
                     }
+                }
+            }
+            ClientMsg::RequestUiPrompt { session, prompt } => {
+                let Some(gui_id) = self.pick_ui_prompt_gui(session.as_deref()) else {
+                    let target = session.as_deref().unwrap_or("any session");
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!(
+                                "no attached GUI client available for `{target}` to display UI prompt"
+                            ),
+                        },
+                    );
+                    return true;
+                };
+                let id = UiPromptId(self.next_ui_prompt_id);
+                self.next_ui_prompt_id = self.next_ui_prompt_id.wrapping_add(1).max(1);
+                self.ui_prompts.push(PendingUiPrompt {
+                    id,
+                    caller_id: client_id,
+                    gui_id,
+                    prompt,
+                    dispatched: false,
+                });
+                self.dispatch_next_ui_prompt_for_gui(gui_id);
+            }
+            ClientMsg::RespondUiPrompt { id, result } => {
+                if let Some(pos) = self
+                    .ui_prompts
+                    .iter()
+                    .position(|p| p.id == id && p.gui_id == client_id)
+                {
+                    let pending = self.ui_prompts.remove(pos);
+                    self.send_to_client(
+                        pending.caller_id,
+                        &ServerMsg::UiPromptResponse { id, result },
+                    );
+                    self.dispatch_next_ui_prompt_for_gui(client_id);
                 }
             }
         }
@@ -5241,6 +5397,173 @@ mod tests {
                 saw_session_closed = true;
             }
         }
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn ui_prompt_routes_queues_and_cancels_cleanly() {
+        let sock = temp_sock("ui-prompt");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        // Without an attached GUI, RequestUiPrompt fails immediately.
+        let mut early = connect_ready(&sock);
+        write_frame_blocking(
+            &mut early,
+            &ClientMsg::RequestUiPrompt {
+                session: None,
+                prompt: WireUiPromptKind::Input {
+                    title: "Branch".to_string(),
+                    placeholder: None,
+                    initial_value: String::new(),
+                    confirm_label: None,
+                    password: false,
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut early).unwrap(),
+            Some(ServerMsg::Error { .. })
+        ));
+
+        // Attach a simulated GUI client to session `ui`.
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("ui".to_string()),
+                cols: 80,
+                rows: 24,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let read_until_prompt = |stream: &mut UnixStream| -> (UiPromptId, WireUiPromptKind) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for UiPromptRequest"
+                );
+                match read_frame_blocking::<_, ServerMsg>(stream).unwrap() {
+                    Some(ServerMsg::UiPromptRequest { id, prompt }) => return (id, prompt),
+                    Some(_) => continue,
+                    None => panic!("gui disconnected"),
+                }
+            }
+        };
+
+        // Queue two prompts concurrently from two callers.
+        let mut caller1 = connect_ready(&sock);
+        write_frame_blocking(
+            &mut caller1,
+            &ClientMsg::RequestUiPrompt {
+                session: Some("ui".to_string()),
+                prompt: WireUiPromptKind::Input {
+                    title: "First".to_string(),
+                    placeholder: Some("type…".to_string()),
+                    initial_value: "feat/".to_string(),
+                    confirm_label: Some("Create".to_string()),
+                    password: false,
+                },
+            },
+        )
+        .unwrap();
+        let (id1, p1) = read_until_prompt(&mut gui);
+        assert!(matches!(p1, WireUiPromptKind::Input { ref title, .. } if title == "First"));
+
+        let mut caller2 = connect_ready(&sock);
+        write_frame_blocking(
+            &mut caller2,
+            &ClientMsg::RequestUiPrompt {
+                session: Some("ui".to_string()),
+                prompt: WireUiPromptKind::Input {
+                    title: "Second".to_string(),
+                    placeholder: None,
+                    initial_value: String::new(),
+                    confirm_label: None,
+                    password: false,
+                },
+            },
+        )
+        .unwrap();
+
+        // GUI answers prompt #1 -> caller1 receives Submitted, and GUI immediately receives prompt #2.
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::RespondUiPrompt {
+                id: id1,
+                result: WireUiPromptResult::Submitted {
+                    values: vec!["feat/palette".to_string()],
+                    indices: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut caller1).unwrap(),
+            Some(ServerMsg::UiPromptResponse {
+                id: id1,
+                result: WireUiPromptResult::Submitted {
+                    values: vec!["feat/palette".to_string()],
+                    indices: Vec::new(),
+                },
+            })
+        );
+
+        let (id2, p2) = read_until_prompt(&mut gui);
+        assert!(matches!(p2, WireUiPromptKind::Input { ref title, .. } if title == "Second"));
+
+        // If caller2 disconnects while prompt #2 is active, GUI receives UiPromptCancel.
+        drop(caller2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for UiPromptCancel"
+            );
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::UiPromptCancel { id }) if id == id2 => break,
+                Some(_) => continue,
+                None => panic!("gui disconnected"),
+            }
+        }
+
+        // If GUI disconnects while prompt #3 is active, caller3 gets Cancelled(client_disconnected).
+        let mut caller3 = connect_ready(&sock);
+        write_frame_blocking(
+            &mut caller3,
+            &ClientMsg::RequestUiPrompt {
+                session: Some("ui".to_string()),
+                prompt: WireUiPromptKind::Input {
+                    title: "Third".to_string(),
+                    placeholder: None,
+                    initial_value: String::new(),
+                    confirm_label: None,
+                    password: false,
+                },
+            },
+        )
+        .unwrap();
+        let (id3, _) = read_until_prompt(&mut gui);
+        drop(gui);
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut caller3).unwrap(),
+            Some(ServerMsg::UiPromptResponse {
+                id: id3,
+                result: WireUiPromptResult::Cancelled {
+                    reason: "client_disconnected".to_string(),
+                },
+            })
+        );
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();

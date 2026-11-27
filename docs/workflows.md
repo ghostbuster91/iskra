@@ -104,6 +104,35 @@ Supported event categories: `session` (`session.created`, `session.closed`), `cl
 
 ---
 
+## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
+
+`iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.
+
+External scripts, shell functions, and coding agents can invoke the exact same native GPU modals (`rex.ui.input` / `rex.ui.pick` equivalents) over IPC without blocking background panes:
+
+```bash
+# Text input modal (exit 0 with value on stdout, 1 if cancelled, 124 on --timeout)
+branch=$(iskra input \
+  --title "New git branch" \
+  --placeholder "feature/..." \
+  --value "feature/" \
+  --confirm "Create branch") && git switch -c "$branch"
+
+# Password / secret prompt (masked with •)
+token=$(iskra input --title "API Token" --password)
+
+# Fuzzy picker modal (reads newline-delimited stdin or positional args)
+git branch --format='%(refname:short)' | iskra pick --title "Switch branch"
+
+# Delimited label/detail or value/label/detail + multi-select + JSON output
+printf 'prod\tProduction\tus-east-1\nstaging\tStaging\teu-west-1\n' \
+  | iskra pick --title "Deploy targets" -d $'\t' --multi --json
+
+# `iskra ui input` / `iskra ui pick` are accepted as aliases.
+```
+
+---
+
 ## 4. Declarative Layouts & Lightweight Native Git Worktrees (`iskra wt`)
 
 Define reusable multi-pane layouts and worktree defaults in `~/.config/iskra/config.toml` or a project-local `.iskra.toml`:

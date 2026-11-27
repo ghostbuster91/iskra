@@ -42,6 +42,7 @@ pub enum LocalAction {
     ToggleSidebar,
     FocusSidebar,
     SessionSwitcher,
+    CommandPalette,
     CloseTab,
     SwapPane(Direction),
 }
@@ -84,6 +85,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::ToggleSidebar => Some(LocalAction::ToggleSidebar),
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
         ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
+        ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
         ConfigAction::CloseTab => Some(LocalAction::CloseTab),
         ConfigAction::SwapPane(dir) => Some(LocalAction::SwapPane(dir)),
     }
@@ -499,6 +501,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "b" => return Some(LocalAction::ToggleSidebar),
             "B" => return Some(LocalAction::FocusSidebar),
             "w" => return Some(LocalAction::SessionSwitcher),
+            ":" => return Some(LocalAction::CommandPalette),
             "&" => return Some(LocalAction::CloseTab),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
@@ -596,6 +599,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::KeyB, false) => Some(LocalAction::ToggleSidebar),
         (Key::KeyB, true) => Some(LocalAction::FocusSidebar),
         (Key::KeyW, false) => Some(LocalAction::SessionSwitcher),
+        (Key::Semicolon, true) => Some(LocalAction::CommandPalette),
         (Key::Digit7, true) => Some(LocalAction::CloseTab),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
         (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
@@ -748,6 +752,7 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
             Key::KeyH => return Some(LocalAction::StartHints),
             Key::KeyB => return Some(LocalAction::ToggleSidebar),
             Key::KeyS => return Some(LocalAction::SessionSwitcher),
+            Key::KeyP => return Some(LocalAction::CommandPalette),
             Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
             Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
             _ => {}

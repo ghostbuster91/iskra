@@ -6,13 +6,18 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iskra_config::{ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, default_config_path};
+use iskra_config::{
+    ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette, default_config_path,
+};
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::HintAction;
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, is_modifier_key,
     to_wire_key_event, translate_mods,
+};
+use iskra_gui::palette::{
+    ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
 };
 use iskra_gui::renderer::{GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, tab_bar_height};
 use iskra_gui::selection::{Selection, SelectionMode};
@@ -22,7 +27,7 @@ use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId,
     WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState,
-    WireScrollbar, default_socket_path,
+    WireScrollbar, WireUiPromptResult, default_socket_path,
 };
 use iskra_vt::{Frame, Key, Rgb};
 
@@ -105,7 +110,10 @@ struct App {
     fallback_frame: Frame,
     tab_hitboxes: Vec<TabHitbox>,
     sidebar_hitboxes: Vec<SidebarHitbox>,
+    modal_rows: Vec<ModalHitbox>,
+    modal_bounds: ModalBounds,
     sidebar: SidebarState,
+    modal: Option<UiModal>,
     overview_subscribed: bool,
     pending_focus_moves: VecDeque<bool>,
     kitty_flags: u8,
@@ -431,6 +439,7 @@ impl App {
             selection: self.selection,
             copy_mode: self.copy_mode.as_ref(),
             sidebar: &self.sidebar,
+            modal: self.modal.as_ref(),
             pane_scrollbars: &self.pane_scrollbars,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             attention_tabs: &self.attention_tabs,
@@ -439,7 +448,12 @@ impl App {
             toast: active_toast,
         };
         if let Some(renderer) = self.renderer.as_mut() {
-            let SceneHitboxes { tabs, sidebar } = renderer.render_scene(
+            let SceneHitboxes {
+                tabs,
+                sidebar,
+                modal_rows,
+                modal_bounds,
+            } = renderer.render_scene(
                 self.layout.as_ref(),
                 &self.frames,
                 &self.fallback_frame,
@@ -448,6 +462,8 @@ impl App {
             );
             self.tab_hitboxes = tabs;
             self.sidebar_hitboxes = sidebar;
+            self.modal_rows = modal_rows;
+            self.modal_bounds = modal_bounds;
         }
 
         if let Some(seq) = self.pending_frame_ack.take() {
@@ -621,7 +637,35 @@ impl App {
             | ServerMsg::CapturedText { .. }
             | ServerMsg::WaitResult { .. }
             | ServerMsg::SendRefused { .. }
-            | ServerMsg::Event(_) => {}
+            | ServerMsg::Event(_)
+            | ServerMsg::UiPromptResponse { .. } => {}
+            ServerMsg::UiPromptRequest { id, prompt } => {
+                if let Some(prev) = self.modal.take()
+                    && let Some(prev_id) = prev.remote_id()
+                {
+                    let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                        id: prev_id,
+                        result: WireUiPromptResult::Cancelled {
+                            reason: "replaced".to_string(),
+                        },
+                    });
+                }
+                self.show_overlay = false;
+                self.rename_tab = None;
+                if self.sidebar.switcher_open {
+                    self.sidebar.close_switcher();
+                    self.sync_overview_subscription();
+                }
+                self.selecting = false;
+                self.modal = Some(UiModal::from_wire(id, prompt));
+                self.request_redraw();
+            }
+            ServerMsg::UiPromptCancel { id } => {
+                if self.modal.as_ref().and_then(UiModal::remote_id) == Some(id) {
+                    self.modal = None;
+                    self.request_redraw();
+                }
+            }
             ServerMsg::FocusMoved { moved, .. } => {
                 if self.pending_focus_moves.pop_front().unwrap_or(false)
                     && !moved
@@ -1089,6 +1133,194 @@ impl App {
         }
     }
 
+    fn apply_live_theme(&mut self, name: &str) {
+        let Some(palette) = ThemePalette::by_name(name) else {
+            return;
+        };
+        self.config.theme = palette;
+        self.chrome_colors = self.config.chrome_colors();
+        self.fallback_frame.default_fg = Rgb::new(
+            self.config.theme.foreground.r,
+            self.config.theme.foreground.g,
+            self.config.theme.foreground.b,
+        );
+        self.fallback_frame.default_bg = Rgb::new(
+            self.config.theme.background.r,
+            self.config.theme.background.g,
+            self.config.theme.background.b,
+        );
+        let _ = self.client.send(&ClientMsg::SetTheme {
+            theme: self.config.wire_theme(),
+        });
+        let theme_name = self.config.theme.name.clone();
+        self.show_toast("Theme", theme_name, Duration::from_millis(1600));
+    }
+
+    fn spawn_layout_from_palette(&mut self, layout_name: &str) {
+        let cli = find_sibling_binary("iskra");
+        let focused_cwd = self.layout.as_ref().and_then(|l| {
+            l.panes
+                .iter()
+                .find(|p| p.focused)
+                .and_then(|p| p.cwd.clone())
+        });
+        let mut cmd = std::process::Command::new(&cli);
+        cmd.arg("layout-apply")
+            .arg(layout_name)
+            .arg("--session")
+            .arg(&self.session_name);
+        if let Some(ref cwd) = focused_cwd {
+            cmd.arg("--cwd").arg(cwd);
+        }
+        let _ = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    fn complete_modal_outcome(&mut self, outcome: ModalOutcome) {
+        match outcome {
+            ModalOutcome::None => {}
+            ModalOutcome::Redraw => self.request_redraw(),
+            ModalOutcome::RequestPaste => self.paste_into_modal(),
+            ModalOutcome::Cancelled { origin, reason } => {
+                self.modal = None;
+                if let ModalOrigin::Remote(id) = origin {
+                    let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                        id,
+                        result: WireUiPromptResult::Cancelled {
+                            reason: reason.to_string(),
+                        },
+                    });
+                }
+                self.request_redraw();
+            }
+            ModalOutcome::Submitted {
+                origin,
+                values,
+                indices,
+            } => {
+                self.modal = None;
+                match origin {
+                    ModalOrigin::Remote(id) => {
+                        let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                            id,
+                            result: WireUiPromptResult::Submitted { values, indices },
+                        });
+                    }
+                    ModalOrigin::CommandPalette(actions) => {
+                        if let Some(act) = indices.first().and_then(|&i| actions.get(i)).cloned() {
+                            match act {
+                                PaletteAction::Local(local) => {
+                                    self.dispatch_local_action(local, WireKeyAction::Press);
+                                }
+                                PaletteAction::SwitchThemePrompt => {
+                                    self.modal =
+                                        Some(UiModal::theme_picker(&self.config.theme.name));
+                                }
+                                PaletteAction::NewSessionPrompt => {
+                                    self.modal = Some(UiModal::new_session_input());
+                                }
+                                PaletteAction::RenameTabPrompt => {
+                                    if let Some(layout) = self.layout.as_ref() {
+                                        let cur_name = layout
+                                            .tabs
+                                            .iter()
+                                            .find(|t| t.id == layout.active_tab)
+                                            .map(|t| t.name.clone())
+                                            .unwrap_or_default();
+                                        self.modal = Some(UiModal::rename_tab_input(
+                                            layout.active_tab,
+                                            cur_name,
+                                        ));
+                                    }
+                                }
+                                PaletteAction::PopupCommandPrompt => {
+                                    self.modal = Some(UiModal::popup_command_input());
+                                }
+                                PaletteAction::ApplyLayout(name) => {
+                                    self.spawn_layout_from_palette(&name);
+                                }
+                            }
+                        }
+                    }
+                    ModalOrigin::SwitchTheme => {
+                        if let Some(name) = values.first() {
+                            self.apply_live_theme(name);
+                        }
+                    }
+                    ModalOrigin::NewSession => {
+                        if let Some(raw) = values.first() {
+                            let name = raw.trim().to_string();
+                            if !name.is_empty() {
+                                let (cols, rows, cw, ch) = self.grid_dimensions();
+                                let _ = self.client.send(&ClientMsg::SwitchSession {
+                                    session: name,
+                                    create_if_missing: true,
+                                    cols,
+                                    rows,
+                                    cell_width_px: cw,
+                                    cell_height_px: ch,
+                                });
+                            }
+                        }
+                    }
+                    ModalOrigin::RenameTab(tab) => {
+                        if let Some(raw) = values.first() {
+                            let trimmed = raw.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let _ = self
+                                    .client
+                                    .send(&ClientMsg::RenameTab { tab, name: trimmed });
+                            }
+                        }
+                    }
+                    ModalOrigin::PopupCommand => {
+                        if let Some(raw) = values.first() {
+                            let argv = split_shell_words(raw);
+                            if !argv.is_empty() {
+                                let _ = self.client.send(&ClientMsg::OpenPopup {
+                                    session: None,
+                                    width_pct: 85,
+                                    height_pct: 80,
+                                    cwd: None,
+                                    command: Some(argv),
+                                });
+                            }
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn handle_modal_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+        if action == WireKeyAction::Release {
+            self.keys.clear_swallowed_release(event.raw_code);
+            return;
+        }
+        let key = evdev_to_ghostty_key(event.raw_code);
+        if is_modifier_key(key) {
+            return;
+        }
+        let Some(outcome) = self
+            .modal
+            .as_mut()
+            .map(|m| m.handle_key(key, event.utf8.as_deref(), &self.modifiers))
+        else {
+            return;
+        };
+        if matches!(
+            outcome,
+            ModalOutcome::Submitted { .. } | ModalOutcome::Cancelled { .. }
+        ) {
+            self.keys.swallow_release(event.raw_code);
+        }
+        self.complete_modal_outcome(outcome);
+    }
+
     fn handle_overlay_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
         match action {
             WireKeyAction::Release => {
@@ -1109,6 +1341,10 @@ impl App {
     fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
         if self.show_overlay {
             self.handle_overlay_key(&event, action);
+            return;
+        }
+        if self.modal.is_some() {
+            self.handle_modal_key(&event, action);
             return;
         }
         if self.rename_tab.is_some() {
@@ -1155,288 +1391,7 @@ impl App {
                 if was_leader != self.keys.is_leader_active() {
                     self.request_redraw();
                 }
-                let sidebar_focused = self.sidebar.open && self.sidebar.focused;
-                match local {
-                    LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
-                        self.show_overlay = !self.show_overlay;
-                        if self.show_overlay {
-                            self.selecting = false;
-                        }
-                        self.request_redraw();
-                    }
-                    LocalAction::CopySelection if action == WireKeyAction::Press => {
-                        if !sidebar_focused {
-                            self.copy_selection_to_clipboard();
-                        }
-                    }
-                    LocalAction::PasteClipboard if action == WireKeyAction::Press => {
-                        if !sidebar_focused {
-                            self.paste_from_clipboard();
-                        }
-                    }
-                    LocalAction::Detach if action == WireKeyAction::Press => {
-                        self.detach_requested = true;
-                        let _ = self.client.send(&ClientMsg::Detach);
-                        self.exit = true;
-                    }
-                    LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
-                        if !sidebar_focused && let Some(pane) = self.focused_pane {
-                            let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
-                        }
-                    }
-                    LocalAction::JumpPrompt(delta) => {
-                        if !sidebar_focused && let Some(pane) = self.focused_pane {
-                            let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
-                        }
-                    }
-                    LocalAction::NewTab if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        let _ = self.client.send(&ClientMsg::NewTab {
-                            session: None,
-                            name: None,
-                            cwd: None,
-                            command: None,
-                            focus: true,
-                        });
-                    }
-                    LocalAction::NextTab if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        self.select_relative_tab(1);
-                    }
-                    LocalAction::PrevTab if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        self.select_relative_tab(-1);
-                    }
-                    LocalAction::SelectTab {
-                        index,
-                        create_if_missing,
-                    } if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        let _ = self.client.send(&ClientMsg::SelectTab {
-                            session: None,
-                            index,
-                            create_if_missing,
-                        });
-                    }
-                    LocalAction::Split(axis) if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        let _ = self.client.send(&ClientMsg::SplitPane {
-                            session: None,
-                            pane: None,
-                            axis,
-                            ratio: 0.5,
-                            cwd: None,
-                            command: None,
-                            focus: true,
-                        });
-                    }
-                    LocalAction::ClosePane if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.toggle_sidebar();
-                        } else {
-                            let _ = self.client.send(&ClientMsg::ClosePane {
-                                session: None,
-                                pane: self.focused_pane,
-                            });
-                        }
-                    }
-                    LocalAction::ToggleZoom if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
-                    }
-                    LocalAction::StartRenameTab if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                        }
-                        if let Some(layout) = self.layout.as_ref() {
-                            let cur_name = layout
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == layout.active_tab)
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            self.rename_tab = Some((layout.active_tab, cur_name));
-                            self.request_redraw();
-                        }
-                    }
-                    LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            if dir == Direction::Right {
-                                self.sidebar.focused = false;
-                                self.request_redraw();
-                            }
-                        } else {
-                            let try_sidebar = dir == Direction::Left
-                                && self.sidebar.open
-                                && !self.has_floating_popup();
-                            self.pending_focus_moves.push_back(try_sidebar);
-                            let _ = self
-                                .client
-                                .send(&ClientMsg::FocusDirection { session: None, dir });
-                        }
-                    }
-                    LocalAction::ResizeDir(dir) => {
-                        if !sidebar_focused {
-                            let _ = self.client.send(&ClientMsg::ResizePane {
-                                session: None,
-                                pane: self.focused_pane,
-                                dir,
-                                delta: 0.05,
-                            });
-                        }
-                    }
-                    LocalAction::TogglePopup if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        if self.has_floating_popup() {
-                            let _ = self.client.send(&ClientMsg::ClosePopup { session: None });
-                        } else {
-                            let _ = self.client.send(&ClientMsg::OpenPopup {
-                                session: None,
-                                width_pct: 85,
-                                height_pct: 80,
-                                cwd: None,
-                                command: None,
-                            });
-                        }
-                    }
-                    LocalAction::FontIncrease => {
-                        self.apply_font_zoom(self.font_size_offset_pt + FONT_ZOOM_STEP_PT);
-                    }
-                    LocalAction::FontDecrease => {
-                        self.apply_font_zoom(self.font_size_offset_pt - FONT_ZOOM_STEP_PT);
-                    }
-                    LocalAction::FontReset if action == WireKeyAction::Press => {
-                        self.apply_font_zoom(0.0);
-                    }
-                    LocalAction::ReloadConfig if action == WireKeyAction::Press => {
-                        self.reload_config(true);
-                    }
-                    LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                        }
-                        if let Some(pane) = self.focused_pane
-                            && let Some(frame) = self.frames.get(&pane)
-                        {
-                            let sb = self.pane_scrollbar(pane, frame);
-                            self.selection = None;
-                            self.selecting = false;
-                            self.copy_mode = Some(CopyMode::enter(pane, frame, sb));
-                            self.request_redraw();
-                        }
-                    }
-                    LocalAction::StartFlash if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                        }
-                        if let Some(pane) = self.focused_pane
-                            && let Some(frame) = self.frames.get(&pane)
-                        {
-                            let sb = self.pane_scrollbar(pane, frame);
-                            self.selection = None;
-                            self.selecting = false;
-                            self.copy_mode = Some(CopyMode::enter_with_flash(pane, frame, sb));
-                            self.request_redraw();
-                        }
-                    }
-                    LocalAction::StartSearch if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                        }
-                        if let Some(pane) = self.focused_pane
-                            && let Some(frame) = self.frames.get(&pane)
-                        {
-                            let sb = self.pane_scrollbar(pane, frame);
-                            self.selection = None;
-                            self.selecting = false;
-                            self.copy_mode =
-                                Some(CopyMode::enter_with_search(pane, frame, sb, true));
-                            self.request_redraw();
-                        }
-                    }
-                    LocalAction::StartHints if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                        }
-                        if let Some(pane) = self.focused_pane
-                            && let Some(frame) = self.frames.get(&pane)
-                        {
-                            let sb = self.pane_scrollbar(pane, frame);
-                            let cm = CopyMode::enter_with_hints(pane, frame, sb, HintAction::Yank);
-                            if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
-                                self.show_toast(
-                                    "Hints",
-                                    "No targets in focused pane",
-                                    Duration::from_millis(1200),
-                                );
-                            } else {
-                                self.selection = None;
-                                self.selecting = false;
-                                self.copy_mode = Some(cm);
-                                self.request_redraw();
-                            }
-                        }
-                    }
-                    LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
-                        self.toggle_sidebar();
-                    }
-                    LocalAction::FocusSidebar if action == WireKeyAction::Press => {
-                        let was_open = self.sidebar.open;
-                        self.sidebar.focus_dock(&self.session_name);
-                        self.sync_overview_subscription();
-                        if !was_open {
-                            self.send_resize();
-                        }
-                        self.request_redraw();
-                    }
-                    LocalAction::SessionSwitcher if action == WireKeyAction::Press => {
-                        self.sidebar.open_switcher(&self.session_name);
-                        self.sync_overview_subscription();
-                        let _ = self.client.send(&ClientMsg::GetOverview);
-                        self.request_redraw();
-                    }
-                    LocalAction::CloseTab if action == WireKeyAction::Press => {
-                        if sidebar_focused {
-                            self.sidebar.focused = false;
-                            self.request_redraw();
-                        }
-                        let _ = self.client.send(&ClientMsg::CloseTab {
-                            session: None,
-                            tab: None,
-                        });
-                    }
-                    LocalAction::SwapPane(dir)
-                        if action == WireKeyAction::Press && !sidebar_focused =>
-                    {
-                        let _ = self.client.send(&ClientMsg::SwapPane {
-                            session: None,
-                            pane: self.focused_pane,
-                            dir,
-                        });
-                    }
-                    _ => {}
-                }
+                self.dispatch_local_action(local, action);
                 return;
             }
             KeyDisposition::Forward => {
@@ -1472,6 +1427,350 @@ impl App {
             pane,
             event: wire_event,
         });
+    }
+
+    fn dispatch_local_action(&mut self, local: LocalAction, action: WireKeyAction) {
+        let sidebar_focused = self.sidebar.open && self.sidebar.focused;
+        match local {
+            LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
+                self.show_overlay = !self.show_overlay;
+                if self.show_overlay {
+                    self.selecting = false;
+                }
+                self.request_redraw();
+            }
+            LocalAction::CopySelection if action == WireKeyAction::Press => {
+                if !sidebar_focused {
+                    self.copy_selection_to_clipboard();
+                }
+            }
+            LocalAction::PasteClipboard if action == WireKeyAction::Press => {
+                if !sidebar_focused {
+                    self.paste_from_clipboard();
+                }
+            }
+            LocalAction::Detach if action == WireKeyAction::Press => {
+                self.detach_requested = true;
+                let _ = self.client.send(&ClientMsg::Detach);
+                self.exit = true;
+            }
+            LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
+                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                    let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
+                }
+            }
+            LocalAction::JumpPrompt(delta) => {
+                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                    let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
+                }
+            }
+            LocalAction::NewTab if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                let _ = self.client.send(&ClientMsg::NewTab {
+                    session: None,
+                    name: None,
+                    cwd: None,
+                    command: None,
+                    focus: true,
+                });
+            }
+            LocalAction::NextTab if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                self.select_relative_tab(1);
+            }
+            LocalAction::PrevTab if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                self.select_relative_tab(-1);
+            }
+            LocalAction::SelectTab {
+                index,
+                create_if_missing,
+            } if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                let _ = self.client.send(&ClientMsg::SelectTab {
+                    session: None,
+                    index,
+                    create_if_missing,
+                });
+            }
+            LocalAction::Split(axis) if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                let _ = self.client.send(&ClientMsg::SplitPane {
+                    session: None,
+                    pane: None,
+                    axis,
+                    ratio: 0.5,
+                    cwd: None,
+                    command: None,
+                    focus: true,
+                });
+            }
+            LocalAction::ClosePane if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.toggle_sidebar();
+                } else {
+                    let _ = self.client.send(&ClientMsg::ClosePane {
+                        session: None,
+                        pane: self.focused_pane,
+                    });
+                }
+            }
+            LocalAction::ToggleZoom if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
+            }
+            LocalAction::StartRenameTab if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                }
+                if let Some(layout) = self.layout.as_ref() {
+                    let cur_name = layout
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == layout.active_tab)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    self.rename_tab = Some((layout.active_tab, cur_name));
+                    self.request_redraw();
+                }
+            }
+            LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    if dir == Direction::Right {
+                        self.sidebar.focused = false;
+                        self.request_redraw();
+                    }
+                } else {
+                    let try_sidebar =
+                        dir == Direction::Left && self.sidebar.open && !self.has_floating_popup();
+                    self.pending_focus_moves.push_back(try_sidebar);
+                    let _ = self
+                        .client
+                        .send(&ClientMsg::FocusDirection { session: None, dir });
+                }
+            }
+            LocalAction::ResizeDir(dir) => {
+                if !sidebar_focused {
+                    let _ = self.client.send(&ClientMsg::ResizePane {
+                        session: None,
+                        pane: self.focused_pane,
+                        dir,
+                        delta: 0.05,
+                    });
+                }
+            }
+            LocalAction::TogglePopup if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                if self.has_floating_popup() {
+                    let _ = self.client.send(&ClientMsg::ClosePopup { session: None });
+                } else {
+                    let _ = self.client.send(&ClientMsg::OpenPopup {
+                        session: None,
+                        width_pct: 85,
+                        height_pct: 80,
+                        cwd: None,
+                        command: None,
+                    });
+                }
+            }
+            LocalAction::FontIncrease => {
+                self.apply_font_zoom(self.font_size_offset_pt + FONT_ZOOM_STEP_PT);
+            }
+            LocalAction::FontDecrease => {
+                self.apply_font_zoom(self.font_size_offset_pt - FONT_ZOOM_STEP_PT);
+            }
+            LocalAction::FontReset if action == WireKeyAction::Press => {
+                self.apply_font_zoom(0.0);
+            }
+            LocalAction::ReloadConfig if action == WireKeyAction::Press => {
+                self.reload_config(true);
+            }
+            LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                }
+                if let Some(pane) = self.focused_pane
+                    && let Some(frame) = self.frames.get(&pane)
+                {
+                    let sb = self.pane_scrollbar(pane, frame);
+                    self.selection = None;
+                    self.selecting = false;
+                    self.copy_mode = Some(CopyMode::enter(pane, frame, sb));
+                    self.request_redraw();
+                }
+            }
+            LocalAction::StartFlash if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                }
+                if let Some(pane) = self.focused_pane
+                    && let Some(frame) = self.frames.get(&pane)
+                {
+                    let sb = self.pane_scrollbar(pane, frame);
+                    self.selection = None;
+                    self.selecting = false;
+                    self.copy_mode = Some(CopyMode::enter_with_flash(pane, frame, sb));
+                    self.request_redraw();
+                }
+            }
+            LocalAction::StartSearch if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                }
+                if let Some(pane) = self.focused_pane
+                    && let Some(frame) = self.frames.get(&pane)
+                {
+                    let sb = self.pane_scrollbar(pane, frame);
+                    self.selection = None;
+                    self.selecting = false;
+                    self.copy_mode = Some(CopyMode::enter_with_search(pane, frame, sb, true));
+                    self.request_redraw();
+                }
+            }
+            LocalAction::StartHints if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                }
+                if let Some(pane) = self.focused_pane
+                    && let Some(frame) = self.frames.get(&pane)
+                {
+                    let sb = self.pane_scrollbar(pane, frame);
+                    let cm = CopyMode::enter_with_hints(pane, frame, sb, HintAction::Yank);
+                    if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
+                        self.show_toast(
+                            "Hints",
+                            "No targets in focused pane",
+                            Duration::from_millis(1200),
+                        );
+                    } else {
+                        self.selection = None;
+                        self.selecting = false;
+                        self.copy_mode = Some(cm);
+                        self.request_redraw();
+                    }
+                }
+            }
+            LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
+                self.toggle_sidebar();
+            }
+            LocalAction::FocusSidebar if action == WireKeyAction::Press => {
+                let was_open = self.sidebar.open;
+                self.sidebar.focus_dock(&self.session_name);
+                self.sync_overview_subscription();
+                if !was_open {
+                    self.send_resize();
+                }
+                self.request_redraw();
+            }
+            LocalAction::SessionSwitcher if action == WireKeyAction::Press => {
+                self.sidebar.open_switcher(&self.session_name);
+                self.sync_overview_subscription();
+                let _ = self.client.send(&ClientMsg::GetOverview);
+                self.request_redraw();
+            }
+            LocalAction::CommandPalette if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                }
+                self.selecting = false;
+                let leader = self.keys.leader_label();
+                self.modal = Some(UiModal::command_palette(&leader, &self.config.layouts));
+                self.request_redraw();
+            }
+            LocalAction::CloseTab if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+                let _ = self.client.send(&ClientMsg::CloseTab {
+                    session: None,
+                    tab: None,
+                });
+            }
+            LocalAction::SwapPane(dir) if action == WireKeyAction::Press && !sidebar_focused => {
+                let _ = self.client.send(&ClientMsg::SwapPane {
+                    session: None,
+                    pane: self.focused_pane,
+                    dir,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn paste_into_modal(&mut self) {
+        if let Some(dd) = &self.data_device
+            && let Some(offer) = dd.data().selection_offer()
+            && let Some(mime) = offer.with_mime_types(choose_text_mime)
+            && let Ok(pipe) = offer.receive(mime)
+        {
+            let _ = self.conn.flush();
+            set_fd_nonblocking(pipe.as_raw_fd());
+            let mut buf: Vec<u8> = Vec::new();
+            let _ = self
+                .loop_handle
+                .insert_source(pipe, move |(), file, app: &mut App| {
+                    const MAX_MODAL_PASTE_BYTES: usize = 64 * 1024;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match (&**file).read(&mut chunk) {
+                            Ok(0) => {
+                                if !buf.is_empty() {
+                                    let text = String::from_utf8_lossy(&buf).into_owned();
+                                    if app.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
+                                        app.request_redraw();
+                                    }
+                                }
+                                return PostAction::Remove;
+                            }
+                            Ok(n) => {
+                                let take = n.min(MAX_MODAL_PASTE_BYTES.saturating_sub(buf.len()));
+                                buf.extend_from_slice(&chunk[..take]);
+                                if buf.len() >= MAX_MODAL_PASTE_BYTES {
+                                    let text = String::from_utf8_lossy(&buf).into_owned();
+                                    if app.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
+                                        app.request_redraw();
+                                    }
+                                    return PostAction::Remove;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                return PostAction::Continue;
+                            }
+                            Err(_) => return PostAction::Remove,
+                        }
+                    }
+                });
+            return;
+        }
+        if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
+            let text = self.clipboard_text.clone();
+            if self.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
+                self.request_redraw();
+            }
+        }
     }
 
     fn paste_from_clipboard(&mut self) {
@@ -1887,6 +2186,33 @@ impl PointerHandler for App {
                         }
                         continue;
                     }
+                    if self.modal.is_some() {
+                        if button == BTN_LEFT {
+                            if let Some(filtered_pos) = self
+                                .modal_rows
+                                .iter()
+                                .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                                .map(|h| h.filtered_pos)
+                            {
+                                if let Some(outcome) = self
+                                    .modal
+                                    .as_mut()
+                                    .map(|m| m.handle_row_click(filtered_pos))
+                                {
+                                    self.complete_modal_outcome(outcome);
+                                }
+                            } else if !self.modal_bounds.contains(px, py)
+                                && let Some(m) = self.modal.as_ref()
+                            {
+                                let origin = m.origin.clone();
+                                self.complete_modal_outcome(ModalOutcome::Cancelled {
+                                    origin,
+                                    reason: "closed",
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     // Check bottom tab pills first on left click.
                     if button == BTN_LEFT
                         && let Some(hit) = self
@@ -2029,7 +2355,7 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Motion { .. } => {
-                    if self.show_overlay {
+                    if self.show_overlay || self.modal.is_some() {
                         continue;
                     }
                     if self.modifiers.ctrl && !self.selecting && self.mouse_captured_pane.is_none()
@@ -2156,6 +2482,12 @@ impl PointerHandler for App {
                     } else {
                         0
                     };
+                    if let Some(ref mut modal) = self.modal {
+                        if modal.handle_scroll(v_steps) {
+                            self.request_redraw();
+                        }
+                        continue;
+                    }
                     let h_steps = if horizontal.discrete != 0 {
                         horizontal.discrete
                     } else if horizontal.absolute.abs() > 0.5 {
@@ -2417,6 +2749,47 @@ fn choose_text_mime(mimes: &[String]) -> Option<String> {
         .iter()
         .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
         .cloned()
+}
+
+fn find_sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn split_shell_words(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
 }
 
 fn spawn_open_url(uri: &str) {
@@ -2714,7 +3087,10 @@ fn main() -> std::process::ExitCode {
         fallback_frame,
         tab_hitboxes: Vec::new(),
         sidebar_hitboxes: Vec::new(),
+        modal_rows: Vec::new(),
+        modal_bounds: ModalBounds::default(),
         sidebar,
+        modal: None,
         overview_subscribed: false,
         pending_focus_moves: VecDeque::new(),
         kitty_flags: 0,

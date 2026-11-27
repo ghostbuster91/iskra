@@ -20,6 +20,7 @@ use wgpu::util::DeviceExt;
 
 use crate::copymode::CopyMode;
 use crate::flash::FlashMode;
+use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph};
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
@@ -50,6 +51,8 @@ pub struct TabHitbox {
 pub struct SceneHitboxes {
     pub tabs: Vec<TabHitbox>,
     pub sidebar: Vec<SidebarHitbox>,
+    pub modal_rows: Vec<ModalHitbox>,
+    pub modal_bounds: ModalBounds,
 }
 
 /// Scene-level UI chrome state passed to `GpuRenderer::render_scene`.
@@ -67,6 +70,7 @@ pub struct SceneChrome<'a> {
     pub selection: Option<Selection>,
     pub copy_mode: Option<&'a CopyMode>,
     pub sidebar: &'a SidebarState,
+    pub modal: Option<&'a UiModal>,
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     pub rename_prompt: Option<&'a str>,
     pub attention_tabs: &'a HashSet<TabId>,
@@ -1869,6 +1873,424 @@ impl GpuRenderer {
             }
         }
 
+        // 4d. Unified native GPU Modal (Command Palette, `iskra input`, `iskra pick`).
+        if let Some(modal) = chrome.modal {
+            self.instances
+                .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
+
+            let mut modal_glyphs = Vec::new();
+            match &modal.kind {
+                ModalKind::Input(st) => {
+                    let card_w = (vw * 0.50).clamp(360.0, 620.0).min((vw - 24.0).max(240.0));
+                    let card_h = (m.height * 4.4 + 36.0).min((vh - 48.0).max(120.0));
+                    let card_x = ((vw - card_w) * 0.5).round();
+                    let card_y = ((vh - card_h) * 0.30).round().max(16.0);
+
+                    hitboxes.modal_bounds = ModalBounds {
+                        card_x0: card_x,
+                        card_y0: card_y,
+                        card_x1: card_x + card_w,
+                        card_y1: card_y + card_h,
+                        active: true,
+                    };
+
+                    self.instances.push(Instance::rounded(
+                        card_x,
+                        card_y,
+                        card_w,
+                        card_h,
+                        colors.overlay_bg,
+                    ));
+                    Self::emit_border(
+                        &mut self.instances,
+                        card_x,
+                        card_y,
+                        card_w,
+                        card_h,
+                        1.5,
+                        colors.active_border,
+                    );
+
+                    let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
+                    let mut y = card_y + 12.0;
+                    text.shape_label(
+                        &Self::truncate_chars(&st.title, max_cols),
+                        (card_x + 16.0, y),
+                        true,
+                        colors.overlay_title_fg,
+                        &mut modal_glyphs,
+                    );
+                    y += m.height + 10.0;
+
+                    let box_x = card_x + 14.0;
+                    let box_w = (card_w - 28.0).max(0.0);
+                    let box_h = m.height + 8.0;
+                    self.instances.push(Instance::solid(
+                        box_x,
+                        y - 2.0,
+                        box_w,
+                        box_h,
+                        colors.tab_bar_bg,
+                    ));
+                    Self::emit_border(
+                        &mut self.instances,
+                        box_x,
+                        y - 2.0,
+                        box_w,
+                        box_h,
+                        1.0,
+                        colors.tab_bar_border,
+                    );
+
+                    let input_cols = ((box_w - 16.0) / m.width).floor().max(4.0) as usize;
+                    let text_x = box_x + 8.0;
+                    let text_y = y + 2.0;
+                    if st.field.value.is_empty() {
+                        if let Some(ref ph) = st.placeholder {
+                            text.shape_label(
+                                &Self::truncate_chars(ph, input_cols),
+                                (text_x, text_y),
+                                false,
+                                colors.overlay_muted_fg,
+                                &mut modal_glyphs,
+                            );
+                        }
+                        self.instances.push(Instance::solid(
+                            text_x,
+                            text_y,
+                            2.0,
+                            m.height,
+                            colors.active_border,
+                        ));
+                    } else {
+                        let shown = st.field.display_value(st.password);
+                        let chars: Vec<char> = shown.chars().collect();
+                        let win_start =
+                            st.field.cursor.saturating_sub(input_cols.saturating_sub(1));
+                        let visible: String =
+                            chars.iter().skip(win_start).take(input_cols).collect();
+                        let cursor_col = st.field.cursor.saturating_sub(win_start).min(input_cols);
+                        let prefix: String =
+                            chars.iter().skip(win_start).take(cursor_col).collect();
+                        let cursor_x = text_x + text.measure_label(&prefix, false);
+                        text.shape_label(
+                            &visible,
+                            (text_x, text_y),
+                            false,
+                            colors.overlay_body_fg,
+                            &mut modal_glyphs,
+                        );
+                        self.instances.push(Instance::solid(
+                            cursor_x.min(box_x + box_w - 6.0),
+                            text_y,
+                            2.0,
+                            m.height,
+                            colors.active_border,
+                        ));
+                    }
+
+                    let confirm = st
+                        .confirm_label
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("confirm");
+                    let footer = format!("Enter {confirm} · Ctrl+V paste · Esc cancel");
+                    text.shape_label(
+                        &Self::truncate_chars(&footer, max_cols),
+                        (card_x + 16.0, card_y + card_h - m.height - 8.0),
+                        false,
+                        colors.overlay_muted_fg,
+                        &mut modal_glyphs,
+                    );
+                }
+                ModalKind::Pick(st) => {
+                    let row_h = (m.height + 6.0).round();
+                    let chrome_overhead = m.height * 3.8 + 26.0;
+                    let max_rows_by_vh = (((vh - 48.0).max(160.0) - chrome_overhead)
+                        / (row_h + 2.0))
+                        .floor()
+                        .max(1.0) as usize;
+                    let visible_count = st.filtered.len().clamp(1, 12.min(max_rows_by_vh));
+                    let card_w = (vw * 0.58).clamp(400.0, 740.0).min((vw - 24.0).max(240.0));
+                    let card_h = (chrome_overhead + visible_count as f32 * (row_h + 2.0))
+                        .min((vh - 48.0).max(160.0));
+                    let card_x = ((vw - card_w) * 0.5).round();
+                    let card_y = ((vh - card_h) * 0.24).round().max(16.0);
+
+                    hitboxes.modal_bounds = ModalBounds {
+                        card_x0: card_x,
+                        card_y0: card_y,
+                        card_x1: card_x + card_w,
+                        card_y1: card_y + card_h,
+                        active: true,
+                    };
+
+                    self.instances.push(Instance::rounded(
+                        card_x,
+                        card_y,
+                        card_w,
+                        card_h,
+                        colors.overlay_bg,
+                    ));
+                    Self::emit_border(
+                        &mut self.instances,
+                        card_x,
+                        card_y,
+                        card_w,
+                        card_h,
+                        1.5,
+                        colors.active_border,
+                    );
+
+                    let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
+                    let mut y = card_y + 12.0;
+
+                    // Header: title on left, match/multi count on right.
+                    let count_badge = if st.multi && !st.checked.is_empty() {
+                        format!(
+                            "{} selected · {}/{}",
+                            st.checked.len(),
+                            st.filtered.len(),
+                            st.options.len()
+                        )
+                    } else {
+                        format!("{}/{}", st.filtered.len(), st.options.len())
+                    };
+                    let badge_w = text.measure_label(&count_badge, false);
+                    let title_max_cols =
+                        ((card_w - 40.0 - badge_w) / m.width).floor().max(6.0) as usize;
+                    text.shape_label(
+                        &Self::truncate_chars(&st.title, title_max_cols),
+                        (card_x + 16.0, y),
+                        true,
+                        colors.overlay_title_fg,
+                        &mut modal_glyphs,
+                    );
+                    text.shape_label(
+                        &count_badge,
+                        ((card_x + card_w - 16.0 - badge_w).max(card_x + 16.0), y),
+                        false,
+                        colors.overlay_muted_fg,
+                        &mut modal_glyphs,
+                    );
+                    y += m.height + 8.0;
+
+                    // Filter input box.
+                    let box_x = card_x + 14.0;
+                    let box_w = (card_w - 28.0).max(0.0);
+                    let box_h = m.height + 6.0;
+                    self.instances.push(Instance::solid(
+                        box_x,
+                        y - 2.0,
+                        box_w,
+                        box_h,
+                        colors.tab_bar_bg,
+                    ));
+                    let prompt_prefix = "> ";
+                    let prefix_w = text.measure_label(prompt_prefix, true);
+                    text.shape_label(
+                        prompt_prefix,
+                        (box_x + 8.0, y + 1.0),
+                        true,
+                        colors.active_border,
+                        &mut modal_glyphs,
+                    );
+                    let query_x = box_x + 8.0 + prefix_w;
+                    let query_cols =
+                        ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
+                    if st.field.value.is_empty() {
+                        if let Some(ref ph) = st.placeholder {
+                            text.shape_label(
+                                &Self::truncate_chars(ph, query_cols),
+                                (query_x, y + 1.0),
+                                false,
+                                colors.overlay_muted_fg,
+                                &mut modal_glyphs,
+                            );
+                        }
+                        self.instances.push(Instance::solid(
+                            query_x,
+                            y + 1.0,
+                            2.0,
+                            m.height,
+                            colors.active_border,
+                        ));
+                    } else {
+                        let chars: Vec<char> = st.field.value.chars().collect();
+                        let win_start =
+                            st.field.cursor.saturating_sub(query_cols.saturating_sub(1));
+                        let visible: String =
+                            chars.iter().skip(win_start).take(query_cols).collect();
+                        let cursor_col = st.field.cursor.saturating_sub(win_start).min(query_cols);
+                        let before: String =
+                            chars.iter().skip(win_start).take(cursor_col).collect();
+                        let cursor_x = query_x + text.measure_label(&before, false);
+                        text.shape_label(
+                            &visible,
+                            (query_x, y + 1.0),
+                            false,
+                            colors.overlay_body_fg,
+                            &mut modal_glyphs,
+                        );
+                        self.instances.push(Instance::solid(
+                            cursor_x.min(box_x + box_w - 6.0),
+                            y + 1.0,
+                            2.0,
+                            m.height,
+                            colors.active_border,
+                        ));
+                    }
+                    y += m.height + 12.0;
+
+                    let list_bottom = card_y + card_h - m.height - 12.0;
+                    if st.filtered.is_empty() {
+                        let empty_msg = if st.allow_custom && !st.field.value.trim().is_empty() {
+                            format!("+ Press Enter to use `{}`", st.field.value.trim())
+                        } else {
+                            "No matching items".to_string()
+                        };
+                        let empty_color = if st.allow_custom && !st.field.value.trim().is_empty() {
+                            colors.leader_bg
+                        } else {
+                            colors.overlay_muted_fg
+                        };
+                        text.shape_label(
+                            &Self::truncate_chars(&empty_msg, max_cols),
+                            (card_x + 18.0, y + 2.0),
+                            false,
+                            empty_color,
+                            &mut modal_glyphs,
+                        );
+                    } else {
+                        let start_idx = if st.selected_pos >= visible_count {
+                            st.selected_pos + 1 - visible_count
+                        } else {
+                            0
+                        };
+                        for (filtered_pos, &(opt_idx, _)) in st
+                            .filtered
+                            .iter()
+                            .enumerate()
+                            .skip(start_idx)
+                            .take(visible_count)
+                        {
+                            if y + row_h > list_bottom {
+                                break;
+                            }
+                            let selected = filtered_pos == st.selected_pos;
+                            let row_x = card_x + 12.0;
+                            let row_w = (card_w - 24.0).max(0.0);
+                            hitboxes.modal_rows.push(ModalHitbox {
+                                filtered_pos,
+                                x0: row_x,
+                                x1: row_x + row_w,
+                                y0: y,
+                                y1: y + row_h,
+                            });
+                            if selected {
+                                self.instances.push(Instance::solid(
+                                    row_x,
+                                    y,
+                                    row_w,
+                                    row_h,
+                                    colors.sidebar_item_selected_bg,
+                                ));
+                                self.instances.push(Instance::solid(
+                                    row_x,
+                                    y + 2.0,
+                                    2.5,
+                                    (row_h - 4.0).max(2.0),
+                                    colors.active_border,
+                                ));
+                            }
+
+                            let opt = &st.options[opt_idx];
+                            let mut label_x = row_x + 8.0;
+                            if st.multi {
+                                let is_checked = st.checked.contains(&opt_idx);
+                                let mark = if is_checked { "[✓] " } else { "[ ] " };
+                                text.shape_label(
+                                    mark,
+                                    (label_x, y + 3.0),
+                                    is_checked,
+                                    if is_checked {
+                                        colors.leader_bg
+                                    } else {
+                                        colors.overlay_muted_fg
+                                    },
+                                    &mut modal_glyphs,
+                                );
+                                label_x += text.measure_label(mark, is_checked);
+                            }
+
+                            let mut detail_reserve = 8.0f32;
+                            if let Some(ref detail) = opt.detail
+                                && !detail.is_empty()
+                            {
+                                let max_detail_cols = (max_cols / 3).max(8);
+                                let detail_trunc = Self::truncate_chars(detail, max_detail_cols);
+                                let detail_w = text.measure_label(&detail_trunc, false);
+                                if detail_w + m.width * 10.0 < (row_x + row_w - label_x) {
+                                    let dx = row_x + row_w - 8.0 - detail_w;
+                                    text.shape_label(
+                                        &detail_trunc,
+                                        (dx, y + 3.0),
+                                        false,
+                                        colors.overlay_muted_fg,
+                                        &mut modal_glyphs,
+                                    );
+                                    detail_reserve = detail_w + 20.0;
+                                }
+                            }
+
+                            let avail_label_w =
+                                (row_x + row_w - label_x - detail_reserve).max(m.width * 4.0);
+                            let label_cols = (avail_label_w / m.width).floor().max(4.0) as usize;
+                            text.shape_label(
+                                &Self::truncate_chars(&opt.label, label_cols),
+                                (label_x, y + 3.0),
+                                selected,
+                                if selected {
+                                    colors.overlay_body_fg
+                                } else {
+                                    colors.overlay_muted_fg
+                                },
+                                &mut modal_glyphs,
+                            );
+                            y += row_h + 2.0;
+                        }
+                    }
+
+                    let footer = if st.multi {
+                        "Type to filter · ↑/↓ move · Tab toggle · Enter confirm · Esc cancel"
+                    } else {
+                        "Type to filter · ↑/↓ select · Enter confirm · Esc cancel"
+                    };
+                    text.shape_label(
+                        &Self::truncate_chars(footer, max_cols),
+                        (card_x + 16.0, card_y + card_h - m.height - 8.0),
+                        false,
+                        colors.overlay_muted_fg,
+                        &mut modal_glyphs,
+                    );
+                }
+            }
+
+            let clip_x0 = hitboxes.modal_bounds.card_x0 + 4.0;
+            let clip_x1 = hitboxes.modal_bounds.card_x1 - 4.0;
+            let clip_y0 = hitboxes.modal_bounds.card_y0 + 4.0;
+            let clip_y1 = hitboxes.modal_bounds.card_y1 - 4.0;
+            for g in &modal_glyphs {
+                if g.x >= clip_x0
+                    && g.x + g.entry.width as f32 <= clip_x1
+                    && g.y >= clip_y0
+                    && g.y + g.entry.height as f32 <= clip_y1
+                {
+                    self.instances.push(Instance::glyph(g));
+                }
+            }
+        }
+
         // 5. Optional help & diagnostic overlay card (`Ctrl+b ?` / `Ctrl+b o` / `Ctrl+Shift+O`).
         if show_overlay {
             self.instances
@@ -2161,6 +2583,10 @@ impl HelpOverlayContent {
                 (
                     format!("{leader} b B / {leader} w"),
                     "Sidebar (Ctrl+Shift+B) / Switcher (Ctrl+Shift+S)",
+                ),
+                (
+                    format!("{leader} : / Ctrl+Shift+P"),
+                    "Command Palette (actions, themes, layouts)",
                 ),
                 (
                     format!("{leader} d / {leader} r"),

@@ -1,0 +1,1196 @@
+//! Unified native GPU modal engine for the Command Palette and scriptable UI primitives
+//! (`iskra input` / `iskra pick`, modeled on `rex.ui.input` / `rex.ui.pick`).
+//!
+//! Pure state machine + fuzzy matcher + action catalog with zero I/O or Wayland dependencies.
+
+use std::collections::{BTreeMap, HashSet};
+
+use iskra_config::{BUILTIN_THEME_NAMES, LayoutSpec, ThemePalette};
+use iskra_proto::{Direction, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind};
+use iskra_vt::Key;
+use smithay_client_toolkit::seat::keyboard::Modifiers;
+
+use crate::keys::LocalAction;
+
+/// Clickable row hitbox inside an open `UiModal` (in physical surface pixels).
+#[derive(Debug, Clone, Copy)]
+pub struct ModalHitbox {
+    /// Index into `PickState::filtered` (visible filtered list).
+    pub filtered_pos: usize,
+    pub x0: f32,
+    pub x1: f32,
+    pub y0: f32,
+    pub y1: f32,
+}
+
+/// Bounds of the modal card itself (clicks outside cancel the modal).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModalBounds {
+    pub card_x0: f32,
+    pub card_y0: f32,
+    pub card_x1: f32,
+    pub card_y1: f32,
+    pub active: bool,
+}
+
+impl ModalBounds {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        self.active
+            && px >= self.card_x0
+            && px <= self.card_x1
+            && py >= self.card_y0
+            && py <= self.card_y1
+    }
+}
+
+/// Action executed when an entry is chosen from the built-in Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    Local(LocalAction),
+    SwitchThemePrompt,
+    NewSessionPrompt,
+    RenameTabPrompt,
+    PopupCommandPrompt,
+    ApplyLayout(String),
+}
+
+/// What owns an active `UiModal` so `iskra-gui` knows how to handle submission/cancellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalOrigin {
+    CommandPalette(Vec<PaletteAction>),
+    SwitchTheme,
+    NewSession,
+    RenameTab(TabId),
+    PopupCommand,
+    Remote(UiPromptId),
+}
+
+/// Result of feeding a keyboard or mouse event into `UiModal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalOutcome {
+    None,
+    Redraw,
+    RequestPaste,
+    Submitted {
+        origin: ModalOrigin,
+        values: Vec<String>,
+        indices: Vec<usize>,
+    },
+    Cancelled {
+        origin: ModalOrigin,
+        reason: &'static str,
+    },
+}
+
+/// Single-line UTF-8 text editor with char-indexed cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TextField {
+    pub value: String,
+    /// Cursor position in Unicode scalar values (`0..=self.char_len()`).
+    pub cursor: usize,
+}
+
+impl TextField {
+    pub fn new(initial: impl Into<String>) -> Self {
+        let value = initial.into();
+        let cursor = value.chars().count();
+        Self { value, cursor }
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    fn byte_index_for_char(&self, char_idx: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.value.len())
+    }
+
+    pub fn insert_str(&mut self, text: &str, max_chars: usize) -> bool {
+        let mut changed = false;
+        let mut cur_len = self.char_len();
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if cur_len >= max_chars {
+                break;
+            }
+            let byte_idx = self.byte_index_for_char(self.cursor);
+            self.value.insert(byte_idx, ch);
+            self.cursor += 1;
+            cur_len += 1;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let end = self.byte_index_for_char(self.cursor);
+        let start = self.byte_index_for_char(self.cursor - 1);
+        self.value.drain(start..end);
+        self.cursor -= 1;
+        true
+    }
+
+    pub fn delete(&mut self) -> bool {
+        let len = self.char_len();
+        if self.cursor >= len {
+            return false;
+        }
+        let start = self.byte_index_for_char(self.cursor);
+        let end = self.byte_index_for_char(self.cursor + 1);
+        self.value.drain(start..end);
+        true
+    }
+
+    pub fn move_left(&mut self) -> bool {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        if self.cursor < self.char_len() {
+            self.cursor += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn home(&mut self) -> bool {
+        if self.cursor != 0 {
+            self.cursor = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn end(&mut self) -> bool {
+        let len = self.char_len();
+        if self.cursor != len {
+            self.cursor = len;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn kill_to_start(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let end = self.byte_index_for_char(self.cursor);
+        self.value.drain(0..end);
+        self.cursor = 0;
+        true
+    }
+
+    pub fn kill_to_end(&mut self) -> bool {
+        let len = self.char_len();
+        if self.cursor >= len {
+            return false;
+        }
+        let start = self.byte_index_for_char(self.cursor);
+        self.value.drain(start..);
+        true
+    }
+
+    pub fn delete_word_back(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut idx = self.cursor;
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        let start = self.byte_index_for_char(idx);
+        let end = self.byte_index_for_char(self.cursor);
+        self.value.drain(start..end);
+        self.cursor = idx;
+        true
+    }
+
+    pub fn display_value(&self, password: bool) -> String {
+        if password {
+            "•".repeat(self.char_len())
+        } else {
+            self.value.clone()
+        }
+    }
+}
+
+/// Fuzzy subsequence score for a single lowercase token against a lowercase haystack.
+fn fuzzy_score_token(token: &[char], haystack: &[char]) -> Option<i32> {
+    if token.is_empty() {
+        return Some(0);
+    }
+    let mut score = 0i32;
+    let mut t_idx = 0usize;
+    let mut prev_match: Option<usize> = None;
+    let mut first_match: Option<usize> = None;
+
+    for (h_idx, &hch) in haystack.iter().enumerate() {
+        if hch == token[t_idx] {
+            if first_match.is_none() {
+                first_match = Some(h_idx);
+            }
+            score += 10;
+            if h_idx == 0 {
+                score += 35;
+            } else if matches!(
+                haystack[h_idx - 1],
+                ' ' | ':' | '/' | '-' | '_' | '.' | '(' | '['
+            ) {
+                score += 28;
+            }
+            if prev_match == Some(h_idx.saturating_sub(1)) {
+                score += 22;
+            }
+            prev_match = Some(h_idx);
+            t_idx += 1;
+            if t_idx == token.len() {
+                break;
+            }
+        }
+    }
+
+    if t_idx != token.len() {
+        return None;
+    }
+
+    // Bonus for compact span (contiguous substring matches beat scattered matches).
+    if let (Some(first), Some(last)) = (first_match, prev_match) {
+        let span = last - first + 1;
+        if span == token.len() {
+            score += 45;
+        }
+        score -= (first as i32).min(25);
+        score -= ((span - token.len()) as i32 * 2).min(40);
+    }
+    Some(score)
+}
+
+/// Score a multi-word fuzzy query against an option's label and optional detail text.
+///
+/// Whitespace-separated tokens all must match (AND semantics), matching either label or detail
+/// while prioritizing label hits and word boundaries.
+pub fn fuzzy_score(query: &str, label: &str, detail: Option<&str>) -> Option<i32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let label_chars: Vec<char> = label.to_ascii_lowercase().chars().collect();
+    let combined_chars: Option<Vec<char>> = detail.map(|d| {
+        format!("{label} {d}")
+            .to_ascii_lowercase()
+            .chars()
+            .collect()
+    });
+
+    let mut total = 0i32;
+    for raw_tok in trimmed.split_whitespace() {
+        let tok: Vec<char> = raw_tok.to_ascii_lowercase().chars().collect();
+        if let Some(lbl_score) = fuzzy_score_token(&tok, &label_chars) {
+            // Prefer primary label matches over detail-only matches.
+            total += lbl_score + 20;
+        } else if let Some(ref comb) = combined_chars
+            && let Some(comb_score) = fuzzy_score_token(&tok, comb)
+        {
+            total += comb_score;
+        } else {
+            return None;
+        }
+    }
+    // Slight tie-breaker favoring shorter labels.
+    total -= (label_chars.len() as i32).min(60) / 3;
+    Some(total)
+}
+
+#[derive(Debug, Clone)]
+pub struct InputModalState {
+    pub title: String,
+    pub placeholder: Option<String>,
+    pub field: TextField,
+    pub confirm_label: Option<String>,
+    pub password: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickModalState {
+    pub title: String,
+    pub placeholder: Option<String>,
+    pub field: TextField,
+    pub options: Vec<WirePickOption>,
+    pub allow_custom: bool,
+    pub multi: bool,
+    /// `(option_index, score)` sorted by best match score (or original order when query is empty).
+    pub filtered: Vec<(usize, i32)>,
+    pub selected_pos: usize,
+    /// Checked option indices when `multi == true`.
+    pub checked: HashSet<usize>,
+}
+
+impl PickModalState {
+    pub fn new(
+        title: String,
+        placeholder: Option<String>,
+        initial_query: String,
+        options: Vec<WirePickOption>,
+        allow_custom: bool,
+        multi: bool,
+    ) -> Self {
+        let mut st = Self {
+            title,
+            placeholder,
+            field: TextField::new(initial_query),
+            options,
+            allow_custom,
+            multi,
+            filtered: Vec::new(),
+            selected_pos: 0,
+            checked: HashSet::new(),
+        };
+        st.recompute_filter();
+        st
+    }
+
+    pub fn recompute_filter(&mut self) {
+        let query = self.field.value.trim();
+        self.filtered.clear();
+        if query.is_empty() {
+            for idx in 0..self.options.len() {
+                self.filtered.push((idx, 0));
+            }
+        } else {
+            for (idx, opt) in self.options.iter().enumerate() {
+                if let Some(score) = fuzzy_score(query, &opt.label, opt.detail.as_deref()) {
+                    self.filtered.push((idx, score));
+                }
+            }
+            self.filtered
+                .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        if self.filtered.is_empty() || self.selected_pos >= self.filtered.len() {
+            self.selected_pos = 0;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        let len = self.filtered.len();
+        if len == 0 {
+            return false;
+        }
+        let next = (self.selected_pos as isize + delta).rem_euclid(len as isize) as usize;
+        if next != self.selected_pos {
+            self.selected_pos = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_checked_selected(&mut self) -> bool {
+        if !self.multi {
+            return false;
+        }
+        let Some(&(opt_idx, _)) = self.filtered.get(self.selected_pos) else {
+            return false;
+        };
+        if !self.checked.remove(&opt_idx) {
+            self.checked.insert(opt_idx);
+        }
+        if !self.filtered.is_empty() {
+            self.selected_pos = (self.selected_pos + 1) % self.filtered.len();
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalKind {
+    Input(InputModalState),
+    Pick(PickModalState),
+}
+
+/// Active native GPU modal overlay (Command Palette, local sub-prompt, or remote `iskra input`/`pick`).
+#[derive(Debug, Clone)]
+pub struct UiModal {
+    pub origin: ModalOrigin,
+    pub kind: ModalKind,
+}
+
+impl UiModal {
+    pub fn remote_id(&self) -> Option<UiPromptId> {
+        match self.origin {
+            ModalOrigin::Remote(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn from_wire(id: UiPromptId, prompt: WireUiPromptKind) -> Self {
+        let kind = match prompt {
+            WireUiPromptKind::Input {
+                title,
+                placeholder,
+                initial_value,
+                confirm_label,
+                password,
+            } => ModalKind::Input(InputModalState {
+                title,
+                placeholder,
+                field: TextField::new(initial_value),
+                confirm_label,
+                password,
+            }),
+            WireUiPromptKind::Pick {
+                title,
+                placeholder,
+                initial_query,
+                options,
+                allow_custom,
+                multi,
+            } => ModalKind::Pick(PickModalState::new(
+                title,
+                placeholder,
+                initial_query,
+                options,
+                allow_custom,
+                multi,
+            )),
+        };
+        Self {
+            origin: ModalOrigin::Remote(id),
+            kind,
+        }
+    }
+
+    pub fn command_palette(leader: &str, layouts: &BTreeMap<String, LayoutSpec>) -> Self {
+        let (options, actions) = build_command_palette_entries(leader, layouts);
+        Self {
+            origin: ModalOrigin::CommandPalette(actions),
+            kind: ModalKind::Pick(PickModalState::new(
+                "Command Palette".to_string(),
+                Some("Type a command…".to_string()),
+                String::new(),
+                options,
+                false,
+                false,
+            )),
+        }
+    }
+
+    pub fn theme_picker(current_theme: &str) -> Self {
+        let options: Vec<WirePickOption> = BUILTIN_THEME_NAMES
+            .iter()
+            .filter_map(|&name| {
+                let pal = ThemePalette::by_name(name)?;
+                let mode = if pal.is_light() { "light" } else { "dark" };
+                let detail = if name == current_theme {
+                    format!("{mode} · active")
+                } else {
+                    mode.to_string()
+                };
+                Some(WirePickOption {
+                    value: name.to_string(),
+                    label: name.to_string(),
+                    detail: Some(detail),
+                })
+            })
+            .collect();
+        let mut pick = PickModalState::new(
+            "Switch Theme".to_string(),
+            Some("Filter themes…".to_string()),
+            String::new(),
+            options,
+            false,
+            false,
+        );
+        if let Some(pos) = pick.options.iter().position(|o| o.value == current_theme) {
+            pick.selected_pos = pos;
+        }
+        Self {
+            origin: ModalOrigin::SwitchTheme,
+            kind: ModalKind::Pick(pick),
+        }
+    }
+
+    pub fn new_session_input() -> Self {
+        Self {
+            origin: ModalOrigin::NewSession,
+            kind: ModalKind::Input(InputModalState {
+                title: "New Session".to_string(),
+                placeholder: Some("session-name".to_string()),
+                field: TextField::default(),
+                confirm_label: Some("Create & switch".to_string()),
+                password: false,
+            }),
+        }
+    }
+
+    pub fn rename_tab_input(tab: TabId, current_name: String) -> Self {
+        Self {
+            origin: ModalOrigin::RenameTab(tab),
+            kind: ModalKind::Input(InputModalState {
+                title: "Rename Tab".to_string(),
+                placeholder: Some("tab name".to_string()),
+                field: TextField::new(current_name),
+                confirm_label: Some("Rename".to_string()),
+                password: false,
+            }),
+        }
+    }
+
+    pub fn popup_command_input() -> Self {
+        Self {
+            origin: ModalOrigin::PopupCommand,
+            kind: ModalKind::Input(InputModalState {
+                title: "Run Command in Floating Popup".to_string(),
+                placeholder: Some("lazygit".to_string()),
+                field: TextField::default(),
+                confirm_label: Some("Run".to_string()),
+                password: false,
+            }),
+        }
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        // Take the first line for single-line modal prompts.
+        let first_line = text.lines().next().unwrap_or("");
+        match &mut self.kind {
+            ModalKind::Input(st) => st.field.insert_str(first_line, 512),
+            ModalKind::Pick(st) => {
+                let changed = st.field.insert_str(first_line, 128);
+                if changed {
+                    st.selected_pos = 0;
+                    st.recompute_filter();
+                }
+                changed
+            }
+        }
+    }
+
+    pub fn handle_scroll(&mut self, steps: i32) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        match &mut self.kind {
+            ModalKind::Input(_) => false,
+            ModalKind::Pick(st) => st.move_selection(steps as isize),
+        }
+    }
+
+    pub fn handle_row_click(&mut self, filtered_pos: usize) -> ModalOutcome {
+        let ModalKind::Pick(st) = &mut self.kind else {
+            return ModalOutcome::None;
+        };
+        let Some(&(opt_idx, _)) = st.filtered.get(filtered_pos) else {
+            return ModalOutcome::None;
+        };
+        st.selected_pos = filtered_pos;
+        if st.multi {
+            if !st.checked.remove(&opt_idx) {
+                st.checked.insert(opt_idx);
+            }
+            return ModalOutcome::Redraw;
+        }
+        let val = st.options[opt_idx].value.clone();
+        ModalOutcome::Submitted {
+            origin: self.origin.clone(),
+            values: vec![val],
+            indices: vec![opt_idx],
+        }
+    }
+
+    pub fn handle_key(&mut self, key: Key, utf8: Option<&str>, mods: &Modifiers) -> ModalOutcome {
+        // Universal cancel shortcuts: Esc, Ctrl+C, Ctrl+G.
+        if key == Key::Escape
+            || (mods.ctrl && !mods.alt && !mods.logo && matches!(key, Key::KeyC | Key::KeyG))
+        {
+            return ModalOutcome::Cancelled {
+                origin: self.origin.clone(),
+                reason: "escape",
+            };
+        }
+
+        // Clipboard paste into input / filter (`Ctrl+V` or `Ctrl+Shift+V`).
+        if mods.ctrl && !mods.alt && !mods.logo && key == Key::KeyV {
+            return ModalOutcome::RequestPaste;
+        }
+
+        match &mut self.kind {
+            ModalKind::Input(st) => {
+                if matches!(key, Key::Enter | Key::NumpadEnter) {
+                    return ModalOutcome::Submitted {
+                        origin: self.origin.clone(),
+                        values: vec![st.field.value.clone()],
+                        indices: Vec::new(),
+                    };
+                }
+                if handle_text_field_key(&mut st.field, key, utf8, mods, 512) {
+                    ModalOutcome::Redraw
+                } else {
+                    ModalOutcome::None
+                }
+            }
+            ModalKind::Pick(st) => match key {
+                Key::ArrowDown => {
+                    if st.move_selection(1) {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::ArrowUp => {
+                    if st.move_selection(-1) {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::PageDown => {
+                    if st.move_selection(8) {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::PageUp => {
+                    if st.move_selection(-8) {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::KeyN | Key::KeyJ if mods.ctrl && !mods.alt && !mods.logo => {
+                    if st.move_selection(1) {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::KeyP | Key::KeyK if mods.ctrl && !mods.alt && !mods.logo => {
+                    if st.move_selection(-1) {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::Tab if st.multi => {
+                    if st.toggle_checked_selected() {
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                Key::Enter | Key::NumpadEnter => {
+                    if st.multi && !st.checked.is_empty() {
+                        let mut indices: Vec<usize> = st.checked.iter().copied().collect();
+                        indices.sort_unstable();
+                        let values = indices
+                            .iter()
+                            .map(|&idx| st.options[idx].value.clone())
+                            .collect();
+                        return ModalOutcome::Submitted {
+                            origin: self.origin.clone(),
+                            values,
+                            indices,
+                        };
+                    }
+                    if let Some(&(opt_idx, _)) = st.filtered.get(st.selected_pos) {
+                        let val = st.options[opt_idx].value.clone();
+                        return ModalOutcome::Submitted {
+                            origin: self.origin.clone(),
+                            values: vec![val],
+                            indices: vec![opt_idx],
+                        };
+                    }
+                    if st.allow_custom {
+                        let custom = st.field.value.trim().to_string();
+                        if !custom.is_empty() {
+                            return ModalOutcome::Submitted {
+                                origin: self.origin.clone(),
+                                values: vec![custom],
+                                indices: Vec::new(),
+                            };
+                        }
+                    }
+                    ModalOutcome::None
+                }
+                _ => {
+                    let prev_val = st.field.value.clone();
+                    let changed = handle_text_field_key(&mut st.field, key, utf8, mods, 128);
+                    if changed {
+                        if st.field.value != prev_val {
+                            st.selected_pos = 0;
+                            st.recompute_filter();
+                        }
+                        ModalOutcome::Redraw
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn handle_text_field_key(
+    field: &mut TextField,
+    key: Key,
+    utf8: Option<&str>,
+    mods: &Modifiers,
+    max_chars: usize,
+) -> bool {
+    if mods.ctrl && !mods.alt && !mods.logo {
+        return match key {
+            Key::KeyA => field.home(),
+            Key::KeyE => field.end(),
+            Key::KeyU => field.kill_to_start(),
+            Key::KeyK => field.kill_to_end(),
+            Key::KeyW => field.delete_word_back(),
+            Key::KeyH => field.backspace(),
+            Key::KeyD => field.delete(),
+            Key::KeyB => field.move_left(),
+            Key::KeyF => field.move_right(),
+            _ => false,
+        };
+    }
+
+    match key {
+        Key::Backspace => field.backspace(),
+        Key::Delete => field.delete(),
+        Key::ArrowLeft => field.move_left(),
+        Key::ArrowRight => field.move_right(),
+        Key::Home => field.home(),
+        Key::End => field.end(),
+        _ => {
+            if !mods.ctrl
+                && !mods.alt
+                && !mods.logo
+                && let Some(s) = utf8
+            {
+                field.insert_str(s, max_chars)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn build_command_palette_entries(
+    leader: &str,
+    layouts: &BTreeMap<String, LayoutSpec>,
+) -> (Vec<WirePickOption>, Vec<PaletteAction>) {
+    let mut options = Vec::new();
+    let mut actions = Vec::new();
+
+    let mut push = |label: String, detail: Option<String>, act: PaletteAction| {
+        options.push(WirePickOption {
+            value: label.clone(),
+            label,
+            detail,
+        });
+        actions.push(act);
+    };
+
+    let l = |suffix: &str| -> Option<String> {
+        if leader == "disabled" {
+            None
+        } else {
+            Some(format!("{leader} {suffix}"))
+        }
+    };
+
+    // Panes
+    push(
+        "Pane: Split Horizontal (Left / Right)".to_string(),
+        l("%"),
+        PaletteAction::Local(LocalAction::Split(SplitAxis::Horizontal)),
+    );
+    push(
+        "Pane: Split Vertical (Top / Bottom)".to_string(),
+        l("\""),
+        PaletteAction::Local(LocalAction::Split(SplitAxis::Vertical)),
+    );
+    push(
+        "Pane: Toggle Zoom".to_string(),
+        l("z"),
+        PaletteAction::Local(LocalAction::ToggleZoom),
+    );
+    push(
+        "Pane: Close Active Pane".to_string(),
+        l("x"),
+        PaletteAction::Local(LocalAction::ClosePane),
+    );
+    push(
+        "Pane: Focus Left".to_string(),
+        Some("Alt+Left".to_string()),
+        PaletteAction::Local(LocalAction::FocusDir(Direction::Left)),
+    );
+    push(
+        "Pane: Focus Right".to_string(),
+        Some("Alt+Right".to_string()),
+        PaletteAction::Local(LocalAction::FocusDir(Direction::Right)),
+    );
+    push(
+        "Pane: Focus Up".to_string(),
+        Some("Alt+Up".to_string()),
+        PaletteAction::Local(LocalAction::FocusDir(Direction::Up)),
+    );
+    push(
+        "Pane: Focus Down".to_string(),
+        Some("Alt+Down".to_string()),
+        PaletteAction::Local(LocalAction::FocusDir(Direction::Down)),
+    );
+    push(
+        "Pane: Swap Left".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::SwapPane(Direction::Left)),
+    );
+    push(
+        "Pane: Swap Right".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::SwapPane(Direction::Right)),
+    );
+    push(
+        "Pane: Swap Up".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::SwapPane(Direction::Up)),
+    );
+    push(
+        "Pane: Swap Down".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::SwapPane(Direction::Down)),
+    );
+    push(
+        "Pane: Toggle Floating Popup".to_string(),
+        l("f"),
+        PaletteAction::Local(LocalAction::TogglePopup),
+    );
+    push(
+        "Popup: Run Command…".to_string(),
+        Some("input".to_string()),
+        PaletteAction::PopupCommandPrompt,
+    );
+
+    // Tabs & Sessions
+    push(
+        "Tab: New Tab".to_string(),
+        l("c"),
+        PaletteAction::Local(LocalAction::NewTab),
+    );
+    push(
+        "Tab: Next Tab".to_string(),
+        l("n"),
+        PaletteAction::Local(LocalAction::NextTab),
+    );
+    push(
+        "Tab: Previous Tab".to_string(),
+        l("p"),
+        PaletteAction::Local(LocalAction::PrevTab),
+    );
+    push(
+        "Tab: Rename Tab…".to_string(),
+        l(","),
+        PaletteAction::RenameTabPrompt,
+    );
+    push(
+        "Tab: Close Tab".to_string(),
+        l("&"),
+        PaletteAction::Local(LocalAction::CloseTab),
+    );
+    push(
+        "Session: Switch Workspace / Session".to_string(),
+        Some("Ctrl+Shift+S".to_string()),
+        PaletteAction::Local(LocalAction::SessionSwitcher),
+    );
+    push(
+        "Session: New Session…".to_string(),
+        Some("input".to_string()),
+        PaletteAction::NewSessionPrompt,
+    );
+    push(
+        "Session: Detach".to_string(),
+        l("d"),
+        PaletteAction::Local(LocalAction::Detach),
+    );
+
+    // Agent Sidebar
+    push(
+        "Sidebar: Toggle Agent Sidebar".to_string(),
+        Some("Ctrl+Shift+B".to_string()),
+        PaletteAction::Local(LocalAction::ToggleSidebar),
+    );
+    push(
+        "Sidebar: Focus Agent Sidebar".to_string(),
+        l("B"),
+        PaletteAction::Local(LocalAction::FocusSidebar),
+    );
+
+    // Navigation, Copy & Hints
+    push(
+        "Copy: Enter Vi Copy Mode".to_string(),
+        Some("Ctrl+Shift+X".to_string()),
+        PaletteAction::Local(LocalAction::EnterCopyMode),
+    );
+    push(
+        "Jump: Flash Jump Labels".to_string(),
+        Some("Ctrl+Shift+Space".to_string()),
+        PaletteAction::Local(LocalAction::StartFlash),
+    );
+    push(
+        "Search: Search Scrollback".to_string(),
+        Some("Ctrl+Shift+F".to_string()),
+        PaletteAction::Local(LocalAction::StartSearch),
+    );
+    push(
+        "Hints: Open / Yank Regex Hints".to_string(),
+        Some("Ctrl+Shift+H".to_string()),
+        PaletteAction::Local(LocalAction::StartHints),
+    );
+    push(
+        "Prompt: Jump to Previous Shell Prompt".to_string(),
+        Some("Ctrl+Shift+Up".to_string()),
+        PaletteAction::Local(LocalAction::JumpPrompt(-1)),
+    );
+    push(
+        "Prompt: Jump to Next Shell Prompt".to_string(),
+        Some("Ctrl+Shift+Down".to_string()),
+        PaletteAction::Local(LocalAction::JumpPrompt(1)),
+    );
+    push(
+        "Clipboard: Copy Selection".to_string(),
+        Some("Ctrl+Shift+C".to_string()),
+        PaletteAction::Local(LocalAction::CopySelection),
+    );
+    push(
+        "Clipboard: Paste".to_string(),
+        Some("Ctrl+Shift+V".to_string()),
+        PaletteAction::Local(LocalAction::PasteClipboard),
+    );
+
+    // Theme, Font & Config
+    push(
+        "Theme: Switch Theme…".to_string(),
+        Some("picker".to_string()),
+        PaletteAction::SwitchThemePrompt,
+    );
+    push(
+        "Font: Increase Size".to_string(),
+        Some("Ctrl+=".to_string()),
+        PaletteAction::Local(LocalAction::FontIncrease),
+    );
+    push(
+        "Font: Decrease Size".to_string(),
+        Some("Ctrl+-".to_string()),
+        PaletteAction::Local(LocalAction::FontDecrease),
+    );
+    push(
+        "Font: Reset Size".to_string(),
+        Some("Ctrl+0".to_string()),
+        PaletteAction::Local(LocalAction::FontReset),
+    );
+    push(
+        "Config: Reload Configuration".to_string(),
+        Some("Ctrl+Shift+R".to_string()),
+        PaletteAction::Local(LocalAction::ReloadConfig),
+    );
+    push(
+        "Help: Show Diagnostics & Shortcuts".to_string(),
+        Some("Ctrl+Shift+O".to_string()),
+        PaletteAction::Local(LocalAction::ToggleOverlay),
+    );
+
+    // User-defined declarative layouts from config.toml
+    for name in layouts.keys() {
+        let pane_n = layouts[name].panes.len();
+        push(
+            format!("Layout: Apply `{name}`"),
+            Some(format!("{pane_n} pane(s)")),
+            PaletteAction::ApplyLayout(name.clone()),
+        );
+    }
+
+    (options, actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_matcher_ranks_word_boundaries_and_multi_tokens() {
+        let s_exact = fuzzy_score("split h", "Pane: Split Horizontal (Left / Right)", None)
+            .expect("should match split h");
+        let s_loose =
+            fuzzy_score("split h", "Some place in the hall", None).expect("should match loose");
+        assert!(s_exact > s_loose, "expected {s_exact} > {s_loose}");
+        assert!(fuzzy_score("zzz", "Pane: Split Horizontal", None).is_none());
+        assert!(
+            fuzzy_score(
+                "ctrl+shift+f",
+                "Search: Search Scrollback",
+                Some("Ctrl+Shift+F")
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn text_field_edits_utf8_safely() {
+        let mut f = TextField::new("cześć");
+        assert_eq!(f.cursor, 5);
+        assert!(f.move_left());
+        assert!(f.move_left());
+        assert!(f.insert_str("!", 64));
+        assert_eq!(f.value, "cze!ść");
+        assert!(f.backspace());
+        assert_eq!(f.value, "cześć");
+        assert!(f.end());
+        assert!(f.delete_word_back());
+        assert_eq!(f.value, "");
+    }
+
+    #[test]
+    fn input_modal_submits_and_cancels() {
+        let mods = Modifiers::default();
+        let mut m = UiModal::from_wire(
+            UiPromptId(7),
+            WireUiPromptKind::Input {
+                title: "Branch".to_string(),
+                placeholder: Some("feat/…".to_string()),
+                initial_value: "feat/".to_string(),
+                confirm_label: Some("Create".to_string()),
+                password: false,
+            },
+        );
+        assert_eq!(
+            m.handle_key(Key::KeyA, Some("ui"), &mods),
+            ModalOutcome::Redraw
+        );
+        assert_eq!(
+            m.handle_key(Key::Enter, None, &mods),
+            ModalOutcome::Submitted {
+                origin: ModalOrigin::Remote(UiPromptId(7)),
+                values: vec!["feat/ui".to_string()],
+                indices: Vec::new(),
+            }
+        );
+        assert_eq!(
+            m.handle_key(Key::Escape, None, &mods),
+            ModalOutcome::Cancelled {
+                origin: ModalOrigin::Remote(UiPromptId(7)),
+                reason: "escape",
+            }
+        );
+    }
+
+    #[test]
+    fn pick_modal_supports_fuzzy_multi_and_custom_entries() {
+        let mods = Modifiers::default();
+        let mut m = UiModal::from_wire(
+            UiPromptId(9),
+            WireUiPromptKind::Pick {
+                title: "Pick items".to_string(),
+                placeholder: None,
+                initial_query: String::new(),
+                options: vec![
+                    WirePickOption {
+                        value: "v1".to_string(),
+                        label: "Alpha".to_string(),
+                        detail: Some("first".to_string()),
+                    },
+                    WirePickOption {
+                        value: "v2".to_string(),
+                        label: "Beta".to_string(),
+                        detail: Some("second".to_string()),
+                    },
+                ],
+                allow_custom: true,
+                multi: true,
+            },
+        );
+        // Tab checks Alpha and advances to Beta; Tab checks Beta.
+        assert_eq!(m.handle_key(Key::Tab, None, &mods), ModalOutcome::Redraw);
+        assert_eq!(m.handle_key(Key::Tab, None, &mods), ModalOutcome::Redraw);
+        assert_eq!(
+            m.handle_key(Key::Enter, None, &mods),
+            ModalOutcome::Submitted {
+                origin: ModalOrigin::Remote(UiPromptId(9)),
+                values: vec!["v1".to_string(), "v2".to_string()],
+                indices: vec![0, 1],
+            }
+        );
+
+        // Single-select custom fallback when nothing matches.
+        let mut custom = UiModal::from_wire(
+            UiPromptId(10),
+            WireUiPromptKind::Pick {
+                title: "Pick or type".to_string(),
+                placeholder: None,
+                initial_query: String::new(),
+                options: vec![WirePickOption {
+                    value: "main".to_string(),
+                    label: "main".to_string(),
+                    detail: None,
+                }],
+                allow_custom: true,
+                multi: false,
+            },
+        );
+        assert_eq!(
+            custom.handle_key(Key::KeyZ, Some("brand-new"), &mods),
+            ModalOutcome::Redraw
+        );
+        assert_eq!(
+            custom.handle_key(Key::Enter, None, &mods),
+            ModalOutcome::Submitted {
+                origin: ModalOrigin::Remote(UiPromptId(10)),
+                values: vec!["brand-new".to_string()],
+                indices: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn command_palette_includes_builtin_and_configured_layouts() {
+        let mut layouts = BTreeMap::new();
+        layouts.insert("dev".to_string(), LayoutSpec::default());
+        let mut pal = UiModal::command_palette("Ctrl+b", &layouts);
+        let mods = Modifiers::default();
+        assert_eq!(
+            pal.handle_key(Key::KeyL, Some("layout dev"), &mods),
+            ModalOutcome::Redraw
+        );
+        match pal.handle_key(Key::Enter, None, &mods) {
+            ModalOutcome::Submitted {
+                origin: ModalOrigin::CommandPalette(actions),
+                indices,
+                ..
+            } => {
+                assert_eq!(indices.len(), 1);
+                assert_eq!(
+                    actions[indices[0]],
+                    PaletteAction::ApplyLayout("dev".to_string())
+                );
+            }
+            other => panic!("expected command palette submit, got {other:?}"),
+        }
+    }
+}

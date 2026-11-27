@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -696,6 +696,57 @@ pub struct SessionInfo {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UiPromptId(pub u64);
+
+/// Single selectable option inside `WireUiPromptKind::Pick`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePickOption {
+    /// Value returned on stdout / JSON when selected (defaults to `label`).
+    pub value: String,
+    /// Primary display label rendered in the picker row.
+    pub label: String,
+    /// Optional secondary detail / description / shortcut badge rendered muted.
+    pub detail: Option<String>,
+}
+
+/// Scriptable native GPU UI prompt specification (`iskra input` / `iskra pick`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireUiPromptKind {
+    /// Free-text input modal (`rex.ui.input` equivalent).
+    Input {
+        title: String,
+        placeholder: Option<String>,
+        initial_value: String,
+        confirm_label: Option<String>,
+        password: bool,
+    },
+    /// Fuzzy searchable choice picker modal (`rex.ui.pick` equivalent).
+    Pick {
+        title: String,
+        placeholder: Option<String>,
+        initial_query: String,
+        options: Vec<WirePickOption>,
+        allow_custom: bool,
+        multi: bool,
+    },
+}
+
+/// Outcome of a native GPU UI prompt returned from GUI -> Server -> CLI caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireUiPromptResult {
+    Submitted {
+        /// Selected or typed value(s) (1 item for `Input` or single-select `Pick`).
+        values: Vec<String>,
+        /// Original 0-based indices into `options` (empty for `Input` or custom entries).
+        indices: Vec<usize>,
+    },
+    Cancelled {
+        /// Machine-readable reason (e.g. `"escape"`, `"closed"`, `"client_disconnected"`).
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello {
@@ -926,6 +977,16 @@ pub enum ClientMsg {
     },
     /// Reload server configuration from disk and broadcast `ConfigReloaded` to attached clients.
     ReloadConfig,
+    /// Request an interactive native GPU UI prompt (`input` / `pick`) on an attached GUI client.
+    RequestUiPrompt {
+        session: Option<String>,
+        prompt: WireUiPromptKind,
+    },
+    /// Reply from an attached GUI client resolving a prior `ServerMsg::UiPromptRequest`.
+    RespondUiPrompt {
+        id: UiPromptId,
+        result: WireUiPromptResult,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1012,6 +1073,20 @@ pub enum ServerMsg {
     ConfigReloaded,
     /// Real-time structured event pushed to clients subscribed via `ClientMsg::SubscribeEvents`.
     Event(Box<WireEvent>),
+    /// Native GPU UI prompt dispatched from server -> attached GUI client.
+    UiPromptRequest {
+        id: UiPromptId,
+        prompt: WireUiPromptKind,
+    },
+    /// Cancel an active UI prompt on the GUI (e.g. caller disconnected or timed out).
+    UiPromptCancel {
+        id: UiPromptId,
+    },
+    /// Completed UI prompt response delivered from server -> requesting CLI/control client.
+    UiPromptResponse {
+        id: UiPromptId,
+        result: WireUiPromptResult,
+    },
     Ok,
     Error {
         message: String,
@@ -1104,5 +1179,43 @@ mod tests {
             "pane.exited",
             "pane.created"
         ));
+    }
+
+    #[test]
+    fn roundtrips_ui_prompt_wire_messages() {
+        let req = ClientMsg::RequestUiPrompt {
+            session: Some("main".to_string()),
+            prompt: WireUiPromptKind::Pick {
+                title: "Choose branch".to_string(),
+                placeholder: Some("filter…".to_string()),
+                initial_query: "feat".to_string(),
+                options: vec![WirePickOption {
+                    value: "feat/ui".to_string(),
+                    label: "feat/ui".to_string(),
+                    detail: Some("2m ago".to_string()),
+                }],
+                allow_custom: true,
+                multi: false,
+            },
+        };
+        let mut wire = Vec::new();
+        encode_frame(&req, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(req));
+
+        let resp = ServerMsg::UiPromptResponse {
+            id: UiPromptId(42),
+            result: WireUiPromptResult::Submitted {
+                values: vec!["feat/ui".to_string()],
+                indices: vec![0],
+            },
+        };
+        wire.clear();
+        encode_frame(&resp, &mut wire).unwrap();
+        let mut s2 = wire.as_slice();
+        reader.read_available(&mut s2).unwrap();
+        assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(resp));
     }
 }

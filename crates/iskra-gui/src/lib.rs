@@ -6,6 +6,7 @@ pub mod client;
 pub mod copymode;
 pub mod flash;
 pub mod keys;
+pub mod palette;
 pub mod renderer;
 pub mod selection;
 pub mod sidebar;

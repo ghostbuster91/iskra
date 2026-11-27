@@ -2,7 +2,7 @@
 
 use iskra_proto::{
     LayoutSnapshot, PaneOverview, PanePlacement, SessionInfo, SessionOverview, TabInfo,
-    TabOverview, WireAgentStatus, WireEvent, WireEventKind,
+    TabOverview, WireAgentStatus, WireEvent, WireEventKind, WireUiPromptResult,
 };
 
 pub fn escape_str(s: &str) -> String {
@@ -358,6 +358,39 @@ pub fn event(ev: &WireEvent) -> String {
     format!("{{{base}{extra}}}")
 }
 
+pub fn ui_prompt_result(result: &WireUiPromptResult, is_input: bool) -> String {
+    match result {
+        WireUiPromptResult::Submitted { values, indices } => {
+            if is_input {
+                let value = values.first().map(String::as_str).unwrap_or("");
+                format!(
+                    "{{\"status\":\"submitted\",\"value\":{}}}",
+                    escape_str(value)
+                )
+            } else {
+                let first_val = opt_str(values.first().map(String::as_str));
+                let first_idx = indices
+                    .first()
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                let vals_json: Vec<String> = values.iter().map(|v| escape_str(v)).collect();
+                let idxs_json: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
+                format!(
+                    "{{\"status\":\"submitted\",\"value\":{first_val},\"values\":[{}],\"index\":{first_idx},\"indices\":[{}]}}",
+                    vals_json.join(","),
+                    idxs_json.join(","),
+                )
+            }
+        }
+        WireUiPromptResult::Cancelled { reason } => {
+            format!(
+                "{{\"status\":\"cancelled\",\"reason\":{}}}",
+                escape_str(reason)
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +422,33 @@ mod tests {
         assert_eq!(
             event(&ev),
             "{\"seq\":7,\"timestamp_ms\":1700000000000,\"type\":\"pane.exited\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"floating\":false,\"exit_code\":0,\"signal\":null}"
+        );
+    }
+
+    #[test]
+    fn formats_ui_prompt_results_cleanly() {
+        let inp = WireUiPromptResult::Submitted {
+            values: vec!["feat/ui".to_string()],
+            indices: Vec::new(),
+        };
+        assert_eq!(
+            ui_prompt_result(&inp, true),
+            "{\"status\":\"submitted\",\"value\":\"feat/ui\"}"
+        );
+        let pick = WireUiPromptResult::Submitted {
+            values: vec!["a".to_string(), "b".to_string()],
+            indices: vec![0, 2],
+        };
+        assert_eq!(
+            ui_prompt_result(&pick, false),
+            "{\"status\":\"submitted\",\"value\":\"a\",\"values\":[\"a\",\"b\"],\"index\":0,\"indices\":[0,2]}"
+        );
+        let cancel = WireUiPromptResult::Cancelled {
+            reason: "escape".to_string(),
+        };
+        assert_eq!(
+            ui_prompt_result(&cancel, false),
+            "{\"status\":\"cancelled\",\"reason\":\"escape\"}"
         );
     }
 }
