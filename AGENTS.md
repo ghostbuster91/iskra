@@ -1,0 +1,60 @@
+# AGENTS.md
+
+This file provides guidance to ai agents when working with code in this repository.
+
+## What this is
+
+`iskra` is a native Linux (Wayland-only) GPU terminal emulator with a built-in persistent multiplexer, written in Rust (edition 2024) on top of the `libghostty-vt` C library. Deep-dive docs live in `docs/`: `architecture.md` (crate map, slice history), `performance.md` (optimizations + invariants not to regress), `workflows.md` (agent status, sidebar, `iskra wt`, Neovim), `primitives.md`, and `docs/adr/` (architecture decisions).
+
+## Environment & commands
+
+All native deps (`libghostty-vt`, wayland, xkbcommon, vulkan, fontconfig/freetype/harfbuzz) come from the Nix flake; `.envrc` uses `use flake`. Run cargo inside the dev shell (`nix develop` / direnv) — `iskra-vt/build.rs` finds `libghostty-vt` via `pkg-config` and the GUI needs the dev shell's `LD_LIBRARY_PATH`.
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo test -p iskra-server layout::          # single crate / test-name filter
+cargo clippy --workspace --all-targets -- -D warnings   # CI-equivalent (warnings are errors)
+cargo fmt --all                                         # CI checks rustfmt --edition 2024
+nix flake check                                         # package build + tests, fmt, clippy
+
+cargo run -p iskra-gui                       # GUI (auto-spawns iskra-server)
+cargo run -p iskra-cli -- <verb>             # `iskra` CLI binary
+```
+
+Tests are inline `#[cfg(test)]` modules inside source files; there are no separate `tests/` dirs.
+
+Benchmarks / perf regression gate (headless, no GPU):
+
+```bash
+nix run .#bench -- --save /tmp/baseline.json      # or: cargo run --release -p iskra-bench -- ...
+nix run .#bench -- --check /tmp/baseline.json     # fails on >15% p50 regression (--max-regression)
+nix run .#bench -- --filter text_shape            # run a subset
+nix run .#vtebench / nix run .#notcurses-bench    # external throughput suites
+```
+
+Debug telemetry env vars (zero overhead when unset): `ISKRA_DEBUG_RENDER`, `ISKRA_DEBUG_KEYS`, `ISKRA_DEBUG_MOUSE`, `ISKRA_DEBUG_OSC`. Config: `~/.config/iskra/config.toml`, overridable via `$ISKRA_CONFIG` / `--config`.
+
+## Architecture
+
+Core invariant (ADR-0001): **VT is parsed exactly once, on the server.** There is no VT-in-VT re-serialization like terminal+tmux.
+
+- `iskra-server` — single-threaded `calloop` daemon owning every PTY, every `iskra_vt::Terminal`, and all session/tab/split/popup layout state. No locks, no threads, no Wayland/GPU deps. Terminal queries (DA, XTVERSION, OSC replies) are answered here with no client round-trip. Keep blocking I/O (git, filesystem scans, etc.) off this loop.
+- `iskra-gui` — thin PTY-free Wayland client (SCTK + xkbcommon + wgpu + cosmic-text). Receives dirty-row `WireFrameUpdate`s, `LayoutUpdate`s and events; sends `WireKeyEvent`s (raw key/mods/text — the **server** encodes keys with `KeyEncoder` using the pane's live Kitty keyboard flags). All chrome (tabs, sidebar, popups, palette, hints, flash labels, copy mode) is GPU-rendered by the GUI, not drawn as cells.
+- `iskra-proto` — the shared wire contract: length-prefixed `postcard` `ClientMsg`/`ServerMsg`, `Wire*` types, framing, socket path. **Any wire-format change must bump `PROTOCOL_VERSION`** (`crates/iskra-proto/src/lib.rs`); the socket filename embeds the version so new clients never talk to an old daemon.
+- `iskra-vt` — safe FFI wrapper over `libghostty-vt` (`ffi.rs` raw bindings, `lib.rs` safe API). `Terminal` is `!Send`/`!Sync`. Also custom OSC handling (`osc133.rs`, `osc7501.rs` Program Status Protocol).
+- `iskra-config` — hand-written zero-dependency TOML parser, theme presets + chrome palette derivation, keybinding/leader spec parsing. Don't add a TOML crate.
+- `iskra-cli` — the `iskra` binary: mux verbs, `events --json`, `status`/`wait`/`send`/`capture`, `input`/`pick`, `set-status`, config/theme, and `iskra wt` (git worktree automation lives only here, never in the daemon). Defaults `--session`/`--pane` from injected `ISKRA_SOCKET`/`ISKRA_SESSION`/`ISKRA_PANE`/`ISKRA_TAB`.
+- `iskra-bench` — headless benchmark + JSON regression gate that drives the real server/VT/IPC/shaping code.
+
+Layout model (ADR-0004, `crates/iskra-server/src/layout.rs`): `Session → Tab (sparse stable slots, never renumbered) → SplitNode` binary tree, plus one floating popup layer. `SplitAxis::Horizontal` = left/right, `Vertical` = top/bottom (tmux convention). The server computes all pane rects and resizes PTYs; the GUI never decides geometry.
+
+Event stream (ADR-0005): `WireEvent`s are emitted from the server; when there are no subscribers, emission must stay a single branch with no allocation/clock read. Event-type filter names are validated against one shared table in `iskra-proto`.
+
+Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `FrameAck` backpressure, 4 ms burst pacing, content-addressed row/run shaping caches, RLE/style-span wire compression. Read `docs/performance.md` before touching the hot path (server PTY→VT→snapshot→encode, GUI decode→shape→render) and run the bench gate.
+
+## Conventions
+
+- Significant architectural choices get a new ADR in `docs/adr/` (`NNNN-short-kebab-title.md`: Status & Date, Context, Decision, Consequences) — see `docs/adr/README.md`.
+- Work is organized in "slices"; `docs/architecture.md` records completed slices and the roadmap — update it (and `workflows.md`/`performance.md` as relevant) alongside features.
+- `contrib/` holds user-facing integrations (Claude Code status hook, Neovim `smart-splits`/`claudecode` glue) that depend on CLI behavior — keep them in sync with CLI changes.
