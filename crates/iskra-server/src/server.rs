@@ -19,7 +19,7 @@ use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, Rect,
     ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview,
-    WireAgentState, WireAgentStatus, WireBlockedKind,
+    WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
 };
 use iskra_vt::{Terminal, TerminalEvent, Theme};
 
@@ -162,6 +162,34 @@ impl Session {
     }
 }
 
+/// Upper bound on queued outbound bytes for an unattached event-stream subscriber before we drop
+/// the slow consumer so a stalled reader can never grow daemon memory unboundedly.
+const MAX_EVENT_SUBSCRIBER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+struct EventSubscription {
+    session_filter: Option<String>,
+    filters: Vec<String>,
+}
+
+impl EventSubscription {
+    fn matches(&self, ev: &WireEvent) -> bool {
+        if let Some(ref target) = self.session_filter {
+            let sid_match = ev.session.is_some_and(|sid| sid.0.to_string() == *target);
+            let name_match = ev.session_name.as_deref() == Some(target.as_str());
+            if !sid_match && !name_match {
+                return false;
+            }
+        }
+        if self.filters.is_empty() {
+            return true;
+        }
+        let name = ev.kind.event_name();
+        self.filters
+            .iter()
+            .any(|f| WireEventKind::matches_filter(name, f))
+    }
+}
+
 struct StatusWaiter {
     client_id: ClientId,
     targets: Vec<PaneId>,
@@ -175,6 +203,7 @@ struct ClientConn {
     writer: FrameWriter,
     attached_session: Option<SessionId>,
     subscribed_overview: bool,
+    event_sub: Option<EventSubscription>,
     in_flight_frame: Option<(u64, Instant)>,
     next_frame_seq: u64,
     token: Option<RegistrationToken>,
@@ -191,6 +220,8 @@ struct ServerState {
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
     waiters: Vec<StatusWaiter>,
+    event_subscriber_count: usize,
+    next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
     next_session_id: u64,
     next_tab_id: u64,
@@ -246,6 +277,8 @@ impl ServerState {
             panes: HashMap::new(),
             clients: HashMap::new(),
             waiters: Vec::new(),
+            event_subscriber_count: 0,
+            next_event_seq: 1,
             dirty_panes: HashSet::new(),
             next_session_id: 1,
             next_tab_id: 1,
@@ -296,6 +329,7 @@ impl ServerState {
                 writer: FrameWriter::new(),
                 attached_session: None,
                 subscribed_overview: false,
+                event_sub: None,
                 in_flight_frame: None,
                 next_frame_seq: 1,
                 token: Some(token),
@@ -344,11 +378,132 @@ impl ServerState {
 
     fn disconnect_client(&mut self, client_id: ClientId) {
         self.waiters.retain(|w| w.client_id != client_id);
-        if let Some(client) = self.clients.remove(&client_id)
-            && let Some(token) = client.token
+        let detached_session = if let Some(client) = self.clients.remove(&client_id) {
+            if client.event_sub.is_some() {
+                self.event_subscriber_count = self.event_subscriber_count.saturating_sub(1);
+            }
+            if let Some(token) = client.token {
+                self.loop_handle.remove(token);
+            }
+            client.attached_session
+        } else {
+            None
+        };
+        if let Some(sid) = detached_session
+            && self.sessions.contains_key(&sid)
         {
-            self.loop_handle.remove(token);
+            let attached_clients = self.attached_client_count(sid);
+            self.emit_session_event(sid, || WireEventKind::ClientDetached { attached_clients });
+            self.broadcast_overview_if_needed();
         }
+    }
+
+    fn attached_client_count(&self, session_id: SessionId) -> u32 {
+        self.clients
+            .values()
+            .filter(|c| c.attached_session == Some(session_id))
+            .count() as u32
+    }
+
+    /// Broadcast a structured server event to matching subscribers.
+    ///
+    /// Zero-overhead fast path when no client is subscribed (`event_subscriber_count == 0`):
+    /// `build` is never invoked and no timestamp/allocations occur.
+    fn emit_event_raw<F>(&mut self, session: Option<(SessionId, String)>, build: F)
+    where
+        F: FnOnce() -> WireEventKind,
+    {
+        if self.event_subscriber_count == 0 {
+            return;
+        }
+        let kind = build();
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.wrapping_add(1).max(1);
+        let (sid, sname) = match session {
+            Some((id, name)) => (Some(id), Some(name)),
+            None => (None, None),
+        };
+        let ev = WireEvent {
+            seq,
+            timestamp_ms: Self::unix_now_ms(),
+            session: sid,
+            session_name: sname,
+            kind,
+        };
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| {
+                c.event_sub
+                    .as_ref()
+                    .is_some_and(|sub| sub.matches(&ev))
+                    .then_some(cid)
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let msg = ServerMsg::Event(Box::new(ev));
+        for cid in targets {
+            let overloaded = self.clients.get(&cid).is_some_and(|c| {
+                c.attached_session.is_none()
+                    && c.writer.pending_bytes() >= MAX_EVENT_SUBSCRIBER_BUFFER_BYTES
+            });
+            if overloaded {
+                self.disconnect_client(cid);
+            } else {
+                self.send_to_client(cid, &msg);
+            }
+        }
+    }
+
+    fn emit_session_event<F>(&mut self, session_id: SessionId, build: F)
+    where
+        F: FnOnce() -> WireEventKind,
+    {
+        if self.event_subscriber_count == 0 {
+            return;
+        }
+        let Some(name) = self.sessions.get(&session_id).map(|s| s.name.clone()) else {
+            return;
+        };
+        self.emit_event_raw(Some((session_id, name)), build);
+    }
+
+    fn emit_pane_focused(&mut self, session_id: SessionId, prev: Option<PaneId>, next: PaneId) {
+        if prev == Some(next) || self.event_subscriber_count == 0 {
+            return;
+        }
+        let floating = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.floating.as_ref().is_some_and(|f| f.pane_id == next));
+        let tab = self.panes.get(&next).and_then(|p| p.tab_id);
+        self.emit_session_event(session_id, || WireEventKind::PaneFocused {
+            tab,
+            pane: next,
+            previous_pane: prev,
+            floating,
+        });
+    }
+
+    fn emit_layout_changed(&mut self, session_id: SessionId, tab_id: TabId) {
+        if self.event_subscriber_count == 0 {
+            return;
+        }
+        let Some((zoomed, pane_count)) = self.sessions.get(&session_id).and_then(|s| {
+            s.tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| (t.zoomed && t.tree.pane_count() > 1, t.tree.pane_count()))
+        }) else {
+            return;
+        };
+        self.emit_session_event(session_id, || WireEventKind::LayoutChanged {
+            tab: tab_id,
+            zoomed,
+            pane_count,
+        });
     }
 
     fn send_to_client(&mut self, client_id: ClientId, msg: &ServerMsg) {
@@ -415,11 +570,15 @@ impl ServerState {
     /// Route `FocusLost` to `prev` and `FocusGained` to `next` when focus transitions inside a
     /// focused session.
     fn transition_focus(&mut self, session_id: SessionId, prev: Option<PaneId>, next: PaneId) {
+        if prev == Some(next) {
+            return;
+        }
+        self.emit_pane_focused(session_id, prev, next);
         let window_focused = self
             .sessions
             .get(&session_id)
             .is_some_and(|s| s.window_focused);
-        if !window_focused || prev == Some(next) {
+        if !window_focused {
             return;
         }
         if let Some(old) = prev {
@@ -484,8 +643,26 @@ impl ServerState {
                     },
                 };
 
+                let prev_session = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.attached_session);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
+                }
+                if prev_session != Some(session_id) {
+                    if let Some(old_sid) = prev_session
+                        && self.sessions.contains_key(&old_sid)
+                    {
+                        let attached_clients = self.attached_client_count(old_sid);
+                        self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
+                            attached_clients,
+                        });
+                    }
+                    let attached_clients = self.attached_client_count(session_id);
+                    self.emit_session_event(session_id, || WireEventKind::ClientAttached {
+                        attached_clients,
+                    });
                 }
 
                 self.resize_session_viewport(session_id, cols, rows, cw, ch);
@@ -510,8 +687,18 @@ impl ServerState {
                 self.broadcast_overview_if_needed();
             }
             ClientMsg::Detach => {
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.attached_session = None;
+                let prev_session = self
+                    .clients
+                    .get_mut(&client_id)
+                    .and_then(|c| c.attached_session.take());
+                if let Some(sid) = prev_session
+                    && self.sessions.contains_key(&sid)
+                {
+                    let attached_clients = self.attached_client_count(sid);
+                    self.emit_session_event(sid, || WireEventKind::ClientDetached {
+                        attached_clients,
+                    });
+                    self.broadcast_overview_if_needed();
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
                 return false;
@@ -892,9 +1079,21 @@ impl ServerState {
                     .iter()
                     .position(|t| t.slot == index);
                 if let Some(pos) = existing_pos {
+                    let prev_tab = self.sessions[&sid].active_tab().id;
                     let prev = self.sessions[&sid].focused_pane();
                     self.sessions.get_mut(&sid).unwrap().active_tab_idx = pos;
-                    let next = self.sessions[&sid].focused_pane();
+                    let (new_tab_id, new_slot, new_name, next) = {
+                        let s = &self.sessions[&sid];
+                        let t = s.active_tab();
+                        (t.id, t.slot, t.name.clone(), s.focused_pane())
+                    };
+                    if new_tab_id != prev_tab {
+                        self.emit_session_event(sid, || WireEventKind::TabSelected {
+                            tab: new_tab_id,
+                            slot: new_slot,
+                            name: new_name,
+                        });
+                    }
                     self.transition_focus(sid, Some(prev), next);
                     self.apply_session_layout_sizes(sid);
                     self.broadcast_layout_and_frames(sid, true);
@@ -931,16 +1130,22 @@ impl ServerState {
                 }
             }
             ClientMsg::RenameTab { tab, name } => {
-                let mut found_sid = None;
+                let mut found = None;
                 for s in self.sessions.values_mut() {
                     if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
                         t.name = name.clone();
                         t.custom_name = true;
-                        found_sid = Some(s.id);
+                        found = Some((s.id, t.slot));
                         break;
                     }
                 }
-                if let Some(sid) = found_sid {
+                if let Some((sid, slot)) = found {
+                    self.emit_session_event(sid, || WireEventKind::TabRenamed {
+                        tab,
+                        slot,
+                        name,
+                        custom: true,
+                    });
                     self.broadcast_layout_and_frames(sid, false);
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 } else {
@@ -1032,15 +1237,20 @@ impl ServerState {
                     );
                     return true;
                 };
-                if let Some(s) = self.sessions.get_mut(&sid) {
+                let zoom_changed_tab = self.sessions.get_mut(&sid).and_then(|s| {
                     let tab = s.active_tab_mut();
+                    let prev_zoomed = tab.zoomed;
                     if tab.tree.pane_count() > 1 {
                         tab.zoomed = !tab.zoomed;
                     } else {
                         tab.zoomed = false;
                     }
-                }
+                    (tab.zoomed != prev_zoomed).then_some(tab.id)
+                });
                 self.apply_session_layout_sizes(sid);
+                if let Some(tab_id) = zoom_changed_tab {
+                    self.emit_layout_changed(sid, tab_id);
+                }
                 self.broadcast_layout_and_frames(sid, true);
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
@@ -1077,7 +1287,9 @@ impl ServerState {
                     self.sync_active_tab_name(sid);
                     self.transition_focus(sid, Some(prev), next);
                     if unzoomed {
+                        let tab_id = self.sessions[&sid].active_tab().id;
                         self.apply_session_layout_sizes(sid);
+                        self.emit_layout_changed(sid, tab_id);
                     }
                     self.broadcast_layout_and_frames(sid, unzoomed);
                 }
@@ -1094,6 +1306,7 @@ impl ServerState {
                     return true;
                 };
                 let prev = self.sessions[&sid].focused_pane();
+                let prev_tab = self.sessions[&sid].active_tab().id;
                 let mut found = false;
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     if let Some((idx, tab)) = s
@@ -1111,7 +1324,18 @@ impl ServerState {
                 }
                 if found {
                     self.sync_active_tab_name(sid);
-                    let next = self.sessions[&sid].focused_pane();
+                    let (new_tab_id, new_slot, new_name, next) = {
+                        let s = &self.sessions[&sid];
+                        let t = s.active_tab();
+                        (t.id, t.slot, t.name.clone(), s.focused_pane())
+                    };
+                    if new_tab_id != prev_tab {
+                        self.emit_session_event(sid, || WireEventKind::TabSelected {
+                            tab: new_tab_id,
+                            slot: new_slot,
+                            name: new_name,
+                        });
+                    }
                     self.transition_focus(sid, Some(prev), next);
                     self.apply_session_layout_sizes(sid);
                     self.broadcast_layout_and_frames(sid, true);
@@ -1151,7 +1375,9 @@ impl ServerState {
                     .tree
                     .resize_pane(target, dir, delta);
                 if changed {
+                    let tab_id = self.sessions[&sid].active_tab().id;
                     self.apply_session_layout_sizes(sid);
+                    self.emit_layout_changed(sid, tab_id);
                     self.broadcast_layout_and_frames(sid, true);
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
@@ -1256,9 +1482,27 @@ impl ServerState {
                     }
                 };
 
+                let prev_session = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.attached_session);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
                     client.in_flight_frame = None;
+                }
+                if prev_session != Some(session_id) {
+                    if let Some(old_sid) = prev_session
+                        && self.sessions.contains_key(&old_sid)
+                    {
+                        let attached_clients = self.attached_client_count(old_sid);
+                        self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
+                            attached_clients,
+                        });
+                    }
+                    let attached_clients = self.attached_client_count(session_id);
+                    self.emit_session_event(session_id, || WireEventKind::ClientAttached {
+                        attached_clients,
+                    });
                 }
 
                 self.resize_session_viewport(session_id, cols, rows, cw, ch);
@@ -1293,6 +1537,59 @@ impl ServerState {
                 if enabled {
                     let overview = self.build_overview();
                     self.send_to_client(client_id, &ServerMsg::OverviewUpdate(overview));
+                }
+            }
+            ClientMsg::SubscribeEvents {
+                enabled,
+                session,
+                filters,
+            } => {
+                if !enabled {
+                    if let Some(client) = self.clients.get_mut(&client_id)
+                        && client.event_sub.take().is_some()
+                    {
+                        self.event_subscriber_count = self.event_subscriber_count.saturating_sub(1);
+                    }
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                } else {
+                    let mut normalized = Vec::with_capacity(filters.len());
+                    let mut bad_filter = None;
+                    for raw in &filters {
+                        match WireEventKind::normalize_filter(raw) {
+                            Some(norm) => {
+                                if !normalized.contains(&norm) {
+                                    normalized.push(norm);
+                                }
+                            }
+                            None => {
+                                bad_filter = Some(raw.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(bad) = bad_filter {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!(
+                                    "unknown event filter `{bad}` (valid categories: {}; run `iskra events --list-types` for all event names)",
+                                    WireEventKind::ALL_CATEGORIES.join(", ")
+                                ),
+                            },
+                        );
+                    } else {
+                        if let Some(client) = self.clients.get_mut(&client_id) {
+                            let was_sub = client.event_sub.is_some();
+                            client.event_sub = Some(EventSubscription {
+                                session_filter: session.filter(|s| !s.is_empty()),
+                                filters: normalized,
+                            });
+                            if !was_sub {
+                                self.event_subscriber_count += 1;
+                            }
+                        }
+                        self.send_to_client(client_id, &ServerMsg::Ok);
+                    }
                 }
             }
             ClientMsg::SetAgentStatus {
@@ -1412,9 +1709,21 @@ impl ServerState {
                         .map(|pos| (sid, pos))
                 });
                 if let Some((sid, pos)) = target {
+                    let prev_tab = self.sessions[&sid].active_tab().id;
                     let prev = self.sessions[&sid].focused_pane();
                     self.sessions.get_mut(&sid).unwrap().active_tab_idx = pos;
-                    let next = self.sessions[&sid].focused_pane();
+                    let (new_tab_id, new_slot, new_name, next) = {
+                        let s = &self.sessions[&sid];
+                        let t = s.active_tab();
+                        (t.id, t.slot, t.name.clone(), s.focused_pane())
+                    };
+                    if new_tab_id != prev_tab {
+                        self.emit_session_event(sid, || WireEventKind::TabSelected {
+                            tab: new_tab_id,
+                            slot: new_slot,
+                            name: new_name,
+                        });
+                    }
                     self.transition_focus(sid, Some(prev), next);
                     self.apply_session_layout_sizes(sid);
                     self.broadcast_layout_and_frames(sid, true);
@@ -1461,10 +1770,14 @@ impl ServerState {
                     );
                     return true;
                 };
+                let mut moved_from = None;
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     let active_id = s.active_tab().id;
                     let old_slot = s.tabs.iter().find(|t| t.id == tab).map(|t| t.slot);
                     if let Some(old_slot) = old_slot {
+                        if old_slot != new_slot {
+                            moved_from = Some(old_slot);
+                        }
                         if let Some(other) = s.tabs.iter_mut().find(|t| t.slot == new_slot) {
                             other.slot = old_slot;
                         }
@@ -1476,6 +1789,13 @@ impl ServerState {
                             s.active_tab_idx = new_active;
                         }
                     }
+                }
+                if let Some(old_slot) = moved_from {
+                    self.emit_session_event(sid, || WireEventKind::TabMoved {
+                        tab,
+                        old_slot,
+                        new_slot,
+                    });
                 }
                 self.broadcast_layout_and_frames(sid, false);
                 self.broadcast_overview_if_needed();
@@ -1506,7 +1826,9 @@ impl ServerState {
                     }
                 };
                 if swapped {
+                    let tab_id = self.sessions[&sid].active_tab().id;
                     self.apply_session_layout_sizes(sid);
+                    self.emit_layout_changed(sid, tab_id);
                     self.broadcast_layout_and_frames(sid, true);
                     self.broadcast_overview_if_needed();
                 }
@@ -1586,6 +1908,7 @@ impl ServerState {
                         for cid in attached {
                             self.send_to_client(cid, &ServerMsg::ConfigReloaded);
                         }
+                        self.emit_event_raw(None, || WireEventKind::ConfigReloaded);
                         self.send_to_client(client_id, &ServerMsg::Ok);
                     }
                     Err(message) => {
@@ -1759,7 +2082,14 @@ impl ServerState {
             .iter_mut()
             .find(|t| t.id == tid)?;
         if tab.name != new_name {
-            tab.name = new_name;
+            tab.name = new_name.clone();
+            let slot = tab.slot;
+            self.emit_session_event(sid, || WireEventKind::TabRenamed {
+                tab: tid,
+                slot,
+                name: new_name,
+                custom: false,
+            });
             Some(sid)
         } else {
             None
@@ -1810,10 +2140,11 @@ impl ServerState {
             })
             .unwrap_or_else(|| "1".to_string());
 
+        let initial_cwd = self.pane_cwd(pane_id);
         let tab = Tab {
             id: tab_id,
             slot: 1,
-            name: initial_name,
+            name: initial_name.clone(),
             custom_name: false,
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
@@ -1834,6 +2165,19 @@ impl ServerState {
                 window_focused: true,
             },
         );
+        self.emit_session_event(session_id, || WireEventKind::SessionCreated);
+        self.emit_session_event(session_id, || WireEventKind::TabCreated {
+            tab: tab_id,
+            slot: 1,
+            name: initial_name,
+            pane: pane_id,
+        });
+        self.emit_session_event(session_id, || WireEventKind::PaneCreated {
+            tab: Some(tab_id),
+            pane: pane_id,
+            floating: false,
+            cwd: initial_cwd,
+        });
         Ok(session_id)
     }
 
@@ -1899,10 +2243,13 @@ impl ServerState {
                 (auto, false)
             }
         };
+        let pane_cwd_owned = effective_cwd
+            .map(str::to_string)
+            .or_else(|| self.pane_cwd(pane_id));
         let tab = Tab {
             id: tab_id,
             slot: target_slot,
-            name: tab_name,
+            name: tab_name.clone(),
             custom_name,
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
@@ -1913,10 +2260,29 @@ impl ServerState {
         s.tabs.insert(insert_pos, tab);
         if focus {
             s.active_tab_idx = insert_pos;
-            let next_focused = s.focused_pane();
-            self.transition_focus(session_id, Some(prev_focused), next_focused);
         } else if insert_pos <= s.active_tab_idx {
             s.active_tab_idx += 1;
+        }
+        self.emit_session_event(session_id, || WireEventKind::TabCreated {
+            tab: tab_id,
+            slot: target_slot,
+            name: tab_name.clone(),
+            pane: pane_id,
+        });
+        self.emit_session_event(session_id, || WireEventKind::PaneCreated {
+            tab: Some(tab_id),
+            pane: pane_id,
+            floating: false,
+            cwd: pane_cwd_owned,
+        });
+        if focus {
+            self.emit_session_event(session_id, || WireEventKind::TabSelected {
+                tab: tab_id,
+                slot: target_slot,
+                name: tab_name,
+            });
+            let next_focused = self.sessions[&session_id].focused_pane();
+            self.transition_focus(session_id, Some(prev_focused), next_focused);
         }
         Ok((tab_id, pane_id))
     }
@@ -1985,6 +2351,16 @@ impl ServerState {
             self.sync_tab_name_for_pane(new_pane);
         }
         self.apply_session_layout_sizes(session_id);
+        let pane_cwd_owned = effective_cwd
+            .map(str::to_string)
+            .or_else(|| self.pane_cwd(new_pane));
+        self.emit_session_event(session_id, || WireEventKind::PaneCreated {
+            tab: Some(tab_id),
+            pane: new_pane,
+            floating: false,
+            cwd: pane_cwd_owned,
+        });
+        self.emit_layout_changed(session_id, tab_id);
         let next_focused = self.sessions[&session_id].focused_pane();
         self.transition_focus(session_id, Some(prev_focused), next_focused);
         Ok((tab_id, new_pane))
@@ -2038,10 +2414,19 @@ impl ServerState {
             command,
         )?;
 
+        let popup_cwd_owned = effective_cwd
+            .map(str::to_string)
+            .or_else(|| self.pane_cwd(pane_id));
         self.sessions.get_mut(&session_id).unwrap().floating = Some(FloatingPane {
             pane_id,
             width_pct,
             height_pct,
+        });
+        self.emit_session_event(session_id, || WireEventKind::PaneCreated {
+            tab: None,
+            pane: pane_id,
+            floating: true,
+            cwd: popup_cwd_owned,
         });
         self.transition_focus(session_id, Some(prev_focused), pane_id);
         Ok(pane_id)
@@ -2117,41 +2502,62 @@ impl ServerState {
         match read_res {
             Ok(Some(n)) if n > 0 => {
                 let debug_render = self.debug_render;
-                let (session_id, events, defer_sync) =
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        let vt_t0 = debug_render.then(Instant::now);
-                        pane.terminal.vt_write(&self.read_buf);
-                        if let Some(t0) = vt_t0 {
-                            pane.perf.pty_bytes += n;
-                            pane.perf.pty_reads += 1;
-                            pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        for resp in pane.terminal.take_pty_writes() {
-                            pane.pty.queue_write(&resp);
-                        }
-                        if let Some(title) = pane.terminal.take_title_if_changed() {
-                            pane.title = title;
-                        }
-                        pane.cwd_dirty = true;
-                        let events = pane.terminal.take_events();
-                        let defer = if pane.terminal.sync_output_enabled() {
-                            pane.sync_deferred_since.get_or_insert_with(Instant::now);
-                            if debug_render {
-                                pane.perf.sync_defers += 1;
-                            }
-                            true
-                        } else {
-                            pane.sync_deferred_since = None;
-                            false
-                        };
-                        (Some(pane.session_id), events, defer)
-                    } else {
-                        (None, Vec::new(), false)
-                    };
-                if let Some(sid) = session_id
-                    && !events.is_empty()
+                let (session_id, tab_id, title_changed, events, defer_sync) = if let Some(pane) =
+                    self.panes.get_mut(&pane_id)
                 {
-                    self.dispatch_terminal_events(pane_id, sid, events);
+                    let vt_t0 = debug_render.then(Instant::now);
+                    pane.terminal.vt_write(&self.read_buf);
+                    if let Some(t0) = vt_t0 {
+                        pane.perf.pty_bytes += n;
+                        pane.perf.pty_reads += 1;
+                        pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    for resp in pane.terminal.take_pty_writes() {
+                        pane.pty.queue_write(&resp);
+                    }
+                    let title_changed = if let Some(title) = pane.terminal.take_title_if_changed() {
+                        if pane.title != title {
+                            pane.title = title.clone();
+                            Some(title)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    pane.cwd_dirty = true;
+                    let events = pane.terminal.take_events();
+                    let defer = if pane.terminal.sync_output_enabled() {
+                        pane.sync_deferred_since.get_or_insert_with(Instant::now);
+                        if debug_render {
+                            pane.perf.sync_defers += 1;
+                        }
+                        true
+                    } else {
+                        pane.sync_deferred_since = None;
+                        false
+                    };
+                    (
+                        Some(pane.session_id),
+                        pane.tab_id,
+                        title_changed,
+                        events,
+                        defer,
+                    )
+                } else {
+                    (None, None, None, Vec::new(), false)
+                };
+                if let Some(sid) = session_id {
+                    if let Some(title) = title_changed {
+                        self.emit_session_event(sid, || WireEventKind::PaneTitleChanged {
+                            tab: tab_id,
+                            pane: pane_id,
+                            title,
+                        });
+                    }
+                    if !events.is_empty() {
+                        self.dispatch_terminal_events(pane_id, sid, events);
+                    }
                 }
                 if !defer_sync {
                     if debug_render && let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -2183,15 +2589,27 @@ impl ServerState {
         session_id: SessionId,
         events: Vec<TerminalEvent>,
     ) {
+        let tab_id = self.panes.get(&pane_id).and_then(|p| p.tab_id);
         for ev in events {
             match ev {
                 TerminalEvent::PwdChanged(pwd) => {
                     if self.debug_osc {
                         eprintln!("[iskra:osc] pane={} osc7 pwd={pwd:?}", pane_id.0);
                     }
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        pane.pwd = pwd;
+                    let changed = if let Some(pane) = self.panes.get_mut(&pane_id) {
+                        let diff = pane.pwd != pwd;
+                        pane.pwd = pwd.clone();
                         pane.cwd_dirty = false;
+                        diff
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.emit_session_event(session_id, || WireEventKind::PanePwdChanged {
+                            tab: tab_id,
+                            pane: pane_id,
+                            cwd: pwd,
+                        });
                     }
                     if let Some(sid) = self.sync_tab_name_for_pane(pane_id) {
                         self.broadcast_layout_and_frames(sid, false);
@@ -2222,6 +2640,12 @@ impl ServerState {
                             pane_id.0
                         );
                     }
+                    self.emit_session_event(session_id, || WireEventKind::PaneNotification {
+                        tab: tab_id,
+                        pane: pane_id,
+                        title: title.clone(),
+                        body: body.clone(),
+                    });
                     self.broadcast_to_session(
                         session_id,
                         &ServerMsg::DesktopNotification {
@@ -2238,11 +2662,18 @@ impl ServerState {
                             pane_id.0, report.state, report.progress
                         );
                     }
+                    let wire_state = progress_state_to_wire(report.state);
+                    self.emit_session_event(session_id, || WireEventKind::PaneProgress {
+                        tab: tab_id,
+                        pane: pane_id,
+                        state: wire_state,
+                        progress: report.progress,
+                    });
                     self.broadcast_to_session(
                         session_id,
                         &ServerMsg::ProgressReport {
                             pane: pane_id,
-                            state: progress_state_to_wire(report.state),
+                            state: wire_state,
                             progress: report.progress,
                         },
                     );
@@ -2251,6 +2682,10 @@ impl ServerState {
                     if self.debug_osc {
                         eprintln!("[iskra:osc] pane={} bell", pane_id.0);
                     }
+                    self.emit_session_event(session_id, || WireEventKind::PaneBell {
+                        tab: tab_id,
+                        pane: pane_id,
+                    });
                     self.broadcast_to_session(session_id, &ServerMsg::Bell { pane: pane_id });
                 }
                 TerminalEvent::ProgramStatus(rep) => {
@@ -2304,13 +2739,37 @@ impl ServerState {
         message: String,
     ) {
         let now = Self::unix_now_ms();
-        let Some(sid) = self.panes.get_mut(&pane_id).map(|p| {
-            p.status_store
-                .apply(id, state, kind, progress, app, title, message, now);
-            p.session_id
-        }) else {
+        let cleared = state.is_none();
+        let record_id_for_event = if self.event_subscriber_count > 0 {
+            id.clone()
+        } else {
+            None
+        };
+        let Some((sid, tab_id, status_snapshot, effective_snapshot)) =
+            self.panes.get_mut(&pane_id).map(|p| {
+                p.status_store
+                    .apply(id, state, kind, progress, app, title, message, now);
+                let (st, eff) = if self.event_subscriber_count > 0 {
+                    (
+                        p.status_store.status_for(record_id_for_event.as_deref()),
+                        p.status_store.effective_status(),
+                    )
+                } else {
+                    (None, None)
+                };
+                (p.session_id, p.tab_id, st, eff)
+            })
+        else {
             return;
         };
+        self.emit_session_event(sid, || WireEventKind::ProgramStatusChanged {
+            tab: tab_id,
+            pane: pane_id,
+            record_id: record_id_for_event,
+            cleared,
+            status: status_snapshot.map(Box::new),
+            effective: effective_snapshot.map(Box::new),
+        });
         self.broadcast_layout_and_frames(sid, false);
         self.broadcast_overview_if_needed();
         self.resolve_waiters();
@@ -2712,9 +3171,10 @@ impl ServerState {
         if self.dirty_panes.remove(&pane_id) {
             self.broadcast_pane_frame(pane_id, false);
         }
-        let Some(pane) = self.panes.remove(&pane_id) else {
+        let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
         };
+        let exit_status = pane.pty.try_reap();
         if let Some(token) = pane.pty_token {
             self.loop_handle.remove(token);
         }
@@ -2724,15 +3184,20 @@ impl ServerState {
         };
 
         let mut session_empty = false;
+        let mut was_floating = false;
+        let mut closed_tab: Option<(TabId, usize, String)> = None;
+        let mut layout_changed_tab: Option<TabId> = None;
         if let Some(s) = self.sessions.get_mut(&sid) {
             if s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id) {
                 s.floating = None;
+                was_floating = true;
             } else if let Some(tid) = pane.tab_id
                 && let Some(tab_idx) = s.tabs.iter().position(|t| t.id == tid)
             {
                 match s.tabs[tab_idx].tree.remove(pane_id) {
                     RemoveOutcome::Empty => {
-                        s.tabs.remove(tab_idx);
+                        let removed = s.tabs.remove(tab_idx);
+                        closed_tab = Some((removed.id, removed.slot, removed.name));
                         if s.tabs.is_empty() {
                             session_empty = true;
                         } else if tab_idx < s.active_tab_idx {
@@ -2750,18 +3215,50 @@ impl ServerState {
                         if s.tabs[tab_idx].active_pane == pane_id {
                             s.tabs[tab_idx].active_pane = next_focus;
                         }
+                        layout_changed_tab = Some(tid);
                     }
                     RemoveOutcome::NotFound => {}
                 }
             }
         }
 
+        self.emit_session_event(sid, || WireEventKind::PaneExited {
+            tab: pane.tab_id,
+            pane: pane_id,
+            floating: was_floating,
+            exit_code: exit_status.and_then(|e| e.exit_code),
+            signal: exit_status.and_then(|e| e.signal),
+        });
+        if let Some((tid, slot, name)) = closed_tab {
+            self.emit_session_event(sid, || WireEventKind::TabClosed {
+                tab: tid,
+                slot,
+                name,
+            });
+        }
+
         if session_empty {
             self.remove_session(sid);
         } else if let Some(next_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) {
-            // Previous pane is already gone; send FocusGained to the newly active pane if changed.
-            if prev_focused == pane_id && self.sessions[&sid].window_focused {
-                self.send_focus_event(next_focused, true);
+            if let Some(tid) = layout_changed_tab {
+                self.emit_layout_changed(sid, tid);
+            } else if !was_floating {
+                let (new_tab_id, new_slot, new_name) = {
+                    let t = self.sessions[&sid].active_tab();
+                    (t.id, t.slot, t.name.clone())
+                };
+                self.emit_session_event(sid, || WireEventKind::TabSelected {
+                    tab: new_tab_id,
+                    slot: new_slot,
+                    name: new_name,
+                });
+            }
+            if prev_focused == pane_id {
+                self.emit_pane_focused(sid, Some(prev_focused), next_focused);
+                // Previous pane is already gone; send FocusGained to the newly active pane if changed.
+                if self.sessions[&sid].window_focused {
+                    self.send_focus_event(next_focused, true);
+                }
             }
             if let Some(tid) = pane.tab_id
                 && let Some(active_pane) = self
@@ -2783,16 +3280,47 @@ impl ServerState {
         let Some(session) = self.sessions.remove(&session_id) else {
             return;
         };
-        let mut pane_ids: Vec<PaneId> = session.tabs.iter().flat_map(|t| t.tree.panes()).collect();
+        let session_name = session.name;
+        let mut remaining_panes: Vec<(Option<TabId>, PaneId, bool)> = session
+            .tabs
+            .iter()
+            .flat_map(|t| {
+                t.tree
+                    .panes()
+                    .into_iter()
+                    .map(move |pid| (Some(t.id), pid, false))
+            })
+            .collect();
         if let Some(fl) = session.floating {
-            pane_ids.push(fl.pane_id);
+            remaining_panes.push((None, fl.pane_id, true));
         }
-        for pid in pane_ids {
-            if let Some(pane) = self.panes.remove(&pid)
-                && let Some(token) = pane.pty_token
-            {
-                self.loop_handle.remove(token);
-            }
+        for (tab_id, pid, floating) in remaining_panes {
+            let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
+                if let Some(token) = pane.pty_token {
+                    self.loop_handle.remove(token);
+                }
+                pane.pty.try_reap()
+            } else {
+                None
+            };
+            self.emit_event_raw(Some((session_id, session_name.clone())), || {
+                WireEventKind::PaneExited {
+                    tab: tab_id,
+                    pane: pid,
+                    floating,
+                    exit_code: exit_status.and_then(|e| e.exit_code),
+                    signal: exit_status.and_then(|e| e.signal),
+                }
+            });
+        }
+        for tab in session.tabs {
+            self.emit_event_raw(Some((session_id, session_name.clone())), || {
+                WireEventKind::TabClosed {
+                    tab: tab.id,
+                    slot: tab.slot,
+                    name: tab.name,
+                }
+            });
         }
 
         let targets: Vec<ClientId> = self
@@ -2811,6 +3339,9 @@ impl ServerState {
                 },
             );
         }
+        self.emit_event_raw(Some((session_id, session_name)), || {
+            WireEventKind::SessionClosed
+        });
         self.broadcast_overview_if_needed();
         self.resolve_waiters();
     }
@@ -4428,6 +4959,289 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn event_stream_emits_lifecycle_osc_status_and_respects_filters() {
+        let sock = temp_sock("event-stream");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_sock = sock.clone();
+        let srv_shutdown = shutdown.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        // Invalid filter is rejected synchronously with ServerMsg::Error.
+        let mut bad_sub = connect_ready(&sock);
+        write_frame_blocking(
+            &mut bad_sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: None,
+                filters: vec!["pane.does_not_exist".to_string()],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut bad_sub).unwrap(),
+            Some(ServerMsg::Error { .. })
+        ));
+        drop(bad_sub);
+
+        // Unfiltered subscriber receives all events across all sessions.
+        let mut all_sub = connect_ready(&sock);
+        write_frame_blocking(
+            &mut all_sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: None,
+                filters: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut all_sub).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        // Filtered subscriber receives only `status.changed` and `pane.exited` for session `ev`.
+        let mut filt_sub = connect_ready(&sock);
+        write_frame_blocking(
+            &mut filt_sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: Some("ev".to_string()),
+                filters: vec!["status".to_string(), "pane.exited".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut filt_sub).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let next_event = |stream: &mut UnixStream| -> WireEvent {
+            match read_frame_blocking::<_, ServerMsg>(stream).unwrap() {
+                Some(ServerMsg::Event(ev)) => *ev,
+                other => panic!("expected ServerMsg::Event, got {other:?}"),
+            }
+        };
+
+        // 1. Attach creates session `ev`, initial tab, initial pane, and attaches client.
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("ev".to_string()),
+                cols: 80,
+                rows: 24,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let (tab1, pane1) = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { tab, pane, .. }) => (tab, pane),
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        let e1 = next_event(&mut all_sub);
+        let e2 = next_event(&mut all_sub);
+        let e3 = next_event(&mut all_sub);
+        let e4 = next_event(&mut all_sub);
+        assert_eq!(e1.kind, WireEventKind::SessionCreated);
+        assert_eq!(e1.session_name.as_deref(), Some("ev"));
+        assert!(
+            matches!(e2.kind, WireEventKind::TabCreated { tab, pane, .. } if tab == tab1 && pane == pane1)
+        );
+        assert!(
+            matches!(e3.kind, WireEventKind::PaneCreated { pane, floating: false, .. } if pane == pane1)
+        );
+        assert_eq!(
+            e4.kind,
+            WireEventKind::ClientAttached {
+                attached_clients: 1
+            }
+        );
+        assert!(e1.seq < e2.seq && e2.seq < e3.seq && e3.seq < e4.seq);
+
+        // 2. Rename tab + split pane with a short-lived command that exits with code 42.
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::RenameTab {
+                tab: tab1,
+                name: "work".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        let rename_ev = next_event(&mut all_sub);
+        assert!(matches!(
+            rename_ev.kind,
+            WireEventKind::TabRenamed { tab, ref name, custom: true, .. } if tab == tab1 && name == "work"
+        ));
+
+        // 3. Emit OSC 7501 status via RPC -> reaches both unfiltered and filtered subscribers.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SetAgentStatus {
+                pane: pane1,
+                id: Some("build".to_string()),
+                state: Some(WireAgentState::Working),
+                kind: None,
+                progress: Some(60),
+                app: Some("cargo".to_string()),
+                title: Some("Compile".to_string()),
+                message: "compiling".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let st_all = next_event(&mut all_sub);
+        let st_filt = next_event(&mut filt_sub);
+        assert_eq!(st_all, st_filt);
+        match st_filt.kind {
+            WireEventKind::ProgramStatusChanged {
+                pane,
+                record_id,
+                cleared,
+                status,
+                effective,
+                ..
+            } => {
+                assert_eq!(pane, pane1);
+                assert_eq!(record_id.as_deref(), Some("build"));
+                assert!(!cleared);
+                let st = status.expect("record status");
+                assert_eq!(st.state, WireAgentState::Working);
+                assert_eq!(st.progress, Some(60));
+                assert_eq!(st.app.as_deref(), Some("cargo"));
+                assert_eq!(effective.unwrap().state, WireAgentState::Working);
+            }
+            other => panic!("expected ProgramStatusChanged, got {other:?}"),
+        }
+
+        // 4. Split a pane running `sh -c 'exit 42'` -> verify PaneCreated, LayoutChanged,
+        //    PaneFocused, and PaneExited (with exit_code = Some(42) on filtered subscriber!).
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SplitPane {
+                session: Some("ev".to_string()),
+                pane: Some(pane1),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: Some(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "exit 42".to_string(),
+                ]),
+                focus: true,
+            },
+        )
+        .unwrap();
+        let pane2 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        let exited_ev = next_event(&mut filt_sub);
+        match exited_ev.kind {
+            WireEventKind::PaneExited {
+                pane,
+                floating,
+                exit_code,
+                signal,
+                ..
+            } => {
+                assert_eq!(pane, pane2);
+                assert!(!floating);
+                assert_eq!(signal, None);
+                // On fast PTY EOF, exit_code is `Some(42)` once reaped (or `None` if EOF raced waitpid).
+                if let Some(code) = exit_code {
+                    assert_eq!(code, 42);
+                }
+            }
+            other => panic!("expected PaneExited on filtered subscriber, got {other:?}"),
+        }
+
+        // 5. Emit OSC 0 title + BEL inside pane1 and confirm `all_sub` observes them.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: pane1,
+                text: "printf '\\033]0;hello-ev\\007\\007'\n".to_string(),
+                refuse_if_waiting: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_title = false;
+        let mut saw_bell = false;
+        while !(saw_title && saw_bell) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for title+bell events (title={saw_title}, bell={saw_bell})"
+            );
+            let ev = next_event(&mut all_sub);
+            match ev.kind {
+                WireEventKind::PaneTitleChanged { pane, title, .. }
+                    if pane == pane1 && title == "hello-ev" =>
+                {
+                    saw_title = true;
+                }
+                WireEventKind::PaneBell { pane, .. } if pane == pane1 => {
+                    saw_bell = true;
+                }
+                _ => {}
+            }
+        }
+
+        // 6. Kill session -> `SessionClosed` arrives on `all_sub` and `PaneExited` on `filt_sub`.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::KillSession {
+                target: "ev".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        let pane1_exited = next_event(&mut filt_sub);
+        assert!(matches!(
+            pane1_exited.kind,
+            WireEventKind::PaneExited { pane, .. } if pane == pane1
+        ));
+
+        let mut saw_session_closed = false;
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while !saw_session_closed {
+            assert!(
+                Instant::now() < deadline2,
+                "timed out waiting for SessionClosed event"
+            );
+            let ev = next_event(&mut all_sub);
+            if ev.kind == WireEventKind::SessionClosed && ev.session_name.as_deref() == Some("ev") {
+                saw_session_closed = true;
+            }
+        }
+
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }

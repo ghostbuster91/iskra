@@ -4,10 +4,11 @@
 mod json;
 mod wt;
 
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iskra_config::{
     BUILTIN_THEME_NAMES, Config, LayoutSpec, ThemePalette, default_config_path,
@@ -16,7 +17,7 @@ use iskra_config::{
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
-    WireAgentState, WireBlockedKind, WireTheme, default_socket_path,
+    WireAgentState, WireBlockedKind, WireEvent, WireEventKind, WireTheme, default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -361,6 +362,7 @@ fn usage() {
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
+           iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename active tab\n  \
@@ -385,6 +387,152 @@ fn usage() {
            iskra kill-session <name|id>             Terminate a session\n  \
            iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground"
     );
+}
+
+fn format_event_human(ev: &WireEvent) -> String {
+    let sess = ev.session_name.as_deref().unwrap_or("-");
+    let detail = match &ev.kind {
+        WireEventKind::SessionCreated
+        | WireEventKind::SessionClosed
+        | WireEventKind::ConfigReloaded => String::new(),
+        WireEventKind::ClientAttached { attached_clients }
+        | WireEventKind::ClientDetached { attached_clients } => {
+            format!("clients={attached_clients}")
+        }
+        WireEventKind::TabCreated {
+            tab,
+            slot,
+            name,
+            pane,
+        } => format!("tab={} slot={slot} pane={} name=\"{name}\"", tab.0, pane.0),
+        WireEventKind::TabClosed { tab, slot, name }
+        | WireEventKind::TabSelected { tab, slot, name } => {
+            format!("tab={} slot={slot} name=\"{name}\"", tab.0)
+        }
+        WireEventKind::TabRenamed {
+            tab,
+            slot,
+            name,
+            custom,
+        } => format!("tab={} slot={slot} custom={custom} name=\"{name}\"", tab.0),
+        WireEventKind::TabMoved {
+            tab,
+            old_slot,
+            new_slot,
+        } => format!("tab={} {old_slot}->{new_slot}", tab.0),
+        WireEventKind::PaneCreated {
+            tab,
+            pane,
+            floating,
+            cwd,
+        } => {
+            let tab_s = tab.map(|t| format!(" tab={}", t.0)).unwrap_or_default();
+            let fl_s = if *floating { " floating" } else { "" };
+            let cwd_s = cwd
+                .as_deref()
+                .map(|c| format!(" cwd=\"{c}\""))
+                .unwrap_or_default();
+            format!("pane={}{tab_s}{fl_s}{cwd_s}", pane.0)
+        }
+        WireEventKind::PaneExited {
+            tab,
+            pane,
+            floating,
+            exit_code,
+            signal,
+        } => {
+            let tab_s = tab.map(|t| format!(" tab={}", t.0)).unwrap_or_default();
+            let fl_s = if *floating { " floating" } else { "" };
+            let code_s = exit_code
+                .map(|c| format!(" exit={c}"))
+                .or_else(|| signal.map(|s| format!(" signal={s}")))
+                .unwrap_or_default();
+            format!("pane={}{tab_s}{fl_s}{code_s}", pane.0)
+        }
+        WireEventKind::PaneFocused {
+            tab,
+            pane,
+            previous_pane,
+            floating,
+        } => {
+            let tab_s = tab.map(|t| format!(" tab={}", t.0)).unwrap_or_default();
+            let prev_s = previous_pane
+                .map(|p| format!(" prev={}", p.0))
+                .unwrap_or_default();
+            let fl_s = if *floating { " floating" } else { "" };
+            format!("pane={}{tab_s}{prev_s}{fl_s}", pane.0)
+        }
+        WireEventKind::LayoutChanged {
+            tab,
+            zoomed,
+            pane_count,
+        } => format!("tab={} panes={pane_count} zoomed={zoomed}", tab.0),
+        WireEventKind::PaneTitleChanged { pane, title, .. } => {
+            format!("pane={} title=\"{title}\"", pane.0)
+        }
+        WireEventKind::PanePwdChanged { pane, cwd, .. } => {
+            format!("pane={} cwd=\"{}\"", pane.0, cwd.as_deref().unwrap_or(""))
+        }
+        WireEventKind::PaneBell { pane, .. } => format!("pane={}", pane.0),
+        WireEventKind::PaneNotification {
+            pane, title, body, ..
+        } => format!("pane={} title=\"{title}\" body=\"{body}\"", pane.0),
+        WireEventKind::PaneProgress {
+            pane,
+            state,
+            progress,
+            ..
+        } => match progress {
+            Some(p) => format!("pane={} state={} progress={p}%", pane.0, state.as_str()),
+            None => format!("pane={} state={}", pane.0, state.as_str()),
+        },
+        WireEventKind::ProgramStatusChanged {
+            pane,
+            record_id,
+            cleared,
+            status,
+            effective,
+            ..
+        } => {
+            let id_s = record_id
+                .as_deref()
+                .map(|id| format!(" id={id}"))
+                .unwrap_or_default();
+            if *cleared {
+                let eff_s = effective
+                    .as_ref()
+                    .map(|e| e.state.as_str())
+                    .unwrap_or("idle");
+                format!("pane={}{id_s} cleared effective={eff_s}", pane.0)
+            } else if let Some(st) = status {
+                let kind_s = st
+                    .kind
+                    .map(|k| format!(" kind={}", k.as_str()))
+                    .unwrap_or_default();
+                let pct_s = st
+                    .progress
+                    .map(|p| format!(" progress={p}%"))
+                    .unwrap_or_default();
+                let msg_s = if st.message.is_empty() {
+                    String::new()
+                } else {
+                    format!(" msg=\"{}\"", st.message)
+                };
+                format!(
+                    "pane={}{id_s} state={}{kind_s}{pct_s}{msg_s}",
+                    pane.0,
+                    st.state.as_str()
+                )
+            } else {
+                format!("pane={}{id_s}", pane.0)
+            }
+        }
+    };
+    if detail.is_empty() {
+        format!("{}\t{:<20}\t{sess}", ev.seq, ev.kind.event_name())
+    } else {
+        format!("{}\t{:<20}\t{sess}\t{detail}", ev.seq, ev.kind.event_name())
+    }
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -830,6 +978,148 @@ fn main() {
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
                 Err((code, msg)) => fail_code(code, msg),
+            }
+        }
+        Some("events") => {
+            let mut as_json = false;
+            let mut session: Option<String> = None;
+            let mut filters: Vec<String> = Vec::new();
+            let mut count: Option<usize> = None;
+            let mut timeout_secs: Option<u64> = None;
+            let mut list_types = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => as_json = true,
+                    "--list-types" => list_types = true,
+                    "--session" | "-s" => {
+                        i += 1;
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --session")),
+                        );
+                    }
+                    "--filter" | "-f" => {
+                        i += 1;
+                        let spec = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --filter"));
+                        for tok in spec.split(',') {
+                            let trimmed = tok.trim();
+                            if !trimmed.is_empty() {
+                                if WireEventKind::normalize_filter(trimmed).is_none() {
+                                    fail(format!(
+                                        "unknown event filter `{trimmed}` (run `iskra events --list-types` to see valid types)"
+                                    ));
+                                }
+                                filters.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    "--count" | "-n" => {
+                        i += 1;
+                        count = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or_else(|| fail("invalid integer for --count")),
+                        );
+                    }
+                    "--timeout" | "-t" => {
+                        i += 1;
+                        timeout_secs = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or_else(|| fail("invalid integer for --timeout")),
+                        );
+                    }
+                    other => fail(format!("unknown flag `{other}` for `iskra events`")),
+                }
+                i += 1;
+            }
+            if list_types {
+                if as_json {
+                    let names: Vec<String> = WireEventKind::ALL_NAMES
+                        .iter()
+                        .map(|n| json::escape_str(n))
+                        .collect();
+                    let cats: Vec<String> = WireEventKind::ALL_CATEGORIES
+                        .iter()
+                        .map(|c| json::escape_str(c))
+                        .collect();
+                    println!(
+                        "{{\"events\":[{}],\"categories\":[{}]}}",
+                        names.join(","),
+                        cats.join(",")
+                    );
+                } else {
+                    for name in WireEventKind::ALL_NAMES {
+                        println!("{name}");
+                    }
+                }
+                return;
+            }
+            let mut stream = connect_handshake(&socket).unwrap_or_else(|e| fail(e));
+            write_frame_blocking(
+                &mut stream,
+                &ClientMsg::SubscribeEvents {
+                    enabled: true,
+                    session,
+                    filters,
+                },
+            )
+            .unwrap_or_else(|e| fail(e));
+            match read_frame_blocking::<_, ServerMsg>(&mut stream).unwrap_or_else(|e| fail(e)) {
+                Some(ServerMsg::Ok) => {}
+                Some(ServerMsg::Error { message }) => fail(message),
+                other => fail(format!("unexpected subscribe reply: {other:?}")),
+            }
+            if count == Some(0) {
+                return;
+            }
+            let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let mut received = 0usize;
+            loop {
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        fail_code(124, "timeout");
+                    }
+                    let _ = stream.set_read_timeout(Some(dl.duration_since(now)));
+                }
+                match read_frame_blocking::<_, ServerMsg>(&mut stream) {
+                    Ok(Some(ServerMsg::Event(ev))) => {
+                        let line = if as_json {
+                            json::event(&ev)
+                        } else {
+                            format_event_human(&ev)
+                        };
+                        if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+                            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            fail(e);
+                        }
+                        received += 1;
+                        if count.is_some_and(|limit| received >= limit) {
+                            break;
+                        }
+                    }
+                    Ok(Some(ServerMsg::Error { message })) => fail(message),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        fail_code(124, "timeout");
+                    }
+                    Err(e) => fail(e),
+                }
             }
         }
         Some("new-tab") => {

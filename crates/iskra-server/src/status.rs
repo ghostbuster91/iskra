@@ -109,6 +109,12 @@ impl ProgramStatusStore {
         }
     }
 
+    /// Return the materialized record for `id` (`None` for the root record), if present.
+    pub fn status_for(&self, id: Option<&str>) -> Option<WireAgentStatus> {
+        let key = id.unwrap_or("");
+        self.records.get(key).map(|rec| self.materialize(key, rec))
+    }
+
     /// Return all active records in deterministic key order with inherited `app` resolved.
     pub fn all_statuses(&self) -> Vec<WireAgentStatus> {
         self.records

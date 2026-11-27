@@ -77,6 +77,33 @@ Targets accept numeric pane IDs (`42` or `%42`), `tab_name`, or `session:tab_nam
 
 ---
 
+## 3.5. General Real-Time Event Stream (`iskra events`)
+
+`iskra events` exposes the reactive half of `iskra`'s control plane ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md), [docs/primitives.md](primitives.md)), streaming discrete server lifecycle and terminal transitions as human-readable lines or newline-delimited JSON (`--json`) with zero polling:
+
+```bash
+# List all supported event type names
+iskra events --list-types
+
+# Stream every event across all sessions as NDJSON
+iskra events --json
+
+# Filter by session and event categories / exact names
+iskra events --json --session main --filter status,pane.exited,pane.pwd_changed
+
+# Wait for the next pane exit with a 60s timeout (exits 0 on match, 124 on timeout)
+iskra events --json --filter pane.exited --count 1 --timeout 60
+
+# Example: trigger a desktop alert or status-bar refresh whenever an agent blocks
+iskra events --json --filter status.changed | while IFS= read -r ev; do
+  printf '%s\n' "$ev" | jq -r 'select(.effective.state == "waiting") | "\(.session_name): \(.effective.message)"'
+done
+```
+
+Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`), `layout` (`layout.changed`), `status` (`status.changed`), and `config` (`config.reloaded`).
+
+---
+
 ## 4. Declarative Layouts & Lightweight Native Git Worktrees (`iskra wt`)
 
 Define reusable multi-pane layouts and worktree defaults in `~/.config/iskra/config.toml` or a project-local `.iskra.toml`:

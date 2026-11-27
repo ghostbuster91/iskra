@@ -10,6 +10,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0002](0002-rust-and-libghostty-vt-c-abi.md) | Rust Workspace Linking `libghostty-vt` via `pkg-config` | Accepted |
 | [0003](0003-wayland-sctk-wgpu-cosmic-text.md) | Native Wayland GUI Stack: SCTK, `wgpu`, `cosmic-text`, and Minimal GPU Chrome | Accepted |
 | [0004](0004-mux-domain-and-layout-model.md) | Multiplexer Domain Model, Split Tree, Focus Routing, and Floating Layer | Accepted |
+| [0005](0005-event-stream-and-foundational-primitives.md) | General Event Stream & Foundational Primitives Boundary | Accepted |
 
 ## Adding an ADR
 

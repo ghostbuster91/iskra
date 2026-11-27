@@ -16,10 +16,17 @@ pub struct PtySpawnConfig<'a> {
     pub extra_env: &'a [(&'a str, String)],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtyExitStatus {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
 pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
     pending_write: Vec<u8>,
+    exit_status: Option<PtyExitStatus>,
 }
 
 impl Pty {
@@ -142,6 +149,7 @@ impl Pty {
             master,
             child_pid: pid,
             pending_write: Vec::new(),
+            exit_status: None,
         })
     }
 
@@ -230,10 +238,38 @@ impl Pty {
         Ok(())
     }
 
-    pub fn child_exited(&self) -> bool {
+    pub fn try_reap(&mut self) -> Option<PtyExitStatus> {
+        if let Some(st) = self.exit_status {
+            return Some(st);
+        }
         let mut status: libc::c_int = 0;
         let res = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
-        res == self.child_pid
+        if res == self.child_pid {
+            let parsed = if libc::WIFEXITED(status) {
+                PtyExitStatus {
+                    exit_code: Some(libc::WEXITSTATUS(status)),
+                    signal: None,
+                }
+            } else if libc::WIFSIGNALED(status) {
+                PtyExitStatus {
+                    exit_code: None,
+                    signal: Some(libc::WTERMSIG(status)),
+                }
+            } else {
+                PtyExitStatus {
+                    exit_code: None,
+                    signal: None,
+                }
+            };
+            self.exit_status = Some(parsed);
+            Some(parsed)
+        } else {
+            None
+        }
+    }
+
+    pub fn child_exited(&mut self) -> bool {
+        self.try_reap().is_some()
     }
 
     /// Best-effort current working directory of the foreground process group (or shell child)
@@ -281,10 +317,12 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        unsafe {
-            libc::kill(self.child_pid, libc::SIGHUP);
-            let mut status: libc::c_int = 0;
-            libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+        if self.exit_status.is_none() {
+            unsafe {
+                libc::kill(self.child_pid, libc::SIGHUP);
+                let mut status: libc::c_int = 0;
+                libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            }
         }
     }
 }

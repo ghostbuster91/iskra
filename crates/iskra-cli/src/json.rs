@@ -2,7 +2,7 @@
 
 use iskra_proto::{
     LayoutSnapshot, PaneOverview, PanePlacement, SessionInfo, SessionOverview, TabInfo,
-    TabOverview, WireAgentStatus,
+    TabOverview, WireAgentStatus, WireEvent, WireEventKind,
 };
 
 pub fn escape_str(s: &str) -> String {
@@ -184,15 +184,211 @@ pub fn overview(sessions: &[SessionOverview]) -> String {
     format!("[{}]", items.join(","))
 }
 
+fn opt_u64(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn opt_i32(v: Option<i32>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn opt_u8(v: Option<u8>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+pub fn event(ev: &WireEvent) -> String {
+    let base = format!(
+        "\"seq\":{},\"timestamp_ms\":{},\"type\":{},\"session\":{},\"session_name\":{}",
+        ev.seq,
+        ev.timestamp_ms,
+        escape_str(ev.kind.event_name()),
+        opt_u64(ev.session.map(|s| s.0)),
+        opt_str(ev.session_name.as_deref()),
+    );
+    let extra = match &ev.kind {
+        WireEventKind::SessionCreated
+        | WireEventKind::SessionClosed
+        | WireEventKind::ConfigReloaded => String::new(),
+        WireEventKind::ClientAttached { attached_clients }
+        | WireEventKind::ClientDetached { attached_clients } => {
+            format!(",\"attached_clients\":{attached_clients}")
+        }
+        WireEventKind::TabCreated {
+            tab,
+            slot,
+            name,
+            pane,
+        } => format!(
+            ",\"tab\":{},\"slot\":{slot},\"name\":{},\"pane\":{}",
+            tab.0,
+            escape_str(name),
+            pane.0
+        ),
+        WireEventKind::TabClosed { tab, slot, name }
+        | WireEventKind::TabSelected { tab, slot, name } => format!(
+            ",\"tab\":{},\"slot\":{slot},\"name\":{}",
+            tab.0,
+            escape_str(name)
+        ),
+        WireEventKind::TabRenamed {
+            tab,
+            slot,
+            name,
+            custom,
+        } => format!(
+            ",\"tab\":{},\"slot\":{slot},\"name\":{},\"custom\":{custom}",
+            tab.0,
+            escape_str(name)
+        ),
+        WireEventKind::TabMoved {
+            tab,
+            old_slot,
+            new_slot,
+        } => format!(
+            ",\"tab\":{},\"old_slot\":{old_slot},\"new_slot\":{new_slot}",
+            tab.0
+        ),
+        WireEventKind::PaneCreated {
+            tab,
+            pane,
+            floating,
+            cwd,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"floating\":{floating},\"cwd\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            opt_str(cwd.as_deref())
+        ),
+        WireEventKind::PaneExited {
+            tab,
+            pane,
+            floating,
+            exit_code,
+            signal,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"floating\":{floating},\"exit_code\":{},\"signal\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            opt_i32(*exit_code),
+            opt_i32(*signal)
+        ),
+        WireEventKind::PaneFocused {
+            tab,
+            pane,
+            previous_pane,
+            floating,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"previous_pane\":{},\"floating\":{floating}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            opt_u64(previous_pane.map(|p| p.0))
+        ),
+        WireEventKind::LayoutChanged {
+            tab,
+            zoomed,
+            pane_count,
+        } => format!(
+            ",\"tab\":{},\"zoomed\":{zoomed},\"pane_count\":{pane_count}",
+            tab.0
+        ),
+        WireEventKind::PaneTitleChanged { tab, pane, title } => format!(
+            ",\"tab\":{},\"pane\":{},\"title\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            escape_str(title)
+        ),
+        WireEventKind::PanePwdChanged { tab, pane, cwd } => format!(
+            ",\"tab\":{},\"pane\":{},\"cwd\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            opt_str(cwd.as_deref())
+        ),
+        WireEventKind::PaneBell { tab, pane } => {
+            format!(",\"tab\":{},\"pane\":{}", opt_u64(tab.map(|t| t.0)), pane.0)
+        }
+        WireEventKind::PaneNotification {
+            tab,
+            pane,
+            title,
+            body,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"title\":{},\"body\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            escape_str(title),
+            escape_str(body)
+        ),
+        WireEventKind::PaneProgress {
+            tab,
+            pane,
+            state,
+            progress,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"state\":{},\"progress\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            escape_str(state.as_str()),
+            opt_u8(*progress)
+        ),
+        WireEventKind::ProgramStatusChanged {
+            tab,
+            pane,
+            record_id,
+            cleared,
+            status,
+            effective,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"record_id\":{},\"cleared\":{cleared},\"status\":{},\"effective\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            opt_str(record_id.as_deref()),
+            agent_status(status.as_deref()),
+            agent_status(effective.as_deref())
+        ),
+    };
+    format!("{{{base}{extra}}}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iskra_proto::{PaneId, SessionId, TabId};
 
     #[test]
     fn escapes_json_strings_cleanly() {
         assert_eq!(
             escape_str("hi \"world\"\n\\"),
             "\"hi \\\"world\\\"\\n\\\\\""
+        );
+    }
+
+    #[test]
+    fn formats_event_ndjson_cleanly() {
+        let ev = WireEvent {
+            seq: 7,
+            timestamp_ms: 1_700_000_000_000,
+            session: Some(SessionId(1)),
+            session_name: Some("main".to_string()),
+            kind: WireEventKind::PaneExited {
+                tab: Some(TabId(2)),
+                pane: PaneId(5),
+                floating: false,
+                exit_code: Some(0),
+                signal: None,
+            },
+        };
+        assert_eq!(
+            event(&ev),
+            "{\"seq\":7,\"timestamp_ms\":1700000000000,\"type\":\"pane.exited\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"floating\":false,\"exit_code\":0,\"signal\":null}"
         );
     }
 }

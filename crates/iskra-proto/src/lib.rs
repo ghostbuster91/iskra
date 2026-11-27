@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -349,6 +349,217 @@ pub enum WireProgressState {
     Pause,
 }
 
+impl WireProgressState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Set => "set",
+            Self::Error => "error",
+            Self::Indeterminate => "indeterminate",
+            Self::Pause => "pause",
+        }
+    }
+}
+
+/// Structured server lifecycle / terminal event pushed to event subscribers (`iskra events`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEvent {
+    /// Monotonic server-wide sequence number starting at 1.
+    pub seq: u64,
+    /// Unix epoch timestamp in milliseconds when the event was emitted.
+    pub timestamp_ms: u64,
+    /// Associated session ID (`None` for server-wide events such as `config.reloaded`).
+    pub session: Option<SessionId>,
+    /// Associated session name (`None` for server-wide events).
+    pub session_name: Option<String>,
+    pub kind: WireEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireEventKind {
+    SessionCreated,
+    SessionClosed,
+    ClientAttached {
+        attached_clients: u32,
+    },
+    ClientDetached {
+        attached_clients: u32,
+    },
+    TabCreated {
+        tab: TabId,
+        slot: usize,
+        name: String,
+        pane: PaneId,
+    },
+    TabClosed {
+        tab: TabId,
+        slot: usize,
+        name: String,
+    },
+    TabSelected {
+        tab: TabId,
+        slot: usize,
+        name: String,
+    },
+    TabRenamed {
+        tab: TabId,
+        slot: usize,
+        name: String,
+        custom: bool,
+    },
+    TabMoved {
+        tab: TabId,
+        old_slot: usize,
+        new_slot: usize,
+    },
+    PaneCreated {
+        tab: Option<TabId>,
+        pane: PaneId,
+        floating: bool,
+        cwd: Option<String>,
+    },
+    PaneExited {
+        tab: Option<TabId>,
+        pane: PaneId,
+        floating: bool,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
+    PaneFocused {
+        tab: Option<TabId>,
+        pane: PaneId,
+        previous_pane: Option<PaneId>,
+        floating: bool,
+    },
+    LayoutChanged {
+        tab: TabId,
+        zoomed: bool,
+        pane_count: u16,
+    },
+    PaneTitleChanged {
+        tab: Option<TabId>,
+        pane: PaneId,
+        title: String,
+    },
+    PanePwdChanged {
+        tab: Option<TabId>,
+        pane: PaneId,
+        cwd: Option<String>,
+    },
+    PaneBell {
+        tab: Option<TabId>,
+        pane: PaneId,
+    },
+    PaneNotification {
+        tab: Option<TabId>,
+        pane: PaneId,
+        title: String,
+        body: String,
+    },
+    PaneProgress {
+        tab: Option<TabId>,
+        pane: PaneId,
+        state: WireProgressState,
+        progress: Option<u8>,
+    },
+    ProgramStatusChanged {
+        tab: Option<TabId>,
+        pane: PaneId,
+        record_id: Option<String>,
+        cleared: bool,
+        status: Option<Box<WireAgentStatus>>,
+        effective: Option<Box<WireAgentStatus>>,
+    },
+    ConfigReloaded,
+}
+
+impl WireEventKind {
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "session.created",
+        "session.closed",
+        "client.attached",
+        "client.detached",
+        "tab.created",
+        "tab.closed",
+        "tab.selected",
+        "tab.renamed",
+        "tab.moved",
+        "pane.created",
+        "pane.exited",
+        "pane.focused",
+        "layout.changed",
+        "pane.title_changed",
+        "pane.pwd_changed",
+        "pane.bell",
+        "pane.notification",
+        "pane.progress",
+        "status.changed",
+        "config.reloaded",
+    ];
+
+    pub const ALL_CATEGORIES: &'static [&'static str] = &[
+        "session", "client", "tab", "pane", "layout", "status", "config",
+    ];
+
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::SessionCreated => "session.created",
+            Self::SessionClosed => "session.closed",
+            Self::ClientAttached { .. } => "client.attached",
+            Self::ClientDetached { .. } => "client.detached",
+            Self::TabCreated { .. } => "tab.created",
+            Self::TabClosed { .. } => "tab.closed",
+            Self::TabSelected { .. } => "tab.selected",
+            Self::TabRenamed { .. } => "tab.renamed",
+            Self::TabMoved { .. } => "tab.moved",
+            Self::PaneCreated { .. } => "pane.created",
+            Self::PaneExited { .. } => "pane.exited",
+            Self::PaneFocused { .. } => "pane.focused",
+            Self::LayoutChanged { .. } => "layout.changed",
+            Self::PaneTitleChanged { .. } => "pane.title_changed",
+            Self::PanePwdChanged { .. } => "pane.pwd_changed",
+            Self::PaneBell { .. } => "pane.bell",
+            Self::PaneNotification { .. } => "pane.notification",
+            Self::PaneProgress { .. } => "pane.progress",
+            Self::ProgramStatusChanged { .. } => "status.changed",
+            Self::ConfigReloaded => "config.reloaded",
+        }
+    }
+
+    /// Normalize and validate an event filter token (exact event name, `"*"`, category prefix like
+    /// `"pane"` or `"pane.*"`).
+    pub fn normalize_filter(raw: &str) -> Option<String> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "*" || trimmed == "all" {
+            return Some("*".to_string());
+        }
+        if Self::ALL_NAMES.contains(&trimmed.as_str()) {
+            return Some(trimmed);
+        }
+        let cat = trimmed
+            .strip_suffix(".*")
+            .or_else(|| trimmed.strip_suffix('.'))
+            .unwrap_or(&trimmed);
+        if Self::ALL_CATEGORIES.contains(&cat) {
+            return Some(cat.to_string());
+        }
+        None
+    }
+
+    /// Return whether `event_name` matches a normalized filter (`"*"`, exact name, or category).
+    pub fn matches_filter(event_name: &str, normalized_filter: &str) -> bool {
+        if normalized_filter == "*" || event_name == normalized_filter {
+            return true;
+        }
+        event_name
+            .strip_prefix(normalized_filter)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+}
+
 /// Compact run-length and style-span encoded cell element within a `WireFrameUpdate` row.
 ///
 /// Style-span grouping is inspired by `btmux` (<https://github.com/btmux-dev/btmux>) and
@@ -652,6 +863,16 @@ pub enum ClientMsg {
     SubscribeOverview {
         enabled: bool,
     },
+    /// Subscribe or unsubscribe to structured real-time server events (`ServerMsg::Event`).
+    ///
+    /// - `session`: optional session name or numeric ID filter (`None` = all sessions + server events).
+    /// - `filters`: event type names or category prefixes (e.g. `"pane.exited"`, `"status"`, `"tab.*"`).
+    ///   Empty `filters` subscribes to all event types.
+    SubscribeEvents {
+        enabled: bool,
+        session: Option<String>,
+        filters: Vec<String>,
+    },
     /// Report or clear (`state: None`) a program/agent status record for a pane.
     SetAgentStatus {
         pane: PaneId,
@@ -789,6 +1010,8 @@ pub enum ServerMsg {
     },
     /// Broadcast to attached clients when configuration is reloaded via IPC (`ReloadConfig`).
     ConfigReloaded,
+    /// Real-time structured event pushed to clients subscribed via `ClientMsg::SubscribeEvents`.
+    Event(Box<WireEvent>),
     Ok,
     Error {
         message: String,
@@ -854,5 +1077,32 @@ mod tests {
         reader.read_available(&mut slice2).unwrap();
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(msg));
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), None);
+    }
+
+    #[test]
+    fn event_filter_normalization_and_matching() {
+        assert_eq!(
+            WireEventKind::normalize_filter("pane.exited").as_deref(),
+            Some("pane.exited")
+        );
+        assert_eq!(
+            WireEventKind::normalize_filter("pane.*").as_deref(),
+            Some("pane")
+        );
+        assert_eq!(
+            WireEventKind::normalize_filter("STATUS").as_deref(),
+            Some("status")
+        );
+        assert_eq!(WireEventKind::normalize_filter("all").as_deref(), Some("*"));
+        assert_eq!(WireEventKind::normalize_filter("pane.unknown"), None);
+
+        assert!(WireEventKind::matches_filter("pane.exited", "pane"));
+        assert!(WireEventKind::matches_filter("pane.exited", "pane.exited"));
+        assert!(WireEventKind::matches_filter("pane.exited", "*"));
+        assert!(!WireEventKind::matches_filter("tab.closed", "pane"));
+        assert!(!WireEventKind::matches_filter(
+            "pane.exited",
+            "pane.created"
+        ));
     }
 }

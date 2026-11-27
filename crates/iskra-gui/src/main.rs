@@ -620,7 +620,8 @@ impl App {
             | ServerMsg::PaneCreated { .. }
             | ServerMsg::CapturedText { .. }
             | ServerMsg::WaitResult { .. }
-            | ServerMsg::SendRefused { .. } => {}
+            | ServerMsg::SendRefused { .. }
+            | ServerMsg::Event(_) => {}
             ServerMsg::FocusMoved { moved, .. } => {
                 if self.pending_focus_moves.pop_front().unwrap_or(false)
                     && !moved

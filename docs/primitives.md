@@ -1,0 +1,62 @@
+# iskra — Foundational Primitives & Comparison with Rex
+
+`iskra` is designed as a **modern `tmux` with a native Linux GPU frontend**: a small, rock-solid set of composable primitives that external tools, editors, shell scripts, and AI coding agents can build on cleanly — rather than a monolithic everything-app.
+
+---
+
+## 1. The Foundational Primitives Philosophy
+
+Traditional `tmux` endured for decades because its core model was simple and scriptable (`sessions → windows → panes` + CLI control verbs). Where `tmux` shows its age is the **VT-in-VT double-parsing boundary** and text-cell-only UI chrome.
+
+`iskra` keeps `tmux`'s composable-kernel philosophy while modernizing the substrate around four orthogonal primitives:
+
+### Pillar 1: Single-Parse Modern VT Substrate (`iskra-vt` / `libghostty-vt`)
+- Raw PTY bytes are parsed **once** inside `iskra-server` ([ADR-0001](adr/0001-single-parse-client-server.md)).
+- Modern terminal protocols work natively without passthrough hacks: Kitty keyboard protocol, `OSC 7` (CWD), `OSC 8` (hyperlinks), `OSC 9`/`777` (notifications & progress), `OSC 52` (clipboard), `OSC 133` (semantic prompts), DEC mode 2026 (synchronized output), standard **`OSC 7501`** (Program Status Protocol), and upcoming Kitty graphics rendering.
+
+### Pillar 2: Symmetric Control Plane — Commands In + Event Stream Out
+- **Commands In (`iskra <verb> --json`):** Every layout, pane, tab, session, status, capture, and send operation is addressable over structured RPC with deterministic `--json` output.
+- **Events Out (`iskra events --json`):** Every meaningful server lifecycle and terminal transition (`session.*`, `client.*`, `tab.*`, `pane.*`, `layout.*`, `status.*`, `config.*`) streams in real time as newline-delimited JSON ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)).
+- **Why symmetry matters:** Instead of embedding every workflow or desktop integration inside `iskra-server`'s single-threaded `calloop` loop, users and tools compose external scripts in **any language** (`jq` + shell, Rust, Python, Lua, Neovim). When nobody subscribes to events, the daemon pays zero allocation and zero syscall overhead.
+
+### Pillar 3: Composable Native GPU UI Primitives (`iskra-gui`)
+- Pixel-accurate Wayland + Vulkan (`wgpu`) chrome: split trees, floating PTY popups, collapsible agent sidebar, modal fuzzy switcher, Vi copy mode, `flash.nvim`-style jump labels, and GPU regex hints.
+- Upcoming **scriptable UI primitives (`iskra pick` / `iskra input`)** will let external CLI tools borrow `iskra`'s native GPU prompt/picker overlays directly, modernizing `tmux display-popup` + `fzf` patterns.
+
+### Pillar 4: Transport-Agnostic Binary Protocol (`iskra-proto`)
+- Length-prefixed `postcard` framing with dirty-row diffing, `WireCellRun::Span` compression, and 1-in-flight `FrameAck` pacing decouples the daemon from presentation.
+- Local Unix domain sockets come first; SSH / remote attach layers cleanly onto the same framing contract without rewriting VT handling or rendering.
+
+---
+
+## 2. How `iskra` Differs from Superlogical Rex
+
+[Superlogical Rex](https://www.superlogical.com/rex/docs/) shares important DNA with `iskra`: both separate a persistent background server from a native GPU client, both build on `libghostty`, both expose a `--json` CLI, and both adopt the standard **`OSC 7501` Program Status Protocol** so coding agents work cleanly without bundling an LLM into the terminal.
+
+Beyond that shared foundation, the two projects make intentionally different design bets:
+
+| Dimension | `iskra` | Superlogical Rex |
+| :--- | :--- | :--- |
+| **Target Platform & GUI** | **Linux-first native Wayland + Vulkan (`wgpu`)** client (compositor-agnostic, zero GTK/GNOME). | **macOS-first native client**; Linux, FreeBSD, and Windows are server-only during beta. |
+| **Extensibility Model** | **Out-of-process composition** via symmetric CLI (`--json`) + `iskra events --json` stream + static TOML (`config.toml`) with automatic `inotify` live hot-reload. | **Embedded Lua runtime** (`init.lua`, `rex do` scripts, `rex.on` handlers, `rex.action`, key modes, manual `rex config reload`) + executable non-terminal **Block Plugins**. |
+| **Session Restore / `OSC 7577`** | **Deliberately skips `OSC 7577`.** Prefers fast declarative `[layouts.*]` and `iskra wt` over auto-re-executing arbitrary commands via trust rules after a reboot. | Implements **`OSC 7577` (Program Resume Protocol)** with MAC-authenticated restart payloads and opt-in Resume Rules to revive apps across server restarts. |
+| **Server Deployment Scope** | **Lean single-user daemon** (zero root, zero PAM, zero embedded web server). Remote attach planned cleanly over SSH. | Personal, **Shared** (`rex` user), and PAM-backed **Login** multi-user servers; native Tailscale/SSH, auto port forwarding, drag-and-drop remote uploads, and WebSocket web clients. |
+| **Built-In Navigation & Workflows** | Native `flash.nvim` jump/selection, GPU regex hints (URLs, Nix SRI hashes, paths, SHAs), floating PTY popups, and lightweight `iskra wt` git worktree manager in `iskra-cli`. | Command Palette, Quick Terminal (dropdown), Quick Look previews, self-describing `rex api` JSON-Schema discovery, and `rex skill setup` agent installer. |
+| **Performance Philosophy** | Single-threaded zero-lock `calloop` daemon + zero-dependency `iskra-config` / `iskra-cli` JSON + headless regression benchmarks (`iskra-bench`, `vtebench`, `notcurses`). | Multi-platform server + native Apple/libghostty client architecture focused on cross-device reach. |
+
+### Why `iskra` Intentionally Skips Certain Rex Features
+
+1. **No `OSC 7577` Program Resume Protocol:** Automatically re-executing processes on server restart introduces a non-trivial security/trust-policy surface (secret rotation, MAC validation, per-app trust rules) for something already solved more predictably by declarative `[layouts.*]` + `iskra wt` + agent-native `--resume` flags when you actually want them.
+2. **No Multi-User PAM Login Server or Embedded Web Server:** `iskra-server` stays a minimal per-user process owned by your UID. Keeping root/PAM/HTTP out of the multiplexer keeps the attack surface and maintenance burden small.
+3. **Out-of-Process Composition Before Embedded Scripting:** By making `iskra events --json` + `iskra <verb>` fast and complete, you can build auto tab-renamers, Waybar agent indicators, custom notification routers, and build watchers in any language without risking main-loop stalls or committing to an embedded VM ABI.
+
+---
+
+## 3. Core Primitives Roadmap
+
+With single-parse VT, multi-pane GPU chrome, `OSC 7501`, and the general event stream (`iskra events --json`) in place, the remaining foundational primitives are:
+
+1. **General Event Stream (`iskra events --json`)** — *Implemented* ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md), see [docs/workflows.md](workflows.md)).
+2. **Scriptable Native UI Primitives (`iskra pick` / `iskra input`)** — Allow external scripts and CLI tools to invoke `iskra`'s GPU fuzzy picker and text input modal and receive the user's selection on stdout.
+3. **Kitty Graphics Protocol Rendering** — Forward parsed Kitty graphics placements and image chunks from `iskra-server` to `iskra-gui` for GPU texture rendering alongside text cells.
+4. **Remote Transport over SSH** — Attach `iskra-gui` and `iskra` CLI to a remote `iskra-server` over an SSH transport using the existing `iskra-proto` wire protocol.

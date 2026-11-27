@@ -149,6 +149,10 @@ impl FrameWriter {
         self.offset >= self.buf.len()
     }
 
+    pub fn pending_bytes(&self) -> usize {
+        self.buf.len().saturating_sub(self.offset)
+    }
+
     /// Flush as many queued bytes as possible without blocking.
     pub fn flush_nonblocking<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
         while self.offset < self.buf.len() {
