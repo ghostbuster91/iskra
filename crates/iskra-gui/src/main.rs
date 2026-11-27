@@ -1088,7 +1088,28 @@ impl App {
         }
     }
 
+    fn handle_overlay_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+        match action {
+            WireKeyAction::Release => {
+                self.keys.clear_swallowed_release(event.raw_code);
+            }
+            WireKeyAction::Repeat => {}
+            WireKeyAction::Press => {
+                if self.keys.should_dismiss_overlay(event, &self.modifiers) {
+                    self.show_overlay = false;
+                    self.keys.cancel_leader();
+                    self.keys.swallow_release(event.raw_code);
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
     fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
+        if self.show_overlay {
+            self.handle_overlay_key(&event, action);
+            return;
+        }
         if self.rename_tab.is_some() {
             self.handle_rename_key(&event, action);
             return;
@@ -1137,6 +1158,9 @@ impl App {
                 match local {
                     LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
                         self.show_overlay = !self.show_overlay;
+                        if self.show_overlay {
+                            self.selecting = false;
+                        }
                         self.request_redraw();
                     }
                     LocalAction::CopySelection if action == WireKeyAction::Press => {
@@ -1855,6 +1879,13 @@ impl PointerHandler for App {
             match ev.kind {
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
+                    if self.show_overlay {
+                        if matches!(button, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
+                            self.show_overlay = false;
+                            self.request_redraw();
+                        }
+                        continue;
+                    }
                     // Check bottom tab pills first on left click.
                     if button == BTN_LEFT
                         && let Some(hit) = self
@@ -1997,6 +2028,9 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Motion { .. } => {
+                    if self.show_overlay {
+                        continue;
+                    }
                     if self.modifiers.ctrl && !self.selecting && self.mouse_captured_pane.is_none()
                     {
                         if let Some((pane, _, _, row, col)) = self.pane_hit_at_physical(px, py)
@@ -2111,6 +2145,9 @@ impl PointerHandler for App {
                     horizontal,
                     ..
                 } => {
+                    if self.show_overlay {
+                        continue;
+                    }
                     let v_steps = if vertical.discrete != 0 {
                         vertical.discrete
                     } else if vertical.absolute.abs() > 0.5 {

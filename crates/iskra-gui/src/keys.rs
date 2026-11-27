@@ -155,6 +155,56 @@ impl KeyDispatcher {
         self.swallow_releases.insert(raw_code);
     }
 
+    /// Clear any pending swallowed key-release for `raw_code` (used when a modal consumes
+    /// the release of the key that opened it).
+    pub fn clear_swallowed_release(&mut self, raw_code: u32) {
+        self.swallow_releases.remove(&raw_code);
+    }
+
+    /// Returns `true` when a key press should dismiss the modal help / diagnostic overlay.
+    pub fn should_dismiss_overlay(&self, event: &KeyEvent, mods: &Modifiers) -> bool {
+        let key = evdev_to_ghostty_key(event.raw_code);
+        if is_modifier_key(key) {
+            return false;
+        }
+        if matches!(
+            key,
+            Key::Escape | Key::Enter | Key::NumpadEnter | Key::Space
+        ) {
+            return true;
+        }
+        if key == Key::KeyQ && !mods.alt && !mods.logo {
+            return true;
+        }
+        if matches!(key, Key::KeyC | Key::KeyG) && mods.ctrl && !mods.alt && !mods.logo {
+            return true;
+        }
+        if !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+            && (event.utf8.as_deref() == Some("?") || (key == Key::Slash && mods.shift))
+        {
+            return true;
+        }
+        if key == Key::KeyO && !mods.alt && !mods.logo && (!mods.ctrl || mods.shift) {
+            return true;
+        }
+        if match_custom_direct(&self.config.direct, key, mods) == Some(ConfigAction::ToggleOverlay)
+        {
+            return true;
+        }
+        if match_custom_leader(
+            &self.config.leader_bindings,
+            key,
+            event.utf8.as_deref(),
+            mods,
+        ) == Some(ConfigAction::ToggleOverlay)
+        {
+            return true;
+        }
+        false
+    }
+
     fn is_leader_trigger(&self, key: Key, mods: &Modifiers) -> bool {
         self.config
             .leader
@@ -1272,6 +1322,64 @@ leader = "ctrl+a"
                 WireKeyAction::Press
             ),
             KeyDisposition::Action(LocalAction::NewTab)
+        );
+    }
+
+    #[test]
+    fn overlay_dismiss_keys_and_swallow_cleanup() {
+        let mut disp = KeyDispatcher::new();
+        let none = Modifiers::default();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // Bare modifiers never dismiss.
+        assert!(!disp.should_dismiss_overlay(&mk_event(42, None), &shift()));
+        assert!(!disp.should_dismiss_overlay(&mk_event(29, None), &ctrl()));
+
+        // Standard dismiss keys: Esc, q, ?, Enter, Space, Ctrl+c, Ctrl+g, o, Ctrl+Shift+O.
+        assert!(disp.should_dismiss_overlay(&mk_event(1, None), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(16, Some("q")), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(53, Some("?")), &shift()));
+        assert!(disp.should_dismiss_overlay(&mk_event(28, None), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(57, Some(" ")), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(46, None), &ctrl()));
+        assert!(disp.should_dismiss_overlay(&mk_event(34, None), &ctrl()));
+        assert!(disp.should_dismiss_overlay(&mk_event(24, Some("o")), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(24, None), &ctrl_shift));
+
+        // Unrelated keys (including prefix Ctrl+b or 'a') do not dismiss.
+        assert!(!disp.should_dismiss_overlay(&mk_event(48, None), &ctrl()));
+        assert!(!disp.should_dismiss_overlay(&mk_event(30, Some("a")), &none));
+
+        // Custom direct ToggleOverlay binding also dismisses.
+        let (cfg, warnings) = iskra_config::Config::parse_toml(
+            r#"
+[keys.direct]
+"f1" = "toggle_overlay"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        disp.set_config(cfg.keys);
+        assert!(disp.should_dismiss_overlay(&mk_event(59, None), &none));
+
+        // Opening overlay via Ctrl+b ? inserts Slash (53) into swallow_releases;
+        // clearing it on release prevents swallowing a future unrelated '?' release.
+        assert_eq!(
+            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Consumed { redraw: true }
+        );
+        assert_eq!(
+            disp.process(&mk_event(53, Some("?")), &shift(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::ToggleOverlay)
+        );
+        disp.clear_swallowed_release(53);
+        assert_eq!(
+            disp.process(&mk_event(53, Some("?")), &shift(), WireKeyAction::Release),
+            KeyDisposition::Forward
         );
     }
 }

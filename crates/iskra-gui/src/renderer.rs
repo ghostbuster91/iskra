@@ -1841,21 +1841,55 @@ impl GpuRenderer {
             }
         }
 
-        // 5. Optional diagnostic overlay card (`Ctrl+Shift+O`).
+        // 5. Optional help & diagnostic overlay card (`Ctrl+b ?` / `Ctrl+b o` / `Ctrl+Shift+O`).
         if show_overlay {
             self.instances
                 .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 
-            let card_w = (vw * 0.68).clamp(460.0, 740.0);
-            let card_h = (m.height * 9.6).max(200.0);
-            let card_x = ((vw - card_w) * 0.5).round();
-            let card_y = ((vh - card_h) * 0.35).round();
+            let (cols, rows, tab_n, pane_n) = match layout {
+                Some(l) => (l.total_cols, l.total_rows, l.tabs.len(), l.panes.len()),
+                None => (fallback_frame.cols, fallback_frame.rows, 1, 1),
+            };
+            let content = HelpOverlayContent::build(
+                session_name,
+                (cols, rows, tab_n, pane_n),
+                kitty_flags,
+                chrome.theme_name,
+                chrome.font_info,
+                chrome.leader_label,
+            );
+
+            // Measure actual shaped widths (falling back to cell estimates via `.max`) so
+            // wide/fallback glyphs or bold text never overflow the card horizontally.
+            let title_w = text.measure_label(&content.title, true);
+            let info1_w = text.measure_label(&content.info_line, false);
+            let info2_w = text.measure_label(&content.config_line, false);
+            let footer_w = text.measure_label(content.footer, false);
+            let mut max_key_w = 0.0f32;
+            let mut max_desc_w = 0.0f32;
+            for (k, d) in &content.shortcuts {
+                max_key_w = max_key_w.max(text.measure_label(k, true));
+                max_desc_w = max_desc_w.max(text.measure_label(d, false));
+            }
+
+            let ov = compute_help_overlay_layout(
+                &content,
+                vw,
+                vh,
+                m.width,
+                m.height,
+                HelpMeasuredWidths {
+                    header_max_w: title_w.max(info1_w).max(info2_w).max(footer_w),
+                    key_col_w: max_key_w,
+                    desc_col_w: max_desc_w,
+                },
+            );
 
             self.instances.push(Instance::rounded(
-                card_x,
-                card_y,
-                card_w,
-                card_h,
+                ov.card_x,
+                ov.card_y,
+                ov.card_w,
+                ov.card_h,
                 colors.overlay_bg,
             ));
 
@@ -1864,81 +1898,46 @@ impl GpuRenderer {
             let body_fg = colors.overlay_body_fg;
             let muted_fg = colors.overlay_muted_fg;
 
-            let (cols, rows, tab_n, pane_n) = match layout {
-                Some(l) => (l.total_cols, l.total_rows, l.tabs.len(), l.panes.len()),
-                None => (fallback_frame.cols, fallback_frame.rows, 1, 1),
-            };
-            let title_text = format!("iskra — session `{session_name}` (multi-pane GPU)");
-            text.shape_label(
-                &title_text,
-                (card_x + 20.0, card_y + m.height * 0.6),
-                true,
-                title_fg,
-                &mut overlay_glyphs,
-            );
-            let info = format!(
-                "Viewport: {cols}x{rows}  Tabs: {tab_n}  Panes: {pane_n}  Kitty: 0b{kitty_flags:05b}"
-            );
-            text.shape_label(
-                &info,
-                (card_x + 20.0, card_y + m.height * 1.9),
-                false,
-                body_fg,
-                &mut overlay_glyphs,
-            );
-            let cfg_info = format!(
-                "Theme: {}  |  Font: {}  |  Leader: {}",
-                chrome.theme_name, chrome.font_info, chrome.leader_label
-            );
-            text.shape_label(
-                &cfg_info,
-                (card_x + 20.0, card_y + m.height * 3.1),
-                false,
-                body_fg,
-                &mut overlay_glyphs,
-            );
-            let line1 = format!(
-                "{} % / \" : split  |  z : zoom  |  , : rename  |  r : reload  |  Alt+1..0",
-                chrome.leader_label
-            );
-            text.shape_label(
-                &line1,
-                (card_x + 20.0, card_y + m.height * 4.3),
-                false,
-                body_fg,
-                &mut overlay_glyphs,
-            );
-            let line2 = format!(
-                "Alt+Arrows ({} hjkl) : focus  |  {} Ctrl+Arrows/HJKL : resize",
-                chrome.leader_label, chrome.leader_label
-            );
-            text.shape_label(
-                &line2,
-                (card_x + 20.0, card_y + m.height * 5.5),
-                false,
-                body_fg,
-                &mut overlay_glyphs,
-            );
-            let line3 = format!(
-                "{} s / Ctrl+Shift+Space : flash  |  {} [ : copy  |  Ctrl+Shift+F : search  |  Ctrl+Shift+H : hints",
-                chrome.leader_label, chrome.leader_label
-            );
-            text.shape_label(
-                &line3,
-                (card_x + 20.0, card_y + m.height * 6.7),
-                false,
-                body_fg,
-                &mut overlay_glyphs,
-            );
-            text.shape_label(
-                "Ctrl+Shift+B (b/B) : sidebar  |  Ctrl+Shift+S (w) : switcher  |  Ctrl+=/-/0 : font",
-                (card_x + 20.0, card_y + m.height * 7.9),
-                false,
-                muted_fg,
-                &mut overlay_glyphs,
-            );
+            for item in &ov.items {
+                match item {
+                    HelpOverlayItem::Divider { x, y, w } => {
+                        self.instances.push(Instance::solid(
+                            *x,
+                            *y,
+                            *w,
+                            1.0,
+                            colors.tab_bar_border,
+                        ));
+                    }
+                    HelpOverlayItem::Text {
+                        x,
+                        y,
+                        text: label,
+                        bold,
+                        tone,
+                    } => {
+                        let fg = match tone {
+                            HelpTextTone::Title => title_fg,
+                            HelpTextTone::Body => body_fg,
+                            HelpTextTone::Muted => muted_fg,
+                        };
+                        text.shape_label(label, (*x, *y), *bold, fg, &mut overlay_glyphs);
+                    }
+                }
+            }
+
+            let clip_x0 = ov.card_x + 4.0;
+            let clip_x1 = ov.card_x + ov.card_w - 4.0;
+            let clip_y0 = ov.card_y + 4.0;
+            let clip_y1 = ov.card_y + ov.card_h - 4.0;
             for g in &overlay_glyphs {
-                self.instances.push(Instance::glyph(g));
+                if g.x >= clip_x0
+                    && g.x + g.entry.width as f32 <= clip_x1
+                    && g.y >= clip_y0
+                    && g.y + g.entry.height as f32 <= clip_y1
+                {
+                    self.instances.push(Instance::glyph(g));
+                }
             }
         }
 
@@ -2047,5 +2046,449 @@ impl GpuRenderer {
             instances: self.instances.len(),
         };
         hitboxes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpTextTone {
+    Title,
+    Body,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum HelpOverlayItem {
+    Divider {
+        x: f32,
+        y: f32,
+        w: f32,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        bold: bool,
+        tone: HelpTextTone,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct HelpOverlayContent {
+    title: String,
+    info_line: String,
+    config_line: String,
+    shortcuts: Vec<(String, &'static str)>,
+    footer: &'static str,
+}
+
+impl HelpOverlayContent {
+    fn build(
+        session_name: &str,
+        dims: (u16, u16, usize, usize),
+        kitty_flags: u8,
+        theme_name: &str,
+        font_info: &str,
+        leader: &str,
+    ) -> Self {
+        let (cols, rows, tab_n, pane_n) = dims;
+        Self {
+            title: format!("iskra — session `{session_name}`"),
+            info_line: format!(
+                "Viewport: {cols}x{rows}  ·  Tabs: {tab_n}  ·  Panes: {pane_n}  ·  Kitty: 0b{kitty_flags:05b}"
+            ),
+            config_line: format!("Theme: {theme_name}  ·  Font: {font_info}  ·  Leader: {leader}"),
+            shortcuts: vec![
+                (
+                    format!("{leader} % / \""),
+                    "Split pane horizontal / vertical (also | -)",
+                ),
+                (
+                    format!("Alt+Arrows / {leader} hjkl"),
+                    "Focus pane left / down / up / right",
+                ),
+                (
+                    format!("{leader} HJKL / Ctrl+Arrows"),
+                    "Resize focused pane",
+                ),
+                (
+                    format!("{leader} z / x / f"),
+                    "Zoom / close pane / floating popup",
+                ),
+                (
+                    format!("{leader} c / n p / , / &"),
+                    "New / next·prev / rename / close tab",
+                ),
+                (
+                    format!("Alt+1..0 / {leader} 1..0"),
+                    "Jump to tab slot (Alt creates if missing)",
+                ),
+                (
+                    format!("{leader} [ / {leader} s"),
+                    "Copy mode / Flash jump (Ctrl+Shift+Space)",
+                ),
+                (
+                    format!("{leader} / / {leader} u"),
+                    "Search (Ctrl+Shift+F) / Hints (Ctrl+Shift+H)",
+                ),
+                (
+                    format!("{leader} b B / {leader} w"),
+                    "Sidebar (Ctrl+Shift+B) / Switcher (Ctrl+Shift+S)",
+                ),
+                (
+                    format!("{leader} d / {leader} r"),
+                    "Detach session / reload config (Ctrl+Shift+R)",
+                ),
+                (
+                    "Ctrl+= - 0 / Ctrl+Shift+↑↓".to_string(),
+                    "Font zoom / jump shell prompts",
+                ),
+            ],
+            footer: "Esc / q / ? / Enter / click to close",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HelpMeasuredWidths {
+    header_max_w: f32,
+    key_col_w: f32,
+    desc_col_w: f32,
+}
+
+#[derive(Debug, Clone)]
+struct HelpOverlayLayout {
+    card_x: f32,
+    card_y: f32,
+    card_w: f32,
+    card_h: f32,
+    items: Vec<HelpOverlayItem>,
+}
+
+fn compute_help_overlay_layout(
+    content: &HelpOverlayContent,
+    vw: f32,
+    vh: f32,
+    cell_w: f32,
+    cell_h: f32,
+    measured: HelpMeasuredWidths,
+) -> HelpOverlayLayout {
+    let cell_w = cell_w.max(1.0);
+    let cell_h = cell_h.max(1.0);
+    let pad_x = (cell_w * 2.5).round().max(16.0);
+    let pad_y = (cell_h * 0.75).round().max(12.0);
+    let row_step = (cell_h * 1.18).round().max(cell_h + 2.0);
+    let title_step = (cell_h * 1.35).round().max(cell_h + 4.0);
+    let divider_gap = (cell_h * 0.45).round().max(6.0);
+    let col_gap_chars = 3usize;
+    let col_gap_px = (cell_w * col_gap_chars as f32).round();
+
+    let header_max_chars = content
+        .title
+        .chars()
+        .count()
+        .max(content.info_line.chars().count())
+        .max(content.config_line.chars().count())
+        .max(content.footer.chars().count());
+    let key_col_chars = content
+        .shortcuts
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let desc_col_chars = content
+        .shortcuts
+        .iter()
+        .map(|(_, d)| d.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let key_col_natural_w = (key_col_chars as f32 * cell_w)
+        .max(measured.key_col_w)
+        .ceil();
+    let desc_col_natural_w = (desc_col_chars as f32 * cell_w)
+        .max(measured.desc_col_w)
+        .ceil();
+    let table_natural_w = key_col_natural_w + col_gap_px + desc_col_natural_w;
+    let header_natural_w = (header_max_chars as f32 * cell_w)
+        .max(measured.header_max_w)
+        .ceil();
+    let desired_w = (header_natural_w.max(table_natural_w) + pad_x * 2.0).ceil();
+
+    let header_h = title_step + row_step + row_step + divider_gap * 2.0 + 1.0;
+    let shortcuts_h = content.shortcuts.len() as f32 * row_step;
+    let footer_h = divider_gap * 2.0 + 1.0 + cell_h;
+    let desired_h = (pad_y * 2.0 + header_h + shortcuts_h + footer_h).ceil();
+
+    let margin_x = (vw * 0.04).clamp(8.0, 24.0).min((vw * 0.15).floor());
+    let margin_y = (vh * 0.04).clamp(8.0, 24.0).min((vh * 0.15).floor());
+    let max_card_w = (vw - margin_x * 2.0).max(1.0);
+    let max_card_h = (vh - margin_y * 2.0).max(1.0);
+
+    let card_w = desired_w.min(max_card_w).round();
+    let card_h = desired_h.min(max_card_h).round();
+    let card_x = ((vw - card_w) * 0.5)
+        .round()
+        .clamp(0.0, (vw - card_w).max(0.0));
+    let card_y = ((vh - card_h) * 0.42)
+        .round()
+        .clamp(0.0, (vh - card_h).max(0.0));
+
+    let inner_pad_x = pad_x.min((card_w * 0.12).max(6.0));
+    let inner_pad_y = pad_y.min((card_h * 0.12).max(6.0));
+    let inner_x = card_x + inner_pad_x;
+    let inner_w = (card_w - inner_pad_x * 2.0).max(0.0);
+    let max_cols = (inner_w / cell_w).floor().max(1.0) as usize;
+
+    let footer_y = (card_y + card_h - inner_pad_y - cell_h).max(card_y + inner_pad_y);
+    let footer_div_y = (footer_y - divider_gap - 1.0).round();
+    let content_limit_y = footer_div_y - divider_gap * 0.5;
+
+    let mut items = Vec::with_capacity(content.shortcuts.len() * 2 + 6);
+    let mut y = card_y + inner_pad_y;
+
+    if y + cell_h <= footer_div_y {
+        items.push(HelpOverlayItem::Text {
+            x: inner_x,
+            y,
+            text: GpuRenderer::truncate_chars(&content.title, max_cols),
+            bold: true,
+            tone: HelpTextTone::Title,
+        });
+        y += title_step;
+    }
+
+    if y + cell_h <= content_limit_y {
+        items.push(HelpOverlayItem::Text {
+            x: inner_x,
+            y,
+            text: GpuRenderer::truncate_chars(&content.info_line, max_cols),
+            bold: false,
+            tone: HelpTextTone::Body,
+        });
+        y += row_step;
+    }
+
+    if y + cell_h <= content_limit_y {
+        items.push(HelpOverlayItem::Text {
+            x: inner_x,
+            y,
+            text: GpuRenderer::truncate_chars(&content.config_line, max_cols),
+            bold: false,
+            tone: HelpTextTone::Muted,
+        });
+        y += row_step;
+    }
+
+    if y + divider_gap * 2.0 + 1.0 <= content_limit_y && inner_w > 0.0 {
+        items.push(HelpOverlayItem::Divider {
+            x: inner_x,
+            y: (y + divider_gap * 0.5).round(),
+            w: inner_w,
+        });
+        y += divider_gap * 1.5 + 1.0;
+    }
+
+    for (k, d) in &content.shortcuts {
+        if y + cell_h > content_limit_y {
+            break;
+        }
+        if inner_w >= table_natural_w {
+            let desc_x = inner_x + key_col_natural_w + col_gap_px;
+            let key_cols = ((key_col_natural_w / cell_w).ceil() as usize).max(1);
+            let desc_cols =
+                (((inner_x + inner_w - desc_x).max(0.0) / cell_w).floor() as usize).max(1);
+            items.push(HelpOverlayItem::Text {
+                x: inner_x,
+                y,
+                text: GpuRenderer::truncate_chars(k, key_cols),
+                bold: true,
+                tone: HelpTextTone::Title,
+            });
+            items.push(HelpOverlayItem::Text {
+                x: desc_x,
+                y,
+                text: GpuRenderer::truncate_chars(d, desc_cols),
+                bold: false,
+                tone: HelpTextTone::Body,
+            });
+        } else if max_cols >= 28 {
+            let key_cols = key_col_chars.min((max_cols * 2) / 5).max(8);
+            let gap = 2usize;
+            let desc_cols = max_cols.saturating_sub(key_cols + gap);
+            items.push(HelpOverlayItem::Text {
+                x: inner_x,
+                y,
+                text: GpuRenderer::truncate_chars(k, key_cols),
+                bold: true,
+                tone: HelpTextTone::Title,
+            });
+            if desc_cols > 0 {
+                items.push(HelpOverlayItem::Text {
+                    x: inner_x + (key_cols + gap) as f32 * cell_w,
+                    y,
+                    text: GpuRenderer::truncate_chars(d, desc_cols),
+                    bold: false,
+                    tone: HelpTextTone::Body,
+                });
+            }
+        } else {
+            let combined = format!("{k} — {d}");
+            items.push(HelpOverlayItem::Text {
+                x: inner_x,
+                y,
+                text: GpuRenderer::truncate_chars(&combined, max_cols),
+                bold: false,
+                tone: HelpTextTone::Body,
+            });
+        }
+        y += row_step;
+    }
+
+    if footer_div_y > card_y + inner_pad_y + cell_h && inner_w > 0.0 {
+        items.push(HelpOverlayItem::Divider {
+            x: inner_x,
+            y: footer_div_y,
+            w: inner_w,
+        });
+    }
+    if footer_y + cell_h <= card_y + card_h {
+        items.push(HelpOverlayItem::Text {
+            x: inner_x,
+            y: footer_y,
+            text: GpuRenderer::truncate_chars(content.footer, max_cols),
+            bold: false,
+            tone: HelpTextTone::Muted,
+        });
+    }
+
+    HelpOverlayLayout {
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_content() -> HelpOverlayContent {
+        HelpOverlayContent::build(
+            "main",
+            (120, 40, 3, 2),
+            0b00101,
+            "kanagawa",
+            "12.0pt JetBrains Mono",
+            "Ctrl+b",
+        )
+    }
+
+    #[test]
+    fn help_overlay_fits_all_content_without_overflow_at_1x_and_2x_hidpi() {
+        let content = sample_content();
+
+        // Standard 1x viewport (1200x800, 10x20 cell).
+        let ov1 = compute_help_overlay_layout(
+            &content,
+            1200.0,
+            800.0,
+            10.0,
+            20.0,
+            HelpMeasuredWidths::default(),
+        );
+        assert!(
+            ov1.card_w > 740.0,
+            "card_w should grow to fit content, got {}",
+            ov1.card_w
+        );
+        assert!(ov1.card_x >= 0.0 && ov1.card_x + ov1.card_w <= 1200.0);
+        assert!(ov1.card_y >= 0.0 && ov1.card_y + ov1.card_h <= 800.0);
+        // No shortcut text should be truncated at 1200x800.
+        assert!(
+            ov1.items.iter().all(|item| match item {
+                HelpOverlayItem::Text { text, .. } => !text.contains('…'),
+                HelpOverlayItem::Divider { .. } => true,
+            }),
+            "no line should truncate on a roomy 1x viewport"
+        );
+        // Footer dismiss hint is rendered.
+        assert!(ov1.items.iter().any(|item| matches!(
+            item,
+            HelpOverlayItem::Text { text, .. } if text.contains("Esc") && text.contains("close")
+        )));
+
+        // HiDPI 2x viewport (2400x1600 physical, 20x40 cell).
+        let ov2 = compute_help_overlay_layout(
+            &content,
+            2400.0,
+            1600.0,
+            20.0,
+            40.0,
+            HelpMeasuredWidths::default(),
+        );
+        assert!(
+            ov2.card_w > 1400.0,
+            "HiDPI card_w must scale with cell metrics, got {}",
+            ov2.card_w
+        );
+        assert!(ov2.card_x >= 0.0 && ov2.card_x + ov2.card_w <= 2400.0);
+        assert!(ov2.card_y >= 0.0 && ov2.card_y + ov2.card_h <= 1600.0);
+        assert!(
+            ov2.items.iter().all(|item| match item {
+                HelpOverlayItem::Text { text, .. } => !text.contains('…'),
+                HelpOverlayItem::Divider { .. } => true,
+            }),
+            "no line should truncate on a roomy 2x HiDPI viewport"
+        );
+    }
+
+    #[test]
+    fn help_overlay_clamps_cleanly_on_tiny_viewport() {
+        let content = sample_content();
+        let vw = 420.0;
+        let vh = 240.0;
+        let cell_w = 10.0;
+        let cell_h = 20.0;
+        let ov = compute_help_overlay_layout(
+            &content,
+            vw,
+            vh,
+            cell_w,
+            cell_h,
+            HelpMeasuredWidths::default(),
+        );
+        assert!(ov.card_x >= 0.0);
+        assert!(ov.card_y >= 0.0);
+        assert!(ov.card_x + ov.card_w <= vw);
+        assert!(ov.card_y + ov.card_h <= vh);
+
+        // Every laid-out item stays strictly inside the card bounds.
+        for item in &ov.items {
+            match item {
+                HelpOverlayItem::Divider { x, y, w } => {
+                    assert!(*x >= ov.card_x);
+                    assert!(*x + *w <= ov.card_x + ov.card_w);
+                    assert!(*y >= ov.card_y && *y <= ov.card_y + ov.card_h);
+                }
+                HelpOverlayItem::Text { x, y, text, .. } => {
+                    assert!(*x >= ov.card_x);
+                    assert!(*y >= ov.card_y);
+                    assert!(*y + cell_h <= ov.card_y + ov.card_h + 0.5);
+                    let est_right = *x + text.chars().count() as f32 * cell_w;
+                    assert!(
+                        est_right <= ov.card_x + ov.card_w,
+                        "text `{text}` exceeds card right edge ({est_right} > {})",
+                        ov.card_x + ov.card_w
+                    );
+                }
+            }
+        }
+        // Footer dismiss hint stays visible even on tiny viewports.
+        assert!(ov.items.iter().any(|item| matches!(
+            item,
+            HelpOverlayItem::Text { text, .. } if text.contains("Esc")
+        )));
     }
 }

@@ -646,6 +646,26 @@ impl TextEngine {
         }
     }
 
+    /// Measure the shaped pixel width of a UI chrome label without rasterizing glyphs.
+    pub fn measure_label(&mut self, text: &str, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family_name))
+            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(Style::Normal);
+
+        self.scratch_buffer
+            .set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        self.scratch_buffer
+            .shape_until_scroll(&mut self.font_system, false);
+
+        self.scratch_buffer
+            .layout_runs()
+            .fold(0.0f32, |acc, run| acc.max(run.line_w))
+    }
+
     /// Shape an arbitrary UI chrome label (tab bar, floating popup title/body, status badges).
     pub fn shape_label(
         &mut self,
