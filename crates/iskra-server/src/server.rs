@@ -1022,6 +1022,36 @@ impl ServerState {
                     self.broadcast_pane_frame(pane, true);
                 }
             }
+            ClientMsg::QueryCommandOutput { pane, at_row, yank } => {
+                if let Some(p) = self.panes.get(&pane) {
+                    let (range, text) = if yank {
+                        match p.terminal.extract_command_output(at_row) {
+                            Some((sr, er, txt)) => (Some((sr, er)), Some(txt)),
+                            None => (None, None),
+                        }
+                    } else {
+                        (p.terminal.command_output_range(at_row), None)
+                    };
+                    if self.debug_osc {
+                        eprintln!(
+                            "[iskra:osc] pane={} osc133 query_output at_row={at_row:?} yank={yank} range={range:?} bytes={}",
+                            pane.0,
+                            text.as_ref().map_or(0, String::len)
+                        );
+                    }
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::CommandOutputRange { pane, range, text },
+                    );
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                }
+            }
             ClientMsg::QueryHyperlink {
                 pane,
                 row,
@@ -2843,6 +2873,19 @@ impl ServerState {
                         pane: pane_id,
                     });
                     self.broadcast_to_session(session_id, &ServerMsg::Bell { pane: pane_id });
+                }
+                TerminalEvent::CommandFinished { exit_code } => {
+                    if self.debug_osc {
+                        eprintln!(
+                            "[iskra:osc] pane={} osc133 command_finished exit_code={exit_code:?}",
+                            pane_id.0
+                        );
+                    }
+                    self.emit_session_event(session_id, || WireEventKind::PaneCommandFinished {
+                        tab: tab_id,
+                        pane: pane_id,
+                        exit_code,
+                    });
                 }
                 TerminalEvent::ProgramStatus(rep) => {
                     let wire_state = program_status_state_to_wire(rep.state);
@@ -5564,6 +5607,195 @@ mod tests {
                 },
             })
         );
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn osc133_command_output_query_command_finished_event_and_osc11_reset_over_ipc() {
+        let sock = temp_sock("osc133-osc11");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("osc133".to_string()),
+                cols: 60,
+                rows: 10,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        let mut sub = connect_ready(&sock);
+        write_frame_blocking(
+            &mut sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: Some("osc133".to_string()),
+                filters: vec!["pane.command_finished".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut sub).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane,
+                text: concat!(
+                    "printf '\\033[2J\\033[H",
+                    "\\033]133;A\\007$ \\033]133;B\\007run_cmd\\r\\n",
+                    "\\033]133;C\\007hello_out_1\\r\\nhello_out_2\\r\\n",
+                    "\\033]133;D;7\\007",
+                    "\\033]133;A\\007$ \\033]133;B\\007",
+                    "\\033]11;#123456\\007'\n"
+                )
+                .to_string(),
+                refuse_if_waiting: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        // Wait for `pane.command_finished` with exit_code == Some(7).
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_finished = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(ServerMsg::Event(ev))) = read_frame_blocking::<_, ServerMsg>(&mut sub)
+                && matches!(
+                    ev.kind,
+                    WireEventKind::PaneCommandFinished {
+                        pane: p,
+                        exit_code: Some(7),
+                        ..
+                    } if p == pane
+                )
+            {
+                saw_finished = true;
+                break;
+            }
+        }
+        assert!(saw_finished, "expected pane.command_finished(exit_code=7)");
+
+        // Query last command output over IPC (`yank: true` and `yank: false`).
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::QueryCommandOutput {
+                pane,
+                at_row: None,
+                yank: true,
+            },
+        )
+        .unwrap();
+        let (sr, er) = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::CommandOutputRange {
+                pane: p,
+                range: Some((sr, er)),
+                text: Some(txt),
+            }) => {
+                assert_eq!(p, pane);
+                assert_eq!(txt, "hello_out_1\nhello_out_2");
+                (sr, er)
+            }
+            other => panic!("expected CommandOutputRange with text, got {other:?}"),
+        };
+
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::QueryCommandOutput {
+                pane,
+                at_row: Some(sr),
+                yank: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::CommandOutputRange {
+                pane,
+                range: Some((sr, er)),
+                text: None,
+            })
+        );
+
+        // Verify OSC 11 default_bg override arrived on FrameUpdate, then reset via OSC 111.
+        let osc11_rgb = iskra_proto::WireRgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_osc11 = false;
+        while Instant::now() < deadline {
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::FrameUpdate(upd)) if upd.pane == pane => {
+                    if upd.seq != 0 {
+                        let _ =
+                            write_frame_blocking(&mut gui, &ClientMsg::FrameAck { seq: upd.seq });
+                    }
+                    if upd.default_bg == osc11_rgb {
+                        saw_osc11 = true;
+                        break;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("gui disconnected"),
+            }
+        }
+        assert!(saw_osc11, "expected OSC 11 default_bg update");
+
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane,
+                text: "printf '\\033]111\\007'\n".to_string(),
+                refuse_if_waiting: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_reset = false;
+        while Instant::now() < deadline {
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::FrameUpdate(upd)) if upd.pane == pane => {
+                    if upd.seq != 0 {
+                        let _ =
+                            write_frame_blocking(&mut gui, &ClientMsg::FrameAck { seq: upd.seq });
+                    }
+                    if upd.default_bg != osc11_rgb {
+                        saw_reset = true;
+                        break;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("gui disconnected"),
+            }
+        }
+        assert!(saw_reset, "expected OSC 111 default_bg reset");
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();

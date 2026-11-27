@@ -426,8 +426,13 @@ pub const GHOSTTY_CELL_DATA_WIDE: c_int = 3;
 pub const GHOSTTY_CELL_DATA_HAS_STYLING: c_int = 5;
 pub const GHOSTTY_CELL_DATA_STYLE_ID: c_int = 6;
 pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: c_int = 7;
+pub const GHOSTTY_CELL_DATA_SEMANTIC_CONTENT: c_int = 9;
 pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: c_int = 10;
 pub const GHOSTTY_CELL_DATA_COLOR_RGB: c_int = 11;
+
+pub const GHOSTTY_CELL_SEMANTIC_OUTPUT: c_int = 0;
+pub const GHOSTTY_CELL_SEMANTIC_INPUT: c_int = 1;
+pub const GHOSTTY_CELL_SEMANTIC_PROMPT: c_int = 2;
 
 pub const GHOSTTY_CELL_CONTENT_CODEPOINT: c_int = 0;
 pub const GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME: c_int = 1;

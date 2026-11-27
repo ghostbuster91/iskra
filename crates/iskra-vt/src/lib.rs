@@ -4,6 +4,7 @@
 //! matching `libghostty-vt`'s single-threaded ownership model.
 
 mod ffi;
+pub mod osc133;
 pub mod osc7501;
 
 pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
@@ -356,6 +357,10 @@ pub enum TerminalEvent {
         body: String,
     },
     ProgressReport(ProgressReport),
+    /// Shell integration command-finished mark (`OSC 133;D[;<exit_code>] ST/BEL`).
+    CommandFinished {
+        exit_code: Option<i32>,
+    },
     /// Standard Program Status Protocol report (`OSC 7501;<key>=<value>[:...] ST/BEL`).
     ProgramStatus(ProgramStatusReport),
 }
@@ -1078,6 +1083,7 @@ pub struct Terminal {
     mouse_encoder: ffi::GhosttyMouseEncoder,
     mouse_event: ffi::GhosttyMouseEvent,
     callbacks: Box<CallbackState>,
+    osc133: osc133::Osc133Scanner,
     osc7501: osc7501::Osc7501Scanner,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -1295,6 +1301,7 @@ impl Terminal {
             mouse_encoder,
             mouse_event,
             callbacks,
+            osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
             _not_send_sync: PhantomData,
         };
@@ -1363,6 +1370,7 @@ impl Terminal {
             &mut self.callbacks.events,
             &mut self.callbacks.pty_writes,
         );
+        self.osc133.feed(bytes, &mut self.callbacks.events);
         unsafe {
             ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
         }
@@ -1535,6 +1543,215 @@ impl Terminal {
         } else {
             false
         }
+    }
+
+    fn row_semantic_prompt(&self, row: u64) -> c_int {
+        let Ok(y32) = u32::try_from(row) else {
+            return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
+        };
+        let point = ffi::GhosttyPoint {
+            tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
+            value: ffi::GhosttyPointValue {
+                coordinate: ffi::GhosttyPointCoordinate { x: 0, y: y32 },
+            },
+        };
+        let mut gref = ffi::GhosttyGridRef::default();
+        if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
+            != ffi::GHOSTTY_SUCCESS
+        {
+            return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
+        }
+        let mut raw_row: ffi::GhosttyRow = 0;
+        if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
+            return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
+        }
+        let mut sem: c_int = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
+        unsafe {
+            ffi::ghostty_row_get(
+                raw_row,
+                ffi::GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                (&mut sem as *mut c_int).cast(),
+            );
+        }
+        sem
+    }
+
+    /// Classify a single absolute screen row using OSC 133 row & cell semantic metadata.
+    ///
+    /// Returns `(is_prompt_or_input_only, has_nonblank_output)`.
+    fn classify_semantic_row(&self, row: u64) -> (bool, bool) {
+        let row_sem = self.row_semantic_prompt(row);
+        if row_sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT
+            || row_sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION
+        {
+            return (true, false);
+        }
+        let Ok(y32) = u32::try_from(row) else {
+            return (false, false);
+        };
+        let cols = self.callbacks.cols;
+        let keys = [
+            ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
+            ffi::GHOSTTY_CELL_DATA_CODEPOINT,
+            ffi::GHOSTTY_CELL_DATA_SEMANTIC_CONTENT,
+        ];
+        let mut has_input_or_prompt = false;
+        let mut has_output_text = false;
+        for x in 0..cols {
+            let point = ffi::GhosttyPoint {
+                tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
+                value: ffi::GhosttyPointValue {
+                    coordinate: ffi::GhosttyPointCoordinate { x, y: y32 },
+                },
+            };
+            let mut gref = ffi::GhosttyGridRef::default();
+            if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
+                != ffi::GHOSTTY_SUCCESS
+            {
+                break;
+            }
+            let mut raw_cell: ffi::GhosttyCell = 0;
+            if unsafe { ffi::ghostty_grid_ref_cell(&gref, &mut raw_cell) } != ffi::GHOSTTY_SUCCESS {
+                continue;
+            }
+            let mut content_tag: c_int = ffi::GHOSTTY_CELL_CONTENT_CODEPOINT;
+            let mut codepoint: u32 = 0;
+            let mut cell_sem: c_int = ffi::GHOSTTY_CELL_SEMANTIC_OUTPUT;
+            let mut vals: [*mut c_void; 3] = [
+                (&mut content_tag as *mut c_int).cast(),
+                (&mut codepoint as *mut u32).cast(),
+                (&mut cell_sem as *mut c_int).cast(),
+            ];
+            let mut written: usize = 0;
+            unsafe {
+                ffi::ghostty_cell_get_multi(
+                    raw_cell,
+                    keys.len(),
+                    keys.as_ptr(),
+                    vals.as_mut_ptr(),
+                    &mut written,
+                );
+            }
+            let has_visible_text = match content_tag {
+                ffi::GHOSTTY_CELL_CONTENT_CODEPOINT => codepoint != 0 && codepoint != b' ' as u32,
+                ffi::GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME => true,
+                _ => false,
+            };
+            if !has_visible_text {
+                continue;
+            }
+            match cell_sem {
+                ffi::GHOSTTY_CELL_SEMANTIC_INPUT | ffi::GHOSTTY_CELL_SEMANTIC_PROMPT => {
+                    has_input_or_prompt = true;
+                }
+                _ => {
+                    has_output_text = true;
+                }
+            }
+        }
+        if has_input_or_prompt && !has_output_text {
+            (true, false)
+        } else {
+            (false, has_output_text)
+        }
+    }
+
+    fn output_span_in_prompt_block(&self, prompt_start: u64, block_end: u64) -> Option<(u64, u64)> {
+        let mut r = prompt_start;
+        while r < block_end {
+            let (is_header, _) = self.classify_semantic_row(r);
+            if !is_header {
+                break;
+            }
+            r += 1;
+        }
+        let mut first_out: Option<u64> = None;
+        let mut last_out: Option<u64> = None;
+        for row in r..block_end {
+            let (is_header, has_output) = self.classify_semantic_row(row);
+            if !is_header && has_output {
+                if first_out.is_none() {
+                    first_out = Some(row);
+                }
+                last_out = Some(row);
+            }
+        }
+        first_out.zip(last_out)
+    }
+
+    fn prev_prompt_row(&self, from_inclusive: u64) -> Option<u64> {
+        let mut y = from_inclusive;
+        loop {
+            if self.row_semantic_prompt(y) == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT {
+                return Some(y);
+            }
+            if y == 0 {
+                return None;
+            }
+            y -= 1;
+        }
+    }
+
+    fn next_prompt_row(&self, after_exclusive: u64, total: u64) -> u64 {
+        for y in (after_exclusive + 1)..total {
+            if self.row_semantic_prompt(y) == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT {
+                return y;
+            }
+        }
+        total
+    }
+
+    /// Locate the inclusive absolute row range `(start_row, end_row)` of an OSC 133 command's
+    /// output block.
+    ///
+    /// - `at_row == None`: finds the most recent non-empty command output (skipping a trailing
+    ///   idle prompt with no output below it).
+    /// - `at_row == Some(row)`: finds the command output for the prompt block enclosing `row`;
+    ///   if that prompt has no output yet (e.g. cursor is on the current idle prompt), falls
+    ///   back to the preceding command's output.
+    pub fn command_output_range(&self, at_row: Option<u64>) -> Option<(u64, u64)> {
+        let sb = self.scrollbar();
+        if sb.total == 0 {
+            return None;
+        }
+        let mut block_end = sb.total;
+        let mut search_from = match at_row {
+            Some(row) => {
+                let clamped = row.min(sb.total - 1);
+                let p = self.prev_prompt_row(clamped)?;
+                let next_p = self.next_prompt_row(p, sb.total);
+                if let Some(span) = self.output_span_in_prompt_block(p, next_p) {
+                    return Some(span);
+                }
+                if p == 0 {
+                    return None;
+                }
+                block_end = p;
+                p - 1
+            }
+            None => sb.total - 1,
+        };
+
+        loop {
+            let p = self.prev_prompt_row(search_from)?;
+            if let Some(span) = self.output_span_in_prompt_block(p, block_end) {
+                return Some(span);
+            }
+            if p == 0 {
+                return None;
+            }
+            block_end = p;
+            search_from = p - 1;
+        }
+    }
+
+    /// Extract the plain-text output and inclusive absolute row range `(start_row, end_row, text)`
+    /// of an OSC 133 command output block (see [`Self::command_output_range`]).
+    pub fn extract_command_output(&self, at_row: Option<u64>) -> Option<(u64, u64, String)> {
+        let (sr, er) = self.command_output_range(at_row)?;
+        let max_col = self.callbacks.cols.saturating_sub(1);
+        let text = self.extract_screen_range(sr, 0, er, max_col, ExtractMode::Line);
+        Some((sr, er, text))
     }
 
     pub fn take_title_if_changed(&mut self) -> Option<String> {
@@ -3229,5 +3446,125 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn extracts_osc133_command_output_and_emits_command_finished_events() {
+        let mut term = Terminal::new(24, 6, 10, 20).expect("terminal init");
+
+        // Command 1 with wrapped user input across two rows, multi-line output, and OSC 133;D;0.
+        term.vt_write(
+            concat!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07echo first_command_that_wraps_line\r\n",
+                "\x1b]133;C\x07out1 line a\r\n\r\nout1 line b\r\n",
+                "\x1b]133;D;0\x07",
+                // Command 2 with non-zero exit code.
+                "\x1b]133;A\x07$ \x1b]133;B\x07false_cmd\r\n",
+                "\x1b]133;C\x07err line 1\r\nerr line 2\r\n",
+                "\x1b]133;D;2\x07",
+                // Fresh idle prompt at the bottom.
+                "\x1b]133;A\x07$ \x1b]133;B\x07"
+            )
+            .as_bytes(),
+        );
+
+        let finished: Vec<Option<i32>> = term
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                TerminalEvent::CommandFinished { exit_code } => Some(exit_code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished, vec![Some(0), Some(2)]);
+
+        // `at_row: None` skips the idle bottom prompt and extracts command 2's output.
+        let (sr2, er2, text2) = term
+            .extract_command_output(None)
+            .expect("last command output");
+        assert_eq!(text2, "err line 1\nerr line 2");
+        assert_eq!(er2, sr2 + 1);
+
+        // Cursor on the bottom idle prompt also falls back to command 2's output.
+        let sb = term.scrollbar();
+        let (_, _, text_from_idle) = term
+            .extract_command_output(Some(sb.total - 1))
+            .expect("fallback from idle prompt");
+        assert_eq!(text_from_idle, "err line 1\nerr line 2");
+
+        // Cursor on command 1's prompt row (row 0) extracts command 1's output (excluding wrapped input).
+        let (sr1, er1, text1) = term
+            .extract_command_output(Some(0))
+            .expect("first command output");
+        assert_eq!(text1, "out1 line a\n\nout1 line b");
+        assert!(sr1 >= 2 && er1 == sr1 + 2);
+
+        // Cursor inside command 1's output also extracts command 1's full output block.
+        let (_, _, text1_from_body) = term
+            .extract_command_output(Some(sr1 + 1))
+            .expect("first command output from body");
+        assert_eq!(text1_from_body, "out1 line a\n\nout1 line b");
+    }
+
+    #[test]
+    fn handles_osc0_osc2_osc4_osc10_12_osc104_110_112_osc9_9_and_osc1337() {
+        let mut term = Terminal::new(40, 4, 10, 20).expect("terminal init");
+        let base = term.snapshot_frame();
+
+        // OSC 0 and OSC 2 window title updates.
+        term.vt_write(b"\x1b]0;title-zero\x07");
+        assert_eq!(term.take_title_if_changed().as_deref(), Some("title-zero"));
+        term.vt_write(b"\x1b]2;title-two\x1b\\");
+        assert_eq!(term.take_title_if_changed().as_deref(), Some("title-two"));
+
+        // OSC 4 palette override, query, and OSC 104 reset.
+        term.vt_write(b"\x1b]4;1;rgb:12/34/56\x07\x1b[31mR\x1b[0m");
+        let after_osc4 = term.snapshot_frame();
+        assert_eq!(
+            after_osc4.cell(0, 0).unwrap().fg,
+            Rgb::new(0x12, 0x34, 0x56)
+        );
+        term.vt_write(b"\x1b]4;1;?\x07");
+        let osc4_reply: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
+        assert!(
+            osc4_reply
+                .windows(b"4;1;rgb:".len())
+                .any(|w| w == b"4;1;rgb:"),
+            "expected OSC 4 query reply, got {:?}",
+            String::from_utf8_lossy(&osc4_reply)
+        );
+        term.vt_write(b"\x1b]104;1\x07");
+        let after_osc104 = term.snapshot_frame();
+        assert_eq!(
+            after_osc104.cell(0, 0).unwrap().fg,
+            Theme::kanagawa().ansi_16[1]
+        );
+
+        // OSC 10/11/12 fg/bg/cursor overrides and OSC 110/111/112 resets.
+        term.vt_write(b"\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07");
+        let after_dyn = term.snapshot_frame();
+        assert_eq!(after_dyn.default_fg, Rgb::new(0x11, 0x22, 0x33));
+        assert_eq!(after_dyn.default_bg, Rgb::new(0x44, 0x55, 0x66));
+        assert_eq!(after_dyn.cursor.unwrap().color, Rgb::new(0x77, 0x88, 0x99));
+        term.vt_write(b"\x1b]110\x07\x1b]111\x07\x1b]112\x07");
+        let after_reset = term.snapshot_frame();
+        assert_eq!(after_reset.default_fg, base.default_fg);
+        assert_eq!(after_reset.default_bg, base.default_bg);
+        assert_eq!(
+            after_reset.cursor.unwrap().color,
+            base.cursor.unwrap().color
+        );
+
+        // OSC 9;9 ConEmu pwd + OSC 1337 CurrentDir & Copy.
+        term.vt_write(b"\x1b]9;9;/var/tmp\x07");
+        assert_eq!(term.pwd().as_deref(), Some("/var/tmp"));
+        term.vt_write(b"\x1b]1337;CurrentDir=/etc\x07");
+        assert_eq!(term.pwd().as_deref(), Some("/etc"));
+        term.vt_write(b"\x1b]1337;Copy=:aXRlcm0yLWNvcHk=\x07");
+        let events = term.take_events();
+        assert!(events.contains(&TerminalEvent::ClipboardWrite {
+            location: ClipboardLocation::Standard,
+            text: "iterm2-copy".to_string(),
+        }));
     }
 }

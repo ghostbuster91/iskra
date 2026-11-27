@@ -47,6 +47,12 @@ pub enum CopyCommand {
     ScrollBottom,
     ScrollToRow(u64),
     JumpPrompt(isize),
+    YankCommandOutput {
+        at_row: Option<u64>,
+    },
+    SelectCommandOutput {
+        at_row: Option<u64>,
+    },
     SearchScrollback {
         query: String,
     },
@@ -270,6 +276,28 @@ impl CopyMode {
         let max_off = sb.total.saturating_sub(rows);
         let target_off = self.cursor.0.saturating_sub(half).min(max_off);
         CopyCommand::ScrollToRow(target_off)
+    }
+
+    /// Visually select an inclusive absolute row range `(start_row..=end_row)` in Line mode
+    /// and scroll the viewport if needed to show the cursor.
+    pub fn select_line_range(
+        &mut self,
+        start_row: u64,
+        end_row: u64,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        let max_row = sb.total.saturating_sub(1);
+        let max_col = frame.cols.saturating_sub(1);
+        let sr = start_row.min(max_row);
+        let er = end_row.min(max_row);
+        let (sr, er) = if sr <= er { (sr, er) } else { (er, sr) };
+        self.visual = Some(VisualSelection {
+            anchor: (sr, 0),
+            mode: SelectionMode::Line,
+        });
+        self.cursor = (er, max_col);
+        self.ensure_cursor_visible_cmd(frame, sb)
     }
 
     /// Clamp cursor/selection to this pane's current dimensions and refresh active Flash targets.
@@ -535,6 +563,12 @@ impl CopyMode {
                 }
                 self.ensure_cursor_visible_cmd(frame, sb)
             }
+            Some("O") => CopyCommand::SelectCommandOutput {
+                at_row: Some(self.cursor.0),
+            },
+            Some("Y") => CopyCommand::YankCommandOutput {
+                at_row: Some(self.cursor.0),
+            },
             Some("y") => {
                 if self.visual.is_none() {
                     // `y` without an active selection yanks the current line cleanly.
@@ -1288,5 +1322,42 @@ mod tests {
             cmd,
             CopyCommand::HintYank("https://example.org/a".to_string())
         );
+    }
+
+    #[test]
+    fn copy_mode_y_and_o_query_and_select_osc133_command_output() {
+        let frame = frame_from_lines(&["$ ls", "alpha", "beta", "$ "], 20);
+        let sb = WireScrollbar {
+            total: 4,
+            offset: 0,
+            len: 4,
+        };
+        let mods = Modifiers::default();
+        let mut cm = CopyMode::enter(PaneId(7), &frame, sb);
+        cm.cursor = (3, 2);
+
+        assert_eq!(
+            cm.handle_key(Key::KeyY, Some("Y"), &mods, &frame, sb),
+            CopyCommand::YankCommandOutput { at_row: Some(3) }
+        );
+        assert_eq!(
+            cm.handle_key(Key::KeyO, Some("O"), &mods, &frame, sb),
+            CopyCommand::SelectCommandOutput { at_row: Some(3) }
+        );
+
+        let sel_cmd = cm.select_line_range(1, 2, &frame, sb);
+        assert_eq!(sel_cmd, CopyCommand::Redraw);
+        assert_eq!(
+            cm.visual,
+            Some(VisualSelection {
+                anchor: (1, 0),
+                mode: SelectionMode::Line,
+            })
+        );
+        assert_eq!(cm.cursor, (2, 19));
+        assert_eq!(cm.visual_row_span(&frame, sb, 0), None);
+        assert_eq!(cm.visual_row_span(&frame, sb, 1), Some((0, 19)));
+        assert_eq!(cm.visual_row_span(&frame, sb, 2), Some((0, 19)));
+        assert_eq!(cm.visual_row_span(&frame, sb, 3), None);
     }
 }

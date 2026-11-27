@@ -382,7 +382,7 @@ fn usage() {
            iskra close-popup                        Close active floating popup\n  \
            iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
-           iskra capture <target> [-n LINES]        Capture viewport or last N scrollback lines\n  \
+           iskra capture <target> [-n LINES | --last-output]  Capture viewport, scrollback tail, or last OSC 133 output\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
            iskra wt <add|list|open|close|remove|merge|path> ...  Native git worktree manager\n  \
            iskra theme <name|list>                  Switch active theme live or list built-in themes\n  \
@@ -489,6 +489,12 @@ fn format_event_human(ev: &WireEvent) -> String {
         } => match progress {
             Some(p) => format!("pane={} state={} progress={p}%", pane.0, state.as_str()),
             None => format!("pane={} state={}", pane.0, state.as_str()),
+        },
+        WireEventKind::PaneCommandFinished {
+            pane, exit_code, ..
+        } => match exit_code {
+            Some(code) => format!("pane={} exit={code}", pane.0),
+            None => format!("pane={}", pane.0),
         },
         WireEventKind::ProgramStatusChanged {
             pane,
@@ -2041,6 +2047,7 @@ fn main() {
         Some("capture") => {
             let mut target: Option<String> = None;
             let mut lines: Option<usize> = None;
+            let mut last_output = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2052,6 +2059,9 @@ fn main() {
                                 .unwrap_or_else(|| fail("invalid integer for -n/--lines")),
                         );
                     }
+                    "--last-output" => {
+                        last_output = true;
+                    }
                     other if !other.starts_with('-') && target.is_none() => {
                         target = Some(other.to_string());
                     }
@@ -2059,16 +2069,39 @@ fn main() {
                 }
                 i += 1;
             }
-            let target = target.unwrap_or_else(|| fail("usage: iskra capture <target> [-n LINES]"));
+            let target = target.unwrap_or_else(|| {
+                fail("usage: iskra capture <target> [-n LINES | --last-output]")
+            });
             let overview = get_overview_or_fail(&socket);
             let panes = resolve_target_panes(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
             let pane = panes[0];
-            match rpc(&socket, ClientMsg::CapturePane { pane, lines }) {
-                Ok(ServerMsg::CapturedText { text, .. }) => println!("{text}"),
-                Ok(ServerMsg::Error { message }) => fail(message),
-                Ok(other) => fail(format!("unexpected reply: {other:?}")),
-                Err(e) => fail(e),
+            if last_output {
+                match rpc(
+                    &socket,
+                    ClientMsg::QueryCommandOutput {
+                        pane,
+                        at_row: None,
+                        yank: true,
+                    },
+                ) {
+                    Ok(ServerMsg::CommandOutputRange {
+                        text: Some(text), ..
+                    }) => println!("{text}"),
+                    Ok(ServerMsg::CommandOutputRange { text: None, .. }) => {
+                        fail_code(1, "no OSC 133 command output found in pane");
+                    }
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
+            } else {
+                match rpc(&socket, ClientMsg::CapturePane { pane, lines }) {
+                    Ok(ServerMsg::CapturedText { text, .. }) => println!("{text}"),
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
             }
         }
         Some("layout-apply") => {

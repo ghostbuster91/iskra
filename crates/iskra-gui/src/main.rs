@@ -798,6 +798,42 @@ impl App {
             ServerMsg::ExtractedText { text, .. } => {
                 self.finish_yank(text, true);
             }
+            ServerMsg::CommandOutputRange { pane, range, text } => {
+                if let Some(txt) = text {
+                    let exit_cm = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
+                    self.finish_yank(txt, exit_cm);
+                } else if let Some((sr, er)) = range {
+                    if let Some(frame) = self.frames.get(&pane).cloned() {
+                        let sb =
+                            self.pane_scrollbars
+                                .get(&pane)
+                                .copied()
+                                .unwrap_or(WireScrollbar {
+                                    total: u64::from(frame.rows),
+                                    offset: 0,
+                                    len: u64::from(frame.rows),
+                                });
+                        let need_new = self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane);
+                        if need_new {
+                            self.selection = None;
+                            self.selecting = false;
+                            self.copy_mode = Some(CopyMode::enter(pane, &frame, sb));
+                        }
+                        let cmd = self
+                            .copy_mode
+                            .as_mut()
+                            .map(|cm| cm.select_line_range(sr, er, &frame, sb))
+                            .unwrap_or(CopyCommand::None);
+                        self.execute_copy_command(pane, cmd);
+                    }
+                } else {
+                    self.show_toast(
+                        "Command output",
+                        "No OSC 133 output found",
+                        Duration::from_millis(1600),
+                    );
+                }
+            }
             ServerMsg::FrameUpdate(upd) => {
                 let pane_id = upd.pane;
                 if upd.seq != 0 {
@@ -956,6 +992,20 @@ impl App {
             }
             CopyCommand::JumpPrompt(delta) => {
                 let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
+            }
+            CopyCommand::YankCommandOutput { at_row } => {
+                let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                    pane,
+                    at_row,
+                    yank: true,
+                });
+            }
+            CopyCommand::SelectCommandOutput { at_row } => {
+                let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                    pane,
+                    at_row,
+                    yank: false,
+                });
             }
             CopyCommand::SearchScrollback { query } => {
                 let _ = self.client.send(&ClientMsg::SearchScrollback {
@@ -1462,6 +1512,24 @@ impl App {
             LocalAction::JumpPrompt(delta) => {
                 if !sidebar_focused && let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
+                }
+            }
+            LocalAction::YankLastOutput if action == WireKeyAction::Press => {
+                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                    let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                        pane,
+                        at_row: None,
+                        yank: true,
+                    });
+                }
+            }
+            LocalAction::SelectLastOutput if action == WireKeyAction::Press => {
+                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                    let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                        pane,
+                        at_row: None,
+                        yank: false,
+                    });
                 }
             }
             LocalAction::NewTab if action == WireKeyAction::Press => {

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -462,6 +462,11 @@ pub enum WireEventKind {
         state: WireProgressState,
         progress: Option<u8>,
     },
+    PaneCommandFinished {
+        tab: Option<TabId>,
+        pane: PaneId,
+        exit_code: Option<i32>,
+    },
     ProgramStatusChanged {
         tab: Option<TabId>,
         pane: PaneId,
@@ -493,6 +498,7 @@ impl WireEventKind {
         "pane.bell",
         "pane.notification",
         "pane.progress",
+        "pane.command_finished",
         "status.changed",
         "config.reloaded",
     ];
@@ -521,6 +527,7 @@ impl WireEventKind {
             Self::PaneBell { .. } => "pane.bell",
             Self::PaneNotification { .. } => "pane.notification",
             Self::PaneProgress { .. } => "pane.progress",
+            Self::PaneCommandFinished { .. } => "pane.command_finished",
             Self::ProgramStatusChanged { .. } => "status.changed",
             Self::ConfigReloaded => "config.reloaded",
         }
@@ -820,6 +827,17 @@ pub enum ClientMsg {
         pane: PaneId,
         delta: isize,
     },
+    /// Locate (and optionally extract) an OSC 133 command's output range.
+    ///
+    /// - `at_row: None`: targets the most recent non-empty command output.
+    /// - `at_row: Some(row)`: targets the command output enclosing `row` (falling back to the
+    ///   preceding command when `row` is on an idle prompt).
+    /// - `yank: true`: also extracts and returns the plain-text output in `ServerMsg::CommandOutputRange`.
+    QueryCommandOutput {
+        pane: PaneId,
+        at_row: Option<u64>,
+        yank: bool,
+    },
     /// Query the OSC 8 hyperlink URI at a 0-based viewport `(row, col)` cell.
     QueryHyperlink {
         pane: PaneId,
@@ -1065,6 +1083,14 @@ pub enum ServerMsg {
     ExtractedText {
         pane: PaneId,
         text: String,
+    },
+    /// Response to `ClientMsg::QueryCommandOutput`.
+    CommandOutputRange {
+        pane: PaneId,
+        /// Inclusive absolute screen row range `(start_row, end_row)` if an OSC 133 output block exists.
+        range: Option<(u64, u64)>,
+        /// Extracted plain text when requested with `yank: true`.
+        text: Option<String>,
     },
     SessionClosed {
         session: SessionId,

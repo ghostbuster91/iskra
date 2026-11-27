@@ -975,6 +975,16 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::JumpPrompt(1)),
     );
     push(
+        "Prompt: Yank Last Command Output".to_string(),
+        Some("Copy: Y".to_string()),
+        PaletteAction::Local(LocalAction::YankLastOutput),
+    );
+    push(
+        "Prompt: Select Last Command Output".to_string(),
+        Some("Copy: O".to_string()),
+        PaletteAction::Local(LocalAction::SelectLastOutput),
+    );
+    push(
         "Clipboard: Copy Selection".to_string(),
         Some("Ctrl+Shift+C".to_string()),
         PaletteAction::Local(LocalAction::CopySelection),

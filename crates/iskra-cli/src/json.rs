@@ -339,6 +339,16 @@ pub fn event(ev: &WireEvent) -> String {
             escape_str(state.as_str()),
             opt_u8(*progress)
         ),
+        WireEventKind::PaneCommandFinished {
+            tab,
+            pane,
+            exit_code,
+        } => format!(
+            ",\"tab\":{},\"pane\":{},\"exit_code\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            opt_i32(*exit_code)
+        ),
         WireEventKind::ProgramStatusChanged {
             tab,
             pane,
@@ -422,6 +432,22 @@ mod tests {
         assert_eq!(
             event(&ev),
             "{\"seq\":7,\"timestamp_ms\":1700000000000,\"type\":\"pane.exited\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"floating\":false,\"exit_code\":0,\"signal\":null}"
+        );
+
+        let cmd_ev = WireEvent {
+            seq: 8,
+            timestamp_ms: 1_700_000_000_123,
+            session: Some(SessionId(1)),
+            session_name: Some("main".to_string()),
+            kind: WireEventKind::PaneCommandFinished {
+                tab: Some(TabId(2)),
+                pane: PaneId(5),
+                exit_code: Some(127),
+            },
+        };
+        assert_eq!(
+            event(&cmd_ev),
+            "{\"seq\":8,\"timestamp_ms\":1700000000123,\"type\":\"pane.command_finished\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"exit_code\":127}"
         );
     }
 

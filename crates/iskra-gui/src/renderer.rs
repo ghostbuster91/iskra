@@ -960,10 +960,7 @@ impl GpuRenderer {
         let bar_y = (vh - bar_h).max(0.0);
         let sidebar_w = chrome.sidebar.width_px(m.width, vw);
         let content_x = sidebar_w + padding;
-        let clear_bg = layout
-            .and_then(|l| frames.get(&l.focused_pane))
-            .map(|f| f.default_bg)
-            .unwrap_or(fallback_frame.default_bg);
+        let clear_bg = resolve_window_clear_bg(layout, frames, fallback_frame.default_bg);
 
         if let Some(layout) = layout {
             let tiled: Vec<&PanePlacement> = layout.panes.iter().filter(|p| !p.floating).collect();
@@ -978,6 +975,16 @@ impl GpuRenderer {
                 let ph = p.rect.rows as f32 * m.height;
 
                 if let Some(frame) = frames.get(&p.pane) {
+                    // Isolate per-pane OSC 11 / OSC 111 default_bg overrides in split layouts.
+                    if frame.default_bg != clear_bg {
+                        self.instances.push(Instance::solid(
+                            ox,
+                            oy,
+                            pw,
+                            ph,
+                            frame.default_bg.to_f32_rgba(1.0),
+                        ));
+                    }
                     Self::emit_pane_contents(
                         &mut self.instances,
                         &mut self.glyphs,
@@ -1400,7 +1407,7 @@ impl GpuRenderer {
                         colors.copy_cursor_bg,
                         colors.copy_cursor_fg,
                         format!(
-                            "L {}/{} C {}{search_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · q:exit]",
+                            "L {}/{} C {}{search_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · q:exit]",
                             cm.cursor.0 + 1,
                             total,
                             cm.cursor.1 + 1
@@ -1583,16 +1590,20 @@ impl GpuRenderer {
                 // Dimmed backdrop
                 self.instances
                     .push(Instance::solid(0.0, 0.0, vw, vh, colors.popup_backdrop));
-                // Rounded GPU popup container
+                // Rounded GPU popup container (honoring popup pane's own OSC 11 default_bg).
+                let pop_bg = frames
+                    .get(&pop.pane)
+                    .map(|f| f.default_bg)
+                    .unwrap_or(clear_bg);
                 self.instances.push(Instance::rounded(
                     (ox - frame_pad).max(0.0),
                     (oy - frame_pad).max(0.0),
                     pw + frame_pad * 2.0,
                     ph + frame_pad * 2.0,
                     [
-                        clear_bg.r as f32 / 255.0,
-                        clear_bg.g as f32 / 255.0,
-                        clear_bg.b as f32 / 255.0,
+                        pop_bg.r as f32 / 255.0,
+                        pop_bg.g as f32 / 255.0,
+                        pop_bg.b as f32 / 255.0,
                         0.98,
                     ],
                 ));
@@ -2824,6 +2835,28 @@ fn compute_help_overlay_layout(
     }
 }
 
+/// Choose the GPU render-pass clear background color:
+/// - Single tiled pane: match that pane's `default_bg` so outer padding seamlessly follows OSC 11.
+/// - Split tiled panes: keep the configured theme background (`fallback_bg`) so each pane can
+///   paint its own isolated `default_bg` backdrop rect without bleeding into sibling panes.
+fn resolve_window_clear_bg(
+    layout: Option<&LayoutSnapshot>,
+    frames: &HashMap<PaneId, Frame>,
+    fallback_bg: iskra_vt::Rgb,
+) -> iskra_vt::Rgb {
+    let Some(layout) = layout else {
+        return fallback_bg;
+    };
+    let mut tiled = layout.panes.iter().filter(|p| !p.floating);
+    match (tiled.next(), tiled.next()) {
+        (Some(only), None) => frames
+            .get(&only.pane)
+            .map(|f| f.default_bg)
+            .unwrap_or(fallback_bg),
+        _ => fallback_bg,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2944,5 +2977,69 @@ mod tests {
             item,
             HelpOverlayItem::Text { text, .. } if text.contains("Esc")
         )));
+    }
+
+    #[test]
+    fn window_clear_bg_tracks_single_pane_osc11_and_isolates_splits() {
+        let theme_bg = iskra_vt::Rgb::new(0x1f, 0x1f, 0x28);
+        let osc11_bg = iskra_vt::Rgb::new(0x00, 0x2b, 0x36);
+        let fg = iskra_vt::Rgb::new(0xdc, 0xd7, 0xba);
+
+        let mut frames = HashMap::new();
+        frames.insert(PaneId(1), Frame::blank(80, 24, fg, osc11_bg));
+        frames.insert(PaneId(2), Frame::blank(80, 24, fg, theme_bg));
+
+        let single_layout = LayoutSnapshot {
+            session: iskra_proto::SessionId(1),
+            session_name: "main".to_string(),
+            total_cols: 80,
+            total_rows: 24,
+            tabs: Vec::new(),
+            active_tab: TabId(1),
+            focused_pane: PaneId(1),
+            zoomed: false,
+            panes: vec![PanePlacement {
+                pane: PaneId(1),
+                rect: iskra_proto::Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+                focused: true,
+                floating: false,
+                title: String::new(),
+                cwd: None,
+                process: None,
+                agent: None,
+            }],
+        };
+        // Single tiled pane: outer window clear_bg follows the pane's OSC 11 background.
+        assert_eq!(
+            resolve_window_clear_bg(Some(&single_layout), &frames, theme_bg),
+            osc11_bg
+        );
+
+        // Split layout: window clear_bg stays at the theme background so OSC 11 stays isolated per pane.
+        let mut split_layout = single_layout;
+        split_layout.panes.push(PanePlacement {
+            pane: PaneId(2),
+            rect: iskra_proto::Rect {
+                x: 40,
+                y: 0,
+                cols: 40,
+                rows: 24,
+            },
+            focused: false,
+            floating: false,
+            title: String::new(),
+            cwd: None,
+            process: None,
+            agent: None,
+        });
+        assert_eq!(
+            resolve_window_clear_bg(Some(&split_layout), &frames, theme_bg),
+            theme_bg
+        );
     }
 }
