@@ -42,7 +42,7 @@ A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/
 ## 2. Collapsible GPU Agent Sidebar & Live Session Switcher
 
 - **Toggle Sidebar:** `Ctrl+b b` or `Ctrl+Shift+B` (cleanly resizes the tiled viewport so panes never overlap; configurable via `[sidebar]` in `~/.config/iskra/config.toml`).
-- **Focus Sidebar (`Ctrl+b B`):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` to close tab, `Esc`/`h` to return to the terminal.
+- **Focus Sidebar (`Ctrl+b B` or `Alt+Left` from leftmost pane):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` to close tab, `Ctrl+b x` to hide the sidebar, `Alt+Right`/`Esc`/`h` to return to the terminal.
 - **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
 - **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◆` waiting, `✓` done, `!` error) and matching accent underlines.
 

@@ -392,7 +392,7 @@ fn key_to_config_token(key: Key) -> Option<&'static str> {
     })
 }
 
-fn is_modifier_key(key: Key) -> bool {
+pub fn is_modifier_key(key: Key) -> bool {
     matches!(
         key,
         Key::ShiftLeft

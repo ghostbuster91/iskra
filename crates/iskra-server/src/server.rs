@@ -59,6 +59,7 @@ struct Pane {
     cell_height_px: u32,
     title: String,
     pwd: Option<String>,
+    cwd_dirty: bool,
     agent_status: Option<WireAgentStatus>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
@@ -73,6 +74,9 @@ struct Tab {
     /// Stable 1-based sparse slot number (never renumbered when other tabs close).
     slot: usize,
     name: String,
+    /// `true` when explicitly named via `NewTab { name: Some(_) }` or `RenameTab`.
+    /// Otherwise the tab name tracks the last segment of its active pane's current directory.
+    custom_name: bool,
     tree: SplitNode,
     active_pane: PaneId,
     zoomed: bool,
@@ -582,12 +586,21 @@ impl ServerState {
                 }
             }
             ClientMsg::Paste { pane, text } => {
+                let mut need_scroll_redraw = false;
                 if let Some(p) = self.panes.get_mut(&pane) {
+                    if p.scrolled_up {
+                        p.terminal.scroll_bottom();
+                        p.scrolled_up = false;
+                        need_scroll_redraw = true;
+                    }
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
                         p.immediate_flush_requested = true;
                     }
+                }
+                if need_scroll_redraw {
+                    self.broadcast_pane_frame(pane, true);
                 }
             }
             ClientMsg::Scroll { pane, delta } => {
@@ -920,6 +933,7 @@ impl ServerState {
                 for s in self.sessions.values_mut() {
                     if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
                         t.name = name.clone();
+                        t.custom_name = true;
                         found_sid = Some(s.id);
                         break;
                     }
@@ -1058,6 +1072,7 @@ impl ServerState {
                     }
                 };
                 if moved {
+                    self.sync_active_tab_name(sid);
                     self.transition_focus(sid, Some(prev), next);
                     if unzoomed {
                         self.apply_session_layout_sizes(sid);
@@ -1093,6 +1108,7 @@ impl ServerState {
                     }
                 }
                 if found {
+                    self.sync_active_tab_name(sid);
                     let next = self.sessions[&sid].focused_pane();
                     self.transition_focus(sid, Some(prev), next);
                     self.apply_session_layout_sizes(sid);
@@ -1654,6 +1670,7 @@ impl ServerState {
                 cell_height_px,
                 title: String::new(),
                 pwd: None,
+                cwd_dirty: false,
                 agent_status: None,
                 scrolled_up: false,
                 sync_deferred_since: None,
@@ -1682,6 +1699,45 @@ impl ServerState {
         pane.pty.current_cwd()
     }
 
+    fn sync_tab_name_for_pane(&mut self, pane_id: PaneId) -> Option<SessionId> {
+        let (sid, tid) = self
+            .panes
+            .get(&pane_id)
+            .and_then(|p| Some((p.session_id, p.tab_id?)))?;
+        let is_auto_active = self.sessions.get(&sid).is_some_and(|s| {
+            s.tabs
+                .iter()
+                .any(|t| t.id == tid && !t.custom_name && t.active_pane == pane_id)
+        });
+        if !is_auto_active {
+            return None;
+        }
+        let new_name = self
+            .pane_cwd(pane_id)
+            .as_deref()
+            .and_then(tab_name_from_cwd)?;
+        let tab = self
+            .sessions
+            .get_mut(&sid)?
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tid)?;
+        if tab.name != new_name {
+            tab.name = new_name;
+            Some(sid)
+        } else {
+            None
+        }
+    }
+
+    fn sync_active_tab_name(&mut self, session_id: SessionId) -> bool {
+        let active_pane = match self.sessions.get(&session_id) {
+            Some(s) if !s.active_tab().custom_name => s.active_tab().active_pane,
+            _ => return false,
+        };
+        self.sync_tab_name_for_pane(active_pane).is_some()
+    }
+
     fn create_session(
         &mut self,
         name: String,
@@ -1707,10 +1763,22 @@ impl ServerState {
             None,
         )?;
 
+        let initial_name = self
+            .pane_cwd(pane_id)
+            .as_deref()
+            .and_then(tab_name_from_cwd)
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|p| tab_name_from_cwd(&p.to_string_lossy()))
+            })
+            .unwrap_or_else(|| "1".to_string());
+
         let tab = Tab {
             id: tab_id,
             slot: 1,
-            name: "1".to_string(),
+            name: initial_name,
+            custom_name: false,
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
             zoomed: false,
@@ -1775,10 +1843,31 @@ impl ServerState {
             effective_cwd,
             command,
         )?;
+        let explicit_name = name.filter(|n| !n.trim().is_empty());
+        let (tab_name, custom_name) = match explicit_name {
+            Some(n) => (n, true),
+            None => {
+                let auto = effective_cwd
+                    .and_then(tab_name_from_cwd)
+                    .or_else(|| {
+                        self.pane_cwd(pane_id)
+                            .as_deref()
+                            .and_then(tab_name_from_cwd)
+                    })
+                    .or_else(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .and_then(|p| tab_name_from_cwd(&p.to_string_lossy()))
+                    })
+                    .unwrap_or_else(|| target_slot.to_string());
+                (auto, false)
+            }
+        };
         let tab = Tab {
             id: tab_id,
             slot: target_slot,
-            name: name.unwrap_or_else(|| target_slot.to_string()),
+            name: tab_name,
+            custom_name,
             tree: SplitNode::leaf(pane_id),
             active_pane: pane_id,
             zoomed: false,
@@ -1855,6 +1944,9 @@ impl ServerState {
                 tab.active_pane = new_pane;
                 s.active_tab_idx = tab_idx;
             }
+        }
+        if focus {
+            self.sync_tab_name_for_pane(new_pane);
         }
         self.apply_session_layout_sizes(session_id);
         let next_focused = self.sessions[&session_id].focused_pane();
@@ -2004,6 +2096,7 @@ impl ServerState {
                         if let Some(title) = pane.terminal.take_title_if_changed() {
                             pane.title = title;
                         }
+                        pane.cwd_dirty = true;
                         let events = pane.terminal.take_events();
                         let defer = if pane.terminal.sync_output_enabled() {
                             pane.sync_deferred_since.get_or_insert_with(Instant::now);
@@ -2062,6 +2155,10 @@ impl ServerState {
                     }
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
                         pane.pwd = pwd;
+                        pane.cwd_dirty = false;
+                    }
+                    if let Some(sid) = self.sync_tab_name_for_pane(pane_id) {
+                        self.broadcast_layout_and_frames(sid, false);
                     }
                 }
                 TerminalEvent::ClipboardWrite { location, text } => {
@@ -2604,6 +2701,15 @@ impl ServerState {
             if prev_focused == pane_id && self.sessions[&sid].window_focused {
                 self.send_focus_event(next_focused, true);
             }
+            if let Some(tid) = pane.tab_id
+                && let Some(active_pane) = self
+                    .sessions
+                    .get(&sid)
+                    .and_then(|s| s.tabs.iter().find(|t| t.id == tid))
+                    .map(|t| t.active_pane)
+            {
+                self.sync_tab_name_for_pane(active_pane);
+            }
             self.apply_session_layout_sizes(sid);
             self.broadcast_layout_and_frames(sid, true);
             self.broadcast_overview_if_needed();
@@ -2657,6 +2763,7 @@ impl ServerState {
         }
         let mut sync_timed_out = Vec::new();
         let mut exited = Vec::new();
+        let mut cwd_check_panes = Vec::new();
         for (&pid, pane) in &mut self.panes {
             if pane.pty.has_pending_writes() {
                 let _ = pane.pty.flush_writes();
@@ -2668,8 +2775,13 @@ impl ServerState {
                 pane.sync_deferred_since = None;
                 sync_timed_out.push(pid);
             }
-            if check_reap && pane.pty.child_exited() {
-                exited.push(pid);
+            if check_reap {
+                if pane.pty.child_exited() {
+                    exited.push(pid);
+                } else if pane.cwd_dirty && pane.pwd.is_none() {
+                    pane.cwd_dirty = false;
+                    cwd_check_panes.push(pid);
+                }
             }
         }
         for pid in sync_timed_out {
@@ -2678,6 +2790,17 @@ impl ServerState {
         for pid in exited {
             self.dirty_panes.remove(&pid);
             self.handle_pane_exited(pid);
+        }
+        if !cwd_check_panes.is_empty() {
+            let mut changed_sessions = HashSet::new();
+            for pid in cwd_check_panes {
+                if let Some(sid) = self.sync_tab_name_for_pane(pid) {
+                    changed_sessions.insert(sid);
+                }
+            }
+            for sid in changed_sessions {
+                self.broadcast_layout_and_frames(sid, false);
+            }
         }
     }
 
@@ -2740,6 +2863,27 @@ impl ServerState {
             }
         }
         timeout
+    }
+}
+
+/// Extract the display name for an automatic tab from a directory path's last segment
+/// (e.g. `"/home/user/workspace/iskra"` -> `"iskra"`, `"/"` -> `"/"`).
+fn tab_name_from_cwd(cwd: &str) -> Option<String> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if let Some(name) = path.file_name() {
+        let s = name.to_string_lossy();
+        if !s.is_empty() {
+            return Some(s.into_owned());
+        }
+    }
+    if trimmed.starts_with('/') {
+        Some("/".to_string())
+    } else {
+        None
     }
 }
 
@@ -4018,6 +4162,199 @@ mod tests {
             other => panic!("expected OverviewUpdate, got {other:?}"),
         }
 
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn tab_name_from_cwd_extracts_last_segment() {
+        assert_eq!(
+            tab_name_from_cwd("/home/kghost/workspace/iskra").as_deref(),
+            Some("iskra")
+        );
+        assert_eq!(
+            tab_name_from_cwd("/home/kghost/workspace/iskra/").as_deref(),
+            Some("iskra")
+        );
+        assert_eq!(tab_name_from_cwd("/tmp").as_deref(), Some("tmp"));
+        assert_eq!(tab_name_from_cwd("/").as_deref(), Some("/"));
+        assert_eq!(tab_name_from_cwd("///").as_deref(), Some("/"));
+        assert_eq!(tab_name_from_cwd(""), None);
+    }
+
+    #[test]
+    fn tab_names_inherit_cwd_segment_and_respect_custom_renames() {
+        let sock = temp_sock("tab-cwd-name");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_sock = sock.clone();
+        let srv_shutdown = shutdown.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let dir_a = std::env::temp_dir().join(format!("iskra-tab-alpha-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("iskra-tab-beta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("cwdnames".to_string()),
+                cols: 80,
+                rows: 24,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let (tab1, pane1) = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { tab, pane, .. }) => (tab, pane),
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        // Initial tab name inherits the last segment of the current working directory.
+        let mut ctl = connect_ready(&sock);
+        let expected_init = std::env::current_dir()
+            .ok()
+            .and_then(|p| tab_name_from_cwd(&p.to_string_lossy()))
+            .unwrap();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::GetLayout {
+                session: Some("cwdnames".to_string()),
+            },
+        )
+        .unwrap();
+        let init_layout = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(init_layout.tabs[0].name, expected_init);
+
+        // Emit OSC 7 for `dir_a` -> tab name updates immediately to `dir_a`'s last segment.
+        let dir_a_str = dir_a.to_string_lossy().into_owned();
+        let dir_a_name = dir_a.file_name().unwrap().to_string_lossy().into_owned();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: pane1,
+                text: format!(
+                    "cd '{}' && printf '\\033]7;file://localhost{}\\007' && printf 'OSC7_%s\\n' A\n",
+                    dir_a_str, dir_a_str
+                ),
+                refuse_if_waiting: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        wait_capture_contains(&sock, pane1, "OSC7_A");
+
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::GetLayout {
+                session: Some("cwdnames".to_string()),
+            },
+        )
+        .unwrap();
+        let after_osc7 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(after_osc7.tabs[0].name, dir_a_name);
+
+        // New tab without explicit name inherits the CWD and its last segment as tab name.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("cwdnames".to_string()),
+                name: None,
+                cwd: Some(dir_b.to_string_lossy().into_owned()),
+                command: None,
+                focus: false,
+            },
+        )
+        .unwrap();
+        let tab2 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::PaneCreated { tab, .. }) => tab,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let dir_b_name = dir_b.file_name().unwrap().to_string_lossy().into_owned();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::GetLayout {
+                session: Some("cwdnames".to_string()),
+            },
+        )
+        .unwrap();
+        let with_tab2 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(
+            with_tab2.tabs.iter().find(|t| t.id == tab2).unwrap().name,
+            dir_b_name
+        );
+
+        // Manual RenameTab pins the name so subsequent OSC 7 changes do not overwrite it.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::RenameTab {
+                tab: tab1,
+                name: "pinned".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        let dir_b_str = dir_b.to_string_lossy().into_owned();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: pane1,
+                text: format!(
+                    "cd '{}' && printf '\\033]7;file://localhost{}\\007' && printf 'OSC7_%s\\n' B\n",
+                    dir_b_str, dir_b_str
+                ),
+                refuse_if_waiting: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        wait_capture_contains(&sock, pane1, "OSC7_B");
+
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::GetLayout {
+                session: Some("cwdnames".to_string()),
+            },
+        )
+        .unwrap();
+        let after_pinned = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::LayoutUpdate(l)) => l,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(
+            after_pinned
+                .tabs
+                .iter()
+                .find(|t| t.id == tab1)
+                .unwrap()
+                .name,
+            "pinned"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }

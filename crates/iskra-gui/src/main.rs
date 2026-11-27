@@ -1,6 +1,6 @@
 //! `iskra-gui` Slice 4A entrypoint: configurable, themed multi-pane Wayland + `wgpu` client attached to `iskra-server`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -11,8 +11,8 @@ use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::HintAction;
 use iskra_gui::keys::{
-    KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, to_wire_key_event,
-    translate_mods,
+    KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, is_modifier_key,
+    to_wire_key_event, translate_mods,
 };
 use iskra_gui::renderer::{GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, tab_bar_height};
 use iskra_gui::selection::{Selection, SelectionMode};
@@ -20,9 +20,9 @@ use iskra_gui::sidebar::{SidebarCommand, SidebarHitbox, SidebarState, SidebarTar
 use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
-    ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId, WireKeyAction,
-    WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState, WireScrollbar,
-    default_socket_path,
+    ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId,
+    WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState,
+    WireScrollbar, default_socket_path,
 };
 use iskra_vt::{Frame, Key, Rgb};
 
@@ -71,6 +71,7 @@ struct Toast {
 }
 
 struct App {
+    conn: Connection,
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
@@ -106,6 +107,7 @@ struct App {
     sidebar_hitboxes: Vec<SidebarHitbox>,
     sidebar: SidebarState,
     overview_subscribed: bool,
+    pending_focus_moves: VecDeque<bool>,
     kitty_flags: u8,
     last_title: String,
 
@@ -536,6 +538,33 @@ impl App {
         self.pane_hit_at_physical(px, py).map(|(pid, ..)| pid)
     }
 
+    fn has_floating_popup(&self) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|l| l.panes.iter().any(|p| p.floating))
+    }
+
+    fn show_copied_toast(&mut self, text: &str) {
+        let chars = text.chars().count();
+        let lines = text.lines().count().max(1);
+        let preview: String = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(42)
+            .collect();
+        let body = if lines > 1 {
+            format!("{chars} chars · {lines} lines")
+        } else if !preview.is_empty() {
+            preview
+        } else {
+            format!("{chars} chars")
+        };
+        self.show_toast("Copied", body, Duration::from_millis(1600));
+    }
+
     fn set_clipboard_text(&mut self, text: String) {
         if text.is_empty() {
             return;
@@ -548,6 +577,7 @@ impl App {
             );
             source.set_selection(dd, self.last_serial);
             self.copy_source = Some(source);
+            let _ = self.conn.flush();
         }
     }
 
@@ -559,7 +589,10 @@ impl App {
             return;
         };
         let text = sel.extract_text(frame);
-        self.set_clipboard_text(text);
+        if !text.is_empty() {
+            self.show_copied_toast(&text);
+            self.set_clipboard_text(text);
+        }
     }
 
     fn mark_background_pane_attention(&mut self, pane: PaneId) {
@@ -585,10 +618,19 @@ impl App {
             | ServerMsg::Ok
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }
-            | ServerMsg::FocusMoved { .. }
             | ServerMsg::CapturedText { .. }
             | ServerMsg::WaitResult { .. }
             | ServerMsg::SendRefused { .. } => {}
+            ServerMsg::FocusMoved { moved, .. } => {
+                if self.pending_focus_moves.pop_front().unwrap_or(false)
+                    && !moved
+                    && self.sidebar.open
+                    && !self.has_floating_popup()
+                {
+                    self.sidebar.focus_dock(&self.session_name);
+                    self.request_redraw();
+                }
+            }
             ServerMsg::OverviewUpdate(overview) => {
                 self.sidebar.set_overview(overview, &self.session_name);
                 self.request_redraw();
@@ -598,6 +640,7 @@ impl App {
             } => {
                 self.session_name = session_name;
                 self.focused_pane = Some(pane);
+                self.pending_focus_moves.clear();
                 self.window
                     .set_title(format!("iskra [{}]", self.session_name));
                 self.sync_overview_subscription();
@@ -747,6 +790,7 @@ impl App {
                 self.reload_config(false);
             }
             ServerMsg::Error { message } => {
+                self.pending_focus_moves.clear();
                 eprintln!("iskra-server error: {message}");
             }
         }
@@ -832,25 +876,8 @@ impl App {
 
     fn finish_yank(&mut self, text: String, exit_copy_mode: bool) {
         if !text.is_empty() {
-            let chars = text.chars().count();
-            let lines = text.lines().count().max(1);
-            let preview: String = text
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(42)
-                .collect();
+            self.show_copied_toast(&text);
             self.set_clipboard_text(text);
-            let body = if lines > 1 {
-                format!("{chars} chars · {lines} lines")
-            } else if !preview.is_empty() {
-                preview
-            } else {
-                format!("{chars} chars")
-            };
-            self.show_toast("Copied", body, Duration::from_millis(1600));
         }
         if exit_copy_mode {
             self.copy_mode = None;
@@ -1066,7 +1093,7 @@ impl App {
             self.handle_rename_key(&event, action);
             return;
         }
-        if self.sidebar.captures_keys() {
+        if self.sidebar.switcher_open {
             self.handle_sidebar_key(&event, action);
             return;
         }
@@ -1106,16 +1133,21 @@ impl App {
                 if was_leader != self.keys.is_leader_active() {
                     self.request_redraw();
                 }
+                let sidebar_focused = self.sidebar.open && self.sidebar.focused;
                 match local {
                     LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
                         self.show_overlay = !self.show_overlay;
                         self.request_redraw();
                     }
                     LocalAction::CopySelection if action == WireKeyAction::Press => {
-                        self.copy_selection_to_clipboard();
+                        if !sidebar_focused {
+                            self.copy_selection_to_clipboard();
+                        }
                     }
                     LocalAction::PasteClipboard if action == WireKeyAction::Press => {
-                        self.paste_from_clipboard();
+                        if !sidebar_focused {
+                            self.paste_from_clipboard();
+                        }
                     }
                     LocalAction::Detach if action == WireKeyAction::Press => {
                         self.detach_requested = true;
@@ -1123,16 +1155,20 @@ impl App {
                         self.exit = true;
                     }
                     LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
-                        if let Some(pane) = self.focused_pane {
+                        if !sidebar_focused && let Some(pane) = self.focused_pane {
                             let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
                         }
                     }
                     LocalAction::JumpPrompt(delta) => {
-                        if let Some(pane) = self.focused_pane {
+                        if !sidebar_focused && let Some(pane) = self.focused_pane {
                             let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
                         }
                     }
                     LocalAction::NewTab if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         let _ = self.client.send(&ClientMsg::NewTab {
                             session: None,
                             name: None,
@@ -1142,15 +1178,27 @@ impl App {
                         });
                     }
                     LocalAction::NextTab if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         self.select_relative_tab(1);
                     }
                     LocalAction::PrevTab if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         self.select_relative_tab(-1);
                     }
                     LocalAction::SelectTab {
                         index,
                         create_if_missing,
                     } if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         let _ = self.client.send(&ClientMsg::SelectTab {
                             session: None,
                             index,
@@ -1158,6 +1206,10 @@ impl App {
                         });
                     }
                     LocalAction::Split(axis) if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         let _ = self.client.send(&ClientMsg::SplitPane {
                             session: None,
                             pane: None,
@@ -1169,15 +1221,26 @@ impl App {
                         });
                     }
                     LocalAction::ClosePane if action == WireKeyAction::Press => {
-                        let _ = self.client.send(&ClientMsg::ClosePane {
-                            session: None,
-                            pane: self.focused_pane,
-                        });
+                        if sidebar_focused {
+                            self.toggle_sidebar();
+                        } else {
+                            let _ = self.client.send(&ClientMsg::ClosePane {
+                                session: None,
+                                pane: self.focused_pane,
+                            });
+                        }
                     }
                     LocalAction::ToggleZoom if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
                     }
                     LocalAction::StartRenameTab if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                        }
                         if let Some(layout) = self.layout.as_ref() {
                             let cur_name = layout
                                 .tabs
@@ -1190,24 +1253,37 @@ impl App {
                         }
                     }
                     LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
-                        let _ = self
-                            .client
-                            .send(&ClientMsg::FocusDirection { session: None, dir });
+                        if sidebar_focused {
+                            if dir == Direction::Right {
+                                self.sidebar.focused = false;
+                                self.request_redraw();
+                            }
+                        } else {
+                            let try_sidebar = dir == Direction::Left
+                                && self.sidebar.open
+                                && !self.has_floating_popup();
+                            self.pending_focus_moves.push_back(try_sidebar);
+                            let _ = self
+                                .client
+                                .send(&ClientMsg::FocusDirection { session: None, dir });
+                        }
                     }
                     LocalAction::ResizeDir(dir) => {
-                        let _ = self.client.send(&ClientMsg::ResizePane {
-                            session: None,
-                            pane: self.focused_pane,
-                            dir,
-                            delta: 0.05,
-                        });
+                        if !sidebar_focused {
+                            let _ = self.client.send(&ClientMsg::ResizePane {
+                                session: None,
+                                pane: self.focused_pane,
+                                dir,
+                                delta: 0.05,
+                            });
+                        }
                     }
                     LocalAction::TogglePopup if action == WireKeyAction::Press => {
-                        let has_popup = self
-                            .layout
-                            .as_ref()
-                            .is_some_and(|l| l.panes.iter().any(|p| p.floating));
-                        if has_popup {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
+                        if self.has_floating_popup() {
                             let _ = self.client.send(&ClientMsg::ClosePopup { session: None });
                         } else {
                             let _ = self.client.send(&ClientMsg::OpenPopup {
@@ -1232,6 +1308,9 @@ impl App {
                         self.reload_config(true);
                     }
                     LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                        }
                         if let Some(pane) = self.focused_pane
                             && let Some(frame) = self.frames.get(&pane)
                         {
@@ -1243,6 +1322,9 @@ impl App {
                         }
                     }
                     LocalAction::StartFlash if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                        }
                         if let Some(pane) = self.focused_pane
                             && let Some(frame) = self.frames.get(&pane)
                         {
@@ -1254,6 +1336,9 @@ impl App {
                         }
                     }
                     LocalAction::StartSearch if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                        }
                         if let Some(pane) = self.focused_pane
                             && let Some(frame) = self.frames.get(&pane)
                         {
@@ -1266,6 +1351,9 @@ impl App {
                         }
                     }
                     LocalAction::StartHints if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                        }
                         if let Some(pane) = self.focused_pane
                             && let Some(frame) = self.frames.get(&pane)
                         {
@@ -1304,12 +1392,18 @@ impl App {
                         self.request_redraw();
                     }
                     LocalAction::CloseTab if action == WireKeyAction::Press => {
+                        if sidebar_focused {
+                            self.sidebar.focused = false;
+                            self.request_redraw();
+                        }
                         let _ = self.client.send(&ClientMsg::CloseTab {
                             session: None,
                             tab: None,
                         });
                     }
-                    LocalAction::SwapPane(dir) if action == WireKeyAction::Press => {
+                    LocalAction::SwapPane(dir)
+                        if action == WireKeyAction::Press && !sidebar_focused =>
+                    {
                         let _ = self.client.send(&ClientMsg::SwapPane {
                             session: None,
                             pane: self.focused_pane,
@@ -1324,6 +1418,10 @@ impl App {
                 if was_leader != self.keys.is_leader_active() {
                     self.request_redraw();
                 }
+                if self.sidebar.captures_keys() {
+                    self.handle_sidebar_key(&event, action);
+                    return;
+                }
             }
         }
 
@@ -1335,7 +1433,9 @@ impl App {
         if action == WireKeyAction::Release && (self.kitty_flags & 0b00010) == 0 {
             return;
         }
+        let key = evdev_to_ghostty_key(event.raw_code);
         if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat)
+            && !is_modifier_key(key)
             && self.selection.take().is_some()
         {
             self.selecting = false;
@@ -1353,28 +1453,61 @@ impl App {
         let Some(pane) = self.focused_pane else {
             return;
         };
-        let Some(dd) = &self.data_device else {
+        if let Some(dd) = &self.data_device
+            && let Some(offer) = dd.data().selection_offer()
+            && let Some(mime) = offer.with_mime_types(choose_text_mime)
+            && let Ok(pipe) = offer.receive(mime)
+        {
+            // Flush the Wayland request immediately and read the pipe asynchronously via calloop
+            // so pasting (both from external apps and from our own selection) can never deadlock.
+            let _ = self.conn.flush();
+            set_fd_nonblocking(pipe.as_raw_fd());
+            let mut buf: Vec<u8> = Vec::new();
+            let _ = self
+                .loop_handle
+                .insert_source(pipe, move |(), file, app: &mut App| {
+                    const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
+                    let mut chunk = [0u8; 16 * 1024];
+                    loop {
+                        match (&**file).read(&mut chunk) {
+                            Ok(0) => {
+                                if !buf.is_empty() {
+                                    let text = String::from_utf8_lossy(&buf).into_owned();
+                                    if !text.is_empty() {
+                                        let _ = app.client.send(&ClientMsg::Paste { pane, text });
+                                        let _ = app.client.flush();
+                                    }
+                                }
+                                return PostAction::Remove;
+                            }
+                            Ok(n) => {
+                                let take = n.min(MAX_PASTE_BYTES.saturating_sub(buf.len()));
+                                buf.extend_from_slice(&chunk[..take]);
+                                if buf.len() >= MAX_PASTE_BYTES {
+                                    let text = String::from_utf8_lossy(&buf).into_owned();
+                                    if !text.is_empty() {
+                                        let _ = app.client.send(&ClientMsg::Paste { pane, text });
+                                        let _ = app.client.flush();
+                                    }
+                                    return PostAction::Remove;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                return PostAction::Continue;
+                            }
+                            Err(_) => return PostAction::Remove,
+                        }
+                    }
+                });
             return;
-        };
-        let Some(offer) = dd.data().selection_offer() else {
-            return;
-        };
-        let mime = offer.with_mime_types(|mimes| {
-            for wanted in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
-                if mimes.iter().any(|m| m == wanted) {
-                    return Some(wanted.to_string());
-                }
-            }
-            None
-        });
-        let Some(mime) = mime else {
-            return;
-        };
-        if let Ok(mut pipe) = offer.receive(mime) {
-            let mut buf = String::new();
-            if pipe.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
-                let _ = self.client.send(&ClientMsg::Paste { pane, text: buf });
-            }
+        }
+        if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
+            let _ = self.client.send(&ClientMsg::Paste {
+                pane,
+                text: self.clipboard_text.clone(),
+            });
+            let _ = self.client.flush();
         }
     }
 }
@@ -1519,6 +1652,9 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if self.data_device.is_none() {
+            self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
+        }
         if capability == Capability::Keyboard
             && self.keyboard.is_none()
             && let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
@@ -1577,10 +1713,11 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: &wl_surface::WlSurface,
-        _: u32,
+        serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
+        self.last_serial = serial;
         self.focused = true;
         let _ = self.client.send(&ClientMsg::WindowFocus { focused: true });
         self.request_redraw();
@@ -1763,6 +1900,7 @@ impl PointerHandler for App {
                         if self.copy_mode.take().is_some() {
                             self.request_redraw();
                         }
+                        self.pending_focus_moves.push_back(false);
                         let _ = self.client.send(&ClientMsg::FocusPane { pane });
                     }
 
@@ -2129,14 +2267,56 @@ impl DataSourceHandler for App {
         _: String,
         mut write_pipe: WritePipe,
     ) {
-        let _ = write_pipe.write_all(self.clipboard_text.as_bytes());
+        let data = self.clipboard_text.as_bytes().to_vec();
+        if data.is_empty() {
+            return;
+        }
+        set_fd_nonblocking(write_pipe.as_raw_fd());
+        let mut offset = 0usize;
+        while offset < data.len() {
+            match write_pipe.write(&data[offset..]) {
+                Ok(0) => return,
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let _ = self.loop_handle.insert_source(
+                        write_pipe,
+                        move |(), file, _app: &mut App| {
+                            while offset < data.len() {
+                                match (&**file).write(&data[offset..]) {
+                                    Ok(0) => return PostAction::Remove,
+                                    Ok(n) => offset += n,
+                                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                        return PostAction::Continue;
+                                    }
+                                    Err(_) => return PostAction::Remove,
+                                }
+                            }
+                            PostAction::Remove
+                        },
+                    );
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
     }
     fn cancelled(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+        source: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
     ) {
+        if self
+            .copy_source
+            .as_ref()
+            .is_some_and(|cur| cur.inner() == source)
+        {
+            self.copy_source = None;
+        }
     }
     fn dnd_dropped(
         &mut self,
@@ -2179,6 +2359,27 @@ delegate_data_device!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
+
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+fn choose_text_mime(mimes: &[String]) -> Option<String> {
+    for wanted in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+        if let Some(m) = mimes.iter().find(|m| m.eq_ignore_ascii_case(wanted)) {
+            return Some(m.clone());
+        }
+    }
+    mimes
+        .iter()
+        .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
+        .cloned()
+}
 
 fn spawn_open_url(uri: &str) {
     let allowed = uri.starts_with("https://")
@@ -2436,13 +2637,20 @@ fn main() -> std::process::ExitCode {
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
 
+    let seat_state = SeatState::new(&globals, &qh);
+    let data_device = seat_state
+        .seats()
+        .next()
+        .map(|seat| data_device_manager.get_data_device(&qh, &seat));
+
     let mut app = App {
+        conn: conn.clone(),
         registry_state: RegistryState::new(&globals),
-        seat_state: SeatState::new(&globals, &qh),
+        seat_state,
         output_state: OutputState::new(&globals, &qh),
         shm,
         data_device_manager,
-        data_device: None,
+        data_device,
         copy_source: None,
         clipboard_text: String::new(),
         qh,
@@ -2470,6 +2678,7 @@ fn main() -> std::process::ExitCode {
         sidebar_hitboxes: Vec::new(),
         sidebar,
         overview_subscribed: false,
+        pending_focus_moves: VecDeque::new(),
         kitty_flags: 0,
         last_title: String::new(),
         selection: None,
@@ -2540,5 +2749,35 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_text_mime_prefers_utf8_and_handles_variants() {
+        let mimes = vec![
+            "image/png".to_string(),
+            "text/plain".to_string(),
+            "text/plain;charset=utf-8".to_string(),
+        ];
+        assert_eq!(
+            choose_text_mime(&mimes).as_deref(),
+            Some("text/plain;charset=utf-8")
+        );
+
+        let spaced = vec!["text/plain; charset=utf-8".to_string()];
+        assert_eq!(
+            choose_text_mime(&spaced).as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+
+        let utf8_str = vec!["UTF8_STRING".to_string()];
+        assert_eq!(choose_text_mime(&utf8_str).as_deref(), Some("UTF8_STRING"));
+
+        let none = vec!["image/png".to_string()];
+        assert_eq!(choose_text_mime(&none), None);
     }
 }

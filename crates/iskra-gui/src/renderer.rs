@@ -1124,7 +1124,6 @@ impl GpuRenderer {
                         SidebarRow::Tab {
                             tab_index,
                             name,
-                            pane_count,
                             is_current,
                             agent,
                             process,
@@ -1176,8 +1175,6 @@ impl GpuRenderer {
                                 format!(" · {}", st.message)
                             } else if let Some(proc) = process.as_deref() {
                                 format!(" · {proc}")
-                            } else if *pane_count > 1 {
-                                format!(" [{pane_count}]")
                             } else {
                                 String::new()
                             };
@@ -1444,11 +1441,7 @@ impl GpuRenderer {
                     } else {
                         ""
                     };
-                    let suffix = match (t.pane_count > 1, t.zoomed) {
-                        (true, true) => format!(" [{}Z]", t.pane_count),
-                        (true, false) => format!(" [{}]", t.pane_count),
-                        (false, _) => String::new(),
-                    };
+                    let suffix = if t.zoomed { " [Z]" } else { "" };
                     let label = if is_default_name {
                         format!(" {}{suffix}{agent_mark}{attn_mark} ", t.index)
                     } else {
@@ -1788,7 +1781,6 @@ impl GpuRenderer {
                         SidebarRow::Tab {
                             tab_index,
                             name,
-                            pane_count,
                             is_current,
                             agent,
                             process,
@@ -1819,7 +1811,7 @@ impl GpuRenderer {
                             } else {
                                 String::new()
                             };
-                            let line = format!("{tab_index}:{name} ({pane_count}p){detail}");
+                            let line = format!("{tab_index}:{name}{detail}");
                             text.shape_label(
                                 &Self::truncate_chars(&line, max_cols.saturating_sub(3)),
                                 (card_x + 28.0 + m.width * 2.0, y + 3.0),
