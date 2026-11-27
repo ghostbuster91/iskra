@@ -3,6 +3,8 @@
 //! Connects to `iskra-server` over `iskra-proto` with zero local PTY ownership and zero dual parsing.
 
 pub mod client;
+pub mod copymode;
+pub mod flash;
 pub mod keys;
 pub mod renderer;
 pub mod selection;

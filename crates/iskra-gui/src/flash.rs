@@ -1,0 +1,921 @@
+//! `flash.nvim`-style incremental jump labels and GPU regex hints (`tmux-thumbs` replacement).
+//!
+//! Operates directly on the client's visible `Frame` with zero IPC latency:
+//! - **Flash Search:** Type 1+ characters -> smart-case matches across the pane get home-row
+//!   jump badges sorted by distance from the cursor, automatically excluding any character
+//!   that immediately follows a match so continuing to type never collides with jumping.
+//! - **GPU Hints:** Instant structured pattern detection (URLs, Nix SRI hashes, `/nix/store/`
+//!   paths, file paths with `:line[:col]`, UUIDs, IPv4, git SHAs, emails) with 1- or 2-char
+//!   home-row labels and live `Tab`-cycled actions (`YANK` / `PASTE` / `OPEN` / `SELECT`).
+
+use std::collections::HashSet;
+
+use iskra_vt::{CellWidth, Frame};
+
+/// Home-row prioritized single-key label alphabet (lowercase first, uppercase overflow).
+const FLASH_LABELS: &[char] = &[
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',
+    'z', 'x', 'c', 'v', 'b', 'n', 'm', 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'Q', 'W', 'E',
+    'R', 'T', 'Y', 'U', 'I', 'O', 'P', 'Z', 'X', 'C', 'V', 'B', 'N', 'M',
+];
+
+/// Lowercase-only home-row alphabet for zero-Shift Hints labels (2-char prefix when >26 targets).
+const HINT_LABELS: &[char] = &[
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',
+    'z', 'x', 'c', 'v', 'b', 'n', 'm',
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintAction {
+    Yank,
+    Paste,
+    Open,
+    Select,
+}
+
+impl HintAction {
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Yank => Self::Paste,
+            Self::Paste => Self::Open,
+            Self::Open => Self::Select,
+            Self::Select => Self::Yank,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Yank => "YANK",
+            Self::Paste => "PASTE",
+            Self::Open => "OPEN",
+            Self::Select => "SELECT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintKind {
+    Url,
+    NixHash,
+    NixPath,
+    Uuid,
+    Path,
+    Ip,
+    GitSha,
+    Email,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashMode {
+    /// Incremental `flash.nvim`-style character search with live jump labels.
+    Search,
+    /// Structured token hints (`tmux-thumbs` / `flash` token select).
+    Hints { action: HintAction },
+}
+
+/// A single labeled jump target on the visible pane viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashTarget {
+    /// 0-based viewport row.
+    pub row: u16,
+    /// Inclusive 0-based start column.
+    pub start_col: u16,
+    /// Inclusive 0-based end column.
+    pub end_col: u16,
+    /// Viewport column where the GPU badge label should be drawn.
+    pub label_col: u16,
+    /// Assigned 1- or 2-character jump label (`""` if overflow in Search mode).
+    pub label: String,
+    /// Matched plain UTF-8 text.
+    pub text: String,
+    /// Optional structured hint classification.
+    pub hint_kind: Option<HintKind>,
+}
+
+/// Result of feeding a keypress into `FlashSession`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlashOutcome {
+    /// State updated; redraw overlay.
+    Continue,
+    /// User picked a target via its label or `Enter`.
+    Picked {
+        target: FlashTarget,
+        mode: FlashMode,
+    },
+    /// User cancelled with `Esc`.
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlashSession {
+    pub mode: FlashMode,
+    pub query: String,
+    /// For 2-char Hint labels, stores the first typed prefix char.
+    pub label_prefix: Option<char>,
+    /// Origin `(row, col)` used to prioritize closest matches with home-row labels.
+    pub origin: (u16, u16),
+    /// Currently visible targets with assigned labels.
+    pub targets: Vec<FlashTarget>,
+}
+
+impl FlashSession {
+    pub fn new_search(origin: (u16, u16)) -> Self {
+        Self {
+            mode: FlashMode::Search,
+            query: String::new(),
+            label_prefix: None,
+            origin,
+            targets: Vec::new(),
+        }
+    }
+
+    pub fn new_hints(frame: &Frame, origin: (u16, u16), action: HintAction) -> Self {
+        let mut sess = Self {
+            mode: FlashMode::Hints { action },
+            query: String::new(),
+            label_prefix: None,
+            origin,
+            targets: Vec::new(),
+        };
+        sess.recompute(frame);
+        sess
+    }
+
+    /// Recompute targets and labels against the current viewport `Frame`.
+    pub fn recompute(&mut self, frame: &Frame) {
+        self.label_prefix = None;
+        match self.mode {
+            FlashMode::Search => {
+                self.targets = compute_search_targets(frame, &self.query, self.origin);
+            }
+            FlashMode::Hints { .. } => {
+                self.targets = compute_hint_targets(frame, self.origin);
+            }
+        }
+    }
+
+    pub fn cycle_hint_action(&mut self) -> bool {
+        if let FlashMode::Hints { ref mut action } = self.mode {
+            *action = action.cycle_next();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_backspace(&mut self, frame: &Frame) -> FlashOutcome {
+        match self.mode {
+            FlashMode::Search => {
+                if self.query.pop().is_some() {
+                    self.recompute(frame);
+                }
+                FlashOutcome::Continue
+            }
+            FlashMode::Hints { .. } => {
+                if self.label_prefix.take().is_some() {
+                    FlashOutcome::Continue
+                } else {
+                    FlashOutcome::Cancelled
+                }
+            }
+        }
+    }
+
+    pub fn handle_enter(&self) -> FlashOutcome {
+        if let Some(first) = self.targets.first() {
+            FlashOutcome::Picked {
+                target: first.clone(),
+                mode: self.mode,
+            }
+        } else {
+            FlashOutcome::Cancelled
+        }
+    }
+
+    /// Process a typed printable character.
+    pub fn handle_char(&mut self, ch: char, frame: &Frame) -> FlashOutcome {
+        match self.mode {
+            FlashMode::Search => {
+                // If we already have a non-empty query, check if `ch` is an active jump label.
+                // Because all next-match continuation chars are excluded from labels, this
+                // never collides with continuing to type a valid match!
+                if !self.query.is_empty()
+                    && let Some(target) = self
+                        .targets
+                        .iter()
+                        .find(|t| t.label.len() == 1 && t.label.starts_with(ch))
+                {
+                    return FlashOutcome::Picked {
+                        target: target.clone(),
+                        mode: self.mode,
+                    };
+                }
+                self.query.push(ch);
+                self.recompute(frame);
+                FlashOutcome::Continue
+            }
+            FlashMode::Hints { .. } => {
+                let lower = ch.to_ascii_lowercase();
+                if let Some(pfx) = self.label_prefix {
+                    let mut full = String::with_capacity(2);
+                    full.push(pfx);
+                    full.push(lower);
+                    if let Some(target) = self.targets.iter().find(|t| t.label == full) {
+                        return FlashOutcome::Picked {
+                            target: target.clone(),
+                            mode: self.mode,
+                        };
+                    }
+                    self.label_prefix = None;
+                    return FlashOutcome::Continue;
+                }
+                // Check exact 1-char label first.
+                if let Some(target) = self
+                    .targets
+                    .iter()
+                    .find(|t| t.label.len() == 1 && t.label.starts_with(lower))
+                {
+                    return FlashOutcome::Picked {
+                        target: target.clone(),
+                        mode: self.mode,
+                    };
+                }
+                // Check if `lower` is the prefix of any 2-char label.
+                if self
+                    .targets
+                    .iter()
+                    .any(|t| t.label.len() == 2 && t.label.starts_with(lower))
+                {
+                    self.label_prefix = Some(lower);
+                }
+                FlashOutcome::Continue
+            }
+        }
+    }
+}
+
+/// Build a row's visible string alongside per-byte -> cell start/end column maps.
+struct RowTextMap {
+    text: String,
+    byte_to_start_col: Vec<u16>,
+    byte_to_end_col: Vec<u16>,
+}
+
+fn build_row_text_map(frame: &Frame, row: u16) -> RowTextMap {
+    let cols = frame.cols as usize;
+    let base = row as usize * cols;
+    let mut text = String::with_capacity(cols);
+    let mut byte_to_start_col = Vec::with_capacity(cols);
+    let mut byte_to_end_col = Vec::with_capacity(cols);
+
+    for c in 0..cols {
+        let cell = &frame.cells[base + c];
+        if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+            continue;
+        }
+        let s_col = c as u16;
+        let e_col = if cell.width == CellWidth::Wide {
+            s_col.saturating_add(1).min(frame.cols.saturating_sub(1))
+        } else {
+            s_col
+        };
+        let piece = if cell.text.is_empty() {
+            " "
+        } else {
+            cell.text.as_str()
+        };
+        text.push_str(piece);
+        for _ in 0..piece.len() {
+            byte_to_start_col.push(s_col);
+            byte_to_end_col.push(e_col);
+        }
+    }
+
+    // Trim trailing spaces so hint scanners and search don't inspect blank tails.
+    let trimmed_len = text.trim_end_matches(' ').len();
+    text.truncate(trimmed_len);
+    byte_to_start_col.truncate(trimmed_len);
+    byte_to_end_col.truncate(trimmed_len);
+
+    RowTextMap {
+        text,
+        byte_to_start_col,
+        byte_to_end_col,
+    }
+}
+
+fn distance_score(origin: (u16, u16), row: u16, col: u16) -> u32 {
+    let dr = origin.0.abs_diff(row) as u32;
+    let dc = origin.1.abs_diff(col) as u32;
+    dr * 64 + dc
+}
+
+/// Compute `flash.nvim`-style search targets with automatic next-character label exclusion.
+pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) -> Vec<FlashTarget> {
+    if query.is_empty() || frame.cols == 0 || frame.rows == 0 {
+        return Vec::new();
+    }
+    let case_sensitive = query.chars().any(char::is_uppercase);
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+
+    let mut raw_matches: Vec<(FlashTarget, Option<char>)> = Vec::new();
+    let mut blocked_chars: HashSet<char> = HashSet::new();
+
+    for r in 0..frame.rows {
+        let map = build_row_text_map(frame, r);
+        if map.text.is_empty() {
+            continue;
+        }
+
+        // Build case-folded string + byte offset map into `map.text` when case-insensitive.
+        let (hay, hay_to_orig_start, hay_to_orig_end): (String, Vec<usize>, Vec<usize>) =
+            if case_sensitive {
+                let starts: Vec<usize> = (0..map.text.len()).collect();
+                let ends: Vec<usize> = (0..map.text.len()).collect();
+                (map.text.clone(), starts, ends)
+            } else {
+                let mut lowered = String::with_capacity(map.text.len());
+                let mut starts = Vec::with_capacity(map.text.len());
+                let mut ends = Vec::with_capacity(map.text.len());
+                for (orig_idx, ch) in map.text.char_indices() {
+                    let orig_end = orig_idx + ch.len_utf8() - 1;
+                    for lc in ch.to_lowercase() {
+                        let start_len = lowered.len();
+                        lowered.push(lc);
+                        for _ in start_len..lowered.len() {
+                            starts.push(orig_idx);
+                            ends.push(orig_end);
+                        }
+                    }
+                }
+                (lowered, starts, ends)
+            };
+
+        let mut pos = 0usize;
+        while pos + needle.len() <= hay.len() {
+            let Some(rel) = hay[pos..].find(&needle) else {
+                break;
+            };
+            let h0 = pos + rel;
+            let h1 = h0 + needle.len();
+            let orig_b0 = hay_to_orig_start[h0];
+            let orig_b1 = hay_to_orig_end[h1 - 1];
+            let start_col = map.byte_to_start_col[orig_b0];
+            let end_col = map.byte_to_end_col[orig_b1];
+
+            // Record the character immediately following this match so we never assign it as a
+            // jump label (`flash.nvim`'s signature collision-free typing rule).
+            let next_char = map.text[orig_b1 + 1..].chars().next();
+            if let Some(nc) = next_char {
+                blocked_chars.insert(nc);
+                if !case_sensitive {
+                    for lc in nc.to_lowercase() {
+                        blocked_chars.insert(lc);
+                    }
+                    for uc in nc.to_uppercase() {
+                        blocked_chars.insert(uc);
+                    }
+                }
+            }
+
+            let label_col = if end_col + 1 < frame.cols {
+                end_col + 1
+            } else {
+                start_col
+            };
+            let matched_text = map.text[orig_b0..=orig_b1].to_string();
+            raw_matches.push((
+                FlashTarget {
+                    row: r,
+                    start_col,
+                    end_col,
+                    label_col,
+                    label: String::new(),
+                    text: matched_text,
+                    hint_kind: None,
+                },
+                next_char,
+            ));
+
+            // Advance by 1 char so overlapping/repeated runs still find subsequent occurrences.
+            let step = hay[h0..].chars().next().map_or(1, char::len_utf8);
+            pos = h0 + step;
+        }
+    }
+
+    // Sort closest to cursor origin first so home-row keys land right where you're looking.
+    raw_matches.sort_by_key(|(t, _)| {
+        (
+            distance_score(origin, t.row, t.start_col),
+            t.row,
+            t.start_col,
+        )
+    });
+
+    // Assign single-char labels skipping any `blocked_chars`.
+    let mut label_iter = FLASH_LABELS
+        .iter()
+        .copied()
+        .filter(|ch| !blocked_chars.contains(ch));
+
+    let mut out = Vec::with_capacity(raw_matches.len());
+    for (mut target, _) in raw_matches {
+        if let Some(lbl) = label_iter.next() {
+            target.label.push(lbl);
+        }
+        out.push(target);
+    }
+    out
+}
+
+/// Detect structured terminal tokens (URLs, Nix SRI hashes, Nix store paths, file paths,
+/// UUIDs, IPv4 addresses, git SHAs, emails) and assign 1- or 2-character home-row labels.
+pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarget> {
+    if frame.cols == 0 || frame.rows == 0 {
+        return Vec::new();
+    }
+
+    let mut targets = Vec::new();
+
+    for r in 0..frame.rows {
+        let map = build_row_text_map(frame, r);
+        if map.text.is_empty() {
+            continue;
+        }
+        let spans = scan_row_hints(&map.text);
+        for (b0, b1, kind) in spans {
+            if b0 >= map.byte_to_start_col.len() || b1 == 0 || b1 > map.byte_to_end_col.len() {
+                continue;
+            }
+            let start_col = map.byte_to_start_col[b0];
+            let end_col = map.byte_to_end_col[b1 - 1];
+            targets.push(FlashTarget {
+                row: r,
+                start_col,
+                end_col,
+                label_col: start_col,
+                label: String::new(),
+                text: map.text[b0..b1].to_string(),
+                hint_kind: Some(kind),
+            });
+        }
+    }
+
+    // Sort closest to origin (typically bottom of pane / cursor) so recent output gets `a`, `s`, `d`, `f`.
+    targets.sort_by_key(|t| {
+        (
+            distance_score(origin, t.row, t.start_col),
+            t.row,
+            t.start_col,
+        )
+    });
+
+    assign_hint_labels(&mut targets);
+    targets
+}
+
+/// Assign prefix-free 1-char labels (when <= 26) or mixed 1-char + 2-char prefix labels (when > 26).
+fn assign_hint_labels(targets: &mut [FlashTarget]) {
+    let n = targets.len();
+    let alpha = HINT_LABELS;
+    let k = alpha.len();
+    if n == 0 {
+        return;
+    }
+    if n <= k {
+        for (t, &ch) in targets.iter_mut().zip(alpha.iter()) {
+            t.label.clear();
+            t.label.push(ch);
+        }
+        return;
+    }
+
+    // Reserve `p` prefix letters from the end of `alpha` so that `(k - p) + p * k >= n`.
+    // Single-char labels stay on the prime home-row keys (`a`, `s`, `d`, `f`, ...).
+    let needed_extra = n - k;
+    let p = needed_extra.div_ceil(k - 1).min(k);
+    let single_count = k - p;
+
+    let mut idx = 0usize;
+    for &ch in &alpha[..single_count] {
+        if idx >= n {
+            break;
+        }
+        targets[idx].label.clear();
+        targets[idx].label.push(ch);
+        idx += 1;
+    }
+    for &pfx in &alpha[single_count..] {
+        for &snd in alpha {
+            if idx >= n {
+                return;
+            }
+            targets[idx].label.clear();
+            targets[idx].label.push(pfx);
+            targets[idx].label.push(snd);
+            idx += 1;
+        }
+    }
+}
+
+/// Scan a single trimmed line for structured tokens, returning non-overlapping `(byte_start, byte_end, HintKind)`.
+fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
+    let mut candidates: Vec<(usize, usize, u8, HintKind)> = Vec::new();
+    let bytes = line.as_bytes();
+
+    // 1. URLs (priority 10)
+    for scheme in [
+        "https://", "http://", "ftp://", "file://", "ssh://", "mailto:",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = line[search_from..].find(scheme) {
+            let start = search_from + rel;
+            let mut end = start + scheme.len();
+            while end < bytes.len() && is_url_byte(bytes[end]) {
+                end += 1;
+            }
+            end = trim_url_tail(line, start, end);
+            if end > start + scheme.len() {
+                candidates.push((start, end, 10, HintKind::Url));
+            }
+            search_from = end.max(start + 1);
+        }
+    }
+
+    // 2. Nix SRI hashes (priority 9): `sha256-...`, `sha512-...`, `sha1-...`
+    for prefix in ["sha256-", "sha512-", "sha1-"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = line[search_from..].find(prefix) {
+            let start = search_from + rel;
+            if start > 0 && is_ident_byte(bytes[start - 1]) {
+                search_from = start + 1;
+                continue;
+            }
+            let mut end = start + prefix.len();
+            while end < bytes.len() && is_base64_byte(bytes[end]) {
+                end += 1;
+            }
+            let payload_len = end - (start + prefix.len());
+            if payload_len >= 24 {
+                candidates.push((start, end, 9, HintKind::NixHash));
+            }
+            search_from = end.max(start + 1);
+        }
+    }
+
+    // 3. Nix store paths (priority 9): `/nix/store/<32-char-nixbase32>-...`
+    {
+        let prefix = "/nix/store/";
+        let mut search_from = 0usize;
+        while let Some(rel) = line[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let mut end = start + prefix.len();
+            while end < bytes.len() && is_path_byte(bytes[end]) {
+                end += 1;
+            }
+            end = trim_path_tail(bytes, start, end);
+            if end >= start + prefix.len() + 34 {
+                candidates.push((start, end, 9, HintKind::NixPath));
+            }
+            search_from = end.max(start + 1);
+        }
+    }
+
+    // 4. Token-based detectors (UUID, Path, Email, IPv4, Git SHA)
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && is_token_delim(bytes[i]) {
+            i += 1;
+        }
+        let raw_start = i;
+        while i < bytes.len() && !is_token_delim(bytes[i]) {
+            i += 1;
+        }
+        let raw_end = i;
+        if raw_start >= raw_end {
+            continue;
+        }
+        let (start, end) = strip_wrappers(bytes, raw_start, raw_end);
+        if start >= end {
+            continue;
+        }
+        let tok = &line[start..end];
+
+        if is_uuid(tok) {
+            candidates.push((start, end, 8, HintKind::Uuid));
+        } else if is_email(tok) {
+            candidates.push((start, end, 7, HintKind::Email));
+        } else if is_ipv4_token(tok) {
+            candidates.push((start, end, 7, HintKind::Ip));
+        } else if is_file_path(tok) {
+            candidates.push((start, end, 6, HintKind::Path));
+        } else if is_git_sha(tok) {
+            candidates.push((start, end, 5, HintKind::GitSha));
+        }
+    }
+
+    // Resolve overlaps: higher priority wins, then longer span, then earlier start.
+    candidates.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut accepted: Vec<(usize, usize, HintKind)> = Vec::new();
+    for (s, e, _, kind) in candidates {
+        if !accepted.iter().any(|&(as_, ae, _)| s < ae && as_ < e) {
+            accepted.push((s, e, kind));
+        }
+    }
+    accepted.sort_by_key(|&(s, _, _)| s);
+    accepted
+}
+
+fn is_url_byte(b: u8) -> bool {
+    b > 0x20 && b < 0x7F && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'|')
+}
+
+fn trim_url_tail(line: &str, start: usize, mut end: usize) -> usize {
+    let bytes = line.as_bytes();
+    while end > start {
+        let last = bytes[end - 1];
+        if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?' | b']' | b'}') {
+            end -= 1;
+        } else if last == b')' {
+            let slice = &bytes[start..end];
+            let opens = slice.iter().filter(|&&c| c == b'(').count();
+            let closes = slice.iter().filter(|&&c| c == b')').count();
+            if closes > opens {
+                end -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_path_byte(b: u8) -> bool {
+    b > 0x20
+        && b < 0x7F
+        && !matches!(
+            b,
+            b'"' | b'\'' | b'<' | b'>' | b'`' | b'|' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+        )
+}
+
+fn trim_path_tail(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    while end > start && matches!(bytes[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
+        end -= 1;
+    }
+    end
+}
+
+fn is_token_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\''
+                | b'`'
+                | b'<'
+                | b'>'
+                | b'|'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b','
+                | b';'
+        )
+}
+
+fn strip_wrappers(bytes: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
+    while s < e && matches!(bytes[s], b':' | b'=' | b'(' | b'[' | b'{') {
+        s += 1;
+    }
+    while e > s && matches!(bytes[e - 1], b'.' | b':' | b'!' | b'?') {
+        e -= 1;
+    }
+    (s, e)
+}
+
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_email(s: &str) -> bool {
+    let Some((user, host)) = s.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !host.is_empty()
+        && !host.contains('@')
+        && host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn is_ipv4_token(s: &str) -> bool {
+    let ip_part = s
+        .split_once('/')
+        .map_or(s, |(a, _)| a)
+        .split_once(':')
+        .map_or_else(|| s.split_once('/').map_or(s, |(a, _)| a), |(a, _)| a);
+    let mut parts = ip_part.split('.');
+    let mut count = 0usize;
+    for p in parts.by_ref() {
+        if p.is_empty() || p.len() > 3 || p.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn is_file_path(s: &str) -> bool {
+    if s.len() < 3 || !s.contains('/') || s.contains("://") {
+        return false;
+    }
+    // Avoid matching simple dates/fractions like `12/31` or `3/4` unless rooted (`/` or `./`).
+    let rooted =
+        s.starts_with('/') || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/");
+    if !rooted {
+        let has_alpha = s.bytes().any(|b| b.is_ascii_alphabetic());
+        if !has_alpha {
+            return false;
+        }
+        // Require at least a dot (extension/file) or 2+ slashes (e.g. `crates/iskra-gui/src`).
+        let slash_count = s.bytes().filter(|&b| b == b'/').count();
+        if slash_count < 2 && !s.contains('.') {
+            return false;
+        }
+    }
+    // Must have a non-slash character after the first slash.
+    s.bytes().any(|b| b.is_ascii_alphanumeric())
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~' | b'@' | b'+' | b':')
+        })
+}
+
+fn is_git_sha(s: &str) -> bool {
+    let len = s.len();
+    if !(7..=64).contains(&len) {
+        return false;
+    }
+    if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    let has_hex_letter = s.bytes().any(|b| matches!(b, b'a'..=b'f'));
+    // Require both digits and hex letters (or long >= 32 hex digest) to avoid English words / plain numbers.
+    (has_digit && has_hex_letter) || len >= 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_vt::{CellText, Rgb};
+
+    fn frame_from_lines(lines: &[&str], cols: u16) -> Frame {
+        let mut f = Frame::blank(cols, lines.len() as u16, Rgb::default(), Rgb::default());
+        for (r, line) in lines.iter().enumerate() {
+            for (c, ch) in line.chars().enumerate() {
+                if c < cols as usize {
+                    f.cells[r * cols as usize + c].text = CellText::from_char(ch);
+                }
+            }
+        }
+        f.refresh_row_metadata();
+        f
+    }
+
+    #[test]
+    fn flash_search_excludes_next_chars_from_labels_and_jumps_cleanly() {
+        let frame = frame_from_lines(&["error: failed on errno and erra"], 40);
+        let mut sess = FlashSession::new_search((0, 0));
+        assert_eq!(sess.handle_char('e', &frame), FlashOutcome::Continue);
+        assert_eq!(sess.handle_char('r', &frame), FlashOutcome::Continue);
+        assert_eq!(sess.handle_char('r', &frame), FlashOutcome::Continue);
+        assert_eq!(sess.targets.len(), 3);
+
+        // Next characters following `err` are `o`, `n`, `a` -> none of them may be assigned as labels!
+        for t in &sess.targets {
+            assert!(!t.label.is_empty());
+            let ch = t.label.chars().next().unwrap();
+            assert!(
+                !matches!(ch, 'o' | 'n' | 'a' | 'O' | 'N' | 'A'),
+                "label `{ch}` collided with continuation char"
+            );
+        }
+
+        // Continuing to type `n` refines to `errno` instead of jumping.
+        assert_eq!(sess.handle_char('n', &frame), FlashOutcome::Continue);
+        assert_eq!(sess.targets.len(), 1);
+        assert_eq!(sess.targets[0].start_col, 17);
+
+        // Pressing the assigned label jumps immediately to `errno`.
+        let lbl = sess.targets[0].label.chars().next().unwrap();
+        match sess.handle_char(lbl, &frame) {
+            FlashOutcome::Picked { target, .. } => {
+                assert_eq!(target.row, 0);
+                assert_eq!(target.start_col, 17);
+                assert_eq!(target.end_col, 20);
+            }
+            other => panic!("expected Picked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hints_detect_urls_nix_hashes_store_paths_files_and_shas() {
+        let frame = frame_from_lines(
+            &[
+                "see https://nixos.org/manual/ (docs) and crates/iskra-gui/src/main.rs:42",
+                "hash sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= commit 9783726a",
+                "store /nix/store/lb6c57bqv29hqbq7frl38n8hs5y4z7x1-libghostty-vt/include",
+            ],
+            90,
+        );
+        let targets = compute_hint_targets(&frame, (0, 0));
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert!(
+            texts.contains(&"https://nixos.org/manual/"),
+            "got {texts:?}"
+        );
+        assert!(
+            texts.contains(&"crates/iskra-gui/src/main.rs:42"),
+            "got {texts:?}"
+        );
+        assert!(
+            texts.contains(&"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+            "got {texts:?}"
+        );
+        assert!(texts.contains(&"9783726a"), "got {texts:?}");
+        assert!(
+            texts.contains(&"/nix/store/lb6c57bqv29hqbq7frl38n8hs5y4z7x1-libghostty-vt/include"),
+            "got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn hints_assign_prefix_free_two_char_labels_above_26_targets() {
+        let mut lines = Vec::new();
+        for i in 0..35 {
+            lines.push(format!("commit {:07x}a", 0x100000 + i));
+        }
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let frame = frame_from_lines(&refs, 40);
+        let targets = compute_hint_targets(&frame, (0, 0));
+        assert_eq!(targets.len(), 35);
+
+        let labels: Vec<&str> = targets.iter().map(|t| t.label.as_str()).collect();
+        // Every label is unique and no 1-char label is a prefix of a 2-char label.
+        let unique: HashSet<&str> = labels.iter().copied().collect();
+        assert_eq!(unique.len(), 35);
+        for a in &labels {
+            for b in &labels {
+                if a != b {
+                    assert!(
+                        !b.starts_with(a),
+                        "prefix collision between `{a}` and `{b}`"
+                    );
+                }
+            }
+        }
+    }
+}

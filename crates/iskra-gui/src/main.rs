@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use iskra_config::{ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, default_config_path};
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
+use iskra_gui::copymode::{CopyCommand, CopyMode};
+use iskra_gui::flash::HintAction;
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, to_wire_key_event,
     translate_mods,
@@ -18,7 +20,8 @@ use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId, WireKeyAction,
-    WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState, default_socket_path,
+    WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState, WireScrollbar,
+    default_socket_path,
 };
 use iskra_vt::{Frame, Key, Rgb};
 
@@ -95,6 +98,7 @@ struct App {
     focused_pane: Option<PaneId>,
     layout: Option<LayoutSnapshot>,
     frames: HashMap<PaneId, Frame>,
+    pane_scrollbars: HashMap<PaneId, WireScrollbar>,
     pane_mouse_tracking: HashMap<PaneId, bool>,
     fallback_frame: Frame,
     tab_hitboxes: Vec<TabHitbox>,
@@ -103,6 +107,7 @@ struct App {
 
     selection: Option<Selection>,
     selecting: bool,
+    copy_mode: Option<CopyMode>,
     last_click: Option<(Instant, PaneId, u16, u16, u8)>,
     pointer_buttons_down: u8,
     mouse_captured_pane: Option<PaneId>,
@@ -334,6 +339,8 @@ impl App {
             leader_label: &leader_label,
             chrome_colors: &self.chrome_colors,
             selection: self.selection,
+            copy_mode: self.copy_mode.as_ref(),
+            pane_scrollbars: &self.pane_scrollbars,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             attention_tabs: &self.attention_tabs,
             progress: active_progress,
@@ -506,6 +513,8 @@ impl App {
                 self.attention_tabs.retain(|tid| live_tabs.contains(tid));
                 let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
                 self.frames.retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_scrollbars
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_mouse_tracking
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 if let Some(sel) = self.selection
@@ -513,6 +522,11 @@ impl App {
                 {
                     self.selection = None;
                     self.selecting = false;
+                }
+                if let Some(ref cm) = self.copy_mode
+                    && (!visible_ids.contains(&cm.pane.0) || cm.pane != layout.focused_pane)
+                {
+                    self.copy_mode = None;
                 }
                 self.hovered_link = None;
                 self.last_link_query = None;
@@ -568,11 +582,41 @@ impl App {
                     self.request_redraw();
                 }
             }
+            ServerMsg::SearchResults {
+                pane,
+                query,
+                matches,
+                truncated,
+            } => {
+                let cmd = if let Some(ref mut cm) = self.copy_mode
+                    && cm.pane == pane
+                    && let Some(frame) = self.frames.get(&pane)
+                {
+                    let sb = self
+                        .pane_scrollbars
+                        .get(&pane)
+                        .copied()
+                        .unwrap_or(WireScrollbar {
+                            total: u64::from(frame.rows),
+                            offset: 0,
+                            len: u64::from(frame.rows),
+                        });
+                    cm.apply_search_results(query, matches, truncated, frame, sb)
+                } else {
+                    CopyCommand::None
+                };
+                self.execute_copy_command(pane, cmd);
+            }
+            ServerMsg::ExtractedText { text, .. } => {
+                self.finish_yank(text, true);
+            }
             ServerMsg::FrameUpdate(upd) => {
                 let pane_id = upd.pane;
                 if upd.seq != 0 {
                     self.pending_frame_ack = Some(upd.seq);
                 }
+                let sb = upd.scrollbar;
+                self.pane_scrollbars.insert(pane_id, sb);
                 self.pane_mouse_tracking.insert(pane_id, upd.mouse_tracking);
                 if self.focused_pane == Some(pane_id) {
                     self.kitty_flags = upd.kitty_flags;
@@ -589,6 +633,11 @@ impl App {
                     Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg)
                 });
                 frame.apply_dirty_rows(dirty);
+                if let Some(ref mut cm) = self.copy_mode
+                    && cm.pane == pane_id
+                {
+                    cm.on_frame_updated(frame, sb);
+                }
                 self.request_redraw();
             }
             ServerMsg::SessionClosed { .. } => {
@@ -670,9 +719,191 @@ impl App {
         self.handle_key_tagged(event, action, "");
     }
 
+    fn pane_scrollbar(&self, pane: PaneId, frame: &Frame) -> WireScrollbar {
+        self.pane_scrollbars
+            .get(&pane)
+            .copied()
+            .unwrap_or(WireScrollbar {
+                total: u64::from(frame.rows),
+                offset: 0,
+                len: u64::from(frame.rows),
+            })
+    }
+
+    fn finish_yank(&mut self, text: String, exit_copy_mode: bool) {
+        if !text.is_empty() {
+            let chars = text.chars().count();
+            let lines = text.lines().count().max(1);
+            let preview: String = text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(42)
+                .collect();
+            self.set_clipboard_text(text);
+            let body = if lines > 1 {
+                format!("{chars} chars · {lines} lines")
+            } else if !preview.is_empty() {
+                preview
+            } else {
+                format!("{chars} chars")
+            };
+            self.show_toast("Copied", body, Duration::from_millis(1600));
+        }
+        if exit_copy_mode {
+            self.copy_mode = None;
+            self.request_redraw();
+        }
+    }
+
+    fn execute_copy_command(&mut self, pane: PaneId, cmd: CopyCommand) {
+        match cmd {
+            CopyCommand::None => {}
+            CopyCommand::Redraw => self.request_redraw(),
+            CopyCommand::Exit { scroll_bottom } => {
+                self.copy_mode = None;
+                if scroll_bottom {
+                    let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+                }
+                self.request_redraw();
+            }
+            CopyCommand::ScrollDelta(delta) => {
+                let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+            }
+            CopyCommand::ScrollTop => {
+                let _ = self.client.send(&ClientMsg::ScrollTop { pane });
+            }
+            CopyCommand::ScrollBottom => {
+                let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+                self.request_redraw();
+            }
+            CopyCommand::ScrollToRow(row) => {
+                let _ = self.client.send(&ClientMsg::ScrollToRow { pane, row });
+            }
+            CopyCommand::JumpPrompt(delta) => {
+                let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
+            }
+            CopyCommand::SearchScrollback { query } => {
+                let _ = self.client.send(&ClientMsg::SearchScrollback {
+                    pane,
+                    query,
+                    case_sensitive: None,
+                });
+                self.request_redraw();
+            }
+            CopyCommand::YankLocal(text) => {
+                self.finish_yank(text, true);
+            }
+            CopyCommand::YankRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => {
+                let _ = self.client.send(&ClientMsg::ExtractRange {
+                    pane,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    mode,
+                });
+            }
+            CopyCommand::HintYank(text) => {
+                self.finish_yank(text, true);
+            }
+            CopyCommand::HintPaste(text) => {
+                self.copy_mode = None;
+                if !text.is_empty() {
+                    let _ = self.client.send(&ClientMsg::Paste {
+                        pane,
+                        text: text.clone(),
+                    });
+                    let preview: String = text.chars().take(42).collect();
+                    self.show_toast("Pasted hint", preview, Duration::from_millis(1400));
+                }
+                self.request_redraw();
+            }
+            CopyCommand::HintOpen(text) => {
+                self.copy_mode = None;
+                if text.starts_with("https://")
+                    || text.starts_with("http://")
+                    || text.starts_with("file://")
+                    || text.starts_with("mailto:")
+                {
+                    spawn_open_url(&text);
+                    let preview: String = text.chars().take(48).collect();
+                    self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                } else {
+                    self.finish_yank(text, true);
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn handle_copy_mode_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+        if action == WireKeyAction::Release {
+            return;
+        }
+        let key = evdev_to_ghostty_key(event.raw_code);
+        // Allow `Ctrl+Shift+C` to yank the active Copy Mode visual selection too.
+        if self.modifiers.ctrl
+            && self.modifiers.shift
+            && !self.modifiers.alt
+            && !self.modifiers.logo
+            && key == Key::KeyC
+            && let Some(ref cm) = self.copy_mode
+            && let Some(frame) = self.frames.get(&cm.pane)
+        {
+            let pane = cm.pane;
+            let sb = self.pane_scrollbar(pane, frame);
+            let cmd = cm.yank_or_redraw(frame, sb);
+            self.keys.swallow_release(event.raw_code);
+            self.execute_copy_command(pane, cmd);
+            return;
+        }
+        let Some((pane, cmd)) = self.copy_mode.as_mut().and_then(|cm| {
+            let pane = cm.pane;
+            let frame = self.frames.get(&pane)?;
+            let sb = self
+                .pane_scrollbars
+                .get(&pane)
+                .copied()
+                .unwrap_or(WireScrollbar {
+                    total: u64::from(frame.rows),
+                    offset: 0,
+                    len: u64::from(frame.rows),
+                });
+            let cmd = cm.handle_key(key, event.utf8.as_deref(), &self.modifiers, frame, sb);
+            Some((pane, cmd))
+        }) else {
+            return;
+        };
+        if matches!(
+            cmd,
+            CopyCommand::Exit { .. }
+                | CopyCommand::YankLocal(_)
+                | CopyCommand::YankRange { .. }
+                | CopyCommand::HintYank(_)
+                | CopyCommand::HintPaste(_)
+                | CopyCommand::HintOpen(_)
+        ) {
+            self.keys.swallow_release(event.raw_code);
+        }
+        self.execute_copy_command(pane, cmd);
+    }
+
     fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
         if self.rename_tab.is_some() {
             self.handle_rename_key(&event, action);
+            return;
+        }
+        if self.copy_mode.is_some() {
+            self.handle_copy_mode_key(&event, action);
             return;
         }
         let was_leader = self.keys.is_leader_active();
@@ -831,6 +1062,60 @@ impl App {
                     }
                     LocalAction::ReloadConfig if action == WireKeyAction::Press => {
                         self.reload_config(true);
+                    }
+                    LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
+                        if let Some(pane) = self.focused_pane
+                            && let Some(frame) = self.frames.get(&pane)
+                        {
+                            let sb = self.pane_scrollbar(pane, frame);
+                            self.selection = None;
+                            self.selecting = false;
+                            self.copy_mode = Some(CopyMode::enter(pane, frame, sb));
+                            self.request_redraw();
+                        }
+                    }
+                    LocalAction::StartFlash if action == WireKeyAction::Press => {
+                        if let Some(pane) = self.focused_pane
+                            && let Some(frame) = self.frames.get(&pane)
+                        {
+                            let sb = self.pane_scrollbar(pane, frame);
+                            self.selection = None;
+                            self.selecting = false;
+                            self.copy_mode = Some(CopyMode::enter_with_flash(pane, frame, sb));
+                            self.request_redraw();
+                        }
+                    }
+                    LocalAction::StartSearch if action == WireKeyAction::Press => {
+                        if let Some(pane) = self.focused_pane
+                            && let Some(frame) = self.frames.get(&pane)
+                        {
+                            let sb = self.pane_scrollbar(pane, frame);
+                            self.selection = None;
+                            self.selecting = false;
+                            self.copy_mode =
+                                Some(CopyMode::enter_with_search(pane, frame, sb, true));
+                            self.request_redraw();
+                        }
+                    }
+                    LocalAction::StartHints if action == WireKeyAction::Press => {
+                        if let Some(pane) = self.focused_pane
+                            && let Some(frame) = self.frames.get(&pane)
+                        {
+                            let sb = self.pane_scrollbar(pane, frame);
+                            let cm = CopyMode::enter_with_hints(pane, frame, sb, HintAction::Yank);
+                            if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
+                                self.show_toast(
+                                    "Hints",
+                                    "No targets in focused pane",
+                                    Duration::from_millis(1200),
+                                );
+                            } else {
+                                self.selection = None;
+                                self.selecting = false;
+                                self.copy_mode = Some(cm);
+                                self.request_redraw();
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1243,6 +1528,7 @@ impl PointerHandler for App {
                     {
                         self.selection = None;
                         self.selecting = false;
+                        self.copy_mode = None;
                         let _ = self.client.send(&ClientMsg::SelectTab {
                             session: None,
                             index: hit.index,
@@ -1255,6 +1541,11 @@ impl PointerHandler for App {
                         continue;
                     };
                     if self.focused_pane != Some(pane) {
+                        // Switching focus to another pane exits Copy Mode / Flash / Search on the
+                        // previous pane so jumping and selection never span across split panes.
+                        if self.copy_mode.take().is_some() {
+                            self.request_redraw();
+                        }
                         let _ = self.client.send(&ClientMsg::FocusPane { pane });
                     }
 
@@ -1269,6 +1560,27 @@ impl PointerHandler for App {
                             col,
                             open: true,
                         });
+                        continue;
+                    }
+
+                    if let Some(ref mut cm) = self.copy_mode
+                        && cm.pane == pane
+                    {
+                        if button == BTN_LEFT
+                            && let Some(frame) = self.frames.get(&pane)
+                        {
+                            let sb =
+                                self.pane_scrollbars
+                                    .get(&pane)
+                                    .copied()
+                                    .unwrap_or(WireScrollbar {
+                                        total: u64::from(frame.rows),
+                                        offset: 0,
+                                        len: u64::from(frame.rows),
+                                    });
+                            cm.cursor = (sb.offset + u64::from(row), col);
+                            self.request_redraw();
+                        }
                         continue;
                     }
 
@@ -1459,11 +1771,14 @@ impl PointerHandler for App {
                         0
                     };
                     if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
-                        let app_wants_mouse = self
-                            .pane_mouse_tracking
-                            .get(&pane)
-                            .copied()
-                            .unwrap_or(false)
+                        let in_copy_mode =
+                            self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
+                        let app_wants_mouse = !in_copy_mode
+                            && self
+                                .pane_mouse_tracking
+                                .get(&pane)
+                                .copied()
+                                .unwrap_or(false)
                             && !self.modifiers.shift;
                         if app_wants_mouse {
                             if v_steps != 0 {
@@ -1930,6 +2245,7 @@ fn main() -> std::process::ExitCode {
         focused_pane: None,
         layout: None,
         frames: HashMap::new(),
+        pane_scrollbars: HashMap::new(),
         pane_mouse_tracking: HashMap::new(),
         fallback_frame,
         tab_hitboxes: Vec::new(),
@@ -1937,6 +2253,7 @@ fn main() -> std::process::ExitCode {
         last_title: String::new(),
         selection: None,
         selecting: false,
+        copy_mode: None,
         last_click: None,
         pointer_buttons_down: 0,
         mouse_captured_pane: None,

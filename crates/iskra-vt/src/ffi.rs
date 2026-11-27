@@ -22,6 +22,7 @@ pub enum GhosttyKeyEncoderImpl {}
 pub enum GhosttyKeyEventImpl {}
 pub enum GhosttyMouseEncoderImpl {}
 pub enum GhosttyMouseEventImpl {}
+pub enum GhosttyFormatterImpl {}
 
 pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
 pub type GhosttyRenderState = *mut GhosttyRenderStateImpl;
@@ -31,6 +32,7 @@ pub type GhosttyKeyEncoder = *mut GhosttyKeyEncoderImpl;
 pub type GhosttyKeyEvent = *mut GhosttyKeyEventImpl;
 pub type GhosttyMouseEncoder = *mut GhosttyMouseEncoderImpl;
 pub type GhosttyMouseEvent = *mut GhosttyMouseEventImpl;
+pub type GhosttyFormatter = *mut GhosttyFormatterImpl;
 
 pub type GhosttyCell = u64;
 pub type GhosttyRow = u64;
@@ -499,6 +501,86 @@ pub const GHOSTTY_MOUSE_ENCODER_OPT_SIZE: c_int = 2;
 pub const GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED: c_int = 3;
 pub const GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL: c_int = 4;
 
+pub const GHOSTTY_FORMATTER_FORMAT_PLAIN: c_int = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyFormatterScreenExtra {
+    pub size: usize,
+    pub cursor: bool,
+    pub style: bool,
+    pub hyperlink: bool,
+    pub protection: bool,
+    pub kitty_keyboard: bool,
+    pub charsets: bool,
+}
+
+impl Default for GhosttyFormatterScreenExtra {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>(),
+            cursor: false,
+            style: false,
+            hyperlink: false,
+            protection: false,
+            kitty_keyboard: false,
+            charsets: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyFormatterTerminalExtra {
+    pub size: usize,
+    pub palette: bool,
+    pub modes: bool,
+    pub scrolling_region: bool,
+    pub tabstops: bool,
+    pub pwd: bool,
+    pub keyboard: bool,
+    pub screen: GhosttyFormatterScreenExtra,
+}
+
+impl Default for GhosttyFormatterTerminalExtra {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>(),
+            palette: false,
+            modes: false,
+            scrolling_region: false,
+            tabstops: false,
+            pwd: false,
+            keyboard: false,
+            screen: GhosttyFormatterScreenExtra::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyFormatterTerminalOptions {
+    pub size: usize,
+    pub emit: c_int,
+    pub unwrap: bool,
+    pub trim: bool,
+    pub extra: GhosttyFormatterTerminalExtra,
+    pub selection: *const c_void,
+}
+
+impl Default for GhosttyFormatterTerminalOptions {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>(),
+            emit: GHOSTTY_FORMATTER_FORMAT_PLAIN,
+            unwrap: false,
+            trim: false,
+            extra: GhosttyFormatterTerminalExtra::default(),
+            selection: std::ptr::null(),
+        }
+    }
+}
+
 // Callback function types
 pub type GhosttyTerminalWritePtyFn =
     extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize);
@@ -552,9 +634,19 @@ unsafe extern "C" {
         point: GhosttyPoint,
         out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_cell(
+        ref_: *const GhosttyGridRef,
+        out_cell: *mut GhosttyCell,
+    ) -> GhosttyResult;
     pub fn ghostty_grid_ref_row(
         ref_: *const GhosttyGridRef,
         out_row: *mut GhosttyRow,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_graphemes(
+        ref_: *const GhosttyGridRef,
+        buf: *mut u32,
+        buf_len: usize,
+        out_len: *mut usize,
     ) -> GhosttyResult;
     pub fn ghostty_grid_ref_hyperlink_uri(
         ref_: *const GhosttyGridRef,
@@ -562,6 +654,20 @@ unsafe extern "C" {
         buf_len: usize,
         out_len: *mut usize,
     ) -> GhosttyResult;
+
+    pub fn ghostty_formatter_terminal_new(
+        allocator: *const GhosttyAllocator,
+        formatter: *mut GhosttyFormatter,
+        terminal: GhosttyTerminal,
+        options: GhosttyFormatterTerminalOptions,
+    ) -> GhosttyResult;
+    pub fn ghostty_formatter_format_buf(
+        formatter: GhosttyFormatter,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+    pub fn ghostty_formatter_free(formatter: GhosttyFormatter);
 
     pub fn ghostty_render_state_new(
         allocator: *const GhosttyAllocator,

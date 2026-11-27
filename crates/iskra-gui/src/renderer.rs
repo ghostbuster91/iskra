@@ -9,14 +9,16 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use iskra_config::ChromeColors;
-use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement, TabId, WireProgressState};
+use iskra_proto::{LayoutSnapshot, PaneId, PanePlacement, TabId, WireProgressState, WireScrollbar};
 use iskra_vt::{CursorStyle, Frame, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use wgpu::util::DeviceExt;
 
-use crate::selection::Selection;
+use crate::copymode::CopyMode;
+use crate::flash::FlashMode;
+use crate::selection::{Selection, SelectionMode};
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
 
 const KIND_SOLID: u32 = 0;
@@ -53,6 +55,8 @@ pub struct SceneChrome<'a> {
     pub leader_label: &'a str,
     pub chrome_colors: &'a ChromeColors,
     pub selection: Option<Selection>,
+    pub copy_mode: Option<&'a CopyMode>,
+    pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     pub rename_prompt: Option<&'a str>,
     pub attention_tabs: &'a HashSet<TabId>,
     pub progress: Option<(WireProgressState, Option<u8>)>,
@@ -435,26 +439,39 @@ impl GpuRenderer {
         glyphs: &mut Vec<PositionedGlyph>,
         pane_id: PaneId,
         frame: &Frame,
+        max_cols: u16,
+        max_rows: u16,
         text: &mut TextEngine,
         origin: (f32, f32),
         pane_focused: bool,
         selection: Option<Selection>,
+        copy_mode: Option<&CopyMode>,
+        scrollbar: Option<WireScrollbar>,
         hovered_link: Option<(PaneId, u16, u16, &str)>,
         colors: &ChromeColors,
     ) {
         let (origin_x, origin_y) = origin;
         let m = text.metrics();
         let cols = frame.cols as usize;
-        let rows = frame.rows as usize;
+        let vis_cols = (frame.cols.min(max_cols)) as usize;
+        let vis_rows = (frame.rows.min(max_rows)) as usize;
+        let pw = vis_cols as f32 * m.width;
+        let ph = vis_rows as f32 * m.height;
         let glyph_start = glyphs.len();
         let pane_sel = selection.filter(|s| s.pane == pane_id);
+        let pane_cm = copy_mode.filter(|cm| cm.pane == pane_id);
+        let sb = scrollbar.unwrap_or(WireScrollbar {
+            total: u64::from(frame.rows),
+            offset: 0,
+            len: u64::from(frame.rows),
+        });
         let link_row_hover = hovered_link
             .filter(|(pid, _, _, _)| *pid == pane_id)
             .map(|(_, r, c, _)| (r as usize, c as usize));
 
-        for r in 0..rows {
+        for r in 0..vis_rows {
             let y = origin_y + r as f32 * m.height;
-            let row_slice = &frame.cells[r * cols..(r + 1) * cols];
+            let row_slice = &frame.cells[r * cols..r * cols + vis_cols];
             if frame.row_has_decor(r) {
                 // Merge adjacent cells sharing the same explicit background into one solid quad
                 // so full-screen TUIs emit ~10x fewer background instances.
@@ -565,12 +582,54 @@ impl GpuRenderer {
                 }
             }
 
-            if let Some(sel) = pane_sel
-                && let Some((c0, c1)) = sel.row_span(frame, r as u16)
+            // Scrollback search match highlights on this row (clamped strictly to this pane).
+            if let Some(cm) = pane_cm
+                && !cm.search.matches.is_empty()
+                && vis_cols > 0
             {
-                let sx = origin_x + c0 as f32 * m.width;
-                let sw = (c1 - c0 + 1) as f32 * m.width;
-                instances.push(Instance::solid(sx, y, sw, m.height, colors.selection_bg));
+                let abs_row = sb.offset + r as u64;
+                let max_c = (vis_cols - 1) as u16;
+                for (idx, sm) in cm.search.matches.iter().enumerate() {
+                    if sm.row == abs_row && sm.start_col <= max_c {
+                        let c0 = sm.start_col;
+                        let c1 = sm.end_col.min(max_c);
+                        let is_cur = cm.search.current_idx == Some(idx);
+                        let bg = if is_cur {
+                            colors.search_current_bg
+                        } else {
+                            colors.search_match_bg
+                        };
+                        instances.push(Instance::solid(
+                            origin_x + c0 as f32 * m.width,
+                            y,
+                            (c1 - c0 + 1) as f32 * m.width,
+                            m.height,
+                            bg,
+                        ));
+                    }
+                }
+            }
+
+            // Mouse selection or Copy Mode visual selection highlight (clamped strictly to this pane).
+            if vis_cols > 0 {
+                let max_c = (vis_cols - 1) as u16;
+                if let Some(cm) = pane_cm
+                    && let Some((c0, c1)) = cm.visual_row_span(frame, sb, r as u16)
+                    && c0 <= max_c
+                {
+                    let c1 = c1.min(max_c);
+                    let sx = origin_x + c0 as f32 * m.width;
+                    let sw = (c1 - c0 + 1) as f32 * m.width;
+                    instances.push(Instance::solid(sx, y, sw, m.height, colors.selection_bg));
+                } else if let Some(sel) = pane_sel
+                    && let Some((c0, c1)) = sel.row_span(frame, r as u16)
+                    && c0 <= max_c
+                {
+                    let c1 = c1.min(max_c);
+                    let sx = origin_x + c0 as f32 * m.width;
+                    let sw = (c1 - c0 + 1) as f32 * m.width;
+                    instances.push(Instance::solid(sx, y, sw, m.height, colors.selection_bg));
+                }
             }
 
             text.shape_row_with_hash(
@@ -584,7 +643,10 @@ impl GpuRenderer {
             );
         }
 
-        if let Some(cur) = frame.cursor {
+        // Render normal PTY cursor unless Copy Mode owns the cursor on this pane.
+        if pane_cm.is_none()
+            && let Some(cur) = frame.cursor
+        {
             let cx = origin_x + cur.x as f32 * m.width;
             let cy = origin_y + cur.y as f32 * m.height;
             let color = cur.color.to_f32_rgba(if pane_focused { 0.85 } else { 0.4 });
@@ -616,6 +678,172 @@ impl GpuRenderer {
 
         for g in &glyphs[glyph_start..] {
             instances.push(Instance::glyph(g));
+        }
+
+        // Copy Mode block cursor (drawn on top with contrasting glyph, clamped strictly to this pane).
+        if let Some(cm) = pane_cm
+            && cm.flash.is_none()
+            && let Some((cr, cc)) = cm.visible_cursor(frame, sb)
+            && (cr as usize) < vis_rows
+            && (cc as usize) < vis_cols
+        {
+            let cx = origin_x + cc as f32 * m.width;
+            let cy = origin_y + cr as f32 * m.height;
+            instances.push(Instance::solid(
+                cx,
+                cy,
+                m.width,
+                m.height,
+                colors.copy_cursor_bg,
+            ));
+            if let Some(cell) = frame.cell(cr, cc)
+                && !cell.text.is_empty()
+                && cell.text != " "
+            {
+                let mut cur_glyphs = Vec::new();
+                text.shape_label(
+                    cell.text.as_str(),
+                    (cx, cy),
+                    true,
+                    colors.copy_cursor_fg,
+                    &mut cur_glyphs,
+                );
+                for g in &cur_glyphs {
+                    if g.x >= origin_x - 2.0 && g.x + g.entry.width as f32 <= origin_x + pw + 2.0 {
+                        instances.push(Instance::glyph(g));
+                    }
+                }
+            }
+        }
+
+        // Flash / GPU Regex Hints overlay (strictly scoped and clipped to this pane's rect).
+        if let Some(cm) = pane_cm
+            && let Some(ref flash) = cm.flash
+            && vis_cols > 0
+            && vis_rows > 0
+        {
+            instances.push(Instance::solid(
+                origin_x,
+                origin_y,
+                pw,
+                ph,
+                colors.flash_dim_veil,
+            ));
+
+            let max_c = (vis_cols - 1) as u16;
+            let pane_glyphs = &glyphs[glyph_start..];
+            for target in &flash.targets {
+                if (target.row as usize) >= vis_rows || target.start_col > max_c {
+                    continue;
+                }
+                if let Some(pfx) = flash.label_prefix
+                    && !target.label.starts_with(pfx)
+                {
+                    continue;
+                }
+                let start_col = target.start_col;
+                let end_col = target.end_col.min(max_c);
+                let ty = origin_y + target.row as f32 * m.height;
+                let tx = origin_x + start_col as f32 * m.width;
+                let tw = (end_col.saturating_sub(start_col) + 1) as f32 * m.width;
+                // Crisp match highlight + accent bottom underline.
+                instances.push(Instance::solid(tx, ty, tw, m.height, colors.flash_match_bg));
+                instances.push(Instance::solid(
+                    tx,
+                    ty + m.height - 2.0,
+                    tw,
+                    2.0,
+                    colors.active_border,
+                ));
+                // Re-emit the pane's already cell-grid-snapped glyphs inside this match span
+                // above the dim veil so matched text stays razor-sharp and never drifts across
+                // a split border into an adjacent pane.
+                let span_x0 = tx - 1.0;
+                let span_x1 = (tx + tw).min(origin_x + pw) + 1.0;
+                let span_y0 = ty - 1.0;
+                let span_y1 = ty + m.height + 1.0;
+                for g in pane_glyphs {
+                    let gx = g.x + g.entry.width as f32 * 0.5;
+                    let gy = g.y + g.entry.height as f32 * 0.5;
+                    if gx >= span_x0 && gx <= span_x1 && gy >= span_y0 && gy <= span_y1 {
+                        let mut crisp = *g;
+                        if !crisp.entry.is_color {
+                            crisp.color = colors.tab_active_fg;
+                        }
+                        instances.push(Instance::glyph(&crisp));
+                    }
+                }
+            }
+
+            // Draw jump label badges on top of everything, clamped strictly within this pane.
+            let mut badge_glyphs = Vec::new();
+            for target in &flash.targets {
+                if target.label.is_empty() || (target.row as usize) >= vis_rows {
+                    continue;
+                }
+                if let Some(pfx) = flash.label_prefix
+                    && !target.label.starts_with(pfx)
+                {
+                    continue;
+                }
+                let (shown_lbl, badge_bg) = if let Some(pfx) = flash.label_prefix {
+                    (
+                        target.label.strip_prefix(pfx).unwrap_or(&target.label),
+                        colors.flash_label_alt_bg,
+                    )
+                } else {
+                    (target.label.as_str(), colors.flash_label_bg)
+                };
+                if shown_lbl.is_empty() {
+                    continue;
+                }
+                let label_col = target.label_col.min(max_c);
+                let lx = origin_x + label_col as f32 * m.width;
+                let ly = origin_y + target.row as f32 * m.height;
+                let bw = (shown_lbl.chars().count() as f32 * m.width + 4.0)
+                    .max(m.width + 3.0)
+                    .min(pw);
+                let max_x = (origin_x + pw - bw).max(origin_x);
+                let bx = (lx - 1.5).clamp(origin_x, max_x);
+                instances.push(Instance::rounded(bx, ly, bw, m.height, badge_bg));
+                text.shape_label(
+                    shown_lbl,
+                    (bx + 2.0, ly),
+                    true,
+                    colors.flash_label_fg,
+                    &mut badge_glyphs,
+                );
+            }
+            for g in &badge_glyphs {
+                if g.x >= origin_x - 2.0 && g.x + g.entry.width as f32 <= origin_x + pw + 2.0 {
+                    instances.push(Instance::glyph(g));
+                }
+            }
+        }
+
+        // Sleek GPU scrollbar on the right edge when scrolled into history or in Copy Mode.
+        let scrolled_up = sb.total > sb.len && sb.offset + sb.len < sb.total;
+        if sb.total > sb.len && (scrolled_up || pane_cm.is_some()) && pw > 6.0 && ph > 6.0 {
+            let bar_w = 4.0f32;
+            let bx = origin_x + pw - bar_w - 1.0;
+            instances.push(Instance::solid(
+                bx,
+                origin_y,
+                bar_w,
+                ph,
+                colors.scrollbar_track,
+            ));
+            let thumb_h = ((sb.len as f32 / sb.total as f32) * ph).clamp(18.0, ph);
+            let max_off = sb.total.saturating_sub(sb.len).max(1) as f32;
+            let frac = (sb.offset as f32 / max_off).clamp(0.0, 1.0);
+            let thumb_y = origin_y + frac * (ph - thumb_h);
+            instances.push(Instance::rounded(
+                bx,
+                thumb_y,
+                bar_w,
+                thumb_h,
+                colors.scrollbar_thumb,
+            ));
         }
     }
 
@@ -685,10 +913,14 @@ impl GpuRenderer {
                         &mut self.glyphs,
                         p.pane,
                         frame,
+                        p.rect.cols,
+                        p.rect.rows,
                         text,
                         (ox, oy),
                         window_focused && p.focused,
                         chrome.selection,
+                        chrome.copy_mode,
+                        chrome.pane_scrollbars.get(&p.pane).copied(),
                         chrome.hovered_link,
                         colors,
                     );
@@ -789,6 +1021,110 @@ impl GpuRenderer {
                     colors.tab_active_fg,
                     &mut bar_glyphs,
                 );
+            } else if let Some(cm) = chrome.copy_mode {
+                let (badge, badge_bg, badge_fg, prompt) = if let Some(ref fl) = cm.flash {
+                    match fl.mode {
+                        FlashMode::Search => {
+                            let match_info = if fl.query.is_empty() {
+                                "type text to jump".to_string()
+                            } else {
+                                format!("{} match(es)", fl.targets.len())
+                            };
+                            (
+                                " FLASH ".to_string(),
+                                colors.flash_label_bg,
+                                colors.flash_label_fg,
+                                format!(
+                                    "{}_   ({match_info})  [label: jump · Enter: first · Esc: cancel]",
+                                    fl.query
+                                ),
+                            )
+                        }
+                        FlashMode::Hints { action } => {
+                            let pfx_info = fl
+                                .label_prefix
+                                .map(|c| format!("prefix `{c}` · "))
+                                .unwrap_or_default();
+                            (
+                                format!(" HINTS · {} ", action.label()),
+                                colors.flash_label_bg,
+                                colors.flash_label_fg,
+                                format!(
+                                    "{pfx_info}{} target(s)  [label: pick · Tab: YANK/PASTE/OPEN/SELECT · Esc: cancel]",
+                                    fl.targets.len()
+                                ),
+                            )
+                        }
+                    }
+                } else if cm.search.editing {
+                    let dir_ch = if cm.search.backward { '?' } else { '/' };
+                    let count_str = if cm.search.query.is_empty() {
+                        String::new()
+                    } else if cm.search.matches.is_empty() {
+                        "  (0 matches)".to_string()
+                    } else {
+                        let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
+                        let plus = if cm.search.truncated { "+" } else { "" };
+                        format!("  ({cur}/{}{plus})", cm.search.matches.len())
+                    };
+                    (
+                        format!(" SEARCH {dir_ch} "),
+                        colors.leader_bg,
+                        colors.leader_fg,
+                        format!(
+                            "{}_{count_str}  [Enter confirm · ↑/↓ next/prev · Ctrl+S flash · Esc cancel]",
+                            cm.search.query
+                        ),
+                    )
+                } else {
+                    let mode_tag = match cm.visual.map(|v| v.mode) {
+                        Some(SelectionMode::Char | SelectionMode::Word) => " COPY · VISUAL ",
+                        Some(SelectionMode::Line) => " COPY · V-LINE ",
+                        Some(SelectionMode::Block) => " COPY · V-BLOCK ",
+                        None => " COPY ",
+                    };
+                    let total = chrome
+                        .pane_scrollbars
+                        .get(&cm.pane)
+                        .map(|s| s.total)
+                        .unwrap_or(1)
+                        .max(1);
+                    let search_tag = if !cm.search.matches.is_empty() {
+                        let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
+                        format!("  /{} ({cur}/{})", cm.search.query, cm.search.matches.len())
+                    } else {
+                        String::new()
+                    };
+                    (
+                        mode_tag.to_string(),
+                        colors.copy_cursor_bg,
+                        colors.copy_cursor_fg,
+                        format!(
+                            "L {}/{} C {}{search_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · q:exit]",
+                            cm.cursor.0 + 1,
+                            total,
+                            cm.cursor.1 + 1
+                        ),
+                    )
+                };
+
+                let badge_w = badge.chars().count() as f32 * m.width;
+                self.instances.push(Instance::solid(
+                    cursor_x,
+                    bar_y + 3.0,
+                    badge_w,
+                    bar_h - 6.0,
+                    badge_bg,
+                ));
+                text.shape_label(&badge, (cursor_x, text_y), true, badge_fg, &mut bar_glyphs);
+                cursor_x += badge_w + 10.0;
+                text.shape_label(
+                    &prompt,
+                    (cursor_x, text_y),
+                    false,
+                    colors.tab_active_fg,
+                    &mut bar_glyphs,
+                );
             } else {
                 // Session badge (highlights when leader prefix is active)
                 let sess_label = if leader_active {
@@ -866,12 +1202,19 @@ impl GpuRenderer {
                 }
 
                 // Right-side status hints
-                let mut tags = Vec::new();
+                let mut tags: Vec<String> = Vec::new();
+                if let Some(sb) = chrome.pane_scrollbars.get(&layout.focused_pane)
+                    && sb.total > sb.len
+                    && sb.offset + sb.len < sb.total
+                {
+                    let up = sb.total - (sb.offset + sb.len);
+                    tags.push(format!("[-{up}L]"));
+                }
                 if floating.is_some() {
-                    tags.push("POPUP");
+                    tags.push("POPUP".to_string());
                 }
                 if layout.zoomed {
-                    tags.push("ZOOM");
+                    tags.push("ZOOM".to_string());
                 }
                 let prefix = if tags.is_empty() {
                     String::new()
@@ -942,10 +1285,14 @@ impl GpuRenderer {
                         &mut self.glyphs,
                         pop.pane,
                         frame,
+                        pop.rect.cols,
+                        pop.rect.rows,
                         text,
                         (ox, oy),
                         window_focused,
                         chrome.selection,
+                        chrome.copy_mode,
+                        chrome.pane_scrollbars.get(&pop.pane).copied(),
                         chrome.hovered_link,
                         colors,
                     );
@@ -957,10 +1304,14 @@ impl GpuRenderer {
                 &mut self.glyphs,
                 PaneId(0),
                 fallback_frame,
+                fallback_frame.cols,
+                fallback_frame.rows,
                 text,
                 (padding, padding),
                 window_focused,
                 chrome.selection,
+                chrome.copy_mode,
+                None,
                 chrome.hovered_link,
                 colors,
             );
@@ -1029,8 +1380,8 @@ impl GpuRenderer {
             self.instances
                 .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 
-            let card_w = (vw * 0.65).clamp(420.0, 680.0);
-            let card_h = (m.height * 8.4).max(175.0);
+            let card_w = (vw * 0.68).clamp(460.0, 740.0);
+            let card_h = (m.height * 9.6).max(200.0);
             let card_x = ((vw - card_w) * 0.5).round();
             let card_y = ((vh - card_h) * 0.35).round();
 
@@ -1102,9 +1453,20 @@ impl GpuRenderer {
                 body_fg,
                 &mut overlay_glyphs,
             );
+            let line3 = format!(
+                "{} s / Ctrl+Shift+Space : flash  |  {} [ : copy  |  Ctrl+Shift+F : search  |  Ctrl+Shift+H : hints",
+                chrome.leader_label, chrome.leader_label
+            );
+            text.shape_label(
+                &line3,
+                (card_x + 20.0, card_y + m.height * 6.7),
+                false,
+                body_fg,
+                &mut overlay_glyphs,
+            );
             text.shape_label(
                 "Ctrl+=/-/0 : font zoom  |  Ctrl+Shift+R : reload  |  Ctrl+Shift+C/V : copy/paste",
-                (card_x + 20.0, card_y + m.height * 6.7),
+                (card_x + 20.0, card_y + m.height * 7.9),
                 false,
                 muted_fg,
                 &mut overlay_glyphs,

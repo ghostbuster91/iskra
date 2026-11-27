@@ -61,6 +61,17 @@ pub struct ChromeColors {
     pub progress_error: [f32; 4],
     pub progress_pause: [f32; 4],
     pub progress_indeterminate: [f32; 4],
+    pub search_match_bg: [f32; 4],
+    pub search_current_bg: [f32; 4],
+    pub flash_label_bg: [f32; 4],
+    pub flash_label_fg: [f32; 4],
+    pub flash_label_alt_bg: [f32; 4],
+    pub flash_match_bg: [f32; 4],
+    pub flash_dim_veil: [f32; 4],
+    pub copy_cursor_bg: [f32; 4],
+    pub copy_cursor_fg: [f32; 4],
+    pub scrollbar_track: [f32; 4],
+    pub scrollbar_thumb: [f32; 4],
 }
 
 pub const BUILTIN_THEME_NAMES: &[&str] = &[
@@ -431,6 +442,8 @@ impl ThemePalette {
         let accent = ov.accent.unwrap_or(self.ansi_16[4]);
         let leader = ov.leader_bg.unwrap_or(self.ansi_16[11]);
         let red = self.ansi_16[9];
+        let green = self.ansi_16[10];
+        let magenta = self.ansi_16[13];
         let cyan = self.ansi_16[14];
 
         let tab_bar_bg_rgb = ov.tab_bar_bg.unwrap_or_else(|| {
@@ -479,6 +492,13 @@ impl ThemePalette {
             mix(bg, black, 0.32)
         };
 
+        let flash_bg_rgb = magenta;
+        let flash_fg_rgb = contrast_fg(flash_bg_rgb, dark_text, white);
+        let copy_cursor_bg_rgb = green;
+        let copy_cursor_fg_rgb = contrast_fg(copy_cursor_bg_rgb, dark_text, white);
+        let scrollbar_track_rgb = mix(bg, fg, 0.10);
+        let scrollbar_thumb_rgb = mix(fg, accent, 0.45);
+
         ChromeColors {
             tab_bar_bg: to_rgba(tab_bar_bg_rgb, 1.0),
             tab_bar_border: to_rgba(tab_bar_border_rgb, 1.0),
@@ -521,6 +541,17 @@ impl ThemePalette {
             progress_error: to_rgba(red, 1.0),
             progress_pause: to_rgba(leader, 1.0),
             progress_indeterminate: to_rgba(cyan, 1.0),
+            search_match_bg: to_rgba(leader, if is_light { 0.32 } else { 0.30 }),
+            search_current_bg: to_rgba(leader, if is_light { 0.72 } else { 0.78 }),
+            flash_label_bg: to_rgba(flash_bg_rgb, 0.98),
+            flash_label_fg: to_rgba(flash_fg_rgb, 1.0),
+            flash_label_alt_bg: to_rgba(cyan, 0.95),
+            flash_match_bg: to_rgba(accent, if is_light { 0.36 } else { 0.42 }),
+            flash_dim_veil: to_rgba(dim_rgb, if is_light { 0.18 } else { 0.42 }),
+            copy_cursor_bg: to_rgba(copy_cursor_bg_rgb, 0.92),
+            copy_cursor_fg: to_rgba(copy_cursor_fg_rgb, 1.0),
+            scrollbar_track: to_rgba(scrollbar_track_rgb, 0.35),
+            scrollbar_thumb: to_rgba(scrollbar_thumb_rgb, 0.75),
         }
     }
 }

@@ -35,6 +35,10 @@ pub enum LocalAction {
     FontDecrease,
     FontReset,
     ReloadConfig,
+    EnterCopyMode,
+    StartFlash,
+    StartSearch,
+    StartHints,
 }
 
 fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
@@ -68,6 +72,10 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::FontDecrease => Some(LocalAction::FontDecrease),
         ConfigAction::FontReset => Some(LocalAction::FontReset),
         ConfigAction::ReloadConfig => Some(LocalAction::ReloadConfig),
+        ConfigAction::EnterCopyMode => Some(LocalAction::EnterCopyMode),
+        ConfigAction::StartFlash => Some(LocalAction::StartFlash),
+        ConfigAction::StartSearch => Some(LocalAction::StartSearch),
+        ConfigAction::StartHints => Some(LocalAction::StartHints),
     }
 }
 
@@ -129,6 +137,12 @@ impl KeyDispatcher {
 
     pub fn cancel_leader(&mut self) -> bool {
         std::mem::replace(&mut self.leader_active, false)
+    }
+
+    /// Ignore the matching key-release event for `raw_code` (used when exiting modal overlays
+    /// so Kitty `REPORT_EVENTS` apps never see a stray key-up for `q`/`Esc`/`y`).
+    pub fn swallow_release(&mut self, raw_code: u32) {
+        self.swallow_releases.insert(raw_code);
     }
 
     fn is_leader_trigger(&self, key: Key, mods: &Modifiers) -> bool {
@@ -418,6 +432,10 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "," => return Some(LocalAction::StartRenameTab),
             "d" => return Some(LocalAction::Detach),
             "r" => return Some(LocalAction::ReloadConfig),
+            "[" => return Some(LocalAction::EnterCopyMode),
+            "s" => return Some(LocalAction::StartFlash),
+            "/" => return Some(LocalAction::StartSearch),
+            "u" => return Some(LocalAction::StartHints),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
             "h" => return Some(LocalAction::FocusDir(Direction::Left)),
@@ -507,6 +525,10 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::Comma, false) => Some(LocalAction::StartRenameTab),
         (Key::KeyD, false) => Some(LocalAction::Detach),
         (Key::KeyR, false) => Some(LocalAction::ReloadConfig),
+        (Key::BracketLeft, false) => Some(LocalAction::EnterCopyMode),
+        (Key::KeyS, false) => Some(LocalAction::StartFlash),
+        (Key::Slash, false) => Some(LocalAction::StartSearch),
+        (Key::KeyU, false) => Some(LocalAction::StartHints),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
         (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
         (Key::KeyJ, false) => Some(LocalAction::FocusDir(Direction::Down)),
@@ -652,6 +674,10 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
             Key::KeyV => return Some(LocalAction::PasteClipboard),
             Key::KeyO => return Some(LocalAction::ToggleOverlay),
             Key::KeyR => return Some(LocalAction::ReloadConfig),
+            Key::KeyX => return Some(LocalAction::EnterCopyMode),
+            Key::Space => return Some(LocalAction::StartFlash),
+            Key::KeyF => return Some(LocalAction::StartSearch),
+            Key::KeyH => return Some(LocalAction::StartHints),
             Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
             Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
             _ => {}

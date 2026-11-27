@@ -23,8 +23,8 @@ use iskra_proto::{
 use iskra_vt::{Terminal, TerminalEvent, Theme};
 
 use crate::convert::{
-    dirty_frame_to_wire, progress_state_to_wire, wire_theme_to_vt, wire_to_key_input,
-    wire_to_mouse_input,
+    dirty_frame_to_wire, progress_state_to_wire, search_match_to_wire,
+    wire_selection_mode_to_extract, wire_theme_to_vt, wire_to_key_input, wire_to_mouse_input,
 };
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
@@ -578,13 +578,20 @@ impl ServerState {
             ClientMsg::Scroll { pane, delta } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.terminal.scroll_delta(delta);
-                    p.scrolled_up = true;
+                    p.scrolled_up = !p.terminal.viewport_active();
+                }
+                self.broadcast_pane_frame(pane, true);
+            }
+            ClientMsg::ScrollTop { pane } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.terminal.scroll_top();
+                    p.scrolled_up = !p.terminal.viewport_active();
                 }
                 self.broadcast_pane_frame(pane, true);
             }
             ClientMsg::ScrollBottom { pane } => {
                 let was_scrolled = if let Some(p) = self.panes.get_mut(&pane) {
-                    if p.scrolled_up {
+                    if p.scrolled_up || !p.terminal.viewport_active() {
                         p.terminal.scroll_bottom();
                         p.scrolled_up = false;
                         true
@@ -596,6 +603,68 @@ impl ServerState {
                 };
                 if was_scrolled {
                     self.broadcast_pane_frame(pane, true);
+                }
+            }
+            ClientMsg::ScrollToRow { pane, row } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.terminal.scroll_to_row(row);
+                    p.scrolled_up = !p.terminal.viewport_active();
+                }
+                self.broadcast_pane_frame(pane, true);
+            }
+            ClientMsg::SearchScrollback {
+                pane,
+                query,
+                case_sensitive,
+            } => {
+                const MAX_SEARCH_MATCHES: usize = 4096;
+                if let Some(p) = self.panes.get(&pane) {
+                    let (matches, truncated) =
+                        p.terminal
+                            .search_scrollback(&query, case_sensitive, MAX_SEARCH_MATCHES);
+                    let wire_matches = matches.into_iter().map(search_match_to_wire).collect();
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::SearchResults {
+                            pane,
+                            query,
+                            matches: wire_matches,
+                            truncated,
+                        },
+                    );
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                }
+            }
+            ClientMsg::ExtractRange {
+                pane,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => {
+                if let Some(p) = self.panes.get(&pane) {
+                    let text = p.terminal.extract_screen_range(
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        wire_selection_mode_to_extract(mode),
+                    );
+                    self.send_to_client(client_id, &ServerMsg::ExtractedText { pane, text });
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
                 }
             }
             ClientMsg::JumpPrompt { pane, delta } => {
@@ -1806,6 +1875,7 @@ impl ServerState {
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
         let dirty = pane.terminal.snapshot_dirty(force_full)?;
+        let scrollbar = pane.terminal.scrollbar();
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
         let mouse_tracking = pane.terminal.mouse_tracking_enabled();
         let title = if pane.title.is_empty() {
@@ -1816,6 +1886,7 @@ impl ServerState {
         Some(dirty_frame_to_wire(
             pane.id,
             dirty,
+            scrollbar,
             kitty_flags,
             mouse_tracking,
             title,
@@ -3132,6 +3203,146 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&cfg_path);
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn scrollback_search_scroll_to_row_and_extract_range_roundtrip() {
+        let sock = temp_sock("search-extract");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_sock = sock.clone();
+        let srv_shutdown = shutdown.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("search-test".to_string()),
+                cols: 60,
+                rows: 6,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        // Emit 20 numbered lines with a distinctive needle early in scrollback.
+        // Split the marker & needle strings so the echoed shell command line doesn't match them.
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::SendText {
+                pane,
+                text: "i=1; while [ $i -le 20 ]; do printf 'ITEM_%02d %s_tok\\n' \"$i\" needle; i=$((i+1)); done; printf 'DONE_%s\\n' MARKER\n".to_string(),
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut last_sb;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for DONE_MARKER"
+            );
+            if let Some(ServerMsg::FrameUpdate(upd)) = read_frame_blocking(&mut gui).unwrap() {
+                last_sb = upd.scrollbar;
+                let seq = upd.seq;
+                write_frame_blocking(&mut gui, &ClientMsg::FrameAck { seq }).unwrap();
+                if frame_text(&upd).contains("DONE_MARKER") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            last_sb.total >= 20,
+            "expected scrollback total >= 20, got {last_sb:?}"
+        );
+
+        // Query full scrollback via SearchScrollback.
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SearchScrollback {
+                pane,
+                query: "needle_tok".to_string(),
+                case_sensitive: None,
+            },
+        )
+        .unwrap();
+        let matches = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::SearchResults {
+                pane: p,
+                query,
+                matches,
+                truncated,
+            }) => {
+                assert_eq!(p, pane);
+                assert_eq!(query, "needle_tok");
+                assert!(!truncated);
+                matches
+            }
+            other => panic!("expected SearchResults, got {other:?}"),
+        };
+        assert!(
+            matches.len() >= 20,
+            "expected >= 20 scrollback matches, got {}",
+            matches.len()
+        );
+
+        // Extract a range spanning 3 lines early in scrollback.
+        let first_row = matches[0].row;
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::ExtractRange {
+                pane,
+                start_row: first_row,
+                start_col: 0,
+                end_row: first_row + 2,
+                end_col: 0,
+                mode: iskra_proto::WireSelectionMode::Line,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::ExtractedText { pane: p, text }) => {
+                assert_eq!(p, pane);
+                assert!(text.contains("ITEM_01 needle_tok"), "got: {text:?}");
+                assert!(text.contains("ITEM_03 needle_tok"), "got: {text:?}");
+            }
+            other => panic!("expected ExtractedText, got {other:?}"),
+        }
+
+        // Scroll viewport directly to the first match row.
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::ScrollToRow {
+                pane,
+                row: first_row,
+            },
+        )
+        .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut saw_scrolled = false;
+        while !saw_scrolled {
+            assert!(
+                Instant::now() < deadline2,
+                "timed out waiting for ScrollToRow frame"
+            );
+            if let Some(ServerMsg::FrameUpdate(upd)) = read_frame_blocking(&mut gui).unwrap()
+                && upd.scrollbar.offset == first_row
+                && frame_text(&upd).contains("ITEM_01 needle_tok")
+            {
+                saw_scrolled = true;
+            }
+        }
+
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -229,6 +229,30 @@ pub enum WireCellRun {
     Cell(WireCell),
 }
 
+/// Scrollbar geometry for a pane's active screen (all units in physical rows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireScrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// A single scrollback search match in absolute screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSearchMatch {
+    pub row: u64,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// Range selection geometry for `ClientMsg::ExtractRange`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireSelectionMode {
+    Char,
+    Line,
+    Block,
+}
+
 /// Incremental or full viewport update emitted by `iskra-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFrameUpdate {
@@ -240,6 +264,7 @@ pub struct WireFrameUpdate {
     pub default_fg: WireRgb,
     pub default_bg: WireRgb,
     pub cursor: Option<WireCursor>,
+    pub scrollbar: WireScrollbar,
     pub kitty_flags: u8,
     pub mouse_tracking: bool,
     pub title: Option<String>,
@@ -354,8 +379,32 @@ pub enum ClientMsg {
         pane: PaneId,
         delta: isize,
     },
+    ScrollTop {
+        pane: PaneId,
+    },
     ScrollBottom {
         pane: PaneId,
+    },
+    /// Scroll viewport so absolute screen `row` is at the top of the viewport.
+    ScrollToRow {
+        pane: PaneId,
+        row: u64,
+    },
+    /// Search the pane's full scrollback + active screen for `query`.
+    /// `case_sensitive: None` selects smart-case.
+    SearchScrollback {
+        pane: PaneId,
+        query: String,
+        case_sensitive: Option<bool>,
+    },
+    /// Extract plain text from an arbitrary absolute screen-coordinate range (for cross-scrollback copy).
+    ExtractRange {
+        pane: PaneId,
+        start_row: u64,
+        start_col: u16,
+        end_row: u64,
+        end_col: u16,
+        mode: WireSelectionMode,
     },
     /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt.
     JumpPrompt {
@@ -511,6 +560,18 @@ pub enum ServerMsg {
         col: u16,
         uri: Option<String>,
         open: bool,
+    },
+    /// Response to `ClientMsg::SearchScrollback`.
+    SearchResults {
+        pane: PaneId,
+        query: String,
+        matches: Vec<WireSearchMatch>,
+        truncated: bool,
+    },
+    /// Response to `ClientMsg::ExtractRange`.
+    ExtractedText {
+        pane: PaneId,
+        text: String,
     },
     SessionClosed {
         session: SessionId,

@@ -3,11 +3,13 @@
 use iskra_proto::{
     PaneId, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
     WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireProgressState, WireRgb, WireTheme, WireUnderline, pack_cell_flags,
+    WireProgressState, WireRgb, WireScrollbar, WireSearchMatch, WireSelectionMode, WireTheme,
+    WireUnderline, pack_cell_flags,
 };
 use iskra_vt::{
-    Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods,
-    MouseAction, MouseButton, MouseInput, ProgressState, Rgb, Theme, UnderlineStyle,
+    Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, ExtractMode, Key, KeyAction, KeyInput,
+    Mods, MouseAction, MouseButton, MouseInput, ProgressState, Rgb, Scrollbar, SearchMatch, Theme,
+    UnderlineStyle,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -226,9 +228,34 @@ fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
     out
 }
 
+pub fn scrollbar_to_wire(sb: Scrollbar) -> WireScrollbar {
+    WireScrollbar {
+        total: sb.total,
+        offset: sb.offset,
+        len: sb.len,
+    }
+}
+
+pub fn search_match_to_wire(m: SearchMatch) -> WireSearchMatch {
+    WireSearchMatch {
+        row: m.row,
+        start_col: m.start_col,
+        end_col: m.end_col,
+    }
+}
+
+pub fn wire_selection_mode_to_extract(mode: WireSelectionMode) -> ExtractMode {
+    match mode {
+        WireSelectionMode::Char => ExtractMode::Char,
+        WireSelectionMode::Line => ExtractMode::Line,
+        WireSelectionMode::Block => ExtractMode::Block,
+    }
+}
+
 pub fn dirty_frame_to_wire(
     pane: PaneId,
     dirty: DirtyFrame,
+    scrollbar: Scrollbar,
     kitty_flags: u8,
     mouse_tracking: bool,
     title: Option<String>,
@@ -241,6 +268,7 @@ pub fn dirty_frame_to_wire(
         default_fg: rgb_to_wire(dirty.default_fg),
         default_bg: rgb_to_wire(dirty.default_bg),
         cursor: dirty.cursor.map(cursor_to_wire),
+        scrollbar: scrollbar_to_wire(scrollbar),
         kitty_flags,
         mouse_tracking,
         title,

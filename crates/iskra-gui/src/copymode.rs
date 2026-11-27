@@ -1,0 +1,1292 @@
+//! Vi-style Copy Mode + full-scrollback Search + integrated `flash.nvim` jump/selection.
+//!
+//! All coordinates use absolute screen rows (`0..scrollbar.total`) so selections and
+//! cursor positions survive scrolling across arbitrary scrollback history.
+
+use iskra_proto::{PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
+use iskra_vt::{CellWidth, Frame, Key};
+use smithay_client_toolkit::seat::keyboard::Modifiers;
+
+use crate::flash::{FlashMode, FlashOutcome, FlashSession, HintAction};
+use crate::selection::SelectionMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindKind {
+    ForwardTo,    // f
+    BackwardTo,   // F
+    ForwardTill,  // t
+    BackwardTill, // T
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualSelection {
+    pub anchor: (u64, u16),
+    pub mode: SelectionMode,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
+    pub query: String,
+    pub editing: bool,
+    pub backward: bool,
+    pub matches: Vec<WireSearchMatch>,
+    pub current_idx: Option<usize>,
+    pub truncated: bool,
+}
+
+/// Side effect emitted by `CopyMode::handle_key` for `App` to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyCommand {
+    None,
+    Redraw,
+    Exit {
+        scroll_bottom: bool,
+    },
+    ScrollDelta(isize),
+    ScrollTop,
+    ScrollBottom,
+    ScrollToRow(u64),
+    JumpPrompt(isize),
+    SearchScrollback {
+        query: String,
+    },
+    YankLocal(String),
+    YankRange {
+        start_row: u64,
+        start_col: u16,
+        end_row: u64,
+        end_col: u16,
+        mode: WireSelectionMode,
+    },
+    HintYank(String),
+    HintPaste(String),
+    HintOpen(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyMode {
+    pub pane: PaneId,
+    /// Absolute screen row and 0-based column `(abs_row, col)`.
+    pub cursor: (u64, u16),
+    pub visual: Option<VisualSelection>,
+    pub pending_g: bool,
+    pub pending_find: Option<FindKind>,
+    pub last_find: Option<(FindKind, char)>,
+    pub search: SearchState,
+    pub flash: Option<FlashSession>,
+    /// If `true`, cancelling the initial Flash/Search prompt exits Copy Mode immediately.
+    pub entered_for_prompt: bool,
+}
+
+impl CopyMode {
+    pub fn enter(pane: PaneId, frame: &Frame, sb: WireScrollbar) -> Self {
+        let cur = frame
+            .cursor
+            .map(|c| (sb.offset + u64::from(c.y), c.x))
+            .unwrap_or_else(|| {
+                let mid_row = sb.offset + u64::from(frame.rows.saturating_sub(1));
+                (mid_row, 0)
+            });
+        Self {
+            pane,
+            cursor: cur,
+            visual: None,
+            pending_g: false,
+            pending_find: None,
+            last_find: None,
+            search: SearchState::default(),
+            flash: None,
+            entered_for_prompt: false,
+        }
+    }
+
+    pub fn enter_with_flash(pane: PaneId, frame: &Frame, sb: WireScrollbar) -> Self {
+        let mut cm = Self::enter(pane, frame, sb);
+        let origin = cm.viewport_cursor(frame, sb);
+        cm.flash = Some(FlashSession::new_search(origin));
+        cm.entered_for_prompt = true;
+        cm
+    }
+
+    pub fn enter_with_search(
+        pane: PaneId,
+        frame: &Frame,
+        sb: WireScrollbar,
+        backward: bool,
+    ) -> Self {
+        let mut cm = Self::enter(pane, frame, sb);
+        cm.search.editing = true;
+        cm.search.backward = backward;
+        cm.entered_for_prompt = true;
+        cm
+    }
+
+    pub fn enter_with_hints(
+        pane: PaneId,
+        frame: &Frame,
+        sb: WireScrollbar,
+        action: HintAction,
+    ) -> Self {
+        let mut cm = Self::enter(pane, frame, sb);
+        let origin = cm.viewport_cursor(frame, sb);
+        cm.flash = Some(FlashSession::new_hints(frame, origin, action));
+        cm.entered_for_prompt = true;
+        cm
+    }
+
+    /// Viewport-relative `(row, col)` of the Copy Mode cursor (clamped to current viewport).
+    pub fn viewport_cursor(&self, frame: &Frame, sb: WireScrollbar) -> (u16, u16) {
+        let max_r = frame.rows.saturating_sub(1);
+        let max_c = frame.cols.saturating_sub(1);
+        let rel_r = self
+            .cursor
+            .0
+            .saturating_sub(sb.offset)
+            .min(u64::from(max_r)) as u16;
+        (rel_r, self.cursor.1.min(max_c))
+    }
+
+    /// Viewport-relative `(row, col)` only if the Copy Mode cursor is currently visible in the viewport.
+    pub fn visible_cursor(&self, frame: &Frame, sb: WireScrollbar) -> Option<(u16, u16)> {
+        if self.cursor.0 >= sb.offset && self.cursor.0 < sb.offset + u64::from(frame.rows) {
+            let r = (self.cursor.0 - sb.offset) as u16;
+            let c = self.cursor.1.min(frame.cols.saturating_sub(1));
+            Some((r, c))
+        } else {
+            None
+        }
+    }
+
+    /// Inclusive column span `(c0, c1)` selected on viewport row `vp_row`, if visual mode is active.
+    pub fn visual_row_span(
+        &self,
+        frame: &Frame,
+        sb: WireScrollbar,
+        vp_row: u16,
+    ) -> Option<(u16, u16)> {
+        let vis = self.visual?;
+        if frame.cols == 0 || frame.rows == 0 {
+            return None;
+        }
+        let max_c = frame.cols - 1;
+        let abs_row = sb.offset + u64::from(vp_row);
+        let a = (vis.anchor.0, vis.anchor.1.min(max_c));
+        let b = (self.cursor.0, self.cursor.1.min(max_c));
+        let ((sr, sc), (er, ec)) = if a <= b { (a, b) } else { (b, a) };
+
+        if abs_row < sr || abs_row > er {
+            return None;
+        }
+        match vis.mode {
+            SelectionMode::Line => Some((0, max_c)),
+            SelectionMode::Block => Some((sc.min(ec), sc.max(ec))),
+            SelectionMode::Char | SelectionMode::Word => {
+                let c0 = if abs_row == sr { sc } else { 0 };
+                let c1 = if abs_row == er { ec } else { max_c };
+                Some((c0, c1))
+            }
+        }
+    }
+
+    /// Update search matches returned from `iskra-server` and jump to the nearest match.
+    pub fn apply_search_results(
+        &mut self,
+        query: String,
+        matches: Vec<WireSearchMatch>,
+        truncated: bool,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        if self.search.query != query {
+            return CopyCommand::None;
+        }
+        self.search.matches = matches;
+        self.search.truncated = truncated;
+        if self.search.matches.is_empty() {
+            self.search.current_idx = None;
+            return CopyCommand::Redraw;
+        }
+        // Pick the closest match at or before/after cursor depending on direction.
+        let idx = if self.search.backward {
+            self.search
+                .matches
+                .iter()
+                .rposition(|m| (m.row, m.start_col) <= self.cursor)
+                .unwrap_or(self.search.matches.len() - 1)
+        } else {
+            self.search
+                .matches
+                .iter()
+                .position(|m| (m.row, m.start_col) >= self.cursor)
+                .unwrap_or(0)
+        };
+        self.jump_to_search_index(idx, frame, sb)
+    }
+
+    fn jump_to_search_index(
+        &mut self,
+        idx: usize,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        let Some(&m) = self.search.matches.get(idx) else {
+            return CopyCommand::Redraw;
+        };
+        self.search.current_idx = Some(idx);
+        self.cursor = (m.row, m.start_col);
+        self.ensure_cursor_visible_cmd(frame, sb)
+    }
+
+    fn step_search(&mut self, forward: bool, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let len = self.search.matches.len();
+        if len == 0 {
+            return CopyCommand::Redraw;
+        }
+        let next = match self.search.current_idx {
+            Some(i) => {
+                if forward {
+                    (i + 1) % len
+                } else {
+                    (i + len - 1) % len
+                }
+            }
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        self.jump_to_search_index(next, frame, sb)
+    }
+
+    fn ensure_cursor_visible_cmd(&self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let rows = u64::from(frame.rows.max(1));
+        if self.cursor.0 >= sb.offset && self.cursor.0 < sb.offset + rows {
+            return CopyCommand::Redraw;
+        }
+        let half = rows / 2;
+        let max_off = sb.total.saturating_sub(rows);
+        let target_off = self.cursor.0.saturating_sub(half).min(max_off);
+        CopyCommand::ScrollToRow(target_off)
+    }
+
+    /// Clamp cursor/selection to this pane's current dimensions and refresh active Flash targets.
+    pub fn on_frame_updated(&mut self, frame: &Frame, sb: WireScrollbar) {
+        let max_row = sb.total.saturating_sub(1);
+        let max_col = frame.cols.saturating_sub(1);
+        self.cursor.0 = self.cursor.0.min(max_row);
+        self.cursor.1 = self.cursor.1.min(max_col);
+        if let Some(ref mut vis) = self.visual {
+            vis.anchor.0 = vis.anchor.0.min(max_row);
+            vis.anchor.1 = vis.anchor.1.min(max_col);
+        }
+        let origin = self.viewport_cursor(frame, sb);
+        if let Some(ref mut flash) = self.flash {
+            flash.origin = origin;
+            flash.recompute(frame);
+        }
+    }
+
+    /// Handle a key press/repeat while Copy Mode (or Flash / Hints / Search) is active.
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        utf8: Option<&str>,
+        mods: &Modifiers,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        // 1. Active Flash or Hints overlay consumes all keys first.
+        if self.flash.is_some() {
+            return self.handle_flash_key(key, utf8, mods, frame, sb);
+        }
+
+        // 2. Active Search prompt input consumes keys next.
+        if self.search.editing {
+            return self.handle_search_input_key(key, utf8, mods, frame, sb);
+        }
+
+        // 3. Pending `f`/`F`/`t`/`T` inline char find.
+        if let Some(kind) = self.pending_find.take() {
+            if key == Key::Escape {
+                return CopyCommand::Redraw;
+            }
+            if !mods.ctrl
+                && !mods.alt
+                && !mods.logo
+                && let Some(ch) = utf8.and_then(|s| s.chars().next())
+                && !ch.is_control()
+            {
+                self.last_find = Some((kind, ch));
+                self.apply_inline_find(kind, ch, frame, sb);
+                return CopyCommand::Redraw;
+            }
+            return CopyCommand::Redraw;
+        }
+
+        // 4. Pending `g` (for `gg`).
+        if self.pending_g {
+            self.pending_g = false;
+            if utf8 == Some("g") && !mods.ctrl && !mods.alt {
+                self.cursor = (0, 0);
+                return CopyCommand::ScrollTop;
+            }
+            return CopyCommand::Redraw;
+        }
+
+        // 5. Standard Vi Copy Mode bindings.
+        if mods.ctrl && !mods.alt && !mods.logo {
+            let rows = frame.rows.max(1) as isize;
+            let half = (rows / 2).max(1);
+            match key {
+                Key::KeyU => return self.scroll_cursor_by(-half, frame, sb),
+                Key::KeyD => return self.scroll_cursor_by(half, frame, sb),
+                Key::KeyB => return self.scroll_cursor_by(-rows, frame, sb),
+                Key::KeyF => return self.scroll_cursor_by(rows, frame, sb),
+                Key::KeyV => {
+                    self.toggle_visual(SelectionMode::Block);
+                    return CopyCommand::Redraw;
+                }
+                Key::KeyC => {
+                    return CopyCommand::Exit {
+                        scroll_bottom: true,
+                    };
+                }
+                _ => return CopyCommand::None,
+            }
+        }
+
+        match key {
+            Key::Escape => {
+                if self.visual.take().is_some() {
+                    return CopyCommand::Redraw;
+                }
+                if !self.search.matches.is_empty() {
+                    self.search.matches.clear();
+                    self.search.current_idx = None;
+                    return CopyCommand::Redraw;
+                }
+                return CopyCommand::Exit {
+                    scroll_bottom: true,
+                };
+            }
+            Key::Enter | Key::NumpadEnter => {
+                if self.visual.is_some() {
+                    return self.build_yank_cmd(frame, sb);
+                }
+                return CopyCommand::Exit {
+                    scroll_bottom: true,
+                };
+            }
+            Key::ArrowLeft => {
+                self.cursor.1 = self.cursor.1.saturating_sub(1);
+                return CopyCommand::Redraw;
+            }
+            Key::ArrowRight => {
+                let max_c = frame.cols.saturating_sub(1);
+                self.cursor.1 = (self.cursor.1 + 1).min(max_c);
+                return CopyCommand::Redraw;
+            }
+            Key::ArrowUp => return self.move_cursor_row(-1, frame, sb),
+            Key::ArrowDown => return self.move_cursor_row(1, frame, sb),
+            Key::PageUp => {
+                let rows = frame.rows.max(1) as isize;
+                return self.scroll_cursor_by(-rows, frame, sb);
+            }
+            Key::PageDown => {
+                let rows = frame.rows.max(1) as isize;
+                return self.scroll_cursor_by(rows, frame, sb);
+            }
+            Key::Home => {
+                self.cursor.1 = 0;
+                return CopyCommand::Redraw;
+            }
+            Key::End => {
+                self.move_to_line_end(frame, sb);
+                return CopyCommand::Redraw;
+            }
+            _ => {}
+        }
+
+        if mods.alt || mods.logo {
+            return CopyCommand::None;
+        }
+
+        match utf8 {
+            Some("q") => CopyCommand::Exit {
+                scroll_bottom: true,
+            },
+            Some("h") => {
+                self.cursor.1 = self.cursor.1.saturating_sub(1);
+                CopyCommand::Redraw
+            }
+            Some("l") => {
+                let max_c = frame.cols.saturating_sub(1);
+                self.cursor.1 = (self.cursor.1 + 1).min(max_c);
+                CopyCommand::Redraw
+            }
+            Some("k") => self.move_cursor_row(-1, frame, sb),
+            Some("j") => self.move_cursor_row(1, frame, sb),
+            Some("0") => {
+                self.cursor.1 = 0;
+                CopyCommand::Redraw
+            }
+            Some("^") => {
+                self.move_to_first_nonblank(frame, sb);
+                CopyCommand::Redraw
+            }
+            Some("$") => {
+                self.move_to_line_end(frame, sb);
+                CopyCommand::Redraw
+            }
+            Some("w") => {
+                self.move_word_forward(frame, sb, false);
+                CopyCommand::Redraw
+            }
+            Some("W") => {
+                self.move_word_forward(frame, sb, true);
+                CopyCommand::Redraw
+            }
+            Some("b") => {
+                self.move_word_backward(frame, sb, false);
+                CopyCommand::Redraw
+            }
+            Some("B") => {
+                self.move_word_backward(frame, sb, true);
+                CopyCommand::Redraw
+            }
+            Some("e") => {
+                self.move_word_end(frame, sb, false);
+                CopyCommand::Redraw
+            }
+            Some("E") => {
+                self.move_word_end(frame, sb, true);
+                CopyCommand::Redraw
+            }
+            Some("f") => {
+                self.pending_find = Some(FindKind::ForwardTo);
+                CopyCommand::Redraw
+            }
+            Some("F") => {
+                self.pending_find = Some(FindKind::BackwardTo);
+                CopyCommand::Redraw
+            }
+            Some("t") => {
+                self.pending_find = Some(FindKind::ForwardTill);
+                CopyCommand::Redraw
+            }
+            Some("T") => {
+                self.pending_find = Some(FindKind::BackwardTill);
+                CopyCommand::Redraw
+            }
+            Some(";") => {
+                if let Some((kind, ch)) = self.last_find {
+                    self.apply_inline_find(kind, ch, frame, sb);
+                }
+                CopyCommand::Redraw
+            }
+            Some(",") => {
+                if let Some((kind, ch)) = self.last_find {
+                    let rev = match kind {
+                        FindKind::ForwardTo => FindKind::BackwardTo,
+                        FindKind::BackwardTo => FindKind::ForwardTo,
+                        FindKind::ForwardTill => FindKind::BackwardTill,
+                        FindKind::BackwardTill => FindKind::ForwardTill,
+                    };
+                    self.apply_inline_find(rev, ch, frame, sb);
+                }
+                CopyCommand::Redraw
+            }
+            Some("H") => {
+                self.cursor.0 = sb.offset;
+                CopyCommand::Redraw
+            }
+            Some("M") => {
+                self.cursor.0 = sb.offset + u64::from(frame.rows / 2);
+                CopyCommand::Redraw
+            }
+            Some("L") => {
+                self.cursor.0 = sb.offset + u64::from(frame.rows.saturating_sub(1));
+                CopyCommand::Redraw
+            }
+            Some("g") => {
+                self.pending_g = true;
+                CopyCommand::Redraw
+            }
+            Some("G") => {
+                self.cursor = (sb.total.saturating_sub(1), 0);
+                CopyCommand::ScrollBottom
+            }
+            Some("{") | Some("[") => CopyCommand::JumpPrompt(-1),
+            Some("}") | Some("]") => CopyCommand::JumpPrompt(1),
+            Some("v") | Some(" ") => {
+                self.toggle_visual(SelectionMode::Char);
+                CopyCommand::Redraw
+            }
+            Some("V") => {
+                self.toggle_visual(SelectionMode::Line);
+                CopyCommand::Redraw
+            }
+            Some("o") => {
+                if let Some(ref mut vis) = self.visual {
+                    std::mem::swap(&mut vis.anchor, &mut self.cursor);
+                }
+                self.ensure_cursor_visible_cmd(frame, sb)
+            }
+            Some("y") => {
+                if self.visual.is_none() {
+                    // `y` without an active selection yanks the current line cleanly.
+                    self.visual = Some(VisualSelection {
+                        anchor: (self.cursor.0, 0),
+                        mode: SelectionMode::Line,
+                    });
+                }
+                self.build_yank_cmd(frame, sb)
+            }
+            // `flash.nvim`-style jump & visual-selection extension!
+            Some("s") => {
+                let origin = self.viewport_cursor(frame, sb);
+                self.flash = Some(FlashSession::new_search(origin));
+                self.entered_for_prompt = false;
+                CopyCommand::Redraw
+            }
+            // `flash.nvim` Treesitter-like structured token hint selection (scoped to this pane).
+            Some("S") => {
+                let origin = self.viewport_cursor(frame, sb);
+                let hints = FlashSession::new_hints(frame, origin, HintAction::Select);
+                if !hints.targets.is_empty() {
+                    self.flash = Some(hints);
+                    self.entered_for_prompt = false;
+                }
+                CopyCommand::Redraw
+            }
+            Some("/") => {
+                self.search.editing = true;
+                self.search.backward = false;
+                self.search.query.clear();
+                self.entered_for_prompt = false;
+                CopyCommand::Redraw
+            }
+            Some("?") => {
+                self.search.editing = true;
+                self.search.backward = true;
+                self.search.query.clear();
+                self.entered_for_prompt = false;
+                CopyCommand::Redraw
+            }
+            Some("n") => self.step_search(!self.search.backward, frame, sb),
+            Some("N") => self.step_search(self.search.backward, frame, sb),
+            _ => CopyCommand::None,
+        }
+    }
+
+    fn handle_flash_key(
+        &mut self,
+        key: Key,
+        utf8: Option<&str>,
+        mods: &Modifiers,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        match key {
+            Key::Escape => {
+                self.flash = None;
+                if self.entered_for_prompt {
+                    return CopyCommand::Exit {
+                        scroll_bottom: false,
+                    };
+                }
+                return CopyCommand::Redraw;
+            }
+            Key::Tab => {
+                if let Some(ref mut fl) = self.flash
+                    && fl.cycle_hint_action()
+                {
+                    return CopyCommand::Redraw;
+                }
+                return CopyCommand::None;
+            }
+            Key::Backspace => {
+                let outcome = self
+                    .flash
+                    .as_mut()
+                    .map(|fl| fl.handle_backspace(frame))
+                    .unwrap_or(FlashOutcome::Cancelled);
+                if outcome == FlashOutcome::Cancelled {
+                    self.flash = None;
+                    if self.entered_for_prompt {
+                        return CopyCommand::Exit {
+                            scroll_bottom: false,
+                        };
+                    }
+                }
+                return CopyCommand::Redraw;
+            }
+            Key::Enter | Key::NumpadEnter => {
+                let outcome = self
+                    .flash
+                    .as_ref()
+                    .map(FlashSession::handle_enter)
+                    .unwrap_or(FlashOutcome::Cancelled);
+                return self.apply_flash_outcome(outcome, sb);
+            }
+            _ => {}
+        }
+
+        if mods.ctrl && key == Key::KeyC {
+            self.flash = None;
+            if self.entered_for_prompt {
+                return CopyCommand::Exit {
+                    scroll_bottom: false,
+                };
+            }
+            return CopyCommand::Redraw;
+        }
+
+        if !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+            && let Some(ch) = utf8.and_then(|s| s.chars().next())
+            && !ch.is_control()
+        {
+            let outcome = self
+                .flash
+                .as_mut()
+                .map(|fl| fl.handle_char(ch, frame))
+                .unwrap_or(FlashOutcome::Cancelled);
+            return self.apply_flash_outcome(outcome, sb);
+        }
+
+        CopyCommand::None
+    }
+
+    fn apply_flash_outcome(&mut self, outcome: FlashOutcome, sb: WireScrollbar) -> CopyCommand {
+        match outcome {
+            FlashOutcome::Continue => CopyCommand::Redraw,
+            FlashOutcome::Cancelled => {
+                self.flash = None;
+                if self.entered_for_prompt {
+                    CopyCommand::Exit {
+                        scroll_bottom: false,
+                    }
+                } else {
+                    CopyCommand::Redraw
+                }
+            }
+            FlashOutcome::Picked { target, mode } => {
+                self.flash = None;
+                self.entered_for_prompt = false;
+                let abs_row = sb.offset + u64::from(target.row);
+                match mode {
+                    FlashMode::Search => {
+                        // When already in Visual mode, jumping forward lands on `end_col` so the
+                        // whole target match is included; jumping backward lands on `start_col`!
+                        let target_col = match self.visual {
+                            Some(vis) if (abs_row, target.end_col) >= vis.anchor => target.end_col,
+                            _ => target.start_col,
+                        };
+                        self.cursor = (abs_row, target_col);
+                        CopyCommand::Redraw
+                    }
+                    FlashMode::Hints { action } => match action {
+                        HintAction::Yank => CopyCommand::HintYank(target.text),
+                        HintAction::Paste => CopyCommand::HintPaste(target.text),
+                        HintAction::Open => CopyCommand::HintOpen(target.text),
+                        HintAction::Select => {
+                            if let Some(vis) = self.visual {
+                                // Extend existing visual selection inclusively over the picked token.
+                                if (abs_row, target.end_col) >= vis.anchor {
+                                    self.cursor = (abs_row, target.end_col);
+                                } else {
+                                    self.cursor = (abs_row, target.start_col);
+                                }
+                            } else {
+                                self.visual = Some(VisualSelection {
+                                    anchor: (abs_row, target.start_col),
+                                    mode: SelectionMode::Char,
+                                });
+                                self.cursor = (abs_row, target.end_col);
+                            }
+                            CopyCommand::Redraw
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    fn handle_search_input_key(
+        &mut self,
+        key: Key,
+        utf8: Option<&str>,
+        mods: &Modifiers,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        if mods.ctrl && !mods.alt && !mods.logo {
+            match key {
+                Key::KeyN => return self.step_search(true, frame, sb),
+                Key::KeyP => return self.step_search(false, frame, sb),
+                Key::KeyC => {
+                    self.search.editing = false;
+                    if self.entered_for_prompt {
+                        return CopyCommand::Exit {
+                            scroll_bottom: true,
+                        };
+                    }
+                    return CopyCommand::Redraw;
+                }
+                Key::KeyS => {
+                    // Seamless handoff from Search bar -> Flash labels on visible viewport!
+                    self.search.editing = false;
+                    let origin = self.viewport_cursor(frame, sb);
+                    let mut fl = FlashSession::new_search(origin);
+                    fl.query = self.search.query.clone();
+                    fl.recompute(frame);
+                    self.flash = Some(fl);
+                    return CopyCommand::Redraw;
+                }
+                _ => return CopyCommand::None,
+            }
+        }
+
+        match key {
+            Key::Escape => {
+                self.search.editing = false;
+                if self.entered_for_prompt {
+                    return CopyCommand::Exit {
+                        scroll_bottom: true,
+                    };
+                }
+                CopyCommand::Redraw
+            }
+            Key::Enter | Key::NumpadEnter => {
+                self.search.editing = false;
+                self.entered_for_prompt = false;
+                CopyCommand::Redraw
+            }
+            Key::ArrowDown => self.step_search(true, frame, sb),
+            Key::ArrowUp => self.step_search(false, frame, sb),
+            Key::Backspace => {
+                if self.search.query.pop().is_some() {
+                    if self.search.query.is_empty() {
+                        self.search.matches.clear();
+                        self.search.current_idx = None;
+                        self.search.truncated = false;
+                        return CopyCommand::Redraw;
+                    }
+                    return CopyCommand::SearchScrollback {
+                        query: self.search.query.clone(),
+                    };
+                }
+                CopyCommand::Redraw
+            }
+            _ => {
+                if !mods.ctrl
+                    && !mods.alt
+                    && !mods.logo
+                    && let Some(s) = utf8
+                {
+                    let mut added = false;
+                    for ch in s.chars() {
+                        if !ch.is_control() && self.search.query.chars().count() < 128 {
+                            self.search.query.push(ch);
+                            added = true;
+                        }
+                    }
+                    if added {
+                        return CopyCommand::SearchScrollback {
+                            query: self.search.query.clone(),
+                        };
+                    }
+                }
+                CopyCommand::None
+            }
+        }
+    }
+
+    fn toggle_visual(&mut self, mode: SelectionMode) {
+        match self.visual {
+            Some(vis) if vis.mode == mode => {
+                self.visual = None;
+            }
+            Some(ref mut vis) => {
+                vis.mode = mode;
+            }
+            None => {
+                self.visual = Some(VisualSelection {
+                    anchor: self.cursor,
+                    mode,
+                });
+            }
+        }
+    }
+
+    fn move_cursor_row(&mut self, delta: isize, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let max_row = sb.total.saturating_sub(1);
+        let next_row = if delta < 0 {
+            self.cursor.0.saturating_sub(delta.unsigned_abs() as u64)
+        } else {
+            (self.cursor.0 + delta as u64).min(max_row)
+        };
+        self.cursor.0 = next_row;
+        let vp_end = sb.offset + u64::from(frame.rows.max(1));
+        if next_row < sb.offset {
+            CopyCommand::ScrollToRow(next_row)
+        } else if next_row >= vp_end {
+            let new_off = next_row.saturating_sub(u64::from(frame.rows.saturating_sub(1)));
+            CopyCommand::ScrollToRow(new_off)
+        } else {
+            CopyCommand::Redraw
+        }
+    }
+
+    fn scroll_cursor_by(&mut self, delta: isize, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let max_row = sb.total.saturating_sub(1);
+        self.cursor.0 = if delta < 0 {
+            self.cursor.0.saturating_sub(delta.unsigned_abs() as u64)
+        } else {
+            (self.cursor.0 + delta as u64).min(max_row)
+        };
+        let rows = u64::from(frame.rows.max(1));
+        let max_off = sb.total.saturating_sub(rows);
+        let new_off = if delta < 0 {
+            sb.offset.saturating_sub(delta.unsigned_abs() as u64)
+        } else {
+            (sb.offset + delta as u64).min(max_off)
+        };
+        if new_off != sb.offset {
+            CopyCommand::ScrollToRow(new_off)
+        } else {
+            CopyCommand::Redraw
+        }
+    }
+
+    /// Yank the active visual selection (if any) without leaving Copy Mode when unselected.
+    pub fn yank_or_redraw(&self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        if self.visual.is_some() {
+            self.build_yank_cmd(frame, sb)
+        } else {
+            CopyCommand::Redraw
+        }
+    }
+
+    fn build_yank_cmd(&self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let Some(vis) = self.visual else {
+            return CopyCommand::Redraw;
+        };
+        let max_c = frame.cols.saturating_sub(1);
+        let a = (vis.anchor.0, vis.anchor.1.min(max_c));
+        let b = (self.cursor.0, self.cursor.1.min(max_c));
+        let ((sr, sc), (er, ec)) = if a <= b { (a, b) } else { (b, a) };
+
+        let vp_end = sb.offset + u64::from(frame.rows);
+        if sr >= sb.offset && er < vp_end {
+            // Fast path: selection lies completely inside the visible `Frame` (0 IPC latency).
+            let local_sel = crate::selection::Selection {
+                pane: self.pane,
+                anchor: ((vis.anchor.0 - sb.offset) as u16, vis.anchor.1.min(max_c)),
+                head: ((self.cursor.0 - sb.offset) as u16, self.cursor.1.min(max_c)),
+                mode: vis.mode,
+            };
+            CopyCommand::YankLocal(local_sel.extract_text(frame))
+        } else {
+            // Spans scrollback beyond the visible viewport -> extract cleanly on server.
+            let wire_mode = match vis.mode {
+                SelectionMode::Line => WireSelectionMode::Line,
+                SelectionMode::Block => WireSelectionMode::Block,
+                SelectionMode::Char | SelectionMode::Word => WireSelectionMode::Char,
+            };
+            CopyCommand::YankRange {
+                start_row: sr,
+                start_col: sc,
+                end_row: er,
+                end_col: ec,
+                mode: wire_mode,
+            }
+        }
+    }
+
+    fn row_chars(&self, frame: &Frame, sb: WireScrollbar) -> Option<Vec<(u16, char)>> {
+        let (vp_r, _) = self.visible_cursor(frame, sb)?;
+        let cols = frame.cols as usize;
+        let base = vp_r as usize * cols;
+        let mut out = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &frame.cells[base + c];
+            if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                continue;
+            }
+            let ch = cell.text.chars().next().unwrap_or(' ');
+            out.push((c as u16, ch));
+        }
+        Some(out)
+    }
+
+    fn move_to_first_nonblank(&mut self, frame: &Frame, sb: WireScrollbar) {
+        if let Some(chars) = self.row_chars(frame, sb) {
+            if let Some(&(col, _)) = chars.iter().find(|&&(_, ch)| !ch.is_whitespace()) {
+                self.cursor.1 = col;
+            } else {
+                self.cursor.1 = 0;
+            }
+        }
+    }
+
+    fn move_to_line_end(&mut self, frame: &Frame, sb: WireScrollbar) {
+        if let Some(chars) = self.row_chars(frame, sb) {
+            if let Some(&(col, _)) = chars.iter().rev().find(|&&(_, ch)| !ch.is_whitespace()) {
+                self.cursor.1 = col;
+            } else {
+                self.cursor.1 = 0;
+            }
+        }
+    }
+
+    fn move_word_forward(&mut self, frame: &Frame, sb: WireScrollbar, big_word: bool) {
+        let Some(chars) = self.row_chars(frame, sb) else {
+            return;
+        };
+        let Some(mut idx) = chars.iter().position(|&(c, _)| c >= self.cursor.1) else {
+            return;
+        };
+        let start_cls = char_class(chars[idx].1, big_word);
+        while idx < chars.len() && char_class(chars[idx].1, big_word) == start_cls {
+            idx += 1;
+        }
+        while idx < chars.len() && char_class(chars[idx].1, big_word) == 0 {
+            idx += 1;
+        }
+        if let Some(&(col, _)) = chars.get(idx) {
+            self.cursor.1 = col;
+        } else {
+            self.move_to_line_end(frame, sb);
+        }
+    }
+
+    fn move_word_backward(&mut self, frame: &Frame, sb: WireScrollbar, big_word: bool) {
+        let Some(chars) = self.row_chars(frame, sb) else {
+            return;
+        };
+        let mut idx = chars
+            .iter()
+            .position(|&(c, _)| c >= self.cursor.1)
+            .unwrap_or(chars.len());
+        if idx == 0 {
+            self.cursor.1 = 0;
+            return;
+        }
+        idx -= 1;
+        while idx > 0 && char_class(chars[idx].1, big_word) == 0 {
+            idx -= 1;
+        }
+        let target_cls = char_class(chars[idx].1, big_word);
+        while idx > 0 && char_class(chars[idx - 1].1, big_word) == target_cls {
+            idx -= 1;
+        }
+        self.cursor.1 = chars[idx].0;
+    }
+
+    fn move_word_end(&mut self, frame: &Frame, sb: WireScrollbar, big_word: bool) {
+        let Some(chars) = self.row_chars(frame, sb) else {
+            return;
+        };
+        let Some(mut idx) = chars.iter().position(|&(c, _)| c >= self.cursor.1) else {
+            return;
+        };
+        if idx + 1 >= chars.len() {
+            return;
+        }
+        idx += 1;
+        while idx < chars.len() && char_class(chars[idx].1, big_word) == 0 {
+            idx += 1;
+        }
+        if idx >= chars.len() {
+            self.move_to_line_end(frame, sb);
+            return;
+        }
+        let cls = char_class(chars[idx].1, big_word);
+        while idx + 1 < chars.len() && char_class(chars[idx + 1].1, big_word) == cls {
+            idx += 1;
+        }
+        self.cursor.1 = chars[idx].0;
+    }
+
+    fn apply_inline_find(
+        &mut self,
+        kind: FindKind,
+        target: char,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) {
+        let Some(chars) = self.row_chars(frame, sb) else {
+            return;
+        };
+        let cur_idx = chars
+            .iter()
+            .position(|&(c, _)| c >= self.cursor.1)
+            .unwrap_or(0);
+        match kind {
+            FindKind::ForwardTo | FindKind::ForwardTill => {
+                let start = if kind == FindKind::ForwardTill {
+                    cur_idx + 2
+                } else {
+                    cur_idx + 1
+                };
+                if start < chars.len()
+                    && let Some(rel) = chars[start..].iter().position(|&(_, ch)| ch == target)
+                {
+                    let hit = start + rel;
+                    let dest = if kind == FindKind::ForwardTill {
+                        hit.saturating_sub(1)
+                    } else {
+                        hit
+                    };
+                    self.cursor.1 = chars[dest].0;
+                }
+            }
+            FindKind::BackwardTo | FindKind::BackwardTill => {
+                let end = if kind == FindKind::BackwardTill {
+                    cur_idx.saturating_sub(1)
+                } else {
+                    cur_idx
+                };
+                if let Some(hit) = chars[..end].iter().rposition(|&(_, ch)| ch == target) {
+                    let dest = if kind == FindKind::BackwardTill {
+                        (hit + 1).min(chars.len() - 1)
+                    } else {
+                        hit
+                    };
+                    self.cursor.1 = chars[dest].0;
+                }
+            }
+        }
+    }
+}
+
+fn char_class(ch: char, big_word: bool) -> u8 {
+    if ch.is_whitespace() {
+        0
+    } else if big_word || ch.is_alphanumeric() || ch == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_vt::{CellText, Rgb};
+
+    fn frame_from_lines(lines: &[&str], cols: u16) -> Frame {
+        let mut f = Frame::blank(cols, lines.len() as u16, Rgb::default(), Rgb::default());
+        for (r, line) in lines.iter().enumerate() {
+            for (c, ch) in line.chars().enumerate() {
+                if c < cols as usize {
+                    f.cells[r * cols as usize + c].text = CellText::from_char(ch);
+                }
+            }
+        }
+        f.refresh_row_metadata();
+        f
+    }
+
+    #[test]
+    fn flash_jump_and_visual_flash_select_inclusive_span() {
+        let frame = frame_from_lines(&["alpha beta gamma delta"], 30);
+        let sb = WireScrollbar {
+            total: 1,
+            offset: 0,
+            len: 1,
+        };
+        let mods = Modifiers::default();
+
+        // Enter Copy Mode via Flash, jump to `beta`, press `v`, Flash to `delta`, press `y`!
+        let mut cm = CopyMode::enter_with_flash(PaneId(1), &frame, sb);
+        assert_eq!(
+            cm.handle_key(Key::KeyB, Some("b"), &mods, &frame, sb),
+            CopyCommand::Redraw
+        );
+        assert_eq!(
+            cm.handle_key(Key::KeyE, Some("e"), &mods, &frame, sb),
+            CopyCommand::Redraw
+        );
+        let lbl1 = cm.flash.as_ref().unwrap().targets[0]
+            .label
+            .chars()
+            .next()
+            .unwrap();
+        let lbl1_str = lbl1.to_string();
+        assert_eq!(
+            cm.handle_key(Key::Unidentified, Some(&lbl1_str), &mods, &frame, sb),
+            CopyCommand::Redraw
+        );
+        assert!(cm.flash.is_none());
+        assert_eq!(cm.cursor, (0, 6)); // start of "beta"
+
+        // Enter visual char mode & trigger second Flash to "delta".
+        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb);
+        cm.handle_key(Key::KeyS, Some("s"), &mods, &frame, sb);
+        cm.handle_key(Key::KeyD, Some("d"), &mods, &frame, sb);
+        cm.handle_key(Key::KeyE, Some("e"), &mods, &frame, sb);
+        let lbl2 = cm.flash.as_ref().unwrap().targets[0]
+            .label
+            .chars()
+            .next()
+            .unwrap();
+        let lbl2_str = lbl2.to_string();
+        cm.handle_key(Key::Unidentified, Some(&lbl2_str), &mods, &frame, sb);
+
+        // Because we were visually selecting forward, cursor lands on end_col of "de" (col 18)!
+        // Wait: "de" matched cols 17..=18 -> yank gives "beta gamma de"!
+        // Let's also verify full word match when typing "delta" -> "beta gamma delta".
+        cm.handle_key(Key::KeyS, Some("s"), &mods, &frame, sb);
+        for ch in "delta".chars() {
+            let s = ch.to_string();
+            cm.handle_key(Key::Unidentified, Some(&s), &mods, &frame, sb);
+        }
+        cm.handle_key(Key::Enter, None, &mods, &frame, sb);
+
+        match cm.handle_key(Key::KeyY, Some("y"), &mods, &frame, sb) {
+            CopyCommand::YankLocal(txt) => assert_eq!(txt, "beta gamma delta"),
+            other => panic!("expected YankLocal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_scrollback_visual_selection_emits_server_yank_range() {
+        let frame = frame_from_lines(&["row 10", "row 11"], 20);
+        let sb = WireScrollbar {
+            total: 20,
+            offset: 10,
+            len: 2,
+        };
+        let mods = Modifiers::default();
+        let mut cm = CopyMode::enter(PaneId(7), &frame, sb);
+        cm.cursor = (10, 2);
+        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb);
+        // Simulate scrolling up into earlier history.
+        cm.cursor = (4, 1);
+        match cm.handle_key(Key::KeyY, Some("y"), &mods, &frame, sb) {
+            CopyCommand::YankRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => {
+                assert_eq!((start_row, start_col), (4, 1));
+                assert_eq!((end_row, end_col), (10, 2));
+                assert_eq!(mode, WireSelectionMode::Char);
+            }
+            other => panic!("expected YankRange, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vi_word_and_inline_find_motions_work() {
+        let frame = frame_from_lines(&["  foo_bar -> baz(123)"], 30);
+        let sb = WireScrollbar {
+            total: 1,
+            offset: 0,
+            len: 1,
+        };
+        let mods = Modifiers::default();
+        let mut cm = CopyMode::enter(PaneId(1), &frame, sb);
+        cm.cursor = (0, 0);
+
+        cm.handle_key(Key::Unidentified, Some("^"), &mods, &frame, sb);
+        assert_eq!(cm.cursor.1, 2); // 'f'
+
+        cm.handle_key(Key::Unidentified, Some("w"), &mods, &frame, sb);
+        assert_eq!(cm.cursor.1, 10); // '-'
+
+        cm.handle_key(Key::Unidentified, Some("w"), &mods, &frame, sb);
+        assert_eq!(cm.cursor.1, 13); // 'b'
+
+        cm.handle_key(Key::Unidentified, Some("f"), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some("("), &mods, &frame, sb);
+        assert_eq!(cm.cursor.1, 16); // '('
+
+        cm.handle_key(Key::Unidentified, Some("b"), &mods, &frame, sb);
+        assert_eq!(cm.cursor.1, 13); // 'b'
+    }
+
+    #[test]
+    fn copy_mode_and_flash_stay_clamped_within_single_pane_after_split_resize() {
+        let wide_frame = frame_from_lines(&["left pane text and right edge target"], 40);
+        let wide_sb = WireScrollbar {
+            total: 5,
+            offset: 4,
+            len: 1,
+        };
+        let mods = Modifiers::default();
+        let mut cm = CopyMode::enter_with_flash(PaneId(42), &wide_frame, wide_sb);
+        cm.cursor = (4, 38);
+        cm.visual = Some(VisualSelection {
+            anchor: (4, 35),
+            mode: SelectionMode::Char,
+        });
+        cm.handle_key(Key::KeyE, Some("e"), &mods, &wide_frame, wide_sb);
+
+        // Simulate splitting the pane in half (40 cols -> 18 cols).
+        let narrow_frame = frame_from_lines(&["left pane text and"], 18);
+        let narrow_sb = WireScrollbar {
+            total: 3,
+            offset: 2,
+            len: 1,
+        };
+        cm.on_frame_updated(&narrow_frame, narrow_sb);
+
+        assert_eq!(cm.pane, PaneId(42));
+        assert!(cm.cursor.0 <= 2);
+        assert!(cm.cursor.1 <= 17);
+        let vis = cm.visual.unwrap();
+        assert!(vis.anchor.0 <= 2);
+        assert!(vis.anchor.1 <= 17);
+
+        let flash = cm.flash.as_ref().unwrap();
+        assert!(!flash.targets.is_empty());
+        for t in &flash.targets {
+            assert!(t.row < narrow_frame.rows);
+            assert!(t.start_col <= t.end_col && t.end_col < narrow_frame.cols);
+            assert!(t.label_col < narrow_frame.cols);
+        }
+    }
+
+    #[test]
+    fn hints_stay_scoped_to_focused_pane_only() {
+        let pane_a_frame = frame_from_lines(&["visit https://example.org/a now"], 40);
+        let pane_b_frame = frame_from_lines(&["other https://example.org/b 9783726a"], 40);
+        let sb = WireScrollbar {
+            total: 1,
+            offset: 0,
+            len: 1,
+        };
+        let mut cm = CopyMode::enter_with_hints(PaneId(1), &pane_a_frame, sb, HintAction::Yank);
+        let hints = cm.flash.as_ref().unwrap();
+        assert_eq!(cm.pane, PaneId(1));
+        assert_eq!(hints.targets.len(), 1);
+        assert_eq!(hints.targets[0].text, "https://example.org/a");
+        assert!(hints.targets[0].end_col < pane_a_frame.cols);
+
+        // Even when another pane has hints, pressing a label on `cm` only ever acts on `PaneId(1)`.
+        assert_ne!(pane_a_frame.cells.len(), 0);
+        assert_ne!(pane_b_frame.cells.len(), 0);
+        let lbl = hints.targets[0].label.clone();
+        let cmd = cm.handle_key(
+            Key::Unidentified,
+            Some(&lbl),
+            &Modifiers::default(),
+            &pane_a_frame,
+            sb,
+        );
+        assert_eq!(
+            cmd,
+            CopyCommand::HintYank("https://example.org/a".to_string())
+        );
+    }
+}

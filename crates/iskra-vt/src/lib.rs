@@ -12,6 +12,36 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr;
 
+/// Scrollbar geometry for the active terminal screen (all units in physical rows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scrollbar {
+    /// Total rows in scrollback + active screen.
+    pub total: u64,
+    /// 0-based screen row index of the top visible viewport row.
+    pub offset: u64,
+    /// Number of visible viewport rows.
+    pub len: u64,
+}
+
+/// A single search match in absolute screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// 0-based absolute screen row (`0..scrollbar.total`).
+    pub row: u64,
+    /// Inclusive 0-based start column.
+    pub start_col: u16,
+    /// Inclusive 0-based end column.
+    pub end_col: u16,
+}
+
+/// Range selection geometry for `Terminal::extract_screen_range`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractMode {
+    Char,
+    Line,
+    Block,
+}
+
 /// Inline UTF-8 cell text (up to 15 bytes on the stack, spilling to `Box<str>` only for
 /// unusually long ZWJ/combining grapheme clusters). Same size as `String` (24 bytes) while
 /// eliminating per-cell heap allocations across VT snapshots, wire decoding, and `Frame` storage.
@@ -1536,6 +1566,16 @@ impl Terminal {
         }
     }
 
+    pub fn scroll_top(&mut self) {
+        let behavior = ffi::GhosttyTerminalScrollViewport {
+            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_TOP,
+            value: ffi::GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
+        };
+        unsafe {
+            ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
+        }
+    }
+
     pub fn scroll_bottom(&mut self) {
         let behavior = ffi::GhosttyTerminalScrollViewport {
             tag: ffi::GHOSTTY_SCROLL_VIEWPORT_BOTTOM,
@@ -1544,6 +1584,399 @@ impl Terminal {
         unsafe {
             ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
         }
+    }
+
+    pub fn scroll_to_row(&mut self, row: u64) {
+        let behavior = ffi::GhosttyTerminalScrollViewport {
+            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_ROW,
+            value: ffi::GhosttyTerminalScrollViewportValue { row: row as usize },
+        };
+        unsafe {
+            ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
+        }
+    }
+
+    /// Query the current scrollbar geometry (total rows, viewport top offset, viewport height).
+    pub fn scrollbar(&self) -> Scrollbar {
+        let mut sb = ffi::GhosttyTerminalScrollbar::default();
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&mut sb as *mut ffi::GhosttyTerminalScrollbar).cast(),
+            )
+        };
+        if res == ffi::GHOSTTY_SUCCESS {
+            Scrollbar {
+                total: sb.total,
+                offset: sb.offset,
+                len: sb.len,
+            }
+        } else {
+            let rows = u64::from(self.callbacks.rows);
+            Scrollbar {
+                total: rows,
+                offset: 0,
+                len: rows,
+            }
+        }
+    }
+
+    /// Format the full screen (scrollback + active viewport) as plain UTF-8 text with one
+    /// physical terminal row per `\n`-separated line.
+    fn format_screen_plain_lines(&self) -> Option<String> {
+        let opts = ffi::GhosttyFormatterTerminalOptions {
+            size: std::mem::size_of::<ffi::GhosttyFormatterTerminalOptions>(),
+            emit: ffi::GHOSTTY_FORMATTER_FORMAT_PLAIN,
+            unwrap: false,
+            trim: true,
+            extra: ffi::GhosttyFormatterTerminalExtra::default(),
+            selection: ptr::null(),
+        };
+        let mut fmt: ffi::GhosttyFormatter = ptr::null_mut();
+        let res =
+            unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, self.raw, opts) };
+        if res != ffi::GHOSTTY_SUCCESS || fmt.is_null() {
+            return None;
+        }
+        let mut needed: usize = 0;
+        let query_res =
+            unsafe { ffi::ghostty_formatter_format_buf(fmt, ptr::null_mut(), 0, &mut needed) };
+        let out = if query_res == ffi::GHOSTTY_SUCCESS && needed == 0 {
+            Some(String::new())
+        } else if (query_res == ffi::GHOSTTY_OUT_OF_SPACE || query_res == ffi::GHOSTTY_SUCCESS)
+            && needed > 0
+        {
+            let mut buf = vec![0u8; needed];
+            let mut written: usize = 0;
+            let write_res = unsafe {
+                ffi::ghostty_formatter_format_buf(fmt, buf.as_mut_ptr(), buf.len(), &mut written)
+            };
+            if write_res == ffi::GHOSTTY_SUCCESS {
+                buf.truncate(written);
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        unsafe {
+            ffi::ghostty_formatter_free(fmt);
+        }
+        out
+    }
+
+    /// Read plain-text cell contents and widths for a single absolute screen row `y`.
+    fn read_screen_row_cells(&self, row: u64) -> Option<Vec<(CellText, CellWidth)>> {
+        let y32 = u32::try_from(row).ok()?;
+        let cols = self.callbacks.cols;
+        let mut out = Vec::with_capacity(cols as usize);
+        let mut cp_buf = [0u32; 16];
+
+        for x in 0..cols {
+            let point = ffi::GhosttyPoint {
+                tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
+                value: ffi::GhosttyPointValue {
+                    coordinate: ffi::GhosttyPointCoordinate { x, y: y32 },
+                },
+            };
+            let mut gref = ffi::GhosttyGridRef::default();
+            if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
+                != ffi::GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            let mut raw_cell: ffi::GhosttyCell = 0;
+            if unsafe { ffi::ghostty_grid_ref_cell(&gref, &mut raw_cell) } != ffi::GHOSTTY_SUCCESS {
+                out.push((CellText::empty(), CellWidth::Narrow));
+                continue;
+            }
+            let mut content_tag: c_int = ffi::GHOSTTY_CELL_CONTENT_CODEPOINT;
+            let mut wide_raw: c_int = ffi::GHOSTTY_CELL_WIDE_NARROW;
+            let mut codepoint: u32 = 0;
+            let keys = [
+                ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
+                ffi::GHOSTTY_CELL_DATA_WIDE,
+                ffi::GHOSTTY_CELL_DATA_CODEPOINT,
+            ];
+            let mut vals: [*mut c_void; 3] = [
+                (&mut content_tag as *mut c_int).cast(),
+                (&mut wide_raw as *mut c_int).cast(),
+                (&mut codepoint as *mut u32).cast(),
+            ];
+            let mut written: usize = 0;
+            unsafe {
+                ffi::ghostty_cell_get_multi(
+                    raw_cell,
+                    keys.len(),
+                    keys.as_ptr(),
+                    vals.as_mut_ptr(),
+                    &mut written,
+                );
+            }
+            let width = match wide_raw {
+                ffi::GHOSTTY_CELL_WIDE_WIDE => CellWidth::Wide,
+                ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL => CellWidth::SpacerTail,
+                ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD => CellWidth::SpacerHead,
+                _ => CellWidth::Narrow,
+            };
+            let text = match content_tag {
+                ffi::GHOSTTY_CELL_CONTENT_CODEPOINT => {
+                    if codepoint == 0 {
+                        CellText::empty()
+                    } else if let Some(ch) = char::from_u32(codepoint) {
+                        CellText::from_char(ch)
+                    } else {
+                        CellText::empty()
+                    }
+                }
+                ffi::GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME => {
+                    let mut len: usize = 0;
+                    let gres = unsafe {
+                        ffi::ghostty_grid_ref_graphemes(
+                            &gref,
+                            cp_buf.as_mut_ptr(),
+                            cp_buf.len(),
+                            &mut len,
+                        )
+                    };
+                    if gres == ffi::GHOSTTY_SUCCESS && len > 0 {
+                        let mut s = String::new();
+                        for &cp in &cp_buf[..len] {
+                            if let Some(ch) = char::from_u32(cp) {
+                                s.push(ch);
+                            }
+                        }
+                        CellText::from(s)
+                    } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && len > 0 {
+                        let mut dyn_cp = vec![0u32; len];
+                        let mut len2: usize = 0;
+                        let gres2 = unsafe {
+                            ffi::ghostty_grid_ref_graphemes(
+                                &gref,
+                                dyn_cp.as_mut_ptr(),
+                                dyn_cp.len(),
+                                &mut len2,
+                            )
+                        };
+                        if gres2 == ffi::GHOSTTY_SUCCESS && len2 > 0 {
+                            let mut s = String::new();
+                            for &cp in &dyn_cp[..len2] {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    s.push(ch);
+                                }
+                            }
+                            CellText::from(s)
+                        } else {
+                            CellText::empty()
+                        }
+                    } else {
+                        CellText::empty()
+                    }
+                }
+                _ => CellText::empty(),
+            };
+            out.push((text, width));
+        }
+        Some(out)
+    }
+
+    /// Search the entire screen (scrollback + active viewport) for `query`.
+    ///
+    /// When `case_sensitive` is `None`, smart-case is used (case-insensitive if `query`
+    /// contains no uppercase characters, case-sensitive otherwise).
+    /// Returns `(matches, truncated)` ordered top-to-bottom, left-to-right.
+    pub fn search_scrollback(
+        &self,
+        query: &str,
+        case_sensitive: Option<bool>,
+        max_matches: usize,
+    ) -> (Vec<SearchMatch>, bool) {
+        if query.is_empty() || max_matches == 0 {
+            return (Vec::new(), false);
+        }
+        let sensitive = case_sensitive.unwrap_or_else(|| query.chars().any(char::is_uppercase));
+        let needle = if sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        if needle.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let Some(formatted) = self.format_screen_plain_lines() else {
+            return (Vec::new(), false);
+        };
+
+        let mut matches = Vec::new();
+        let mut truncated = false;
+
+        for (row_idx, raw_line) in formatted.split('\n').enumerate() {
+            if raw_line.is_empty() {
+                continue;
+            }
+            let row = row_idx as u64;
+
+            if raw_line.is_ascii() && needle.is_ascii() {
+                // Fast ASCII path: byte offset == 0-based grid column.
+                let hay = raw_line.as_bytes();
+                let ndl = needle.as_bytes();
+                if hay.len() < ndl.len() {
+                    continue;
+                }
+                let mut pos = 0usize;
+                while pos + ndl.len() <= hay.len() {
+                    let matched = if sensitive {
+                        &hay[pos..pos + ndl.len()] == ndl
+                    } else {
+                        hay[pos..pos + ndl.len()]
+                            .iter()
+                            .zip(ndl.iter())
+                            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                    };
+                    if matched {
+                        if matches.len() >= max_matches {
+                            truncated = true;
+                            return (matches, truncated);
+                        }
+                        let start_col = pos as u16;
+                        let end_col = (pos + ndl.len() - 1) as u16;
+                        matches.push(SearchMatch {
+                            row,
+                            start_col,
+                            end_col,
+                        });
+                        pos += ndl.len().max(1);
+                    } else {
+                        pos += 1;
+                    }
+                }
+            } else {
+                // Quick pre-check before touching grid_ref for non-ASCII rows.
+                let row_hay = if sensitive {
+                    std::borrow::Cow::Borrowed(raw_line)
+                } else {
+                    std::borrow::Cow::Owned(raw_line.to_lowercase())
+                };
+                if !row_hay.contains(&needle) {
+                    continue;
+                }
+                let Some(cells) = self.read_screen_row_cells(row) else {
+                    continue;
+                };
+                // Build a searchable row string alongside per-byte -> cell column map.
+                let mut row_text = String::with_capacity(cells.len() * 2);
+                let mut byte_to_col: Vec<u16> = Vec::with_capacity(cells.len() * 2);
+                let mut byte_to_end_col: Vec<u16> = Vec::with_capacity(cells.len() * 2);
+                for (c, (cell_text, width)) in cells.iter().enumerate() {
+                    if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                        continue;
+                    }
+                    let c_u16 = c as u16;
+                    let end_u16 = if *width == CellWidth::Wide {
+                        c_u16.saturating_add(1)
+                    } else {
+                        c_u16
+                    };
+                    let piece = if cell_text.is_empty() {
+                        " "
+                    } else {
+                        cell_text.as_str()
+                    };
+                    let mapped: std::borrow::Cow<'_, str> = if sensitive {
+                        std::borrow::Cow::Borrowed(piece)
+                    } else {
+                        std::borrow::Cow::Owned(piece.to_lowercase())
+                    };
+                    row_text.push_str(&mapped);
+                    for _ in 0..mapped.len() {
+                        byte_to_col.push(c_u16);
+                        byte_to_end_col.push(end_u16);
+                    }
+                }
+
+                let mut start_byte = 0usize;
+                while start_byte < row_text.len() {
+                    let Some(rel) = row_text[start_byte..].find(&needle) else {
+                        break;
+                    };
+                    let b0 = start_byte + rel;
+                    let b1 = b0 + needle.len();
+                    if matches.len() >= max_matches {
+                        truncated = true;
+                        return (matches, truncated);
+                    }
+                    let start_col = byte_to_col[b0];
+                    let end_col = byte_to_end_col[b1.saturating_sub(1)];
+                    matches.push(SearchMatch {
+                        row,
+                        start_col,
+                        end_col,
+                    });
+                    start_byte = b1.max(b0 + 1);
+                }
+            }
+        }
+
+        (matches, truncated)
+    }
+
+    /// Extract plain UTF-8 text from an arbitrary absolute screen-coordinate range
+    /// (spanning scrollback and/or active viewport).
+    pub fn extract_screen_range(
+        &self,
+        start_row: u64,
+        start_col: u16,
+        end_row: u64,
+        end_col: u16,
+        mode: ExtractMode,
+    ) -> String {
+        let sb = self.scrollbar();
+        if sb.total == 0 || self.callbacks.cols == 0 {
+            return String::new();
+        }
+        let max_row = sb.total - 1;
+        let max_col = self.callbacks.cols - 1;
+
+        let a = (start_row.min(max_row), start_col.min(max_col));
+        let b = (end_row.min(max_row), end_col.min(max_col));
+        let ((sr, sc), (er, ec)) = if a <= b { (a, b) } else { (b, a) };
+
+        let mut lines = Vec::with_capacity((er - sr + 1) as usize);
+        let (block_c0, block_c1) = if sc <= ec { (sc, ec) } else { (ec, sc) };
+
+        for row in sr..=er {
+            let Some(cells) = self.read_screen_row_cells(row) else {
+                lines.push(String::new());
+                continue;
+            };
+            let (c0, c1) = match mode {
+                ExtractMode::Line => (0, max_col),
+                ExtractMode::Block => (block_c0, block_c1),
+                ExtractMode::Char => {
+                    let left = if row == sr { sc } else { 0 };
+                    let right = if row == er { ec } else { max_col };
+                    (left, right)
+                }
+            };
+            let mut line = String::new();
+            for col in c0..=c1 {
+                if let Some((text, width)) = cells.get(col as usize) {
+                    if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                        continue;
+                    }
+                    if text.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(text.as_str());
+                    }
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n")
     }
 
     pub fn kitty_keyboard_flags(&self) -> u8 {
@@ -2629,5 +3062,59 @@ mod tests {
         term.vt_write(b"\x1b[?996n");
         let light_resp: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
         assert_eq!(light_resp, b"\x1b[?997;2n");
+    }
+
+    #[test]
+    fn scrollback_search_scrollbar_and_range_extraction() {
+        let mut term = Terminal::new(32, 4, 10, 20).expect("terminal init");
+        for i in 0..10 {
+            term.vt_write(format!("line {i:02} alpha Beta 中x\r\n").as_bytes());
+        }
+        let sb = term.scrollbar();
+        assert!(
+            sb.total >= 10,
+            "expected scrollback total >= 10, got {sb:?}"
+        );
+        assert_eq!(sb.len, 4);
+        assert!(term.viewport_active());
+
+        // Smart-case lowercase query matches both `Beta` and `beta`.
+        let (matches, truncated) = term.search_scrollback("beta", None, 100);
+        assert!(!truncated);
+        assert_eq!(matches.len(), 10);
+        assert_eq!(matches[0].row, 0);
+        assert_eq!(matches[0].start_col, 14);
+        assert_eq!(matches[0].end_col, 17);
+
+        // Smart-case uppercase query is case-sensitive.
+        let (upper_miss, _) = term.search_scrollback("BETA", None, 100);
+        assert!(upper_miss.is_empty());
+        let (upper_hit, _) = term.search_scrollback("Beta", None, 100);
+        assert_eq!(upper_hit.len(), 10);
+
+        // Non-ASCII + wide CJK column calculation.
+        let (cjk_matches, _) = term.search_scrollback("中x", None, 100);
+        assert_eq!(cjk_matches.len(), 10);
+        assert_eq!(cjk_matches[0].start_col, 19);
+        assert_eq!(cjk_matches[0].end_col, 21);
+
+        // Scroll to top & scroll_to_row.
+        term.scroll_top();
+        assert_eq!(term.scrollbar().offset, 0);
+        assert!(!term.viewport_active());
+
+        term.scroll_to_row(3);
+        assert_eq!(term.scrollbar().offset, 3);
+
+        // Extract char, line, and block ranges spanning beyond the 4-row viewport.
+        let char_txt = term.extract_screen_range(0, 8, 5, 12, ExtractMode::Char);
+        assert!(char_txt.starts_with("alpha Beta 中x\nline 01"));
+        assert!(char_txt.ends_with("line 05 alpha"));
+
+        let line_txt = term.extract_screen_range(1, 0, 2, 0, ExtractMode::Line);
+        assert_eq!(line_txt, "line 01 alpha Beta 中x\nline 02 alpha Beta 中x");
+
+        let block_txt = term.extract_screen_range(0, 5, 2, 6, ExtractMode::Block);
+        assert_eq!(block_txt, "00\n01\n02");
     }
 }

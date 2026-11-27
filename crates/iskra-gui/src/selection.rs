@@ -8,6 +8,7 @@ pub enum SelectionMode {
     Char,
     Word,
     Line,
+    Block,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,11 @@ impl Selection {
         match self.mode {
             SelectionMode::Char => Some((start, end)),
             SelectionMode::Line => Some(((start.0, 0), (end.0, max_c))),
+            SelectionMode::Block => {
+                let c0 = start.1.min(end.1);
+                let c1 = start.1.max(end.1);
+                Some(((start.0, c0), (end.0, c1)))
+            }
             SelectionMode::Word => {
                 let (s_col, _) = word_bounds_at(frame, start.0, start.1);
                 let (_, e_col) = word_bounds_at(frame, end.0, end.1);
@@ -62,6 +68,9 @@ impl Selection {
         let ((sr, sc), (er, ec)) = self.normalized_bounds(frame)?;
         if row < sr || row > er {
             return None;
+        }
+        if self.mode == SelectionMode::Block {
+            return Some((sc, ec));
         }
         let max_c = frame.cols.saturating_sub(1);
         let c0 = if row == sr { sc } else { 0 };

@@ -151,6 +151,10 @@ pub enum ConfigAction {
     FontDecrease,
     FontReset,
     ReloadConfig,
+    EnterCopyMode,
+    StartFlash,
+    StartSearch,
+    StartHints,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +450,10 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "font_decrease" | "decrease_font_size" => Ok(ConfigAction::FontDecrease),
         "font_reset" | "reset_font_size" => Ok(ConfigAction::FontReset),
         "reload_config" | "reload" => Ok(ConfigAction::ReloadConfig),
+        "enter_copy_mode" | "copy_mode" => Ok(ConfigAction::EnterCopyMode),
+        "flash_jump" | "flash" | "start_flash" => Ok(ConfigAction::StartFlash),
+        "search_scrollback" | "search" | "start_search" => Ok(ConfigAction::StartSearch),
+        "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
         _ => Err(format!("unknown action `{spec}`")),
     }
 }
@@ -783,10 +791,18 @@ leader = "ctrl+b"
 # "ctrl+minus" = "font_decrease"
 # "ctrl+0" = "font_reset"
 # "ctrl+shift+r" = "reload_config"
+# "ctrl+shift+space" = "flash_jump"
+# "ctrl+shift+f" = "search_scrollback"
+# "ctrl+shift+x" = "enter_copy_mode"
+# "ctrl+shift+h" = "hints"
 
 [keys.leader_bindings]
 # Override or add post-leader keybindings:
 # "r" = "reload_config"
+# "[" = "enter_copy_mode"
+# "s" = "flash_jump"
+# "/" = "search_scrollback"
+# "u" = "hints"
 "##
     .to_string()
 }

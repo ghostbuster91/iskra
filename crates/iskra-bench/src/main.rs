@@ -413,7 +413,18 @@ fn bench_ipc_wire(iters: usize) -> (BenchResult, BenchResult) {
         String::new(),
         |_| {
             wire_bytes.clear();
-            let upd = dirty_frame_to_wire(PaneId(1), dirty.clone(), 0b00011, true, None);
+            let upd = dirty_frame_to_wire(
+                PaneId(1),
+                dirty.clone(),
+                iskra_vt::Scrollbar {
+                    total: u64::from(ROWS),
+                    offset: 0,
+                    len: u64::from(ROWS),
+                },
+                0b00011,
+                true,
+                None,
+            );
             encode_frame(&ServerMsg::FrameUpdate(upd), &mut wire_bytes).expect("encode");
             black_box(wire_bytes.len());
         },
