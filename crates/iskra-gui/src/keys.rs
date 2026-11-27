@@ -731,7 +731,8 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
         }
     }
 
-    // Dynamic font scaling (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0` + numpad variants).
+    // Dynamic font scaling (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0` + numpad variants)
+    // and direct pane resizing (`Ctrl+Arrows`).
     if mods.ctrl && !mods.alt && !mods.logo {
         match (key, mods.shift) {
             (Key::Equal, _) | (Key::NumpadAdd, false) => return Some(LocalAction::FontIncrease),
@@ -739,6 +740,10 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
                 return Some(LocalAction::FontDecrease);
             }
             (Key::Digit0, false) | (Key::Numpad0, false) => return Some(LocalAction::FontReset),
+            (Key::ArrowLeft, false) => return Some(LocalAction::ResizeDir(Direction::Left)),
+            (Key::ArrowRight, false) => return Some(LocalAction::ResizeDir(Direction::Right)),
+            (Key::ArrowUp, false) => return Some(LocalAction::ResizeDir(Direction::Up)),
+            (Key::ArrowDown, false) => return Some(LocalAction::ResizeDir(Direction::Down)),
             _ => {}
         }
     }
@@ -1249,6 +1254,32 @@ mod tests {
         assert_eq!(
             disp.process(&mk_event(108, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FocusDir(Direction::Down))
+        );
+    }
+
+    #[test]
+    fn ctrl_arrows_resize_panes_directly_without_breaking_prompt_jump() {
+        let mut disp = KeyDispatcher::new();
+        assert_eq!(
+            disp.process(&mk_event(105, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::ResizeDir(Direction::Left))
+        );
+        assert_eq!(
+            disp.process(&mk_event(106, None), &ctrl(), WireKeyAction::Repeat),
+            KeyDisposition::Action(LocalAction::ResizeDir(Direction::Right))
+        );
+        assert_eq!(
+            disp.process(&mk_event(103, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::ResizeDir(Direction::Up))
+        );
+        assert_eq!(
+            disp.process(&mk_event(108, None), &ctrl(), WireKeyAction::Press),
+            KeyDisposition::Action(LocalAction::ResizeDir(Direction::Down))
+        );
+        // Matching release is swallowed cleanly.
+        assert_eq!(
+            disp.process(&mk_event(105, None), &ctrl(), WireKeyAction::Release),
+            KeyDisposition::Consumed { redraw: false }
         );
     }
 

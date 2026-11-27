@@ -2568,7 +2568,7 @@ impl HelpOverlayContent {
                     "Focus pane left / down / up / right",
                 ),
                 (
-                    format!("{leader} HJKL / Ctrl+Arrows"),
+                    format!("Ctrl+Arrows / {leader} HJKL"),
                     "Resize focused pane",
                 ),
                 (
