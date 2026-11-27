@@ -171,6 +171,7 @@ struct ServerState {
     debug_render: bool,
     debug_osc: bool,
     start_time: Instant,
+    last_reap_check: Instant,
 }
 
 impl ServerState {
@@ -201,6 +202,7 @@ impl ServerState {
             debug_render,
             debug_osc,
             start_time: Instant::now(),
+            last_reap_check: Instant::now(),
         }
     }
 
@@ -1822,8 +1824,15 @@ impl ServerState {
         let total_rows = update.rows;
         let run_count: usize = update.dirty_rows.iter().map(|(_, r)| r.len()).sum();
 
-        for cid in targets {
-            let seq = self.send_frame_to_client(cid, update.clone());
+        let mut update = Some(update);
+        let last_idx = targets.len().saturating_sub(1);
+        for (idx, cid) in targets.into_iter().enumerate() {
+            let frame_msg = if idx == last_idx {
+                update.take().unwrap()
+            } else {
+                update.as_ref().unwrap().clone()
+            };
+            let seq = self.send_frame_to_client(cid, frame_msg);
             if let Some(sms) = snap_ms
                 && let Some(pane) = self.panes.get_mut(&pane_id)
             {
@@ -1940,6 +1949,12 @@ impl ServerState {
 
     fn flush_all_ptys_and_reap(&mut self) {
         let now = Instant::now();
+        // Throttle periodic `waitpid(WNOHANG)` polling so single-keystroke turns avoid extra
+        // syscalls (normal shell exits still trigger immediately via PTY EOF/EIO readability).
+        let check_reap = now.duration_since(self.last_reap_check) >= Duration::from_millis(100);
+        if check_reap {
+            self.last_reap_check = now;
+        }
         let mut sync_timed_out = Vec::new();
         let mut exited = Vec::new();
         for (&pid, pane) in &mut self.panes {
@@ -1953,7 +1968,7 @@ impl ServerState {
                 pane.sync_deferred_since = None;
                 sync_timed_out.push(pid);
             }
-            if pane.pty.child_exited() {
+            if check_reap && pane.pty.child_exited() {
                 exited.push(pid);
             }
         }
@@ -2147,10 +2162,12 @@ mod tests {
         let mut s = String::new();
         for (_, row) in &update.dirty_rows {
             for run in row {
-                if let iskra_proto::WireCellRun::Cell(cell) = run
-                    && !cell.text.is_empty()
-                {
-                    s.push_str(&cell.text);
+                match run {
+                    iskra_proto::WireCellRun::Span { text, .. } => s.push_str(text),
+                    iskra_proto::WireCellRun::Cell(cell) if !cell.text.is_empty() => {
+                        s.push_str(&cell.text);
+                    }
+                    _ => {}
                 }
             }
             s.push('\n');

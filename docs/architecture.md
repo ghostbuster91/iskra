@@ -2,7 +2,7 @@
 
 `iskra` is a native Linux GPU-accelerated terminal emulator with built-in persistent multiplexing, built on `libghostty-vt`.
 
-Architecture decisions and empirical guardrails are tracked in [docs/adr/README.md](adr/README.md).
+Architecture decisions and empirical guardrails are tracked in [docs/adr/README.md](adr/README.md), and the full catalog of latency/throughput optimizations lives in [docs/performance.md](performance.md).
 
 ## Goals
 
@@ -59,7 +59,7 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 - **Slice 2A (on `main`):** Multi-tab, binary `SplitNode` tree, floating popup layer, `FocusLost`/`FocusGained` routing, `ISKRA_*` PTY env injection, `LayoutSnapshot` protocol (v2), and `iskra` CLI mux subcommands ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)).
 - **Slice 2B (on `main`):** Multi-pane GPU scene rendering in `iskra-gui` — per-pane `(pane_id, row_idx)` shaping cache, crisp 1–2px split borders, inactive pane dimming, native GPU bottom tab strip with click-to-switch pills and `PREFIX` indicator, floating PTY popup cards, click-to-focus & per-pane scroll, sparse stable tab slots (`1..=9`, `0`→`10`, no renumbering on close), and tmux-compatible `Ctrl+b` leader keybinds (`%`/`"`, `c`/`n`/`p`/`1..0`, `x`, `d`, `f`, arrows/`hjkl`, `Ctrl+Arrows`/`HJKL`, plus direct `Alt+Arrows` pane switching and `Alt+1..0` tab jumping/creation).
 - **Slice 3A (`slice3/selection-mouse-ux`):** Daily-driver input, UX & scroll/render performance — cell-grid text selection (drag, double-click word, triple-click line, GPU highlight) + Wayland clipboard copy (`Ctrl+Shift+C`), SGR/X10 mouse reporting via `libghostty-vt` `GhosttyMouseEncoder` (`Shift` bypasses for local selection), pane zoom (`Ctrl+b z` + `ZOOM` indicator), interactive tab rename (`Ctrl+b ,`), automatic CWD inheritance (OSC 7 + `/proc/<pid>/cwd`), `iskra zoom` / `iskra rename-tab` CLI verbs, `ISKRA_DEBUG_MOUSE=1`, plus end-to-end streaming & shaping optimization (`PROTOCOL_VERSION = 4`, RLE blank-cell wire frames, DEC mode 2026 synchronized output deferral, `FrameAck` 1-in-flight pacing, content-addressed row cache + O(1) ASCII/char/ligature run caches, triple-buffered `Mailbox` frame latency 2, and `ISKRA_DEBUG_RENDER=1` GUI+server telemetry).
-- **Slice 3B (`slice3/osc-protocols`):** Modern OSC & terminal protocol pipeline (`PROTOCOL_VERSION = 5`) — `libghostty-vt` effect callbacks wired end-to-end: `OSC 52` / `OSC 1337` clipboard write → Wayland clipboard, `OSC 8` clickable hyperlinks (`Ctrl+hover` URI preview in tab bar + `Ctrl+click` open via `xdg-open`), `OSC 9`/`777` desktop notifications (in-window GPU toast + background tab attention dot + `notify-send` when unfocused), `OSC 9;4` GPU progress bar above tab strip, `BEL` tab attention, `OSC 7` cached CWD callback, `CSI ? 996 n` dark color-scheme reporting, `OSC 133` semantic prompt jumping (`Ctrl+Shift+Up`/`Down`), and `ISKRA_DEBUG_OSC=1`.
+- **Slice 3B (`slice3/osc-protocols`):** Modern OSC & terminal protocol pipeline (`PROTOCOL_VERSION = 6`) — `libghostty-vt` effect callbacks wired end-to-end: `OSC 52` / `OSC 1337` clipboard write → Wayland clipboard, `OSC 8` clickable hyperlinks (`Ctrl+hover` URI preview in tab bar + `Ctrl+click` open via `xdg-open`), `OSC 9`/`777` desktop notifications (in-window GPU toast + background tab attention dot + `notify-send` when unfocused), `OSC 9;4` GPU progress bar above tab strip, `BEL` tab attention, `OSC 7` cached CWD callback, `CSI ? 996 n` dark color-scheme reporting, `OSC 133` semantic prompt jumping (`Ctrl+Shift+Up`/`Down`), `ISKRA_DEBUG_OSC=1`, headless benchmark & regression gate (`iskra-bench`), plus key-to-frame / throughput pipeline optimizations (inline stack `CellText`, batched `ghostty_row_get_multi`/`ghostty_cell_get_multi` + per-row `style_id` caching, `WireCellRun::Span` style-span wire compression, zero-copy `postcard::to_io` framing, incremental per-row hashes & decoration fast-skip, horizontal background quad merging, PTY `IUTF8`/`ECHOK`/`IMAXBEL` termios setup, and throttled child reaping).
 
 ### Upcoming Exploration Branches (for `maker`)
 
@@ -97,3 +97,10 @@ Every subsystem should expose lightweight, **zero-overhead-when-disabled** opt-i
 | `ISKRA_DEBUG_RENDER=1` | Implemented (`iskra-gui`, `iskra-server`) | Logs timestamped per-frame GPU phase timings (`scene`/`acq`/`sub`/`pres`), IPC decode, row/run cache hits, and server-side `vt`/`snap`/`wait`/sync-defer telemetry to `stderr`. |
 
 In addition, `Ctrl+b ?` (or `Ctrl+Shift+O`) opens an in-window GPU diagnostic overlay showing the active session, viewport dimensions, tab/pane counts, live Kitty keyboard flags, and keybind reference.
+
+---
+
+## Acknowledgments & Credits
+
+- **[btmux](https://github.com/btmux-dev/btmux):** Inspired our low-latency client–server pipeline audit, contiguous style-span cell transmission (`WireCellRun::Span`), dirty-row incremental GUI work (avoiding untouched-row re-hashing/scanning on single-keystroke echoes), and explicit `IUTF8`/`ECHOK`/`IMAXBEL` PTY `termios` configuration (`src/pty/unix.rs`).
+- **[key-to-photon](https://github.com/buntec/key-to-photon):** Inspired our single-character `server_key_to_frame_single_char` benchmark in `iskra-bench` and end-to-end typing-latency methodology.

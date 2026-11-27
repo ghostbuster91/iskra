@@ -155,10 +155,11 @@ mod tests {
         for (r, line) in lines.iter().enumerate() {
             for (c, ch) in line.chars().enumerate() {
                 if c < cols as usize {
-                    f.cells[r * cols as usize + c].text = ch.to_string();
+                    f.cells[r * cols as usize + c].text = iskra_vt::CellText::from_char(ch);
                 }
             }
         }
+        f.refresh_row_metadata();
         f
     }
 

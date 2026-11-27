@@ -3,7 +3,7 @@
 use iskra_proto::{
     PaneId, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate,
     WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireProgressState, WireRgb, WireUnderline,
+    WireProgressState, WireRgb, WireUnderline, pack_cell_flags,
 };
 use iskra_vt::{
     Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Key, KeyAction, KeyInput, Mods,
@@ -33,26 +33,39 @@ pub fn cursor_to_wire(c: CursorState) -> WireCursor {
     }
 }
 
+fn underline_to_wire(u: UnderlineStyle) -> WireUnderline {
+    match u {
+        UnderlineStyle::None => WireUnderline::None,
+        UnderlineStyle::Single => WireUnderline::Single,
+        UnderlineStyle::Double => WireUnderline::Double,
+        UnderlineStyle::Curly => WireUnderline::Curly,
+        UnderlineStyle::Dotted => WireUnderline::Dotted,
+        UnderlineStyle::Dashed => WireUnderline::Dashed,
+    }
+}
+
+#[inline]
+fn cell_flags(c: &Cell) -> u16 {
+    pack_cell_flags(
+        c.has_explicit_bg,
+        c.bold,
+        c.italic,
+        c.faint,
+        c.invisible,
+        c.strikethrough,
+        c.has_hyperlink,
+        underline_to_wire(c.underline),
+    )
+}
+
 pub fn cell_to_wire(c: Cell) -> WireCell {
+    let flags = cell_flags(&c);
+    let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
     WireCell {
-        text: c.text,
+        text: c.text.as_str().to_owned(),
         fg: rgb_to_wire(c.fg),
-        bg: rgb_to_wire(c.bg),
-        has_explicit_bg: c.has_explicit_bg,
-        bold: c.bold,
-        italic: c.italic,
-        faint: c.faint,
-        invisible: c.invisible,
-        strikethrough: c.strikethrough,
-        has_hyperlink: c.has_hyperlink,
-        underline: match c.underline {
-            UnderlineStyle::None => WireUnderline::None,
-            UnderlineStyle::Single => WireUnderline::Single,
-            UnderlineStyle::Double => WireUnderline::Double,
-            UnderlineStyle::Curly => WireUnderline::Curly,
-            UnderlineStyle::Dotted => WireUnderline::Dotted,
-            UnderlineStyle::Dashed => WireUnderline::Dashed,
-        },
+        bg,
+        flags,
         width: match c.width {
             CellWidth::Narrow => WireCellWidth::Narrow,
             CellWidth::Wide => WireCellWidth::Wide,
@@ -62,6 +75,7 @@ pub fn cell_to_wire(c: Cell) -> WireCell {
     }
 }
 
+#[inline]
 fn is_plain_blank(c: &Cell) -> bool {
     (c.text.is_empty() || c.text == " ")
         && !c.bold
@@ -72,6 +86,12 @@ fn is_plain_blank(c: &Cell) -> bool {
         && !c.has_hyperlink
         && c.underline == UnderlineStyle::None
         && c.width == CellWidth::Narrow
+}
+
+#[inline]
+fn is_single_scalar(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some() && chars.next().is_none()
 }
 
 pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
@@ -85,8 +105,26 @@ pub fn progress_state_to_wire(s: ProgressState) -> WireProgressState {
 }
 
 fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
-    let mut out = Vec::with_capacity(row.len() / 2 + 4);
+    let mut out = Vec::with_capacity(row.len() / 8 + 4);
     for c in row {
+        // Merge a single space directly into an active matching style span so prose/code runs
+        // stay contiguous instead of fragmenting at every word boundary.
+        if c.text == " "
+            && c.width == CellWidth::Narrow
+            && let Some(WireCellRun::Span {
+                text,
+                fg,
+                bg,
+                flags,
+            }) = out.last_mut()
+            && *fg == rgb_to_wire(c.fg)
+            && *bg == c.has_explicit_bg.then(|| rgb_to_wire(c.bg))
+            && *flags == cell_flags(&c)
+        {
+            text.push(' ');
+            continue;
+        }
+
         if is_plain_blank(&c) {
             let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
             if let Some(WireCellRun::Blank { count, bg: prev_bg }) = out.last_mut()
@@ -97,9 +135,38 @@ fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
                 continue;
             }
             out.push(WireCellRun::Blank { count: 1, bg });
-        } else {
-            out.push(WireCellRun::Cell(cell_to_wire(c)));
+            continue;
         }
+
+        if c.width == CellWidth::Narrow && is_single_scalar(c.text.as_str()) {
+            let fg = rgb_to_wire(c.fg);
+            let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
+            let flags = cell_flags(&c);
+            if let Some(WireCellRun::Span {
+                text,
+                fg: prev_fg,
+                bg: prev_bg,
+                flags: prev_flags,
+            }) = out.last_mut()
+                && *prev_fg == fg
+                && *prev_bg == bg
+                && *prev_flags == flags
+            {
+                text.push_str(c.text.as_str());
+                continue;
+            }
+            let mut text = String::with_capacity(16);
+            text.push_str(c.text.as_str());
+            out.push(WireCellRun::Span {
+                text,
+                fg,
+                bg,
+                flags,
+            });
+            continue;
+        }
+
+        out.push(WireCellRun::Cell(cell_to_wire(c)));
     }
     out
 }

@@ -9,17 +9,21 @@ use serde::de::DeserializeOwned;
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 
 pub fn encode_frame<T: Serialize>(msg: &T, out: &mut Vec<u8>) -> io::Result<()> {
-    let payload = postcard::to_stdvec(msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    if payload.len() > MAX_FRAME_LEN {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    if let Err(e) = postcard::to_io(msg, &mut *out) {
+        out.truncate(start);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+    }
+    let payload_len = out.len() - start - 4;
+    if payload_len > MAX_FRAME_LEN {
+        out.truncate(start);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame exceeds MAX_FRAME_LEN",
         ));
     }
-    let len = payload.len() as u32;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&payload);
+    out[start..start + 4].copy_from_slice(&(payload_len as u32).to_le_bytes());
     Ok(())
 }
 

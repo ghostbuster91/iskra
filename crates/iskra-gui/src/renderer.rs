@@ -449,66 +449,112 @@ impl GpuRenderer {
         for r in 0..rows {
             let y = origin_y + r as f32 * m.height;
             let row_slice = &frame.cells[r * cols..(r + 1) * cols];
-            for (c, cell) in row_slice.iter().enumerate() {
-                let x = origin_x + c as f32 * m.width;
-                if cell.has_explicit_bg {
-                    instances.push(Instance::solid(
-                        x,
-                        y,
-                        m.width,
-                        m.height,
-                        cell.bg.to_f32_rgba(1.0),
-                    ));
-                }
-                match cell.underline {
-                    UnderlineStyle::None => {
-                        if cell.has_hyperlink {
-                            let is_hovered = link_row_hover == Some((r, c));
-                            let (thick, col) = if is_hovered {
-                                (1.75, [0.494, 0.612, 0.847, 1.0])
-                            } else {
-                                (1.0, cell.fg.to_f32_rgba(0.4))
-                            };
+            if frame.row_has_decor(r) {
+                // Merge adjacent cells sharing the same explicit background into one solid quad
+                // so full-screen TUIs emit ~10x fewer background instances.
+                let mut bg_run: Option<(usize, usize, iskra_vt::Rgb)> = None;
+                for (c, cell) in row_slice.iter().enumerate() {
+                    if cell.has_explicit_bg {
+                        match bg_run {
+                            Some((start, end, col)) if col == cell.bg && end == c => {
+                                bg_run = Some((start, c + 1, col));
+                            }
+                            Some((start, end, col)) => {
+                                instances.push(Instance::solid(
+                                    origin_x + start as f32 * m.width,
+                                    y,
+                                    (end - start) as f32 * m.width,
+                                    m.height,
+                                    col.to_f32_rgba(1.0),
+                                ));
+                                bg_run = Some((c, c + 1, cell.bg));
+                            }
+                            None => {
+                                bg_run = Some((c, c + 1, cell.bg));
+                            }
+                        }
+                    } else if let Some((start, end, col)) = bg_run.take() {
+                        instances.push(Instance::solid(
+                            origin_x + start as f32 * m.width,
+                            y,
+                            (end - start) as f32 * m.width,
+                            m.height,
+                            col.to_f32_rgba(1.0),
+                        ));
+                    }
+
+                    let x = origin_x + c as f32 * m.width;
+                    match cell.underline {
+                        UnderlineStyle::None => {
+                            if cell.has_hyperlink {
+                                let is_hovered = link_row_hover == Some((r, c));
+                                let (thick, col) = if is_hovered {
+                                    (1.75, [0.494, 0.612, 0.847, 1.0])
+                                } else {
+                                    (1.0, cell.fg.to_f32_rgba(0.4))
+                                };
+                                instances.push(Instance::solid(
+                                    x,
+                                    y + m.height - 2.0,
+                                    m.width,
+                                    thick,
+                                    col,
+                                ));
+                            }
+                        }
+                        UnderlineStyle::Curly => {
+                            instances.push(Instance::undercurl(
+                                x,
+                                y + m.height - 3.5,
+                                m.width,
+                                3.0,
+                                cell.fg.to_f32_rgba(1.0),
+                            ));
+                        }
+                        UnderlineStyle::Double => {
+                            let col = cell.fg.to_f32_rgba(1.0);
+                            instances.push(Instance::solid(
+                                x,
+                                y + m.height - 3.0,
+                                m.width,
+                                1.0,
+                                col,
+                            ));
+                            instances.push(Instance::solid(
+                                x,
+                                y + m.height - 1.0,
+                                m.width,
+                                1.0,
+                                col,
+                            ));
+                        }
+                        _ => {
                             instances.push(Instance::solid(
                                 x,
                                 y + m.height - 2.0,
                                 m.width,
-                                thick,
-                                col,
+                                1.25,
+                                cell.fg.to_f32_rgba(1.0),
                             ));
                         }
                     }
-                    UnderlineStyle::Curly => {
-                        instances.push(Instance::undercurl(
-                            x,
-                            y + m.height - 3.5,
-                            m.width,
-                            3.0,
-                            cell.fg.to_f32_rgba(1.0),
-                        ));
-                    }
-                    UnderlineStyle::Double => {
-                        let col = cell.fg.to_f32_rgba(1.0);
-                        instances.push(Instance::solid(x, y + m.height - 3.0, m.width, 1.0, col));
-                        instances.push(Instance::solid(x, y + m.height - 1.0, m.width, 1.0, col));
-                    }
-                    _ => {
+                    if cell.strikethrough {
                         instances.push(Instance::solid(
                             x,
-                            y + m.height - 2.0,
+                            y + m.height * 0.5,
                             m.width,
                             1.25,
-                            cell.fg.to_f32_rgba(1.0),
+                            cell.fg.to_f32_rgba(0.9),
                         ));
                     }
                 }
-                if cell.strikethrough {
+                if let Some((start, end, col)) = bg_run {
                     instances.push(Instance::solid(
-                        x,
-                        y + m.height * 0.5,
-                        m.width,
-                        1.25,
-                        cell.fg.to_f32_rgba(0.9),
+                        origin_x + start as f32 * m.width,
+                        y,
+                        (end - start) as f32 * m.width,
+                        m.height,
+                        col.to_f32_rgba(1.0),
                     ));
                 }
             }
@@ -527,7 +573,15 @@ impl GpuRenderer {
                 ));
             }
 
-            text.shape_row_cached(pane_id.0, r, row_slice, origin_x, y, glyphs);
+            text.shape_row_with_hash(
+                pane_id.0,
+                r,
+                row_slice,
+                frame.row_hash(r),
+                origin_x,
+                y,
+                glyphs,
+            );
         }
 
         if let Some(cur) = frame.cursor {

@@ -46,6 +46,11 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
 
+        // Configure standard UTF-8 terminal line-discipline flags (`IUTF8`, `ECHOK`, `IMAXBEL`)
+        // that `openpty(..., NULL, ...)` leaves unset on Linux.
+        // Technique credited to `btmux` (<https://github.com/btmux-dev/btmux>, `src/pty/unix.rs`).
+        configure_termios(master_fd);
+
         let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let program = cfg.program.unwrap_or(&default_shell);
         let prog_c =
@@ -257,6 +262,19 @@ impl Drop for Pty {
             libc::kill(self.child_pid, libc::SIGHUP);
             let mut status: libc::c_int = 0;
             libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+        }
+    }
+}
+
+/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
+/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
+fn configure_termios(fd: libc::c_int) {
+    unsafe {
+        let mut attrs: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut attrs) == 0 {
+            attrs.c_iflag |= libc::IUTF8 | libc::IMAXBEL;
+            attrs.c_lflag |= libc::ECHOK;
+            libc::tcsetattr(fd, libc::TCSANOW, &attrs);
         }
     }
 }

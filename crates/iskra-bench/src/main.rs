@@ -2,9 +2,10 @@
 //!
 //! Benchmarks the exact hot paths along the single-parse pipeline:
 //! - `iskra-vt`: `vt_write`, full/sparse/OSC-8 `snapshot_dirty`, `hyperlink_at_viewport`
-//! - `iskra-proto` + `iskra-server` + `iskra-gui`: RLE wire encode, `postcard` frame encode/decode, `apply_dirty_rows`
-//! - `iskra-gui::text::TextEngine`: row-cache hits, vertical scroll reuse, Telescope split-scroll (`ascii_cache`/`char_cache`/`run_cache`)
-//! - `iskra-server`: end-to-end Unix socket + PTY burst under `FrameAck` pacing
+//! - `iskra-proto` + `iskra-server` + `iskra-gui`: style-span wire encode, zero-copy `postcard` frame encode/decode, `apply_dirty_rows`
+//! - `iskra-gui::text::TextEngine`: precomputed row-hash hits, vertical scroll reuse, Telescope split-scroll (`ascii_cache`/`char_cache`/`run_cache`)
+//! - `iskra-server`: single-character `key-to-frame` round-trip latency (modeled on `buntec/key-to-photon`:
+//!   <https://github.com/buntec/key-to-photon>) and end-to-end PTY bursts under `FrameAck` pacing
 //!
 //! Usage:
 //!   iskra-bench [--iters N] [--filter SUBSTR] [--save PATH] [--check BASELINE.json] [--max-regression PCT]
@@ -23,10 +24,10 @@ use cosmic_text::FontSystem;
 use iskra_gui::client::wire_update_to_dirty_frame;
 use iskra_gui::text::TextEngine;
 use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
-use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg};
+use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
 use iskra_server::convert::dirty_frame_to_wire;
 use iskra_server::server::run_server;
-use iskra_vt::{Frame, Terminal};
+use iskra_vt::{Frame, Key, Terminal};
 
 const COLS: u16 = 220;
 const ROWS: u16 = 68;
@@ -422,7 +423,7 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
         let cols = f.cols as usize;
         for r in 0..f.rows as usize {
             let row = &f.cells[r * cols..(r + 1) * cols];
-            eng.shape_row_cached(1, r, row, 0.0, r as f32 * m.height, out);
+            eng.shape_row_with_hash(1, r, row, f.row_hash(r), 0.0, r as f32 * m.height, out);
         }
     };
 
@@ -448,6 +449,7 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
     let cols = shifted.cols as usize;
     let half = (ROWS as usize / 2) * cols;
     shifted.cells.rotate_left(half);
+    shifted.refresh_row_metadata();
     let scroll = measure(
         "text_shape_vertical_scroll",
         10,
@@ -632,6 +634,213 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
     )
 }
 
+/// Single-character interactive `KeyInput` -> PTY echo -> `libghostty-vt` -> `WireFrameUpdate`
+/// -> decode + `apply_dirty_rows` (+ `TextEngine` shaping when fonts are available).
+/// Modeled on `buntec/key-to-photon` (<https://github.com/buntec/key-to-photon>).
+fn bench_server_key_to_frame(iters: usize) -> BenchResult {
+    let runs = iters.clamp(20, 80);
+    let sock = std::env::temp_dir().join(format!("iskra-bench-k2f-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_shutdown = shutdown.clone();
+    let srv_sock = sock.clone();
+    let srv = std::thread::spawn(move || {
+        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "bench server socket timeout");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .expect("hello");
+    assert_eq!(
+        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome"),
+        Some(ServerMsg::Welcome {
+            protocol_version: PROTOCOL_VERSION
+        })
+    );
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Attach {
+            session: Some("k2f".to_string()),
+            cols: COLS,
+            rows: ROWS,
+            cell_width_px: CELL_W_PX,
+            cell_height_px: CELL_H_PX,
+        },
+    )
+    .expect("attach");
+    let pane = match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("attached") {
+        Some(ServerMsg::Attached { pane, .. }) => pane,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    let _ = read_frame_blocking::<_, ServerMsg>(&mut stream).expect("layout");
+    let mut frame_buf = Frame::blank(
+        COLS,
+        ROWS,
+        iskra_vt::Rgb::new(220, 215, 186),
+        iskra_vt::Rgb::new(31, 31, 40),
+    );
+    if let Some(ServerMsg::FrameUpdate(upd)) =
+        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("init frame")
+    {
+        let seq = upd.seq;
+        frame_buf.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+        if seq != 0 {
+            write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq }).expect("ack");
+        }
+    }
+
+    // Put the PTY into raw immediate-echo mode via `cat` (no shell prompt interference) so
+    // every single keystroke echoes immediately back as 1 dirty row, like typing at a prompt.
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::SendText {
+            pane,
+            text: "stty -icanon echo; printf 'K2F_%s\\n' READY; cat >/dev/null\n".to_string(),
+        },
+    )
+    .expect("setup echo");
+    loop {
+        if let Some(ServerMsg::FrameUpdate(upd)) =
+            read_frame_blocking::<_, ServerMsg>(&mut stream).expect("setup read")
+        {
+            let seq = upd.seq;
+            frame_buf.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+            if seq != 0 {
+                write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq }).expect("ack");
+            }
+            let ready = (0..ROWS as usize).any(|r| {
+                let start = r * COLS as usize;
+                let line: String = frame_buf.cells[start..start + COLS as usize]
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect();
+                line.contains("K2F_READY")
+            });
+            if ready {
+                break;
+            }
+        }
+    }
+
+    let mut engine = (!FontSystem::new().db().is_empty()).then(|| TextEngine::new(12.0, 1.0));
+    let mut glyphs = Vec::with_capacity(4096);
+    if let Some(ref mut eng) = engine {
+        let m = eng.metrics();
+        for r in 0..ROWS as usize {
+            let row = &frame_buf.cells[r * COLS as usize..(r + 1) * COLS as usize];
+            eng.shape_row_with_hash(
+                pane.0,
+                r,
+                row,
+                frame_buf.row_hash(r),
+                0.0,
+                r as f32 * m.height,
+                &mut glyphs,
+            );
+        }
+    }
+
+    let mut samples = Vec::with_capacity(runs);
+    let mut total_dirty_rows = 0usize;
+    let mut total_wire_runs = 0usize;
+    for i in 0..(10 + runs) {
+        // Alternate 'a' / 'b' so every keystroke visibly mutates the cell under the cursor.
+        let (key, ch) = if i % 2 == 0 {
+            (Key::KeyA, 'a')
+        } else {
+            (Key::KeyB, 'b')
+        };
+        let mut ch_buf = [0u8; 4];
+        let ch_str = ch.encode_utf8(&mut ch_buf);
+        let key_msg = ClientMsg::KeyInput {
+            pane,
+            event: WireKeyEvent {
+                action: WireKeyAction::Press,
+                key: key as i32,
+                mods: 0,
+                consumed_mods: 0,
+                composing: false,
+                utf8: Some(ch_str.to_string()),
+                unshifted_codepoint: ch as u32,
+            },
+        };
+        let t0 = Instant::now();
+        write_frame_blocking(&mut stream, &key_msg).expect("send key");
+        let (dirty_rows, wire_runs) = loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read key frame") {
+                Some(ServerMsg::FrameUpdate(upd)) => {
+                    let seq = upd.seq;
+                    let dr = upd.dirty_rows.len();
+                    let wr: usize = upd.dirty_rows.iter().map(|(_, r)| r.len()).sum();
+                    let dirty = wire_update_to_dirty_frame(upd);
+                    frame_buf.apply_dirty_rows(dirty);
+                    if let Some(ref mut eng) = engine {
+                        glyphs.clear();
+                        let m = eng.metrics();
+                        for r in 0..ROWS as usize {
+                            let row = &frame_buf.cells[r * COLS as usize..(r + 1) * COLS as usize];
+                            eng.shape_row_with_hash(
+                                pane.0,
+                                r,
+                                row,
+                                frame_buf.row_hash(r),
+                                0.0,
+                                r as f32 * m.height,
+                                &mut glyphs,
+                            );
+                        }
+                        black_box(glyphs.len());
+                    }
+                    if seq != 0 {
+                        write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq })
+                            .expect("ack");
+                    }
+                    break (dr, wr);
+                }
+                Some(_) => {}
+                None => panic!("server closed prematurely"),
+            }
+        };
+        let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if i >= 10 {
+            samples.push(elapsed);
+            total_dirty_rows += dirty_rows;
+            total_wire_runs += wire_runs;
+        }
+    }
+
+    drop(stream);
+    shutdown.store(true, Ordering::Relaxed);
+    srv.join().expect("server join");
+
+    let shaped_tag = if engine.is_some() { "+shape" } else { "" };
+    summarize(
+        "server_key_to_frame_single_char",
+        samples,
+        format!(
+            "1-char echo{shaped_tag} (~{:.1} dirty rows, ~{:.1} runs)",
+            total_dirty_rows as f64 / runs as f64,
+            total_wire_runs as f64 / runs as f64
+        ),
+    )
+}
+
 fn serialize_json(results: &[BenchResult]) -> String {
     let mut out = String::from("{\n  \"benchmarks\": [\n");
     for (idx, r) in results.iter().enumerate() {
@@ -759,6 +968,9 @@ fn main() -> ExitCode {
     }
     if want("server_e2e_frame_ack_burst") {
         results.push(bench_server_e2e(cfg.iters));
+    }
+    if want("server_key_to_frame_single_char") {
+        results.push(bench_server_key_to_frame(cfg.iters));
     }
 
     println!(

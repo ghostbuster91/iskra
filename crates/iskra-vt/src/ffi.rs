@@ -131,6 +131,10 @@ impl Default for GhosttyStyle {
     }
 }
 
+pub const GHOSTTY_STYLE_COLOR_NONE: c_int = 0;
+pub const GHOSTTY_STYLE_COLOR_PALETTE: c_int = 1;
+pub const GHOSTTY_STYLE_COLOR_RGB: c_int = 2;
+
 pub const GHOSTTY_SGR_UNDERLINE_NONE: c_int = 0;
 pub const GHOSTTY_SGR_UNDERLINE_SINGLE: c_int = 1;
 pub const GHOSTTY_SGR_UNDERLINE_DOUBLE: c_int = 2;
@@ -396,6 +400,8 @@ pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
 pub const GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY: c_int = 0;
 
 // Row data & semantic prompt values (screen.h)
+pub const GHOSTTY_ROW_DATA_GRAPHEME: c_int = 3;
+pub const GHOSTTY_ROW_DATA_STYLED: c_int = 4;
 pub const GHOSTTY_ROW_DATA_HYPERLINK: c_int = 5;
 pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: c_int = 6;
 pub const GHOSTTY_ROW_SEMANTIC_NONE: c_int = 0;
@@ -411,9 +417,21 @@ pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: c_int = 6;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING: c_int = 8;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: c_int = 9;
 
-// Cell data & wide values
+// Cell data, content tags & wide values (screen.h)
+pub const GHOSTTY_CELL_DATA_CODEPOINT: c_int = 1;
+pub const GHOSTTY_CELL_DATA_CONTENT_TAG: c_int = 2;
 pub const GHOSTTY_CELL_DATA_WIDE: c_int = 3;
+pub const GHOSTTY_CELL_DATA_HAS_STYLING: c_int = 5;
+pub const GHOSTTY_CELL_DATA_STYLE_ID: c_int = 6;
 pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: c_int = 7;
+pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: c_int = 10;
+pub const GHOSTTY_CELL_DATA_COLOR_RGB: c_int = 11;
+
+pub const GHOSTTY_CELL_CONTENT_CODEPOINT: c_int = 0;
+pub const GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME: c_int = 1;
+pub const GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE: c_int = 2;
+pub const GHOSTTY_CELL_CONTENT_BG_COLOR_RGB: c_int = 3;
+
 pub const GHOSTTY_CELL_WIDE_NARROW: c_int = 0;
 pub const GHOSTTY_CELL_WIDE_WIDE: c_int = 1;
 pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: c_int = 2;
@@ -599,7 +617,21 @@ unsafe extern "C" {
     ) -> GhosttyResult;
 
     pub fn ghostty_cell_get(cell: GhosttyCell, data: c_int, out: *mut c_void) -> GhosttyResult;
+    pub fn ghostty_cell_get_multi(
+        cell: GhosttyCell,
+        count: usize,
+        keys: *const c_int,
+        values: *mut *mut c_void,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
     pub fn ghostty_row_get(row: GhosttyRow, data: c_int, out: *mut c_void) -> GhosttyResult;
+    pub fn ghostty_row_get_multi(
+        row: GhosttyRow,
+        count: usize,
+        keys: *const c_int,
+        values: *mut *mut c_void,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
 
     pub fn ghostty_color_palette_default(out: *mut GhosttyColorRgb);
 

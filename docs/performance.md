@@ -1,0 +1,99 @@
+# iskra — Performance & Latency Optimizations
+
+This document tracks the core engineering optimizations that keep `iskra`'s key-to-photon latency and heavy TUI scroll throughput fast, along with the empirical invariants we must not regress.
+
+See also:
+- [docs/architecture.md](architecture.md) — crate map and core single-parse architecture
+- [ADR-0001](adr/0001-single-parse-client-server.md) — single-parse client–server invariant
+- [ADR-0003](adr/0003-wayland-sctk-wgpu-cosmic-text.md) — Wayland + Vulkan/wgpu + `cosmic-text` latency guardrails
+
+---
+
+## Measured Pipeline Numbers (`beast`, 220×68 viewport)
+
+Recorded with `nix run .#bench` (headless CPU + IPC + PTY + shaping pipeline) and `ISKRA_DEBUG_RENDER=1` (live GNOME Wayland + NVIDIA GTX 1060):
+
+| Stage / Benchmark | p50 | Notes |
+| :--- | ---: | :--- |
+| `server_key_to_frame_single_char` | **38.0 µs** | Full 1-char `KeyInput` → PTY echo → `libghostty-vt` → IPC decode → `apply_dirty_rows` → 68-row `TextEngine` shape (**0.038 ms**) |
+| `vt_write_telescope_full` | **67.1 µs** | 23.6 KB Telescope ANSI frame parsed by `libghostty-vt` |
+| `vt_snapshot_dirty_sparse` | **16.1 µs** | 3/68 dirty rows extracted via batched FFI |
+| `vt_snapshot_dirty_full` | **481.0 µs** | 66/68 dirty rows extracted (down from 1,165.9 µs) |
+| `ipc_wire_encode_telescope` | **399.5 µs** | **18.6 KB wire** vs 23.6 KB raw ANSI (down from 107.2 KB / 938.0 µs) |
+| `ipc_wire_decode_apply` | **396.1 µs** | Wire decode + `apply_dirty_rows` + dirty-row metadata update (down from 711.9 µs) |
+| `text_shape_row_cache_hit` | **28.6 µs** | 68/68 rows cached using precomputed `Frame::row_hash` (down from 320.9 µs) |
+| `text_shape_vertical_scroll` | **28.5 µs** | Content-addressed `Ctrl+d` half-page scroll reuse (down from 323.1 µs) |
+| `text_shape_telescope_split_scroll` | **165.4 µs** | 100% row-cache misses, `fast=704 hb=0` (down from 470.8 µs) |
+| Live GPU surface acquire (`Mailbox`) | **~0.04 ms** | Triple-buffered (`desired_maximum_frame_latency = 2`, down from 10–15.6 ms stalls) |
+
+---
+
+## Core Optimizations by Pipeline Stage
+
+### 1. Architecture & Event Loop (`iskra-server`, `iskra-gui`)
+
+- **Single-parse client–server ([ADR-0001](adr/0001-single-parse-client-server.md)):** PTY bytes are parsed **once** inside `iskra-server` by `libghostty-vt`. Terminal queries (`DA1`/`DA2`/`DA3`, `XTVERSION`, `CSI ? 996 n`, size reports, OSC 7/8/9/52/133/777) are handled directly on the server with zero client round-trip.
+- **Single-threaded zero-lock `calloop` daemon (`crates/iskra-server/src/server.rs`):** All PTY master fds, `libghostty-vt` terminals, layout state, and Unix domain sockets run on one epoll loop with zero mutexes and zero cross-thread hops.
+- **Zero-timer immediate flush on input and echo:** Keystrokes flush non-blocking straight to `iskra-server` inside the Wayland `wl_keyboard::key` callback; `iskra-server` writes straight to the PTY master fd and broadcasts dirty frames on the same event-loop turn without any artificial coalescing sleep.
+- **1-in-flight `FrameAck` backpressure pacing:** Each attached client allows at most one unacknowledged `WireFrameUpdate` in flight (50 ms safety fallback). Under heavy TUI bursts (e.g. Neovim Telescope scrolling), intermediate frames coalesce cleanly in `libghostty-vt` instead of queuing stale frames on the socket.
+- **DEC Mode 2026 synchronized output deferral:** While an application brackets a redraw with `CSI ? 2026 h` … `CSI ? 2026 l`, `iskra-server` defers frame snapshotting (up to a 32 ms watchdog timeout, checked with a 4 ms epoll wakeup while deferred) so half-drawn TUI frames are never serialized or rendered.
+- **1 MiB Unix socket buffers & zero local compression:** `SO_SNDBUF` / `SO_RCVBUF` are tuned to 1 MiB, and local Unix domain sockets skip compression and Nagle overhead completely.
+- **Zero-clone single-client broadcast & throttled `waitpid`:** When one GUI client is attached, `WireFrameUpdate` is moved rather than cloned; periodic `waitpid(WNOHANG)` child reaping is throttled to 100 ms (normal exits still trigger immediately on PTY EOF/EIO).
+- **Skip redundant key-release IPC:** `iskra-gui` drops `WireKeyAction::Release` events when Kitty `REPORT_EVENTS` (`0b00010`) is disabled, avoiding unnecessary server wakeups on key-up during normal typing.
+- **Proper PTY `termios` flags (`crates/iskra-server/src/pty.rs`):** Explicitly sets `IUTF8`, `ECHOK`, and `IMAXBEL` after `openpty()` so UTF-8 input/line discipline works cleanly without shell workarounds.
+
+### 2. VT State Extraction & Cell Storage (`iskra-vt`)
+
+- **Inline stack `CellText` (`crates/iskra-vt/src/lib.rs`):** 24-byte `CellText` stores up to 15 UTF-8 bytes inline on the stack (covering all ASCII, Polish diacritics, CJK, box-drawing, Nerd Font icons, and standard emoji) and spills to `Box<str>` only for >15-byte ZWJ clusters — eliminating ~28,000 per-frame heap allocations/frees across server and GUI.
+- **Batched `libghostty-vt` FFI (`ghostty_row_get_multi` + `ghostty_cell_get_multi`):** Cuts cell-extraction FFI traffic from up to 9 calls/cell down to 2 calls/cell for blank and same-style cells.
+- **Direct codepoint & background-only fast paths:** Single-codepoint cells (`GHOSTTY_CELL_CONTENT_CODEPOINT`) convert directly from `u32` via `char::from_u32` (bypassing `GRAPHEMES_LEN` / `GRAPHEMES_UTF8`); background-only cells (`BG_COLOR_PALETTE` / `BG_COLOR_RGB`) resolve directly against the frame's `colors.palette`.
+- **Per-row `style_id` direct-mapped cache:** A 16-slot stack cache indexed by page-local `GHOSTTY_CELL_DATA_STYLE_ID` avoids repeated `GhosttyStyle` FFI copies across styled runs (reset at every dirty row to stay 100% sound across Ghostty page boundaries).
+- **Incremental per-row `Frame` metadata:** `Frame::apply_dirty_rows` updates fast 64-bit `row_hashes` and `row_has_decor` flags **only for dirty rows**, giving the GUI O(1) skip for untouched rows.
+
+### 3. Wire Protocol & Framing (`iskra-proto`, `iskra-server`, `iskra-gui`)
+
+- **Dirty-row diffing + blank RLE + contiguous `WireCellRun::Span` (`PROTOCOL_VERSION = 6`):**
+  - Only rows marked dirty by `libghostty-vt` are transmitted.
+  - Plain blanks collapse into `WireCellRun::Blank { count, bg }`.
+  - Contiguous narrow single-scalar cells (including embedded spaces) sharing `fg`, `bg`, and packed `u16` `flags` collapse into a single `WireCellRun::Span`, shrinking a 220×68 Telescope wire frame from **107.2 KB to 18.6 KB** (smaller than the 23.6 KB raw ANSI input).
+- **Zero-copy `postcard::to_io` framing (`crates/iskra-proto/src/framing.rs`):** `encode_frame` serializes directly into `FrameWriter`'s reusable `Vec<u8>` and patches the 4-byte little-endian length prefix in place — zero temporary `Vec<u8>` allocation or memcpy.
+
+### 4. Text Shaping & Glyph Atlas (`iskra-gui/src/text.rs`)
+
+- **Precomputed row-hash shaping (`shape_row_with_hash`):** Uses `Frame::row_hash(r)` directly into a content-addressed `row_cache` (bounded to 1,024 entries). Unchanged rows on a keystroke or scrolled rows on `Ctrl+d`/`Ctrl+u` skip cell hashing and HarfBuzz completely (**28.6 µs** for all 68 rows).
+- **Three-tier shaping cache for cache-miss rows:**
+  1. `ascii_cache`: Flat O(1) table (`0x21..=0x7E` × 4 bold/italic styles) for printable ASCII runs without adjacent ligature operators.
+  2. `char_cache`: O(1) cache for single or repeated non-ASCII characters (box-drawing `─`/`│`, Nerd Font icons, Polish diacritics).
+  3. `run_cache`: O(1) cache for contiguous ASCII operator ligature runs (`->`, `::`, `//`, `==`, `!=`), eliminating repeated HarfBuzz calls when Telescope scrolls a file list beside a static syntax-highlighted preview (`hb=0`).
+- **Reusable scratch buffers & dirty-band atlas uploads:** `TextEngine` reuses `scratch_run_text` / `scratch_byte_to_col` across rows and uploads only the modified horizontal strip `[dirty_y_min..dirty_y_max]` of the 2048×2048 RGBA8 glyph atlas.
+
+### 5. GPU Presentation & Scene Rendering (`iskra-gui/src/renderer.rs`, `main.rs`)
+
+- **Triple-buffered `Mailbox` without `wl_surface.frame()` gating ([ADR-0003](adr/0003-wayland-sctk-wgpu-cosmic-text.md)):** Configures `PresentMode::Mailbox` with `desired_maximum_frame_latency = 2` and presents immediately on dirty `FrameUpdate` arrival without waiting for a Wayland frame callback (~0.04 ms acquire on GNOME Wayland + NVIDIA).
+- **Per-row decoration fast-skip (`row_has_decor`):** Rows with no explicit backgrounds, underlines, hyperlinks, or strikethrough skip the entire 220-cell decoration scan in one branch.
+- **Horizontal background quad merging:** Adjacent cells sharing the same explicit background color emit a single solid GPU instance instead of one quad per cell, cutting full-screen TUI instance counts by up to ~9×.
+- **Single-pass instanced rendering:** All backgrounds, borders, selection highlights, tab chrome, cursors, undercurls, and textured glyphs draw in one instanced `wgpu` pass.
+
+---
+
+## Regression Guardrails & Telemetry
+
+- **Headless regression gate:**
+  ```bash
+  # Save a baseline on the current machine
+  nix run .#bench -- --save /tmp/iskra-bench-baseline.json
+
+  # Verify changes stay within +15% p50 regression budget
+  nix run .#bench -- --check /tmp/iskra-bench-baseline.json
+  ```
+- **Live GPU + server latency telemetry (zero overhead when unset):**
+  ```bash
+  ISKRA_DEBUG_RENDER=1 iskra-gui
+  ```
+
+---
+
+## Credits
+
+- **[btmux](https://github.com/btmux-dev/btmux):** Inspired our low-latency client–server pipeline audit, contiguous style-span transmission (`WireCellRun::Span`), incremental dirty-row GUI updates, zero-timer local push, and explicit `IUTF8`/`ECHOK`/`IMAXBEL` PTY `termios` setup.
+- **[key-to-photon](https://github.com/buntec/key-to-photon):** Inspired our `server_key_to_frame_single_char` benchmark and end-to-end single-keystroke latency methodology.

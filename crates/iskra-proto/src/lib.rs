@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -123,19 +123,65 @@ pub struct WireCursor {
     pub color: WireRgb,
 }
 
+/// Bitfield constants for packed cell attributes (`WireCell::flags` and `WireCellRun::Span::flags`).
+pub const WIRE_FLAG_HAS_EXPLICIT_BG: u16 = 1 << 0;
+pub const WIRE_FLAG_BOLD: u16 = 1 << 1;
+pub const WIRE_FLAG_ITALIC: u16 = 1 << 2;
+pub const WIRE_FLAG_FAINT: u16 = 1 << 3;
+pub const WIRE_FLAG_INVISIBLE: u16 = 1 << 4;
+pub const WIRE_FLAG_STRIKETHROUGH: u16 = 1 << 5;
+pub const WIRE_FLAG_HAS_HYPERLINK: u16 = 1 << 6;
+pub const WIRE_FLAG_UNDERLINE_SHIFT: u16 = 7;
+pub const WIRE_FLAG_UNDERLINE_MASK: u16 = 0b111 << WIRE_FLAG_UNDERLINE_SHIFT;
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn pack_cell_flags(
+    has_explicit_bg: bool,
+    bold: bool,
+    italic: bool,
+    faint: bool,
+    invisible: bool,
+    strikethrough: bool,
+    has_hyperlink: bool,
+    underline: WireUnderline,
+) -> u16 {
+    let ul = match underline {
+        WireUnderline::None => 0u16,
+        WireUnderline::Single => 1,
+        WireUnderline::Double => 2,
+        WireUnderline::Curly => 3,
+        WireUnderline::Dotted => 4,
+        WireUnderline::Dashed => 5,
+    };
+    (u16::from(has_explicit_bg) * WIRE_FLAG_HAS_EXPLICIT_BG)
+        | (u16::from(bold) * WIRE_FLAG_BOLD)
+        | (u16::from(italic) * WIRE_FLAG_ITALIC)
+        | (u16::from(faint) * WIRE_FLAG_FAINT)
+        | (u16::from(invisible) * WIRE_FLAG_INVISIBLE)
+        | (u16::from(strikethrough) * WIRE_FLAG_STRIKETHROUGH)
+        | (u16::from(has_hyperlink) * WIRE_FLAG_HAS_HYPERLINK)
+        | (ul << WIRE_FLAG_UNDERLINE_SHIFT)
+}
+
+#[inline]
+pub fn unpack_underline(flags: u16) -> WireUnderline {
+    match (flags & WIRE_FLAG_UNDERLINE_MASK) >> WIRE_FLAG_UNDERLINE_SHIFT {
+        1 => WireUnderline::Single,
+        2 => WireUnderline::Double,
+        3 => WireUnderline::Curly,
+        4 => WireUnderline::Dotted,
+        5 => WireUnderline::Dashed,
+        _ => WireUnderline::None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireCell {
     pub text: String,
     pub fg: WireRgb,
-    pub bg: WireRgb,
-    pub has_explicit_bg: bool,
-    pub bold: bool,
-    pub italic: bool,
-    pub faint: bool,
-    pub invisible: bool,
-    pub strikethrough: bool,
-    pub has_hyperlink: bool,
-    pub underline: WireUnderline,
+    pub bg: Option<WireRgb>,
+    pub flags: u16,
     pub width: WireCellWidth,
 }
 
@@ -148,12 +194,23 @@ pub enum WireProgressState {
     Pause,
 }
 
-/// Compact run-length encoded cell element within a `WireFrameUpdate` row.
+/// Compact run-length and style-span encoded cell element within a `WireFrameUpdate` row.
+///
+/// Style-span grouping is inspired by `btmux` (<https://github.com/btmux-dev/btmux>) and
+/// `@wterm/dom`'s contiguous styled-span rendering: adjacent narrow single-codepoint cells
+/// sharing identical attributes travel in a single string header instead of per-cell structs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireCellRun {
     /// `count` consecutive plain blank cells (no text, default fg, optional explicit bg).
     Blank { count: u16, bg: Option<WireRgb> },
-    /// A single non-blank or styled cell.
+    /// Contiguous narrow single-scalar cells sharing identical `fg`, `bg`, and `flags`.
+    Span {
+        text: String,
+        fg: WireRgb,
+        bg: Option<WireRgb>,
+        flags: u16,
+    },
+    /// A single wide, spacer, or multi-codepoint grapheme cell.
     Cell(WireCell),
 }
 

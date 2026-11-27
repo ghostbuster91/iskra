@@ -2,13 +2,12 @@
 //! O(1) ASCII non-ligature fast path, and RGBA8 glyph atlas.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
     Weight, Wrap,
 };
-use iskra_vt::{Cell, CellWidth};
+use iskra_vt::{Cell, CellWidth, hash_row_cells};
 
 pub const ATLAS_SIZE: u32 = 2048;
 const MAX_CACHED_ROWS: usize = 1024;
@@ -101,6 +100,8 @@ pub struct TextEngine {
     /// Content-addressed row cache keyed by row hash so vertical scrolling (`Ctrl+d`/`Ctrl+u`)
     /// reuses already-shaped rows at any screen Y without re-shaping.
     row_cache: HashMap<u64, CachedRow>,
+    scratch_run_text: String,
+    scratch_byte_to_col: Vec<usize>,
     cache_tick: u64,
     stats: ShapeStats,
 }
@@ -139,6 +140,8 @@ impl TextEngine {
             char_cache: HashMap::with_capacity(128),
             run_cache: HashMap::with_capacity(256),
             row_cache: HashMap::with_capacity(256),
+            scratch_run_text: String::with_capacity(256),
+            scratch_byte_to_col: Vec::with_capacity(256),
             cache_tick: 0,
             stats: ShapeStats::default(),
         }
@@ -209,14 +212,30 @@ impl TextEngine {
     /// visual content matches — even if it scrolled vertically to a new row index or pane origin.
     pub fn shape_row_cached(
         &mut self,
-        _pane_id: u64,
-        _row_idx: usize,
+        pane_id: u64,
+        row_idx: usize,
         row_cells: &[Cell],
         origin_x: f32,
         origin_y: f32,
         out: &mut Vec<PositionedGlyph>,
     ) {
-        let hash = hash_row(row_cells);
+        let hash = hash_row_cells(row_cells);
+        self.shape_row_with_hash(pane_id, row_idx, row_cells, hash, origin_x, origin_y, out);
+    }
+
+    /// Shape a single terminal row using a precomputed `Frame::row_hash`, skipping per-cell
+    /// hashing completely for rows untouched since the last dirty update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shape_row_with_hash(
+        &mut self,
+        _pane_id: u64,
+        _row_idx: usize,
+        row_cells: &[Cell],
+        hash: u64,
+        origin_x: f32,
+        origin_y: f32,
+        out: &mut Vec<PositionedGlyph>,
+    ) {
         self.cache_tick = self.cache_tick.wrapping_add(1);
         let tick = self.cache_tick;
 
@@ -277,8 +296,8 @@ impl TextEngine {
     fn shape_row_relative(&mut self, row_cells: &[Cell], out: &mut Vec<RelativeGlyph>) {
         let cols = row_cells.len();
         let mut col = 0;
-        let mut run_text = String::with_capacity(cols);
-        let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
+        let mut run_text = std::mem::take(&mut self.scratch_run_text);
+        let mut byte_to_col = std::mem::take(&mut self.scratch_byte_to_col);
 
         while col < cols {
             let cell = &row_cells[col];
@@ -364,6 +383,9 @@ impl TextEngine {
                 self.shape_grid_run_relative(&run_text, &byte_to_col, (bold, italic), color, out);
             }
         }
+
+        self.scratch_run_text = run_text;
+        self.scratch_byte_to_col = byte_to_col;
     }
 
     fn get_or_shape_ascii(
@@ -784,24 +806,6 @@ fn single_or_repeated_non_ligature_char(s: &str) -> Option<char> {
     Some(first)
 }
 
-fn hash_row(row_cells: &[Cell]) -> u64 {
-    let mut h = DefaultHasher::new();
-    row_cells.len().hash(&mut h);
-    for c in row_cells {
-        c.text.hash(&mut h);
-        c.fg.r.hash(&mut h);
-        c.fg.g.hash(&mut h);
-        c.fg.b.hash(&mut h);
-        let flags = (c.bold as u8)
-            | ((c.italic as u8) << 1)
-            | ((c.faint as u8) << 2)
-            | ((c.invisible as u8) << 3)
-            | ((c.width as u8) << 4);
-        flags.hash(&mut h);
-    }
-    h.finish()
-}
-
 fn pick_font_family(font_system: &FontSystem) -> String {
     let preferred = [
         "JetBrains Mono Nerd Font",
@@ -871,7 +875,7 @@ mod tests {
 
     fn make_cell(ch: char, fg: Rgb) -> Cell {
         Cell {
-            text: ch.to_string(),
+            text: iskra_vt::CellText::from_char(ch),
             fg,
             bg: Rgb::default(),
             has_explicit_bg: false,

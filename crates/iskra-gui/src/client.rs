@@ -9,10 +9,14 @@ use std::time::{Duration, Instant};
 
 use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
-    ClientMsg, ServerMsg, WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle,
-    WireFrameUpdate, WireRgb, WireUnderline,
+    ClientMsg, ServerMsg, WIRE_FLAG_BOLD, WIRE_FLAG_FAINT, WIRE_FLAG_HAS_EXPLICIT_BG,
+    WIRE_FLAG_HAS_HYPERLINK, WIRE_FLAG_INVISIBLE, WIRE_FLAG_ITALIC, WIRE_FLAG_STRIKETHROUGH,
+    WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireRgb,
+    WireUnderline, unpack_underline,
 };
-use iskra_vt::{Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, Rgb, UnderlineStyle};
+use iskra_vt::{
+    Cell, CellText, CellWidth, CursorState, CursorStyle, DirtyFrame, Rgb, UnderlineStyle,
+};
 
 pub struct ServerClient {
     stream: UnixStream,
@@ -145,26 +149,33 @@ fn wire_cursor(c: WireCursor) -> CursorState {
     }
 }
 
-fn wire_cell(c: WireCell) -> Cell {
+#[inline]
+fn wire_underline(u: WireUnderline) -> UnderlineStyle {
+    match u {
+        WireUnderline::None => UnderlineStyle::None,
+        WireUnderline::Single => UnderlineStyle::Single,
+        WireUnderline::Double => UnderlineStyle::Double,
+        WireUnderline::Curly => UnderlineStyle::Curly,
+        WireUnderline::Dotted => UnderlineStyle::Dotted,
+        WireUnderline::Dashed => UnderlineStyle::Dashed,
+    }
+}
+
+fn wire_cell(c: WireCell, default_bg: Rgb) -> Cell {
+    let has_explicit_bg = (c.flags & WIRE_FLAG_HAS_EXPLICIT_BG) != 0 || c.bg.is_some();
+    let bg = c.bg.map(wire_rgb).unwrap_or(default_bg);
     Cell {
-        text: c.text,
+        text: CellText::from(c.text),
         fg: wire_rgb(c.fg),
-        bg: wire_rgb(c.bg),
-        has_explicit_bg: c.has_explicit_bg,
-        bold: c.bold,
-        italic: c.italic,
-        faint: c.faint,
-        invisible: c.invisible,
-        strikethrough: c.strikethrough,
-        has_hyperlink: c.has_hyperlink,
-        underline: match c.underline {
-            WireUnderline::None => UnderlineStyle::None,
-            WireUnderline::Single => UnderlineStyle::Single,
-            WireUnderline::Double => UnderlineStyle::Double,
-            WireUnderline::Curly => UnderlineStyle::Curly,
-            WireUnderline::Dotted => UnderlineStyle::Dotted,
-            WireUnderline::Dashed => UnderlineStyle::Dashed,
-        },
+        bg,
+        has_explicit_bg,
+        bold: (c.flags & WIRE_FLAG_BOLD) != 0,
+        italic: (c.flags & WIRE_FLAG_ITALIC) != 0,
+        faint: (c.flags & WIRE_FLAG_FAINT) != 0,
+        invisible: (c.flags & WIRE_FLAG_INVISIBLE) != 0,
+        strikethrough: (c.flags & WIRE_FLAG_STRIKETHROUGH) != 0,
+        has_hyperlink: (c.flags & WIRE_FLAG_HAS_HYPERLINK) != 0,
+        underline: wire_underline(unpack_underline(c.flags)),
         width: match c.width {
             WireCellWidth::Narrow => CellWidth::Narrow,
             WireCellWidth::Wide => CellWidth::Wide,
@@ -189,23 +200,43 @@ fn decode_row_runs(
                     None => (false, default_bg),
                 };
                 for _ in 0..count {
+                    row.push(Cell::blank(default_fg, bg_rgb, has_explicit_bg));
+                }
+            }
+            WireCellRun::Span {
+                text,
+                fg,
+                bg,
+                flags,
+            } => {
+                let fg_rgb = wire_rgb(fg);
+                let has_explicit_bg = (flags & WIRE_FLAG_HAS_EXPLICIT_BG) != 0 || bg.is_some();
+                let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                let bold = (flags & WIRE_FLAG_BOLD) != 0;
+                let italic = (flags & WIRE_FLAG_ITALIC) != 0;
+                let faint = (flags & WIRE_FLAG_FAINT) != 0;
+                let invisible = (flags & WIRE_FLAG_INVISIBLE) != 0;
+                let strikethrough = (flags & WIRE_FLAG_STRIKETHROUGH) != 0;
+                let has_hyperlink = (flags & WIRE_FLAG_HAS_HYPERLINK) != 0;
+                let underline = wire_underline(unpack_underline(flags));
+                for ch in text.chars() {
                     row.push(Cell {
-                        text: String::new(),
-                        fg: default_fg,
+                        text: CellText::from_char(ch),
+                        fg: fg_rgb,
                         bg: bg_rgb,
                         has_explicit_bg,
-                        bold: false,
-                        italic: false,
-                        faint: false,
-                        invisible: false,
-                        strikethrough: false,
-                        has_hyperlink: false,
-                        underline: UnderlineStyle::None,
+                        bold,
+                        italic,
+                        faint,
+                        invisible,
+                        strikethrough,
+                        has_hyperlink,
+                        underline,
                         width: CellWidth::Narrow,
                     });
                 }
             }
-            WireCellRun::Cell(c) => row.push(wire_cell(c)),
+            WireCellRun::Cell(c) => row.push(wire_cell(c, default_bg)),
         }
     }
     row

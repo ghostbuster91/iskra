@@ -701,6 +701,11 @@ impl App {
         let Some(pane) = self.focused_pane else {
             return;
         };
+        // Skip forwarding key-release IPC when Kitty `REPORT_EVENTS` (bit 1) is off:
+        // legacy VT protocols never encode key releases, avoiding unnecessary server wakeups.
+        if action == WireKeyAction::Release && (self.kitty_flags & 0b00010) == 0 {
+            return;
+        }
         if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat)
             && self.selection.take().is_some()
         {
