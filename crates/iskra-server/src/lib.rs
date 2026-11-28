@@ -3,6 +3,7 @@
 pub mod convert;
 pub mod kitty;
 pub mod layout;
+pub mod nvim;
 pub mod pty;
 pub mod rowcopy;
 pub mod server;

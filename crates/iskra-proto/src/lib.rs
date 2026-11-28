@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1130,6 +1130,12 @@ pub enum ClientMsg {
     /// List panes whose agent needs attention, most urgent first
     /// (`waiting`, then `error`, then `done`; oldest `state_since_ms` first within each).
     QueryAttention,
+    /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd) in a Neovim already
+    /// running in `pane`'s tab, else elsewhere in its session. Replies `EditorOpenResult`.
+    OpenInEditor {
+        pane: PaneId,
+        location: String,
+    },
     /// Encode and write a key to `pane` only while its agent is `waiting`
     /// (answering a permission prompt from the sidebar). Replies `Ok` or `SendRefused`.
     ReplyToWaiting {
@@ -1213,6 +1219,11 @@ pub enum ServerMsg {
     SendRefused {
         pane: PaneId,
         reason: String,
+    },
+    /// Response to `ClientMsg::OpenInEditor`: the Neovim pane that got the file, if any.
+    EditorOpenResult {
+        editor_pane: Option<PaneId>,
+        location: String,
     },
     /// Response to `ClientMsg::QueryAttention`.
     AttentionQueue(Vec<AttentionItem>),

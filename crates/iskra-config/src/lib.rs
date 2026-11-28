@@ -6,7 +6,7 @@ pub mod toml;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use iskra_proto::{Direction, SplitAxis, WireRgb, WireTheme};
+use iskra_proto::{Direction, SplitAxis, WireAgentState, WireRgb, WireTheme};
 pub use theme::{
     BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, ThemePalette, format_hex_rgb, parse_hex_rgb,
 };
@@ -70,6 +70,48 @@ impl Default for SidebarConfig {
             enabled: false,
             width_cols: DEFAULT_SIDEBAR_WIDTH_COLS,
         }
+    }
+}
+
+/// `[notifications]`: desktop notifications for agents while the window is unfocused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationsConfig {
+    /// Notify when an agent enters one of `agent_states` while iskra is unfocused.
+    pub agents: bool,
+    /// Agent states that notify (`waiting`, `error`, `done`).
+    pub agent_states: Vec<WireAgentState>,
+    /// Key the "Approve" button sends to a `kind=permission` prompt, by OSC 7501 `app=`.
+    /// `"*"` is the fallback for any app; `"none"` (or no entry and no `"*"`) means no button.
+    pub approve_keys: BTreeMap<String, String>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            agents: true,
+            agent_states: vec![
+                WireAgentState::Waiting,
+                WireAgentState::Error,
+                WireAgentState::Done,
+            ],
+            approve_keys: [("claude-code", "1"), ("claude", "1"), ("codex", "y")]
+                .into_iter()
+                .map(|(a, k)| (a.to_string(), k.to_string()))
+                .collect(),
+        }
+    }
+}
+
+impl NotificationsConfig {
+    /// Single character to send for "Approve" on `app`, if one is configured.
+    pub fn approve_key(&self, app: Option<&str>) -> Option<char> {
+        app.and_then(|a| self.approve_keys.get(a))
+            .or_else(|| self.approve_keys.get("*"))
+            .filter(|k| k.as_str() != "none")
+            .and_then(|k| {
+                let mut chars = k.chars();
+                chars.next().filter(|_| chars.next().is_none())
+            })
     }
 }
 
@@ -341,6 +383,7 @@ pub struct Config {
     pub chrome_overrides: ChromeOverrides,
     pub keys: KeysConfig,
     pub sidebar: SidebarConfig,
+    pub notifications: NotificationsConfig,
     pub graphics: GraphicsConfig,
     pub worktree: WorktreeConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
@@ -356,6 +399,7 @@ impl Default for Config {
             chrome_overrides: ChromeOverrides::default(),
             keys: KeysConfig::default(),
             sidebar: SidebarConfig::default(),
+            notifications: NotificationsConfig::default(),
             graphics: GraphicsConfig::default(),
             worktree: WorktreeConfig::default(),
             layouts: BTreeMap::new(),
@@ -431,6 +475,13 @@ impl Config {
                         continue;
                     };
                     parse_sidebar_section(tbl, &mut cfg.sidebar, &mut warnings);
+                }
+                "notifications" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`notifications` must be a table".to_string());
+                        continue;
+                    };
+                    parse_notifications_section(tbl, &mut cfg.notifications, &mut warnings);
                 }
                 "graphics" => {
                     let Some(tbl) = value.as_table() else {
@@ -1005,6 +1056,58 @@ fn parse_sidebar_section(
     }
 }
 
+fn parse_notifications_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut NotificationsConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "agents" => match v.as_bool() {
+                Some(b) => out.agents = b,
+                None => warnings.push("`notifications.agents` must be a boolean".to_string()),
+            },
+            "agent_states" => match v.as_array() {
+                Some(items) => {
+                    let mut states = Vec::new();
+                    for item in items {
+                        match item.as_str().and_then(WireAgentState::parse) {
+                            Some(st) if st.attention_rank().is_some() => {
+                                if !states.contains(&st) {
+                                    states.push(st);
+                                }
+                            }
+                            _ => warnings.push(format!(
+                                "`notifications.agent_states` entry {item:?} must be one of waiting, error, done"
+                            )),
+                        }
+                    }
+                    out.agent_states = states;
+                }
+                None => warnings
+                    .push("`notifications.agent_states` must be an array of strings".to_string()),
+            },
+            "approve_keys" => match v.as_table() {
+                Some(keys) => {
+                    out.approve_keys.clear();
+                    for (app, key) in keys {
+                        match key.as_str() {
+                            Some(k) if k == "none" || k.chars().count() == 1 => {
+                                out.approve_keys.insert(app.clone(), k.to_string());
+                            }
+                            _ => warnings.push(format!(
+                                "`notifications.approve_keys.{app}` must be a single character or \"none\""
+                            )),
+                        }
+                    }
+                }
+                None => warnings.push("`notifications.approve_keys` must be a table".to_string()),
+            },
+            other => warnings.push(format!("unknown key `notifications.{other}`")),
+        }
+    }
+}
+
 fn parse_graphics_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut GraphicsConfig,
@@ -1257,6 +1360,19 @@ leader = "ctrl+b"
 enabled = false
 width_cols = 28
 
+[notifications]
+# Desktop notification when an agent needs you while the iskra window is unfocused.
+# Clicking it focuses that agent's pane; "Approve" answers a permission prompt.
+agents = true
+agent_states = ["waiting", "error", "done"]
+
+[notifications.approve_keys]
+# Key the "Approve" button sends, by OSC 7501 `app=` (e.g. AGENT_APP for
+# contrib/hooks/agent-status.sh). "*" applies to any app; "none" removes the button.
+claude-code = "1"
+claude = "1"
+codex = "y"
+
 [graphics]
 # Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).
 enabled = true
@@ -1433,5 +1549,37 @@ panes = [
         assert!((dev.panes[1].ratio - 0.6).abs() < 1e-4);
         assert_eq!(dev.panes[2].split, Some(SplitAxis::Vertical));
         assert_eq!(dev.panes[2].target, Some(1));
+    }
+
+    #[test]
+    fn parses_notifications_section() {
+        let toml = r##"
+[notifications]
+agents = true
+agent_states = ["blocked", "error"]
+
+[notifications.approve_keys]
+"*" = "y"
+claude-code = "none"
+aider = "1"
+"##;
+        let (cfg, warnings) = Config::parse_toml(toml).expect("parse");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let n = &cfg.notifications;
+        assert_eq!(
+            n.agent_states,
+            vec![WireAgentState::Waiting, WireAgentState::Error]
+        );
+        assert_eq!(n.approve_key(Some("aider")), Some('1'));
+        assert_eq!(
+            n.approve_key(Some("claude-code")),
+            None,
+            "none hides the button"
+        );
+        assert_eq!(n.approve_key(None), Some('y'));
+
+        let defaults = NotificationsConfig::default();
+        assert_eq!(defaults.approve_key(Some("claude-code")), Some('1'));
+        assert_eq!(defaults.approve_key(Some("unknown")), None);
     }
 }

@@ -272,6 +272,12 @@ impl Pty {
         self.try_reap().is_some()
     }
 
+    /// Process group currently in the terminal's foreground (`tcgetpgrp`), if any.
+    pub fn foreground_pgid(&self) -> Option<i32> {
+        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        (pgid > 0).then_some(pgid)
+    }
+
     /// Best-effort current working directory of the foreground process group (or shell child)
     /// via Linux `/proc/<pid>/cwd`, used to inherit CWD on split/new-tab when OSC 7 is absent.
     pub fn current_cwd(&self) -> Option<String> {

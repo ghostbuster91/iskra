@@ -17,6 +17,7 @@ use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, is_modifier_key,
     to_wire_key_event, translate_mods,
 };
+use iskra_gui::notify::{DesktopNotifier, Notification, NotifierEvent, Urgency};
 use iskra_gui::palette::{
     ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
 };
@@ -29,9 +30,63 @@ use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg,
-    TabId, WireAgentState, WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WirePlacement, WireProgressState, WireScrollbar, WireUiPromptResult, default_socket_path,
+    TabId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
+    WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WirePlacement,
+    WireProgressState, WireScrollbar, WireUiPromptResult, default_socket_path,
 };
+
+/// Summary and body for an agent notification, e.g. "claude-code wants permission" /
+/// "Bash: rm -rf target" plus the session name.
+fn agent_notification_text(st: &WireAgentStatus, session: &str) -> (String, String) {
+    let who = st
+        .app
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .unwrap_or("Agent");
+    let summary = match (st.state, st.kind) {
+        (WireAgentState::Waiting, Some(WireBlockedKind::Permission)) => {
+            format!("{who} wants permission")
+        }
+        (WireAgentState::Waiting, Some(WireBlockedKind::Question)) => {
+            format!("{who} has a question")
+        }
+        (WireAgentState::Waiting, Some(WireBlockedKind::Auth)) => format!("{who} needs a login"),
+        (WireAgentState::Waiting, None) => format!("{who} needs you"),
+        (WireAgentState::Error, _) => format!("{who} failed"),
+        (WireAgentState::Done, _) => format!("{who} is done"),
+        (WireAgentState::Working | WireAgentState::Idle, _) => format!("{who} is working"),
+    };
+    let detail = match (st.title.as_deref(), st.message.as_str()) {
+        (Some(t), m) if !t.is_empty() && !m.is_empty() => format!("{t}: {m}"),
+        (Some(t), _) if !t.is_empty() => t.to_string(),
+        (_, m) => m.to_string(),
+    };
+    let body = if detail.is_empty() {
+        format!("session {session}")
+    } else {
+        format!("{detail}\nsession {session}")
+    };
+    (summary, body)
+}
+
+/// Key press for a single character, as the "Approve" button sends it.
+fn char_key_event(ch: char) -> WireKeyEvent {
+    let lower = ch.to_ascii_lowercase();
+    let key = match lower {
+        '0'..='9' => Key::Digit0 as i32 + (lower as i32 - '0' as i32),
+        'a'..='z' => Key::KeyA as i32 + (lower as i32 - 'a' as i32),
+        _ => Key::Unidentified as i32,
+    };
+    WireKeyEvent {
+        action: WireKeyAction::Press,
+        key,
+        mods: 0,
+        consumed_mods: 0,
+        composing: false,
+        utf8: Some(ch.to_string()),
+        unshifted_codepoint: lower as u32,
+    }
+}
 
 /// Wall-clock milliseconds, comparable with the server's `state_since_ms` on the same host.
 fn unix_now_ms() -> u64 {
@@ -41,6 +96,7 @@ fn unix_now_ms() -> u64 {
 }
 use iskra_vt::{Frame, Key, Rgb};
 
+use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
@@ -49,6 +105,7 @@ use smithay_client_toolkit::data_device_manager::data_source::{
 };
 use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::channel as loop_channel;
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -72,12 +129,26 @@ use smithay_client_toolkit::shell::xdg::window::{
 };
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_output,
-    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell,
-    delegate_xdg_window, registry_handlers,
+    delegate_activation, delegate_compositor, delegate_data_device, delegate_keyboard,
+    delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
+    delegate_xdg_shell, delegate_xdg_window, registry_handlers,
 };
 
 const FONT_ZOOM_STEP_PT: f32 = 1.0;
+
+/// A desktop notification shown for an agent, kept until clicked, closed, or stale.
+#[derive(Debug, Clone)]
+struct AgentNotice {
+    pane: PaneId,
+    session_name: String,
+    state: WireAgentState,
+    since_ms: u64,
+    approve_key: Option<char>,
+}
+
+/// Notifications only fire for state changes this recent, so the first status event after
+/// the GUI starts doesn't announce an agent that has been waiting for an hour.
+const AGENT_NOTIFY_MAX_AGE_MS: u64 = 10_000;
 
 struct Toast {
     title: String,
@@ -155,6 +226,21 @@ struct App {
     preview_captured_at: Option<Instant>,
     /// Last redraw driven only by "time in state" labels ageing.
     agent_clock_tick: Instant,
+    /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
+    notifier: DesktopNotifier,
+    /// `Some(actions supported)` once the notification service answered.
+    notifier_actions: Option<bool>,
+    activation: Option<ActivationState>,
+    /// Last effective `(state, state_since_ms)` per pane seen on the event stream.
+    agent_seen: HashMap<PaneId, (WireAgentState, u64)>,
+    /// Shown agent notifications by server id, and the one per pane.
+    agent_notices: HashMap<u32, AgentNotice>,
+    pane_notice: HashMap<PaneId, u32>,
+    /// Notifications sent but not yet assigned an id, by local tag.
+    pending_notices: HashMap<u64, AgentNotice>,
+    next_notice_tag: u64,
+    /// `ActivationToken` signals waiting for their `ActionInvoked`.
+    activation_tokens: HashMap<u32, String>,
 
     logical_width: u32,
     logical_height: u32,
@@ -365,17 +451,21 @@ impl App {
             self.show_toast("Agents", body, Duration::from_millis(1400));
             return;
         };
+        let (session, pane) = (target.session_name.clone(), target.pane);
+        self.focus_agent_pane(&session, pane);
+    }
+
+    /// Show `pane` (in `session`) in this window, switching session when needed.
+    fn focus_agent_pane(&mut self, session: &str, pane: PaneId) {
         self.selection = None;
         self.selecting = false;
         self.copy_mode = None;
         // Focus first so the session arrives already showing the target pane.
-        let _ = self
-            .client
-            .send(&ClientMsg::FocusPane { pane: target.pane });
-        if target.session_name != self.session_name {
+        let _ = self.client.send(&ClientMsg::FocusPane { pane });
+        if session != self.session_name {
             let (cols, rows, cw, ch) = self.grid_dimensions();
             let _ = self.client.send(&ClientMsg::SwitchSession {
-                session: target.session_name.clone(),
+                session: session.to_string(),
                 create_if_missing: false,
                 cols,
                 rows,
@@ -384,6 +474,170 @@ impl App {
             });
         }
         self.request_redraw();
+    }
+
+    fn handle_server_event(&mut self, ev: WireEvent) {
+        match ev.kind {
+            WireEventKind::ProgramStatusChanged {
+                pane, effective, ..
+            } => {
+                let session = ev.session_name.unwrap_or_default();
+                self.on_agent_status(pane, session, effective.map(|b| *b));
+            }
+            WireEventKind::PaneExited { pane, .. } => {
+                self.agent_seen.remove(&pane);
+                self.close_agent_notice(pane);
+            }
+            _ => {}
+        }
+    }
+
+    fn close_agent_notice(&mut self, pane: PaneId) {
+        if let Some(id) = self.pane_notice.remove(&pane) {
+            self.agent_notices.remove(&id);
+            self.activation_tokens.remove(&id);
+            self.notifier.close(id);
+        }
+        self.pending_notices.retain(|_, n| n.pane != pane);
+    }
+
+    /// Track each pane's effective agent state; on entering a notifying state while the window
+    /// is unfocused, show a desktop notification. Any state change retires the previous one.
+    fn on_agent_status(
+        &mut self,
+        pane: PaneId,
+        session_name: String,
+        effective: Option<WireAgentStatus>,
+    ) {
+        let now = effective
+            .as_ref()
+            .filter(|st| st.state != WireAgentState::Idle)
+            .map(|st| (st.state, st.state_since_ms));
+        let prev = match now {
+            Some(v) => self.agent_seen.insert(pane, v),
+            None => self.agent_seen.remove(&pane),
+        };
+        if prev == now {
+            return;
+        }
+        self.close_agent_notice(pane);
+        let (Some(st), Some((state, since_ms))) = (effective, now) else {
+            return;
+        };
+        let cfg = &self.config.notifications;
+        if self.focused
+            || !cfg.agents
+            || !cfg.agent_states.contains(&state)
+            || unix_now_ms().saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS
+        {
+            return;
+        }
+        let approve_key = (state == WireAgentState::Waiting
+            && st.kind == Some(WireBlockedKind::Permission))
+        .then(|| cfg.approve_key(st.app.as_deref()))
+        .flatten();
+        let (summary, body) = agent_notification_text(&st, &session_name);
+        let mut actions = vec![
+            ("default".to_string(), "Show".to_string()),
+            ("focus".to_string(), "Show".to_string()),
+        ];
+        if approve_key.is_some() {
+            actions.push(("approve".to_string(), "Approve".to_string()));
+        }
+        let tag = self.next_notice_tag;
+        self.next_notice_tag += 1;
+        self.pending_notices.insert(
+            tag,
+            AgentNotice {
+                pane,
+                session_name,
+                state,
+                since_ms,
+                approve_key,
+            },
+        );
+        self.notifier.show(Notification {
+            summary,
+            body,
+            actions,
+            urgency: if state == WireAgentState::Waiting {
+                Urgency::Critical
+            } else {
+                Urgency::Normal
+            },
+            tag: Some(tag),
+        });
+    }
+
+    fn handle_notifier_event(&mut self, ev: NotifierEvent) {
+        match ev {
+            NotifierEvent::Ready { actions } => self.notifier_actions = Some(actions),
+            NotifierEvent::Shown { tag, id } => {
+                let Some(notice) = self.pending_notices.remove(&tag) else {
+                    // Retired before the daemon answered.
+                    self.notifier.close(id);
+                    return;
+                };
+                if self.agent_seen.get(&notice.pane) != Some(&(notice.state, notice.since_ms)) {
+                    self.notifier.close(id);
+                    return;
+                }
+                if let Some(old) = self.pane_notice.insert(notice.pane, id) {
+                    self.agent_notices.remove(&old);
+                    self.notifier.close(old);
+                }
+                self.agent_notices.insert(id, notice);
+            }
+            NotifierEvent::ActivationToken { id, token } => {
+                if self.agent_notices.contains_key(&id) {
+                    self.activation_tokens.insert(id, token);
+                }
+            }
+            NotifierEvent::Action { id, key } => {
+                let token = self.activation_tokens.remove(&id);
+                let Some(notice) = self.agent_notices.remove(&id) else {
+                    return;
+                };
+                self.pane_notice.remove(&notice.pane);
+                if key == "approve" {
+                    if let Some(ch) = notice.approve_key {
+                        let _ = self.client.send(&ClientMsg::ReplyToWaiting {
+                            pane: notice.pane,
+                            event: char_key_event(ch),
+                        });
+                    }
+                } else {
+                    self.focus_agent_pane(&notice.session_name, notice.pane);
+                    self.raise_window(token);
+                }
+            }
+            NotifierEvent::Closed { id } => {
+                self.activation_tokens.remove(&id);
+                if let Some(notice) = self.agent_notices.remove(&id) {
+                    self.pane_notice.remove(&notice.pane);
+                }
+            }
+        }
+    }
+
+    /// Ask the compositor to focus our window: with the notification daemon's token when it
+    /// sent one (GNOME, KDE), otherwise with a token we request ourselves, which compositors
+    /// treat as "focus" or "demands attention" depending on policy.
+    fn raise_window(&mut self, token: Option<String>) {
+        let Some(activation) = self.activation.as_ref() else {
+            return;
+        };
+        match token {
+            Some(token) => activation.activate::<App>(self.window.wl_surface(), token),
+            None => activation.request_token(
+                &self.qh,
+                RequestData {
+                    app_id: Some("iskra".to_string()),
+                    seat_and_serial: None,
+                    surface: Some(self.window.wl_surface().clone()),
+                },
+            ),
+        }
     }
 
     /// Keep the waiting-agent preview in step with the sidebar selection; `force` recaptures
@@ -791,7 +1045,6 @@ impl App {
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }
             | ServerMsg::WaitResult { .. }
-            | ServerMsg::Event(_)
             | ServerMsg::UiPromptResponse { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
                 if let Some(prev) = self.modal.take()
@@ -834,6 +1087,27 @@ impl App {
                 self.sidebar.set_overview(overview, &self.session_name);
                 self.refresh_reply_preview(true);
                 self.request_redraw();
+            }
+            ServerMsg::Event(ev) => self.handle_server_event(*ev),
+            ServerMsg::EditorOpenResult {
+                editor_pane,
+                location,
+            } => {
+                let preview: String = location.chars().take(48).collect();
+                match editor_pane {
+                    Some(editor) => {
+                        let _ = self.client.send(&ClientMsg::FocusPane { pane: editor });
+                        self.show_toast("Opened in Neovim", preview, Duration::from_millis(1400));
+                    }
+                    None => {
+                        self.finish_yank(location, true);
+                        self.show_toast(
+                            "No Neovim in this session",
+                            format!("copied {preview}"),
+                            Duration::from_millis(1800),
+                        );
+                    }
+                }
             }
             ServerMsg::AttentionQueue(items) => {
                 if std::mem::take(&mut self.attention_jump_pending) {
@@ -908,7 +1182,17 @@ impl App {
             ServerMsg::DesktopNotification { pane, title, body } => {
                 self.mark_background_pane_attention(pane);
                 if !self.focused {
-                    spawn_desktop_notification(&title, &body);
+                    self.notifier.show(Notification {
+                        summary: if title.is_empty() {
+                            "iskra".to_string()
+                        } else {
+                            title.clone()
+                        },
+                        body: body.clone(),
+                        actions: Vec::new(),
+                        urgency: Urgency::Normal,
+                        tag: None,
+                    });
                 }
                 self.toast = Some(Toast {
                     title,
@@ -1257,6 +1541,13 @@ impl App {
                     spawn_open_url(&text);
                     let preview: String = text.chars().take(48).collect();
                     self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                } else if text.contains('/') {
+                    // File and Nix store paths: hand to the session's Neovim; the reply either
+                    // focuses it or falls back to yanking (`EditorOpenResult`).
+                    let _ = self.client.send(&ClientMsg::OpenInEditor {
+                        pane,
+                        location: text,
+                    });
                 } else {
                     self.finish_yank(text, true);
                 }
@@ -3039,6 +3330,17 @@ delegate_data_device!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
+delegate_activation!(App);
+
+impl ActivationHandler for App {
+    type RequestData = RequestData;
+
+    fn new_token(&mut self, token: String, _data: &Self::RequestData) {
+        if let Some(activation) = self.activation.as_ref() {
+            activation.activate::<App>(self.window.wl_surface(), token);
+        }
+    }
+}
 
 fn set_fd_nonblocking(fd: std::os::fd::RawFd) {
     unsafe {
@@ -3118,20 +3420,6 @@ fn spawn_open_url(uri: &str) {
         .spawn();
 }
 
-fn spawn_desktop_notification(title: &str, body: &str) {
-    let summary = if title.is_empty() { "iskra" } else { title };
-    let mut cmd = std::process::Command::new("notify-send");
-    cmd.arg("-a").arg("iskra").arg(summary);
-    if !body.is_empty() {
-        cmd.arg(body);
-    }
-    let _ = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-}
-
 fn parse_args() -> (String, PathBuf, PathBuf, bool) {
     let mut args = std::env::args().skip(1);
     let mut session = "main".to_string();
@@ -3199,6 +3487,15 @@ fn main() -> std::process::ExitCode {
     let data_device_manager =
         DataDeviceManagerState::bind(&globals, &qh).expect("wl_data_device_manager unavailable");
 
+    let activation = ActivationState::bind(&globals, &qh).ok();
+    let (notify_tx, notify_rx) = loop_channel::channel::<NotifierEvent>();
+    let notifier = DesktopNotifier::spawn(notify_tx);
+    let _ = loop_handle.insert_source(notify_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(ev) = event {
+            app.handle_notifier_event(ev);
+        }
+    });
+
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(format!("iskra [{session_name}]"));
@@ -3240,6 +3537,12 @@ fn main() -> std::process::ExitCode {
             cell_height_px: m.height.round() as u32,
         })
         .expect("send Attach");
+    // Agent status changes across every session drive desktop notifications.
+    let _ = client.send(&ClientMsg::SubscribeEvents {
+        enabled: true,
+        session: None,
+        filters: vec!["status.changed".to_string(), "pane.exited".to_string()],
+    });
     if explicit_config {
         let _ = client.send(&ClientMsg::SetTheme {
             theme: config.wire_theme(),
@@ -3404,6 +3707,15 @@ fn main() -> std::process::ExitCode {
         attention_jump_pending: false,
         preview_captured_at: None,
         agent_clock_tick: Instant::now(),
+        notifier,
+        notifier_actions: None,
+        activation,
+        agent_seen: HashMap::new(),
+        agent_notices: HashMap::new(),
+        pane_notice: HashMap::new(),
+        pending_notices: HashMap::new(),
+        next_notice_tag: 1,
+        activation_tokens: HashMap::new(),
         modal_rows: Vec::new(),
         modal_bounds: ModalBounds::default(),
         sidebar,

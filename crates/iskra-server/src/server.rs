@@ -2054,6 +2054,16 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
+            ClientMsg::OpenInEditor { pane, location } => {
+                let editor_pane = self.open_in_editor(pane, &location);
+                self.send_to_client(
+                    client_id,
+                    &ServerMsg::EditorOpenResult {
+                        editor_pane,
+                        location,
+                    },
+                );
+            }
             ClientMsg::QueryAttention => {
                 let queue = self.build_attention_queue();
                 self.send_to_client(client_id, &ServerMsg::AttentionQueue(queue));
@@ -3196,6 +3206,55 @@ impl ServerState {
             }
         }
         best
+    }
+
+    /// Send `location` to the first Neovim found in `pane`'s tab, then the rest of its session.
+    fn open_in_editor(&self, pane: PaneId, location: &str) -> Option<PaneId> {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
+        let sid = self.panes.get(&pane)?.session_id;
+        let session = self.sessions.get(&sid)?;
+        let (path, line, col) = crate::nvim::split_location(location);
+        let abs = if let Some(rest) = path.strip_prefix("~/") {
+            std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(rest))?
+        } else if std::path::Path::new(path).is_absolute() {
+            std::path::PathBuf::from(path)
+        } else {
+            std::path::Path::new(&self.pane_cwd(pane)?).join(path)
+        };
+        let abs = abs.to_string_lossy();
+        let (own_tab, other_tabs): (Vec<&Tab>, Vec<&Tab>) =
+            session.tabs.iter().partition(|t| t.tree.contains(pane));
+        let candidates = own_tab
+            .into_iter()
+            .chain(other_tabs)
+            .flat_map(|t| t.tree.panes());
+        for cand in candidates {
+            let Some(p) = self.panes.get(&cand) else {
+                continue;
+            };
+            // `nvim`, or a wrapper such as `.nvim-wrapped`; the socket probe weeds out the rest.
+            if !p
+                .pty
+                .foreground_process()
+                .is_some_and(|c| c.contains("nvim"))
+            {
+                continue;
+            }
+            let Some(pgid) = p.pty.foreground_pgid() else {
+                continue;
+            };
+            for socket in crate::nvim::find_sockets(pgid, &runtime_dir) {
+                match crate::nvim::open_file(&socket, &abs, line, col) {
+                    Ok(()) => return Some(cand),
+                    Err(e) => {
+                        if self.debug_osc {
+                            eprintln!("[iskra:nvim] {}: {e}", socket.display());
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Panes whose agent needs the user, most urgent first: `waiting`, `error`, `done`,

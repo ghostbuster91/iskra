@@ -7,6 +7,7 @@ pub mod copymode;
 pub mod flash;
 pub mod images;
 pub mod keys;
+pub mod notify;
 pub mod palette;
 pub mod renderer;
 pub mod selection;

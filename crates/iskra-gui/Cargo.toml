@@ -16,6 +16,7 @@ raw-window-handle = "0.6"
 smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wgpu = "25"
+zbus = "5.19"
 
 [lints]
 workspace = true
