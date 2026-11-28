@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -252,6 +252,9 @@ pub struct SessionOverview {
     pub cols: u16,
     pub rows: u16,
     pub attached_clients: u32,
+    /// Created with `NewSession { hidden: true }` (test harness): left out of the GUI sidebar,
+    /// attention queue, session switcher and notifications.
+    pub hidden: bool,
     pub tabs: Vec<TabOverview>,
     pub floating: Option<PaneOverview>,
 }
@@ -400,6 +403,8 @@ pub struct WireEvent {
     pub session: Option<SessionId>,
     /// Associated session name (`None` for server-wide events).
     pub session_name: Option<String>,
+    /// The associated session is hidden (see `SessionOverview::hidden`).
+    pub session_hidden: bool,
     pub kind: WireEventKind,
 }
 
@@ -1008,6 +1013,20 @@ pub enum ClientMsg {
     },
     GetLayout {
         session: Option<String>,
+    },
+    /// Create a client-less session running `command` (default shell when empty). Replies
+    /// `PaneCreated`, or `Error` when a session with that name exists.
+    ///
+    /// - `pinned: true`: `cols`×`rows` is fixed; attaching or resizing GUIs don't change it.
+    /// - `hidden: true`: see `SessionOverview::hidden`.
+    NewSession {
+        name: String,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        command: Vec<String>,
+        pinned: bool,
+        hidden: bool,
     },
     NewTab {
         session: Option<String>,

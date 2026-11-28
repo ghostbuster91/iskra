@@ -615,6 +615,7 @@ mod tests {
                 cols: 120,
                 rows: 40,
                 attached_clients: 1,
+                hidden: false,
                 tabs: vec![
                     TabOverview {
                         id: TabId(1),
@@ -677,6 +678,7 @@ mod tests {
                 cols: 120,
                 rows: 40,
                 attached_clients: 0,
+                hidden: false,
                 tabs: vec![TabOverview {
                     id: TabId(3),
                     index: 1,

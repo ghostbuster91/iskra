@@ -120,6 +120,36 @@ Supported event categories: `session` (`session.created`, `session.closed`), `cl
 
 ---
 
+## 3.6. Headless TUI Harness (`new-session`, `send-keys`, `wait --screen-contains`)
+
+An expect-style loop for testing TUIs, using the same VT parser the GUI shows. No GUI or tmux is needed:
+
+```bash
+iskra new-session t --size 100x30 --hidden -- htop    # prints session=… tab=… pane=…  (--json too)
+trap 'iskra kill-session t' EXIT
+iskra wait t:1 --screen-contains "F10Quit" --timeout 5
+iskra send-keys t:1 F6
+iskra wait t:1 --screen-contains "Sort by" --stable 200 --timeout 5
+iskra capture t:1                                     # assert on the visible screen
+```
+
+- **`new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]`** creates a
+  session with no client attached. With `--size` the size is pinned: a GUI attaching to watch doesn't
+  resize it. Without a command it runs your shell. The session ends when its last pane exits, so
+  capture before the program quits.
+- **`--hidden`** keeps the session out of the GUI sidebar, session switcher, `iskra attention`, `Ctrl+b a`
+  and desktop notifications, so test runs never page you. `iskra status` and target resolution still
+  see it (`"hidden": true` in `--json`).
+- **`wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]`** polls the visible screen every
+  50 ms until it contains `TEXT` (plain substring) and, with `--stable`, hasn't changed for `MS`.
+  `--stable` alone waits for the screen to go quiet. Exit codes: `0` matched, `124` timeout, `7` pane gone.
+- **`send-keys`** accepts tmux-style names (`Enter`, `Esc`, `Tab`, `C-c`, `M-x`, arrows, `Home`/`End`,
+  `PageUp`/`PageDown`, `Insert`/`Delete`, `F1`–`F12`); anything else is sent as text. Keys use legacy
+  xterm encodings.
+- Target the session's first tab as `t:1`, or use the pane id printed by `new-session` (`%7`).
+
+---
+
 ## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
 
 `iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.

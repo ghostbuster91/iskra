@@ -1,6 +1,7 @@
 //! `iskra` CLI for inspecting and controlling `iskra-server` sessions, tabs, splits, popups,
 //! agent statuses, declarative layouts, and git worktrees (`iskra wt`).
 
+mod harness;
 mod json;
 mod wt;
 
@@ -183,6 +184,19 @@ pub(crate) fn encode_named_key(token: &str) -> Vec<u8> {
         "DC" | "Delete" => b"\x1b[3~".to_vec(),
         "PPage" | "PageUp" => b"\x1b[5~".to_vec(),
         "NPage" | "PageDown" => b"\x1b[6~".to_vec(),
+        "IC" | "Insert" => b"\x1b[2~".to_vec(),
+        "F1" => b"\x1bOP".to_vec(),
+        "F2" => b"\x1bOQ".to_vec(),
+        "F3" => b"\x1bOR".to_vec(),
+        "F4" => b"\x1bOS".to_vec(),
+        "F5" => b"\x1b[15~".to_vec(),
+        "F6" => b"\x1b[17~".to_vec(),
+        "F7" => b"\x1b[18~".to_vec(),
+        "F8" => b"\x1b[19~".to_vec(),
+        "F9" => b"\x1b[20~".to_vec(),
+        "F10" => b"\x1b[21~".to_vec(),
+        "F11" => b"\x1b[23~".to_vec(),
+        "F12" => b"\x1b[24~".to_vec(),
         other => {
             if let Some(rest) = other
                 .strip_prefix("C-")
@@ -364,10 +378,12 @@ fn usage() {
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra attention [--json]                 List agents needing you: waiting, then error, then done (longest first)\n  \
            iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
+           iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
            iskra input [--title T] [--placeholder P] [--value V] [--confirm C] [--password] [--session S] [--timeout SEC] [--json]  Prompt for text in GUI\n  \
            iskra pick [--title T] [--placeholder P] [--query Q] [--multi] [--allow-custom] [-d DELIM] [--session S] [--timeout SEC] [--json] [ITEM...]  Fuzzy picker in GUI\n  \
            iskra ui <input|pick> ...                Alias for `iskra input` / `iskra pick`\n  \
+           iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]  Create a client-less session (pinned size with --size)\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename active tab\n  \
@@ -1236,9 +1252,27 @@ fn main() {
             ];
             let mut any = false;
             let mut timeout_secs: Option<u64> = None;
+            let mut screen_contains: Option<String> = None;
+            let mut stable_ms: Option<u64> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--screen-contains" => {
+                        i += 1;
+                        screen_contains = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --screen-contains")),
+                        );
+                    }
+                    "--stable" => {
+                        i += 1;
+                        stable_ms = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or_else(|| fail("invalid integer (ms) for --stable")),
+                        );
+                    }
                     "--status" | "-s" => {
                         i += 1;
                         let spec = args
@@ -1272,8 +1306,20 @@ fn main() {
             }
             if targets_raw.is_empty() {
                 fail(
-                    "usage: iskra wait <target...> [--status done|waiting|working|error] [--any] [--timeout SEC]",
+                    "usage: iskra wait <target...> [--status done|waiting|working|error] [--any] [--timeout SEC]\n       iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]",
                 );
+            }
+            if screen_contains.is_some() || stable_ms.is_some() {
+                let overview = get_overview_or_fail(&socket);
+                let pane = resolve_target_panes(&overview, &targets_raw[0])
+                    .unwrap_or_else(|(code, msg)| fail_code(code, msg))[0];
+                harness::wait_screen(
+                    &socket,
+                    pane,
+                    harness::ScreenWait::new(screen_contains, stable_ms.map(Duration::from_millis)),
+                    timeout_secs.map(Duration::from_secs),
+                );
+                return;
             }
             let overview = get_overview_or_fail(&socket);
             let mut targets = Vec::new();
@@ -2057,6 +2103,7 @@ fn main() {
                 }
             }
         }
+        Some("new-session") => harness::run_new_session(&socket, &args[1..]),
         Some("send-keys") => {
             let target = args
                 .get(1)

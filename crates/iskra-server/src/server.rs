@@ -138,6 +138,15 @@ struct FloatingPane {
     height_pct: u8,
 }
 
+/// Optional parameters for a session created by `ClientMsg::NewSession`.
+#[derive(Default)]
+struct SessionSpawn {
+    cwd: Option<String>,
+    command: Option<Vec<String>>,
+    pinned: bool,
+    hidden: bool,
+}
+
 struct Session {
     id: SessionId,
     name: String,
@@ -149,6 +158,10 @@ struct Session {
     cell_width_px: u32,
     cell_height_px: u32,
     window_focused: bool,
+    /// `NewSession { pinned: true }`: attaching/resizing clients don't change `total_cols/rows`.
+    size_pinned: bool,
+    /// `NewSession { hidden: true }`: GUIs leave it out of sidebar, attention and notifications.
+    hidden: bool,
 }
 
 impl Session {
@@ -580,7 +593,7 @@ impl ServerState {
     ///
     /// Zero-overhead fast path when no client is subscribed (`event_subscriber_count == 0`):
     /// `build` is never invoked and no timestamp/allocations occur.
-    fn emit_event_raw<F>(&mut self, session: Option<(SessionId, String)>, build: F)
+    fn emit_event_raw<F>(&mut self, session: Option<(SessionId, String, bool)>, build: F)
     where
         F: FnOnce() -> WireEventKind,
     {
@@ -590,15 +603,16 @@ impl ServerState {
         let kind = build();
         let seq = self.next_event_seq;
         self.next_event_seq = self.next_event_seq.wrapping_add(1).max(1);
-        let (sid, sname) = match session {
-            Some((id, name)) => (Some(id), Some(name)),
-            None => (None, None),
+        let (sid, sname, hidden) = match session {
+            Some((id, name, hidden)) => (Some(id), Some(name), hidden),
+            None => (None, None, false),
         };
         let ev = WireEvent {
             seq,
             timestamp_ms: Self::unix_now_ms(),
             session: sid,
             session_name: sname,
+            session_hidden: hidden,
             kind,
         };
         let targets: Vec<ClientId> = self
@@ -635,10 +649,14 @@ impl ServerState {
         if self.event_subscriber_count == 0 {
             return;
         }
-        let Some(name) = self.sessions.get(&session_id).map(|s| s.name.clone()) else {
+        let Some((name, hidden)) = self
+            .sessions
+            .get(&session_id)
+            .map(|s| (s.name.clone(), s.hidden))
+        else {
             return;
         };
-        self.emit_event_raw(Some((session_id, name)), build);
+        self.emit_event_raw(Some((session_id, name, hidden)), build);
     }
 
     fn emit_pane_focused(&mut self, session_id: SessionId, prev: Option<PaneId>, next: PaneId) {
@@ -1230,6 +1248,56 @@ impl ServerState {
                             message: "no matching session".to_string(),
                         },
                     );
+                }
+            }
+            ClientMsg::NewSession {
+                name,
+                cols,
+                rows,
+                cwd,
+                command,
+                pinned,
+                hidden,
+            } => {
+                if name.is_empty() || self.sessions.values().any(|s| s.name == name) {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("session `{name}` already exists"),
+                        },
+                    );
+                    return true;
+                }
+                let spawn = SessionSpawn {
+                    cwd,
+                    command: (!command.is_empty()).then_some(command),
+                    pinned,
+                    hidden,
+                };
+                // Client-less sessions have no cell metrics; 8×16 px keeps pixel-size
+                // reports (`CSI 14 t`, kitty graphics) plausible.
+                match self.create_session_with(name, cols.max(1), rows.max(1), 8, 16, spawn) {
+                    Ok(sid) => {
+                        let s = &self.sessions[&sid];
+                        let (tab, pane) = (s.active_tab().id, s.focused_pane());
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::PaneCreated {
+                                session: sid,
+                                tab,
+                                pane,
+                            },
+                        );
+                        self.broadcast_overview_if_needed();
+                    }
+                    Err(e) => {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!("failed to spawn session: {e}"),
+                            },
+                        );
+                    }
                 }
             }
             ClientMsg::NewTab {
@@ -2426,6 +2494,25 @@ impl ServerState {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> io::Result<SessionId> {
+        self.create_session_with(
+            name,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            SessionSpawn::default(),
+        )
+    }
+
+    fn create_session_with(
+        &mut self,
+        name: String,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        spawn: SessionSpawn,
+    ) -> io::Result<SessionId> {
         let session_id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let tab_id = TabId(self.next_tab_id);
@@ -2439,8 +2526,8 @@ impl ServerState {
             rows,
             cell_width_px,
             cell_height_px,
-            None,
-            None,
+            spawn.cwd.as_deref(),
+            spawn.command.as_deref(),
         )?;
 
         let initial_name = self
@@ -2477,6 +2564,8 @@ impl ServerState {
                 cell_width_px,
                 cell_height_px,
                 window_focused: true,
+                size_pinned: spawn.pinned,
+                hidden: spawn.hidden,
             },
         );
         self.emit_session_event(session_id, || WireEventKind::SessionCreated);
@@ -2755,6 +2844,9 @@ impl ServerState {
         cell_height_px: u32,
     ) {
         if let Some(s) = self.sessions.get_mut(&session_id) {
+            if s.size_pinned {
+                return;
+            }
             s.total_cols = cols.max(1);
             s.total_rows = rows.max(1);
             s.cell_width_px = cell_width_px.max(1);
@@ -3261,7 +3353,7 @@ impl ServerState {
     /// and within each state the one that has been in it longest.
     fn build_attention_queue(&self) -> Vec<AttentionItem> {
         let mut items: Vec<AttentionItem> = Vec::new();
-        for s in self.sessions.values() {
+        for s in self.sessions.values().filter(|s| !s.hidden) {
             for t in &s.tabs {
                 let floating = s.floating.as_ref().map(|f| f.pane_id);
                 let panes = t.tree.panes().into_iter().chain(
@@ -3371,6 +3463,7 @@ impl ServerState {
                     cols: s.total_cols,
                     rows: s.total_rows,
                     attached_clients: attached,
+                    hidden: s.hidden,
                     tabs,
                     floating,
                 }
@@ -3797,6 +3890,7 @@ impl ServerState {
             return;
         };
         let session_name = session.name;
+        let session_hidden = session.hidden;
         let mut remaining_panes: Vec<(Option<TabId>, PaneId, bool)> = session
             .tabs
             .iter()
@@ -3819,24 +3913,26 @@ impl ServerState {
             } else {
                 None
             };
-            self.emit_event_raw(Some((session_id, session_name.clone())), || {
-                WireEventKind::PaneExited {
+            self.emit_event_raw(
+                Some((session_id, session_name.clone(), session_hidden)),
+                || WireEventKind::PaneExited {
                     tab: tab_id,
                     pane: pid,
                     floating,
                     exit_code: exit_status.and_then(|e| e.exit_code),
                     signal: exit_status.and_then(|e| e.signal),
-                }
-            });
+                },
+            );
         }
         for tab in session.tabs {
-            self.emit_event_raw(Some((session_id, session_name.clone())), || {
-                WireEventKind::TabClosed {
+            self.emit_event_raw(
+                Some((session_id, session_name.clone(), session_hidden)),
+                || WireEventKind::TabClosed {
                     tab: tab.id,
                     slot: tab.slot,
                     name: tab.name,
-                }
-            });
+                },
+            );
         }
 
         let targets: Vec<ClientId> = self
@@ -3855,7 +3951,7 @@ impl ServerState {
                 },
             );
         }
-        self.emit_event_raw(Some((session_id, session_name)), || {
+        self.emit_event_raw(Some((session_id, session_name, session_hidden)), || {
             WireEventKind::SessionClosed
         });
         self.broadcast_overview_if_needed();
@@ -4275,6 +4371,99 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn new_session_pins_size_and_hides_from_attention() {
+        let sock = temp_sock("new-session");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut ctl = connect_ready(&sock);
+        let new_session = |name: &str| ClientMsg::NewSession {
+            name: name.to_string(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo size=$(stty size); printf '\\033]7501;state=done\\033\\\\'; exec sleep 30"
+                    .to_string(),
+            ],
+            pinned: true,
+            hidden: true,
+        };
+        write_frame_blocking(&mut ctl, &new_session("harness")).unwrap();
+        let pane = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // The PTY was spawned at the requested size.
+        wait_capture_contains(&sock, pane, "size=30 100");
+
+        // Same name again is refused.
+        write_frame_blocking(&mut ctl, &new_session("harness")).unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::Error { message }) => assert!(message.contains("already exists")),
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // A GUI attaching with a different size doesn't resize a pinned session.
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("harness".to_string()),
+                cols: 200,
+                rows: 50,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { pane: p, .. }) => assert_eq!(p, pane),
+            other => panic!("expected Attached, got {other:?}"),
+        }
+
+        // Overview marks it hidden at 100x30 once the program reports `done`...
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).unwrap();
+            let Some(ServerMsg::OverviewUpdate(ov)) =
+                read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+            else {
+                panic!("expected OverviewUpdate");
+            };
+            let s = ov.iter().find(|s| s.name == "harness").unwrap();
+            assert!(s.hidden);
+            assert_eq!((s.cols, s.rows), (100, 30));
+            if s.tabs[0]
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.state == iskra_proto::WireAgentState::Done)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "status never reached done");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // ...but the attention queue leaves it out.
+        write_frame_blocking(&mut ctl, &ClientMsg::QueryAttention).unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::AttentionQueue(items)) => {
+                assert!(items.iter().all(|it| it.pane != pane), "{items:?}");
+            }
+            other => panic!("expected AttentionQueue, got {other:?}"),
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 
     #[test]

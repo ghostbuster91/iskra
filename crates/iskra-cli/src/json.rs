@@ -188,7 +188,7 @@ pub fn overview(sessions: &[SessionOverview]) -> String {
                 .map(pane_overview)
                 .unwrap_or_else(|| "null".to_string());
             format!(
-                "{{\"id\":{},\"name\":{},\"active_tab\":{},\"focused_pane\":{},\"cols\":{},\"rows\":{},\"attached_clients\":{},\"tabs\":[{}],\"floating\":{}}}",
+                "{{\"id\":{},\"name\":{},\"active_tab\":{},\"focused_pane\":{},\"cols\":{},\"rows\":{},\"attached_clients\":{},\"hidden\":{},\"tabs\":[{}],\"floating\":{}}}",
                 s.id.0,
                 escape_str(&s.name),
                 s.active_tab.0,
@@ -196,6 +196,7 @@ pub fn overview(sessions: &[SessionOverview]) -> String {
                 s.cols,
                 s.rows,
                 s.attached_clients,
+                s.hidden,
                 tabs.join(","),
                 fl,
             )
@@ -233,7 +234,11 @@ pub fn event(ev: &WireEvent) -> String {
         escape_str(ev.kind.event_name()),
         opt_u64(ev.session.map(|s| s.0)),
         opt_str(ev.session_name.as_deref()),
-    );
+    ) + if ev.session_hidden {
+        ",\"session_hidden\":true"
+    } else {
+        ""
+    };
     let extra = match &ev.kind {
         WireEventKind::SessionCreated
         | WireEventKind::SessionClosed
@@ -441,6 +446,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             session: Some(SessionId(1)),
             session_name: Some("main".to_string()),
+            session_hidden: false,
             kind: WireEventKind::PaneExited {
                 tab: Some(TabId(2)),
                 pane: PaneId(5),
@@ -459,6 +465,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_123,
             session: Some(SessionId(1)),
             session_name: Some("main".to_string()),
+            session_hidden: false,
             kind: WireEventKind::PaneCommandFinished {
                 tab: Some(TabId(2)),
                 pane: PaneId(5),

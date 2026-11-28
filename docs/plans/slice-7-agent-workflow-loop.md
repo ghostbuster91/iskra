@@ -469,6 +469,9 @@ hooks still report status and approvals.
 
 ### 7G.2 Headless TUI test harness
 
+**Status: done** (`PROTOCOL_VERSION = 19`, usage in [workflows.md](../workflows.md) §3.6). `capture --ansi`
+is still open (question 8).
+
 **Why.** An expect-style loop with the same VT parser the user sees (kitty keyboard protocol, graphics),
 without tmux. Users: agents developing TUIs, and iskra's own end-to-end tests (`contrib/` scripts, CLI
 flows, and a scripted fake agent for 7B/7C). It doesn't cover the GUI.

@@ -478,6 +478,8 @@ impl App {
 
     fn handle_server_event(&mut self, ev: WireEvent) {
         match ev.kind {
+            // Hidden (test-harness) sessions never notify.
+            WireEventKind::ProgramStatusChanged { .. } if ev.session_hidden => {}
             WireEventKind::ProgramStatusChanged {
                 pane, effective, ..
             } => {
@@ -1083,7 +1085,10 @@ impl App {
                     self.request_redraw();
                 }
             }
-            ServerMsg::OverviewUpdate(overview) => {
+            ServerMsg::OverviewUpdate(mut overview) => {
+                // Hidden (test-harness) sessions stay out of the sidebar and session switcher,
+                // unless this window is attached to one to watch it.
+                overview.retain(|s| !s.hidden || s.name == self.session_name);
                 self.sidebar.set_overview(overview, &self.session_name);
                 self.refresh_reply_preview(true);
                 self.request_redraw();
