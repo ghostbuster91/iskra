@@ -1102,7 +1102,7 @@ impl App {
                     None => {
                         self.finish_yank(location, true);
                         self.show_toast(
-                            "No Neovim in this session",
+                            "No Neovim in this tab",
                             format!("copied {preview}"),
                             Duration::from_millis(1800),
                         );
@@ -1542,7 +1542,7 @@ impl App {
                     let preview: String = text.chars().take(48).collect();
                     self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                 } else if text.contains('/') {
-                    // File and Nix store paths: hand to the session's Neovim; the reply either
+                    // File and Nix store paths: hand to this tab's Neovim; the reply either
                     // focuses it or falls back to yanking (`EditorOpenResult`).
                     let _ = self.client.send(&ClientMsg::OpenInEditor {
                         pane,

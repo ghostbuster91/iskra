@@ -3208,7 +3208,7 @@ impl ServerState {
         best
     }
 
-    /// Send `location` to the first Neovim found in `pane`'s tab, then the rest of its session.
+    /// Send `location` to the first Neovim found in `pane`'s tab.
     fn open_in_editor(&self, pane: PaneId, location: &str) -> Option<PaneId> {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
         let sid = self.panes.get(&pane)?.session_id;
@@ -3222,13 +3222,13 @@ impl ServerState {
             std::path::Path::new(&self.pane_cwd(pane)?).join(path)
         };
         let abs = abs.to_string_lossy();
-        let (own_tab, other_tabs): (Vec<&Tab>, Vec<&Tab>) =
-            session.tabs.iter().partition(|t| t.tree.contains(pane));
-        let candidates = own_tab
-            .into_iter()
-            .chain(other_tabs)
-            .flat_map(|t| t.tree.panes());
-        for cand in candidates {
+        // Only the source pane's own tab; a floating popup counts as part of the active tab.
+        let tab = session
+            .tabs
+            .iter()
+            .find(|t| t.tree.contains(pane))
+            .unwrap_or_else(|| session.active_tab());
+        for cand in tab.tree.panes() {
             let Some(p) = self.panes.get(&cand) else {
                 continue;
             };

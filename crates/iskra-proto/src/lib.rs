@@ -1131,7 +1131,7 @@ pub enum ClientMsg {
     /// (`waiting`, then `error`, then `done`; oldest `state_since_ms` first within each).
     QueryAttention,
     /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd) in a Neovim already
-    /// running in `pane`'s tab, else elsewhere in its session. Replies `EditorOpenResult`.
+    /// running in `pane`'s tab (only that tab). Replies `EditorOpenResult`.
     OpenInEditor {
         pane: PaneId,
         location: String,
