@@ -41,12 +41,28 @@ type ClientId = u64;
 /// floods (~250 fps cap, above 60–240 Hz displays). Idle panes and interactive input (`KeyInput`,
 /// `MouseInput`, `Paste`, `SendText`) bypass this floor completely so key-to-frame stays at 0 ms.
 const BURST_FRAME_MIN_INTERVAL: Duration = Duration::from_millis(4);
+/// Quiet period after unprompted PTY output before its frame is built (foot's
+/// `delayed-render-lower`): lets an app finish a screen update split across several writes so a
+/// half-drawn frame (e.g. erased but not yet rewritten) is never shown. Capped at one frame
+/// interval since the first unsent output, so floods keep their frame rate.
+const OUTPUT_SETTLE: Duration = Duration::from_micros(500);
 /// Bytes per PTY `read(2)`; each chunk is parsed immediately while cache-hot.
 const PTY_READ_CHUNK: usize = 64 * 1024;
 /// Max bytes read and parsed per readable wakeup before yielding to the event loop.
 const PTY_READ_BUDGET: usize = 256 * 1024;
 /// Slowest pacing a display report may select (keeps sub-30 Hz reports from feeling laggy).
 const BURST_FRAME_MAX_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Whether unprompted output is still inside its [`OUTPUT_SETTLE`] quiet period: more output
+/// arrived less than `OUTPUT_SETTLE` ago, and the first unsent output is younger than `cap`.
+fn output_still_settling(
+    now: Instant,
+    settle_at: Option<Instant>,
+    pending_since: Option<Instant>,
+    cap: Duration,
+) -> bool {
+    settle_at.is_some_and(|t| now < t) && pending_since.is_none_or(|t| now.duration_since(t) < cap)
+}
 
 /// Pacing interval for unprompted frames on a display refreshing at `millihertz`.
 ///
@@ -89,6 +105,11 @@ struct Pane {
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
+    /// End of the [`OUTPUT_SETTLE`] quiet period after the latest unprompted output (`None` = no
+    /// wait, e.g. the output just ended a synchronized update).
+    output_settle_at: Option<Instant>,
+    /// First PTY output not yet covered by a sent frame (bounds the settle wait).
+    output_pending_since: Option<Instant>,
     immediate_flush_requested: bool,
     /// Kitty graphics placements/images last published to clients.
     kitty: PaneKitty,
@@ -2278,6 +2299,8 @@ impl ServerState {
                 scrolled_up: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
+                output_settle_at: None,
+                output_pending_since: None,
                 immediate_flush_requested: false,
                 kitty: PaneKitty::default(),
                 row_shadow: RowShadow::default(),
@@ -2801,7 +2824,11 @@ impl ServerState {
                         }
                         true
                     } else {
-                        pane.sync_deferred_since = None;
+                        // An update the app bracketed with DEC 2026 is complete by definition.
+                        let sync_ended = pane.sync_deferred_since.take().is_some();
+                        let now = Instant::now();
+                        pane.output_pending_since.get_or_insert(now);
+                        pane.output_settle_at = (!sync_ended).then(|| now + OUTPUT_SETTLE);
                         false
                     };
                     (
@@ -3462,6 +3489,8 @@ impl ServerState {
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.last_frame_sent_at = Some(Instant::now());
             pane.immediate_flush_requested = false;
+            pane.output_settle_at = None;
+            pane.output_pending_since = None;
         }
         let snap_ms = snap_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let dirty_rows = update.dirty_rows.len();
@@ -3759,13 +3788,17 @@ impl ServerState {
         let pending: Vec<PaneId> = self.dirty_panes.drain().collect();
         let mut intervals: HashMap<SessionId, Duration> = HashMap::new();
         for pid in pending {
-            let Some((sid, immediate, last_sent)) = self.panes.get(&pid).map(|p| {
-                (
-                    p.session_id,
-                    p.immediate_flush_requested,
-                    p.last_frame_sent_at,
-                )
-            }) else {
+            let Some((sid, immediate, last_sent, settle_at, pending_since)) =
+                self.panes.get(&pid).map(|p| {
+                    (
+                        p.session_id,
+                        p.immediate_flush_requested,
+                        p.last_frame_sent_at,
+                        p.output_settle_at,
+                        p.output_pending_since,
+                    )
+                })
+            else {
                 continue;
             };
             let interval = *intervals
@@ -3773,6 +3806,8 @@ impl ServerState {
                 .or_insert_with(|| self.session_frame_interval(sid));
             let burst_throttled = !immediate
                 && last_sent.is_some_and(|sent_at| now.duration_since(sent_at) < interval);
+            let settling =
+                !immediate && output_still_settling(now, settle_at, pending_since, interval);
             let any_busy = self.clients.values().any(|c| {
                 c.attached_session == Some(sid)
                     && (!c.writer.is_empty()
@@ -3780,7 +3815,7 @@ impl ServerState {
                             now.duration_since(sent_at) < Duration::from_millis(50)
                         }))
             });
-            if burst_throttled || any_busy {
+            if burst_throttled || settling || any_busy {
                 // Keep dirty so the latest frame is sent once the pacing window opens / client acks.
                 self.dirty_panes.insert(pid);
                 continue;
@@ -3808,18 +3843,31 @@ impl ServerState {
         }
         let mut timeout = Duration::from_millis(4);
         for pid in &self.dirty_panes {
-            if let Some(pane) = self.panes.get(pid)
-                && !pane.immediate_flush_requested
-                && let Some(last) = pane.last_frame_sent_at
-            {
+            let Some(pane) = self.panes.get(pid) else {
+                continue;
+            };
+            if pane.immediate_flush_requested {
+                continue;
+            }
+            let interval = self.session_frame_interval(pane.session_id);
+            if let Some(last) = pane.last_frame_sent_at {
                 let elapsed = now.duration_since(last);
-                let interval = self.session_frame_interval(pane.session_id);
                 if elapsed < interval {
                     let rem = (interval - elapsed).max(Duration::from_micros(500));
-                    if rem < timeout {
-                        timeout = rem;
-                    }
+                    timeout = timeout.min(rem);
                 }
+            }
+            if output_still_settling(
+                now,
+                pane.output_settle_at,
+                pane.output_pending_since,
+                interval,
+            ) && let Some(settle_at) = pane.output_settle_at
+            {
+                let rem = settle_at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_micros(50));
+                timeout = timeout.min(rem);
             }
         }
         timeout
@@ -3965,6 +4013,37 @@ impl Drop for SocketGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_settles_briefly_but_never_past_one_frame_interval() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let cap = ms(4);
+        // Fresh output: wait for the quiet period.
+        assert!(output_still_settling(
+            t0,
+            Some(t0 + OUTPUT_SETTLE),
+            Some(t0),
+            cap
+        ));
+        // Quiet period over.
+        assert!(!output_still_settling(
+            t0 + ms(1),
+            Some(t0 + OUTPUT_SETTLE),
+            Some(t0),
+            cap
+        ));
+        // Output keeps trickling in (deadline keeps moving), but the cap is reached.
+        let later = t0 + ms(5);
+        assert!(!output_still_settling(
+            later,
+            Some(later + OUTPUT_SETTLE),
+            Some(t0),
+            cap
+        ));
+        // Synchronized update just ended / non-PTY dirty: no wait.
+        assert!(!output_still_settling(t0, None, Some(t0), cap));
+    }
 
     #[test]
     fn frame_interval_tracks_display_refresh() {
