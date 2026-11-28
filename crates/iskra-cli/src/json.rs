@@ -1,8 +1,8 @@
 //! Minimal zero-dependency RFC 8259 JSON formatting helpers for `iskra --json` CLI output.
 
 use iskra_proto::{
-    LayoutSnapshot, PaneOverview, PanePlacement, SessionInfo, SessionOverview, TabInfo,
-    TabOverview, WireAgentStatus, WireEvent, WireEventKind, WireUiPromptResult,
+    AttentionItem, LayoutSnapshot, PaneOverview, PanePlacement, SessionInfo, SessionOverview,
+    TabInfo, TabOverview, WireAgentStatus, WireEvent, WireEventKind, WireUiPromptResult,
 };
 
 pub fn escape_str(s: &str) -> String {
@@ -42,7 +42,7 @@ pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
                 None => "null".to_string(),
             };
             format!(
-                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{}}}",
+                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{},\"state_since_ms\":{}}}",
                 opt_str(a.id.as_deref()),
                 escape_str(a.state.as_str()),
                 opt_str(a.kind.map(|k| k.as_str())),
@@ -50,11 +50,31 @@ pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
                 opt_str(a.app.as_deref()),
                 opt_str(a.title.as_deref()),
                 escape_str(&a.message),
-                a.updated_at_ms
+                a.updated_at_ms,
+                a.state_since_ms
             )
         }
         None => "null".to_string(),
     }
+}
+
+pub fn attention(items: &[AttentionItem]) -> String {
+    let rows: Vec<String> = items
+        .iter()
+        .map(|it| {
+            format!(
+                "{{\"session\":{},\"session_name\":{},\"tab\":{},\"tab_slot\":{},\"tab_name\":{},\"pane\":{},\"status\":{}}}",
+                it.session.0,
+                escape_str(&it.session_name),
+                it.tab.0,
+                it.tab_slot,
+                escape_str(&it.tab_name),
+                it.pane.0,
+                agent_status(Some(&it.status)),
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
 }
 
 pub fn sessions(list: &[SessionInfo]) -> String {

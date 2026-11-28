@@ -16,6 +16,8 @@ struct StoredRecord {
     title: Option<String>,
     message: String,
     updated_at_ms: u64,
+    /// When the record entered `state`; kept across re-reports of the same state.
+    state_since_ms: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -27,7 +29,8 @@ pub struct ProgramStatusStore {
 impl ProgramStatusStore {
     /// Apply a status report or a clear command (`state == None`).
     ///
-    /// - Whole-record replacement: any omitted field is dropped for the addressed record.
+    /// - Whole-record replacement: any omitted field is dropped for the addressed record,
+    ///   except `state_since_ms`, which survives while the state stays the same.
     /// - `clear` on root (`id == None`) clears every record in the pane.
     /// - `clear` on `id == Some(prefix)` clears `prefix` and all descendants `prefix/...`.
     #[allow(clippy::too_many_arguments)]
@@ -65,6 +68,11 @@ impl ProgramStatusStore {
             None
         };
 
+        let state_since_ms = self
+            .records
+            .get(&key)
+            .filter(|prev| prev.state == state)
+            .map_or(updated_at_ms, |prev| prev.state_since_ms);
         self.records.insert(
             key,
             StoredRecord {
@@ -75,6 +83,7 @@ impl ProgramStatusStore {
                 title,
                 message,
                 updated_at_ms,
+                state_since_ms,
             },
         );
     }
@@ -106,6 +115,7 @@ impl ProgramStatusStore {
             message: rec.message.clone(),
             id: (!key.is_empty()).then(|| key.to_string()),
             updated_at_ms: rec.updated_at_ms,
+            state_since_ms: rec.state_since_ms,
         }
     }
 
@@ -254,5 +264,38 @@ mod tests {
         assert_eq!(eff.app, None);
         assert_eq!(eff.title, None);
         assert_eq!(eff.message, "");
+    }
+
+    #[test]
+    fn state_since_survives_same_state_reports_and_resets_on_change() {
+        let mut store = ProgramStatusStore::default();
+        let report = |store: &mut ProgramStatusStore, state, msg: &str, at| {
+            store.apply(
+                None,
+                Some(state),
+                None,
+                None,
+                None,
+                None,
+                msg.to_string(),
+                at,
+            );
+        };
+        report(&mut store, WireAgentState::Working, "reading", 100);
+        report(&mut store, WireAgentState::Working, "editing", 200);
+        let eff = store.effective_status().expect("working");
+        assert_eq!((eff.updated_at_ms, eff.state_since_ms), (200, 100));
+
+        report(&mut store, WireAgentState::Waiting, "approve", 300);
+        let eff = store.effective_status().expect("waiting");
+        assert_eq!(eff.state_since_ms, 300);
+
+        // Clearing and re-reporting starts a fresh interval.
+        store.apply(None, None, None, None, None, None, String::new(), 400);
+        report(&mut store, WireAgentState::Waiting, "approve", 500);
+        assert_eq!(
+            store.effective_status().expect("waiting").state_since_ms,
+            500
+        );
     }
 }

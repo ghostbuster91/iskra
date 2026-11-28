@@ -297,6 +297,7 @@ pub enum ConfigAction {
     StartHints,
     ToggleSidebar,
     FocusSidebar,
+    NextAttention,
     SessionSwitcher,
     CommandPalette,
     CloseTab,
@@ -666,6 +667,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
         "toggle_sidebar" | "sidebar" => Ok(ConfigAction::ToggleSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
+        "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
         "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
         "command_palette" | "palette" | "commands" => Ok(ConfigAction::CommandPalette),
         "close_tab" => Ok(ConfigAction::CloseTab),
@@ -1235,6 +1237,7 @@ leader = "ctrl+b"
 # "ctrl+shift+x" = "enter_copy_mode"
 # "ctrl+shift+h" = "hints"
 # "ctrl+shift+p" = "command_palette"
+# "ctrl+shift+a" = "next_attention"
 
 [keys.leader_bindings]
 # Override or add post-leader keybindings:
@@ -1245,6 +1248,7 @@ leader = "ctrl+b"
 # "u" = "hints"
 # "b" = "toggle_sidebar"
 # "B" = "focus_sidebar"
+# "a" = "next_attention"
 # "w" = "session_switcher"
 # ":" = "command_palette"
 # "&" = "close_tab"

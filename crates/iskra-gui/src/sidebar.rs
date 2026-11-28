@@ -3,7 +3,7 @@
 //! Pure state machine + row projection over server-pushed `Vec<SessionOverview>` snapshots.
 //! Zero I/O, zero PTYs — every interaction emits a typed `SidebarCommand`.
 
-use iskra_proto::{SessionOverview, TabId, WireAgentState, WireAgentStatus};
+use iskra_proto::{PaneId, SessionOverview, TabId, WireAgentState, WireAgentStatus};
 use iskra_vt::Key;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
 
@@ -37,6 +37,8 @@ pub enum SidebarRow {
         is_current: bool,
         agent: Option<WireAgentStatus>,
         process: Option<String>,
+        /// Pane in this tab whose agent is `waiting` for the user (reply target).
+        waiting_pane: Option<PaneId>,
     },
 }
 
@@ -84,8 +86,63 @@ pub enum SidebarCommand {
     ToggleDock,
     SelectTarget(SidebarTarget),
     CreateSession(String),
-    NewTab { session: String },
-    CloseTab { session: String, tab: TabId },
+    NewTab {
+        session: String,
+    },
+    CloseTab {
+        session: String,
+        tab: TabId,
+    },
+    /// Encode the key being handled and send it to this waiting agent's pane.
+    ReplyKey(PaneId),
+}
+
+/// Most lines of a waiting agent's screen shown under the sidebar rows.
+pub const REPLY_PREVIEW_LINES: usize = 10;
+
+/// Compact "time in state" label: `12s`, `4m`, `2h05m`, `3d`.
+pub fn format_elapsed(now_ms: u64, since_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(since_ms) / 1000;
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// Keep the bottom of a captured screen that fits the preview: drop trailing blank lines,
+/// strip box-drawing borders and whitespace so narrow sidebars keep the useful text.
+pub fn preview_lines(captured: &str) -> Vec<String> {
+    let lines: Vec<String> = captured
+        .lines()
+        .map(|l| {
+            l.trim()
+                .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
+                .trim()
+                .to_string()
+        })
+        .collect();
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |i| i + 1);
+    let mut kept: Vec<String> = lines[..end]
+        .iter()
+        .rev()
+        .filter(|l| {
+            !l.chars().all(|c| {
+                matches!(
+                    c,
+                    '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+                )
+            })
+        })
+        .take(REPLY_PREVIEW_LINES)
+        .cloned()
+        .collect();
+    kept.reverse();
+    kept
 }
 
 pub fn agent_state_glyph(state: WireAgentState) -> &'static str {
@@ -107,6 +164,10 @@ pub struct SidebarState {
     pub selected_idx: usize,
     pub filter: String,
     pub filtering: bool,
+    /// Pane receiving every key (`r` on a waiting agent) until `Escape`.
+    pub replying: Option<PaneId>,
+    /// Captured tail of the selected waiting agent's screen.
+    pub preview: Option<(PaneId, Vec<String>)>,
 }
 
 impl SidebarState {
@@ -120,6 +181,30 @@ impl SidebarState {
             selected_idx: 0,
             filter: String::new(),
             filtering: false,
+            replying: None,
+            preview: None,
+        }
+    }
+
+    /// Waiting agent pane under the cursor while the dock has keyboard focus.
+    pub fn selected_waiting_pane(&self, current_session: &str) -> Option<PaneId> {
+        if !self.open || !self.focused || self.switcher_open {
+            return None;
+        }
+        match self.visible_rows(current_session).get(self.selected_idx) {
+            Some(SidebarRow::Tab { waiting_pane, .. }) => *waiting_pane,
+            _ => None,
+        }
+    }
+
+    /// Drop reply mode and the preview once they no longer match the selected waiting pane.
+    pub fn sync_reply_target(&mut self, current_session: &str) {
+        let target = self.selected_waiting_pane(current_session);
+        if self.replying.is_some() && self.replying != target {
+            self.replying = None;
+        }
+        if self.preview.as_ref().map(|(p, _)| *p) != target {
+            self.preview = None;
         }
     }
 
@@ -148,6 +233,7 @@ impl SidebarState {
         } else if self.selected_idx >= len {
             self.selected_idx = len - 1;
         }
+        self.sync_reply_target(current_session);
     }
 
     pub fn open_switcher(&mut self, current_session: &str) {
@@ -224,6 +310,15 @@ impl SidebarState {
                             || a.kind.is_some_and(|k| k.as_str().contains(&needle))
                     });
                 if tab_matches {
+                    let waiting_pane = t
+                        .panes
+                        .iter()
+                        .find(|p| {
+                            p.agent
+                                .as_ref()
+                                .is_some_and(|a| a.state == WireAgentState::Waiting)
+                        })
+                        .map(|p| p.id);
                     matching_tabs.push(SidebarRow::Tab {
                         session_name: s.name.clone(),
                         tab_id: t.id,
@@ -234,6 +329,7 @@ impl SidebarState {
                         is_current: is_cur_sess && t.active,
                         agent: t.agent.clone(),
                         process: proc_name,
+                        waiting_pane,
                     });
                 }
             }
@@ -383,6 +479,41 @@ impl SidebarState {
                     }
                     return SidebarCommand::None;
                 }
+            }
+        }
+
+        let waiting_pane = match rows.get(self.selected_idx) {
+            Some(SidebarRow::Tab { waiting_pane, .. }) => *waiting_pane,
+            _ => None,
+        };
+        if let Some(pane) = self.replying {
+            if key == Key::Escape {
+                self.replying = None;
+                return SidebarCommand::Redraw;
+            }
+            return SidebarCommand::ReplyKey(pane);
+        }
+        if let Some(pane) = waiting_pane
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+        {
+            match key {
+                Key::Digit1
+                | Key::Digit2
+                | Key::Digit3
+                | Key::Digit4
+                | Key::Digit5
+                | Key::Digit6
+                | Key::Digit7
+                | Key::Digit8
+                | Key::Digit9
+                | Key::KeyY => return SidebarCommand::ReplyKey(pane),
+                Key::KeyR => {
+                    self.replying = Some(pane);
+                    return SidebarCommand::Redraw;
+                }
+                _ => {}
             }
         }
 
@@ -612,6 +743,65 @@ mod tests {
         assert_eq!(
             sb.handle_key(Key::Enter, None, &mods, "iskra"),
             SidebarCommand::CreateSession("brand-new".to_string())
+        );
+    }
+
+    #[test]
+    fn digits_reply_to_selected_waiting_agent_and_r_enters_reply_mode() {
+        let mut sb = SidebarState::new(true, 28);
+        sb.set_overview(sample_overview(), "iskra");
+        sb.focus_dock("iskra");
+        let mods = Modifiers::default();
+
+        // On the idle `main` tab, digits do nothing and there is no reply target.
+        assert_eq!(sb.selected_waiting_pane("iskra"), None);
+        assert_eq!(
+            sb.handle_key(Key::Digit1, Some("1"), &mods, "iskra"),
+            SidebarCommand::None
+        );
+
+        sb.handle_key(Key::Tab, None, &mods, "iskra");
+        assert_eq!(sb.selected_waiting_pane("iskra"), Some(PaneId(2)));
+        assert_eq!(
+            sb.handle_key(Key::Digit2, Some("2"), &mods, "iskra"),
+            SidebarCommand::ReplyKey(PaneId(2))
+        );
+
+        // `r` forwards every key (including `j`, normally navigation) until Escape.
+        sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");
+        assert_eq!(sb.replying, Some(PaneId(2)));
+        assert_eq!(
+            sb.handle_key(Key::KeyJ, Some("j"), &mods, "iskra"),
+            SidebarCommand::ReplyKey(PaneId(2))
+        );
+        assert_eq!(
+            sb.handle_key(Key::Escape, None, &mods, "iskra"),
+            SidebarCommand::Redraw
+        );
+        assert_eq!(sb.replying, None);
+        assert!(sb.focused, "Escape leaves reply mode, not the dock");
+
+        // Once the agent stops waiting, reply mode ends on the next overview push.
+        sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");
+        let mut ov = sample_overview();
+        ov[0].tabs[1].agent = None;
+        ov[0].tabs[1].panes[0].agent = None;
+        sb.set_overview(ov, "iskra");
+        assert_eq!(sb.replying, None);
+    }
+
+    #[test]
+    fn elapsed_labels_and_preview_trimming() {
+        assert_eq!(format_elapsed(10_000, 1_000), "9s");
+        assert_eq!(format_elapsed(5 * 60_000, 0), "5m");
+        assert_eq!(format_elapsed(2 * 3_600_000 + 5 * 60_000, 0), "2h05m");
+        assert_eq!(format_elapsed(3 * 86_400_000, 0), "3d");
+        assert_eq!(format_elapsed(0, 5_000), "0s");
+
+        let screen = "old\n╭────╮\n│ Allow edit? │\n│ ❯ 1. Yes    │\n│   2. No     │\n╰────╯\n\n\n";
+        assert_eq!(
+            preview_lines(screen),
+            vec!["old", "Allow edit?", "❯ 1. Yes", "2. No"]
         );
     }
 }

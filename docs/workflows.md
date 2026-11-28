@@ -50,7 +50,10 @@ A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/
 - **Toggle Sidebar:** `Ctrl+b b` or `Ctrl+Shift+B` (cleanly resizes the tiled viewport so panes never overlap; configurable via `[sidebar]` in `~/.config/iskra/config.toml`).
 - **Focus Sidebar (`Ctrl+b B` or `Alt+Left` from leftmost pane):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` to close tab, `Ctrl+b x` to hide the sidebar, `Alt+Right`/`Esc`/`h` to return to the terminal.
 - **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
-- **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◆` waiting, `✓` done, `!` error) and matching accent underlines.
+- **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◆` waiting, `✓` done, `!` error), matching accent underlines, and how long the agent has been in that state (`◆ 3m`).
+- **Time in state:** Sidebar rows and tab pills show `12s` / `4m` / `2h05m` / `3d` since the agent *entered* its current state. Re-reporting the same state with a new `msg=` keeps the timer; changing state resets it (`state_since_ms` on the wire, `AGE` in `iskra status`).
+- **Jump to the next agent needing you (`Ctrl+b a` or `Ctrl+Shift+A`, action `next_attention`):** Cycles through agents across all sessions in urgency order — `waiting` first, then `error`, then `done`, longest-waiting first within each — switching session, tab and pane in one step. Repeating the key moves on to the next one.
+- **Answer a waiting agent from the sidebar:** With the sidebar focused on a tab whose agent is `waiting`, the bottom of the sidebar shows the last lines of its screen (refreshed every second). Press `1`–`9` or `y` to send that key straight to the agent, or `r` to forward every key until `Esc`. Keys are only delivered while the agent is still `waiting`; otherwise the GUI shows "Reply not sent".
 
 ---
 
@@ -60,6 +63,10 @@ A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/
 # Inspect all sessions/tabs/panes with live process, CWD, and agent status
 iskra status
 iskra status --json
+
+# Agents needing you, most urgent first (same order as Ctrl+b a)
+iskra attention
+iskra attention --json
 
 # Zero-polling event-driven wait (exits 0 on match, 124 on timeout, 7 if pane exits)
 iskra wait feat-auth api-tests --any --timeout 1800

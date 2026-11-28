@@ -335,15 +335,15 @@ pub(crate) fn spawn_layout_tab(
     Ok((tab_id, final_pane))
 }
 
-fn format_age_ms(updated_at_ms: u64) -> String {
-    if updated_at_ms == 0 {
+fn format_age_ms(since_ms: u64) -> String {
+    if since_ms == 0 {
         return "-".to_string();
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let secs = now.saturating_sub(updated_at_ms) / 1000;
+    let secs = now.saturating_sub(since_ms) / 1000;
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
@@ -362,6 +362,7 @@ fn usage() {
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
+           iskra attention [--json]                 List agents needing you: waiting, then error, then done (longest first)\n  \
            iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
            iskra input [--title T] [--placeholder P] [--value V] [--confirm C] [--password] [--session S] [--timeout SEC] [--json]  Prompt for text in GUI\n  \
@@ -958,6 +959,49 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("attention") => {
+            let as_json = args.iter().skip(1).any(|a| a == "--json");
+            match rpc(&socket, ClientMsg::QueryAttention) {
+                Ok(ServerMsg::AttentionQueue(items)) => {
+                    if as_json {
+                        println!("{}", json::attention(&items));
+                    } else if items.is_empty() {
+                        println!("No agents need attention.");
+                    } else {
+                        println!(
+                            "{:<14} {:<18} {:<6} {:<18} {:<6} MESSAGE",
+                            "SESSION", "TAB", "PANE", "STATUS", "FOR"
+                        );
+                        for it in &items {
+                            let st = &it.status;
+                            let state = match st.kind {
+                                Some(k) => format!("{}({})", st.state.as_str(), k.as_str()),
+                                None => st.state.as_str().to_string(),
+                            };
+                            let msg = match (st.title.as_deref(), st.message.as_str()) {
+                                (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
+                                    format!("{ti}: {m}")
+                                }
+                                (Some(ti), _) if !ti.is_empty() => ti.to_string(),
+                                (_, m) => m.to_string(),
+                            };
+                            println!(
+                                "{:<14} {:<18} {:<6} {:<18} {:<6} {}",
+                                it.session_name,
+                                format!("{}:{}", it.tab_slot, it.tab_name),
+                                it.pane.0,
+                                state,
+                                format_age_ms(st.state_since_ms),
+                                msg
+                            );
+                        }
+                    }
+                }
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
         Some("status") => {
             let mut as_json = false;
             let mut filters: Vec<String> = Vec::new();
@@ -1020,7 +1064,7 @@ fn main() {
                                         (_, m) if !m.is_empty() => m.to_string(),
                                         _ => p.cwd.as_deref().unwrap_or("").to_string(),
                                     };
-                                    (st, format_age_ms(a.updated_at_ms), text)
+                                    (st, format_age_ms(a.state_since_ms), text)
                                 }
                                 None => (
                                     "idle".to_string(),
@@ -1069,7 +1113,7 @@ fn main() {
                                         sub_id,
                                         sst,
                                         sub.app.as_deref().unwrap_or("-"),
-                                        format_age_ms(sub.updated_at_ms),
+                                        format_age_ms(sub.state_since_ms),
                                         sub_text
                                     );
                                 }

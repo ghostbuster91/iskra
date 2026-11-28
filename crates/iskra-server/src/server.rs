@@ -17,10 +17,10 @@ use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationTok
 use iskra_config::Config;
 use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
-    ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, Rect,
-    ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview,
-    UiPromptId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
-    WireUiPromptKind, WireUiPromptResult,
+    AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
+    PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
+    TabInfo, TabOverview, UiPromptId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent,
+    WireEventKind, WireUiPromptKind, WireUiPromptResult,
 };
 use iskra_vt::{KittyGraphicsOptions, Terminal, TerminalEvent, Theme};
 
@@ -2054,6 +2054,41 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
+            ClientMsg::QueryAttention => {
+                let queue = self.build_attention_queue();
+                self.send_to_client(client_id, &ServerMsg::AttentionQueue(queue));
+            }
+            ClientMsg::ReplyToWaiting { pane, event } => {
+                let Some(p) = self.panes.get_mut(&pane) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                    return true;
+                };
+                let waiting = p
+                    .status_store
+                    .effective_status()
+                    .is_some_and(|st| st.state == WireAgentState::Waiting);
+                if !waiting {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::SendRefused {
+                            pane,
+                            reason: "agent_not_waiting".to_string(),
+                        },
+                    );
+                    return true;
+                }
+                let bytes = p.terminal.encode_key(&wire_to_key_input(&event));
+                if !bytes.is_empty() {
+                    p.pty.queue_write(&bytes);
+                    p.immediate_flush_requested = true;
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
             ClientMsg::SendText {
                 pane,
                 text,
@@ -3161,6 +3196,49 @@ impl ServerState {
             }
         }
         best
+    }
+
+    /// Panes whose agent needs the user, most urgent first: `waiting`, `error`, `done`,
+    /// and within each state the one that has been in it longest.
+    fn build_attention_queue(&self) -> Vec<AttentionItem> {
+        let mut items: Vec<AttentionItem> = Vec::new();
+        for s in self.sessions.values() {
+            for t in &s.tabs {
+                let floating = s.floating.as_ref().map(|f| f.pane_id);
+                let panes = t.tree.panes().into_iter().chain(
+                    // The floating popup belongs to the session; list it under the active tab.
+                    floating.filter(|_| t.id == s.active_tab().id),
+                );
+                for pid in panes {
+                    let Some(status) = self
+                        .panes
+                        .get(&pid)
+                        .and_then(|p| p.status_store.effective_status())
+                        .filter(|st| st.state.attention_rank().is_some())
+                    else {
+                        continue;
+                    };
+                    items.push(AttentionItem {
+                        session: s.id,
+                        session_name: s.name.clone(),
+                        tab: t.id,
+                        tab_slot: t.slot,
+                        tab_name: t.name.clone(),
+                        pane: pid,
+                        status,
+                    });
+                }
+            }
+        }
+        items.sort_by_key(|it| {
+            (
+                it.status.state.attention_rank(),
+                it.status.state_since_ms,
+                it.session.0,
+                it.pane.0,
+            )
+        });
+        items
     }
 
     fn pane_overview(&self, pid: PaneId, focused: bool, floating: bool) -> PaneOverview {
@@ -5174,6 +5252,105 @@ mod tests {
         }
 
         shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn attention_queue_orders_by_urgency_and_reply_requires_waiting() {
+        let sock = temp_sock("attention");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_sock = sock.clone();
+        let srv_shutdown = shutdown.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let attach = |name: &str| {
+            let mut c = connect_ready(&sock);
+            write_frame_blocking(
+                &mut c,
+                &ClientMsg::Attach {
+                    session: Some(name.to_string()),
+                    cols: 80,
+                    rows: 20,
+                    cell_width_px: 10,
+                    cell_height_px: 20,
+                },
+            )
+            .unwrap();
+            let pane = match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+                Some(ServerMsg::Attached { pane, .. }) => pane,
+                other => panic!("expected Attached, got {other:?}"),
+            };
+            (c, pane)
+        };
+        let (_alpha, done_pane) = attach("alpha");
+        let (_beta, waiting_pane) = attach("beta");
+        let (_gamma, working_pane) = attach("gamma");
+
+        let mut ctl = connect_ready(&sock);
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let set = |pane, state| ClientMsg::SetAgentStatus {
+            pane,
+            id: None,
+            state: Some(state),
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            message: String::new(),
+        };
+        // `done` is reported first, yet `waiting` must still lead the queue.
+        assert_eq!(
+            rpc(set(done_pane, WireAgentState::Done)),
+            Some(ServerMsg::Ok)
+        );
+        assert_eq!(
+            rpc(set(waiting_pane, WireAgentState::Waiting)),
+            Some(ServerMsg::Ok)
+        );
+        assert_eq!(
+            rpc(set(working_pane, WireAgentState::Working)),
+            Some(ServerMsg::Ok)
+        );
+
+        match rpc(ClientMsg::QueryAttention) {
+            Some(ServerMsg::AttentionQueue(items)) => {
+                let order: Vec<(PaneId, &str)> = items
+                    .iter()
+                    .map(|it| (it.pane, it.session_name.as_str()))
+                    .collect();
+                assert_eq!(order, vec![(waiting_pane, "beta"), (done_pane, "alpha")]);
+                assert!(items.iter().all(|it| it.status.state_since_ms > 0));
+            }
+            other => panic!("expected AttentionQueue, got {other:?}"),
+        }
+
+        let key = |ch: &str| WireKeyEvent {
+            action: WireKeyAction::Press,
+            key: Key::Digit1 as i32,
+            mods: 0,
+            consumed_mods: 0,
+            composing: false,
+            utf8: Some(ch.to_string()),
+            unshifted_codepoint: ch.chars().next().map_or(0, |c| c as u32),
+        };
+        assert!(matches!(
+            rpc(ClientMsg::ReplyToWaiting { pane: done_pane, event: key("1") }),
+            Some(ServerMsg::SendRefused { reason, .. }) if reason == "agent_not_waiting"
+        ));
+        assert_eq!(
+            rpc(ClientMsg::ReplyToWaiting {
+                pane: waiting_pane,
+                event: key("1")
+            }),
+            Some(ServerMsg::Ok)
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
         srv.join().unwrap();
     }
 

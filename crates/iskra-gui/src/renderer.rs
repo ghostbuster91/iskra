@@ -24,7 +24,7 @@ use crate::flash::FlashMode;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
 use crate::selection::{Selection, SelectionMode};
-use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph};
+use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph, format_elapsed};
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
 
 const KIND_SOLID: u32 = 0;
@@ -82,6 +82,8 @@ pub struct SceneChrome<'a> {
     pub progress: Option<(WireProgressState, Option<u8>)>,
     pub hovered_link: Option<(PaneId, u16, u16, &'a str)>,
     pub toast: Option<(&'a str, &'a str)>,
+    /// Wall-clock now (Unix ms) for "time in state" labels.
+    pub now_ms: u64,
 }
 
 #[repr(C)]
@@ -1362,7 +1364,17 @@ impl GpuRenderer {
                 let rows = chrome.sidebar.visible_rows(session_name);
                 let row_h = (m.height + 5.0).round();
                 let footer_h = m.height + 8.0;
-                let max_y = (bar_y - footer_h).max(y);
+                // Tail of the selected waiting agent's screen, docked above the footer.
+                let preview = chrome
+                    .sidebar
+                    .preview
+                    .as_ref()
+                    .map(|(_, lines)| lines)
+                    .filter(|_| chrome.sidebar.focused);
+                let preview_h =
+                    preview.map_or(0.0, |lines| (lines.len() as f32 + 1.0) * m.height + 14.0);
+                let preview_y = (bar_y - footer_h - preview_h).max(y);
+                let max_y = preview_y.max(y);
 
                 for (idx, row) in rows.iter().enumerate() {
                     if y + row_h > max_y {
@@ -1463,10 +1475,17 @@ impl GpuRenderer {
                             } else {
                                 String::new()
                             };
+                            let elapsed = agent
+                                .as_ref()
+                                .filter(|a| a.state != WireAgentState::Idle)
+                                .map(|a| {
+                                    format!(" {}", format_elapsed(chrome.now_ms, a.state_since_ms))
+                                })
+                                .unwrap_or_default();
                             let label = if *name == tab_index.to_string() {
-                                format!("{tab_index}{suffix}")
+                                format!("{tab_index}{elapsed}{suffix}")
                             } else {
-                                format!("{tab_index}:{name}{suffix}")
+                                format!("{tab_index}:{name}{elapsed}{suffix}")
                             };
                             text.shape_label(
                                 &Self::truncate_chars(&label, max_cols.saturating_sub(2)),
@@ -1490,6 +1509,47 @@ impl GpuRenderer {
                         y1: y + row_h,
                     });
                     y += row_h + 2.0;
+                }
+
+                if let Some(lines) = preview {
+                    let box_w = (sidebar_w - 10.0).max(0.0);
+                    self.instances.push(Instance::solid(
+                        4.0,
+                        preview_y,
+                        box_w,
+                        preview_h - 4.0,
+                        colors.sidebar_item_active_bg,
+                    ));
+                    self.instances.push(Instance::solid(
+                        4.0,
+                        preview_y,
+                        2.5,
+                        preview_h - 4.0,
+                        colors.status_waiting,
+                    ));
+                    let header = if chrome.sidebar.replying.is_some() {
+                        "REPLY: keys go to agent · Esc"
+                    } else {
+                        "1-9/y: answer · r: type"
+                    };
+                    let mut ly = preview_y + 5.0;
+                    text.shape_label(
+                        &Self::truncate_chars(header, max_cols),
+                        (12.0, ly),
+                        true,
+                        colors.status_waiting,
+                        &mut sb_glyphs,
+                    );
+                    for line in lines {
+                        ly += m.height;
+                        text.shape_label(
+                            &Self::truncate_chars(line, max_cols.saturating_sub(1)),
+                            (12.0, ly),
+                            false,
+                            colors.tab_active_fg,
+                            &mut sb_glyphs,
+                        );
+                    }
                 }
 
                 // Subtle footer legend.
@@ -1718,8 +1778,17 @@ impl GpuRenderer {
                         .as_ref()
                         .map(|a| a.state)
                         .filter(|&st| st != WireAgentState::Idle);
-                    let agent_mark = agent_state
-                        .map(|st| format!(" {}", agent_state_glyph(st)))
+                    let agent_mark = t
+                        .agent
+                        .as_ref()
+                        .filter(|a| a.state != WireAgentState::Idle)
+                        .map(|a| {
+                            format!(
+                                " {} {}",
+                                agent_state_glyph(a.state),
+                                format_elapsed(chrome.now_ms, a.state_since_ms)
+                            )
+                        })
                         .unwrap_or_default();
                     let attn_mark = if has_attention && agent_state.is_none() {
                         " •"

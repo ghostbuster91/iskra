@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +60,16 @@ impl WireAgentState {
         }
     }
 
+    /// Urgency in the attention queue (`0` = most urgent); `None` when the state needs no user.
+    pub const fn attention_rank(self) -> Option<u8> {
+        match self {
+            Self::Waiting => Some(0),
+            Self::Error => Some(1),
+            Self::Done => Some(2),
+            Self::Working | Self::Idle => None,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -99,6 +109,10 @@ pub struct WireAgentStatus {
     pub id: Option<String>,
     /// Unix timestamp in milliseconds when the status was last updated.
     pub updated_at_ms: u64,
+    /// Unix timestamp in milliseconds when the record entered its current `state`.
+    ///
+    /// Unlike `updated_at_ms`, re-reporting the same state (e.g. a new `msg=`) keeps it.
+    pub state_since_ms: u64,
 }
 
 impl WireAgentStatus {
@@ -112,6 +126,7 @@ impl WireAgentStatus {
             message: message.into(),
             id: None,
             updated_at_ms,
+            state_since_ms: updated_at_ms,
         }
     }
 }
@@ -201,6 +216,19 @@ pub struct PaneOverview {
     pub agent: Option<WireAgentStatus>,
     /// All active OSC 7501 status records for this pane (with inherited `app` resolved).
     pub statuses: Vec<WireAgentStatus>,
+}
+
+/// One pane whose agent needs the user (`waiting`, `error`, or `done`), as listed by
+/// `ClientMsg::QueryAttention`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionItem {
+    pub session: SessionId,
+    pub session_name: String,
+    pub tab: TabId,
+    pub tab_slot: usize,
+    pub tab_name: String,
+    pub pane: PaneId,
+    pub status: WireAgentStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1099,6 +1127,15 @@ pub enum ClientMsg {
         pane: Option<PaneId>,
         dir: Direction,
     },
+    /// List panes whose agent needs attention, most urgent first
+    /// (`waiting`, then `error`, then `done`; oldest `state_since_ms` first within each).
+    QueryAttention,
+    /// Encode and write a key to `pane` only while its agent is `waiting`
+    /// (answering a permission prompt from the sidebar). Replies `Ok` or `SendRefused`.
+    ReplyToWaiting {
+        pane: PaneId,
+        event: WireKeyEvent,
+    },
     SendText {
         pane: PaneId,
         text: String,
@@ -1177,6 +1214,8 @@ pub enum ServerMsg {
         pane: PaneId,
         reason: String,
     },
+    /// Response to `ClientMsg::QueryAttention`.
+    AttentionQueue(Vec<AttentionItem>),
     /// OSC 52 / OSC 1337 clipboard write forwarded to attached GUI clients.
     ClipboardSet {
         pane: PaneId,

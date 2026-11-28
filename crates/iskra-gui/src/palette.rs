@@ -942,6 +942,11 @@ fn build_command_palette_entries(
         l("B"),
         PaletteAction::Local(LocalAction::FocusSidebar),
     );
+    push(
+        "Agent: Jump to Next Agent Needing Attention".to_string(),
+        Some("Ctrl+Shift+A".to_string()),
+        PaletteAction::Local(LocalAction::NextAttention),
+    );
 
     // Navigation, Copy & Hints
     push(

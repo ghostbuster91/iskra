@@ -22,14 +22,23 @@ use iskra_gui::palette::{
 };
 use iskra_gui::renderer::{GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, tab_bar_height};
 use iskra_gui::selection::{Selection, SelectionMode};
-use iskra_gui::sidebar::{SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget};
+use iskra_gui::sidebar::{
+    SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget, preview_lines,
+};
 use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
-    ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId,
-    WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent, WirePlacement,
-    WireProgressState, WireScrollbar, WireUiPromptResult, default_socket_path,
+    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg,
+    TabId, WireAgentState, WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent,
+    WirePlacement, WireProgressState, WireScrollbar, WireUiPromptResult, default_socket_path,
 };
+
+/// Wall-clock milliseconds, comparable with the server's `state_since_ms` on the same host.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 use iskra_vt::{Frame, Key, Rgb};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -140,6 +149,12 @@ struct App {
     hovered_link: Option<(PaneId, u16, u16, String)>,
     last_link_query: Option<(PaneId, u16, u16)>,
     toast: Option<Toast>,
+    /// `NextAttention` sent `QueryAttention`; the next `AttentionQueue` reply is ours to act on.
+    attention_jump_pending: bool,
+    /// When the waiting-agent preview was last captured (refreshed about once a second).
+    preview_captured_at: Option<Instant>,
+    /// Last redraw driven only by "time in state" labels ageing.
+    agent_clock_tick: Instant,
 
     logical_width: u32,
     logical_height: u32,
@@ -326,6 +341,112 @@ impl App {
         self.request_redraw();
     }
 
+    /// Focus the agent after the current one in the server's attention order (wrapping),
+    /// switching sessions when it lives elsewhere.
+    fn jump_to_attention(&mut self, items: &[AttentionItem]) {
+        let current = self
+            .focused_pane
+            .and_then(|fp| items.iter().position(|it| it.pane == fp));
+        let next = match current {
+            Some(i) => items
+                .iter()
+                .cycle()
+                .skip(i + 1)
+                .take(items.len() - 1)
+                .next(),
+            None => items.first(),
+        };
+        let Some(target) = next else {
+            let body = if items.is_empty() {
+                "no agent is waiting, failed or done"
+            } else {
+                "this is the only one"
+            };
+            self.show_toast("Agents", body, Duration::from_millis(1400));
+            return;
+        };
+        self.selection = None;
+        self.selecting = false;
+        self.copy_mode = None;
+        // Focus first so the session arrives already showing the target pane.
+        let _ = self
+            .client
+            .send(&ClientMsg::FocusPane { pane: target.pane });
+        if target.session_name != self.session_name {
+            let (cols, rows, cw, ch) = self.grid_dimensions();
+            let _ = self.client.send(&ClientMsg::SwitchSession {
+                session: target.session_name.clone(),
+                create_if_missing: false,
+                cols,
+                rows,
+                cell_width_px: cw,
+                cell_height_px: ch,
+            });
+        }
+        self.request_redraw();
+    }
+
+    /// Keep the waiting-agent preview in step with the sidebar selection; `force` recaptures
+    /// even when the last capture is recent (status just changed).
+    fn refresh_reply_preview(&mut self, force: bool) {
+        let Some(pane) = self.sidebar.selected_waiting_pane(&self.session_name) else {
+            self.preview_captured_at = None;
+            return;
+        };
+        let stale = self
+            .preview_captured_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        let fresh_target = self.sidebar.preview.as_ref().map(|(p, _)| *p) != Some(pane);
+        if force || stale || fresh_target {
+            self.preview_captured_at = Some(Instant::now());
+            let _ = self.client.send(&ClientMsg::CapturePane {
+                pane,
+                lines: Some(60),
+            });
+        }
+    }
+
+    /// Redraw while "time in state" labels are visible: every second while any is under a
+    /// minute old, otherwise every 30 s. Also keeps the reply preview fresh.
+    fn tick_agent_clock(&mut self) {
+        self.refresh_reply_preview(false);
+        let now_ms = unix_now_ms();
+        let mut youngest: Option<u64> = None;
+        let mut note = |st: &iskra_proto::WireAgentStatus| {
+            if st.state != WireAgentState::Idle {
+                let age = now_ms.saturating_sub(st.state_since_ms);
+                youngest = Some(youngest.map_or(age, |y| y.min(age)));
+            }
+        };
+        if let Some(layout) = self.layout.as_ref() {
+            layout
+                .tabs
+                .iter()
+                .filter_map(|t| t.agent.as_ref())
+                .for_each(&mut note);
+        }
+        if self.sidebar.open {
+            self.sidebar
+                .overview
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .filter_map(|t| t.agent.as_ref())
+                .for_each(&mut note);
+        }
+        let Some(youngest) = youngest else {
+            return;
+        };
+        let period = if youngest < 60_000 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(30)
+        };
+        if self.agent_clock_tick.elapsed() >= period {
+            self.agent_clock_tick = Instant::now();
+            self.request_redraw();
+        }
+    }
+
     fn execute_sidebar_target(&mut self, target: SidebarTarget) {
         self.selection = None;
         self.selecting = false;
@@ -477,6 +598,7 @@ impl App {
             progress: active_progress,
             hovered_link,
             toast: active_toast,
+            now_ms: unix_now_ms(),
         };
         if let Some(renderer) = self.renderer.as_mut() {
             if self.images.has_ops() {
@@ -668,9 +790,7 @@ impl App {
             | ServerMsg::Ok
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }
-            | ServerMsg::CapturedText { .. }
             | ServerMsg::WaitResult { .. }
-            | ServerMsg::SendRefused { .. }
             | ServerMsg::Event(_)
             | ServerMsg::UiPromptResponse { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
@@ -712,7 +832,29 @@ impl App {
             }
             ServerMsg::OverviewUpdate(overview) => {
                 self.sidebar.set_overview(overview, &self.session_name);
+                self.refresh_reply_preview(true);
                 self.request_redraw();
+            }
+            ServerMsg::AttentionQueue(items) => {
+                if std::mem::take(&mut self.attention_jump_pending) {
+                    self.jump_to_attention(&items);
+                }
+            }
+            ServerMsg::CapturedText { pane, text } => {
+                if self.sidebar.selected_waiting_pane(&self.session_name) == Some(pane) {
+                    self.sidebar.preview = Some((pane, preview_lines(&text)));
+                    self.request_redraw();
+                }
+            }
+            ServerMsg::SendRefused { reason, .. } => {
+                if reason == "agent_not_waiting" {
+                    self.sidebar.replying = None;
+                    self.show_toast(
+                        "Reply not sent",
+                        "agent is no longer waiting",
+                        Duration::from_millis(1600),
+                    );
+                }
             }
             ServerMsg::Attached {
                 session_name, pane, ..
@@ -1186,7 +1328,17 @@ impl App {
             &self.modifiers,
             &self.session_name,
         );
+        self.sidebar.sync_reply_target(&self.session_name);
+        self.refresh_reply_preview(false);
         match cmd {
+            SidebarCommand::ReplyKey(pane) => {
+                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
+                    pane,
+                    event: to_wire_key_event(event, &self.modifiers, action),
+                });
+                // Show the agent's reaction without waiting for the next periodic capture.
+                self.preview_captured_at = None;
+            }
             SidebarCommand::None => {}
             SidebarCommand::Redraw => self.request_redraw(),
             SidebarCommand::Unfocus => {
@@ -1797,6 +1949,15 @@ impl App {
             }
             LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
                 self.toggle_sidebar();
+            }
+            LocalAction::NextAttention if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.focused = false;
+                    self.sidebar.sync_reply_target(&self.session_name);
+                    self.request_redraw();
+                }
+                self.attention_jump_pending = true;
+                let _ = self.client.send(&ClientMsg::QueryAttention);
             }
             LocalAction::FocusSidebar if action == WireKeyAction::Press => {
                 let was_open = self.sidebar.open;
@@ -3240,6 +3401,9 @@ fn main() -> std::process::ExitCode {
         fallback_frame,
         tab_hitboxes: Vec::new(),
         sidebar_hitboxes: Vec::new(),
+        attention_jump_pending: false,
+        preview_captured_at: None,
+        agent_clock_tick: Instant::now(),
         modal_rows: Vec::new(),
         modal_bounds: ModalBounds::default(),
         sidebar,
@@ -3305,6 +3469,7 @@ fn main() -> std::process::ExitCode {
             app.toast = None;
             app.request_redraw();
         }
+        app.tick_agent_clock();
         let _ = app.client.flush();
         app.draw_if_needed();
         let _ = conn.flush();
