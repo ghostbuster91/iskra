@@ -1,6 +1,7 @@
 //! Headless multiplexer daemon owning PTYs, `libghostty-vt` terminals, and layout state.
 
 pub mod convert;
+pub mod kitty;
 pub mod layout;
 pub mod pty;
 pub mod server;

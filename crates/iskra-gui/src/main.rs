@@ -12,6 +12,7 @@ use iskra_config::{
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::HintAction;
+use iskra_gui::images::ImageAssembler;
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, is_modifier_key,
     to_wire_key_event, translate_mods,
@@ -26,8 +27,8 @@ use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, TabId,
-    WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent, WireProgressState,
-    WireScrollbar, WireUiPromptResult, default_socket_path,
+    WireKeyAction, WireMouseAction, WireMouseButton, WireMouseEvent, WirePlacement,
+    WireProgressState, WireScrollbar, WireUiPromptResult, default_socket_path,
 };
 use iskra_vt::{Frame, Key, Rgb};
 
@@ -107,6 +108,10 @@ struct App {
     frames: HashMap<PaneId, Frame>,
     pane_scrollbars: HashMap<PaneId, WireScrollbar>,
     pane_mouse_tracking: HashMap<PaneId, bool>,
+    /// Kitty graphics placements per visible pane (replaced whenever the server sends `Some`).
+    pane_placements: HashMap<PaneId, Vec<WirePlacement>>,
+    /// Reassembles `ImageData` chunks; drained into GPU textures at draw time.
+    images: ImageAssembler,
     fallback_frame: Frame,
     tab_hitboxes: Vec<TabHitbox>,
     sidebar_hitboxes: Vec<SidebarHitbox>,
@@ -441,6 +446,7 @@ impl App {
             sidebar: &self.sidebar,
             modal: self.modal.as_ref(),
             pane_scrollbars: &self.pane_scrollbars,
+            pane_placements: &self.pane_placements,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             attention_tabs: &self.attention_tabs,
             progress: active_progress,
@@ -448,6 +454,9 @@ impl App {
             toast: active_toast,
         };
         if let Some(renderer) = self.renderer.as_mut() {
+            if self.images.has_ops() {
+                renderer.apply_image_ops(self.images.take_ops(), self.debug_render);
+            }
             let SceneHitboxes {
                 tabs,
                 sidebar,
@@ -686,6 +695,8 @@ impl App {
                 self.session_name = session_name;
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
+                self.images.clear();
+                self.pane_placements.clear();
                 self.window
                     .set_title(format!("iskra [{}]", self.session_name));
                 self.sync_overview_subscription();
@@ -704,6 +715,8 @@ impl App {
                 self.pane_scrollbars
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_mouse_tracking
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_placements
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 if let Some(sel) = self.selection
                     && !visible_ids.contains(&sel.pane.0)
@@ -834,8 +847,26 @@ impl App {
                     );
                 }
             }
-            ServerMsg::FrameUpdate(upd) => {
+            ServerMsg::ImageData(chunk) => {
+                if self.images.push_chunk(chunk) {
+                    self.request_redraw();
+                }
+            }
+            ServerMsg::ImageDrop { pane, image_id } => {
+                self.images.drop_image((pane, image_id));
+                self.request_redraw();
+            }
+            ServerMsg::FrameUpdate(mut upd) => {
                 let pane_id = upd.pane;
+                match upd.placements.take() {
+                    Some(p) if p.is_empty() => {
+                        self.pane_placements.remove(&pane_id);
+                    }
+                    Some(p) => {
+                        self.pane_placements.insert(pane_id, p);
+                    }
+                    None => {}
+                }
                 if upd.seq != 0 {
                     self.pending_frame_ack = Some(upd.seq);
                 }
@@ -3152,6 +3183,8 @@ fn main() -> std::process::ExitCode {
         frames: HashMap::new(),
         pane_scrollbars: HashMap::new(),
         pane_mouse_tracking: HashMap::new(),
+        pane_placements: HashMap::new(),
+        images: ImageAssembler::default(),
         fallback_frame,
         tab_hitboxes: Vec::new(),
         sidebar_hitboxes: Vec::new(),

@@ -4,9 +4,13 @@
 //! matching `libghostty-vt`'s single-threaded ownership model.
 
 mod ffi;
+pub mod kitty_graphics;
 pub mod osc133;
 pub mod osc7501;
 
+pub use kitty_graphics::{
+    KittyGraphicsOptions, KittyImageFormat, KittyImageRef, KittyLayer, KittyPlacement,
+};
 pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
 
 use std::ffi::{c_char, c_int, c_void};
@@ -1082,6 +1086,8 @@ pub struct Terminal {
     key_event: ffi::GhosttyKeyEvent,
     mouse_encoder: ffi::GhosttyMouseEncoder,
     mouse_event: ffi::GhosttyMouseEvent,
+    /// Lazily created on first `kitty_placements` call; null until then.
+    kitty_iter: ffi::GhosttyKittyGraphicsPlacementIterator,
     callbacks: Box<CallbackState>,
     osc133: osc133::Osc133Scanner,
     osc7501: osc7501::Osc7501Scanner,
@@ -1300,12 +1306,14 @@ impl Terminal {
             key_event,
             mouse_encoder,
             mouse_event,
+            kitty_iter: ptr::null_mut(),
             callbacks,
             osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
             _not_send_sync: PhantomData,
         };
         term.set_theme(theme);
+        term.set_kitty_graphics(&KittyGraphicsOptions::default());
         Ok(term)
     }
 
@@ -2498,13 +2506,22 @@ impl Terminal {
             return None;
         }
         let full = force_full || dirty_state == DirtyState::Full;
-        Some(self.extract_dirty_frame(full))
+        Some(self.extract_dirty_frame(full, true))
+    }
+
+    /// Current viewport header (size, default colors, cursor) with no rows.
+    ///
+    /// Used for updates that carry only non-row state (e.g. Kitty placement
+    /// changes) while the render state is clean.
+    pub fn snapshot_header(&mut self) -> DirtyFrame {
+        let _ = self.update_render_state();
+        self.extract_dirty_frame(false, false)
     }
 
     /// Snapshot the current viewport into a full `Frame` and clear dirty flags.
     pub fn snapshot_frame(&mut self) -> Frame {
         let _ = self.update_render_state();
-        let dirty = self.extract_dirty_frame(true);
+        let dirty = self.extract_dirty_frame(true, true);
         let mut frame = Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg);
         frame.apply_dirty_rows(dirty);
         frame
@@ -2532,7 +2549,7 @@ impl Terminal {
             }
         }
         let _ = self.update_render_state();
-        let dirty = self.extract_dirty_frame(true);
+        let dirty = self.extract_dirty_frame(true, true);
         let mut lines: Vec<String> = dirty
             .dirty_rows
             .into_iter()
@@ -2557,7 +2574,7 @@ impl Terminal {
         lines.join("\n")
     }
 
-    fn extract_dirty_frame(&mut self, full: bool) -> DirtyFrame {
+    fn extract_dirty_frame(&mut self, full: bool, include_rows: bool) -> DirtyFrame {
         unsafe {
             let mut cols: u16 = 0;
             let mut rows: u16 = 0;
@@ -2634,6 +2651,18 @@ impl Terminal {
             } else {
                 None
             };
+
+            if !include_rows {
+                return DirtyFrame {
+                    cols,
+                    rows,
+                    default_fg,
+                    default_bg,
+                    cursor,
+                    full: false,
+                    dirty_rows: Vec::new(),
+                };
+            }
 
             #[derive(Clone, Copy)]
             struct ResolvedStyle {
@@ -2992,6 +3021,9 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe {
+            if !self.kitty_iter.is_null() {
+                ffi::ghostty_kitty_graphics_placement_iterator_free(self.kitty_iter);
+            }
             ffi::ghostty_mouse_event_free(self.mouse_event);
             ffi::ghostty_mouse_encoder_free(self.mouse_encoder);
             ffi::ghostty_key_event_free(self.key_event);

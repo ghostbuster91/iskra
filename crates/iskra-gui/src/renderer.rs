@@ -10,7 +10,8 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use iskra_config::ChromeColors;
 use iskra_proto::{
-    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireProgressState, WireScrollbar,
+    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireImageLayer, WirePlacement,
+    WireProgressState, WireScrollbar,
 };
 use iskra_vt::{CursorStyle, Frame, UnderlineStyle};
 use raw_window_handle::{
@@ -20,6 +21,7 @@ use wgpu::util::DeviceExt;
 
 use crate::copymode::CopyMode;
 use crate::flash::FlashMode;
+use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph};
@@ -30,6 +32,7 @@ const KIND_GLYPH_MASK: u32 = 1;
 const KIND_GLYPH_COLOR: u32 = 2;
 const KIND_ROUNDED_CARD: u32 = 3;
 const KIND_UNDERCURL: u32 = 4;
+const KIND_IMAGE: u32 = 5;
 
 /// Height in physical pixels reserved for the native bottom tab strip.
 pub fn tab_bar_height(cell_height: f32) -> f32 {
@@ -72,6 +75,8 @@ pub struct SceneChrome<'a> {
     pub sidebar: &'a SidebarState,
     pub modal: Option<&'a UiModal>,
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
+    /// Kitty graphics placements per visible pane (viewport-relative).
+    pub pane_placements: &'a HashMap<PaneId, Vec<WirePlacement>>,
     pub rename_prompt: Option<&'a str>,
     pub attention_tabs: &'a HashSet<TabId>,
     pub progress: Option<(WireProgressState, Option<u8>)>,
@@ -127,6 +132,16 @@ impl Instance {
         }
     }
 
+    fn image(r: QuadRect, uv: [f32; 4]) -> Self {
+        Self {
+            rect: [r.x, r.y, r.w, r.h],
+            uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+            kind: KIND_IMAGE,
+            _pad: [0; 3],
+        }
+    }
+
     fn glyph(g: &PositionedGlyph) -> Self {
         Self {
             rect: [g.x, g.y, g.entry.width as f32, g.entry.height as f32],
@@ -157,6 +172,23 @@ pub struct RenderTimings {
     pub instances: usize,
 }
 
+/// A Kitty image uploaded as its own RGBA texture.
+struct GpuImage {
+    generation: u64,
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Per-pane Kitty image inputs/outputs for `emit_pane_contents`.
+struct PaneImages<'a> {
+    placements: &'a [WirePlacement],
+    textures: &'a HashMap<ImageKey, GpuImage>,
+    /// `(instance index, image)` for every image quad pushed this frame.
+    marks: &'a mut Vec<(u32, ImageKey)>,
+}
+
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -166,6 +198,10 @@ pub struct GpuRenderer {
     uniform_buf: wgpu::Buffer,
     atlas_tex: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    gpu_images: HashMap<ImageKey, GpuImage>,
+    image_marks: Vec<(u32, ImageKey)>,
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
     instances: Vec<Instance>,
@@ -395,6 +431,13 @@ impl GpuRenderer {
             cache: None,
         });
 
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("iskra-image-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let instance_cap = 8192;
         let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iskra-instances"),
@@ -412,6 +455,10 @@ impl GpuRenderer {
             uniform_buf,
             atlas_tex,
             bind_group,
+            bind_group_layout,
+            image_sampler,
+            gpu_images: HashMap::new(),
+            image_marks: Vec::new(),
             instance_buf,
             instance_cap,
             instances: Vec::with_capacity(instance_cap),
@@ -423,6 +470,157 @@ impl GpuRenderer {
 
     pub fn backend_summary(&self) -> &str {
         &self.backend_summary
+    }
+
+    /// Apply queued Kitty texture uploads / drops in arrival order.
+    pub fn apply_image_ops(&mut self, ops: Vec<ImageOp>, debug: bool) {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        for op in ops {
+            match op {
+                ImageOp::Clear => self.gpu_images.clear(),
+                ImageOp::Drop(key) => {
+                    self.gpu_images.remove(&key);
+                }
+                ImageOp::Upload(img) => {
+                    if img.width == 0
+                        || img.height == 0
+                        || img.width > max_dim
+                        || img.height > max_dim
+                    {
+                        if debug {
+                            eprintln!(
+                                "[iskra:gui] kitty image {}x{} exceeds max texture size {max_dim}; skipped",
+                                img.width, img.height
+                            );
+                        }
+                        self.gpu_images.remove(&img.key);
+                        continue;
+                    }
+                    if self
+                        .gpu_images
+                        .get(&img.key)
+                        .is_some_and(|g| g.generation == img.generation)
+                    {
+                        continue;
+                    }
+                    let t0 = debug.then(Instant::now);
+                    let size = wgpu::Extent3d {
+                        width: img.width,
+                        height: img.height,
+                        depth_or_array_layers: 1,
+                    };
+                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("iskra-kitty-image"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &img.rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(img.width * 4),
+                            rows_per_image: Some(img.height),
+                        },
+                        size,
+                    );
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("iskra-kitty-image-bg"),
+                        layout: &self.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.uniform_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                            },
+                        ],
+                    });
+                    if let Some(t0) = t0 {
+                        eprintln!(
+                            "[iskra:gui] kitty upload pane={} id={} {}x{} ({} KiB) {:.2}ms",
+                            img.key.0.0,
+                            img.key.1,
+                            img.width,
+                            img.height,
+                            img.rgba.len() / 1024,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    self.gpu_images.insert(
+                        img.key,
+                        GpuImage {
+                            generation: img.generation,
+                            width: img.width,
+                            height: img.height,
+                            _texture: texture,
+                            bind_group,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Push image quads for one z-layer of a pane (stable-sorted by `z`), clipped to the pane.
+    fn emit_image_layer(
+        instances: &mut Vec<Instance>,
+        images: &mut PaneImages<'_>,
+        pane_id: PaneId,
+        layer: WireImageLayer,
+        origin: (f32, f32),
+        cell: (f32, f32),
+        clip: QuadRect,
+    ) {
+        if images.placements.is_empty() {
+            return;
+        }
+        let mut layer_placements: Vec<&WirePlacement> = images
+            .placements
+            .iter()
+            .filter(|p| p.layer == layer)
+            .collect();
+        layer_placements.sort_by_key(|p| p.z);
+        for p in layer_placements {
+            let key = (pane_id, p.image_id);
+            let Some(tex) = images.textures.get(&key) else {
+                continue;
+            };
+            let (tw, th) = (tex.width as f32, tex.height as f32);
+            let dest = QuadRect {
+                x: origin.0 + p.col as f32 * cell.0 + p.x_offset as f32,
+                y: origin.1 + p.row as f32 * cell.1 + p.y_offset as f32,
+                w: p.pixel_width as f32,
+                h: p.pixel_height as f32,
+            };
+            let uv = [
+                p.source_x as f32 / tw,
+                p.source_y as f32 / th,
+                (p.source_x + p.source_width) as f32 / tw,
+                (p.source_y + p.source_height) as f32 / th,
+            ];
+            if let Some((r, uv)) = clip_image_quad(dest, uv, clip) {
+                images.marks.push((instances.len() as u32, key));
+                instances.push(Instance::image(r, uv));
+            }
+        }
     }
 
     pub fn last_timings(&self) -> RenderTimings {
@@ -464,6 +662,7 @@ impl GpuRenderer {
         scrollbar: Option<WireScrollbar>,
         hovered_link: Option<(PaneId, u16, u16, &str)>,
         colors: &ChromeColors,
+        images: &mut PaneImages<'_>,
     ) {
         let (origin_x, origin_y) = origin;
         let m = text.metrics();
@@ -483,6 +682,24 @@ impl GpuRenderer {
         let link_row_hover = hovered_link
             .filter(|(pid, _, _, _)| *pid == pane_id)
             .map(|(_, r, c, _)| (r as usize, c as usize));
+        let image_clip = QuadRect {
+            x: origin_x,
+            y: origin_y,
+            w: pw,
+            h: ph,
+        };
+        let cell = (m.width, m.height);
+
+        // Kitty z < i32::MIN/2: below explicit cell backgrounds (above the pane default bg).
+        Self::emit_image_layer(
+            instances,
+            images,
+            pane_id,
+            WireImageLayer::BelowBg,
+            origin,
+            cell,
+            image_clip,
+        );
 
         for r in 0..vis_rows {
             let y = origin_y + r as f32 * m.height;
@@ -658,6 +875,17 @@ impl GpuRenderer {
             );
         }
 
+        // Kitty i32::MIN/2 <= z < 0: above cell backgrounds, below text.
+        Self::emit_image_layer(
+            instances,
+            images,
+            pane_id,
+            WireImageLayer::BelowText,
+            origin,
+            cell,
+            image_clip,
+        );
+
         // Render normal PTY cursor unless Copy Mode owns the cursor on this pane.
         if pane_cm.is_none()
             && let Some(cur) = frame.cursor
@@ -694,6 +922,17 @@ impl GpuRenderer {
         for g in &glyphs[glyph_start..] {
             instances.push(Instance::glyph(g));
         }
+
+        // Kitty z >= 0: above text (UI overlays below still draw on top).
+        Self::emit_image_layer(
+            instances,
+            images,
+            pane_id,
+            WireImageLayer::AboveText,
+            origin,
+            cell,
+            image_clip,
+        );
 
         // Copy Mode block cursor (drawn on top with contrasting glyph, clamped strictly to this pane).
         if let Some(cm) = pane_cm
@@ -951,6 +1190,7 @@ impl GpuRenderer {
 
         self.instances.clear();
         self.glyphs.clear();
+        self.image_marks.clear();
         let mut hitboxes = SceneHitboxes::default();
 
         let m = text.metrics();
@@ -1000,6 +1240,14 @@ impl GpuRenderer {
                         chrome.pane_scrollbars.get(&p.pane).copied(),
                         chrome.hovered_link,
                         colors,
+                        &mut PaneImages {
+                            placements: chrome
+                                .pane_placements
+                                .get(&p.pane)
+                                .map_or(&[], Vec::as_slice),
+                            textures: &self.gpu_images,
+                            marks: &mut self.image_marks,
+                        },
                     );
                 }
 
@@ -1623,6 +1871,14 @@ impl GpuRenderer {
                         chrome.pane_scrollbars.get(&pop.pane).copied(),
                         chrome.hovered_link,
                         colors,
+                        &mut PaneImages {
+                            placements: chrome
+                                .pane_placements
+                                .get(&pop.pane)
+                                .map_or(&[], Vec::as_slice),
+                            textures: &self.gpu_images,
+                            marks: &mut self.image_marks,
+                        },
                     );
                 }
             }
@@ -1642,6 +1898,11 @@ impl GpuRenderer {
                 None,
                 chrome.hovered_link,
                 colors,
+                &mut PaneImages {
+                    placements: &[],
+                    textures: &self.gpu_images,
+                    marks: &mut self.image_marks,
+                },
             );
         }
 
@@ -2489,9 +2750,21 @@ impl GpuRenderer {
             });
             if !self.instances.is_empty() {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.instance_buf.slice(..));
-                pass.draw(0..6, 0..self.instances.len() as u32);
+                // Single draw when no Kitty images are on screen; otherwise switch bind groups
+                // per image quad while preserving exact instance (= layering) order.
+                for (range, image) in draw_segments(self.instances.len() as u32, &self.image_marks)
+                {
+                    let bind_group = match image {
+                        None => &self.bind_group,
+                        Some(key) => match self.gpu_images.get(&key) {
+                            Some(img) => &img.bind_group,
+                            None => continue,
+                        },
+                    };
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.draw(0..6, range);
+                }
             }
         }
 
@@ -2860,6 +3133,36 @@ fn resolve_window_clear_bg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_wgsl_parses_and_validates() {
+        use wgpu::naga;
+        let module =
+            naga::front::wgsl::parse_str(include_str!("shader.wgsl")).expect("WGSL parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("WGSL validates");
+    }
+
+    #[test]
+    fn image_instance_uses_normalized_uv_kind() {
+        let inst = Instance::image(
+            QuadRect {
+                x: 1.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0,
+            },
+            [0.0, 0.25, 1.0, 0.75],
+        );
+        assert_eq!(inst.kind, KIND_IMAGE);
+        assert_eq!(inst.rect, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(inst.uv, [0.0, 0.25, 1.0, 0.75]);
+        assert_eq!(inst.color, [1.0; 4]);
+    }
 
     fn sample_content() -> HelpOverlayContent {
         HelpOverlayContent::build(

@@ -117,7 +117,7 @@ Key takeaways:
 
 - **Total:** `29.60 s` wall time, **7,617 demo frames**, **2.39 GiB** raw VT output (~83 MiB/s sustained), **0 failed renders / 0 failed rasters / 0 input errors** (`7,651` writes in `9.05 s`, avg `1.18 ms`/write).
 - Highlights: `highcon` **6,550 fps**, `whiteout` **6,491 fps**, `sliders` **6,246 fps**, `animate` **5,247 fps**, `fission` **4,974 fps**, `mojibake` (emoji) **4,416 fps**, `luigi` **3,982 fps**, `uniblock` (Unicode) **2,385 fps**, `chunli` **1,437 fps**, `yield` **1.62 s** (`64.1 fps`, `301.7 MiB`), `grid` **480 fps** (`63.9 MiB`), `view` **137.6 fps** (`189.2 MiB`), `xray` **42.5 fps** (`1.77 GiB`, `15.50 s`).
-- Caveat: `notcurses` emitted `2.20 GiB` (`94.4%` of total bytes) of Kitty graphics / bitmap payloads across `xray`/`view`/`yield`; until Slice 4B (Kitty graphics rendering) lands, `libghostty-vt` parses/discards APC image payloads while all cell/truecolor/Unicode/emoji demos render live on Vulkan.
+- Caveat: `notcurses` emitted `2.20 GiB` (`94.4%` of total bytes) of Kitty graphics / bitmap payloads across `xray`/`view`/`yield`. This run predates Kitty graphics rendering ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), so those payloads were parsed and discarded at the time; the numbers need re-measuring with images live.
 
 ### Headless `vtebench 0.3.1` (`beast`, `120×48`, `--max-secs 3`, **554.3 fps**, `563.3 µs/frame` decode+apply+shape)
 
@@ -140,6 +140,15 @@ Key takeaways:
 - Highlights: `highcon` **4,016 fps**, `whiteout` **4,008 fps**, `animate` **3,396 fps**, `fission` **3,174 fps**, `sliders` **3,039 fps**, `mojibake` (emoji) **2,708 fps**, `uniblock` (Unicode) **1,974 fps**, `grid` (128.9 MiB) **245 fps**, `view` (201.9 MiB) **128 fps**.
 
 ---
+
+### Kitty Graphics ([ADR-0006](adr/0006-kitty-graphics-forwarding.md))
+
+- **Generation-gated refresh:** `PaneKitty::refresh` reads one `u64` storage generation per frame build and returns immediately for panes that never used graphics (`kitty_idle_refresh` < 0.05 µs). Placements are recomputed only on generation change, dirty rows (scrolling), or full frames.
+- **Frame-time pixel reads:** Image pixels are copied from `libghostty-vt` storage only when a frame is built for a client, so animation retransmissions overwritten between `FrameAck`s are never serialized.
+- **Header-only placement updates:** Placement changes without dirty rows ship a row-less `WireFrameUpdate` (`Terminal::snapshot_header`) instead of a forced full snapshot.
+- **Byte-string chunks:** `WireImageChunk::bytes` serializes as a single postcard byte string (memcpy) in 4 MiB chunks.
+- **One draw when image-free:** The GPU pass splits into per-image draw segments only where image quads occur.
+- `kitty_retransmit_256_frame` (256×256 RGBA retransmit + refresh + chunking, VT decode included) ≈ **1.1 ms** p50 on `beast`.
 
 ## Regression Guardrails & Telemetry
 

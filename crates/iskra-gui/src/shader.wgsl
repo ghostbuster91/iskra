@@ -4,6 +4,7 @@
 // kind = 2: RGBA color glyph from atlas (emoji)
 // kind = 3: rounded rectangle card with crisp border (native floating UI chrome)
 // kind = 4: wavy undercurl
+// kind = 5: Kitty graphics image (RGBA texture bound in place of the atlas, normalized uv)
 
 struct Uniforms {
     viewport: vec2<f32>,
@@ -21,7 +22,7 @@ var atlas_sampler: sampler;
 
 struct InstanceInput {
     @location(0) rect: vec4<f32>,      // x, y, w, h in pixels
-    @location(1) uv: vec4<f32>,        // u0, v0, u1, v1 in atlas pixels
+    @location(1) uv: vec4<f32>,        // u0, v0, u1, v1 in atlas pixels (normalized for kind 5)
     @location(2) color: vec4<f32>,     // rgba
     @location(3) kind: u32,
 };
@@ -54,7 +55,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
 
     var out: VertexOutput;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = mix(inst.uv.xy, inst.uv.zw, c) / u.atlas_size;
+    let uv = mix(inst.uv.xy, inst.uv.zw, c);
+    out.uv = select(uv / u.atlas_size, uv, inst.kind == 5u);
     out.local_px = c * inst.rect.zw;
     out.size_px = inst.rect.zw;
     out.color = inst.color;
@@ -72,6 +74,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb, in.color.a * a);
     }
     if in.kind == 2u {
+        let tex = textureSample(atlas_tex, atlas_sampler, in.uv);
+        return vec4<f32>(tex.rgb, tex.a * in.color.a);
+    }
+    if in.kind == 5u {
         let tex = textureSample(atlas_tex, atlas_sampler, in.uv);
         return vec4<f32>(tex.rgb, tex.a * in.color.a);
     }

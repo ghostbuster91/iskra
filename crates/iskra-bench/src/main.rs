@@ -26,6 +26,7 @@ use iskra_gui::text::TextEngine;
 use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
 use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
 use iskra_server::convert::dirty_frame_to_wire;
+use iskra_server::kitty::{ClientImages, PaneKitty};
 use iskra_server::server::run_server;
 use iskra_vt::{Frame, Key, Terminal};
 
@@ -378,6 +379,103 @@ fn bench_vt_snapshot_sparse(iters: usize) -> BenchResult {
     )
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Kitty `a=T` direct transmission split into protocol-sized (4 KiB) base64 chunks.
+fn build_kitty_transmit(id: u32, width: u32, height: u32, rgba: &[u8], action: &str) -> Vec<u8> {
+    let payload = base64_encode(rgba);
+    let mut out = Vec::with_capacity(payload.len() + payload.len() / 4096 * 16 + 64);
+    let mut chunks = payload.as_bytes().chunks(4096).peekable();
+    let mut first = true;
+    while let Some(c) = chunks.next() {
+        let more = u8::from(chunks.peek().is_some());
+        let ctrl = if first {
+            format!("a={action},f=32,s={width},v={height},i={id},q=2,C=1,m={more}")
+        } else {
+            format!("m={more}")
+        };
+        first = false;
+        out.extend_from_slice(format!("\x1b_G{ctrl};").as_bytes());
+        out.extend_from_slice(c);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out
+}
+
+/// Animation-style workload (notcurses `xray`/`view`): retransmit a 256x256 RGBA image under an
+/// existing placement, then run the server-side placement refresh + per-client chunk delivery.
+fn bench_kitty_retransmit(iters: usize) -> BenchResult {
+    let (w, h) = (256u32, 256u32);
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    let frames: Vec<Vec<u8>> = (0..2u8)
+        .map(|k| {
+            let rgba: Vec<u8> = (0..w * h * 4)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(k))
+                .collect();
+            build_kitty_transmit(1, w, h, &rgba, "t")
+        })
+        .collect();
+    term.vt_write(&build_kitty_transmit(
+        1,
+        w,
+        h,
+        &vec![0; (w * h * 4) as usize],
+        "T",
+    ));
+    let mut kitty = PaneKitty::default();
+    let mut client = ClientImages::default();
+    let mut msgs = Vec::new();
+    kitty.refresh(&mut term, true, true);
+    client.sync_pane(PaneId(1), &kitty, &term, &mut msgs);
+    let mut bytes = 0usize;
+    let result = measure("kitty_retransmit_256_frame", 5, iters, String::new(), |i| {
+        term.vt_write(&frames[i % 2]);
+        let placements = kitty.refresh(&mut term, false, false);
+        msgs.clear();
+        bytes = client.sync_pane(PaneId(1), &kitty, &term, &mut msgs);
+        black_box((placements, &msgs));
+    });
+    BenchResult {
+        note: format!("{}KiB RGBA vt+refresh+chunk", bytes / 1024),
+        ..result
+    }
+}
+
+/// Zero-overhead guard: placement refresh on a pane that never used Kitty graphics.
+fn bench_kitty_idle_refresh(iters: usize) -> BenchResult {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    term.vt_write(&build_telescope_ansi(0));
+    let mut kitty = PaneKitty::default();
+    measure(
+        "kitty_idle_refresh",
+        10,
+        iters,
+        "no images, rows dirty".to_string(),
+        |_| {
+            black_box(kitty.refresh(&mut term, true, false));
+        },
+    )
+}
+
 fn bench_vt_snapshot_osc8(iters: usize) -> BenchResult {
     let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
     let mut samples = Vec::with_capacity(iters);
@@ -423,6 +521,7 @@ fn bench_ipc_wire(iters: usize) -> (BenchResult, BenchResult) {
                 },
                 0b00011,
                 true,
+                None,
                 None,
             );
             encode_frame(&ServerMsg::FrameUpdate(upd), &mut wire_bytes).expect("encode");
@@ -1249,6 +1348,12 @@ fn main() -> ExitCode {
                 results.push(r);
             }
         }
+    }
+    if want("kitty_retransmit_256_frame") {
+        results.push(bench_kitty_retransmit(cfg.iters));
+    }
+    if want("kitty_idle_refresh") {
+        results.push(bench_kitty_idle_refresh(cfg.iters));
     }
     if want("server_e2e_frame_ack_burst") {
         results.push(bench_server_e2e(cfg.iters));

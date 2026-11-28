@@ -22,13 +22,14 @@ use iskra_proto::{
     UiPromptId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
     WireUiPromptKind, WireUiPromptResult,
 };
-use iskra_vt::{Terminal, TerminalEvent, Theme};
+use iskra_vt::{KittyGraphicsOptions, Terminal, TerminalEvent, Theme};
 
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
     wire_to_key_input, wire_to_mouse_input,
 };
+use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::status::ProgramStatusStore;
@@ -68,6 +69,8 @@ struct Pane {
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
     immediate_flush_requested: bool,
+    /// Kitty graphics placements/images last published to clients.
+    kitty: PaneKitty,
     pty_token: Option<RegistrationToken>,
     perf: PanePerf,
 }
@@ -217,6 +220,8 @@ struct ClientConn {
     event_sub: Option<EventSubscription>,
     in_flight_frame: Option<(u64, Instant)>,
     next_frame_seq: u64,
+    /// Kitty images already delivered to this client.
+    images: ClientImages,
     token: Option<RegistrationToken>,
 }
 
@@ -227,6 +232,7 @@ struct ServerState {
     theme: Theme,
     scrollback_lines: usize,
     config_shell: Option<String>,
+    graphics: KittyGraphicsOptions,
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
@@ -280,6 +286,7 @@ impl ServerState {
         let theme = wire_theme_to_vt(&cfg.wire_theme());
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
+        let graphics = graphics_options(&cfg.graphics);
         Self {
             loop_handle,
             socket_path,
@@ -287,6 +294,7 @@ impl ServerState {
             theme,
             scrollback_lines,
             config_shell,
+            graphics,
             sessions: HashMap::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
@@ -351,6 +359,7 @@ impl ServerState {
                 event_sub: None,
                 in_flight_frame: None,
                 next_frame_seq: 1,
+                images: ClientImages::default(),
                 token: Some(token),
             },
         );
@@ -764,6 +773,8 @@ impl ServerState {
                     .and_then(|c| c.attached_session);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
+                    // The GUI drops all textures on `Attached`; resend on demand.
+                    client.images.clear();
                 }
                 self.bump_client_focus_seq(client_id, true);
                 if prev_session != Some(session_id) {
@@ -1637,6 +1648,7 @@ impl ServerState {
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
                     client.in_flight_frame = None;
+                    client.images.clear();
                 }
                 if prev_session != Some(session_id) {
                     if let Some(old_sid) = prev_session
@@ -2044,8 +2056,14 @@ impl ServerState {
                         }
                         self.scrollback_lines = cfg.terminal.scrollback_lines;
                         self.config_shell = cfg.terminal.shell.clone();
+                        let graphics = graphics_options(&cfg.graphics);
+                        let graphics_changed = graphics != self.graphics;
+                        self.graphics = graphics;
                         for pane in self.panes.values_mut() {
                             pane.terminal.set_scrollback_lines(self.scrollback_lines);
+                            if graphics_changed {
+                                pane.terminal.set_kitty_graphics(&graphics);
+                            }
                         }
                         self.apply_theme_to_all_panes(wire_theme_to_vt(&cfg.wire_theme()));
                         let attached: Vec<ClientId> = self
@@ -2137,7 +2155,7 @@ impl ServerState {
 
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let terminal = Terminal::new_with_config(
+        let mut terminal = Terminal::new_with_config(
             cols,
             rows,
             cell_width_px,
@@ -2146,6 +2164,7 @@ impl ServerState {
             self.scrollback_lines,
         )
         .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
+        terminal.set_kitty_graphics(&self.graphics);
 
         let pixel_w = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
         let pixel_h = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
@@ -2221,6 +2240,7 @@ impl ServerState {
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
                 immediate_flush_requested: false,
+                kitty: PaneKitty::default(),
                 pty_token: Some(token),
                 perf: PanePerf::default(),
             },
@@ -3205,7 +3225,17 @@ impl ServerState {
         force_full: bool,
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
-        let dirty = pane.terminal.snapshot_dirty(force_full)?;
+        let dirty = pane.terminal.snapshot_dirty(force_full);
+        let placements = pane
+            .kitty
+            .refresh(&mut pane.terminal, dirty.is_some(), force_full);
+        let dirty = match dirty {
+            Some(dirty) => dirty,
+            // Placement-only change (e.g. image retransmitted under an existing placement):
+            // ship a row-less header update instead of a full snapshot.
+            None if placements.is_some() => pane.terminal.snapshot_header(),
+            None => return None,
+        };
         let scrollbar = pane.terminal.scrollbar();
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
         let mouse_tracking = pane.terminal.mouse_tracking_enabled();
@@ -3221,7 +3251,44 @@ impl ServerState {
             kitty_flags,
             mouse_tracking,
             title,
+            placements,
         ))
+    }
+
+    /// Deliver any Kitty images `update` may reference (and drops for images no
+    /// longer referenced) to `client_id`, then the frame itself, preserving the
+    /// "image data before first reference" ordering on the client's stream.
+    fn send_pane_frame_to_client(
+        &mut self,
+        client_id: ClientId,
+        update: iskra_proto::WireFrameUpdate,
+    ) -> u64 {
+        let pane_id = update.pane;
+        let mut msgs = Vec::new();
+        let mut image_bytes = 0;
+        if let (Some(pane), Some(client)) =
+            (self.panes.get(&pane_id), self.clients.get_mut(&client_id))
+        {
+            image_bytes = client
+                .images
+                .sync_pane(pane_id, &pane.kitty, &pane.terminal, &mut msgs);
+        }
+        if !msgs.is_empty() {
+            let t0 = self.debug_render.then(Instant::now);
+            for msg in &msgs {
+                self.send_to_client(client_id, msg);
+            }
+            if let Some(t0) = t0 {
+                eprintln!(
+                    "[iskra:srv] +{}ms pane={} kitty msgs={} image_bytes={image_bytes} enqueue={:.2}ms",
+                    self.start_time.elapsed().as_millis(),
+                    pane_id.0,
+                    msgs.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+        }
+        self.send_frame_to_client(client_id, update)
     }
 
     fn send_frame_to_client(
@@ -3255,7 +3322,7 @@ impl ServerState {
             .unwrap_or_default();
         for pid in visible {
             if let Some(upd) = self.build_frame_update(pid, true) {
-                self.send_frame_to_client(client_id, upd);
+                self.send_pane_frame_to_client(client_id, upd);
             }
         }
     }
@@ -3290,7 +3357,7 @@ impl ServerState {
             for pid in visible {
                 if let Some(upd) = self.build_frame_update(pid, true) {
                     for &cid in &clients {
-                        self.send_frame_to_client(cid, upd.clone());
+                        self.send_pane_frame_to_client(cid, upd.clone());
                     }
                 }
             }
@@ -3342,7 +3409,7 @@ impl ServerState {
             } else {
                 update.as_ref().unwrap().clone()
             };
-            let seq = self.send_frame_to_client(cid, frame_msg);
+            let seq = self.send_pane_frame_to_client(cid, frame_msg);
             if let Some(sms) = snap_ms
                 && let Some(pane) = self.panes.get_mut(&pane_id)
             {
@@ -3373,6 +3440,23 @@ impl ServerState {
         let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
         };
+        let client_ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        for cid in client_ids {
+            let dropped = self
+                .clients
+                .get_mut(&cid)
+                .map(|c| c.images.forget_pane(pane_id))
+                .unwrap_or_default();
+            for image_id in dropped {
+                self.send_to_client(
+                    cid,
+                    &ServerMsg::ImageDrop {
+                        pane: pane_id,
+                        image_id,
+                    },
+                );
+            }
+        }
         let exit_status = pane.pty.try_reap();
         if let Some(token) = pane.pty_token {
             self.loop_handle.remove(token);
@@ -4579,6 +4663,107 @@ mod tests {
             }
             other => panic!("expected HyperlinkUri, got {other:?}"),
         }
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    /// Read until a `FrameUpdate` for `pane` whose placements reference `image_id`,
+    /// asserting the matching `ImageData` arrived on the stream first.
+    fn wait_image_frame(stream: &mut UnixStream, pane: PaneId, image_id: u32) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut delivered: Option<u64> = None;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for image {image_id} frame"
+            );
+            match read_frame_blocking::<_, ServerMsg>(stream).unwrap() {
+                Some(ServerMsg::ImageData(c)) if c.pane == pane && c.image_id == image_id => {
+                    assert_eq!(c.width, 2);
+                    assert_eq!(c.format, iskra_proto::WireImageFormat::Rgba);
+                    assert_eq!(c.bytes.len(), 16);
+                    delivered = Some(c.generation);
+                }
+                Some(ServerMsg::FrameUpdate(upd)) if upd.pane == pane => {
+                    let Some(p) = upd
+                        .placements
+                        .as_ref()
+                        .and_then(|ps| ps.iter().find(|p| p.image_id == image_id))
+                    else {
+                        continue;
+                    };
+                    assert_eq!(
+                        delivered,
+                        Some(p.image_generation),
+                        "ImageData must precede the FrameUpdate that references it"
+                    );
+                    write_frame_blocking(stream, &ClientMsg::FrameAck { seq: upd.seq }).unwrap();
+                    return p.image_generation;
+                }
+                Some(ServerMsg::FrameUpdate(upd)) => {
+                    write_frame_blocking(stream, &ClientMsg::FrameAck { seq: upd.seq }).unwrap();
+                }
+                Some(_) => {}
+                None => panic!("server disconnected unexpectedly"),
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_images_are_delivered_before_frames_and_to_late_clients() {
+        let sock = temp_sock("kitty-ipc");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let attach = |name: &str| {
+            let mut gui = connect_ready(&sock);
+            write_frame_blocking(
+                &mut gui,
+                &ClientMsg::Attach {
+                    session: Some(name.to_string()),
+                    cols: 80,
+                    rows: 24,
+                    cell_width_px: 10,
+                    cell_height_px: 20,
+                },
+            )
+            .unwrap();
+            let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::Attached { pane, .. }) => pane,
+                other => panic!("expected Attached, got {other:?}"),
+            };
+            (gui, pane)
+        };
+        let (mut gui_a, pane) = attach("kitty");
+
+        // 2x2 RGBA image id 77, transmitted and placed by a real PTY child.
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane,
+                text:
+                    "printf '\\033_Ga=T,f=32,s=2,v=2,i=77,q=2;/wAA/wD/AP8AAP//////gA==\\033\\\\'\n"
+                        .to_string(),
+                refuse_if_waiting: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+        let generation_a = wait_image_frame(&mut gui_a, pane, 77);
+
+        // A second client attaching later receives the stored image with its first full frame.
+        let (mut gui_b, pane_b) = attach("kitty");
+        assert_eq!(pane_b, pane);
+        assert_eq!(wait_image_frame(&mut gui_b, pane, 77), generation_a);
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();

@@ -3,8 +3,8 @@
 use iskra_proto::{
     PaneId, WireAgentState, WireBlockedKind, WireCell, WireCellRun, WireCellWidth, WireCursor,
     WireCursorStyle, WireFrameUpdate, WireKeyAction, WireKeyEvent, WireMouseAction,
-    WireMouseButton, WireMouseEvent, WireProgressState, WireRgb, WireScrollbar, WireSearchMatch,
-    WireSelectionMode, WireTheme, WireUnderline, pack_cell_flags,
+    WireMouseButton, WireMouseEvent, WirePlacement, WireProgressState, WireRgb, WireScrollbar,
+    WireSearchMatch, WireSelectionMode, WireTheme, WireUnderline, pack_cell_flags,
 };
 use iskra_vt::{
     BlockedKind, Cell, CellWidth, CursorState, CursorStyle, DirtyFrame, ExtractMode, Key,
@@ -278,6 +278,7 @@ pub fn dirty_frame_to_wire(
     kitty_flags: u8,
     mouse_tracking: bool,
     title: Option<String>,
+    placements: Option<Vec<WirePlacement>>,
 ) -> WireFrameUpdate {
     WireFrameUpdate {
         seq: 0,
@@ -297,6 +298,7 @@ pub fn dirty_frame_to_wire(
             .into_iter()
             .map(|(y, row)| (y, encode_row_runs(row)))
             .collect(),
+        placements,
     }
 }
 

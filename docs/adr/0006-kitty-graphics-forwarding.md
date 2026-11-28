@@ -1,0 +1,75 @@
+# ADR-0006: Kitty Graphics Forwarding & GPU Compositing
+
+- **Status:** Accepted
+- **Date:** 2026-11-27
+
+## Context
+
+Kitty graphics protocol payloads (APC `ESC _ G … ESC \`) were parsed and discarded by `libghostty-vt`, because iskra never set an image storage limit or installed a PNG decoder. Image tools (`kitty +kitten icat`, `chafa`, `notcurses`, image.nvim, yazi/ranger previews) showed nothing. In the `notcurses-demo` benchmark, 94% of the emitted bytes were bitmaps that were never rendered.
+
+`libghostty-vt` already provides a complete embedder API (`<ghostty/vt/kitty_graphics.h>`):
+- Per-screen image storage, with chunk reassembly, zlib inflation, quota accounting and query replies.
+- A placement iterator.
+- `ghostty_kitty_graphics_placement_render_info`, which returns viewport position, pixel size and source rect in one call.
+- Generation stamps that increase monotonically across the process: one for the whole storage and one per image.
+
+PNG decoding is delegated to the embedder through `GHOSTTY_SYS_OPT_DECODE_PNG`.
+
+Constraints:
+- [ADR-0001](0001-single-parse-client-server.md): VT is parsed exactly once, on the server. The GUI never sees escape sequences.
+- 1-in-flight `FrameAck` pacing and a 0 ms interactive flush. Panes that don't use graphics must pay nothing.
+- A single wire message is capped at `MAX_FRAME_LEN` (32 MiB), but decoded images can be larger.
+- Several clients can attach to one session at different times.
+
+## Decision
+
+1. **The server owns all protocol state; `iskra-vt` stays a thin wrapper.**
+   - `Terminal::set_kitty_graphics(&KittyGraphicsOptions)` sets the storage limit and the allowed transmission media. The `[graphics]` config section provides these values, and they hot-reload.
+   - A process-global PNG decoder uses the pure-Rust `png` crate and normalizes to RGBA8. It is installed once.
+   - `kitty_generation()`, `kitty_placements()` and `kitty_image()` expose storage. Borrowed pixels are tied to `&Terminal`, so the borrow checker enforces the library rule that "handles are invalid after the next mutation".
+2. **Change detection is driven by generations, and pixels are read when a frame is built.**
+   - `PaneKitty::refresh` (`iskra-server/src/kitty.rs`) recomputes placements only when one of these holds:
+     - the storage generation changed (any transmit, place or delete, including switching between the main and alternate screens);
+     - rows are dirty, since scrolling moves placements;
+     - a full frame is requested.
+   - A generation of `0` together with no published state returns immediately.
+   - Pixels are copied out of `libghostty-vt` storage only when a frame is actually built for a client. Under `FrameAck` pacing, retransmissions that are overwritten between frames (animations) are therefore coalesced automatically. The server keeps no pixel cache.
+3. **Wire contract (`PROTOCOL_VERSION = 15`).**
+   - `WireFrameUpdate::placements: Option<Vec<WirePlacement>>`:
+     - `None` means unchanged.
+     - `Some(vec![])` means clear.
+     - Full frames always carry `Some`.
+     - A placement-only change produces a header-only update (`Terminal::snapshot_header`) with no rows.
+   - `ServerMsg::ImageData(WireImageChunk)` carries decoded pixels in in-order chunks of `IMAGE_CHUNK_BYTES` (4 MiB). They are encoded as a postcard byte string, so there is no per-byte overhead.
+   - `ServerMsg::ImageDrop { pane, image_id }` lets clients free textures early.
+   - **Ordering invariant:** on each client's stream, all `ImageData` an update refers to is queued before that `FrameUpdate`.
+4. **Delivery is tracked per client.** `ClientConn::images` (`ClientImages`) records `pane → image id → generation` delivered. The rules:
+   - A late or reattaching client receives everything its first full frame refers to.
+   - The record is reset on `Attach` and `SwitchSession`, because the GUI clears its textures on `Attached`.
+   - When a pane exits, an `ImageDrop` is sent for each of its images.
+5. **GPU compositing in `iskra-gui`.**
+   - Each image is uploaded as its own `Rgba8Unorm` texture with a Linear sampler. It reuses the existing pipeline and bind group layout, with a new instance kind `5` that takes normalized UVs.
+   - Image quads are clipped on the CPU against the pane rect (UVs are trimmed proportionally), which matches the renderer's existing no-scissor design.
+   - Layering follows the Kitty z thresholds inside `emit_pane_contents`:
+
+     | Layer | z range | Drawn |
+     | :--- | :--- | :--- |
+     | `BelowBg` | `z < i32::MIN/2` | after the pane's default bg, before explicit cell bgs |
+     | `BelowText` | `i32::MIN/2 ≤ z < 0` | after bgs, search and selection, before the cursor and glyphs |
+     | `AboveText` | `z ≥ 0` | after glyphs, before the copy-mode cursor, flash, scrollbar and all chrome |
+
+   - The single draw call is split into segments only where image quads occur, so frames with no images still issue exactly one draw.
+   - A placement is drawn with whatever texture is resident for its `(pane, image_id)`, even if that texture's generation is newer or older. Retransmitted animation frames therefore never blank for a frame.
+
+## Consequences
+
+- **Pros:**
+  - Kitty images render with zero escape-sequence handling outside `libghostty-vt`, which keeps the single-parse invariant.
+  - No measurable overhead when graphics are unused. `kitty_idle_refresh` is below 0.05 µs. `vt_snapshot_dirty_sparse` and `server_key_to_frame_single_char` stay within noise of the pre-change baseline.
+  - Animations coalesce under the existing backpressure. A slow client holds back only its own pane frames, through the existing busy-writer check.
+- **Tradeoffs and guardrails:**
+  - `PROTOCOL_VERSION` bumps from `14` to `15`.
+  - Pixels cross the socket decoded: RGBA is about 4 bytes per pixel, while PNG is often 5 to 20 times smaller. Each client receives its own copy. Remote (SSH) transport may want compression later.
+  - Unicode-placeholder (virtual) placements (`U+10EEEE`) are stored but **not drawn yet**. That is a follow-up: render placeholder cells by decoding the image and placement ids and the row/column diacritics per cell.
+  - Images larger than the device's `max_texture_dimension_2d` are skipped. They are logged under `ISKRA_DEBUG_RENDER`.
+  - Texture filtering happens on sRGB-encoded values. This is slightly gamma-incorrect when images are scaled, the same as most terminals.

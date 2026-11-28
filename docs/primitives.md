@@ -12,7 +12,7 @@ Traditional `tmux` endured for decades because its core model was simple and scr
 
 ### Pillar 1: Single-Parse Modern VT Substrate (`iskra-vt` / `libghostty-vt`)
 - Raw PTY bytes are parsed **once** inside `iskra-server` ([ADR-0001](adr/0001-single-parse-client-server.md)).
-- Modern terminal protocols work natively without passthrough hacks: Kitty keyboard protocol, `OSC 7` (CWD), `OSC 8` (hyperlinks), `OSC 9`/`777` (notifications & progress), `OSC 52` (clipboard), `OSC 133` (semantic prompts), DEC mode 2026 (synchronized output), standard **`OSC 7501`** (Program Status Protocol), and upcoming Kitty graphics rendering.
+- Modern terminal protocols work natively without passthrough hacks: Kitty keyboard protocol, `OSC 7` (CWD), `OSC 8` (hyperlinks), `OSC 9`/`777` (notifications & progress), `OSC 52` (clipboard), `OSC 133` (semantic prompts), DEC mode 2026 (synchronized output), standard **`OSC 7501`** (Program Status Protocol), and Kitty graphics rendering.
 
 ### Pillar 2: Symmetric Control Plane — Commands In + Event Stream Out
 - **Commands In (`iskra <verb> --json`):** Every layout, pane, tab, session, status, capture, and send operation is addressable over structured RPC with deterministic `--json` output.
@@ -58,5 +58,5 @@ With single-parse VT, multi-pane GPU chrome, `OSC 7501`, and the general event s
 
 1. **General Event Stream (`iskra events --json`)** — *Implemented* ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md), see [docs/workflows.md](workflows.md)).
 2. **Command Palette & Scriptable Native UI Primitives (`iskra input` / `iskra pick`)** — *Implemented* (`PROTOCOL_VERSION = 13`, see [docs/workflows.md](workflows.md)).
-3. **Kitty Graphics Protocol Rendering** — Forward parsed Kitty graphics placements and image chunks from `iskra-server` to `iskra-gui` for GPU texture rendering alongside text cells.
+3. **Kitty Graphics Protocol Rendering** — *Implemented* (`PROTOCOL_VERSION = 15`, [ADR-0006](adr/0006-kitty-graphics-forwarding.md)); Unicode-placeholder (virtual) placements remain a follow-up.
 4. **Remote Transport over SSH** — Attach `iskra-gui` and `iskra` CLI to a remote `iskra-server` over an SSH transport using the existing `iskra-proto` wire protocol.

@@ -20,6 +20,43 @@ pub const DEFAULT_WINDOW_WIDTH: u32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 680;
 pub const DEFAULT_SCROLLBACK_LINES: usize = 100_000;
 pub const DEFAULT_SIDEBAR_WIDTH_COLS: u16 = 28;
+pub const DEFAULT_GRAPHICS_STORAGE_LIMIT_MB: u64 = 320;
+/// Upper bound for `graphics.storage_limit_mb` (16 GiB).
+pub const MAX_GRAPHICS_STORAGE_LIMIT_MB: u64 = 16 * 1024;
+
+/// `[graphics]`: Kitty graphics protocol settings (applied by `iskra-server`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsConfig {
+    pub enabled: bool,
+    /// Per-pane image storage limit in MiB.
+    pub storage_limit_mb: u64,
+    pub allow_file: bool,
+    pub allow_temp_file: bool,
+    pub allow_shared_mem: bool,
+}
+
+impl Default for GraphicsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            storage_limit_mb: DEFAULT_GRAPHICS_STORAGE_LIMIT_MB,
+            allow_file: true,
+            allow_temp_file: true,
+            allow_shared_mem: true,
+        }
+    }
+}
+
+impl GraphicsConfig {
+    /// Effective storage limit in bytes (`0` when disabled).
+    pub fn storage_limit_bytes(&self) -> u64 {
+        if self.enabled {
+            self.storage_limit_mb * 1024 * 1024
+        } else {
+            0
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarConfig {
@@ -303,6 +340,7 @@ pub struct Config {
     pub chrome_overrides: ChromeOverrides,
     pub keys: KeysConfig,
     pub sidebar: SidebarConfig,
+    pub graphics: GraphicsConfig,
     pub worktree: WorktreeConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
 }
@@ -317,6 +355,7 @@ impl Default for Config {
             chrome_overrides: ChromeOverrides::default(),
             keys: KeysConfig::default(),
             sidebar: SidebarConfig::default(),
+            graphics: GraphicsConfig::default(),
             worktree: WorktreeConfig::default(),
             layouts: BTreeMap::new(),
         }
@@ -391,6 +430,13 @@ impl Config {
                         continue;
                     };
                     parse_sidebar_section(tbl, &mut cfg.sidebar, &mut warnings);
+                }
+                "graphics" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`graphics` must be a table".to_string());
+                        continue;
+                    };
+                    parse_graphics_section(tbl, &mut cfg.graphics, &mut warnings);
                 }
                 "worktree" => {
                     let Some(tbl) = value.as_table() else {
@@ -957,6 +1003,39 @@ fn parse_sidebar_section(
     }
 }
 
+fn parse_graphics_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut GraphicsConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        let flag = match k.as_str() {
+            "enabled" => Some(&mut out.enabled),
+            "allow_file" => Some(&mut out.allow_file),
+            "allow_temp_file" => Some(&mut out.allow_temp_file),
+            "allow_shared_mem" => Some(&mut out.allow_shared_mem),
+            _ => None,
+        };
+        if let Some(flag) = flag {
+            match v.as_bool() {
+                Some(b) => *flag = b,
+                None => warnings.push(format!("`graphics.{k}` must be a boolean")),
+            }
+            continue;
+        }
+        match k.as_str() {
+            "storage_limit_mb" => match v.as_i64() {
+                Some(n) if n >= 0 => {
+                    out.storage_limit_mb = (n as u64).min(MAX_GRAPHICS_STORAGE_LIMIT_MB);
+                }
+                _ => warnings
+                    .push("`graphics.storage_limit_mb` must be a non-negative integer".to_string()),
+            },
+            other => warnings.push(format!("unknown key `graphics.{other}`")),
+        }
+    }
+}
+
 fn parse_worktree_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut WorktreeConfig,
@@ -1174,6 +1253,16 @@ leader = "ctrl+b"
 enabled = false
 width_cols = 28
 
+[graphics]
+# Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).
+enabled = true
+# Per-pane image storage limit in MiB (0 disables image storage).
+storage_limit_mb = 320
+# Allowed transmission media besides direct (inline) data:
+allow_file = true
+allow_temp_file = true
+allow_shared_mem = true
+
 [worktree]
 dir_suffix = "__worktrees"
 default_agent = "claude"
@@ -1206,6 +1295,26 @@ mod tests {
         assert_eq!(cfg.theme.name, "kanagawa");
         assert!((cfg.font.size - 12.0).abs() < 1e-4);
         assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "b");
+    }
+
+    #[test]
+    fn parses_graphics_section() {
+        let (cfg, warnings) = Config::parse_toml(
+            "[graphics]\nenabled = false\nstorage_limit_mb = 64\nallow_file = false\nbogus = 1\n",
+        )
+        .unwrap();
+        assert_eq!(warnings, vec!["unknown key `graphics.bogus`".to_string()]);
+        assert!(!cfg.graphics.enabled);
+        assert_eq!(cfg.graphics.storage_limit_mb, 64);
+        assert!(!cfg.graphics.allow_file);
+        assert!(cfg.graphics.allow_temp_file);
+        assert_eq!(cfg.graphics.storage_limit_bytes(), 0);
+
+        let (cfg, warnings) =
+            Config::parse_toml("[graphics]\nstorage_limit_mb = -1\nenabled = \"yes\"\n").unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(cfg.graphics, GraphicsConfig::default());
+        assert_eq!(cfg.graphics.storage_limit_bytes(), 320 * 1024 * 1024);
     }
 
     #[test]

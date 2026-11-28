@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -637,6 +637,123 @@ pub struct WireFrameUpdate {
     /// When `false`, only rows marked dirty by `libghostty-vt` are present.
     pub full: bool,
     pub dirty_rows: Vec<(u16, Vec<WireCellRun>)>,
+    /// Kitty graphics placements visible in this pane's viewport.
+    /// `None` = unchanged since the previous update; `Some(vec![])` = clear all.
+    /// Always `Some` when `full` is `true`. Every referenced image is delivered via
+    /// `ServerMsg::ImageData` before the update that first references it.
+    pub placements: Option<Vec<WirePlacement>>,
+}
+
+/// Maximum pixel payload bytes carried by a single `ServerMsg::ImageData` chunk.
+pub const IMAGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Kitty z-layer of a placement relative to the cell grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WireImageLayer {
+    /// Below non-default cell backgrounds (`z < i32::MIN / 2`).
+    BelowBg,
+    /// Above cell backgrounds, below text (`i32::MIN / 2 <= z < 0`).
+    BelowText,
+    /// Above text (`z >= 0`).
+    AboveText,
+}
+
+/// One visible Kitty graphics placement with server-resolved geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    /// Image generation this placement was resolved against (matches `WireImageChunk::generation`).
+    pub image_generation: u64,
+    pub z: i32,
+    pub layer: WireImageLayer,
+    /// Viewport-relative top-left cell (row may be negative when partially scrolled off).
+    pub col: i32,
+    pub row: i32,
+    /// Pixel offset inside the top-left cell.
+    pub x_offset: u32,
+    pub y_offset: u32,
+    /// Rendered size in (server-side cell-metric) pixels.
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    /// Source rectangle in image pixels.
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+/// Pixel format of decoded image data (no PNG / compression on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WireImageFormat {
+    Rgb,
+    Rgba,
+    Gray,
+    GrayAlpha,
+}
+
+impl WireImageFormat {
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+            Self::Gray => 1,
+            Self::GrayAlpha => 2,
+        }
+    }
+}
+
+/// A chunk of one image's decoded pixels. Chunks for a given `(pane, image_id, generation)`
+/// arrive in order with increasing `offset`; the image is complete when
+/// `offset + bytes.len() == total_len`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireImageChunk {
+    pub pane: PaneId,
+    pub image_id: u32,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: WireImageFormat,
+    pub total_len: u32,
+    pub offset: u32,
+    #[serde(with = "serde_byte_buf")]
+    pub bytes: Vec<u8>,
+}
+
+/// Serialize `Vec<u8>` as a single byte string (memcpy) instead of a per-element sequence.
+mod serde_byte_buf {
+    use std::fmt;
+
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a byte string")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_byte_buf(BytesVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,6 +1138,13 @@ pub enum ServerMsg {
     LayoutUpdate(LayoutSnapshot),
     OverviewUpdate(Vec<SessionOverview>),
     FrameUpdate(WireFrameUpdate),
+    /// Kitty graphics pixel data; always sent before the `FrameUpdate` that references it.
+    ImageData(WireImageChunk),
+    /// The server no longer references this image; clients may free its texture.
+    ImageDrop {
+        pane: PaneId,
+        image_id: u32,
+    },
     Sessions(Vec<SessionInfo>),
     PaneCreated {
         session: SessionId,
@@ -1178,6 +1302,75 @@ mod tests {
         reader.read_available(&mut slice2).unwrap();
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(msg));
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), None);
+    }
+
+    #[test]
+    fn image_chunk_encodes_bytes_compactly_and_roundtrips() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let msg = ServerMsg::ImageData(WireImageChunk {
+            pane: PaneId(3),
+            image_id: 42,
+            generation: 99,
+            width: 128,
+            height: 128,
+            format: WireImageFormat::Rgba,
+            total_len: 64 * 1024,
+            offset: 0,
+            bytes: bytes.clone(),
+        });
+        let mut wire = Vec::new();
+        encode_frame(&msg, &mut wire).unwrap();
+        // Length prefix + small header + raw bytes (no per-byte overhead).
+        assert!(wire.len() < bytes.len() + 64, "wire len {}", wire.len());
+
+        let mut reader = FrameReader::new();
+        let mut slice = &wire[..];
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(msg));
+    }
+
+    #[test]
+    fn frame_update_with_placements_roundtrips() {
+        let placement = WirePlacement {
+            image_id: 1,
+            placement_id: 2,
+            image_generation: 3,
+            z: -1,
+            layer: WireImageLayer::BelowText,
+            col: 4,
+            row: -2,
+            x_offset: 1,
+            y_offset: 2,
+            pixel_width: 100,
+            pixel_height: 50,
+            source_x: 0,
+            source_y: 0,
+            source_width: 100,
+            source_height: 50,
+        };
+        let msg = ServerMsg::FrameUpdate(WireFrameUpdate {
+            seq: 1,
+            pane: PaneId(1),
+            cols: 80,
+            rows: 24,
+            default_fg: WireRgb { r: 1, g: 2, b: 3 },
+            default_bg: WireRgb { r: 4, g: 5, b: 6 },
+            cursor: None,
+            scrollbar: WireScrollbar::default(),
+            kitty_flags: 0,
+            mouse_tracking: false,
+            title: None,
+            full: false,
+            dirty_rows: Vec::new(),
+            placements: Some(vec![placement]),
+        });
+        let mut wire = Vec::new();
+        encode_frame(&msg, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = &wire[..];
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(msg));
+        assert_eq!(WireImageFormat::Rgb.bytes_per_pixel(), 3);
     }
 
     #[test]
