@@ -27,6 +27,7 @@ use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write
 use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
 use iskra_server::convert::dirty_frame_to_wire;
 use iskra_server::kitty::{ClientImages, PaneKitty};
+use iskra_server::rowcopy::RowShadow;
 use iskra_server::server::run_server;
 use iskra_vt::{Frame, Key, Terminal};
 
@@ -513,7 +514,7 @@ fn bench_ipc_wire(iters: usize) -> (BenchResult, BenchResult) {
             wire_bytes.clear();
             let upd = dirty_frame_to_wire(
                 PaneId(1),
-                dirty.clone(),
+                &dirty,
                 iskra_vt::Scrollbar {
                     total: u64::from(ROWS),
                     offset: 0,
@@ -556,6 +557,71 @@ fn bench_ipc_wire(iters: usize) -> (BenchResult, BenchResult) {
     );
 
     (enc, dec)
+}
+
+/// One-line scroll of a full screen of syntax-colored lines (`less`, `Ctrl+e`, log tail), through
+/// snapshot -> encode -> decode -> apply, with and without `RowShadow` scroll reuse.
+fn bench_scroll_one_line(iters: usize, reuse: bool) -> BenchResult {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    let mut line = 0usize;
+    let mut next_line = |term: &mut Terminal| {
+        let s = format!(
+            "\x1b[38;5;{}mfn\x1b[0m handler_{line}(\x1b[33mreq\x1b[0m: &Request) -> \x1b[36mResult\x1b[0m<Response> {{ // line {line} {}\r\n",
+            line % 200 + 16,
+            "x".repeat(line % 90)
+        );
+        line += 1;
+        term.vt_write(s.as_bytes());
+    };
+    for _ in 0..ROWS {
+        next_line(&mut term);
+    }
+    let mut shadow = RowShadow::default();
+    let mut first = term.snapshot_dirty(true).expect("full frame");
+    shadow.apply(&mut first, true);
+    let mut frame = Frame::blank(COLS, ROWS, first.default_fg, first.default_bg);
+    frame.apply_dirty_rows(first);
+
+    let sb = iskra_vt::Scrollbar {
+        total: u64::from(ROWS),
+        offset: 0,
+        len: u64::from(ROWS),
+    };
+    let mut wire_bytes = Vec::with_capacity(64 * 1024);
+    let mut reader = FrameReader::new();
+    let (mut copies, mut encoded) = (0usize, 0usize);
+    let name = if reuse {
+        "scroll_one_line_pipeline_reuse"
+    } else {
+        "scroll_one_line_pipeline_plain"
+    };
+    let r = measure(name, 10, iters, String::new(), |_| {
+        next_line(&mut term);
+        let mut dirty = term.snapshot_dirty(false).expect("scroll is dirty");
+        if reuse {
+            shadow.apply(&mut dirty, false);
+        }
+        copies = dirty.row_copies.len();
+        encoded = dirty.dirty_rows.len();
+        wire_bytes.clear();
+        let upd = dirty_frame_to_wire(PaneId(1), &dirty, sb, 0, false, None, None);
+        encode_frame(&ServerMsg::FrameUpdate(upd), &mut wire_bytes).expect("encode");
+        let mut slice = wire_bytes.as_slice();
+        reader.read_available(&mut slice).expect("read");
+        let Some(ServerMsg::FrameUpdate(upd)) = reader.next_message::<ServerMsg>().expect("dec")
+        else {
+            panic!("expected FrameUpdate");
+        };
+        frame.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+        black_box(frame.cells.len());
+    });
+    BenchResult {
+        note: format!(
+            "{:.1}KB wire, {copies} copied/{encoded} encoded rows",
+            wire_bytes.len() as f64 / 1024.0
+        ),
+        ..r
+    }
 }
 
 fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
@@ -1340,6 +1406,16 @@ fn main() -> ExitCode {
         }
         if want("ipc_wire_decode_apply") {
             results.push(dec);
+        }
+    }
+    for reuse in [false, true] {
+        let name = if reuse {
+            "scroll_one_line_pipeline_reuse"
+        } else {
+            "scroll_one_line_pipeline_plain"
+        };
+        if want(name) {
+            results.push(bench_scroll_one_line(cfg.iters, reuse));
         }
     }
     if want("text_shape_") {

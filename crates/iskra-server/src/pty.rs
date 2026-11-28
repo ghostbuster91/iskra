@@ -169,36 +169,36 @@ impl Pty {
         }
     }
 
-    /// Read all currently available bytes without blocking.
-    /// Returns `Ok(None)` on EOF (child exited).
-    pub fn read_available(&self, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
-        let mut total = 0;
-        let mut buf = [0u8; 16 * 1024];
+    /// Read up to `max` bytes with a single non-blocking `read(2)` straight into `out`'s spare
+    /// capacity (no intermediate stack buffer). `Ok(Some(0))` = would block, `Ok(None)` = EOF.
+    pub fn read_chunk(&self, out: &mut Vec<u8>, max: usize) -> io::Result<Option<usize>> {
+        out.clear();
+        out.reserve(max);
         loop {
-            let n =
-                unsafe { libc::read(self.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            let spare = out.spare_capacity_mut();
+            let n = unsafe {
+                libc::read(
+                    self.master.as_raw_fd(),
+                    spare.as_mut_ptr().cast(),
+                    spare.len().min(max),
+                )
+            };
             if n > 0 {
-                let n = n as usize;
-                out.extend_from_slice(&buf[..n]);
-                total += n;
-                if total >= 256 * 1024 {
-                    break;
-                }
-            } else if n == 0 {
-                return Ok(if total > 0 { Some(total) } else { None });
-            } else {
-                let err = io::Error::last_os_error();
-                match err.kind() {
-                    io::ErrorKind::WouldBlock => return Ok(Some(total)),
-                    io::ErrorKind::Interrupted => continue,
-                    _ if err.raw_os_error() == Some(libc::EIO) => {
-                        return Ok(if total > 0 { Some(total) } else { None });
-                    }
-                    _ => return Err(err),
-                }
+                // SAFETY: the kernel initialized the first `n` bytes of the spare capacity.
+                unsafe { out.set_len(n as usize) };
+                return Ok(Some(n as usize));
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::WouldBlock => return Ok(Some(0)),
+                io::ErrorKind::Interrupted => continue,
+                _ if err.raw_os_error() == Some(libc::EIO) => return Ok(None),
+                _ => return Err(err),
             }
         }
-        Ok(Some(total))
     }
 
     pub fn queue_write(&mut self, data: &[u8]) {

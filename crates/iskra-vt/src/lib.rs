@@ -488,6 +488,26 @@ impl Frame {
         }
     }
 
+    /// Copy row `src` over row `dst` (cells plus cached hash/decor metadata, so the copied row
+    /// still hits the GUI's content-addressed shaping cache without rehashing).
+    fn copy_row(&mut self, dst: usize, src: usize) {
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        if dst == src || dst >= rows || src >= rows {
+            return;
+        }
+        let (d, s) = (dst * cols, src * cols);
+        if d < s {
+            let (head, tail) = self.cells.split_at_mut(s);
+            head[d..d + cols].clone_from_slice(&tail[..cols]);
+        } else {
+            let (head, tail) = self.cells.split_at_mut(d);
+            tail[..cols].clone_from_slice(&head[s..s + cols]);
+        }
+        self.row_hashes[dst] = self.row_hashes[src];
+        self.row_has_decor[dst] = self.row_has_decor[src];
+    }
+
     pub fn apply_dirty_rows(&mut self, dirty: DirtyFrame) {
         let resized = self.cols != dirty.cols || self.rows != dirty.rows;
         self.cols = dirty.cols;
@@ -512,8 +532,13 @@ impl Frame {
             self.row_hashes.resize(rows, blank_hash);
             self.row_has_decor.clear();
             self.row_has_decor.resize(rows, false);
-        } else if self.row_hashes.len() != rows || self.row_has_decor.len() != rows {
-            self.refresh_row_metadata();
+        } else {
+            if self.row_hashes.len() != rows || self.row_has_decor.len() != rows {
+                self.refresh_row_metadata();
+            }
+            for &(dst, src) in &dirty.row_copies {
+                self.copy_row(dst as usize, src as usize);
+            }
         }
 
         for (row_idx, row_cells) in dirty.dirty_rows {
@@ -540,6 +565,9 @@ pub struct DirtyFrame {
     pub default_bg: Rgb,
     pub cursor: Option<CursorState>,
     pub full: bool,
+    /// `(dst, src)` whole-row copies from the receiver's previous state, applied in order and
+    /// in place **before** `dirty_rows` (scroll reuse). Always empty when `full` is `true`.
+    pub row_copies: Vec<(u16, u16)>,
     pub dirty_rows: Vec<(u16, Vec<Cell>)>,
 }
 
@@ -2660,6 +2688,7 @@ impl Terminal {
                     default_bg,
                     cursor,
                     full: false,
+                    row_copies: Vec::new(),
                     dirty_rows: Vec::new(),
                 };
             }
@@ -3012,6 +3041,7 @@ impl Terminal {
                 default_bg,
                 cursor,
                 full,
+                row_copies: Vec::new(),
                 dirty_rows,
             }
         }

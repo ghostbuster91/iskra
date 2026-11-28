@@ -271,6 +271,7 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
         default_bg,
         cursor: upd.cursor.map(wire_cursor),
         full: upd.full,
+        row_copies: upd.row_copies,
         dirty_rows: upd
             .dirty_rows
             .into_iter()

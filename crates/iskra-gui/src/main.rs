@@ -81,6 +81,10 @@ struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
+    /// Outputs the window surface currently overlaps (from `wl_surface.enter`/`leave`).
+    surface_outputs: Vec<wl_output::WlOutput>,
+    /// Last refresh rate sent via `ClientMsg::DisplayRefresh` (millihertz, 0 = unknown).
+    reported_refresh_mhz: u32,
     shm: Shm,
     data_device_manager: DataDeviceManagerState,
     data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
@@ -397,6 +401,27 @@ impl App {
 
     fn request_redraw(&mut self) {
         self.needs_redraw = true;
+    }
+
+    /// Tell the server the refresh rate of the fastest output the window is on, so it paces
+    /// unprompted frames to what the display can show (interactive input stays 0 ms).
+    fn report_display_refresh(&mut self) {
+        let millihertz = self
+            .surface_outputs
+            .iter()
+            .filter_map(|o| self.output_state.info(o))
+            .filter_map(|info| {
+                info.modes
+                    .iter()
+                    .find(|m| m.current)
+                    .map(|m| m.refresh_rate)
+            })
+            .max()
+            .map_or(0, |r| u32::try_from(r).unwrap_or(0));
+        if millihertz != self.reported_refresh_mhz {
+            self.reported_refresh_mhz = millihertz;
+            let _ = self.client.send(&ClientMsg::DisplayRefresh { millihertz });
+        }
     }
 
     fn draw_if_needed(&mut self) {
@@ -1985,18 +2010,26 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if surface == self.window.wl_surface() && !self.surface_outputs.contains(output) {
+            self.surface_outputs.push(output.clone());
+            self.report_display_refresh();
+        }
     }
 
     fn surface_leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if surface == self.window.wl_surface() {
+            self.surface_outputs.retain(|o| o != output);
+            self.report_display_refresh();
+        }
     }
 }
 
@@ -2005,8 +2038,25 @@ impl OutputHandler for App {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if self.surface_outputs.contains(&output) {
+            self.report_display_refresh();
+        }
+    }
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        self.surface_outputs.retain(|o| o != &output);
+        self.report_display_refresh();
+    }
 }
 
 impl WindowHandler for App {
@@ -3158,6 +3208,8 @@ fn main() -> std::process::ExitCode {
         registry_state: RegistryState::new(&globals),
         seat_state,
         output_state: OutputState::new(&globals, &qh),
+        surface_outputs: Vec::new(),
+        reported_refresh_mhz: 0,
         shm,
         data_device_manager,
         data_device,

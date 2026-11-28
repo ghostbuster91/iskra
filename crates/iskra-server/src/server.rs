@@ -32,6 +32,7 @@ use crate::convert::{
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
+use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
 
 type ClientId = u64;
@@ -40,6 +41,26 @@ type ClientId = u64;
 /// floods (~250 fps cap, above 60–240 Hz displays). Idle panes and interactive input (`KeyInput`,
 /// `MouseInput`, `Paste`, `SendText`) bypass this floor completely so key-to-frame stays at 0 ms.
 const BURST_FRAME_MIN_INTERVAL: Duration = Duration::from_millis(4);
+/// Bytes per PTY `read(2)`; each chunk is parsed immediately while cache-hot.
+const PTY_READ_CHUNK: usize = 64 * 1024;
+/// Max bytes read and parsed per readable wakeup before yielding to the event loop.
+const PTY_READ_BUDGET: usize = 256 * 1024;
+/// Slowest pacing a display report may select (keeps sub-30 Hz reports from feeling laggy).
+const BURST_FRAME_MAX_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Pacing interval for unprompted frames on a display refreshing at `millihertz`.
+///
+/// Uses 90% of the refresh period, so a `Mailbox` client always has a fresh frame for every
+/// vblank without jitter dropping one, while the server stops snapshotting frames the display
+/// can never show. `0` (unknown) falls back to [`BURST_FRAME_MIN_INTERVAL`].
+fn frame_interval_for_refresh(millihertz: u32) -> Duration {
+    if millihertz == 0 {
+        return BURST_FRAME_MIN_INTERVAL;
+    }
+    let period_us = 1_000_000_000u64 / u64::from(millihertz);
+    Duration::from_micros(period_us * 9 / 10)
+        .clamp(BURST_FRAME_MIN_INTERVAL, BURST_FRAME_MAX_INTERVAL)
+}
 
 #[derive(Default)]
 struct PanePerf {
@@ -71,6 +92,8 @@ struct Pane {
     immediate_flush_requested: bool,
     /// Kitty graphics placements/images last published to clients.
     kitty: PaneKitty,
+    /// Rows last published to clients, for scroll reuse (`row_copies`).
+    row_shadow: RowShadow,
     pty_token: Option<RegistrationToken>,
     perf: PanePerf,
 }
@@ -222,6 +245,8 @@ struct ClientConn {
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
     images: ClientImages,
+    /// Unprompted-frame pacing interval derived from the client's display refresh rate.
+    frame_interval: Option<Duration>,
     token: Option<RegistrationToken>,
 }
 
@@ -360,6 +385,7 @@ impl ServerState {
                 in_flight_frame: None,
                 next_frame_seq: 1,
                 images: ClientImages::default(),
+                frame_interval: None,
                 token: Some(token),
             },
         );
@@ -882,6 +908,19 @@ impl ServerState {
                     if !bytes.is_empty() {
                         p.pty.queue_write(&bytes);
                         p.immediate_flush_requested = true;
+                    }
+                }
+            }
+            ClientMsg::DisplayRefresh { millihertz } => {
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.frame_interval = Some(frame_interval_for_refresh(millihertz));
+                    if self.debug_render {
+                        eprintln!(
+                            "[iskra:srv] client={} display refresh={:.2}Hz frame_interval={:?}",
+                            client_id,
+                            f64::from(millihertz) / 1000.0,
+                            client.frame_interval
+                        );
                     }
                 }
             }
@@ -2241,6 +2280,7 @@ impl ServerState {
                 last_frame_sent_at: None,
                 immediate_flush_requested: false,
                 kitty: PaneKitty::default(),
+                row_shadow: RowShadow::default(),
                 pty_token: Some(token),
                 perf: PanePerf::default(),
             },
@@ -2699,25 +2739,46 @@ impl ServerState {
     }
 
     fn handle_pty_readable(&mut self, pane_id: PaneId) -> bool {
-        self.read_buf.clear();
-        let read_res = match self.panes.get(&pane_id) {
-            Some(pane) => pane.pty.read_available(&mut self.read_buf),
-            None => return false,
+        // Read and parse chunk by chunk (as foot does) so each chunk is parsed while still hot in
+        // cache, instead of gathering up to 256 KiB first and then parsing it.
+        let debug_render = self.debug_render;
+        let read_res = {
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                return false;
+            };
+            let mut total = 0usize;
+            let mut res = Ok(Some(0));
+            while total < PTY_READ_BUDGET {
+                match pane.pty.read_chunk(&mut self.read_buf, PTY_READ_CHUNK) {
+                    Ok(Some(n)) if n > 0 => {
+                        total += n;
+                        let vt_t0 = debug_render.then(Instant::now);
+                        pane.terminal.vt_write(&self.read_buf);
+                        if let Some(t0) = vt_t0 {
+                            pane.perf.pty_bytes += n;
+                            pane.perf.pty_reads += 1;
+                            pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        }
+                    }
+                    Ok(Some(_)) => break,
+                    other => {
+                        res = other;
+                        break;
+                    }
+                }
+            }
+            match res {
+                // Bytes already parsed take precedence; EOF/EIO is seen again on the next wakeup.
+                _ if total > 0 => Ok(Some(total)),
+                other => other,
+            }
         };
 
         match read_res {
             Ok(Some(n)) if n > 0 => {
-                let debug_render = self.debug_render;
                 let (session_id, tab_id, title_changed, events, defer_sync) = if let Some(pane) =
                     self.panes.get_mut(&pane_id)
                 {
-                    let vt_t0 = debug_render.then(Instant::now);
-                    pane.terminal.vt_write(&self.read_buf);
-                    if let Some(t0) = vt_t0 {
-                        pane.perf.pty_bytes += n;
-                        pane.perf.pty_reads += 1;
-                        pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    }
                     for resp in pane.terminal.take_pty_writes() {
                         pane.pty.queue_write(&resp);
                     }
@@ -3229,7 +3290,7 @@ impl ServerState {
         let placements = pane
             .kitty
             .refresh(&mut pane.terminal, dirty.is_some(), force_full);
-        let dirty = match dirty {
+        let mut dirty = match dirty {
             Some(dirty) => dirty,
             // Placement-only change (e.g. image retransmitted under an existing placement):
             // ship a row-less header update instead of a full snapshot.
@@ -3244,9 +3305,10 @@ impl ServerState {
         } else {
             Some(pane.title.clone())
         };
+        pane.row_shadow.apply(&mut dirty, force_full);
         Some(dirty_frame_to_wire(
             pane.id,
-            dirty,
+            &dirty,
             scrollbar,
             kitty_flags,
             mouse_tracking,
@@ -3322,6 +3384,11 @@ impl ServerState {
             .unwrap_or_default();
         for pid in visible {
             if let Some(upd) = self.build_frame_update(pid, true) {
+                // Only this client received the full frame; other clients may now lag the
+                // shadow, so stop reusing rows until the next frame every client receives.
+                if let Some(pane) = self.panes.get_mut(&pid) {
+                    pane.row_shadow.invalidate();
+                }
                 self.send_pane_frame_to_client(client_id, upd);
             }
         }
@@ -3681,14 +3748,16 @@ impl ServerState {
     }
 
     /// Broadcast coalesced dirty panes once per event-loop turn, applying 1-in-flight `FrameAck`
-    /// backpressure and a burst frame-rate cap (~250 fps) so sustained PTY floods never starve
-    /// VT parsing while idle panes and interactive input still flush with 0 ms delay.
+    /// backpressure and a burst frame-rate cap (the attached displays' refresh rate, or ~250 fps
+    /// when unknown) so sustained PTY floods never starve VT parsing while idle panes and
+    /// interactive input still flush with 0 ms delay.
     fn broadcast_dirty_panes(&mut self) {
         if self.dirty_panes.is_empty() {
             return;
         }
         let now = Instant::now();
         let pending: Vec<PaneId> = self.dirty_panes.drain().collect();
+        let mut intervals: HashMap<SessionId, Duration> = HashMap::new();
         for pid in pending {
             let Some((sid, immediate, last_sent)) = self.panes.get(&pid).map(|p| {
                 (
@@ -3699,9 +3768,11 @@ impl ServerState {
             }) else {
                 continue;
             };
+            let interval = *intervals
+                .entry(sid)
+                .or_insert_with(|| self.session_frame_interval(sid));
             let burst_throttled = !immediate
-                && last_sent
-                    .is_some_and(|sent_at| now.duration_since(sent_at) < BURST_FRAME_MIN_INTERVAL);
+                && last_sent.is_some_and(|sent_at| now.duration_since(sent_at) < interval);
             let any_busy = self.clients.values().any(|c| {
                 c.attached_session == Some(sid)
                     && (!c.writer.is_empty()
@@ -3718,6 +3789,18 @@ impl ServerState {
         }
     }
 
+    /// Unprompted-frame pacing interval for a session: the fastest display among its attached
+    /// clients. Any attached client without a display report (CLI, headless bench, older GUI)
+    /// keeps the original [`BURST_FRAME_MIN_INTERVAL`] cap.
+    fn session_frame_interval(&self, sid: SessionId) -> Duration {
+        self.clients
+            .values()
+            .filter(|c| c.attached_session == Some(sid))
+            .map(|c| c.frame_interval.unwrap_or(BURST_FRAME_MIN_INTERVAL))
+            .min()
+            .unwrap_or(BURST_FRAME_MIN_INTERVAL)
+    }
+
     fn next_dispatch_timeout(&self, now: Instant) -> Duration {
         let has_sync_deferred = self.panes.values().any(|p| p.sync_deferred_since.is_some());
         if self.dirty_panes.is_empty() && !has_sync_deferred {
@@ -3730,8 +3813,9 @@ impl ServerState {
                 && let Some(last) = pane.last_frame_sent_at
             {
                 let elapsed = now.duration_since(last);
-                if elapsed < BURST_FRAME_MIN_INTERVAL {
-                    let rem = (BURST_FRAME_MIN_INTERVAL - elapsed).max(Duration::from_micros(500));
+                let interval = self.session_frame_interval(pane.session_id);
+                if elapsed < interval {
+                    let rem = (interval - elapsed).max(Duration::from_micros(500));
                     if rem < timeout {
                         timeout = rem;
                     }
@@ -3881,6 +3965,26 @@ impl Drop for SocketGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_interval_tracks_display_refresh() {
+        assert_eq!(frame_interval_for_refresh(0), BURST_FRAME_MIN_INTERVAL);
+        assert_eq!(
+            frame_interval_for_refresh(60_000),
+            Duration::from_micros(14_999)
+        );
+        assert_eq!(
+            frame_interval_for_refresh(144_000),
+            Duration::from_micros(6_249)
+        );
+        // Very fast displays never go below the original 250 fps cap...
+        assert_eq!(
+            frame_interval_for_refresh(500_000),
+            BURST_FRAME_MIN_INTERVAL
+        );
+        // ...and bogus slow reports never stall a pane longer than ~30 fps.
+        assert_eq!(frame_interval_for_refresh(1_000), BURST_FRAME_MAX_INTERVAL);
+    }
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
     use iskra_proto::{Direction, WireKeyAction, WireKeyEvent};
     use iskra_vt::Key;

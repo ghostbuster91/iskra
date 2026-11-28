@@ -73,8 +73,8 @@ fn cell_flags(c: &Cell) -> u16 {
     )
 }
 
-pub fn cell_to_wire(c: Cell) -> WireCell {
-    let flags = cell_flags(&c);
+pub fn cell_to_wire(c: &Cell) -> WireCell {
+    let flags = cell_flags(c);
     let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
     WireCell {
         text: c.text.as_str().to_owned(),
@@ -189,7 +189,7 @@ fn push_styled_char(
     }
 }
 
-fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
+fn encode_row_runs(row: &[Cell]) -> Vec<WireCellRun> {
     let mut out = Vec::with_capacity(row.len() / 8 + 4);
     for c in row {
         // Merge a single space directly into an active matching style run so prose/code runs
@@ -197,7 +197,7 @@ fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
         if c.text == " " && c.width == CellWidth::Narrow {
             let fg = rgb_to_wire(c.fg);
             let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
-            let flags = cell_flags(&c);
+            let flags = cell_flags(c);
             let matches_prev = match out.last() {
                 Some(WireCellRun::Span {
                     fg: prev_fg,
@@ -219,7 +219,7 @@ fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
             }
         }
 
-        if is_plain_blank(&c) {
+        if is_plain_blank(c) {
             let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
             if let Some(WireCellRun::Blank { count, bg: prev_bg }) = out.last_mut()
                 && *prev_bg == bg
@@ -237,7 +237,7 @@ fn encode_row_runs(row: Vec<Cell>) -> Vec<WireCellRun> {
         {
             let fg = rgb_to_wire(c.fg);
             let bg = c.has_explicit_bg.then(|| rgb_to_wire(c.bg));
-            let flags = cell_flags(&c);
+            let flags = cell_flags(c);
             push_styled_char(&mut out, ch, fg, bg, flags);
             continue;
         }
@@ -273,7 +273,7 @@ pub fn wire_selection_mode_to_extract(mode: WireSelectionMode) -> ExtractMode {
 
 pub fn dirty_frame_to_wire(
     pane: PaneId,
-    dirty: DirtyFrame,
+    dirty: &DirtyFrame,
     scrollbar: Scrollbar,
     kitty_flags: u8,
     mouse_tracking: bool,
@@ -293,10 +293,11 @@ pub fn dirty_frame_to_wire(
         mouse_tracking,
         title,
         full: dirty.full,
+        row_copies: dirty.row_copies.clone(),
         dirty_rows: dirty
             .dirty_rows
-            .into_iter()
-            .map(|(y, row)| (y, encode_row_runs(row)))
+            .iter()
+            .map(|(y, row)| (*y, encode_row_runs(row)))
             .collect(),
         placements,
     }
@@ -359,7 +360,7 @@ mod tests {
             styled_cell('B', Rgb::new(4, 5, 6), Some(Rgb::new(11, 21, 31))),
             styled_cell('C', Rgb::new(7, 8, 9), None),
         ];
-        let runs = encode_row_runs(row);
+        let runs = encode_row_runs(&row);
         assert_eq!(runs.len(), 3);
         assert!(matches!(runs[0], WireCellRun::Char { ch: 'A', .. }));
         assert!(matches!(runs[1], WireCellRun::Char { ch: 'B', .. }));
@@ -376,7 +377,7 @@ mod tests {
             styled_cell('!', fg, None),
             styled_cell('X', Rgb::new(255, 0, 0), None),
         ];
-        let runs = encode_row_runs(row);
+        let runs = encode_row_runs(&row);
         assert_eq!(runs.len(), 2);
         match &runs[0] {
             WireCellRun::Span { text, .. } => assert_eq!(text, "hi !"),

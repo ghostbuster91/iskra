@@ -4,6 +4,7 @@ pub mod convert;
 pub mod kitty;
 pub mod layout;
 pub mod pty;
+pub mod rowcopy;
 pub mod server;
 pub mod status;
 

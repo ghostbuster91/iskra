@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -636,6 +636,11 @@ pub struct WireFrameUpdate {
     /// When `true`, `dirty_rows` contains every row `0..rows` (e.g. attach/resize/full dirty).
     /// When `false`, only rows marked dirty by `libghostty-vt` are present.
     pub full: bool,
+    /// `(dst, src)` whole-row copies from the client's previous state for this pane, applied in
+    /// order and in place **before** `dirty_rows`. The server orders them so in-place application
+    /// is correct (one scroll delta per update). Used to ship scrolled rows without re-encoding
+    /// them; always empty when `full` is `true`.
+    pub row_copies: Vec<(u16, u16)>,
     pub dirty_rows: Vec<(u16, Vec<WireCellRun>)>,
     /// Kitty graphics placements visible in this pane's viewport.
     /// `None` = unchanged since the previous update; `Some(vec![])` = clear all.
@@ -1122,6 +1127,11 @@ pub enum ClientMsg {
         id: UiPromptId,
         result: WireUiPromptResult,
     },
+    /// Refresh rate (millihertz) of the fastest output the client's window is on; `0` = unknown.
+    /// The server paces unprompted (non-input) frames for this client's session to it.
+    DisplayRefresh {
+        millihertz: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1361,6 +1371,7 @@ mod tests {
             mouse_tracking: false,
             title: None,
             full: false,
+            row_copies: vec![(0, 3), (1, 4)],
             dirty_rows: Vec::new(),
             placements: Some(vec![placement]),
         });
