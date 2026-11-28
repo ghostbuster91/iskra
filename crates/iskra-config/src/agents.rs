@@ -1,0 +1,374 @@
+//! `[agents]` config and the "send command output to an agent" payload (Slice 7A.1), shared by
+//! `iskra-gui` (Copy Mode `a`, palette, hint `SEND`) and `iskra send --from-last-output`.
+//!
+//! Output up to `send_inline_max_bytes` is pasted inline under a header line. Larger output is
+//! written to a `0600` file in `context_dir` and the paste references it as `@<path>`.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::toml;
+
+pub const DEFAULT_SEND_INLINE_MAX_BYTES: usize = 16 * 1024;
+/// Context files older than this are removed the next time one is written to the same dir.
+const CONTEXT_FILE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const CONTEXT_FILE_PREFIX: &str = "iskra-ctx-";
+
+/// `[agents]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentsConfig {
+    /// Payloads (header + output) above this many bytes go to a file; `0` always uses a file.
+    pub send_inline_max_bytes: usize,
+    /// Directory for context files. `~` and `$VAR`/`${VAR}` are expanded; a relative path is
+    /// resolved against the receiving agent pane's cwd (e.g. `.iskra/context` for an agent that
+    /// is sandboxed to its worktree). `None` → `$XDG_RUNTIME_DIR/iskra/context`.
+    pub context_dir: Option<String>,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            send_inline_max_bytes: DEFAULT_SEND_INLINE_MAX_BYTES,
+            context_dir: None,
+        }
+    }
+}
+
+pub(crate) fn parse_agents_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut AgentsConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "send_inline_max_bytes" => match v.as_i64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => out.send_inline_max_bytes = n,
+                None => warnings.push(
+                    "`agents.send_inline_max_bytes` must be a non-negative integer".to_string(),
+                ),
+            },
+            "context_dir" => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => out.context_dir = Some(s.to_string()),
+                _ => warnings.push("`agents.context_dir` must be a non-empty string".to_string()),
+            },
+            other => warnings.push(format!("unknown key `agents.{other}`")),
+        }
+    }
+}
+
+/// Expand a leading `~` and `$VAR` / `${VAR}` references using `env`.
+pub fn expand_path(raw: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let home = || env("HOME").ok_or_else(|| "`~` used but $HOME is not set".to_string());
+    let rest = match raw.strip_prefix('~') {
+        Some("") => return home(),
+        Some(r) if r.starts_with('/') => format!("{}{r}", home()?),
+        _ => raw.to_string(),
+    };
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        let braced = chars.peek() == Some(&'{');
+        if braced {
+            chars.next();
+        }
+        let mut name = String::new();
+        while let Some(&n) = chars.peek() {
+            if n.is_ascii_alphanumeric() || n == '_' {
+                name.push(n);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if braced && chars.next() != Some('}') {
+            return Err(format!("unterminated `${{` in `{raw}`"));
+        }
+        if name.is_empty() {
+            out.push('$');
+            continue;
+        }
+        let val = env(&name).ok_or_else(|| format!("${name} is not set (in `{raw}`)"))?;
+        out.push_str(&val);
+    }
+    Ok(out)
+}
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Directory context files go to for an agent whose pane cwd is `target_cwd`.
+pub fn resolve_context_dir(
+    cfg: &AgentsConfig,
+    target_cwd: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = cfg.context_dir.as_deref() else {
+        return Ok(match env("XDG_RUNTIME_DIR") {
+            Some(rt) => Path::new(&rt).join("iskra").join("context"),
+            None => std::env::temp_dir().join(format!(
+                "iskra-context-{}",
+                env("USER").unwrap_or_else(|| "user".to_string())
+            )),
+        });
+    };
+    let expanded = PathBuf::from(expand_path(raw, env)?);
+    if expanded.is_absolute() {
+        return Ok(expanded);
+    }
+    let cwd = target_cwd.ok_or_else(|| {
+        format!("agents.context_dir `{raw}` is relative but the agent pane's cwd is unknown")
+    })?;
+    Ok(Path::new(cwd).join(expanded))
+}
+
+/// `Output of pane %12 (~/workspace/iskra)` with `$HOME` shortened to `~`.
+pub fn context_header(source_pane: u64, source_cwd: Option<&str>, home: Option<&str>) -> String {
+    match source_cwd {
+        Some(cwd) => {
+            let short = match home.filter(|h| !h.is_empty()) {
+                Some(h) if cwd == h => "~".to_string(),
+                Some(h) => match cwd.strip_prefix(h).filter(|r| r.starts_with('/')) {
+                    Some(r) => format!("~{r}"),
+                    None => cwd.to_string(),
+                },
+                None => cwd.to_string(),
+            };
+            format!("Output of pane %{source_pane} ({short})")
+        }
+        None => format!("Output of pane %{source_pane}"),
+    }
+}
+
+/// Where a payload should go, decided before any IO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadPlan {
+    Inline(String),
+    /// Write `body` to a file; the paste is `"{lead}@{path} "`.
+    File {
+        lead: String,
+        body: String,
+    },
+}
+
+pub fn plan_payload(header: &str, output: &str, max_inline: usize) -> PayloadPlan {
+    let output = output.trim_end_matches(['\n', '\r', ' ']);
+    let inline = format!("{header}:\n{output}\n");
+    if max_inline > 0 && inline.len() <= max_inline {
+        return PayloadPlan::Inline(inline);
+    }
+    let lines = output.lines().count();
+    PayloadPlan::File {
+        lead: format!("{header}, {lines} lines: "),
+        body: format!("{header}:\n{output}\n"),
+    }
+}
+
+/// Write `body` to a new `0600` file in `dir` (created `0700` if missing) and prune context
+/// files older than a day. Returns the file path.
+pub fn write_context_file(dir: &Path, source_pane: u64, body: &str) -> Result<PathBuf, String> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    prune_context_files(dir);
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut n = 0u32;
+    loop {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let path = dir.join(format!(
+            "{CONTEXT_FILE_PREFIX}pane{source_pane}-{stamp}{suffix}.txt"
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(body.as_bytes())
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+        }
+    }
+}
+
+fn prune_context_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(CONTEXT_FILE_PREFIX) || !name.ends_with(".txt") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > CONTEXT_FILE_MAX_AGE);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Text to paste into the agent for `output` from `source_pane`, writing a context file when it
+/// exceeds `cfg.send_inline_max_bytes`. No trailing Enter: the user types the instruction.
+pub fn build_context_payload(
+    cfg: &AgentsConfig,
+    source_pane: u64,
+    source_cwd: Option<&str>,
+    target_cwd: Option<&str>,
+    output: &str,
+) -> Result<String, String> {
+    let header = context_header(source_pane, source_cwd, process_env("HOME").as_deref());
+    match plan_payload(&header, output, cfg.send_inline_max_bytes) {
+        PayloadPlan::Inline(text) => Ok(text),
+        PayloadPlan::File { lead, body } => {
+            let dir = resolve_context_dir(cfg, target_cwd, &process_env)?;
+            let path = write_context_file(&dir, source_pane, &body)?;
+            Ok(format!("{lead}@{} ", path.display()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn expands_home_and_env_vars() {
+        let env = env_of(&[("HOME", "/home/u"), ("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        assert_eq!(expand_path("~", &env).unwrap(), "/home/u");
+        assert_eq!(expand_path("~/ctx", &env).unwrap(), "/home/u/ctx");
+        assert_eq!(
+            expand_path("$XDG_RUNTIME_DIR/iskra", &env).unwrap(),
+            "/run/user/1000/iskra"
+        );
+        assert_eq!(
+            expand_path("${HOME}/a$", &env).unwrap(),
+            "/home/u/a$".to_string()
+        );
+        assert_eq!(expand_path("~user/x", &env).unwrap(), "~user/x");
+        assert!(expand_path("$NOPE/x", &env).is_err());
+        assert!(expand_path("${HOME", &env).is_err());
+    }
+
+    #[test]
+    fn resolves_context_dir_default_absolute_and_relative() {
+        let env = env_of(&[("HOME", "/home/u"), ("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        let mut cfg = AgentsConfig::default();
+        assert_eq!(
+            resolve_context_dir(&cfg, None, &env).unwrap(),
+            PathBuf::from("/run/user/1000/iskra/context")
+        );
+        cfg.context_dir = Some("~/.cache/iskra/context".into());
+        assert_eq!(
+            resolve_context_dir(&cfg, None, &env).unwrap(),
+            PathBuf::from("/home/u/.cache/iskra/context")
+        );
+        cfg.context_dir = Some(".iskra/context".into());
+        assert_eq!(
+            resolve_context_dir(&cfg, Some("/home/u/wt/feat"), &env).unwrap(),
+            PathBuf::from("/home/u/wt/feat/.iskra/context")
+        );
+        assert!(resolve_context_dir(&cfg, None, &env).is_err());
+    }
+
+    #[test]
+    fn header_shortens_home() {
+        assert_eq!(
+            context_header(12, Some("/home/u/workspace/iskra"), Some("/home/u")),
+            "Output of pane %12 (~/workspace/iskra)"
+        );
+        assert_eq!(
+            context_header(3, Some("/home/u"), Some("/home/u")),
+            "Output of pane %3 (~)"
+        );
+        assert_eq!(
+            context_header(3, Some("/home/user2/x"), Some("/home/u")),
+            "Output of pane %3 (/home/user2/x)"
+        );
+        assert_eq!(context_header(3, None, None), "Output of pane %3");
+    }
+
+    #[test]
+    fn plans_inline_below_threshold_and_file_above() {
+        assert_eq!(
+            plan_payload("H", "a\nb\n\n", 100),
+            PayloadPlan::Inline("H:\na\nb\n".to_string())
+        );
+        assert_eq!(
+            plan_payload("H", "a\nb", 5),
+            PayloadPlan::File {
+                lead: "H, 2 lines: ".to_string(),
+                body: "H:\na\nb\n".to_string(),
+            }
+        );
+        // 0 = always a file.
+        assert!(matches!(
+            plan_payload("H", "x", 0),
+            PayloadPlan::File { .. }
+        ));
+    }
+
+    #[test]
+    fn writes_private_context_file_and_prunes_old_ones() {
+        let n = std::process::id();
+        let dir = std::env::temp_dir().join(format!("iskra-ctx-test-{n}/nested"));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let stale = {
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join(format!("{CONTEXT_FILE_PREFIX}pane1-1.txt"));
+            std::fs::write(&p, "old").unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 3600))
+                .unwrap();
+            p
+        };
+        let keep = dir.join("notes.txt");
+        std::fs::write(&keep, "mine").unwrap();
+
+        let a = write_context_file(&dir, 7, "body").unwrap();
+        let b = write_context_file(&dir, 7, "body2").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "body");
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!stale.exists(), "stale context file should be pruned");
+        assert!(keep.exists(), "unrelated files are left alone");
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+}

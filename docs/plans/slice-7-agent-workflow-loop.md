@@ -52,28 +52,32 @@ is the end-to-end harness for 7B and 7C: a scripted fake agent in a headless ses
 pane → paste. iskra already knows OSC 133 output blocks (`ClientMsg::QueryCommandOutput { yank: true }`
 → `ServerMsg::CommandOutputRange { text }`) and exit codes (`pane.command_finished`).
 
+**Status: done** (`PROTOCOL_VERSION = 20`, usage in [workflows.md](../workflows.md) §3.7).
+
 **Design (GUI-driven, server unchanged except one flag).**
 - Triggers:
-  - Copy Mode key (proposed `a`; confirm no clash in `copymode.rs`) — sends the OSC 133 block under the cursor.
-  - Palette action `Agent: Send Last Command Output` — the last block of the focused pane.
-  - New hint action `SEND` in the `YANK → PASTE → OPEN → SELECT` cycle (`flash.rs` `HintAction`) —
-    sends the hinted path/URL/SHA.
-- Target resolution (same-tab rule, like `OpenInEditor`): the pane in the same tab whose status has an
-  `app=` and isn't the source pane; several → most recently focused; none → native picker over all agent
-  panes (`iskra pick` machinery).
-- Payload: a header line (`Output of pane %12 (~/workspace/iskra), exit 101:`) followed by the text. Above
-  `[agents] send_inline_max_bytes` (default 16 KiB) the text is cut to its head and tail with a marker
-  in between (`[… 812 lines omitted; full output: iskra capture %12 --last-output]`). The head keeps the
-  first compiler error and the tail keeps the test summary. No trailing Enter, so you can type the
-  instruction yourself.
-- No temp-file fallback. An `@<path>` reference is Claude Code syntax, and an agent under a sandbox
-  (7F.2) usually can't read `$XDG_RUNTIME_DIR`. A paste works for every agent and leaves nothing to clean up.
-- Delivery: extend `ClientMsg::SendText` with `bracketed: bool` and keep `refuse_if_waiting: true`. That
-  makes the waiting check race-free on the server. The encoder already exists
-  (`Terminal::encode_paste` in `iskra-vt` honours the target's DEC 2004 mode; the GUI paste path uses it),
-  so the server change is a branch. **Wire bump.**
-- CLI parity: `iskra send <agent> --from-last-output <pane>`; document the existing composition
-  `iskra capture --last-output X | iskra send <agent> -f /dev/stdin`.
+  - Copy Mode `a` sends the OSC 133 block under the cursor.
+  - Palette action `Agent: Send Last Command Output` (bindable as `send_last_output`) sends the last
+    block of the focused pane.
+  - Hint action `SEND`, in the `YANK → PASTE → OPEN → SEND → SELECT` cycle, sends the hinted
+    path/URL/SHA as-is plus a space.
+- Target resolution (`iskra-gui/src/agent_send.rs`, from a fresh `GetOverview`): agent panes (status
+  with an `app=`) in the source pane's tab, excluding the source, most recently focused first. None
+  there → every agent pane in non-hidden sessions: one is used directly, several open a picker.
+- Payload: `Output of pane %12 (~/workspace/iskra):` then the text. Above `[agents]
+  send_inline_max_bytes` (default 16 KiB; `0` = always) the text goes to a file and the paste is
+  `Output of pane %12 (~/workspace/iskra), 812 lines: @<path> `. No trailing Enter.
+- Context files: `[agents] context_dir`, default `$XDG_RUNTIME_DIR/iskra/context`. `~` and `$VAR`
+  expand. A **relative** path resolves against the receiving agent's cwd (e.g. `.iskra/context`), so an
+  agent sandboxed to its worktree (7F.2) can read it. Files are `0600` (dir created `0700`) and named
+  `iskra-ctx-pane<N>-<ms>.txt`. Ones older than a day are pruned whenever a new one is written there.
+  Shared by GUI and CLI in `iskra-config/src/agents.rs`.
+- Delivery: `ClientMsg::SendText { bracketed: true, refuse_if_waiting: true }` encodes with
+  `Terminal::encode_paste` (DEC 2004 markers when the app asked), so the waiting check is race-free on
+  the server. **Wire bump.**
+- CLI parity: `iskra send <agent> --from-last-output <pane>`, same payload and file rules.
+- Not done: the exit code in the header. OSC 133 blocks don't keep their exit code once later commands
+  run (open question 2 covers the command line as well).
 
 **Tests.** Target resolution (same tab, several candidates, none); header and file fallback threshold;
 `SendText { bracketed }` encoding with and without DEC 2004; refusal while `waiting`.

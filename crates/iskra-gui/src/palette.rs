@@ -62,6 +62,8 @@ pub enum ModalOrigin {
     NewSession,
     RenameTab(TabId),
     PopupCommand,
+    /// Pick the agent pane that receives a pending "send to agent" payload.
+    SendToAgent,
     Remote(UiPromptId),
 }
 
@@ -530,6 +532,29 @@ impl UiModal {
         }
     }
 
+    /// Picker over agent panes for "send to agent"; values are pane ids.
+    pub fn agent_target_picker(candidates: &[crate::agent_send::AgentCandidate]) -> Self {
+        let options = candidates
+            .iter()
+            .map(|c| WirePickOption {
+                value: c.pane.0.to_string(),
+                label: format!("{} — {}", c.location, c.app),
+                detail: Some(format!("%{} · {}", c.pane.0, c.state)),
+            })
+            .collect();
+        Self {
+            origin: ModalOrigin::SendToAgent,
+            kind: ModalKind::Pick(PickModalState::new(
+                "Send to Agent".to_string(),
+                Some("Filter agents…".to_string()),
+                String::new(),
+                options,
+                false,
+                false,
+            )),
+        }
+    }
+
     pub fn new_session_input() -> Self {
         Self {
             origin: ModalOrigin::NewSession,
@@ -946,6 +971,11 @@ fn build_command_palette_entries(
         "Agent: Jump to Next Agent Needing Attention".to_string(),
         Some("Ctrl+Shift+A".to_string()),
         PaletteAction::Local(LocalAction::NextAttention),
+    );
+    push(
+        "Agent: Send Last Command Output".to_string(),
+        Some("copy mode a".to_string()),
+        PaletteAction::Local(LocalAction::SendLastOutputToAgent),
     );
 
     // Navigation, Copy & Hints

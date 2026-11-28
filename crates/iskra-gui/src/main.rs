@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use iskra_config::{
     ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette, default_config_path,
 };
+use iskra_gui::agent_send;
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::HintAction;
@@ -37,6 +38,18 @@ use iskra_proto::{
 
 /// Summary and body for an agent notification, e.g. "claude-code wants permission" /
 /// "Bash: rm -rf target" plus the session name.
+/// "Send to agent" request waiting on the server (see `App::start_agent_send`).
+struct PendingAgentSend {
+    source: PaneId,
+    /// Hint text, or the command output once `CommandOutputRange` arrives.
+    text: Option<String>,
+    /// Command output gets a header (or a context file); hint text is pasted as-is.
+    is_output: bool,
+    source_cwd: Option<String>,
+    /// Agents offered in the picker; non-empty while it's open.
+    candidates: Vec<agent_send::AgentCandidate>,
+}
+
 fn agent_notification_text(st: &WireAgentStatus, session: &str) -> (String, String) {
     let who = st
         .app
@@ -222,6 +235,11 @@ struct App {
     toast: Option<Toast>,
     /// `NextAttention` sent `QueryAttention`; the next `AttentionQueue` reply is ours to act on.
     attention_jump_pending: bool,
+    /// "Send to agent" in flight: waiting for the output text, an overview, or the picker.
+    agent_send: Option<PendingAgentSend>,
+    /// Focus sequence per pane (higher = more recent), to prefer the last-used agent.
+    focus_recency: HashMap<PaneId, u64>,
+    focus_seq: u64,
     /// When the waiting-agent preview was last captured (refreshed about once a second).
     preview_captured_at: Option<Instant>,
     /// Last redraw driven only by "time in state" labels ageing.
@@ -1089,6 +1107,7 @@ impl App {
                 // Hidden (test-harness) sessions stay out of the sidebar and session switcher,
                 // unless this window is attached to one to watch it.
                 overview.retain(|s| !s.hidden || s.name == self.session_name);
+                self.resolve_agent_send(&overview);
                 self.sidebar.set_overview(overview, &self.session_name);
                 self.refresh_reply_preview(true);
                 self.request_redraw();
@@ -1133,6 +1152,12 @@ impl App {
                         "agent is no longer waiting",
                         Duration::from_millis(1600),
                     );
+                } else if reason == "agent_waiting" {
+                    self.show_toast(
+                        "Not sent to agent",
+                        "it is waiting for your answer",
+                        Duration::from_millis(2000),
+                    );
                 }
             }
             ServerMsg::Attached {
@@ -1152,6 +1177,11 @@ impl App {
             }
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
+                if self.focused_pane != Some(layout.focused_pane) {
+                    self.focus_seq += 1;
+                    self.focus_recency
+                        .insert(layout.focused_pane, self.focus_seq);
+                }
                 self.focused_pane = Some(layout.focused_pane);
                 self.attention_tabs.remove(&layout.active_tab);
                 let live_tabs: HashSet<TabId> = layout.tabs.iter().map(|t| t.id).collect();
@@ -1266,6 +1296,14 @@ impl App {
             }
             ServerMsg::ExtractedText { text, .. } => {
                 self.finish_yank(text, true);
+            }
+            ServerMsg::CommandOutputRange { pane, text, .. }
+                if self
+                    .agent_send
+                    .as_ref()
+                    .is_some_and(|p| p.source == pane && p.text.is_none()) =>
+            {
+                self.on_agent_send_output(pane, text);
             }
             ServerMsg::CommandOutputRange { pane, range, text } => {
                 if let Some(txt) = text {
@@ -1442,6 +1480,122 @@ impl App {
             })
     }
 
+    /// Start "send to agent" from `source`: hinted `text`, or the OSC 133 output block at
+    /// `at_row` (`None` = the last one), which arrives as `CommandOutputRange`.
+    fn start_agent_send(&mut self, source: PaneId, text: Option<String>, at_row: Option<u64>) {
+        let is_output = text.is_none();
+        self.agent_send = Some(PendingAgentSend {
+            source,
+            text,
+            is_output,
+            source_cwd: None,
+            candidates: Vec::new(),
+        });
+        if is_output {
+            let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                pane: source,
+                at_row,
+                yank: true,
+            });
+        } else {
+            let _ = self.client.send(&ClientMsg::GetOverview);
+        }
+    }
+
+    fn on_agent_send_output(&mut self, pane: PaneId, text: Option<String>) {
+        if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane) {
+            self.copy_mode = None;
+            self.request_redraw();
+        }
+        match text.filter(|t| !t.trim().is_empty()) {
+            Some(t) => {
+                if let Some(p) = self.agent_send.as_mut() {
+                    p.text = Some(t);
+                }
+                let _ = self.client.send(&ClientMsg::GetOverview);
+            }
+            None => {
+                self.agent_send = None;
+                self.show_toast(
+                    "Send to agent",
+                    "No OSC 133 output found",
+                    Duration::from_millis(1600),
+                );
+            }
+        }
+    }
+
+    /// With the text in hand, pick the receiving agent from a fresh overview.
+    fn resolve_agent_send(&mut self, overview: &[iskra_proto::SessionOverview]) {
+        let Some(p) = self.agent_send.as_mut() else {
+            return;
+        };
+        if p.text.is_none() || !p.candidates.is_empty() {
+            return; // still waiting for the output, or the picker is open
+        }
+        p.source_cwd = overview
+            .iter()
+            .flat_map(|s| {
+                s.tabs
+                    .iter()
+                    .flat_map(|t| t.panes.iter())
+                    .chain(s.floating.iter())
+            })
+            .find(|pane| pane.id == p.source)
+            .and_then(|pane| pane.cwd.clone());
+        match agent_send::choose_target(overview, p.source, &self.focus_recency) {
+            agent_send::TargetChoice::One(target) => self.deliver_agent_send(target),
+            agent_send::TargetChoice::Pick(candidates) => {
+                self.modal = Some(UiModal::agent_target_picker(&candidates));
+                p.candidates = candidates;
+                self.request_redraw();
+            }
+            agent_send::TargetChoice::None => {
+                self.agent_send = None;
+                self.show_toast(
+                    "Send to agent",
+                    "No agent pane found (needs an OSC 7501 app= status)",
+                    Duration::from_millis(2200),
+                );
+            }
+        }
+    }
+
+    fn deliver_agent_send(&mut self, target: agent_send::AgentCandidate) {
+        let Some(p) = self.agent_send.take() else {
+            return;
+        };
+        let text = p.text.unwrap_or_default();
+        let payload = if p.is_output {
+            match iskra_config::agents::build_context_payload(
+                &self.config.agents,
+                p.source.0,
+                p.source_cwd.as_deref(),
+                target.cwd.as_deref(),
+                &text,
+            ) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    self.show_toast("Not sent to agent", e, Duration::from_millis(2600));
+                    return;
+                }
+            }
+        } else {
+            format!("{text} ")
+        };
+        let _ = self.client.send(&ClientMsg::SendText {
+            pane: target.pane,
+            text: payload,
+            refuse_if_waiting: true,
+            bracketed: true,
+        });
+        self.show_toast(
+            "Sent to agent",
+            format!("{} ({})", target.location, target.app),
+            Duration::from_millis(1400),
+        );
+    }
+
     fn finish_yank(&mut self, text: String, exit_copy_mode: bool) {
         if !text.is_empty() {
             self.show_copied_toast(&text);
@@ -1523,6 +1677,16 @@ impl App {
             }
             CopyCommand::HintYank(text) => {
                 self.finish_yank(text, true);
+            }
+            CopyCommand::SendCommandOutput { at_row } => {
+                self.start_agent_send(pane, None, at_row);
+            }
+            CopyCommand::HintSend(text) => {
+                self.copy_mode = None;
+                if !text.is_empty() {
+                    self.start_agent_send(pane, Some(text), None);
+                }
+                self.request_redraw();
             }
             CopyCommand::HintPaste(text) => {
                 self.copy_mode = None;
@@ -1607,6 +1771,7 @@ impl App {
                 | CopyCommand::HintYank(_)
                 | CopyCommand::HintPaste(_)
                 | CopyCommand::HintOpen(_)
+                | CopyCommand::HintSend(_)
         ) {
             self.keys.swallow_release(event.raw_code);
         }
@@ -1740,6 +1905,9 @@ impl App {
             ModalOutcome::RequestPaste => self.paste_into_modal(),
             ModalOutcome::Cancelled { origin, reason } => {
                 self.modal = None;
+                if origin == ModalOrigin::SendToAgent {
+                    self.agent_send = None;
+                }
                 if let ModalOrigin::Remote(id) = origin {
                     let _ = self.client.send(&ClientMsg::RespondUiPrompt {
                         id,
@@ -1797,6 +1965,24 @@ impl App {
                                     self.spawn_layout_from_palette(&name);
                                 }
                             }
+                        }
+                    }
+                    ModalOrigin::SendToAgent => {
+                        let picked =
+                            values
+                                .first()
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .and_then(|id| {
+                                    self.agent_send
+                                        .as_ref()?
+                                        .candidates
+                                        .iter()
+                                        .find(|c| c.pane.0 == id)
+                                        .cloned()
+                                });
+                        match picked {
+                            Some(target) => self.deliver_agent_send(target),
+                            None => self.agent_send = None,
                         }
                     }
                     ModalOrigin::SwitchTheme => {
@@ -2016,6 +2202,11 @@ impl App {
             LocalAction::JumpPrompt(delta) => {
                 if !sidebar_focused && let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
+                }
+            }
+            LocalAction::SendLastOutputToAgent if action == WireKeyAction::Press => {
+                if let Some(pane) = self.focused_pane {
+                    self.start_agent_send(pane, None, None);
                 }
             }
             LocalAction::YankLastOutput if action == WireKeyAction::Press => {
@@ -3710,6 +3901,9 @@ fn main() -> std::process::ExitCode {
         tab_hitboxes: Vec::new(),
         sidebar_hitboxes: Vec::new(),
         attention_jump_pending: false,
+        agent_send: None,
+        focus_recency: HashMap::new(),
+        focus_seq: 0,
         preview_captured_at: None,
         agent_clock_tick: Instant::now(),
         notifier,

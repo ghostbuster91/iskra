@@ -150,6 +150,39 @@ iskra capture t:1                                     # assert on the visible sc
 
 ---
 
+## 3.7. Send Command Output to an Agent
+
+Hand a failing test or build to the agent in the same tab without copy-paste. It needs OSC 133 shell
+integration in the source pane, and an agent that reports an `app=` status (see §1).
+
+- **Copy Mode `a`:** sends the command output block under the cursor.
+- **Palette → `Agent: Send Last Command Output`:** sends the focused pane's last block. Bind it with
+  `"<keys>" = "send_last_output"` in `[keys]`.
+- **Hint action `SEND`:** cycle hints with `Tab` to `SEND` to paste a hinted path, URL or SHA into the
+  agent.
+- **CLI:** `iskra send <agent> --from-last-output <pane>`.
+
+**Which agent:** an agent pane in the same tab, most recently focused first. With none there, the only
+agent anywhere is used, or a picker opens when there are several. The source pane itself and hidden
+sessions are never targets.
+
+**What arrives:** one bracketed paste with `Output of pane %12 (~/workspace/iskra):` and the output,
+without Enter, so you type the instruction yourself. It is refused while the agent is `waiting`, so it
+never lands in a permission prompt. Output above `send_inline_max_bytes` is written to a file instead,
+and the paste reads `Output of pane %12 (~/workspace/iskra), 812 lines: @/run/user/1000/iskra/context/…txt`:
+
+```toml
+[agents]
+send_inline_max_bytes = 16384        # 0 = always use a file
+# Default "$XDG_RUNTIME_DIR/iskra/context". `~` and `$VAR` expand. A relative path is resolved
+# against the agent pane's cwd, so a sandboxed agent can read it (add it to .gitignore):
+context_dir = ".iskra/context"
+```
+
+Files are private (`0600`, directory `0700`) and pruned after a day.
+
+---
+
 ## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
 
 `iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.

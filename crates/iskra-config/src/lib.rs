@@ -1,7 +1,10 @@
 //! Shared static configuration loader, validation, themes, and keybinding specs for `iskra`.
 
+pub mod agents;
 pub mod theme;
 pub mod toml;
+
+pub use agents::AgentsConfig;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -340,6 +343,8 @@ pub enum ConfigAction {
     ToggleSidebar,
     FocusSidebar,
     NextAttention,
+    /// Send the focused pane's last OSC 133 command output to an agent (Slice 7A.1).
+    SendLastOutputToAgent,
     SessionSwitcher,
     CommandPalette,
     CloseTab,
@@ -384,6 +389,7 @@ pub struct Config {
     pub keys: KeysConfig,
     pub sidebar: SidebarConfig,
     pub notifications: NotificationsConfig,
+    pub agents: AgentsConfig,
     pub graphics: GraphicsConfig,
     pub worktree: WorktreeConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
@@ -400,6 +406,7 @@ impl Default for Config {
             keys: KeysConfig::default(),
             sidebar: SidebarConfig::default(),
             notifications: NotificationsConfig::default(),
+            agents: AgentsConfig::default(),
             graphics: GraphicsConfig::default(),
             worktree: WorktreeConfig::default(),
             layouts: BTreeMap::new(),
@@ -482,6 +489,13 @@ impl Config {
                         continue;
                     };
                     parse_notifications_section(tbl, &mut cfg.notifications, &mut warnings);
+                }
+                "agents" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`agents` must be a table".to_string());
+                        continue;
+                    };
+                    agents::parse_agents_section(tbl, &mut cfg.agents, &mut warnings);
                 }
                 "graphics" => {
                     let Some(tbl) = value.as_table() else {
@@ -719,6 +733,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "toggle_sidebar" | "sidebar" => Ok(ConfigAction::ToggleSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
         "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
+        "send_last_output" | "send_last_output_to_agent" => Ok(ConfigAction::SendLastOutputToAgent),
         "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
         "command_palette" | "palette" | "commands" => Ok(ConfigAction::CommandPalette),
         "close_tab" => Ok(ConfigAction::CloseTab),
@@ -1372,6 +1387,16 @@ agent_states = ["waiting", "error", "done"]
 claude-code = "1"
 claude = "1"
 codex = "y"
+
+[agents]
+# Sending command output to an agent (Copy Mode `a`, palette "Agent: Send Last Command Output",
+# hint action SEND, `iskra send --from-last-output`). Output above this many bytes is written to a
+# file and pasted as `@<path>`; 0 always uses a file.
+send_inline_max_bytes = 16384
+# Where those files go (mode 0600, pruned after a day). `~` and `$VAR` expand; a relative path is
+# resolved against the agent pane's cwd, e.g. ".iskra/context" for an agent sandboxed to its worktree.
+# Default: "$XDG_RUNTIME_DIR/iskra/context".
+# context_dir = "~/.cache/iskra/context"
 
 [graphics]
 # Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).

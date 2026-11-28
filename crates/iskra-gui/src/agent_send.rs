@@ -1,0 +1,241 @@
+//! Choosing which agent pane receives "send command output / hint to agent" (Slice 7A.1).
+//!
+//! An agent pane is one whose OSC 7501 status carries an `app=`. Prefer agents in the source
+//! pane's own tab (most recently focused first); otherwise offer every agent pane elsewhere.
+
+use std::collections::HashMap;
+
+use iskra_proto::{PaneId, PaneOverview, SessionOverview};
+
+/// An agent pane that can receive the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCandidate {
+    pub pane: PaneId,
+    pub cwd: Option<String>,
+    /// `session · tab` for the picker.
+    pub location: String,
+    pub app: String,
+    pub state: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetChoice {
+    /// Send straight away.
+    One(AgentCandidate),
+    /// No agent in the source tab and several elsewhere: let the user pick.
+    Pick(Vec<AgentCandidate>),
+    None,
+}
+
+fn agent_app(p: &PaneOverview) -> Option<&str> {
+    p.agent
+        .as_ref()
+        .and_then(|a| a.app.as_deref())
+        .or_else(|| p.statuses.iter().find_map(|s| s.app.as_deref()))
+}
+
+fn candidate(s: &SessionOverview, tab_name: &str, p: &PaneOverview) -> Option<AgentCandidate> {
+    let app = agent_app(p)?;
+    Some(AgentCandidate {
+        pane: p.id,
+        cwd: p.cwd.clone(),
+        location: format!("{} · {}", s.name, tab_name),
+        app: app.to_string(),
+        state: p.agent.as_ref().map_or("idle", |a| a.state.as_str()),
+    })
+}
+
+/// Pick the receiving agent for output from `source`. `recency` maps panes to a focus sequence
+/// number (higher = focused more recently).
+pub fn choose_target(
+    overview: &[SessionOverview],
+    source: PaneId,
+    recency: &HashMap<PaneId, u64>,
+) -> TargetChoice {
+    let by_recency = |list: &mut Vec<AgentCandidate>| {
+        list.sort_by_key(|c| std::cmp::Reverse(recency.get(&c.pane).copied().unwrap_or(0)));
+    };
+    // The source tab: the tab holding `source`, or the active tab when `source` is a popup.
+    let source_tab = overview.iter().find_map(|s| {
+        s.tabs
+            .iter()
+            .find(|t| t.panes.iter().any(|p| p.id == source))
+            .or_else(|| {
+                s.floating
+                    .as_ref()
+                    .filter(|f| f.id == source)
+                    .and_then(|_| s.tabs.iter().find(|t| t.active))
+            })
+            .map(|t| (s, t))
+    });
+    if let Some((s, t)) = source_tab {
+        let mut same: Vec<AgentCandidate> = t
+            .panes
+            .iter()
+            .filter(|p| p.id != source)
+            .filter_map(|p| candidate(s, &t.name, p))
+            .collect();
+        if !same.is_empty() {
+            by_recency(&mut same);
+            return TargetChoice::One(same.swap_remove(0));
+        }
+    }
+    let mut all: Vec<AgentCandidate> = overview
+        .iter()
+        .filter(|s| !s.hidden)
+        .flat_map(|s| {
+            s.tabs.iter().flat_map(move |t| {
+                t.panes
+                    .iter()
+                    .filter(move |p| p.id != source)
+                    .filter_map(move |p| candidate(s, &t.name, p))
+            })
+        })
+        .collect();
+    by_recency(&mut all);
+    match all.len() {
+        0 => TargetChoice::None,
+        1 => TargetChoice::One(all.swap_remove(0)),
+        _ => TargetChoice::Pick(all),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_proto::{SessionId, TabId, TabOverview, WireAgentState, WireAgentStatus};
+
+    fn pane(id: u64, app: Option<&str>) -> PaneOverview {
+        PaneOverview {
+            id: PaneId(id),
+            title: String::new(),
+            cwd: Some(format!("/w/{id}")),
+            process: None,
+            focused: false,
+            floating: false,
+            agent: app.map(|a| WireAgentStatus {
+                state: WireAgentState::Done,
+                kind: None,
+                progress: None,
+                app: Some(a.to_string()),
+                title: None,
+                message: String::new(),
+                id: None,
+                updated_at_ms: 0,
+                state_since_ms: 0,
+            }),
+            statuses: Vec::new(),
+        }
+    }
+
+    fn tab(id: u64, panes: Vec<PaneOverview>) -> TabOverview {
+        TabOverview {
+            id: TabId(id),
+            index: id as usize,
+            name: format!("t{id}"),
+            active: id == 1,
+            zoomed: false,
+            active_pane: panes[0].id,
+            agent: None,
+            panes,
+        }
+    }
+
+    fn session(name: &str, hidden: bool, tabs: Vec<TabOverview>) -> SessionOverview {
+        SessionOverview {
+            id: SessionId(1),
+            name: name.to_string(),
+            active_tab: tabs[0].id,
+            focused_pane: tabs[0].panes[0].id,
+            cols: 80,
+            rows: 24,
+            attached_clients: 1,
+            hidden,
+            tabs,
+            floating: None,
+        }
+    }
+
+    fn pane_of(choice: &TargetChoice) -> Option<u64> {
+        match choice {
+            TargetChoice::One(c) => Some(c.pane.0),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn prefers_most_recently_focused_agent_in_source_tab() {
+        let ov = vec![session(
+            "main",
+            false,
+            vec![
+                tab(
+                    1,
+                    vec![
+                        pane(1, None),
+                        pane(2, Some("claude-code")),
+                        pane(3, Some("codex")),
+                    ],
+                ),
+                tab(2, vec![pane(4, Some("claude-code"))]),
+            ],
+        )];
+        let mut rec = HashMap::new();
+        rec.insert(PaneId(2), 5);
+        rec.insert(PaneId(3), 9);
+        assert_eq!(pane_of(&choose_target(&ov, PaneId(1), &rec)), Some(3));
+        rec.insert(PaneId(2), 10);
+        assert_eq!(pane_of(&choose_target(&ov, PaneId(1), &rec)), Some(2));
+    }
+
+    #[test]
+    fn never_targets_the_source_pane_itself() {
+        let ov = vec![session(
+            "main",
+            false,
+            vec![tab(1, vec![pane(1, Some("claude-code")), pane(2, None)])],
+        )];
+        assert_eq!(
+            choose_target(&ov, PaneId(1), &HashMap::new()),
+            TargetChoice::None
+        );
+    }
+
+    #[test]
+    fn falls_back_to_other_tabs_and_picks_when_ambiguous() {
+        let one = vec![session(
+            "main",
+            false,
+            vec![
+                tab(1, vec![pane(1, None)]),
+                tab(2, vec![pane(4, Some("claude-code"))]),
+            ],
+        )];
+        assert_eq!(
+            pane_of(&choose_target(&one, PaneId(1), &HashMap::new())),
+            Some(4)
+        );
+
+        let many = vec![
+            session(
+                "main",
+                false,
+                vec![
+                    tab(1, vec![pane(1, None)]),
+                    tab(2, vec![pane(4, Some("claude-code"))]),
+                ],
+            ),
+            session("other", false, vec![tab(3, vec![pane(5, Some("codex"))])]),
+            session("test", true, vec![tab(4, vec![pane(6, Some("codex"))])]),
+        ];
+        match choose_target(&many, PaneId(1), &HashMap::new()) {
+            TargetChoice::Pick(c) => {
+                let ids: Vec<u64> = c.iter().map(|c| c.pane.0).collect();
+                assert_eq!(ids.len(), 2);
+                assert!(!ids.contains(&6), "hidden sessions are never offered");
+                assert_eq!(c[0].location.split(" · ").count(), 2);
+            }
+            other => panic!("expected Pick, got {other:?}"),
+        }
+    }
+}

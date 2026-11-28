@@ -45,6 +45,8 @@ pub enum LocalAction {
     FocusSidebar,
     /// Focus the next agent that needs the user (`waiting` > `error` > `done`).
     NextAttention,
+    /// Send the focused pane's last OSC 133 command output to an agent pane.
+    SendLastOutputToAgent,
     SessionSwitcher,
     CommandPalette,
     CloseTab,
@@ -91,6 +93,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::ToggleSidebar => Some(LocalAction::ToggleSidebar),
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
         ConfigAction::NextAttention => Some(LocalAction::NextAttention),
+        ConfigAction::SendLastOutputToAgent => Some(LocalAction::SendLastOutputToAgent),
         ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
         ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
         ConfigAction::CloseTab => Some(LocalAction::CloseTab),

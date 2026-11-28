@@ -30,6 +30,8 @@ pub enum HintAction {
     Yank,
     Paste,
     Open,
+    /// Paste the hinted text into an agent pane (Slice 7A.1).
+    Send,
     Select,
 }
 
@@ -38,7 +40,8 @@ impl HintAction {
         match self {
             Self::Yank => Self::Paste,
             Self::Paste => Self::Open,
-            Self::Open => Self::Select,
+            Self::Open => Self::Send,
+            Self::Send => Self::Select,
             Self::Select => Self::Yank,
         }
     }
@@ -48,6 +51,7 @@ impl HintAction {
             Self::Yank => "YANK",
             Self::Paste => "PASTE",
             Self::Open => "OPEN",
+            Self::Send => "SEND",
             Self::Select => "SELECT",
         }
     }
@@ -811,6 +815,18 @@ fn is_git_sha(s: &str) -> bool {
 mod tests {
     use super::*;
     use iskra_vt::{CellText, Rgb};
+
+    #[test]
+    fn hint_actions_cycle_through_send() {
+        let mut a = HintAction::Yank;
+        let mut seen = vec![a.label()];
+        for _ in 0..4 {
+            a = a.cycle_next();
+            seen.push(a.label());
+        }
+        assert_eq!(seen, ["YANK", "PASTE", "OPEN", "SEND", "SELECT"]);
+        assert_eq!(a.cycle_next(), HintAction::Yank);
+    }
 
     fn frame_from_lines(lines: &[&str], cols: u16) -> Frame {
         let mut f = Frame::blank(cols, lines.len() as u16, Rgb::default(), Rgb::default());

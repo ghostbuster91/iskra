@@ -367,6 +367,59 @@ fn format_age_ms(since_ms: u64) -> String {
     }
 }
 
+fn pane_cwd(overview: &[SessionOverview], pane: PaneId) -> Option<String> {
+    overview
+        .iter()
+        .flat_map(|s| {
+            s.tabs
+                .iter()
+                .flat_map(|t| t.panes.iter())
+                .chain(s.floating.iter())
+        })
+        .find(|p| p.id == pane)
+        .and_then(|p| p.cwd.clone())
+}
+
+/// `iskra send <agent> --from-last-output SRC`: SRC's last OSC 133 output under a header line,
+/// or a context file reference when it exceeds `[agents] send_inline_max_bytes`.
+fn last_output_payload(
+    socket: &Path,
+    overview: &[SessionOverview],
+    source: &str,
+    target: PaneId,
+) -> String {
+    let src = resolve_target_panes(overview, source)
+        .unwrap_or_else(|(code, msg)| fail_code(code, msg))[0];
+    let output = match rpc(
+        socket,
+        ClientMsg::QueryCommandOutput {
+            pane: src,
+            at_row: None,
+            yank: true,
+        },
+    ) {
+        Ok(ServerMsg::CommandOutputRange {
+            text: Some(text), ..
+        }) => text,
+        Ok(ServerMsg::CommandOutputRange { text: None, .. }) => fail_code(
+            1,
+            format!("no OSC 133 command output found in pane {}", src.0),
+        ),
+        Ok(ServerMsg::Error { message }) => fail(message),
+        Ok(other) => fail(format!("unexpected reply: {other:?}")),
+        Err(e) => fail(e),
+    };
+    let (cfg, _) = Config::load_from_path(&default_config_path()).unwrap_or_else(|e| fail(e));
+    iskra_config::agents::build_context_payload(
+        &cfg.agents,
+        src.0,
+        pane_cwd(overview, src).as_deref(),
+        pane_cwd(overview, target).as_deref(),
+        &output,
+    )
+    .unwrap_or_else(|e| fail(e))
+}
+
 fn usage() {
     eprintln!(
         "iskra (proto v{PROTOCOL_VERSION})\n\n\
@@ -397,7 +450,7 @@ fn usage() {
            iskra close-pane [pane_id]               Close pane\n  \
            iskra popup [--width W] [--height H] [--cwd D] [-- cmd...] Open floating PTY popup\n  \
            iskra close-popup                        Close active floating popup\n  \
-           iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
+           iskra send <target> [<text> | -f FILE | --from-last-output PANE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
            iskra capture <target> [-n LINES | --last-output]  Capture viewport, scrollback tail, or last OSC 133 output\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
@@ -1985,10 +2038,17 @@ fn main() {
                 WireAgentState::Error,
             ];
             let mut timeout_secs: Option<u64> = None;
+            let mut from_last_output: Option<String> = None;
 
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--from-last-output" => {
+                        i += 1;
+                        from_last_output = Some(args.get(i).cloned().unwrap_or_else(|| {
+                            fail("missing source pane after --from-last-output")
+                        }));
+                    }
                     "-f" | "--file" => {
                         i += 1;
                         let path = args
@@ -2034,14 +2094,10 @@ fn main() {
                 }
                 i += 1;
             }
-            let target = target.unwrap_or_else(|| {
-                fail("usage: iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait]")
-            });
-            let mut payload = text.unwrap_or_else(|| {
-                fail("usage: iskra send <target> [<text> | -f FILE] [--enter] [--force] [--wait]")
-            });
-            if append_enter && !payload.ends_with('\r') && !payload.ends_with('\n') {
-                payload.push('\r');
+            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE] [--enter] [--force] [--wait]";
+            let target = target.unwrap_or_else(|| fail(SEND_USAGE));
+            if from_last_output.is_some() && text.is_some() {
+                fail("--from-last-output can't be combined with text or -f");
             }
             let overview = get_overview_or_fail(&socket);
             let panes = resolve_target_panes(&overview, &target)
@@ -2057,12 +2113,21 @@ fn main() {
                 );
             }
             let pane = panes[0];
+            let bracketed = from_last_output.is_some();
+            let mut payload = match from_last_output.as_deref() {
+                Some(src) => last_output_payload(&socket, &overview, src, pane),
+                None => text.unwrap_or_else(|| fail(SEND_USAGE)),
+            };
+            if append_enter && !payload.ends_with('\r') && !payload.ends_with('\n') {
+                payload.push('\r');
+            }
             match rpc(
                 &socket,
                 ClientMsg::SendText {
                     pane,
                     text: payload,
                     refuse_if_waiting: !force,
+                    bracketed,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}
@@ -2127,6 +2192,7 @@ fn main() {
                     pane,
                     text,
                     refuse_if_waiting: false,
+                    bracketed: false,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}

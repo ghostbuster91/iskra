@@ -67,6 +67,12 @@ pub enum CopyCommand {
     HintYank(String),
     HintPaste(String),
     HintOpen(String),
+    /// Send the OSC 133 output block enclosing `at_row` to an agent pane (`a`).
+    SendCommandOutput {
+        at_row: Option<u64>,
+    },
+    /// Send hinted text to an agent pane (hint action `SEND`).
+    HintSend(String),
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +575,9 @@ impl CopyMode {
             Some("Y") => CopyCommand::YankCommandOutput {
                 at_row: Some(self.cursor.0),
             },
+            Some("a") => CopyCommand::SendCommandOutput {
+                at_row: Some(self.cursor.0),
+            },
             Some("y") => {
                 if self.visual.is_none() {
                     // `y` without an active selection yanks the current line cleanly.
@@ -728,6 +737,7 @@ impl CopyMode {
                         HintAction::Yank => CopyCommand::HintYank(target.text),
                         HintAction::Paste => CopyCommand::HintPaste(target.text),
                         HintAction::Open => CopyCommand::HintOpen(target.text),
+                        HintAction::Send => CopyCommand::HintSend(target.text),
                         HintAction::Select => {
                             if let Some(vis) = self.visual {
                                 // Extend existing visual selection inclusively over the picked token.
@@ -1343,6 +1353,10 @@ mod tests {
         assert_eq!(
             cm.handle_key(Key::KeyO, Some("O"), &mods, &frame, sb),
             CopyCommand::SelectCommandOutput { at_row: Some(3) }
+        );
+        assert_eq!(
+            cm.handle_key(Key::KeyA, Some("a"), &mods, &frame, sb),
+            CopyCommand::SendCommandOutput { at_row: Some(3) }
         );
 
         let sel_cmd = cm.select_line_range(1, 2, &frame, sb);

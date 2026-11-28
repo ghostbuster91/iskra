@@ -2171,6 +2171,7 @@ impl ServerState {
                 pane,
                 text,
                 refuse_if_waiting,
+                bracketed,
             } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     if refuse_if_waiting
@@ -2187,7 +2188,13 @@ impl ServerState {
                         );
                         return true;
                     }
-                    p.pty.queue_write(text.as_bytes());
+                    if bracketed {
+                        // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
+                        let encoded = p.terminal.encode_paste(&text);
+                        p.pty.queue_write(&encoded);
+                    } else {
+                        p.pty.queue_write(text.as_bytes());
+                    }
                     p.immediate_flush_requested = true;
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 } else {
@@ -4563,6 +4570,78 @@ mod tests {
     }
 
     #[test]
+    fn send_text_bracketed_follows_dec_2004() {
+        let sock = temp_sock("send-bracketed");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+        let mut ctl = connect_ready(&sock);
+        let mut spawn = |name: &str, script: &str| -> PaneId {
+            write_frame_blocking(
+                &mut ctl,
+                &ClientMsg::NewSession {
+                    name: name.to_string(),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                    pinned: true,
+                    hidden: true,
+                },
+            )
+            .unwrap();
+            match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+                Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+                other => panic!("expected PaneCreated, got {other:?}"),
+            }
+        };
+        let with_2004 = spawn("on", "printf '\\033[?2004h'; echo ready; exec cat -v");
+        let without = spawn("off", "echo ready; exec cat -v");
+        wait_capture_contains(&sock, with_2004, "ready");
+        wait_capture_contains(&sock, without, "ready");
+
+        let mut ctl = connect_ready(&sock);
+        for pane in [with_2004, without] {
+            write_frame_blocking(
+                &mut ctl,
+                &ClientMsg::SendText {
+                    pane,
+                    text: "hi\n".to_string(),
+                    refuse_if_waiting: true,
+                    bracketed: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+                Some(ServerMsg::Ok)
+            );
+        }
+        let on = wait_capture_contains(&sock, with_2004, "201~");
+        assert!(on.contains("[200~hi"), "{on}");
+        // Without DEC 2004 the paste arrives as plain text, followed by an Enter we add.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: without,
+                text: "\n".to_string(),
+                refuse_if_waiting: false,
+                bracketed: false,
+            },
+        )
+        .unwrap();
+        let _ = read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap();
+        let off = wait_capture_contains(&sock, without, "hi");
+        assert!(!off.contains("200~"), "{off}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
     fn split_routes_focus_events_and_broadcasts_layout() {
         let sock = temp_sock("split-focus");
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -4597,6 +4676,7 @@ mod tests {
                 pane: pane1,
                 text: "printf '\\033[?1004h'; cat -v\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -4700,6 +4780,7 @@ mod tests {
                 pane: pane1,
                 text: "echo ENV:$ISKRA_SESSION:$ISKRA_TAB:$ISKRA_PANE\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -4941,6 +5022,7 @@ mod tests {
                 pane: pane1,
                 text: "cd /tmp && printf 'CD_%s\\n' DONE\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -4971,6 +5053,7 @@ mod tests {
                 pane: pane2,
                 text: "pwd\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5042,6 +5125,7 @@ mod tests {
                 pane: pane2,
                 text: "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; cat -v\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5114,6 +5198,7 @@ mod tests {
                 )
                 .to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5260,6 +5345,7 @@ mod tests {
                     "printf '\\033_Ga=T,f=32,s=2,v=2,i=77,q=2;/wAA/wD/AP8AAP//////gA==\\033\\\\'\n"
                         .to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5396,6 +5482,7 @@ mod tests {
                 pane,
                 text: "i=1; while [ $i -le 20 ]; do printf 'ITEM_%02d %s_tok\\n' \"$i\" needle; i=$((i+1)); done; printf 'DONE_%s\\n' MARKER\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5680,6 +5767,7 @@ mod tests {
                 pane,
                 text: "blocked\n".to_string(),
                 refuse_if_waiting: true,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5699,6 +5787,7 @@ mod tests {
                     "printf '\\033]7501;state=done:app=claude-code:msg={all_green_b64}\\033\\\\'\n"
                 ),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5841,6 +5930,7 @@ mod tests {
                     dir_a_str, dir_a_str
                 ),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -5919,6 +6009,7 @@ mod tests {
                     dir_b_str, dir_b_str
                 ),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -6174,6 +6265,7 @@ mod tests {
                 pane: pane1,
                 text: "printf '\\033]0;hello-ev\\007\\007'\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -6462,6 +6554,7 @@ mod tests {
                 )
                 .to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();
@@ -6563,6 +6656,7 @@ mod tests {
                 pane,
                 text: "printf '\\033]111\\007'\n".to_string(),
                 refuse_if_waiting: false,
+                bracketed: false,
             },
         )
         .unwrap();

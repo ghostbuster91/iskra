@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1166,6 +1166,9 @@ pub enum ClientMsg {
         text: String,
         /// When `true`, refuse sending if the pane's agent status is `Waiting`.
         refuse_if_waiting: bool,
+        /// When `true`, deliver as a paste: wrapped in bracketed-paste markers if the pane enabled
+        /// DEC 2004 (one atomic paste for TUIs), with the same sanitizing as `Paste`.
+        bracketed: bool,
     },
     CapturePane {
         pane: PaneId,
