@@ -71,7 +71,7 @@ Architecture decisions and empirical guardrails are tracked in [docs/adr/README.
 
 ### Planned: Slice 7 — Agent Workflow Loop
 
-Plan in [docs/plans/slice-7-agent-workflow-loop.md](plans/slice-7-agent-workflow-loop.md): send command blocks to agents and an `iskra` agent skill (7A), approvals as a request/response protocol with time-limited grants (7B), annotations, prompt queue and worktree review (7C), stall detection, away digest and cost meter (7D), Neovim follow mode and `iskra mcp` (7E), per-worktree env, sandboxing, focus-aware CPU weight and parked agents (7F), plus exploratory recording/replay and a headless TUI harness (7G).
+Plan in [docs/plans/slice-7-agent-workflow-loop.md](plans/slice-7-agent-workflow-loop.md): send command blocks to agents and an `iskra` Claude Code plugin with skill and hooks (7A), approvals and question answers as a request/response protocol over Claude Code's `PermissionRequest`/`PreToolUse` hooks (7B), annotations, prompt queue and worktree review (7C), stall detection, away digest and cost meter (7D), Neovim follow mode (7E; `iskra mcp` deferred), per-worktree env, a sandbox wrapper, focus-aware CPU weight and parked agents (7F), plus a headless TUI harness and exploratory recording/replay (7G).
 
 ### Upcoming Exploration Branches (for `maker`)
 

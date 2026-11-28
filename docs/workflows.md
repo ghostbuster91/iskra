@@ -36,12 +36,20 @@ A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/hooks/agent-status.sh working" }] }],
-    "Notification":     [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/hooks/agent-status.sh waiting \"needs input\"" }] }],
-    "Stop":             [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/hooks/agent-status.sh done" }] }]
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh working" }] }],
+    "Notification": [
+      { "matcher": "permission_prompt",  "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh waiting \"needs approval\" permission" }] },
+      { "matcher": "elicitation_dialog", "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh waiting \"needs input\" question" }] }
+    ],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh done" }] }]
   }
 }
 ```
+
+- The `Notification` matchers matter. Claude Code also sends `idle_prompt` (idle, waiting for your next
+  prompt) and auth notifications. An unfiltered hook would turn a `done` agent into `waiting`.
+- `AGENT_APP` sets `app=`, which picks the **Approve** key (`[notifications.approve_keys]`). The
+  `permission` kind is what shows the **Approve** button.
 
 ---
 

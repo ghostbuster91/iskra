@@ -30,15 +30,17 @@ without relying on keystroke-injection heuristics where a real protocol is possi
 | Sub-slice | Theme | Wire bump | ADR | Depends on |
 | :--- | :--- | :---: | :--- | :--- |
 | **7A** | Context in: send block to agent, `iskra` agent skill | yes (small) | — | — |
-| **7B** | Approvals as a protocol: `iskra ask`, grants, question labels | yes | 0007 | 7B.0 JSON parser |
+| **7B** | Approvals as a protocol: `iskra ask`, remembered approvals, question answers | yes | 0007 | 7B.0 JSON parser |
 | **7C** | Annotations, prompt queue, review popup, diffstat watcher | yes | — | — |
 | **7D** | Babysitting signals: stalls, away digest, cost/context meter | yes | — | 7C.1, 7B.0 |
-| **7E** | Neovim follow mode, `iskra mcp` | yes | — | 7B.0 |
+| **7E** | Neovim follow mode (`iskra mcp` deferred) | yes | — | 7B.0 |
 | **7F** | Many agents per machine: env/ports, sandbox, CPU weight, parked agents | yes | 0008 | 7C.1 |
-| **7G** | Exploratory: turn recording/replay, headless TUI harness | yes | 0009 | — |
+| **7G** | Headless TUI harness; exploratory turn recording/replay | yes | 0009 | — |
 
-Recommended order: **7A → 7B → 7C**, which together cover the whole answer/queue/review/merge loop.
-7D–7G can be picked independently afterwards.
+Recommended order: **7A → 7G.2 → 7B → 7C**. 7A, 7B and 7C together cover the whole
+answer/queue/review/merge loop. 7G.2 is small (most of its primitives exist) and goes early because it
+is the end-to-end harness for 7B and 7C: a scripted fake agent in a headless session can exercise approvals,
+`refuse_if_waiting` and queue delivery. 7D, 7E, 7F and 7G.1 can be picked independently afterwards.
 
 ---
 
@@ -60,12 +62,16 @@ pane → paste. iskra already knows OSC 133 output blocks (`ClientMsg::QueryComm
   `app=` and isn't the source pane; several → most recently focused; none → native picker over all agent
   panes (`iskra pick` machinery).
 - Payload: a header line (`Output of pane %12 (~/workspace/iskra), exit 101:`) followed by the text. Above
-  `[agents] send_inline_max_bytes` (default 16 KiB) the **GUI** writes
-  `$XDG_RUNTIME_DIR/iskra/context/<pane>-<unix_ms>.txt` (mode 0600) and sends `@<path>` plus the header.
-  No trailing Enter, so you can type the instruction yourself.
-- Delivery: extend `ClientMsg::SendText` with `bracketed: bool` (paste-encode using the target's
-  bracketed-paste mode) and keep `refuse_if_waiting: true`. That makes the waiting check race-free on
-  the server. **Wire bump.**
+  `[agents] send_inline_max_bytes` (default 16 KiB) the text is cut to its head and tail with a marker
+  in between (`[… 812 lines omitted; full output: iskra capture %12 --last-output]`). The head keeps the
+  first compiler error and the tail keeps the test summary. No trailing Enter, so you can type the
+  instruction yourself.
+- No temp-file fallback. An `@<path>` reference is Claude Code syntax, and an agent under a sandbox
+  (7F.2) usually can't read `$XDG_RUNTIME_DIR`. A paste works for every agent and leaves nothing to clean up.
+- Delivery: extend `ClientMsg::SendText` with `bracketed: bool` and keep `refuse_if_waiting: true`. That
+  makes the waiting check race-free on the server. The encoder already exists
+  (`Terminal::encode_paste` in `iskra-vt` honours the target's DEC 2004 mode; the GUI paste path uses it),
+  so the server change is a branch. **Wire bump.**
 - CLI parity: `iskra send <agent> --from-last-output <pane>`; document the existing composition
   `iskra capture --last-output X | iskra send <agent> -f /dev/stdin`.
 
@@ -81,15 +87,27 @@ key, as a single bracketed paste, and is refused while that agent shows a permis
 (`wt`, `wait`, `capture --last-output`, `send --until`, `input`/`pick`, `set-status`) and no agent-facing docs.
 
 **Design.**
-- `contrib/skills/iskra/SKILL.md`: detection (`$ISKRA_PANE`), target syntax, observe (`status`,
-  `attention`, `capture`, `events`), act (`send --until`, `wait`, `wt add --headless`), ask the human
-  (`input`/`pick`), report (`set-status`), exit codes (`0`/`3`/`7`/`124`).
-- `iskra skill install [--dir DIR]` writes the file, which is embedded in the binary with `include_str!`
-  so its version always matches the CLI. Default dir: `~/.claude/skills/iskra/`.
-- **Doc-drift test:** a CLI unit test extracts every `iskra …` example from `SKILL.md` and runs it
-  through the argument parser in dry-parse mode, so a renamed flag fails CI.
+- `SKILL.md`: detection (`$ISKRA_PANE`), target syntax, observe (`status`, `attention`, `capture`,
+  `events`), act (`send --until`, `send-keys`, `wait`, `wt add --headless`), ask the human
+  (`input`/`pick`), report (`set-status`), exit codes (`0`/`3`/`7`/`124`). It also covers Claude Code's
+  built-in Bash sandbox: on Linux it can block Unix sockets, so the agent's own `iskra` calls need
+  `sandbox.excludedCommands: ["iskra"]` (or `allowAllUnixSockets`). Hooks run outside that sandbox and
+  are unaffected.
+- **Ship it as a Claude Code plugin**, `contrib/claude-plugin/`: `skills/iskra/SKILL.md` plus
+  `hooks/hooks.json` registering `agent-status.sh` (and later the 7B approval hook and the 7E follow hook)
+  via `${CLAUDE_PLUGIN_ROOT}`. One install replaces hand-editing `settings.json`, and the hooks stay in sync
+  with the repo. Install with `claude plugin marketplace add` (`git-subdir` source) or `--plugin-dir`. The
+  flake exposes the plugin dir as `$out/share/iskra/claude-plugin` so a home-manager setup gets the skill
+  from the same commit as the binary. (A statusline isn't a plugin component; 7D.3 stays a manual step.)
+- `iskra skill print` writes the embedded (`include_str!`) `SKILL.md` to stdout for other agents (Codex
+  `AGENTS.md`, …). No `install` verb that writes into `~/.claude`, which is often managed by home-manager.
+- **Doc-drift test.** The CLI has no separate parse step (each verb parses and runs its RPC in one
+  `main.rs` match arm), so a full dry-parse needs that split first. For now a unit test checks that every
+  `iskra <verb>` in `SKILL.md` is a known verb and every `--flag` appears on that verb's `usage()` line.
+  Switch to a real dry-parse when the parser is split out.
 
-**Done when.** `iskra skill install` produces a skill that Claude Code loads, and the drift test is green.
+**Done when.** Installing the plugin gives Claude Code the skill and the status hooks, and the drift
+test is green.
 
 ---
 
@@ -102,8 +120,8 @@ the exact tool call, so we can ask a structured question and return a structured
 ### 7B.0 Prerequisite: minimal JSON parser in `iskra-cli`
 
 `crates/iskra-cli/src/json.rs` only formats. Add a small RFC 8259 parser (same zero-dependency stance as
-the hand-written TOML parser in `iskra-config`). 7B, 7D.3 and 7E all need to read hook / statusline /
-MCP JSON from stdin without `jq`. Fuzz-ish tests: unicode escapes, deep nesting limit, big numbers.
+the hand-written TOML parser in `iskra-config`). 7B, 7D.3 and 7E.1 all need to read hook / statusline
+JSON from stdin without `jq`. Fuzz-ish tests: unicode escapes, deep nesting limit, big numbers.
 
 ### 7B.1 `iskra ask` request/response
 
@@ -118,76 +136,97 @@ ServerMsg::ApprovalResolved { id: ApprovalId, decision: WireApprovalDecision }  
 struct WireApprovalRequest { app: Option<String>, tool: String, summary: String, detail: WireApprovalDetail }
 enum   WireApprovalDetail  { None, Command { command: String, cwd: Option<String> },
                              Diff { path: String, unified: String },
-                             Question { question: String, options: Vec<String> } }
-enum   WireApprovalDecision { Allow { grant: Option<WireGrant> }, Deny { reason: Option<String> }, Defer }
-struct WireGrant { pattern: String, ttl_secs: u32 }
+                             Questions { questions: Vec<WireQuestion> } }
+struct WireQuestion { question: String, header: String, options: Vec<WireOption>, multi: bool }
+struct WireOption   { label: String, description: Option<String> }
+enum   WireApprovalDecision { Allow { remember: bool }, Deny { reason: Option<String> },
+                              Answer { answers: Vec<(String, Vec<String>)> }, Defer }
 ```
 
+`remember` asks the agent to keep the rule for its session (7B.2). `Answer` carries the chosen labels per
+question text (7B.3).
+
 **Server.**
-- On request: check grants (7B.2) first and allow immediately if one matches. Otherwise store a
-  `PendingApproval { pane, caller, request }`, and set a status child record `id=approval`
+- On request: store a `PendingApproval { pane, caller, request }`, and set a status child record `id=approval`
   (`blocked`, `kind=permission`, `title=tool`, `msg=summary`). The attention queue, tab pills and
   notifications then work unchanged. Forward `ApprovalRequest` to every attached GUI.
 - First `RespondApproval` wins. Reply to the caller, broadcast `ApprovalResolved` so other GUIs
   dismiss, and clear the record.
 - The caller disconnects (Ctrl-C, CLI `--timeout`, hook killed) → cancel, clear the record, broadcast
   `Defer`. **Timeouts live in the CLI**, so no server timer is needed.
-- Events: `approval.requested`, `approval.resolved` (with `source = user|grant|disconnect`).
+- Events: `approval.requested`, `approval.resolved` (with `source = user|disconnect`).
 
 **CLI.** `iskra ask --pane P --tool T --summary S [--command C | --diff-file F] [--timeout SEC] [--json]`,
 plus `iskra ask --from-claude-hook`, which reads the hook JSON from stdin. That maps Bash → `Command`,
-Edit/MultiEdit/Write → `Diff` (unified diff built from `old_string`/`new_string` or the new content) and
-anything else → `None` with truncated pretty-printed `tool_input`. Prints the agent-specific hook
-output. `Defer`, a timeout or no attached GUI → empty output, so the agent shows its own prompt as today.
+Edit/MultiEdit/Write → `Diff` (unified diff built from `old_string`/`new_string` or the new content),
+AskUserQuestion → `Questions`, and anything else → `None` with truncated pretty-printed `tool_input`.
+Prints the agent-specific hook output. `Defer`, a timeout or no attached GUI → empty output, so the agent
+shows its own prompt as today.
+- **Outside iskra, return at once.** The hook is global, so it also fires for agents running in other
+  terminals. With `$ISKRA_PANE` unset or the socket unreachable, `iskra ask` exits 0 with no output
+  before doing anything else.
+- **Timeouts.** Claude Code's default hook timeout is 600 s. The CLI `--timeout` must stay below the
+  hook's configured `timeout` so iskra defers before Claude Code kills the hook.
 
 **GUI.**
 - Sidebar approval card. It replaces the screen preview for a focused waiting row that has a pending
   approval: the tool, the command in monospace or the diff with `+`/`-` colouring (scrollable,
-  truncated), and keys `y` allow, `n` deny (input for an optional reason), `g` allow + grant (input
-  prefilled with the suggested pattern), `d` defer to the TUI.
+  truncated), and keys `y` allow, `a` allow and remember for the session, `n` deny (input for an optional
+  reason), `d` defer to the TUI. For `Questions`: the option labels and descriptions, number keys pick,
+  `Space` toggles for multi-select, and `Enter` steps to the next question.
+- **Looking at the pane already → defer.** While the hook runs, the TUI shows no prompt. If the
+  requesting pane is focused in a focused window, the GUI answers `Defer` at once (`[approvals]
+  defer_when_focused = true`), so the native prompt appears where you're looking.
 - Notifications: **Approve** sends `RespondApproval` when an approval is pending (keystroke injection
   stays the fallback for hook-less agents), plus a new **Deny** action.
+- **Side benefit:** `PermissionRequest` fires when the decision is needed. The `Notification` hook's
+  `permission_prompt` fires only after the prompt has waited about 6 s, so hooked agents reach `waiting`
+  sooner.
 
-### 7B.2 Time-limited grants
+### 7B.2 Remembered approvals use the agent's own rules
 
-- Server `GrantStore` per **tab** (a tab is effectively one worktree): `{ app, tool, pattern, expires_at_ms }`.
-  Glob matcher with `*` only, so no regex dependency. Bash matches against the command, Diff against the
-  path. Expiry is checked lazily on lookup; no timer.
-- **Safety:** a grant never matches a command containing shell control syntax
-  (`;` `&&` `||` `|` `` ` `` `$(` `>` `<` or a newline). Otherwise `cargo test *` would match
-  `cargo test; rm -rf ~`. Compound commands always ask.
-- Suggested pattern: Bash → first two words + ` *`; Diff → parent directory + `/*`.
-  TTL default `[approvals] grant_ttl = "30m"`.
-- `iskra grants [--tab T] [--json]`, `iskra grants revoke <id|--all>`. Grants are in memory and die with
-  the server, deliberately.
+The `PermissionRequest` input carries `permission_suggestions`, Claude Code's own proposed rule (e.g.
+`{type: "addRules", rules: [{toolName: "Bash", ruleContent: "cargo test:*"}], behavior: "allow"}`). The
+sidebar's `a` key returns those suggestions as `updatedPermissions` with `destination: "session"`.
+Claude Code's matcher then decides future calls, including how compound commands are split, and the rule
+ends with the agent's session.
 
-### 7B.3 Real labels for questions
+**No iskra `GrantStore` in v1.** A prefix glob over shell commands leaks through arguments that run code
+(`git -c core.pager=…`, `find … -exec`, `cargo --config …`), which a control-syntax denylist can't catch.
+Revisit only for an agent whose hooks can return decisions but that has no rule system of its own.
 
-Hooks can allow or deny a tool call but can't answer an `AskUserQuestion`. So the hook calls
-`iskra ask --from-claude-hook` with `wait: false`, which stores the `Question` detail on the pane and
-returns `Defer` immediately. The TUI shows its menu as usual, and the sidebar and notification show the
-option **labels** mapped to `1..N` (sent via the existing `ReplyToWaiting`). Cleared when the status
-leaves `waiting`. Only the first question of a multi-question call is labelled; verify that the
-numbering matches the TUI.
+### 7B.3 Answering questions from the sidebar
+
+A `PreToolUse` hook (matcher `AskUserQuestion`) can answer the question: it returns
+`permissionDecision: "allow"` with `updatedInput` holding the original `questions` plus `answers` keyed by
+question text. So questions use the same request/response as approvals. `iskra ask --from-claude-hook`
+sends `Questions`, waits, and maps `Answer` to that output. `Defer` → no output → the TUI menu appears as
+today. All questions of a multi-question call are answerable, and no keystroke numbering is involved.
+**Verify the `answers` value format for multi-select before implementing.**
 
 ### 7B.4 Hook glue
 
-`contrib/hooks/claude-approve.sh` → `exec iskra ask --from-claude-hook --timeout 600`, registered on the
-hook that fires only when Claude Code would itself prompt (`PermissionRequest` if available, else
-`PreToolUse` with a matcher). That way Claude Code's own allowlist never round-trips through iskra.
-**Verify event names and output schema against the current Claude Code hooks docs before implementing.**
-Codex: same once its hooks can return decisions; until then the keystroke fallback stays.
+`contrib/hooks/claude-approve.sh` → `exec iskra ask --from-claude-hook --timeout 590`, registered on
+`PermissionRequest` (fires only when Claude Code needs a decision, so its own allowlist never round-trips
+through iskra) and on `PreToolUse` with matcher `AskUserQuestion`. Both ship in the 7A.2 plugin's
+`hooks.json`. Codex: same once its hooks can return decisions; until then the keystroke fallback stays.
+
+The plugin's status hooks follow the corrected snippet in [workflows.md](../workflows.md):
+`AGENT_APP=claude-code` on every hook, and `Notification` split by matcher into `permission_prompt` →
+`waiting … permission` and `elicitation_dialog` → `waiting … question`, so `idle_prompt` no longer turns a
+`done` agent into `waiting`.
 
 **ADR-0007** — *Approvals are a request/response protocol; keystroke injection is the fallback.*
 
-**Tests.** Wire roundtrips; first responder wins; caller disconnect → `Defer` + record cleared; grant
-match, expiry and the control-syntax rejection table; `--from-claude-hook` fixtures for Bash, Edit,
-Write, AskUserQuestion and unknown tools.
+**Tests.** Wire roundtrips; first responder wins; caller disconnect → `Defer` + record cleared; instant
+empty exit outside iskra; defer when the pane is focused; `--from-claude-hook` fixtures for Bash, Edit,
+Write, AskUserQuestion (single, multi-question, multi-select) and unknown tools, including the
+`updatedPermissions` echo of `permission_suggestions`.
 
 **Done when.** A Claude Code Bash permission is approved from the sidebar card showing the exact command,
-and the TUI never shows its own prompt. A denial reason reaches the agent. A grant auto-approves the next
-matching simple command but not a compound one. With the GUI closed, the hook defers and the TUI prompt
-appears exactly as today.
+and the TUI never shows its own prompt. A denial reason reaches the agent. `a` stops the next matching
+command from asking. An `AskUserQuestion` is answered from the sidebar. With the GUI closed, the hook
+defers and the TUI prompt appears exactly as today.
 
 ---
 
@@ -282,13 +321,14 @@ sidebar shows a live diffstat chip per worktree.
 
 `iskra annotate --from-claude-statusline` (uses the 7B.0 parser) is wired through
 `contrib/statusline/iskra-statusline.sh`. It reads Claude Code's statusline JSON, prints the normal
-statusline (or execs `$ISKRA_STATUSLINE_NEXT`), and annotates `cost` / `ctx` **only when the values
-change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is `warn` at
-`[agents] context_warn_pct` (default 80). **Verify the statusline JSON field names first.**
+statusline (or execs `$ISKRA_STATUSLINE_NEXT`), and annotates `cost` (`cost.total_cost_usd`) /
+`ctx` (`context_window.used_percentage`, which is `null` early in a session and counts input tokens only)
+**only when the values change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is
+`warn` at `[agents] context_warn_pct` (default 80).
 
 ---
 
-## 7E — Editor follow & MCP
+## 7E — Editor follow
 
 ### 7E.1 Neovim follow mode
 
@@ -305,18 +345,24 @@ change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is `
 - `contrib/hooks/claude-follow.sh` (PostToolUse, matcher `Edit|MultiEdit|Write`) and
   `contrib/nvim/iskra-follow.lua` (`:IskraFollow` toggle, `IskraFollowFlash` highlight).
 
-### 7E.2 `iskra mcp`
+### 7E.2 `iskra mcp` — deferred
 
-- A stdio JSON-RPC 2.0 MCP server in `iskra-cli`. Each tool calls the **same functions** as the CLI
-  verbs (no shelling out):
-  `list_panes`, `capture {target, lines?, last_output?}`, `wait_status {target, states, timeout}`,
-  `wait_command {target, timeout}` (`pane.command_finished --count 1`),
-  `ask_user {title, options?, multi?}` (`RequestUiPrompt`),
-  `send {target, text}`, which is registered only with `--allow-send`, refuses `waiting` panes and refuses
-  the caller's own `$ISKRA_PANE`.
-- Long waits are capped (`--max-wait`, default 300 s) and return a "timed out" result rather than an error.
-- Pin the MCP protocol revision current at implementation time. Document a `.mcp.json` snippet next to
-  the skill (7A.2): the skill teaches the CLI, MCP gives typed tools.
+Not planned for now. Every agent that runs in an iskra pane has a shell, and the skill (7A.2) plus
+`--json` covers what the proposed MCP tools (`list_panes`, `capture`, `wait_status`, `wait_command`,
+`ask_user`, opt-in `send`) would do:
+
+- **Read-only by default protects nothing while the agent has a shell.** It can run `iskra send`
+  directly. Read-only agents need agent-side permission rules (e.g. denying `Bash(iskra send:*)`) or
+  server-side enforcement, and both apply whether the agent uses the CLI or MCP.
+- **A second surface costs upkeep.** MCP protocol revisions, tool schemas, and keeping CLI, skill and MCP
+  in sync on every renamed flag.
+- Long waits don't decide it either way: Claude Code doesn't cap MCP tool calls by default, and `iskra
+  wait` can run as a background Bash command.
+
+**Revisit when** an agent can't use the CLI, i.e. one without a shell (desktop or IDE chat clients).
+Claude Code's built-in Bash sandbox isn't such a case: it can block the socket, but
+`sandbox.excludedCommands` fixes that (7A.2). Keeping CLI verbs as functions that return structs (which
+`--json` needs anyway) keeps a later adapter thin.
 
 ---
 
@@ -324,23 +370,56 @@ change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is `
 
 ### 7F.1 Per-worktree env and ports
 
-- Add `env: Vec<(String, String)>` to `NewTab`, `SplitPane` and layout pane specs (wire bump).
+Low priority: build it when parallel dev servers or databases actually collide. CLI-only first, no
+wire change.
+
 - `iskra wt add` allocates a port block (`[worktree] port_range_start = 20000`, `port_block = 10`).
   It's recorded in `<git-common-dir>/iskra-worktrees` and guarded by an `O_EXCL` lock file, so
-  concurrent `wt add`s don't collide.
-- It injects `ISKRA_WT`, `ISKRA_WT_PORT_BASE` and templated `[worktree.env]` entries
-  (`PORT = "{port_base}"`, `DATABASE_URL = "postgres:///app_{name}"`). `wt remove` releases the block,
-  and `wt list` shows the ports.
+  concurrent `wt add`s don't collide. Reserved isn't free: `wt add` probe-binds the block's first port
+  and skips blocks in use.
+- `iskra wt env [<name>]` prints `export` lines for `ISKRA_WT`, `ISKRA_WT_PORT_BASE` and the templated
+  `[worktree.env]` entries (`PORT = "{port_base}"`, `DATABASE_URL = "postgres:///app_{name}"`). With
+  direnv (`.envrc`: `eval "$(iskra wt env)"`), every process in the worktree gets the values (shells,
+  editors, terminals outside iskra), not just iskra panes.
+- `post_create` hooks run with the same variables set, so a hook can `createdb "app_$ISKRA_WT"`.
+  `wt remove` releases the block, and `wt list` shows the ports.
+- Step 2, only if needed: layout panes that run a command directly don't load direnv. Either wrap the
+  command (`["direnv", "exec", ".", "claude"]`) or add `env: Vec<(String, String)>` to `NewTab`,
+  `SplitPane` and layout pane specs (wire bump).
 
 ### 7F.2 Sandbox per layout pane
 
+**Why.** Wrapping a pane yourself already works (`command = ["nono", "run", "--profile", "dev", "--",
+"claude"]`). iskra adds only what it can do because it owns the pane's argv: keep its own integration
+working inside the sandbox and show which panes are sandboxed.
+
 - `[sandbox] wrapper = ["nono", "run", "--profile", "{profile}", "--"]` (tool-agnostic), with
-  `sandbox = "<profile>"` on layout panes and `[worktree] default_sandbox`.
-- `spawn_pane` prepends the wrapper argv (pure argv manipulation, no IO). The pane overview gains
-  `sandbox: Option<String>`, shown as a lock badge.
-- Denials as attention items depend on the sandbox tool being able to report them. If it can run a
-  command on denial, map it to `iskra set-status blocked --kind permission --id sandbox --message "denied: …"`.
-  (Open question.)
+  `sandbox = "<profile>"` on layout panes and `[worktree] default_sandbox`. Placeholders: `{profile}`,
+  `{socket}` (the server socket, as in `$ISKRA_SOCKET`), `{worktree}` (the pane's cwd). If hooks can't
+  reach the socket under a typical profile (open question 4), the default wrapper gains `--allow {socket}`.
+  Without that, `set-status` and `ask` fail inside the sandbox and attention breaks with no error.
+- `spawn_pane` substitutes the placeholders and prepends the wrapper argv (pure argv manipulation, no IO).
+  The pane overview gains `sandbox: Option<String>` (the profile), shown as a lock badge. It is set only
+  when iskra applied the wrapper; self-wrapped commands aren't detected.
+- **No iskra-side auto-allow.** Looser approvals in sandboxed panes belong in the agent's own permission
+  settings, passed in the layout command (e.g. a `--settings` file with allow rules). That works without
+  iskra in the approval path.
+- **Denials are not attention items.** nono enforces Landlock before the process starts. A denied call
+  fails with `EACCES`, there is nothing to approve in place, and the fix is a restart with more access
+  (`--read`/`--write`/`--allow PATH`, as suggested by `nono why`). The agent reports the denial and stops,
+  so the Stop hook already puts the pane in the attention queue. A `blocked` record would be unresolvable
+  from the sidebar and overwritten by the next `working` report. Landlock doesn't notify userspace
+  (audit logs need audit privileges), so iskra doesn't try to observe denials.
+- *Later, not in 7F:* **restart with access**, a sidebar action that respawns the pane with the extra
+  flag appended to the wrapper and the agent's resume command (`claude --continue`). It needs a respawn
+  primitive and a way for the agent to hand over the suggested flag.
+
+**Tests.** Placeholder substitution and argv prepend; `sandbox` set only for iskra-applied wrappers;
+`iskra set-status` and `iskra ask` from inside a nono-wrapped pane reach the server (integration, skipped
+when nono is absent).
+
+**Done when.** A layout pane with `sandbox = "dev"` starts under nono and shows the lock badge, and its
+hooks still report status and approvals.
 
 ### 7F.3 Focus-aware CPU weight
 
@@ -370,9 +449,9 @@ change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is `
 
 ---
 
-## 7G — Exploratory
+## 7G — Headless harness, recording
 
-### 7G.1 Turn recording and replay
+### 7G.1 Turn recording and replay (exploratory)
 
 - Opt-in per pane: `iskra record start|stop <pane>` or `[recording] apps = ["claude-code"]`.
 - Server: if the pane has a recorder, append `(t_ms, bytes)` (bytes already in hand, read-path
@@ -390,14 +469,31 @@ change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is `
 
 ### 7G.2 Headless TUI test harness
 
-- `iskra new-session <name> --headless --size 100x30 -- <cmd>`: an explicit size for client-less
-  sessions that attaching GUIs don't override.
+**Why.** An expect-style loop with the same VT parser the user sees (kitty keyboard protocol, graphics),
+without tmux. Users: agents developing TUIs, and iskra's own end-to-end tests (`contrib/` scripts, CLI
+flows, and a scripted fake agent for 7B/7C). It doesn't cover the GUI.
+
+Already there: `send-keys` (named keys), `send`, `capture`, `kill-session`. Missing: a sized client-less
+session running a command, and waiting on screen content.
+
+- `ClientMsg::NewSession { name, cols, rows, cwd, command, hidden }` → `iskra new-session <name>
+  [--size 100x30] [--cwd D] [--hidden] -- <cmd>`. The server's `Attach { create_if_missing }` path can
+  already create a session at a given size, but the CLI never uses it and it only spawns the default
+  shell. **Wire bump.**
+- An explicit `--size` is pinned: an attaching GUI doesn't resize the session.
+- `hidden` sessions are left out of the GUI sidebar, the attention queue and notifications, so test runs
+  don't page you. CLI target resolution still sees them. Scripts clean up with
+  `trap 'iskra kill-session t' EXIT`.
 - `iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]`. Implemented in the CLI as
   a 50 ms `CapturePane` loop (polling is acceptable for a test harness and keeps the server untouched).
-  Substring matching only; the CLI stays dependency-free.
+  Substring matching only; the CLI stays dependency-free. Add a regex flag only if substring plus
+  `--stable` proves too weak.
 - `iskra capture --ansi` (SGR-preserving) for style assertions, if the `libghostty-vt` formatter can
   emit VT (open question).
-- Users: agents developing TUIs, and iskra's own integration tests for `contrib/` scripts.
+
+**Done when.** A script starts `--hidden` session `t` with `--size 100x30 -- htop`, waits for a header
+string, sends `F6` and `Esc`, captures the screen and kills the session. Nothing appears in the sidebar
+while this happens.
 
 ---
 
@@ -406,16 +502,26 @@ change** (last values cached in `$XDG_RUNTIME_DIR/iskra/`). The `ctx` level is `
 - Bundling an LLM or summarizer into iskra (summaries arrive from agents via OSC 7501 `msg`).
 - OSC 7577 program resume (still deliberately skipped, see [primitives.md](../primitives.md)).
 - Remote / SSH transport (its own roadmap item).
-- Persisting queues, grants or annotations across server restarts.
+- Persisting queues or annotations across server restarts.
 
 ## Open questions
 
-1. Claude Code hooks: `PermissionRequest` vs `PreToolUse`, decision output schema, `AskUserQuestion`
-   input shape, statusline JSON fields. Verify against current docs before 7B and 7D.3.
+1. Claude Code hooks, settled from the docs: `PermissionRequest` exists (input `tool_name`, `tool_input`,
+   `permission_suggestions`; output `hookSpecificOutput.decision` with `behavior`, `updatedPermissions`,
+   `message`, `interrupt`), `PreToolUse` can answer `AskUserQuestion` via `updatedInput.answers`, and the
+   statusline fields are as in 7D.3. **Still to test by hand before 7B:** (a) does empty output with
+   exit 0 from `PermissionRequest` fall through to the TUI prompt (the `Defer` path depends on it);
+   (b) what happens when the hook times out; (c) does `PermissionRequest` also fire for
+   `AskUserQuestion`; (d) the `answers` format for multi-select.
 2. Can `libghostty-vt` expose the OSC 133 command-line (input zone) text for the 7A.1 header?
 3. Queue delivery timing: is Claude Code's input box ready when `Stop` fires, or is the 250 ms delay needed?
-4. Can nono (or the configured sandbox) report denials to a command (7F.2)?
+4. Can hooks inside a nono-wrapped pane reach the iskra socket on the default profiles, or must the
+   wrapper grant `{socket}` (7F.2)?
 5. Do annotations need an in-band OSC form before remote transport lands?
-6. Key choices (`a` in Copy Mode; `q`/`Q`/`g`/`d` on sidebar rows; `Ctrl+b d`/`P`/`R`): check for clashes.
+6. Key choices (`a` in Copy Mode; `y`/`a`/`n`/`d` on the approval card; `q`/`Q` on sidebar rows;
+   `Ctrl+b d`/`P`/`R`): check for clashes.
 7. Peek: should auto-peek ever be the default?
 8. Can the `libghostty-vt` formatter emit SGR-preserving VT for `capture --ansi` (7G.2)?
+9. Settled: Claude Code's built-in Bash sandbox can block Unix sockets on Linux; hooks and MCP servers
+   run outside it. The skill documents `sandbox.excludedCommands: ["iskra"]` (7A.2). Confirm on this
+   machine that it lets an agent's `iskra capture` through.
