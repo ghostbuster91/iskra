@@ -10,6 +10,9 @@ pub struct ThemePalette {
     pub background: WireRgb,
     pub cursor: WireRgb,
     pub ansi_16: [WireRgb; 16],
+    /// Selection highlight from an imported theme file (`None` derives one from the accent).
+    /// `[theme.chrome] selection_bg` still takes precedence.
+    pub selection: Option<WireRgb>,
 }
 
 /// Optional user overrides for native GPU chrome colors (`[theme.chrome]`).
@@ -177,6 +180,7 @@ impl ThemePalette {
             foreground: rgb(0xdc, 0xd7, 0xba),
             background: rgb(0x1f, 0x1f, 0x28),
             cursor: rgb(0xc8, 0xc0, 0x93),
+            selection: None,
             ansi_16: [
                 rgb(0x09, 0x06, 0x18),
                 rgb(0xc3, 0x40, 0x43),
@@ -204,6 +208,7 @@ impl ThemePalette {
             foreground: rgb(0xc5, 0xc9, 0xc5),
             background: rgb(0x18, 0x16, 0x16),
             cursor: rgb(0xc8, 0xc0, 0x93),
+            selection: None,
             ansi_16: [
                 rgb(0x0d, 0x0c, 0x0c),
                 rgb(0xc4, 0x74, 0x6e),
@@ -231,6 +236,7 @@ impl ThemePalette {
             foreground: rgb(0x54, 0x54, 0x64),
             background: rgb(0xf2, 0xec, 0xbc),
             cursor: rgb(0x43, 0x43, 0x6c),
+            selection: None,
             ansi_16: [
                 rgb(0x1f, 0x1f, 0x28),
                 rgb(0xc8, 0x40, 0x53),
@@ -258,6 +264,7 @@ impl ThemePalette {
             foreground: rgb(0xc0, 0xca, 0xf5),
             background: rgb(0x1a, 0x1b, 0x26),
             cursor: rgb(0xc0, 0xca, 0xf5),
+            selection: None,
             ansi_16: [
                 rgb(0x15, 0x16, 0x1e),
                 rgb(0xf7, 0x76, 0x8e),
@@ -285,6 +292,7 @@ impl ThemePalette {
             foreground: rgb(0xcd, 0xd6, 0xf4),
             background: rgb(0x1e, 0x1e, 0x2e),
             cursor: rgb(0xf5, 0xe0, 0xdc),
+            selection: None,
             ansi_16: [
                 rgb(0x45, 0x47, 0x5a),
                 rgb(0xf3, 0x8b, 0xa8),
@@ -312,6 +320,7 @@ impl ThemePalette {
             foreground: rgb(0x4c, 0x4f, 0x69),
             background: rgb(0xef, 0xf1, 0xf5),
             cursor: rgb(0xdc, 0x8a, 0x78),
+            selection: None,
             ansi_16: [
                 rgb(0x5c, 0x5f, 0x77),
                 rgb(0xd2, 0x0f, 0x39),
@@ -339,6 +348,7 @@ impl ThemePalette {
             foreground: rgb(0xeb, 0xdb, 0xb2),
             background: rgb(0x28, 0x28, 0x28),
             cursor: rgb(0xeb, 0xdb, 0xb2),
+            selection: None,
             ansi_16: [
                 rgb(0x28, 0x28, 0x28),
                 rgb(0xcc, 0x24, 0x1d),
@@ -366,6 +376,7 @@ impl ThemePalette {
             foreground: rgb(0x3c, 0x38, 0x36),
             background: rgb(0xfb, 0xf1, 0xc7),
             cursor: rgb(0x3c, 0x38, 0x36),
+            selection: None,
             ansi_16: [
                 rgb(0xfb, 0xf1, 0xc7),
                 rgb(0xcc, 0x24, 0x1d),
@@ -393,6 +404,7 @@ impl ThemePalette {
             foreground: rgb(0xe0, 0xde, 0xf4),
             background: rgb(0x19, 0x17, 0x24),
             cursor: rgb(0x52, 0x4f, 0x67),
+            selection: None,
             ansi_16: [
                 rgb(0x26, 0x23, 0x3a),
                 rgb(0xeb, 0x6f, 0x92),
@@ -420,6 +432,7 @@ impl ThemePalette {
             foreground: rgb(0xd8, 0xde, 0xe9),
             background: rgb(0x2e, 0x34, 0x40),
             cursor: rgb(0xd8, 0xde, 0xe9),
+            selection: None,
             ansi_16: [
                 rgb(0x3b, 0x42, 0x52),
                 rgb(0xbf, 0x61, 0x6a),
@@ -483,6 +496,7 @@ impl ThemePalette {
 
         let selection_rgb = ov
             .selection_bg
+            .or(self.selection)
             .unwrap_or_else(|| mix(bg, accent, if is_light { 0.30 } else { 0.38 }));
 
         let dim_alpha = ov

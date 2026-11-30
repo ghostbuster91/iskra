@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod theme;
+pub mod theme_file;
 pub mod toml;
 
 pub use agents::AgentsConfig;
@@ -854,26 +855,37 @@ fn parse_theme_section(
     chrome: &mut ChromeOverrides,
     warnings: &mut Vec<String>,
 ) {
-    // Apply preset `name` first so explicit color overrides take precedence regardless of key order.
+    // Apply the base theme (`name`, then `file`) first so explicit color overrides take
+    // precedence regardless of key order.
     if let Some(name_val) = tbl.get("name") {
         match name_val.as_str() {
-            Some(name) => {
-                if let Some(preset) = ThemePalette::by_name(name) {
-                    *out = preset;
-                } else {
-                    warnings.push(format!(
-                        "unknown theme `{name}` (available: {})",
-                        BUILTIN_THEME_NAMES.join(", ")
-                    ));
+            Some(name) => match theme_file::resolve_theme(name) {
+                Ok(preset) => *out = preset,
+                Err(e) => warnings.push(format!("`theme.name`: {e}")),
+            },
+            None => warnings.push("`theme.name` must be a string".to_string()),
+        }
+    }
+    if let Some(file_val) = tbl.get("file") {
+        if tbl.contains_key("name") {
+            warnings.push("`theme.file` overrides `theme.name`; set only one".to_string());
+        }
+        match file_val.as_str() {
+            Some(raw) => {
+                let loaded = agents::expand_path(raw, &|k| std::env::var(k).ok())
+                    .and_then(|p| theme_file::load_theme_file(std::path::Path::new(&p)));
+                match loaded {
+                    Ok(theme) => *out = theme,
+                    Err(e) => warnings.push(format!("`theme.file`: {e}")),
                 }
             }
-            None => warnings.push("`theme.name` must be a string".to_string()),
+            None => warnings.push("`theme.file` must be a string path".to_string()),
         }
     }
 
     for (k, v) in tbl {
         match k.as_str() {
-            "name" => {}
+            "name" | "file" => {}
             "foreground" => {
                 if let Some(c) = parse_rgb_value("theme.foreground", v, warnings) {
                     out.foreground = c;

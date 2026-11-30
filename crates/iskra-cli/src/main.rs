@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iskra_config::theme_file::{
+    format_ghostty_theme, load_theme_file, resolve_theme, theme_catalog, user_themes_dir,
+};
 use iskra_config::{
-    BUILTIN_THEME_NAMES, Config, LayoutSpec, ThemePalette, default_config_path,
-    default_config_toml, format_hex_rgb,
+    Config, LayoutSpec, ThemePalette, default_config_path, default_config_toml, format_hex_rgb,
 };
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
@@ -455,7 +457,8 @@ fn usage() {
            iskra capture <target> [-n LINES | --last-output]  Capture viewport, scrollback tail, or last OSC 133 output\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
            iskra wt <add|list|open|close|remove|merge|path> ...  Native git worktree manager\n  \
-           iskra theme <name|list>                  Switch active theme live or list built-in themes\n  \
+           iskra theme <name|list>                  Switch active theme live or list all themes\n  \
+           iskra theme import <file> [--name N] [--force]  Add a Ghostty / iTerm2 (.itermcolors) theme\n  \
            iskra reload-config                      Reload config on server and attached GUIs\n  \
            iskra config <path|init|validate|themes> Manage ~/.config/iskra/config.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
@@ -624,18 +627,79 @@ fn fail_code(code: i32, msg: impl std::fmt::Display) -> ! {
     std::process::exit(code);
 }
 
-fn print_builtin_themes() {
-    for name in BUILTIN_THEME_NAMES {
-        if let Some(t) = ThemePalette::by_name(name) {
-            let mode = if t.is_light() { "light" } else { "dark " };
-            println!(
-                "{:<18} {mode}  bg={}  fg={}",
-                t.name,
-                format_hex_rgb(t.background),
-                format_hex_rgb(t.foreground)
-            );
+fn print_themes() {
+    for entry in theme_catalog() {
+        let source = entry.source.label();
+        match entry.load() {
+            Ok(t) => {
+                let mode = if t.is_light() { "light" } else { "dark " };
+                println!(
+                    "{:<28} {source:<8}  {mode}  bg={}  fg={}",
+                    entry.name,
+                    format_hex_rgb(t.background),
+                    format_hex_rgb(t.foreground)
+                );
+            }
+            Err(e) => println!("{:<28} {source:<8}  error: {e}", entry.name),
         }
     }
+}
+
+/// `iskra theme import <file> [--name NAME] [--force]`: validate a Ghostty or iTerm2 theme and
+/// store it in the user theme directory (as a Ghostty theme file).
+fn import_theme(args: &[String]) {
+    let mut file: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut force = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--name" => {
+                name = Some(
+                    it.next()
+                        .map(String::as_str)
+                        .unwrap_or_else(|| fail("--name needs a value")),
+                );
+            }
+            "--force" | "-f" => force = true,
+            other if file.is_none() && !other.starts_with('-') => file = Some(other),
+            other => fail(format!("unexpected argument `{other}`")),
+        }
+    }
+    let Some(file) = file else {
+        fail("usage: iskra theme import <file> [--name NAME] [--force]");
+    };
+    let mut theme = load_theme_file(Path::new(file)).unwrap_or_else(|e| fail(e));
+    if let Some(name) = name {
+        theme.name = name.to_string();
+    }
+    let name = theme.name.trim().to_string();
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+        fail(format!(
+            "invalid theme name `{name}` (pick one with --name)"
+        ));
+    }
+    if ThemePalette::by_name(&name).is_some() {
+        fail(format!(
+            "`{name}` is a built-in theme name and would be shadowed (pick another with --name)"
+        ));
+    }
+    let dir = user_themes_dir().unwrap_or_else(|| fail("cannot locate config dir ($HOME unset)"));
+    let path = dir.join(&name);
+    if path.exists() && !force {
+        fail(format!(
+            "{} already exists (pass --force to overwrite)",
+            path.display()
+        ));
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(format!("failed to create {}: {e}", dir.display()));
+    }
+    if let Err(e) = std::fs::write(&path, format_ghostty_theme(&theme)) {
+        fail(format!("failed to write {}: {e}", path.display()));
+    }
+    println!("imported `{name}` -> {}", path.display());
+    println!("switch now: iskra theme \"{name}\"   or set in config: [theme] name = \"{name}\"");
 }
 
 fn get_overview_or_fail(socket: &Path) -> Vec<SessionOverview> {
@@ -2339,14 +2403,11 @@ fn main() {
         Some("theme") => {
             let target = args.get(1).map(String::as_str).unwrap_or("list");
             if target == "list" || target == "--list" {
-                print_builtin_themes();
+                print_themes();
+            } else if target == "import" {
+                import_theme(&args[2..]);
             } else {
-                let palette = ThemePalette::by_name(target).unwrap_or_else(|| {
-                    fail(format!(
-                        "unknown theme `{target}` (available: {})",
-                        BUILTIN_THEME_NAMES.join(", ")
-                    ))
-                });
+                let palette = resolve_theme(target).unwrap_or_else(|e| fail(e));
                 let wire = WireTheme {
                     foreground: palette.foreground,
                     background: palette.background,
@@ -2372,7 +2433,7 @@ fn main() {
                 println!("{}", default_config_path().display());
             }
             Some("themes") => {
-                print_builtin_themes();
+                print_themes();
             }
             Some("init") => {
                 let force = args.iter().skip(2).any(|a| a == "--force" || a == "-f");

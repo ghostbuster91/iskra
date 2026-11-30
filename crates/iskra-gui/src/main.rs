@@ -6,9 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iskra_config::{
-    ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette, default_config_path,
-};
+use iskra_config::{ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, default_config_path};
 use iskra_gui::agent_send;
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
@@ -1853,8 +1851,12 @@ impl App {
     }
 
     fn apply_live_theme(&mut self, name: &str) {
-        let Some(palette) = ThemePalette::by_name(name) else {
-            return;
+        let palette = match iskra_config::theme_file::resolve_theme(name) {
+            Ok(palette) => palette,
+            Err(e) => {
+                self.show_toast("Theme", e, Duration::from_millis(4000));
+                return;
+            }
         };
         self.config.theme = palette;
         self.chrome_colors = self.config.chrome_colors();

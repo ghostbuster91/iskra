@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use iskra_config::{BUILTIN_THEME_NAMES, LayoutSpec, ThemePalette};
+use iskra_config::theme_file::{ThemeSource, theme_catalog};
+use iskra_config::{LayoutSpec, ThemePalette};
 use iskra_proto::{Direction, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind};
 use iskra_vt::Key;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
@@ -497,22 +498,28 @@ impl UiModal {
         }
     }
 
+    /// Picker over every theme in the catalog (built-ins, user themes, Ghostty themes).
+    /// Only built-ins show light/dark: external themes are not read until one is picked.
     pub fn theme_picker(current_theme: &str) -> Self {
-        let options: Vec<WirePickOption> = BUILTIN_THEME_NAMES
-            .iter()
-            .filter_map(|&name| {
-                let pal = ThemePalette::by_name(name)?;
-                let mode = if pal.is_light() { "light" } else { "dark" };
-                let detail = if name == current_theme {
-                    format!("{mode} · active")
-                } else {
-                    mode.to_string()
+        let options: Vec<WirePickOption> = theme_catalog()
+            .into_iter()
+            .map(|entry| {
+                let kind = match entry.source {
+                    ThemeSource::Builtin => ThemePalette::by_name(&entry.name)
+                        .map(|p| if p.is_light() { "light" } else { "dark" })
+                        .unwrap_or("built-in"),
+                    other => other.label(),
                 };
-                Some(WirePickOption {
-                    value: name.to_string(),
-                    label: name.to_string(),
+                let detail = if entry.name == current_theme {
+                    format!("{kind} · active")
+                } else {
+                    kind.to_string()
+                };
+                WirePickOption {
+                    value: entry.name.clone(),
+                    label: entry.name,
                     detail: Some(detail),
-                })
+                }
             })
             .collect();
         let mut pick = PickModalState::new(

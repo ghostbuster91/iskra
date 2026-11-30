@@ -19,7 +19,12 @@ scrollback_lines = 100000
 [theme]
 # Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
 # catppuccin-mocha, catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord
+# `name` also finds Ghostty / iTerm2 themes (any case) in ~/.config/iskra/themes
+# (see `iskra theme import`), ~/.config/ghostty/themes and Ghostty's bundled themes.
+# `iskra theme list` shows everything available.
 name = "kanagawa"
+# Or load a Ghostty theme / iTerm2 .itermcolors file directly (instead of `name`):
+# file = "~/Downloads/Dracula.itermcolors"
 # Optional color overrides on top of the selected theme:
 # foreground = "#dcd7ba"
 # background = "#1f1f28"

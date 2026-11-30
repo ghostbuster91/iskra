@@ -12,7 +12,7 @@ A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in
 - Agent-aware: `working` / `waiting` / `done` / `error` via the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([setup](docs/workflows.md)) or `iskra set-status`, an attention queue, and desktop notifications with **Show** / **Approve** buttons
 - Scriptable from outside the process: every operation is a CLI verb with `--json` output, and `iskra events --json` streams every state change ([ADR-0005](docs/adr/0005-event-stream-and-foundational-primitives.md))
 - `iskra wt` git worktree management, and Neovim `smart-splits.nvim` / `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
-- TOML config with live reload, 10 built-in themes and runtime font scaling
+- TOML config with live reload, runtime font scaling, and 10 built-in themes plus any Ghostty or iTerm2 (`.itermcolors`) theme
 - Fast by design: zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md))
 
 ## Why
@@ -96,7 +96,8 @@ Config lives at `~/.config/iskra/config.toml` (override with `$ISKRA_CONFIG` or 
 iskra config init                         # write the commented default config (--force to overwrite)
 iskra config validate                     # check it for unknown keys and bad values
 iskra config path                         # print where iskra looks for it
-iskra config themes                       # list the built-in themes
+iskra theme list                          # list built-in, imported and Ghostty themes
+iskra theme import ~/Downloads/Foo.itermcolors  # add a Ghostty or iTerm2 theme
 ```
 
 The full default config, with every section commented, is [`crates/iskra-config/config.default.toml`](crates/iskra-config/config.default.toml); it is exactly what `iskra config init` writes. The most commonly changed settings:
@@ -108,8 +109,10 @@ size = 12.0
 
 [theme]
 # kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night, catppuccin-mocha,
-# catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord
+# catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord,
+# or any theme from `iskra theme list` (e.g. Ghostty's "Catppuccin Frappe")
 name = "kanagawa"
+# file = "~/Downloads/Dracula.itermcolors"  # or load a theme file directly
 
 [keys]
 leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
