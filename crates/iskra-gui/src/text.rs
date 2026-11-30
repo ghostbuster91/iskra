@@ -9,6 +9,8 @@ use cosmic_text::{
 };
 use iskra_vt::{Cell, CellWidth, hash_row_cells};
 
+use crate::block_elements;
+
 pub const ATLAS_SIZE: u32 = 2048;
 const MAX_CACHED_ROWS: usize = 1024;
 const ASCII_MIN: u8 = 0x21;
@@ -98,6 +100,8 @@ pub struct TextEngine {
     char_cache: HashMap<(char, u8), Option<CachedAsciiGlyph>>,
     /// O(1) cache for contiguous narrow HarfBuzz runs (ASCII operator ligatures like `->`, `::`, `//`, `==`).
     run_cache: HashMap<(String, u8), Vec<CachedAsciiGlyph>>,
+    /// Procedurally rasterized, exactly cell-sized Block Elements (`█▀▄▌▐▖…`), see `block_elements`.
+    block_cache: HashMap<char, Option<AtlasEntry>>,
     /// Content-addressed row cache keyed by row hash so vertical scrolling (`Ctrl+d`/`Ctrl+u`)
     /// reuses already-shaped rows at any screen Y without re-shaping.
     row_cache: HashMap<u64, CachedRow>,
@@ -151,6 +155,7 @@ impl TextEngine {
             ascii_cache: vec![None; ASCII_COUNT * 4],
             char_cache: HashMap::with_capacity(128),
             run_cache: HashMap::with_capacity(256),
+            block_cache: HashMap::with_capacity(32),
             row_cache: HashMap::with_capacity(256),
             scratch_run_text: String::with_capacity(256),
             scratch_byte_to_col: Vec::with_capacity(256),
@@ -227,6 +232,7 @@ impl TextEngine {
         self.ascii_cache.fill(None);
         self.char_cache.clear();
         self.run_cache.clear();
+        self.block_cache.clear();
         self.row_cache.clear();
         self.dirty_y_min = 0;
         self.dirty_y_max = ATLAS_SIZE;
@@ -357,6 +363,20 @@ impl TextEngine {
                 continue;
             }
 
+            if let Some(ch) = block_element_char(cell) {
+                if let Some(entry) = self.get_or_rasterize_block(ch) {
+                    let alpha = if cell.faint { 0.65 } else { 1.0 };
+                    out.push(RelativeGlyph {
+                        dx: col as f32 * self.metrics.width,
+                        dy: 0.0,
+                        entry,
+                        color: cell.fg.to_f32_rgba(alpha),
+                    });
+                }
+                col += 1;
+                continue;
+            }
+
             let start_col = col;
             let bold = cell.bold;
             let italic = cell.italic;
@@ -380,7 +400,7 @@ impl TextEngine {
                 {
                     break;
                 }
-                if c.text == " " {
+                if c.text == " " || block_element_char(c).is_some() {
                     break;
                 }
                 let cell_col = col;
@@ -737,20 +757,7 @@ impl TextEngine {
             return None;
         }
 
-        let pad = 1;
-        if self.shelf_x + w + pad >= ATLAS_SIZE {
-            self.shelf_x = 1;
-            self.shelf_y += self.shelf_h + pad;
-            self.shelf_h = 0;
-        }
-        if self.shelf_y + h + pad >= ATLAS_SIZE {
-            self.clear_atlas();
-        }
-
-        let ax = self.shelf_x;
-        let ay = self.shelf_y;
-        self.shelf_x += w + pad;
-        self.shelf_h = self.shelf_h.max(h);
+        let (ax, ay) = self.alloc_atlas_slot(w, h);
 
         let is_color = matches!(image.content, SwashContent::Color);
         match image.content {
@@ -808,6 +815,71 @@ impl TextEngine {
         self.entries.insert(key, Some(entry));
         Some(entry)
     }
+
+    /// Reserve a `w * h` shelf slot in the atlas (clearing it when full). Callers must write the
+    /// pixels and extend the dirty band themselves.
+    fn alloc_atlas_slot(&mut self, w: u32, h: u32) -> (u32, u32) {
+        let pad = 1;
+        if self.shelf_x + w + pad >= ATLAS_SIZE {
+            self.shelf_x = 1;
+            self.shelf_y += self.shelf_h + pad;
+            self.shelf_h = 0;
+        }
+        if self.shelf_y + h + pad >= ATLAS_SIZE {
+            self.clear_atlas();
+        }
+
+        let ax = self.shelf_x;
+        let ay = self.shelf_y;
+        self.shelf_x += w + pad;
+        self.shelf_h = self.shelf_h.max(h);
+        (ax, ay)
+    }
+
+    /// Exactly cell-sized alpha mask for a Block Element, placed at the cell's top-left corner.
+    fn get_or_rasterize_block(&mut self, ch: char) -> Option<AtlasEntry> {
+        if let Some(&cached) = self.block_cache.get(&ch) {
+            return cached;
+        }
+        // Cell metrics are whole pixels (`measure_cell` rounds width and ceils height).
+        let w = self.metrics.width as u32;
+        let h = self.metrics.height as u32;
+        let entry = block_elements::rasterize(ch, w, h)
+            .filter(|_| w > 0 && h > 0)
+            .map(|mask| {
+                let (ax, ay) = self.alloc_atlas_slot(w, h);
+                for (row, src) in mask.chunks_exact(w as usize).enumerate() {
+                    let start = (((ay + row as u32) * ATLAS_SIZE + ax) * 4) as usize;
+                    let dst = &mut self.atlas_pixels[start..start + (w * 4) as usize];
+                    for (px, &a) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                        px.copy_from_slice(&[255, 255, 255, a]);
+                    }
+                }
+                self.dirty_y_min = self.dirty_y_min.min(ay);
+                self.dirty_y_max = self.dirty_y_max.max(ay + h);
+                AtlasEntry {
+                    x: ax,
+                    y: ay,
+                    width: w,
+                    height: h,
+                    left: 0,
+                    top: 0,
+                    is_color: false,
+                }
+            });
+        self.block_cache.insert(ch, entry);
+        entry
+    }
+}
+
+/// The block element a single narrow cell holds, if any (drawn procedurally, not from the font).
+fn block_element_char(cell: &Cell) -> Option<char> {
+    if cell.width != CellWidth::Narrow {
+        return None;
+    }
+    let mut chars = cell.text.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && block_elements::is_block_element(ch)).then_some(ch)
 }
 
 /// Operator characters that commonly participate in JetBrains Mono / Fira Code ligatures.
@@ -1023,6 +1095,40 @@ mod tests {
         let x1 = snapped_cluster_x(0.0, cell_w, 10, 105.6, &mut prev2, &mut cluster_ox2, 4);
         assert!((x0 - 100.0).abs() < 1e-4);
         assert!((x1 - 109.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn block_elements_tile_the_cell_grid_at_any_scale() {
+        if FontSystem::new().db().is_empty() {
+            return;
+        }
+        // Includes fractional scale factors, where the font's `█` advance is furthest from the
+        // rounded cell width.
+        for (pt, scale) in [(12.0, 1.0), (11.0, 1.25), (13.0, 1.5), (10.0, 2.0)] {
+            let mut engine = TextEngine::new(pt, scale);
+            let m = engine.metrics();
+            let fg = Rgb::new(0xd7, 0x77, 0x57);
+            // Claude Code logo row: block elements mixed with each other and with text.
+            let row: Vec<Cell> = "a▐▛███▜▌b▀▄".chars().map(|ch| make_cell(ch, fg)).collect();
+            let mut out = Vec::new();
+            engine.shape_row_cached(0, 0, &row, 0.0, 0.0, &mut out);
+            let blocks: Vec<&PositionedGlyph> = out
+                .iter()
+                .filter(|g| g.entry.width == m.width as u32 && g.entry.height == m.height as u32)
+                .collect();
+            assert_eq!(blocks.len(), 9, "{pt}pt @ {scale}x: {m:?}");
+            let cols: Vec<usize> = blocks
+                .iter()
+                .map(|g| {
+                    assert_eq!(g.y, 0.0);
+                    assert_eq!(g.x.fract(), 0.0);
+                    (g.x / m.width) as usize
+                })
+                .collect();
+            assert_eq!(cols, vec![1, 2, 3, 4, 5, 6, 7, 9, 10]);
+            // The surrounding text still goes through the font path.
+            assert_eq!(out.len(), 11);
+        }
     }
 
     #[test]
