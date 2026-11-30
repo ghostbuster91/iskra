@@ -1119,6 +1119,10 @@ pub struct Terminal {
     callbacks: Box<CallbackState>,
     osc133: osc133::Osc133Scanner,
     osc7501: osc7501::Osc7501Scanner,
+    /// Cursor of the last snapshot handed out by `snapshot_dirty`/`snapshot_header`.
+    /// `libghostty-vt` does not mark the render state dirty for cursor-only changes (a bare
+    /// `CSI C`, DECTCEM, DECSCUSR), so these are detected by comparing against this.
+    last_cursor: Option<CursorState>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -1338,6 +1342,7 @@ impl Terminal {
             callbacks,
             osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
+            last_cursor: None,
             _not_send_sync: PhantomData,
         };
         term.set_theme(theme);
@@ -2531,10 +2536,18 @@ impl Terminal {
     pub fn snapshot_dirty(&mut self, force_full: bool) -> Option<DirtyFrame> {
         let dirty_state = self.update_render_state();
         if !force_full && dirty_state == DirtyState::Clean {
-            return None;
+            // Rows are clean, but the cursor may still have moved (or changed visibility/style).
+            let header = self.extract_dirty_frame(false, false);
+            if header.cursor == self.last_cursor {
+                return None;
+            }
+            self.last_cursor = header.cursor;
+            return Some(header);
         }
         let full = force_full || dirty_state == DirtyState::Full;
-        Some(self.extract_dirty_frame(full, true))
+        let frame = self.extract_dirty_frame(full, true);
+        self.last_cursor = frame.cursor;
+        Some(frame)
     }
 
     /// Current viewport header (size, default colors, cursor) with no rows.
@@ -2543,7 +2556,9 @@ impl Terminal {
     /// changes) while the render state is clean.
     pub fn snapshot_header(&mut self) -> DirtyFrame {
         let _ = self.update_render_state();
-        self.extract_dirty_frame(false, false)
+        let header = self.extract_dirty_frame(false, false);
+        self.last_cursor = header.cursor;
+        header
     }
 
     /// Snapshot the current viewport into a full `Frame` and clear dirty flags.
@@ -3135,6 +3150,28 @@ mod tests {
             .collect();
         assert_eq!(row0, "zażółć gęślą jaźń");
         assert_eq!(term.update_render_state(), DirtyState::Clean);
+    }
+
+    #[test]
+    fn cursor_only_move_is_reported() {
+        let mut term = Terminal::new(40, 10, 10, 20).expect("terminal init");
+        term.vt_write(b"> abc");
+        let first = term.snapshot_dirty(false).expect("initial dirty");
+        assert_eq!(first.cursor.map(|c| c.x), Some(5));
+        // A trailing space typed into a TUI prompt is often rendered as a bare cursor move.
+        term.vt_write(b"\x1b[C");
+        let moved = term.snapshot_dirty(false);
+        let moved = moved.expect("cursor-only move must produce an update");
+        assert!(moved.dirty_rows.is_empty());
+        assert_eq!(moved.cursor.map(|c| c.x), Some(6));
+        // Unchanged cursor on a clean screen stays a no-op.
+        assert!(term.snapshot_dirty(false).is_none());
+        // Hiding the cursor (DECTCEM) is also a cursor-only change.
+        term.vt_write(b"\x1b[?25l");
+        let hidden = term
+            .snapshot_dirty(false)
+            .expect("cursor hide must produce an update");
+        assert_eq!(hidden.cursor, None);
     }
 
     #[test]
