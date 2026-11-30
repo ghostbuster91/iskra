@@ -301,8 +301,11 @@ fn find_worktree<'a>(wts: &'a [GitWorktree], handle_or_branch: &str) -> Option<&
 }
 
 pub fn wt_usage() {
-    eprintln!(
-        "Usage: iskra wt <subcommand> [options]\n\n\
+    eprintln!("{WT_USAGE}");
+}
+
+/// `iskra wt` usage. `skill::tests` checks every `iskra wt` command in the agent skill against it.
+pub(crate) const WT_USAGE: &str = "Usage: iskra wt <subcommand> [options]\n\n\
          Subcommands:\n  \
            iskra wt add <branch> [--base B] [--name HANDLE] [--layout L] [--agent A]\n               \
                          [--session S] [-b] [-p TEXT | -P FILE] [--no-hooks] [--no-file-ops]\n               \
@@ -313,9 +316,7 @@ pub fn wt_usage() {
            iskra wt remove <handle> [-f|--force] [--keep-branch]\n  \
            iskra wt merge [handle] [--rebase|--squash|--merge] [--into BASE] [--keep]\n  \
            iskra wt finish [handle] [--pane P] [--keep]   Ask the worktree's agent to /iskra:merge\n  \
-           iskra wt path <handle>                   Print worktree filesystem path"
-    );
-}
+           iskra wt path <handle>                   Print worktree filesystem path";
 
 pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;

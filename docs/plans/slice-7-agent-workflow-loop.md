@@ -87,6 +87,10 @@ key, as a single bracketed paste, and is refused while that agent shows a permis
 
 ### 7A.2 Ship an `iskra` agent skill
 
+**Status: done** (no wire change, usage in [workflows.md](../workflows.md) §4.6). The plugin, its
+hooks and the flake output landed with Slice 8; the skill is `contrib/claude-plugin/skills/iskra/SKILL.md`,
+embedded for `iskra skill print`. The drift test is the interim one described below.
+
 **Why.** Agents only use what they know about. Rex ships `rex skill setup`; we have richer CLI verbs
 (`wt`, `wait`, `capture --last-output`, `send --until`, `input`/`pick`, `set-status`) and no agent-facing docs.
 

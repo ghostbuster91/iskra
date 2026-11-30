@@ -1,0 +1,165 @@
+---
+name: iskra
+description: Drive the iskra terminal from inside one of its panes — look at other panes and agents, run commands in a visible pane and wait for them, send text or keys to another agent, ask the user through a GUI prompt or picker, test a TUI in a hidden session, and create git worktrees. Use when $ISKRA_PANE is set and the task involves other panes, other agents, long-running commands the user should see, or a question for the user.
+---
+
+# Driving iskra from an agent
+
+`iskra` is the terminal you are running in. It is a terminal and a multiplexer in one: sessions
+hold tabs, tabs hold split panes, and a per-user daemon owns all of them. The `iskra` CLI talks to
+that daemon, so you can see and act on every pane, not only your own.
+
+## Are you inside iskra?
+
+You are if `$ISKRA_PANE` is set. iskra also sets `$ISKRA_SESSION`, `$ISKRA_TAB` and `$ISKRA_SOCKET`,
+and the CLI uses them as defaults, so most verbs act on your own session without extra flags. If
+`$ISKRA_PANE` is not set, none of this applies.
+
+If an `iskra` call fails with a socket or permission error, Claude Code's Bash sandbox is probably
+blocking Unix sockets. Ask the user to add `"iskra"` to `sandbox.excludedCommands` in their
+settings (or to allow Unix sockets), or to run the command themselves.
+
+## Targets
+
+Verbs that act on another pane take a target:
+
+- a pane id: `42` or `%42` (ids come from `iskra status`)
+- a tab name or 1-based slot in your session: `api-tests`, `3`
+- a tab in another session: `work:api-tests`
+
+A tab target resolves to the tab's agent panes if it has any, otherwise to its active pane.
+Verbs that need exactly one pane fail with exit code 4 when a target matches several; pass a pane
+id instead.
+
+## Look
+
+```bash
+iskra status --json          # every session, tab and pane: process, cwd, agent state
+iskra status api-tests       # just one target
+iskra attention --json       # agents waiting for the user, then errored, then done
+iskra capture 42 -n 80       # the last 80 lines of a pane, scrollback included
+iskra capture 42 --last-output   # output of the last finished shell command (needs OSC 133 prompts)
+```
+
+In `iskra status --json`, each pane has `id`, `process`, `cwd`, `focused`, and an `agent` object
+with `state` (`working`, `waiting`, `done`, `error`, `idle`) and `state_since_ms` when an agent
+reports its status.
+
+## Act
+
+Run something the user should be able to watch in a new pane next to you, without stealing focus:
+
+```bash
+iskra split -h -b --cwd "$PWD" -- cargo test --workspace     # pane to the right
+iskra split -v -b -- npm run dev                             # pane below
+iskra new-tab --name logs -b -- journalctl -f                # a new tab
+```
+
+`split` prints the new pane's id and `new-tab` prints `tab=<id> pane=<id>`; use the pane id with
+`capture` and `wait` below. Prefer your own Bash tool
+for short commands whose output only you need; use a pane when the user benefits from seeing it,
+or when it runs long or interactively.
+
+Type into another pane:
+
+```bash
+iskra send 42 "cargo test" --enter             # text, then Enter
+iskra send-keys 42 C-c                         # named keys: Enter, Tab, Esc, Up, C-c, F5, ...
+iskra send api-tests -f /tmp/brief.md --enter  # a file's contents
+iskra send 42 --from-last-output 17            # pane 17's last command output, as one paste
+```
+
+`iskra send` refuses a pane whose agent is `waiting` for the user (exit code 3), so you never
+answer a permission prompt meant for them. Only pass `--force` if the user asked you to.
+
+## Wait
+
+Waiting on agent status is event-driven, not polling:
+
+```bash
+iskra wait 42 --status done --timeout 1800            # until pane 42's agent is done
+iskra wait 42 43 --any --timeout 600                  # until either one changes state
+iskra send 42 "run the tests" --enter --wait --until done,error --timeout 1800
+```
+
+For a pane without an agent (a plain command or a TUI), wait on its screen instead:
+
+```bash
+iskra wait 42 --screen-contains "test result:" --timeout 900
+iskra wait 42 --stable 2000 --timeout 60              # until the screen is quiet for 2 s
+```
+
+To react to anything else (tabs and panes opening or exiting, status changes), stream events:
+
+```bash
+iskra events --json --filter pane.exited --count 1 --timeout 600
+iskra events --list-types
+```
+
+## Ask the user
+
+When you need a decision, ask through iskra's own GUI instead of stopping your turn. Both print
+the answer on stdout and exit 1 if the user cancels:
+
+```bash
+iskra input --title "Branch name" --placeholder "feat/..." --timeout 300
+iskra pick --title "Which test suite?" --timeout 300 unit integration e2e
+git branch --format='%(refname:short)' | iskra pick --title "Base branch" --timeout 300
+```
+
+## Test a TUI
+
+A hidden session runs a program at a fixed size without showing up in the user's GUI. Drive it
+with `send-keys` and read it with `capture`:
+
+```bash
+iskra new-session tui-test --size 100x30 --hidden -- ./target/debug/my-tui
+iskra wait tui-test:1 --screen-contains "Ready" --timeout 30
+iskra send-keys tui-test:1 Down Down Enter
+iskra capture tui-test:1
+iskra kill-session tui-test
+```
+
+## Worktrees
+
+```bash
+iskra wt add feat/parser -b -p "Implement the parser described in docs/parser.md"
+iskra wt add feat/parser --headless --json     # create the worktree only, no tab
+iskra wt list --json
+iskra wt path feat-parser
+```
+
+`iskra wt add` creates the worktree, runs the project's setup, and opens a tab with its layout and
+an agent started on the prompt. Do not merge or remove worktrees you did not create unless the
+user asks.
+
+## Report status
+
+The iskra Claude Code plugin already reports your `working` / `waiting` / `done` state. To show
+progress on a long task in the sidebar, report a sub-record under your pane instead of
+overwriting that state, and clear it when you finish:
+
+```bash
+iskra set-status working --id migrate --progress 40 --message "migrating 4/10 crates"
+iskra set-status clear --id migrate
+```
+
+## Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| 0 | Success, or the awaited state was reached |
+| 1 | Error, or the user cancelled an `input` / `pick` |
+| 2 | `input` / `pick` could not show the prompt |
+| 3 | `send` refused: the target agent is waiting for the user |
+| 4 | Ambiguous target: pass a pane id |
+| 5 | Target not found |
+| 7 | The awaited pane exited |
+| 124 | Timeout |
+
+## Don'ts
+
+- Don't send to or press keys in a pane you didn't create, unless the user asked you to.
+- Don't close panes, tabs or sessions you didn't create.
+- Don't use `--force` on `send`, `wt remove` or `wt merge` on your own initiative.
+- Don't poll `capture` in a loop; use `iskra wait` or `iskra events`.

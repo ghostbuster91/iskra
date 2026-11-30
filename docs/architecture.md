@@ -118,9 +118,8 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 
 ## Roadmap
 
-**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A.1, 7B.0 (the JSON parser) and 7G.2 are in, and the Claude Code plugin from 7A.2 shipped with Slice 8. Still to come:
+**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A.1, 7A.2 (the agent-facing `iskra` skill and `iskra skill print`), 7B.0 (the JSON parser) and 7G.2 are in. Still to come:
 
-- **7A.2**: the agent-facing `iskra` skill in that plugin, `iskra skill print`, and a test that keeps the skill in sync with the CLI.
 - **7A.3**: the Agent Turn Protocol ([`OSC 7502`](protocols/agent-turn-protocol.md)) and sending an agent's last turn elsewhere.
 - **7B**: permission prompts and questions as a request/response protocol, answered from the sidebar.
 - **7C**: pane annotations, a prompt queue delivered one item per `done`, a review popup and a live diffstat.

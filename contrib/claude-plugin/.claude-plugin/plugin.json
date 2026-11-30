@@ -1,6 +1,6 @@
 {
   "name": "iskra",
-  "description": "iskra terminal integration: live agent status in the sidebar, session tracking for fork/review/handoff, and /iskra:merge for forked worktrees",
+  "description": "iskra terminal integration: live agent status in the sidebar, session tracking for fork/review/handoff, a skill for driving iskra from inside a pane, and /iskra:merge for forked worktrees",
   "version": "0.1.0",
   "author": {
     "name": "iskra"

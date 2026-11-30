@@ -357,8 +357,13 @@ dropped when there is no prompt. Placeholders are substituted per argument, neve
 
 ### 4.6. Claude Code plugin
 
-`contrib/claude-plugin/` is a Claude Code plugin with the status hooks (§1), the session hook (§4.5)
-and the `/iskra:merge` skill. Install it in one of these ways:
+`contrib/claude-plugin/` is a Claude Code plugin with the status hooks (§1), the session hook (§4.5),
+the `/iskra:merge` skill, and the `iskra` skill: an agent-facing guide to driving iskra from inside a
+pane (targets, `status`/`capture`, `split`/`send`/`wait`, `input`/`pick`, hidden TUI sessions,
+`wt`, exit codes). Claude Code loads it on its own when `$ISKRA_PANE` is set and the task involves
+other panes or agents. For other agents, `iskra skill print` writes the same text to stdout (e.g.
+`iskra skill print >> AGENTS.md`). A unit test in `iskra-cli/src/skill.rs` fails when the skill
+shows a verb or flag the CLI's usage text doesn't list. Install the plugin in one of these ways:
 
 - **Nix / home-manager:** the flake exposes `packages.<system>.claude-plugin` (also at
   `$out/share/iskra/claude-plugin` in the main package). Add it where your Claude Code setup lists

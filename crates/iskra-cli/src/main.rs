@@ -6,6 +6,7 @@ mod handoff;
 mod harness;
 mod json;
 mod json_parse;
+mod skill;
 mod wt;
 
 use std::io::{BufRead, Write};
@@ -459,9 +460,11 @@ fn last_output_payload(
 }
 
 fn usage() {
-    eprintln!(
-        "iskra (proto v{PROTOCOL_VERSION})\n\n\
-         Usage:\n  \
+    eprintln!("iskra (proto v{PROTOCOL_VERSION})\n\n{USAGE}");
+}
+
+/// Top-level usage. `skill::tests` checks every `iskra` command in the agent skill against it.
+pub(crate) const USAGE: &str = "Usage:\n  \
            iskra attach [session]                   Open GUI attached to session (default: main)\n  \
            iskra ls [--json]                        List active sessions\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
@@ -498,14 +501,13 @@ fn usage() {
            iskra capture <target> [-n LINES | --last-output]  Capture viewport, scrollback tail, or last OSC 133 output\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
            iskra wt <add|list|open|close|remove|merge|path> ...  Native git worktree manager\n  \
+           iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
            iskra theme <name|list>                  Switch active theme live or list all themes\n  \
            iskra theme import <file> [--name N] [--force]  Add a Ghostty / iTerm2 (.itermcolors) theme\n  \
            iskra reload-config                      Reload config on server and attached GUIs\n  \
            iskra config <path|init|validate|themes> Manage ~/.config/iskra/config.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
-           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground"
-    );
-}
+           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground";
 
 fn format_event_human(ev: &WireEvent) -> String {
     let sess = ev.session_name.as_deref().unwrap_or("-");
@@ -2467,6 +2469,7 @@ fn main() {
                 fail(e);
             }
         }
+        Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
         Some("theme") => {
             let target = args.get(1).map(String::as_str).unwrap_or("list");
             if target == "list" || target == "--list" {
