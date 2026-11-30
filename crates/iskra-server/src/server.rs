@@ -19,8 +19,8 @@ use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
     PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
-    TabInfo, TabOverview, UiPromptId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent,
-    WireEventKind, WireUiPromptKind, WireUiPromptResult,
+    TabInfo, TabOverview, UiPromptId, WireAgentSession, WireAgentState, WireAgentStatus,
+    WireBlockedKind, WireEvent, WireEventKind, WireUiPromptKind, WireUiPromptResult,
 };
 use iskra_vt::{KittyGraphicsOptions, Terminal, TerminalEvent, Theme};
 
@@ -102,6 +102,8 @@ struct Pane {
     pwd: Option<String>,
     cwd_dirty: bool,
     status_store: ProgramStatusStore,
+    /// Agent conversation reported by the agent's hooks (`SetAgentSession`); opaque here.
+    agent_session: Option<Box<WireAgentSession>>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
@@ -1931,6 +1933,24 @@ impl ServerState {
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 }
             }
+            ClientMsg::SetAgentSession { pane, session } => {
+                let checked = match session.as_ref().map(WireAgentSession::validate) {
+                    Some(Err(e)) => Err(e),
+                    _ if !self.panes.contains_key(&pane) => {
+                        Err(format!("pane {} not found", pane.0))
+                    }
+                    _ => Ok(()),
+                };
+                match checked {
+                    Ok(()) => {
+                        self.set_pane_agent_session(pane, session);
+                        self.send_to_client(client_id, &ServerMsg::Ok);
+                    }
+                    Err(message) => {
+                        self.send_to_client(client_id, &ServerMsg::Error { message });
+                    }
+                }
+            }
             ClientMsg::WaitForStatus {
                 targets,
                 states,
@@ -2416,6 +2436,7 @@ impl ServerState {
                 pwd: None,
                 cwd_dirty: false,
                 status_store: ProgramStatusStore::default(),
+                agent_session: None,
                 scrolled_up: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
@@ -3226,6 +3247,29 @@ impl ServerState {
         self.resolve_waiters();
     }
 
+    fn set_pane_agent_session(&mut self, pane_id: PaneId, session: Option<WireAgentSession>) {
+        let Some(p) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let session = session.map(Box::new);
+        if p.agent_session == session {
+            return;
+        }
+        p.agent_session = session;
+        let (sid, tab_id) = (p.session_id, p.tab_id);
+        let snapshot = if self.event_subscriber_count > 0 {
+            p.agent_session.clone()
+        } else {
+            None
+        };
+        self.emit_session_event(sid, || WireEventKind::AgentSessionChanged {
+            tab: tab_id,
+            pane: pane_id,
+            session: snapshot,
+        });
+        self.broadcast_overview_if_needed();
+    }
+
     fn resolve_waiters(&mut self) {
         if self.waiters.is_empty() {
             return;
@@ -3410,6 +3454,7 @@ impl ServerState {
                 floating,
                 agent: p.status_store.effective_status(),
                 statuses: p.status_store.all_statuses(),
+                agent_session: p.agent_session.as_deref().cloned(),
             },
             None => PaneOverview {
                 id: pid,
@@ -3420,6 +3465,7 @@ impl ServerState {
                 floating,
                 agent: None,
                 statuses: Vec::new(),
+                agent_session: None,
             },
         }
     }
@@ -5584,6 +5630,148 @@ mod tests {
             {
                 saw_scrolled = true;
             }
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn agent_session_record_is_validated_shown_and_cleared() {
+        let sock = temp_sock("agent-session");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_sock = sock.clone();
+        let srv_shutdown = shutdown.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("as".to_string()),
+                cols: 80,
+                rows: 20,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        let mut sub = connect_ready(&sock);
+        write_frame_blocking(
+            &mut sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: None,
+                filters: vec!["agent".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut sub).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let mut ctl = connect_ready(&sock);
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let record = WireAgentSession {
+            app: "claude-code".to_string(),
+            id: "e67d8f6c-c7a7".to_string(),
+            transcript: Some("/t/e67d8f6c-c7a7.jsonl".to_string()),
+            cwd: Some("/w".to_string()),
+        };
+        let pane_session = |ov: Vec<SessionOverview>| {
+            ov.into_iter()
+                .flat_map(|s| s.tabs)
+                .flat_map(|t| t.panes)
+                .find(|p| p.id == pane)
+                .expect("pane in overview")
+                .agent_session
+        };
+
+        let bad = WireAgentSession {
+            id: "--help".to_string(),
+            ..record.clone()
+        };
+        assert!(matches!(
+            rpc(ClientMsg::SetAgentSession {
+                pane,
+                session: Some(bad)
+            }),
+            Some(ServerMsg::Error { .. })
+        ));
+        assert!(matches!(
+            rpc(ClientMsg::SetAgentSession {
+                pane: PaneId(9999),
+                session: Some(record.clone())
+            }),
+            Some(ServerMsg::Error { .. })
+        ));
+
+        assert_eq!(
+            rpc(ClientMsg::SetAgentSession {
+                pane,
+                session: Some(record.clone())
+            }),
+            Some(ServerMsg::Ok)
+        );
+        match rpc(ClientMsg::GetOverview) {
+            Some(ServerMsg::OverviewUpdate(ov)) => {
+                assert_eq!(pane_session(ov), Some(record.clone()));
+            }
+            other => panic!("expected OverviewUpdate, got {other:?}"),
+        }
+        // The first event is the set; the rejected attempts emitted nothing.
+        match read_frame_blocking::<_, ServerMsg>(&mut sub).unwrap() {
+            Some(ServerMsg::Event(ev)) => match ev.kind {
+                WireEventKind::AgentSessionChanged {
+                    tab,
+                    pane: p,
+                    session,
+                } => {
+                    assert!(tab.is_some());
+                    assert_eq!(p, pane);
+                    assert_eq!(session.as_deref(), Some(&record));
+                }
+                other => panic!("expected AgentSessionChanged, got {other:?}"),
+            },
+            other => panic!("expected Event, got {other:?}"),
+        }
+
+        // Re-reporting the same record is a no-op; clearing emits `session: None`.
+        assert_eq!(
+            rpc(ClientMsg::SetAgentSession {
+                pane,
+                session: Some(record.clone())
+            }),
+            Some(ServerMsg::Ok)
+        );
+        assert_eq!(
+            rpc(ClientMsg::SetAgentSession {
+                pane,
+                session: None
+            }),
+            Some(ServerMsg::Ok)
+        );
+        match read_frame_blocking::<_, ServerMsg>(&mut sub).unwrap() {
+            Some(ServerMsg::Event(ev)) => assert!(matches!(
+                ev.kind,
+                WireEventKind::AgentSessionChanged { session: None, pane: p, .. } if p == pane
+            )),
+            other => panic!("expected Event, got {other:?}"),
+        }
+        match rpc(ClientMsg::GetOverview) {
+            Some(ServerMsg::OverviewUpdate(ov)) => assert_eq!(pane_session(ov), None),
+            other => panic!("expected OverviewUpdate, got {other:?}"),
         }
 
         shutdown.store(true, Ordering::Relaxed);

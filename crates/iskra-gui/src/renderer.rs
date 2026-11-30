@@ -2942,6 +2942,10 @@ impl HelpOverlayContent {
                     "Command Palette (actions, themes, layouts)",
                 ),
                 (
+                    format!("{leader} F W / V / X / M"),
+                    "Agent: fork (here / worktree) / review / hand off / merge",
+                ),
+                (
                     format!("{leader} d / {leader} r"),
                     "Detach session / reload config (Ctrl+Shift+R)",
                 ),

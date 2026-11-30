@@ -125,6 +125,7 @@ mod tests {
                 state_since_ms: 0,
             }),
             statuses: Vec::new(),
+            agent_session: None,
         }
     }
 

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, default_config_path};
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId};
+use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
 
-use crate::{json, rpc, spawn_layout_tab};
+use crate::{AgentLaunch, json, rpc, spawn_layout_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -158,6 +158,31 @@ fn load_effective_config(repo_root: &Path) -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// First free `fork/<source>-<n>` branch whose worktree directory doesn't exist either.
+/// `<source>` is the source checkout's directory name (a worktree's handle when forking a fork).
+pub(crate) fn next_fork_branch(src_root: &Path) -> Result<String, String> {
+    let main_root = main_worktree_root(src_root)?;
+    let cfg = load_effective_config(&main_root)?;
+    let repo_name = main_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+    let wt_parent = main_root
+        .parent()
+        .unwrap_or(&main_root)
+        .join(format!("{repo_name}{}", cfg.worktree.dir_suffix));
+    let source = slugify_branch(
+        &src_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    (1..1000)
+        .map(|n| format!("fork/{source}-{n}"))
+        .find(|b| !git_branch_exists(&main_root, b) && !wt_parent.join(slugify_branch(b)).exists())
+        .ok_or_else(|| format!("no free fork/{source}-N branch name"))
+}
+
 fn default_worktree_layout() -> LayoutSpec {
     LayoutSpec {
         panes: vec![
@@ -281,12 +306,13 @@ pub fn wt_usage() {
          Subcommands:\n  \
            iskra wt add <branch> [--base B] [--name HANDLE] [--layout L] [--agent A]\n               \
                          [--session S] [-b] [-p TEXT | -P FILE] [--no-hooks] [--no-file-ops]\n               \
-                         [--headless] [--json]\n  \
+                         [--headless] [--json] [--fork[=PANE]]\n  \
            iskra wt list [--json]                   List git worktrees with live iskra tab/agent status\n  \
            iskra wt open <handle> [--layout L] [--agent A] [--session S] [-b]\n  \
            iskra wt close <handle>                  Close iskra tab, keep git worktree\n  \
            iskra wt remove <handle> [-f|--force] [--keep-branch]\n  \
            iskra wt merge [handle] [--rebase|--squash|--merge] [--into BASE] [--keep]\n  \
+           iskra wt finish [handle] [--pane P] [--keep]   Ask the worktree's agent to /iskra:merge\n  \
            iskra wt path <handle>                   Print worktree filesystem path"
     );
 }
@@ -300,6 +326,7 @@ pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), String> {
         Some("close") => cmd_wt_close(socket, &cwd, &args[1..]),
         Some("remove") | Some("rm") => cmd_wt_remove(socket, &cwd, &args[1..]),
         Some("merge") => cmd_wt_merge(socket, &cwd, &args[1..]),
+        Some("finish") => cmd_wt_finish(socket, &cwd, &args[1..]),
         Some("path") => cmd_wt_path(&cwd, &args[1..]),
         _ => {
             wt_usage();
@@ -321,6 +348,8 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
     let mut no_file_ops = false;
     let mut headless = false;
     let mut as_json = false;
+    // `--fork` / `--fork=PANE`: same as `iskra fork PANE --wt <branch>`.
+    let mut fork: Option<Option<String>> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -364,6 +393,10 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
             "--no-file-ops" => no_file_ops = true,
             "--headless" => headless = true,
             "--json" => as_json = true,
+            "--fork" => fork = Some(None),
+            other if other.starts_with("--fork=") => {
+                fork = Some(Some(other["--fork=".len()..].to_string()));
+            }
             other if !other.starts_with('-') && branch.is_none() => {
                 branch = Some(other.to_string());
             }
@@ -373,84 +406,73 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
     }
 
     let branch = branch.ok_or_else(|| "usage: iskra wt add <branch> [options]".to_string())?;
-    let main_root = main_worktree_root(cwd)?;
-    let cfg = load_effective_config(&main_root)?;
-
-    let repo_name = main_root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".to_string());
-    let handle = handle_override.unwrap_or_else(|| slugify_branch(&branch));
-    let wt_parent = main_root
-        .parent()
-        .unwrap_or(&main_root)
-        .join(format!("{repo_name}{}", cfg.worktree.dir_suffix));
-    let wt_path = wt_parent.join(&handle);
-
-    if !wt_path.exists() {
-        std::fs::create_dir_all(&wt_parent)
-            .map_err(|e| format!("failed to create {}: {e}", wt_parent.display()))?;
-        let wt_path_str = wt_path.to_string_lossy().into_owned();
-        if git_branch_exists(&main_root, &branch) {
-            git_output(&main_root, &["worktree", "add", &wt_path_str, &branch])?;
-        } else {
-            let base_ref = base
-                .or_else(|| cfg.worktree.base_branch.clone())
-                .or_else(|| current_branch(cwd))
-                .unwrap_or_else(|| "HEAD".to_string());
-            git_output(
-                &main_root,
-                &["worktree", "add", "-b", &branch, &wt_path_str, &base_ref],
-            )?;
+    if let Some(src_target) = fork {
+        if base.is_some() || agent_override.is_some() || headless || handle_override.is_some() {
+            return Err(
+                "--base, --agent, --name and --headless can't be combined with --fork".to_string(),
+            );
         }
-        if !no_file_ops {
-            apply_file_ops(&main_root, &wt_path, &cfg)?;
+        let mut fork_args = Vec::new();
+        fork_args.extend(src_target);
+        fork_args.extend(["--wt".to_string(), branch]);
+        if let Some(l) = layout_name {
+            fork_args.extend(["--layout".to_string(), l]);
         }
-        if !no_hooks {
-            run_post_create_hooks(&wt_path, &cfg)?;
+        if let Some(s) = session_override {
+            fork_args.extend(["--session".to_string(), s]);
         }
+        if let Some(p) = prompt {
+            fork_args.extend(["-p".to_string(), p]);
+        }
+        if background {
+            fork_args.push("-b".to_string());
+        }
+        if as_json {
+            fork_args.push("--json".to_string());
+        }
+        if no_hooks || no_file_ops {
+            return Err("--no-hooks and --no-file-ops can't be combined with --fork".to_string());
+        }
+        return crate::agent::run_fork(socket, &fork_args).map_err(|e| e.message);
     }
+    let wt = create_worktree(
+        cwd,
+        &WtCreateOpts {
+            branch: &branch,
+            base: base.as_deref(),
+            handle: handle_override.as_deref(),
+            no_hooks,
+            no_file_ops,
+            require_new: false,
+        },
+        None,
+    )?;
 
     let mut created_tab: Option<TabId> = None;
     let mut created_pane: Option<PaneId> = None;
-    let session_target = session_override.or_else(|| {
-        std::env::var("ISKRA_SESSION")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
-
     if !headless {
-        let layout = match layout_name
-            .as_deref()
-            .or(cfg.worktree.default_layout.as_deref())
-        {
-            Some(name) => cfg
-                .layouts
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("unknown layout `{name}` in config"))?,
-            None => default_worktree_layout(),
-        };
-        let agent = agent_override.unwrap_or_else(|| cfg.worktree.default_agent.clone());
-        let wt_cwd = wt_path.to_string_lossy().into_owned();
-        let (tab, pane) = spawn_layout_tab(
+        let agent = agent_override.unwrap_or_else(|| wt.cfg.worktree.default_agent.clone());
+        let (tab, pane) = open_worktree_tab(
             socket,
-            session_target.as_deref(),
-            &handle,
-            &wt_cwd,
-            &layout,
-            &agent,
-            prompt.as_deref(),
+            &wt,
+            layout_name.as_deref(),
+            session_override.as_deref(),
+            &AgentLaunch::Fresh {
+                agent: &agent,
+                prompt: prompt.as_deref(),
+            },
             !background,
         )?;
         created_tab = Some(tab);
         created_pane = Some(pane);
     }
 
+    let handle = &wt.handle;
+    let wt_path = &wt.path;
     if as_json {
         println!(
             "{{\"handle\":{},\"branch\":{},\"path\":{},\"tab\":{},\"pane\":{}}}",
-            json::escape_str(&handle),
+            json::escape_str(handle),
             json::escape_str(&branch),
             json::escape_str(&wt_path.to_string_lossy()),
             created_tab
@@ -473,6 +495,132 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+/// Options for [`create_worktree`].
+pub(crate) struct WtCreateOpts<'a> {
+    pub branch: &'a str,
+    /// Start point for a new branch (default: `[worktree] base_branch`, then the current branch).
+    pub base: Option<&'a str>,
+    pub handle: Option<&'a str>,
+    pub no_hooks: bool,
+    pub no_file_ops: bool,
+    /// Fail instead of reusing an existing worktree directory or branch (`iskra fork --wt`).
+    pub require_new: bool,
+}
+
+/// A worktree created (or reused) by [`create_worktree`].
+pub(crate) struct CreatedWorktree {
+    pub handle: String,
+    pub path: PathBuf,
+    pub cfg: Config,
+}
+
+/// Runs inside a freshly created worktree before `copy_files`/`symlink_files`/`post_create`.
+pub(crate) type BeforeHooks<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+/// `git worktree add` (unless the directory exists) plus file ops and `post_create`, all in this
+/// CLI process. `before_hooks` runs only for a newly created worktree.
+pub(crate) fn create_worktree(
+    cwd: &Path,
+    opts: &WtCreateOpts,
+    before_hooks: Option<BeforeHooks>,
+) -> Result<CreatedWorktree, String> {
+    let main_root = main_worktree_root(cwd)?;
+    let cfg = load_effective_config(&main_root)?;
+
+    let repo_name = main_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+    let handle = opts
+        .handle
+        .map(str::to_string)
+        .unwrap_or_else(|| slugify_branch(opts.branch));
+    let wt_parent = main_root
+        .parent()
+        .unwrap_or(&main_root)
+        .join(format!("{repo_name}{}", cfg.worktree.dir_suffix));
+    let wt_path = wt_parent.join(&handle);
+    let branch = opts.branch;
+
+    if opts.require_new {
+        if wt_path.exists() {
+            return Err(format!("{} already exists", wt_path.display()));
+        }
+        if git_branch_exists(&main_root, branch) {
+            return Err(format!("branch `{branch}` already exists"));
+        }
+    }
+
+    if !wt_path.exists() {
+        std::fs::create_dir_all(&wt_parent)
+            .map_err(|e| format!("failed to create {}: {e}", wt_parent.display()))?;
+        let wt_path_str = wt_path.to_string_lossy().into_owned();
+        if git_branch_exists(&main_root, branch) {
+            git_output(&main_root, &["worktree", "add", &wt_path_str, branch])?;
+        } else {
+            let base_ref = opts
+                .base
+                .map(str::to_string)
+                .or_else(|| cfg.worktree.base_branch.clone())
+                .or_else(|| current_branch(cwd))
+                .unwrap_or_else(|| "HEAD".to_string());
+            git_output(
+                &main_root,
+                &["worktree", "add", "-b", branch, &wt_path_str, &base_ref],
+            )?;
+        }
+        if let Some(hook) = before_hooks {
+            hook(&wt_path)?;
+        }
+        if !opts.no_file_ops {
+            apply_file_ops(&main_root, &wt_path, &cfg)?;
+        }
+        if !opts.no_hooks {
+            run_post_create_hooks(&wt_path, &cfg)?;
+        }
+    }
+
+    Ok(CreatedWorktree {
+        handle,
+        path: wt_path,
+        cfg,
+    })
+}
+
+/// Open the worktree's layout tab (`--layout`, else `[worktree] default_layout`, else built-in).
+pub(crate) fn open_worktree_tab(
+    socket: &Path,
+    wt: &CreatedWorktree,
+    layout_name: Option<&str>,
+    session: Option<&str>,
+    launch: &AgentLaunch,
+    focus: bool,
+) -> Result<(TabId, PaneId), String> {
+    let layout = match layout_name.or(wt.cfg.worktree.default_layout.as_deref()) {
+        Some(name) => wt
+            .cfg
+            .layouts
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown layout `{name}` in config"))?,
+        None => default_worktree_layout(),
+    };
+    let session_target = session.map(str::to_string).or_else(|| {
+        std::env::var("ISKRA_SESSION")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    spawn_layout_tab(
+        socket,
+        session_target.as_deref(),
+        &wt.handle,
+        &wt.path.to_string_lossy(),
+        &layout,
+        launch,
+        focus,
+    )
+}
+
 fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
     let as_json = args.iter().any(|a| a == "--json");
     let wts = list_git_worktrees(cwd)?;
@@ -488,8 +636,16 @@ fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
                     Some((s, tid, st)) => (Some(s), Some(tid.0), st),
                     None => (None, None, None),
                 };
+                let forked_from = match crate::agent::read_lineage(&w.path) {
+                    Some((b, sha)) => format!(
+                        "{{\"branch\":{},\"sha\":{}}}",
+                        json::escape_str(&b),
+                        json::escape_str(&sha)
+                    ),
+                    None => "null".to_string(),
+                };
                 format!(
-                    "{{\"handle\":{},\"branch\":{},\"path\":{},\"session\":{},\"tab\":{},\"agent\":{}}}",
+                    "{{\"handle\":{},\"branch\":{},\"path\":{},\"session\":{},\"tab\":{},\"agent\":{},\"forked_from\":{forked_from}}}",
                     json::escape_str(&handle),
                     json::opt_str(w.branch.as_deref()),
                     json::escape_str(&w.path.to_string_lossy()),
@@ -511,8 +667,14 @@ fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
                 Some((s, tid, None)) => format!("{s}:tab={}", tid.0),
                 None => "-".to_string(),
             };
+            let lineage = crate::agent::read_lineage(&w.path)
+                .map(|(b, sha)| {
+                    let b = if b.is_empty() { "detached" } else { &b };
+                    format!("  ⑂ {b}@{}", &sha[..sha.len().min(7)])
+                })
+                .unwrap_or_default();
             println!(
-                "{:<22} {:<24} {:<22} {}",
+                "{:<22} {:<24} {:<22} {}{lineage}",
                 handle,
                 branch,
                 tab_info,
@@ -601,8 +763,10 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
         &handle,
         &wt.path.to_string_lossy(),
         &layout,
-        &agent,
-        None,
+        &AgentLaunch::Fresh {
+            agent: &agent,
+            prompt: None,
+        },
         !background,
     )?;
     println!("opened `{handle}` tab={} pane={}", tab.0, pane.0);
@@ -731,8 +895,9 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
             if cur_top == main_root {
                 return Err("specify a worktree <handle> when merging from main".to_string());
             }
-            wts.into_iter()
+            wts.iter()
                 .find(|w| w.path == cur_top)
+                .cloned()
                 .ok_or_else(|| "current directory is not a secondary worktree".to_string())?
         }
     };
@@ -740,7 +905,15 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         .branch
         .clone()
         .ok_or_else(|| "worktree has a detached HEAD; cannot merge".to_string())?;
+    // A fork records the branch it came from; that is where it merges back.
+    let recorded_base = git_output(
+        &main_root,
+        &["config", "--get", &format!("branch.{branch}.iskra-base")],
+    )
+    .ok()
+    .filter(|b| !b.is_empty());
     let target_branch = into
+        .or(recorded_base)
         .or(cfg.worktree.base_branch.clone())
         .or_else(|| current_branch(&main_root))
         .unwrap_or_else(|| "main".to_string());
@@ -748,30 +921,147 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     if branch == target_branch {
         return Err(format!("cannot merge `{branch}` into itself"));
     }
+    if !git_branch_exists(&main_root, &target_branch) {
+        return Err(format!("target branch `{target_branch}` does not exist"));
+    }
 
+    // Merge where the target is checked out (it may be another worktree, e.g. the checkout a
+    // fork came from); only if it is checked out nowhere, switch the main checkout to it.
+    let checked_out_at = wts
+        .iter()
+        .find(|w| w.branch.as_deref() == Some(target_branch.as_str()) && w.path != wt.path)
+        .map(|w| w.path.clone());
+    let merge_dir = checked_out_at.clone().unwrap_or_else(|| main_root.clone());
+
+    // Preflight: nothing below may leave a half-merged state behind.
+    if !git_output(&wt.path, &["status", "--porcelain"])?.is_empty() {
+        return Err(format!(
+            "`{}` has uncommitted changes; commit them first (the /iskra:merge skill does)",
+            wt.handle()
+        ));
+    }
+    let ahead = git_output(
+        &main_root,
+        &["rev-list", "--count", &format!("{target_branch}..{branch}")],
+    )?;
+    if ahead == "0" {
+        return Err(format!(
+            "`{branch}` has no commits that `{target_branch}` lacks; nothing to merge \
+             (`iskra wt remove {}` discards it)",
+            wt.handle()
+        ));
+    }
+    if checked_out_at.is_none() && !git_output(&main_root, &["status", "--porcelain"])?.is_empty() {
+        return Err(format!(
+            "{} has uncommitted changes, so it can't be switched to `{target_branch}`",
+            main_root.display()
+        ));
+    }
+
+    if strategy == MergeStrategy::Rebase {
+        git_output(&wt.path, &["rebase", &target_branch])?;
+    }
+
+    // Uncommitted changes in the target checkout are usually the copies a fork carried over.
+    // A change is superseded when it is still exactly what was carried (the fork took it over)
+    // or exactly what the branch now has. Stash superseded changes (never discard); anything
+    // else belongs to whoever works there, so refuse.
+    let carried = git_output(
+        &main_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &crate::agent::carried_ref(&branch),
+        ],
+    )
+    .ok()
+    .filter(|c| !c.is_empty());
+    let mut stashed = 0;
+    if checked_out_at.is_some() {
+        let dirty = dirty_paths(&merge_dir)?;
+        if !dirty.is_empty() {
+            let tip = git_output(&main_root, &["rev-parse", &branch])?;
+            let differing: Vec<&String> = dirty
+                .iter()
+                .filter(|p| {
+                    !same_as_commit(&merge_dir, &tip, p)
+                        && !carried
+                            .as_deref()
+                            .is_some_and(|c| same_as_commit(&merge_dir, c, p))
+                })
+                .collect();
+            if !differing.is_empty() {
+                let shown: Vec<&str> = differing.iter().take(10).map(|s| s.as_str()).collect();
+                return Err(format!(
+                    "{} has uncommitted changes that `{branch}` doesn't contain: {}{}. \
+                     Commit or stash them there first.",
+                    merge_dir.display(),
+                    shown.join(", "),
+                    if differing.len() > 10 { ", …" } else { "" }
+                ));
+            }
+            git_output(
+                &merge_dir,
+                &[
+                    "stash",
+                    "push",
+                    "--include-untracked",
+                    "-m",
+                    &format!("iskra: superseded by {branch}"),
+                ],
+            )?;
+            stashed = dirty.len();
+        }
+    }
+
+    if checked_out_at.is_none() {
+        git_output(&merge_dir, &["checkout", &target_branch])?;
+    }
     match strategy {
         MergeStrategy::Rebase => {
-            git_output(&wt.path, &["rebase", &target_branch])?;
-            git_output(&main_root, &["checkout", &target_branch])?;
-            git_output(&main_root, &["merge", "--ff-only", &branch])?;
+            git_output(&merge_dir, &["merge", "--ff-only", &branch])?;
         }
         MergeStrategy::Squash => {
-            git_output(&main_root, &["checkout", &target_branch])?;
-            git_output(&main_root, &["merge", "--squash", &branch])?;
+            git_output(&merge_dir, &["merge", "--squash", &branch])?;
             git_output(
-                &main_root,
+                &merge_dir,
                 &["commit", "-m", &format!("Merge branch '{branch}'")],
             )?;
         }
         MergeStrategy::Merge => {
-            git_output(&main_root, &["checkout", &target_branch])?;
-            git_output(&main_root, &["merge", "--no-ff", &branch])?;
+            git_output(&merge_dir, &["merge", "--no-ff", &branch])?;
         }
+    }
+
+    println!(
+        "merged `{branch}` into `{target_branch}` ({}) in {}",
+        strategy.as_str(),
+        merge_dir.display()
+    );
+    if stashed > 0 {
+        println!(
+            "stashed {stashed} superseded uncommitted file(s) in {} (`git stash list` there)",
+            merge_dir.display()
+        );
     }
 
     if !keep {
         let handle = wt.handle();
         let overview = fetch_overview_best_effort(socket);
+        let wt_str = wt.path.to_string_lossy().into_owned();
+        // Remove the worktree before closing its tab: the merge often runs from inside it.
+        git_output(&main_root, &["worktree", "remove", &wt_str])?;
+        let del_flag = if strategy == MergeStrategy::Squash {
+            "-D"
+        } else {
+            "-d"
+        };
+        let _ = git_output(&main_root, &["branch", del_flag, &branch]);
+        let _ = git_output(
+            &main_root,
+            &["update-ref", "-d", &crate::agent::carried_ref(&branch)],
+        );
         if let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
             let _ = rpc(
                 socket,
@@ -781,18 +1071,181 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
                 },
             );
         }
-        let wt_str = wt.path.to_string_lossy().into_owned();
-        git_output(&main_root, &["worktree", "remove", &wt_str])?;
-        let del_flag = if strategy == MergeStrategy::Squash {
-            "-D"
-        } else {
-            "-d"
-        };
-        let _ = git_output(&main_root, &["branch", del_flag, &branch]);
+    }
+    Ok(())
+}
+
+/// Paths with uncommitted changes (`git status`, untracked files listed individually).
+/// For renames both the new and the old path are returned.
+pub(crate) fn dirty_paths(dir: &Path) -> Result<Vec<String>, String> {
+    let out = git_bytes(
+        dir,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?;
+    let mut paths = Vec::new();
+    let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(e) = entries.next() {
+        let e = String::from_utf8_lossy(e);
+        let (xy, path) = (e.get(..2).unwrap_or(""), e.get(3..).unwrap_or(""));
+        paths.push(path.to_string());
+        if (xy.starts_with('R') || xy.starts_with('C'))
+            && let Some(old) = entries.next()
+        {
+            paths.push(String::from_utf8_lossy(old).into_owned());
+        }
+    }
+    Ok(paths)
+}
+
+/// Whether the working-tree state of `path` in `dir` equals its state in `commit`
+/// (same bytes, or absent in both). Symlinks compare by target, as git stores them.
+pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
+    let full = dir.join(path);
+    let worktree = match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&full)
+            .ok()
+            .map(|t| t.to_string_lossy().into_owned().into_bytes()),
+        Ok(m) if m.is_file() => std::fs::read(&full).ok(),
+        Ok(_) => return false,
+        Err(_) => None,
+    };
+    let in_commit = git_bytes(dir, &["cat-file", "blob", &format!("{commit}:{path}")]).ok();
+    worktree == in_commit
+}
+
+/// `git <args>` stdout as raw bytes (`git_output` trims and lossily decodes).
+fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!("git {} failed", args.join(" ")));
+    }
+    Ok(out.stdout)
+}
+
+/// `iskra wt finish`: ask the worktree's Claude Code agent to commit, rebase and merge its own
+/// work (`/iskra:merge`), as workmux's `/merge` does. The agent writes the commit message and
+/// resolves conflicts; `iskra wt merge` does the rest.
+fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut pane: Option<PaneId> = None;
+    let mut keep = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pane" | "-p" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --pane")?;
+                pane = Some(PaneId(
+                    raw.strip_prefix('%')
+                        .unwrap_or(raw)
+                        .parse()
+                        .map_err(|_| format!("invalid pane `{raw}`"))?,
+                ));
+            }
+            "--keep" | "-k" => keep = true,
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
+            other => return Err(format!("unknown flag `{other}` for `iskra wt finish`")),
+        }
+        i += 1;
+    }
+
+    let overview = fetch_overview_best_effort(socket);
+    let all_panes: Vec<&PaneOverview> = overview
+        .iter()
+        .flat_map(|s| {
+            s.tabs
+                .iter()
+                .flat_map(|t| t.panes.iter())
+                .chain(s.floating.iter())
+        })
+        .collect();
+    let pane_cwd = |id: PaneId| -> Option<String> {
+        all_panes.iter().find(|p| p.id == id).and_then(|p| {
+            p.agent_session
+                .as_ref()
+                .and_then(|a| a.cwd.clone())
+                .or_else(|| p.cwd.clone())
+        })
+    };
+    let start = match pane {
+        Some(p) => PathBuf::from(pane_cwd(p).ok_or_else(|| format!("pane %{} not found", p.0))?),
+        None => cwd.to_path_buf(),
+    };
+    let main_root = main_worktree_root(&start)?;
+    let wts = list_git_worktrees(&main_root)?;
+    let wt = match target {
+        Some(ref t) => find_worktree(&wts, t)
+            .ok_or_else(|| format!("worktree `{t}` not found"))?
+            .clone(),
+        None => {
+            let top = PathBuf::from(git_output(&start, &["rev-parse", "--show-toplevel"])?);
+            if top == main_root {
+                return Err("not in a secondary worktree; pass a <handle>".to_string());
+            }
+            wts.iter()
+                .find(|w| w.path == top)
+                .cloned()
+                .ok_or_else(|| "not in a secondary worktree".to_string())?
+        }
+    };
+
+    // The Claude Code pane working in that worktree (the given pane if it is one).
+    let in_wt = |p: &&&PaneOverview| {
+        pane_cwd(p.id).is_some_and(|c| Path::new(&c).starts_with(&wt.path))
+            && p.agent_session.as_ref().is_some_and(|a| {
+                iskra_config::agent_adapters::canonical_app(&a.app) == "claude-code"
+            })
+    };
+    let agent = all_panes
+        .iter()
+        .filter(in_wt)
+        .find(|p| pane.is_none_or(|want| p.id == want))
+        .or_else(|| all_panes.iter().find(in_wt))
+        .ok_or_else(|| {
+            format!(
+                "no Claude Code pane is working in `{}`; run `iskra wt merge {}` instead",
+                wt.handle(),
+                wt.handle()
+            )
+        })?;
+
+    let command = if keep {
+        "/iskra:merge --keep"
+    } else {
+        "/iskra:merge"
+    };
+    for (text, step) in [(command, "command"), ("\r", "Enter")] {
+        match rpc(
+            socket,
+            ClientMsg::SendText {
+                pane: agent.id,
+                text: text.to_string(),
+                refuse_if_waiting: true,
+                bracketed: false,
+            },
+        )? {
+            ServerMsg::Ok => {}
+            ServerMsg::SendRefused { .. } => {
+                return Err(format!(
+                    "pane %{} is waiting for input; answer it first ({step} not sent)",
+                    agent.id.0
+                ));
+            }
+            ServerMsg::Error { message } => return Err(message),
+            other => return Err(format!("unexpected reply: {other:?}")),
+        }
     }
     println!(
-        "merged `{branch}` into `{target_branch}` ({})",
-        strategy.as_str()
+        "asked pane %{} to merge `{}` ({command})",
+        agent.id.0,
+        wt.handle()
     );
     Ok(())
 }
@@ -835,5 +1288,60 @@ branch refs/heads/feat/auth
         assert_eq!(wts[0].branch.as_deref(), Some("main"));
         assert_eq!(wts[1].handle(), "feat-auth");
         assert_eq!(wts[1].branch.as_deref(), Some("feat/auth"));
+    }
+
+    #[test]
+    fn superseded_detection_compares_worktree_with_commit() {
+        let tmp = std::env::temp_dir().join(format!("iskra-superseded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run = |script: &str| {
+            let out = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(&tmp)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{script}\nstderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // `fork` holds the edits the working tree has (plus `same.txt` untouched).
+        run(
+            "git init -q -b main && printf 'a\\n' > f && printf 's\\n' > same.txt && \
+             printf 'gone\\n' > del && git add -A && git commit -qm init && \
+             git checkout -q -b fork && printf 'a\\nb\\n' > f && printf 'u\\n' > new.txt && \
+             git rm -q del && git add -A && git commit -qm fork && git checkout -q main && \
+             printf 'a\\nb\\n' > f && printf 'u\\n' > new.txt && rm del && mkdir d && \
+             printf 'x\\n' > d/extra.txt && git mv same.txt moved.txt",
+        );
+        let mut dirty = dirty_paths(&tmp).unwrap();
+        dirty.sort();
+        assert_eq!(
+            dirty,
+            vec![
+                "d/extra.txt",
+                "del",
+                "f",
+                "moved.txt",
+                "new.txt",
+                "same.txt"
+            ]
+        );
+        let tip = git_output(&tmp, &["rev-parse", "fork"]).unwrap();
+        for p in ["f", "new.txt", "del"] {
+            assert!(same_as_commit(&tmp, &tip, p), "{p} is superseded");
+        }
+        // Not in the fork: an extra file, and a rename the fork didn't make.
+        for p in ["d/extra.txt", "moved.txt", "same.txt"] {
+            assert!(!same_as_commit(&tmp, &tip, p), "{p} differs");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

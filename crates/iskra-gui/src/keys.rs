@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 use iskra_config::{ConfigAction, KeyChord, KeysConfig, ModSpec, parse_key_chord};
 use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
+
+use crate::agent_cli::AgentCliKind;
 use iskra_vt::{Key, Mods};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
@@ -47,6 +49,9 @@ pub enum LocalAction {
     NextAttention,
     /// Send the focused pane's last OSC 133 command output to an agent pane.
     SendLastOutputToAgent,
+    /// Run an agent interop action (fork / fork into worktree / review / hand off) on the
+    /// focused pane through the `iskra` CLI (Slice 8F).
+    AgentCli(AgentCliKind),
     SessionSwitcher,
     CommandPalette,
     CloseTab,
@@ -94,6 +99,11 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
         ConfigAction::NextAttention => Some(LocalAction::NextAttention),
         ConfigAction::SendLastOutputToAgent => Some(LocalAction::SendLastOutputToAgent),
+        ConfigAction::ForkAgent => Some(LocalAction::AgentCli(AgentCliKind::Fork)),
+        ConfigAction::ForkAgentWorktree => Some(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
+        ConfigAction::ReviewAgentCross => Some(LocalAction::AgentCli(AgentCliKind::Review)),
+        ConfigAction::HandoffAgent => Some(LocalAction::AgentCli(AgentCliKind::Handoff)),
+        ConfigAction::FinishWorktree => Some(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
         ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
         ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
         ConfigAction::CloseTab => Some(LocalAction::CloseTab),
@@ -516,6 +526,11 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "&" => return Some(LocalAction::CloseTab),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
+            "F" => return Some(LocalAction::AgentCli(AgentCliKind::Fork)),
+            "W" => return Some(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
+            "V" => return Some(LocalAction::AgentCli(AgentCliKind::Review)),
+            "X" => return Some(LocalAction::AgentCli(AgentCliKind::Handoff)),
+            "M" => return Some(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
             "h" => return Some(LocalAction::FocusDir(Direction::Left)),
             "j" => return Some(LocalAction::FocusDir(Direction::Down)),
             "k" => return Some(LocalAction::FocusDir(Direction::Up)),

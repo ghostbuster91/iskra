@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use iskra_config::{
     ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette, default_config_path,
 };
+use iskra_gui::agent_cli::{self, AgentCliDone, AgentCliOutcome};
 use iskra_gui::agent_send;
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
@@ -254,6 +255,10 @@ struct App {
     notifier: DesktopNotifier,
     /// `Some(actions supported)` once the notification service answered.
     notifier_actions: Option<bool>,
+    /// Socket of the server this GUI talks to, passed to `iskra` CLI children (Slice 8F).
+    socket_path: PathBuf,
+    /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
+    agent_cli_tx: loop_channel::Sender<AgentCliDone>,
     activation: Option<ActivationState>,
     /// Last effective `(state, state_since_ms)` per pane seen on the event stream.
     agent_seen: HashMap<PaneId, (WireAgentState, u64)>,
@@ -595,6 +600,20 @@ impl App {
             },
             tag: Some(tag),
         });
+    }
+
+    fn handle_agent_cli_done(&mut self, done: AgentCliDone) {
+        let title = done.kind.title();
+        match done.outcome {
+            AgentCliOutcome::Done(line) => {
+                self.show_toast(title, line, Duration::from_millis(2500));
+            }
+            AgentCliOutcome::Cancelled => {}
+            AgentCliOutcome::Failed(msg) => {
+                self.show_toast(format!("{title} failed"), msg, Duration::from_secs(5));
+            }
+        }
+        self.request_redraw();
     }
 
     fn handle_notifier_event(&mut self, ev: NotifierEvent) {
@@ -2262,6 +2281,20 @@ impl App {
                     let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
                 }
             }
+            LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
+                if let Some(pane) = self.focused_pane {
+                    let tx = self.agent_cli_tx.clone();
+                    agent_cli::spawn(
+                        find_sibling_binary("iskra"),
+                        self.socket_path.clone(),
+                        kind,
+                        pane,
+                        move |done| {
+                            let _ = tx.send(done);
+                        },
+                    );
+                }
+            }
             LocalAction::SendLastOutputToAgent if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
                     self.start_agent_send(pane, None, None);
@@ -3749,6 +3782,12 @@ fn main() -> std::process::ExitCode {
             app.handle_notifier_event(ev);
         }
     });
+    let (agent_cli_tx, agent_cli_rx) = loop_channel::channel::<AgentCliDone>();
+    let _ = loop_handle.insert_source(agent_cli_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(done) = event {
+            app.handle_agent_cli_done(done);
+        }
+    });
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
@@ -3966,6 +4005,8 @@ fn main() -> std::process::ExitCode {
         agent_clock_tick: Instant::now(),
         notifier,
         notifier_actions: None,
+        socket_path: socket_path.clone(),
+        agent_cli_tx,
         activation,
         agent_seen: HashMap::new(),
         agent_notices: HashMap::new(),

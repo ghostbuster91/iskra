@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,6 +131,62 @@ impl WireAgentStatus {
     }
 }
 
+/// The agent conversation a pane runs, as reported by the agent's own hooks
+/// (`iskra set-agent-session`). Opaque to the server: it is stored and shown, never interpreted.
+/// The CLI uses it to fork, resume, review or hand off that conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireAgentSession {
+    /// Agent identifier, same vocabulary as the OSC 7501 `app` (e.g. `claude-code`, `codex`).
+    pub app: String,
+    /// The agent's own session/conversation id.
+    pub id: String,
+    /// Path of the agent's transcript file, when the agent reports one.
+    pub transcript: Option<String>,
+    /// Working directory the agent reported for the session.
+    pub cwd: Option<String>,
+}
+
+impl WireAgentSession {
+    pub const MAX_ID_LEN: usize = 128;
+    pub const MAX_APP_LEN: usize = 32;
+    pub const MAX_PATH_LEN: usize = 4096;
+
+    /// Whether `id` is safe to pass as a command-line argument: `[A-Za-z0-9._-]{1,128}`, not
+    /// starting with `-` (so it can never be read as a flag).
+    pub fn is_valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= Self::MAX_ID_LEN
+            && !id.starts_with('-')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    /// Validate every field; the server rejects (never truncates) an invalid record.
+    pub fn validate(&self) -> Result<(), String> {
+        if !Self::is_valid_id(&self.id) {
+            return Err(format!("invalid agent session id `{}`", self.id));
+        }
+        let app_ok = !self.app.is_empty()
+            && self.app.len() <= Self::MAX_APP_LEN
+            && self
+                .app
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !app_ok {
+            return Err(format!("invalid agent app `{}`", self.app));
+        }
+        for (name, path) in [("transcript", &self.transcript), ("cwd", &self.cwd)] {
+            if let Some(p) = path
+                && (p.is_empty() || p.len() > Self::MAX_PATH_LEN || p.contains('\0'))
+            {
+                return Err(format!("invalid agent session {name} path"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
 
@@ -216,6 +272,8 @@ pub struct PaneOverview {
     pub agent: Option<WireAgentStatus>,
     /// All active OSC 7501 status records for this pane (with inherited `app` resolved).
     pub statuses: Vec<WireAgentStatus>,
+    /// The agent conversation running in this pane, if its hooks reported one.
+    pub agent_session: Option<WireAgentSession>,
 }
 
 /// One pane whose agent needs the user (`waiting`, `error`, or `done`), as listed by
@@ -509,6 +567,12 @@ pub enum WireEventKind {
         effective: Option<Box<WireAgentStatus>>,
     },
     ConfigReloaded,
+    /// A pane's agent session record was set, replaced or cleared (`session: None`).
+    AgentSessionChanged {
+        tab: Option<TabId>,
+        pane: PaneId,
+        session: Option<Box<WireAgentSession>>,
+    },
 }
 
 impl WireEventKind {
@@ -534,10 +598,11 @@ impl WireEventKind {
         "pane.command_finished",
         "status.changed",
         "config.reloaded",
+        "agent.session_changed",
     ];
 
     pub const ALL_CATEGORIES: &'static [&'static str] = &[
-        "session", "client", "tab", "pane", "layout", "status", "config",
+        "session", "client", "tab", "pane", "layout", "status", "config", "agent",
     ];
 
     pub const fn event_name(&self) -> &'static str {
@@ -563,6 +628,7 @@ impl WireEventKind {
             Self::PaneCommandFinished { .. } => "pane.command_finished",
             Self::ProgramStatusChanged { .. } => "status.changed",
             Self::ConfigReloaded => "config.reloaded",
+            Self::AgentSessionChanged { .. } => "agent.session_changed",
         }
     }
 
@@ -1197,6 +1263,12 @@ pub enum ClientMsg {
     DisplayRefresh {
         millihertz: u32,
     },
+    /// Set, replace or clear (`session: None`) the agent conversation a pane runs
+    /// (`iskra set-agent-session`). Replies `Ok`, or `Error` for an unknown pane or invalid record.
+    SetAgentSession {
+        pane: PaneId,
+        session: Option<WireAgentSession>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1519,5 +1591,60 @@ mod tests {
         let mut s2 = wire.as_slice();
         reader.read_available(&mut s2).unwrap();
         assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(resp));
+    }
+
+    fn session(app: &str, id: &str) -> WireAgentSession {
+        WireAgentSession {
+            app: app.to_string(),
+            id: id.to_string(),
+            transcript: Some("/home/u/.claude/projects/-x/abc.jsonl".to_string()),
+            cwd: Some("/home/u/x".to_string()),
+        }
+    }
+
+    #[test]
+    fn agent_session_validation() {
+        assert!(
+            session("claude-code", "e67d8f6c-c7a7-4796-81e3-0c3de76f2807")
+                .validate()
+                .is_ok()
+        );
+        assert!(session("codex", "rollout.v2_x").validate().is_ok());
+        for bad_id in ["", "-rf", "a b", "a;b", "a/b", "$(x)", &"x".repeat(129)] {
+            assert!(session("codex", bad_id).validate().is_err(), "{bad_id:?}");
+        }
+        for bad_app in ["", "claude code", &"a".repeat(33)] {
+            assert!(session(bad_app, "abc").validate().is_err(), "{bad_app:?}");
+        }
+        let mut s = session("codex", "abc");
+        s.cwd = Some(String::new());
+        assert!(s.validate().is_err());
+        s.cwd = None;
+        s.transcript = Some("a\0b".to_string());
+        assert!(s.validate().is_err());
+        s.transcript = None;
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn roundtrips_agent_session_wire_messages() {
+        let msg = ClientMsg::SetAgentSession {
+            pane: PaneId(7),
+            session: Some(session("claude-code", "abc")),
+        };
+        let mut wire = Vec::new();
+        encode_frame(&msg, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(msg));
+        assert_eq!(
+            WireEventKind::normalize_filter("agent").as_deref(),
+            Some("agent")
+        );
+        assert!(WireEventKind::matches_filter(
+            "agent.session_changed",
+            "agent"
+        ));
     }
 }

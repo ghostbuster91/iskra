@@ -1,0 +1,1418 @@
+//! Slice 8: agent session identity (`iskra set-agent-session`) and acting on another pane's
+//! agent conversation (`iskra fork`, in place or into a new git worktree).
+//!
+//! The server only stores the opaque `WireAgentSession` record. Everything agent-specific
+//! (argv templates, git, worktrees) happens here, in the CLI process (ADR-0011).
+
+use std::cell::RefCell;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use iskra_config::agent_adapters::{
+    AgentAdapter, canonical_app, expand_argv, known_apps, resolve_adapter,
+};
+use iskra_config::{Config, default_config_path};
+use iskra_proto::{
+    ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, WireAgentSession,
+    WireUiPromptKind, WireUiPromptResult,
+};
+
+use crate::wt::{self, WtCreateOpts};
+use crate::{AgentLaunch, env_pane, json, json_parse, resolve_target_panes, rpc};
+
+/// Exit code for "the source pane has no agent session / no such capability" (as `send` uses 3
+/// for a refused delivery: the request was understood but can't be done in the current state).
+pub const EXIT_NO_SESSION: i32 = 3;
+
+/// The value after the flag at `args[*i]`, advancing `i` past it.
+pub(crate) fn take_value(args: &[String], i: &mut usize) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value after {}", args[*i - 1]))
+}
+
+pub struct CliError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        Self { code: 1, message }
+    }
+}
+
+pub(crate) fn no_session(message: String) -> CliError {
+    CliError {
+        code: EXIT_NO_SESSION,
+        message,
+    }
+}
+
+/// Exit code when the user cancels an `--ask` prompt.
+pub const EXIT_CANCELLED: i32 = 130;
+
+/// Ask the user through an attached GUI (`iskra input` / `iskra pick` machinery).
+pub(crate) fn ask_ui(
+    socket: &Path,
+    session: &str,
+    prompt: WireUiPromptKind,
+) -> Result<Vec<String>, CliError> {
+    match rpc(
+        socket,
+        ClientMsg::RequestUiPrompt {
+            session: Some(session.to_string()),
+            prompt,
+        },
+    )? {
+        ServerMsg::UiPromptResponse {
+            result: WireUiPromptResult::Submitted { values, .. },
+            ..
+        } => Ok(values),
+        ServerMsg::UiPromptResponse { .. } => Err(CliError {
+            code: EXIT_CANCELLED,
+            message: "cancelled".to_string(),
+        }),
+        ServerMsg::Error { message } => Err(message.into()),
+        other => Err(format!("unexpected reply: {other:?}").into()),
+    }
+}
+
+pub(crate) fn ask_text(
+    socket: &Path,
+    session: &str,
+    title: &str,
+    placeholder: Option<&str>,
+    initial: &str,
+) -> Result<String, CliError> {
+    let values = ask_ui(
+        socket,
+        session,
+        WireUiPromptKind::Input {
+            title: title.to_string(),
+            placeholder: placeholder.map(str::to_string),
+            initial_value: initial.to_string(),
+            confirm_label: None,
+            password: false,
+        },
+    )?;
+    Ok(values.into_iter().next().unwrap_or_default())
+}
+
+// ---------------------------------------------------------------------------------------------
+// iskra set-agent-session
+// ---------------------------------------------------------------------------------------------
+
+/// What a Claude Code hook payload asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum HookAction {
+    Set(WireAgentSession),
+    Clear,
+    Ignore,
+}
+
+/// Map a Claude Code `SessionStart` / `SessionEnd` hook payload to an action.
+fn claude_hook_action(input: &str, app: &str) -> Result<HookAction, String> {
+    let v = json_parse::parse(input)?;
+    match v.str_field("hook_event_name") {
+        Some("SessionStart") => {
+            let id = v
+                .str_field("session_id")
+                .ok_or_else(|| "hook input has no `session_id`".to_string())?;
+            Ok(HookAction::Set(WireAgentSession {
+                app: app.to_string(),
+                id: id.to_string(),
+                transcript: v
+                    .str_field("transcript_path")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                cwd: v
+                    .str_field("cwd")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            }))
+        }
+        Some("SessionEnd") => Ok(HookAction::Clear),
+        _ => Ok(HookAction::Ignore),
+    }
+}
+
+pub fn set_agent_session_usage() -> &'static str {
+    "usage: iskra set-agent-session [--pane ID] (--app A --id ID [--transcript PATH] [--cwd DIR] | --from-claude-hook [--app A] | --clear)"
+}
+
+/// `iskra set-agent-session`. With `--from-claude-hook` it is a hook: it reads the hook JSON
+/// from stdin, prints nothing, and always exits 0 so it can never disturb the agent.
+pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut pane: Option<PaneId> = None;
+    let mut app: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut transcript: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut from_hook = false;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pane" | "-p" => {
+                let raw = take_value(args, &mut i)?;
+                pane = Some(PaneId(
+                    raw.strip_prefix('%')
+                        .unwrap_or(&raw)
+                        .parse()
+                        .map_err(|_| format!("invalid pane `{raw}`"))?,
+                ));
+            }
+            "--app" | "-a" => app = Some(take_value(args, &mut i)?),
+            "--id" => id = Some(take_value(args, &mut i)?),
+            "--transcript" => transcript = Some(take_value(args, &mut i)?),
+            "--cwd" => cwd = Some(take_value(args, &mut i)?),
+            "--from-claude-hook" => from_hook = true,
+            "--clear" => clear = true,
+            other => {
+                return Err(
+                    format!("unknown argument `{other}`\n{}", set_agent_session_usage()).into(),
+                );
+            }
+        }
+        i += 1;
+    }
+
+    if from_hook {
+        // Hook mode: silent, never fails the agent's hook.
+        let Some(pane) = pane.or_else(env_pane) else {
+            return Ok(());
+        };
+        let mut input = String::new();
+        if std::io::stdin()
+            .take(1024 * 1024)
+            .read_to_string(&mut input)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let app = app.unwrap_or_else(|| "claude-code".to_string());
+        let session = match claude_hook_action(&input, &app) {
+            Ok(HookAction::Set(s)) => Some(s),
+            Ok(HookAction::Clear) => None,
+            Ok(HookAction::Ignore) | Err(_) => return Ok(()),
+        };
+        let _ = rpc(socket, ClientMsg::SetAgentSession { pane, session });
+        return Ok(());
+    }
+
+    let pane = pane.or_else(env_pane).ok_or_else(|| {
+        "no pane specified (pass --pane ID or run inside an iskra pane with $ISKRA_PANE)"
+            .to_string()
+    })?;
+    let session = if clear {
+        None
+    } else {
+        let (Some(app), Some(id)) = (app, id) else {
+            return Err(set_agent_session_usage().to_string().into());
+        };
+        Some(WireAgentSession {
+            app,
+            id,
+            transcript,
+            cwd,
+        })
+    };
+    match rpc(socket, ClientMsg::SetAgentSession { pane, session })? {
+        ServerMsg::Ok => Ok(()),
+        ServerMsg::Error { message } => Err(message.into()),
+        other => Err(format!("unexpected reply: {other:?}").into()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared lookup
+// ---------------------------------------------------------------------------------------------
+
+/// A source pane and the agent conversation in it.
+pub struct SourceAgent {
+    pub pane: PaneId,
+    pub session_name: String,
+    pub pane_cwd: Option<String>,
+    pub session: WireAgentSession,
+}
+
+impl SourceAgent {
+    /// The agent's own cwd (from its hook), else the pane's.
+    pub fn cwd(&self) -> Option<&str> {
+        self.session.cwd.as_deref().or(self.pane_cwd.as_deref())
+    }
+}
+
+pub(crate) fn find_pane(
+    overview: &[SessionOverview],
+    pane: PaneId,
+) -> Option<(&SessionOverview, &PaneOverview)> {
+    overview.iter().find_map(|s| {
+        s.tabs
+            .iter()
+            .flat_map(|t| t.panes.iter())
+            .chain(s.floating.iter())
+            .find(|p| p.id == pane)
+            .map(|p| (s, p))
+    })
+}
+
+pub(crate) fn get_overview(socket: &Path) -> Result<Vec<SessionOverview>, String> {
+    match rpc(socket, ClientMsg::GetOverview)? {
+        ServerMsg::OverviewUpdate(ov) => Ok(ov),
+        ServerMsg::Error { message } => Err(message),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
+/// A source pane, with or without a reported agent session (`review`/`handoff` work without one).
+pub struct SourcePane {
+    pub pane: PaneId,
+    pub session_name: String,
+    pub pane_cwd: Option<String>,
+    /// Agent app: the session record's, else the pane's OSC 7501 `app`.
+    pub app: Option<String>,
+    pub session: Option<WireAgentSession>,
+}
+
+impl SourcePane {
+    pub fn cwd(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.cwd.as_deref())
+            .or(self.pane_cwd.as_deref())
+    }
+}
+
+/// Resolve `target` (or `$ISKRA_PANE`) to a pane.
+pub fn resolve_source_pane(socket: &Path, target: Option<&str>) -> Result<SourcePane, CliError> {
+    let overview = get_overview(socket)?;
+    let pane = match target {
+        Some(t) => resolve_target_panes(&overview, t)
+            .map_err(|(code, message)| CliError { code, message })?[0],
+        None => env_pane().ok_or_else(|| {
+            "no source pane (pass a pane, or run inside an iskra pane with $ISKRA_PANE)".to_string()
+        })?,
+    };
+    let (s, p) = find_pane(&overview, pane).ok_or_else(|| format!("pane {} not found", pane.0))?;
+    let app = p
+        .agent_session
+        .as_ref()
+        .map(|a| a.app.clone())
+        .or_else(|| p.agent.as_ref().and_then(|a| a.app.clone()));
+    Ok(SourcePane {
+        pane,
+        session_name: s.name.clone(),
+        pane_cwd: p.cwd.clone(),
+        app,
+        session: p.agent_session.clone(),
+    })
+}
+
+/// Resolve `target` (or `$ISKRA_PANE`) to a pane with a reported agent session.
+pub fn resolve_source_agent(socket: &Path, target: Option<&str>) -> Result<SourceAgent, CliError> {
+    let src = resolve_source_pane(socket, target)?;
+    let session = src.session.ok_or_else(|| {
+        no_session(format!(
+            "pane %{} has no agent session; install the `iskra set-agent-session --from-claude-hook` \
+             SessionStart/SessionEnd hook (docs/workflows.md)",
+            src.pane.0
+        ))
+    })?;
+    Ok(SourceAgent {
+        pane: src.pane,
+        session_name: src.session_name,
+        pane_cwd: src.pane_cwd,
+        session,
+    })
+}
+
+pub(crate) fn load_config() -> Result<Config, String> {
+    let (cfg, warnings) = Config::load_from_path(&default_config_path())?;
+    for w in warnings {
+        eprintln!("iskra config warning: {w}");
+    }
+    Ok(cfg)
+}
+
+fn adapter_for(cfg: &Config, app: &str) -> Result<AgentAdapter, CliError> {
+    resolve_adapter(app, &cfg.agents.adapters).ok_or_else(|| {
+        no_session(format!(
+            "no adapter for agent `{app}`; add `[agents.adapters.{app}]` to the config"
+        ))
+    })
+}
+
+fn fork_argv(
+    adapter: &AgentAdapter,
+    src: &SourceAgent,
+    prompt: Option<&str>,
+) -> Result<Vec<String>, CliError> {
+    let template = adapter.fork.as_ref().ok_or_else(|| {
+        no_session(format!(
+            "agent `{}` has no fork command; set `[agents.adapters.{}] fork`",
+            src.session.app, src.session.app
+        ))
+    })?;
+    Ok(expand_argv(template, Some(&src.session.id), prompt)?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// iskra fork
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Right,
+    Down,
+    Tab,
+    Popup,
+}
+
+impl Placement {
+    pub(crate) fn parse(flag: &str) -> Option<Self> {
+        match flag {
+            "--right" | "-h" => Some(Self::Right),
+            "--down" | "-v" => Some(Self::Down),
+            "--tab" => Some(Self::Tab),
+            "--popup" => Some(Self::Popup),
+            _ => None,
+        }
+    }
+}
+
+/// Open `argv` next to `src_pane` (split), in a new tab of its session, or in a popup.
+/// Returns the new pane (`None` for a popup, whose reply carries no id).
+pub(crate) fn open_placed(
+    socket: &Path,
+    session_name: &str,
+    src_pane: PaneId,
+    placement: Placement,
+    cwd: Option<String>,
+    argv: Vec<String>,
+    focus: bool,
+) -> Result<Option<PaneId>, CliError> {
+    let session = Some(session_name.to_string());
+    let reply = match placement {
+        Placement::Right | Placement::Down => rpc(
+            socket,
+            ClientMsg::SplitPane {
+                session,
+                pane: Some(src_pane),
+                axis: if placement == Placement::Right {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                },
+                ratio: 0.5,
+                cwd,
+                command: Some(argv),
+                focus,
+            },
+        )?,
+        Placement::Tab => rpc(
+            socket,
+            ClientMsg::NewTab {
+                session,
+                name: None,
+                cwd,
+                command: Some(argv),
+                focus,
+            },
+        )?,
+        Placement::Popup => rpc(
+            socket,
+            ClientMsg::OpenPopup {
+                session,
+                width_pct: 90,
+                height_pct: 90,
+                cwd,
+                command: Some(argv),
+            },
+        )?,
+    };
+    match reply {
+        ServerMsg::PaneCreated { pane, .. } => Ok(Some(pane)),
+        ServerMsg::Ok => Ok(None),
+        ServerMsg::Error { message } => Err(message.into()),
+        other => Err(format!("unexpected reply: {other:?}").into()),
+    }
+}
+
+pub(crate) fn opt_pane_json(p: Option<PaneId>) -> String {
+    p.map(|p| p.0.to_string())
+        .unwrap_or_else(|| "null".to_string())
+}
+
+pub fn fork_usage() -> &'static str {
+    "usage: iskra fork [<pane>] [--right|--down|--tab|--popup] [-p PROMPT] [-b] [--json]\n       \
+     iskra fork [<pane>] --wt [BRANCH | --ask] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b] [--json]"
+}
+
+pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut target: Option<String> = None;
+    let mut placement = Placement::Right;
+    let mut prompt: Option<String> = None;
+    let mut background = false;
+    let mut as_json = false;
+    let mut wt_mode = false;
+    let mut branch: Option<String> = None;
+    let mut layout: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut carry = true;
+    let mut ask = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            flag if Placement::parse(flag).is_some() => {
+                placement = Placement::parse(flag).unwrap_or(Placement::Right);
+            }
+            "-p" | "--prompt" => prompt = Some(take_value(args, &mut i)?),
+            "-b" | "--background" => background = true,
+            "--json" => as_json = true,
+            "--wt" | "--worktree" => {
+                wt_mode = true;
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    branch = Some(next.clone());
+                    i += 1;
+                }
+            }
+            "--layout" | "-l" => layout = Some(take_value(args, &mut i)?),
+            "--session" | "-s" => session = Some(take_value(args, &mut i)?),
+            "--no-carry" => carry = false,
+            "--ask" => ask = true,
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string());
+            }
+            other => return Err(format!("unknown argument `{other}`\n{}", fork_usage()).into()),
+        }
+        i += 1;
+    }
+    if !wt_mode && (layout.is_some() || session.is_some() || !carry) {
+        return Err("--layout, --session and --no-carry only apply with --wt"
+            .to_string()
+            .into());
+    }
+
+    let src = resolve_source_agent(socket, target.as_deref())?;
+    if wt_mode {
+        let r = fork_into_worktree(
+            socket,
+            &src,
+            &ForkWtOpts {
+                branch: branch.as_deref(),
+                layout: layout.as_deref(),
+                session: session.as_deref(),
+                carry,
+                prompt: prompt.as_deref(),
+                focus: !background,
+                ask,
+            },
+        )?;
+        if as_json {
+            println!(
+                "{{\"source_pane\":{},\"handle\":{},\"branch\":{},\"path\":{},\"base\":{},\"tab\":{},\"pane\":{},\"carried\":{{\"tracked\":{},\"untracked\":{}}}}}",
+                src.pane.0,
+                json::escape_str(&r.handle),
+                json::escape_str(&r.branch),
+                json::escape_str(&r.path.to_string_lossy()),
+                json::escape_str(&r.base),
+                r.tab,
+                r.pane,
+                r.carried.tracked,
+                r.carried.untracked,
+            );
+        } else {
+            println!(
+                "forked %{} ({}) into worktree `{}` ({}) at {}  tab={} pane={}{}",
+                src.pane.0,
+                src.session.app,
+                r.handle,
+                r.branch,
+                r.path.display(),
+                r.tab,
+                r.pane,
+                r.carried.describe(),
+            );
+        }
+        return Ok(());
+    }
+
+    let cfg = load_config()?;
+    let adapter = adapter_for(&cfg, &src.session.app)?;
+    let argv = fork_argv(&adapter, &src, prompt.as_deref())?;
+    let pane = open_placed(
+        socket,
+        &src.session_name,
+        src.pane,
+        placement,
+        src.cwd().map(str::to_string),
+        argv,
+        !background,
+    )?;
+    let pane_s = opt_pane_json(pane);
+    if as_json {
+        println!("{{\"source_pane\":{},\"pane\":{pane_s}}}", src.pane.0);
+    } else {
+        println!("forked %{} ({}) pane={pane_s}", src.pane.0, src.session.app);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fork into a worktree (8C)
+// ---------------------------------------------------------------------------------------------
+
+pub struct ForkWtOpts<'a> {
+    pub branch: Option<&'a str>,
+    /// Ask for the branch name in the GUI (prefilled with the default) when none was given.
+    pub ask: bool,
+    pub layout: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub carry: bool,
+    pub prompt: Option<&'a str>,
+    pub focus: bool,
+}
+
+pub struct ForkWtResult {
+    pub handle: String,
+    pub branch: String,
+    pub path: PathBuf,
+    pub base: String,
+    pub tab: u64,
+    pub pane: u64,
+    pub carried: Carried,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// Tracked files with uncommitted changes (staged or not), applied as one diff.
+    pub tracked: usize,
+    /// Untracked, non-ignored files copied over.
+    pub untracked: usize,
+}
+
+impl Carried {
+    fn any(&self) -> bool {
+        self.tracked + self.untracked > 0
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        if self.any() {
+            format!(
+                "\ncarried uncommitted changes: {} tracked, {} untracked",
+                self.tracked, self.untracked
+            )
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+pub(crate) fn git_str(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&git(cwd, args)?).trim().to_string())
+}
+
+/// Copy the source checkout's uncommitted work into `dst` (a fresh worktree at the same commit).
+/// The source is only read: no stash, no reset, no index change.
+pub fn carry_changes(src_root: &Path, dst: &Path) -> Result<Carried, String> {
+    let mut carried = Carried::default();
+
+    let names = git(src_root, &["diff", "HEAD", "--name-only", "-z"])?;
+    carried.tracked = names.split(|b| *b == 0).filter(|s| !s.is_empty()).count();
+    if carried.tracked > 0 {
+        let diff = git(src_root, &["diff", "HEAD", "--binary"])?;
+        let mut child = Command::new("git")
+            .args(["apply", "--whitespace=nowarn", "-"])
+            .current_dir(dst)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to run git apply: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(&diff)
+                .map_err(|e| format!("failed to feed git apply: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("git apply failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "could not carry uncommitted changes into {} (the worktree was kept): {}",
+                dst.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+
+    let untracked = git(
+        src_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    for rel in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let rel = Path::new(std::str::from_utf8(rel).map_err(|_| "non-UTF-8 path".to_string())?);
+        let from = src_root.join(rel);
+        let to = dst.join(rel);
+        if to.exists() {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let meta = std::fs::symlink_metadata(&from)
+            .map_err(|e| format!("failed to read {}: {e}", from.display()))?;
+        if meta.file_type().is_symlink() {
+            let link = std::fs::read_link(&from)
+                .map_err(|e| format!("failed to read link {}: {e}", from.display()))?;
+            std::os::unix::fs::symlink(link, &to)
+        } else {
+            std::fs::copy(&from, &to).map(|_| ())
+        }
+        .map_err(|e| format!("failed to copy {}: {e}", rel.display()))?;
+        carried.untracked += 1;
+    }
+    Ok(carried)
+}
+
+/// The first prompt of a fork that moved into a worktree. Its history refers to the source
+/// checkout's absolute paths, so it must be told plainly where it now lives.
+pub fn orientation_prompt(
+    src_pane: PaneId,
+    src_root: &Path,
+    wt_path: &Path,
+    branch: &str,
+    base: &str,
+    carried: Carried,
+    user_prompt: Option<&str>,
+) -> String {
+    let carried_s = if carried.any() { "yes" } else { "no" };
+    let mut p = format!(
+        "This conversation was forked from pane %{} by iskra. You are now in a git worktree at `{}` \
+         on branch `{branch}` (base {}, uncommitted changes carried over: {carried_s}). The original \
+         checkout at `{}` belongs to another agent: read and edit files only under `{}`. When the \
+         work is finished it is merged back with `/iskra:merge` (or `iskra wt merge`).",
+        src_pane.0,
+        wt_path.display(),
+        &base[..base.len().min(12)],
+        src_root.display(),
+        wt_path.display(),
+    );
+    match user_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(task) => {
+            p.push_str("\n\n");
+            p.push_str(task);
+        }
+        None => p.push_str(" Acknowledge briefly and wait for instructions."),
+    }
+    p
+}
+
+/// Lineage record written to the worktree's private git dir (`<git-dir>/iskra-fork.toml`):
+/// invisible to the working tree, removed with the worktree.
+pub const LINEAGE_FILE: &str = "iskra-fork.toml";
+
+fn lineage_toml(
+    src: &SourceAgent,
+    src_branch: Option<&str>,
+    base: &str,
+    carried: Carried,
+) -> String {
+    format!(
+        "[forked_from]\npane = {}\napp = {}\nsession = {}\npath = {}\nbranch = {}\nsha = {}\ncarried = {}\n",
+        src.pane.0,
+        json::escape_str(&src.session.app),
+        json::escape_str(&src.session.id),
+        json::escape_str(src.cwd().unwrap_or("")),
+        json::escape_str(src_branch.unwrap_or("")),
+        json::escape_str(base),
+        carried.any(),
+    )
+}
+
+/// `(branch, sha)` a worktree was forked from, if it has a lineage record.
+pub fn read_lineage(wt_path: &Path) -> Option<(String, String)> {
+    let git_dir = git_str(wt_path, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    let text = std::fs::read_to_string(Path::new(&git_dir).join(LINEAGE_FILE)).ok()?;
+    let root = iskra_config::toml::parse(&text).ok()?;
+    let f = root.get("forked_from")?.as_table()?;
+    Some((
+        f.get("branch")?.as_str()?.to_string(),
+        f.get("sha")?.as_str()?.to_string(),
+    ))
+}
+
+/// A new worktree branched from the source checkout's `HEAD`.
+pub(crate) struct BranchedWorktree {
+    pub(crate) src_root: PathBuf,
+    pub(crate) src_branch: Option<String>,
+    pub(crate) created: wt::CreatedWorktree,
+    pub(crate) branch: String,
+    pub(crate) base: String,
+    pub(crate) carried: Carried,
+}
+
+/// Ref holding the carried state of a fork (`HEAD` + the uncommitted work copied into it).
+/// `iskra wt merge` uses it to tell the source's stale copies of that work from newer edits.
+pub fn carried_ref(branch: &str) -> String {
+    format!("refs/iskra/carried/{branch}")
+}
+
+/// Commit the worktree's current files (tracked and untracked, minus ignored) through a
+/// throwaway index, so neither the worktree's index nor any branch changes, and point
+/// [`carried_ref`] at it.
+fn snapshot_carried(wt_path: &Path, branch: &str) -> Result<(), String> {
+    let index = std::env::temp_dir().join(format!(
+        "iskra-carried-{}-{}.index",
+        std::process::id(),
+        branch.replace('/', "-")
+    ));
+    let git_idx = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(wt_path)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let result = (|| {
+        git_idx(&["read-tree", "HEAD"])?;
+        git_idx(&["add", "-A"])?;
+        let tree = git_idx(&["write-tree"])?;
+        let commit = git_idx(&[
+            "-c",
+            "user.name=iskra",
+            "-c",
+            "user.email=iskra@localhost",
+            "commit-tree",
+            &tree,
+            "-p",
+            "HEAD",
+            "-m",
+            "iskra: state carried into the fork",
+        ])?;
+        git_idx(&["update-ref", &carried_ref(branch), &commit])
+    })();
+    let _ = std::fs::remove_file(&index);
+    result.map(|_| ())
+}
+
+/// Top level of the git checkout the source pane works in.
+fn source_root(src_pane: PaneId, src_cwd: Option<&str>) -> Result<PathBuf, CliError> {
+    let src_cwd = Path::new(
+        src_cwd.ok_or_else(|| format!("pane %{}'s working directory is unknown", src_pane.0))?,
+    );
+    Ok(PathBuf::from(
+        git_str(src_cwd, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+            format!(
+                "{} is not inside a git repository; --wt needs one",
+                src_cwd.display()
+            )
+        })?,
+    ))
+}
+
+/// `git worktree add` a new branch at the source checkout's `HEAD`, carrying its uncommitted
+/// work when `carry` (8C steps 1–4; shared by `fork --wt` and `handoff --wt`).
+pub(crate) fn branch_worktree(
+    src_pane: PaneId,
+    src_cwd: Option<&str>,
+    branch: Option<&str>,
+    carry: bool,
+) -> Result<BranchedWorktree, CliError> {
+    let src_root = source_root(src_pane, src_cwd)?;
+    let base = git_str(&src_root, &["rev-parse", "HEAD"])?;
+    let src_branch = git_str(&src_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let branch = match branch {
+        Some(b) => b.to_string(),
+        None => wt::next_fork_branch(&src_root)?,
+    };
+    let carried = RefCell::new(Carried::default());
+    let carry_hook = |dst: &Path| -> Result<(), String> {
+        *carried.borrow_mut() = carry_changes(&src_root, dst)?;
+        Ok(())
+    };
+    let created = wt::create_worktree(
+        &src_root,
+        &WtCreateOpts {
+            branch: &branch,
+            base: Some(&base),
+            handle: None,
+            no_hooks: false,
+            no_file_ops: false,
+            require_new: true,
+        },
+        carry.then_some(&carry_hook as wt::BeforeHooks),
+    )?;
+    let carried = carried.into_inner();
+    // The merge target for `iskra wt merge` and the `/iskra:merge` skill. `git branch -d`
+    // removes it together with the branch.
+    if let Some(src_branch) = &src_branch {
+        let _ = git_str(
+            &src_root,
+            &["config", &format!("branch.{branch}.iskra-base"), src_branch],
+        );
+    }
+    if carried.any() {
+        snapshot_carried(&created.path, &branch)?;
+    }
+    Ok(BranchedWorktree {
+        src_root,
+        src_branch,
+        created,
+        branch,
+        base,
+        carried,
+    })
+}
+
+pub fn fork_into_worktree(
+    socket: &Path,
+    src: &SourceAgent,
+    opts: &ForkWtOpts,
+) -> Result<ForkWtResult, CliError> {
+    let cfg = load_config()?;
+    let adapter = adapter_for(&cfg, &src.session.app)?;
+    // Fail on a missing fork command before touching git.
+    fork_argv(&adapter, src, Some("probe"))?;
+
+    let src_cwd = src.cwd().map(str::to_string);
+    let asked;
+    let branch = match opts.branch {
+        Some(b) => Some(b),
+        None if opts.ask => {
+            let root = source_root(src.pane, src_cwd.as_deref())?;
+            let default = wt::next_fork_branch(&root)?;
+            asked = ask_text(
+                socket,
+                &src.session_name,
+                &format!("Fork %{} into a new worktree: branch", src.pane.0),
+                Some("branch name"),
+                &default,
+            )?;
+            Some(asked.trim()).filter(|b| !b.is_empty())
+        }
+        None => None,
+    };
+    let b = branch_worktree(src.pane, src_cwd.as_deref(), branch, opts.carry)?;
+    if let Ok(git_dir) = git_str(&b.created.path, &["rev-parse", "--absolute-git-dir"]) {
+        let _ = std::fs::write(
+            Path::new(&git_dir).join(LINEAGE_FILE),
+            lineage_toml(src, b.src_branch.as_deref(), &b.base, b.carried),
+        );
+    }
+    let BranchedWorktree {
+        src_root,
+        created,
+        branch,
+        base,
+        carried,
+        ..
+    } = b;
+
+    let first_prompt = orientation_prompt(
+        src.pane,
+        &src_root,
+        &created.path,
+        &branch,
+        &base,
+        carried,
+        opts.prompt,
+    );
+    let argv = fork_argv(&adapter, src, Some(&first_prompt))?;
+    let (tab, pane) = wt::open_worktree_tab(
+        socket,
+        &created,
+        opts.layout,
+        opts.session.or(Some(&src.session_name)),
+        &AgentLaunch::Argv(&argv),
+        opts.focus,
+    )?;
+    Ok(ForkWtResult {
+        handle: created.handle.clone(),
+        branch,
+        path: created.path.clone(),
+        base,
+        tab: tab.0,
+        pane: pane.0,
+        carried,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared: picking another agent
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) fn on_path(bin: &str) -> bool {
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+}
+
+/// `wanted` if given, else `preferred` (config), else the first installed adapter (in
+/// preference order) that has `has(adapter)` and differs from `source_app`.
+pub(crate) fn pick_agent(
+    cfg: &Config,
+    wanted: Option<&str>,
+    preferred: Option<&str>,
+    source_app: Option<&str>,
+    has: fn(&AgentAdapter) -> bool,
+    what: &str,
+) -> Result<(String, AgentAdapter), CliError> {
+    if let Some(app) = wanted.or(preferred) {
+        let adapter = adapter_for(cfg, app)?;
+        if !has(&adapter) {
+            return Err(no_session(format!(
+                "agent `{app}` has no {what} command; set it in `[agents.adapters.{app}]`"
+            )));
+        }
+        return Ok((canonical_app(app).to_string(), adapter));
+    }
+    let source = source_app.map(canonical_app);
+    for app in known_apps(&cfg.agents.adapters) {
+        if Some(app.as_str()) == source {
+            continue;
+        }
+        if let Some(adapter) = resolve_adapter(&app, &cfg.agents.adapters)
+            && has(&adapter)
+            && on_path(&adapter.bin)
+        {
+            return Ok((app, adapter));
+        }
+    }
+    Err(no_session(format!(
+        "no other installed agent with a {what} command (pass --agent)"
+    )))
+}
+
+// ---------------------------------------------------------------------------------------------
+// iskra review (8D)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewScope {
+    /// Uncommitted changes: `git diff HEAD`.
+    Worktree,
+    /// Staged changes: `git diff --cached`.
+    Staged,
+    /// Everything since the base branch, committed or not: `git diff <merge-base>`.
+    Branch,
+}
+
+pub const DEFAULT_REVIEW_PROMPT: &str = "Perform a strict, read-only code review of the changes \
+{source_app} made in this repository{branch}. Do not edit files, create commits or run commands \
+that change state. Inspect the changes with `{diff_cmd}` (and `git status`). Look for bugs, \
+unhandled edge cases, security issues, races, regressions and missing tests. Report each finding \
+with its exact file path and line number, most severe first; say so plainly if you find nothing.";
+
+pub fn review_prompt(
+    template: &str,
+    diff_cmd: &str,
+    source_app: Option<&str>,
+    branch: Option<&str>,
+) -> String {
+    template
+        .replace("{diff_cmd}", diff_cmd)
+        .replace(
+            "{source_app}",
+            &source_app
+                .map(|a| format!("the `{a}` agent"))
+                .unwrap_or_else(|| "the previous agent".to_string()),
+        )
+        .replace(
+            "{branch}",
+            &branch
+                .map(|b| format!(" on branch `{b}`"))
+                .unwrap_or_default(),
+        )
+}
+
+/// Whether `cwd` is a linked worktree (not the main checkout).
+fn is_linked_worktree(cwd: &Path) -> bool {
+    match (
+        git_str(cwd, &["rev-parse", "--absolute-git-dir"]),
+        git_str(
+            cwd,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ),
+    ) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => false,
+    }
+}
+
+fn diff_command(
+    cwd: &Path,
+    scope: ReviewScope,
+    base_branch: Option<&str>,
+) -> Result<String, String> {
+    Ok(match scope {
+        ReviewScope::Worktree => "git diff HEAD".to_string(),
+        ReviewScope::Staged => "git diff --cached".to_string(),
+        ReviewScope::Branch => {
+            let candidates: Vec<&str> = match base_branch {
+                Some(b) => vec![b],
+                None => vec!["main", "master"],
+            };
+            let mb = candidates
+                .iter()
+                .find_map(|b| git_str(cwd, &["merge-base", "HEAD", b]).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "no merge-base with {} (set `[worktree] base_branch` or use --scope worktree)",
+                        candidates.join("/")
+                    )
+                })?;
+            format!("git diff {}", &mb[..mb.len().min(12)])
+        }
+    })
+}
+
+pub fn review_usage() -> &'static str {
+    "usage: iskra review [<pane>] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]"
+}
+
+pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut target: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut scope: Option<ReviewScope> = None;
+    let mut placement = Placement::Right;
+    let mut background = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            flag if Placement::parse(flag).is_some() => {
+                placement = Placement::parse(flag).unwrap_or(Placement::Right);
+            }
+            "--agent" | "-a" => agent = Some(take_value(args, &mut i)?),
+            "--scope" => {
+                scope = Some(match take_value(args, &mut i)?.as_str() {
+                    "worktree" | "uncommitted" => ReviewScope::Worktree,
+                    "staged" | "cached" => ReviewScope::Staged,
+                    "branch" => ReviewScope::Branch,
+                    other => {
+                        return Err(format!("invalid scope `{other}`\n{}", review_usage()).into());
+                    }
+                });
+            }
+            "-b" | "--background" => background = true,
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
+            other => return Err(format!("unknown argument `{other}`\n{}", review_usage()).into()),
+        }
+        i += 1;
+    }
+
+    let src = resolve_source_pane(socket, target.as_deref())?;
+    let cwd = src
+        .cwd()
+        .map(str::to_string)
+        .ok_or_else(|| format!("pane %{}'s working directory is unknown", src.pane.0))?;
+    let cwd_path = Path::new(&cwd);
+    git_str(cwd_path, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| format!("{cwd} is not inside a git repository"))?;
+    let cfg = load_config()?;
+    let scope = scope.unwrap_or(if is_linked_worktree(cwd_path) {
+        ReviewScope::Branch
+    } else {
+        ReviewScope::Worktree
+    });
+    let diff_cmd = diff_command(cwd_path, scope, cfg.worktree.base_branch.as_deref())?;
+    let (reviewer, adapter) = pick_agent(
+        &cfg,
+        agent.as_deref(),
+        cfg.agents.reviewer.as_deref(),
+        src.app.as_deref(),
+        |a| a.review.is_some(),
+        "review",
+    )?;
+    let branch = git_str(cwd_path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let prompt = review_prompt(
+        cfg.agents
+            .review_prompt
+            .as_deref()
+            .unwrap_or(DEFAULT_REVIEW_PROMPT),
+        &diff_cmd,
+        src.app.as_deref(),
+        branch.as_deref(),
+    );
+    let template = adapter.review.as_deref().unwrap_or_default();
+    let argv = expand_argv(template, None, Some(&prompt))?;
+    let pane = open_placed(
+        socket,
+        &src.session_name,
+        src.pane,
+        placement,
+        Some(cwd),
+        argv,
+        !background,
+    )?;
+    let pane_s = opt_pane_json(pane);
+    if as_json {
+        println!(
+            "{{\"source_pane\":{},\"reviewer\":{},\"diff\":{},\"pane\":{pane_s}}}",
+            src.pane.0,
+            json::escape_str(&reviewer),
+            json::escape_str(&diff_cmd),
+        );
+    } else {
+        println!(
+            "{reviewer} reviewing %{} (`{diff_cmd}`) pane={pane_s}",
+            src.pane.0
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_hook_payloads() {
+        let start = r#"{"session_id":"abc-1","transcript_path":"/t/abc-1.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"clear"}"#;
+        assert_eq!(
+            claude_hook_action(start, "claude-code").unwrap(),
+            HookAction::Set(WireAgentSession {
+                app: "claude-code".into(),
+                id: "abc-1".into(),
+                transcript: Some("/t/abc-1.jsonl".into()),
+                cwd: Some("/w".into()),
+            })
+        );
+        let end = r#"{"session_id":"abc-1","hook_event_name":"SessionEnd","reason":"clear"}"#;
+        assert_eq!(claude_hook_action(end, "x").unwrap(), HookAction::Clear);
+        let other = r#"{"session_id":"abc-1","hook_event_name":"Stop"}"#;
+        assert_eq!(claude_hook_action(other, "x").unwrap(), HookAction::Ignore);
+        let no_id = r#"{"hook_event_name":"SessionStart","transcript_path":""}"#;
+        assert!(claude_hook_action(no_id, "x").is_err());
+        assert!(claude_hook_action("not json", "x").is_err());
+    }
+
+    #[test]
+    fn orientation_prompt_names_both_checkouts() {
+        let p = orientation_prompt(
+            PaneId(12),
+            Path::new("/w/repo"),
+            Path::new("/w/repo__worktrees/fork-repo-1"),
+            "fork/repo-1",
+            "0123456789abcdef0123",
+            Carried {
+                tracked: 2,
+                untracked: 0,
+            },
+            Some("try approach B"),
+        );
+        assert!(p.contains("pane %12"));
+        assert!(p.contains("`/w/repo__worktrees/fork-repo-1` on branch `fork/repo-1`"));
+        assert!(p.contains("base 0123456789ab,"));
+        assert!(p.contains("carried over: yes"));
+        assert!(p.contains("original checkout at `/w/repo`"));
+        assert!(p.ends_with("\n\ntry approach B"));
+        let q = orientation_prompt(
+            PaneId(1),
+            Path::new("/a"),
+            Path::new("/b"),
+            "x",
+            "abc",
+            Carried::default(),
+            None,
+        );
+        assert!(q.contains("carried over: no"));
+        assert!(q.ends_with("wait for instructions."));
+    }
+
+    fn sh(cwd: &Path, script: &str) {
+        let st = Command::new("sh")
+            .args(["-c", script])
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "{script}\nstderr: {}",
+            String::from_utf8_lossy(&st.stderr).trim()
+        );
+    }
+
+    #[test]
+    fn carries_uncommitted_work_without_touching_source() {
+        let tmp = std::env::temp_dir().join(format!("iskra-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        sh(
+            &src,
+            "git init -q && printf 'a\\n' > mod.txt && printf 'x\\n' > del.txt && \
+             printf '\\0\\1\\2' > bin.dat && printf 'ign\\n' > .gitignore && \
+             git add -A && git commit -qm init && \
+             git worktree add -q ../dst HEAD --detach && \
+             printf 'b\\n' >> mod.txt && rm del.txt && printf '\\3' >> bin.dat && \
+             mkdir -p new/dir && printf 'u\\n' > new/dir/u.txt && printf 'n\\n' > staged.txt && \
+             git add staged.txt && ln -s mod.txt link && printf 'z\\n' > ign",
+        );
+        let before = git_str(&src, &["status", "--porcelain"]).unwrap();
+        let dst = tmp.join("dst");
+        let c = carry_changes(&src, &dst).unwrap();
+        // mod.txt, del.txt, bin.dat, staged.txt
+        assert_eq!(c.tracked, 4);
+        // new/dir/u.txt and link; `ign` is ignored
+        assert_eq!(c.untracked, 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("mod.txt")).unwrap(),
+            "a\nb\n"
+        );
+        assert!(!dst.join("del.txt").exists());
+        assert_eq!(
+            std::fs::read(dst.join("bin.dat")).unwrap(),
+            b"\0\x01\x02\x03"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("staged.txt")).unwrap(),
+            "n\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("new/dir/u.txt")).unwrap(),
+            "u\n"
+        );
+        assert_eq!(
+            std::fs::read_link(dst.join("link")).unwrap(),
+            Path::new("mod.txt")
+        );
+        assert!(!dst.join("ign").exists());
+        assert_eq!(git_str(&src, &["status", "--porcelain"]).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn carry_conflict_reports_and_keeps_worktree() {
+        let tmp = std::env::temp_dir().join(format!("iskra-carry-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        sh(
+            &src,
+            "git init -q && printf 'a\\n' > f && git add f && git commit -qm init && \
+             git worktree add -q ../dst HEAD --detach && printf 'b\\n' >> f && \
+             printf 'other\\n' > ../dst/f",
+        );
+        let err = carry_changes(&src, &tmp.join("dst")).unwrap_err();
+        assert!(err.contains("could not carry"), "{err}");
+        assert!(tmp.join("dst").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn review_prompt_substitution() {
+        let p = review_prompt(
+            DEFAULT_REVIEW_PROMPT,
+            "git diff HEAD",
+            Some("claude-code"),
+            Some("feat/x"),
+        );
+        assert!(p.contains("the `claude-code` agent made in this repository on branch `feat/x`."));
+        assert!(p.contains("`git diff HEAD`"));
+        let q = review_prompt("{source_app}|{branch}|{diff_cmd}", "d", None, None);
+        assert_eq!(q, "the previous agent||d");
+    }
+
+    #[test]
+    fn picks_an_installed_agent_other_than_the_author() {
+        let (cfg, _) = Config::parse_toml(
+            r#"
+[agents.adapters.claude-code]
+bin = "/nonexistent/claude"
+
+[agents.adapters.codex]
+bin = "/nonexistent/codex"
+
+[agents.adapters.zz]
+bin = "/bin/sh"
+review = ["sh", "{prompt}"]
+"#,
+        )
+        .unwrap();
+        let has_review: fn(&AgentAdapter) -> bool = |a| a.review.is_some();
+        let (app, _) = pick_agent(&cfg, None, None, Some("claude"), has_review, "review")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(app, "zz");
+        let (app, _) = pick_agent(&cfg, Some("codex"), Some("zz"), None, has_review, "review")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(
+            app, "codex",
+            "an explicit choice wins and skips the PATH check"
+        );
+        let has_fork: fn(&AgentAdapter) -> bool = |a| a.fork.is_some();
+        assert!(pick_agent(&cfg, Some("zz"), None, None, has_fork, "fork").is_err());
+        assert!(pick_agent(&cfg, None, None, Some("zz"), has_fork, "fork").is_err());
+    }
+
+    #[test]
+    fn review_scope_and_diff_commands() {
+        let tmp = std::env::temp_dir().join(format!("iskra-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let main = tmp.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        sh(
+            &main,
+            "git init -q -b main && git commit -q --allow-empty -m a && \
+             git worktree add -q -b feat ../wt && cd ../wt && git commit -q --allow-empty -m b",
+        );
+        let wt = tmp.join("wt");
+        assert!(!is_linked_worktree(&main));
+        assert!(is_linked_worktree(&wt));
+        let base = git_str(&main, &["rev-parse", "main"]).unwrap();
+        assert_eq!(
+            diff_command(&wt, ReviewScope::Branch, None).unwrap(),
+            format!("git diff {}", &base[..12])
+        );
+        assert!(diff_command(&wt, ReviewScope::Branch, Some("nope")).is_err());
+        assert_eq!(
+            diff_command(&wt, ReviewScope::Worktree, None).unwrap(),
+            "git diff HEAD"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

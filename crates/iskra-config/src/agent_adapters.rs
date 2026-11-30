@@ -1,0 +1,261 @@
+//! Agent adapters (Slice 8A): how to fork, prompt or review with a given coding agent's own CLI.
+//!
+//! iskra never hard-codes agent behavior in the daemon (ADR-0011). The CLI looks up the adapter
+//! for a pane's agent `app` (the OSC 7501 / `iskra set-agent-session` vocabulary) and runs the
+//! resulting argv. Built-in defaults cover Claude Code and Codex; `[agents.adapters.<app>]`
+//! overrides any field or adds a new agent:
+//!
+//! ```toml
+//! [agents.adapters.claude-code]
+//! fork = ["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]
+//! ```
+//!
+//! Placeholders are substituted per argv element, never through a shell: `{id}` (the agent's
+//! session id) and `{prompt}` anywhere inside an element, and an element that is exactly
+//! `{prompt?}` is the prompt when there is one and is dropped otherwise.
+
+use std::collections::BTreeMap;
+
+use crate::toml;
+
+/// One agent's command templates. `None` means the agent can't do that action.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentAdapter {
+    /// Executable checked on `$PATH` when picking a reviewer or handoff target.
+    pub bin: String,
+    /// Start a forked copy of session `{id}` (optionally with a first prompt).
+    pub fork: Option<Vec<String>>,
+    /// Start a fresh session with `{prompt}` as the first message.
+    pub prompt: Option<Vec<String>>,
+    /// Start a fresh, read-only (as far as the agent can enforce it) review session.
+    pub review: Option<Vec<String>>,
+}
+
+/// `[agents.adapters.<app>]` as written: every field optional, merged over the built-in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentAdapterOverride {
+    pub bin: Option<String>,
+    pub fork: Option<Vec<String>>,
+    pub prompt: Option<Vec<String>>,
+    pub review: Option<Vec<String>>,
+}
+
+fn argv(parts: &[&str]) -> Option<Vec<String>> {
+    Some(parts.iter().map(|s| s.to_string()).collect())
+}
+
+/// Canonical app name: the status-hook names (`claude-code`) plus the obvious binary aliases.
+pub fn canonical_app(app: &str) -> &str {
+    match app {
+        "claude" => "claude-code",
+        other => other,
+    }
+}
+
+/// Built-in adapters, in reviewer/handoff preference order.
+pub fn builtin_adapters() -> Vec<(&'static str, AgentAdapter)> {
+    vec![
+        (
+            "claude-code",
+            AgentAdapter {
+                bin: "claude".to_string(),
+                fork: argv(&["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]),
+                prompt: argv(&["claude", "{prompt}"]),
+                review: argv(&["claude", "--permission-mode", "plan", "{prompt}"]),
+            },
+        ),
+        (
+            "codex",
+            AgentAdapter {
+                bin: "codex".to_string(),
+                fork: argv(&["codex", "fork", "{id}", "{prompt?}"]),
+                prompt: argv(&["codex", "{prompt}"]),
+                review: argv(&["codex", "--sandbox", "read-only", "{prompt}"]),
+            },
+        ),
+    ]
+}
+
+/// The adapter for `app` (built-in merged with its override, or an override-only agent).
+pub fn resolve_adapter(
+    app: &str,
+    overrides: &BTreeMap<String, AgentAdapterOverride>,
+) -> Option<AgentAdapter> {
+    let app = canonical_app(app);
+    let base = builtin_adapters()
+        .into_iter()
+        .find(|(name, _)| *name == app)
+        .map(|(_, a)| a);
+    let ov = overrides.get(app);
+    let mut adapter = match (base, ov) {
+        (None, None) => return None,
+        (Some(a), _) => a,
+        (None, Some(_)) => AgentAdapter {
+            bin: app.to_string(),
+            ..AgentAdapter::default()
+        },
+    };
+    if let Some(ov) = ov {
+        if let Some(bin) = &ov.bin {
+            adapter.bin = bin.clone();
+        }
+        if ov.fork.is_some() {
+            adapter.fork = ov.fork.clone();
+        }
+        if ov.prompt.is_some() {
+            adapter.prompt = ov.prompt.clone();
+        }
+        if ov.review.is_some() {
+            adapter.review = ov.review.clone();
+        }
+    }
+    Some(adapter)
+}
+
+/// Every known app name: built-ins in preference order, then override-only agents.
+pub fn known_apps(overrides: &BTreeMap<String, AgentAdapterOverride>) -> Vec<String> {
+    let mut out: Vec<String> = builtin_adapters()
+        .into_iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    for name in overrides.keys() {
+        if !out.iter().any(|n| n == name) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Substitute `{id}`, `{prompt}` and `{prompt?}` in `template` (see module docs).
+pub fn expand_argv(
+    template: &[String],
+    id: Option<&str>,
+    prompt: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(template.len());
+    for part in template {
+        if part == "{prompt?}" {
+            if let Some(p) = prompt {
+                out.push(p.to_string());
+            }
+            continue;
+        }
+        let mut s = part.clone();
+        if s.contains("{id}") {
+            let id = id.ok_or_else(|| format!("`{part}` needs a session id"))?;
+            s = s.replace("{id}", id);
+        }
+        if s.contains("{prompt}") {
+            let p = prompt.ok_or_else(|| format!("`{part}` needs a prompt"))?;
+            s = s.replace("{prompt}", p);
+        }
+        out.push(s);
+    }
+    if out.first().is_none_or(|c| c.is_empty()) {
+        return Err("adapter command is empty".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_argv_value(v: &toml::Value) -> Option<Vec<String>> {
+    let arr = v.as_array()?;
+    let out: Option<Vec<String>> = arr.iter().map(|x| x.as_str().map(str::to_string)).collect();
+    out.filter(|a| !a.is_empty())
+}
+
+pub(crate) fn parse_adapters_table(
+    tbl: &toml::Table,
+    out: &mut BTreeMap<String, AgentAdapterOverride>,
+    warnings: &mut Vec<String>,
+) {
+    for (app, v) in tbl {
+        let Some(fields) = v.as_table() else {
+            warnings.push(format!("`agents.adapters.{app}` must be a table"));
+            continue;
+        };
+        let mut ov = AgentAdapterOverride::default();
+        for (k, fv) in fields {
+            let key = format!("agents.adapters.{app}.{k}");
+            match k.as_str() {
+                "bin" => match fv.as_str() {
+                    Some(s) if !s.trim().is_empty() => ov.bin = Some(s.to_string()),
+                    _ => warnings.push(format!("`{key}` must be a non-empty string")),
+                },
+                "fork" | "prompt" | "review" => match parse_argv_value(fv) {
+                    Some(a) => match k.as_str() {
+                        "fork" => ov.fork = Some(a),
+                        "prompt" => ov.prompt = Some(a),
+                        _ => ov.review = Some(a),
+                    },
+                    None => warnings.push(format!("`{key}` must be a non-empty array of strings")),
+                },
+                _ => warnings.push(format!("unknown key `{key}`")),
+            }
+        }
+        out.insert(canonical_app(app).to_string(), ov);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn expands_placeholders_per_element() {
+        let t = s(&["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]);
+        assert_eq!(
+            expand_argv(&t, Some("ab-1.c"), None).unwrap(),
+            s(&["claude", "--resume", "ab-1.c", "--fork-session"])
+        );
+        assert_eq!(
+            expand_argv(&t, Some("x"), Some("hi $(rm -rf ~) 'q'")).unwrap(),
+            s(&[
+                "claude",
+                "--resume",
+                "x",
+                "--fork-session",
+                "hi $(rm -rf ~) 'q'"
+            ])
+        );
+        assert!(expand_argv(&t, None, None).is_err());
+        let p = s(&["agy", "-i", "task: {prompt}"]);
+        assert_eq!(
+            expand_argv(&p, None, Some("go")).unwrap(),
+            s(&["agy", "-i", "task: go"])
+        );
+        assert!(expand_argv(&p, None, None).is_err());
+        assert!(expand_argv(&s(&["{prompt?}"]), None, None).is_err());
+    }
+
+    #[test]
+    fn overrides_merge_over_builtins_and_add_agents() {
+        let cfg = crate::Config::parse_toml(
+            r#"
+[agents.adapters.claude]
+review = ["claude", "{prompt}"]
+
+[agents.adapters.pi]
+fork = ["pi", "--fork", "{id}"]
+prompt = ["pi", "{prompt}"]
+bogus = 1
+"#,
+        )
+        .unwrap();
+        let (cfg, warnings) = cfg;
+        assert_eq!(warnings, vec!["unknown key `agents.adapters.pi.bogus`"]);
+        let ov = &cfg.agents.adapters;
+        let claude = resolve_adapter("claude-code", ov).unwrap();
+        assert_eq!(claude.review, Some(s(&["claude", "{prompt}"])));
+        assert_eq!(claude.bin, "claude");
+        assert!(claude.fork.is_some());
+        let pi = resolve_adapter("pi", ov).unwrap();
+        assert_eq!(pi.bin, "pi");
+        assert_eq!(pi.review, None);
+        assert!(resolve_adapter("nope", ov).is_none());
+        assert_eq!(known_apps(ov), s(&["claude-code", "codex", "pi"]));
+    }
+}

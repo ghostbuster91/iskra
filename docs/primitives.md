@@ -59,4 +59,5 @@ With single-parse VT, multi-pane GPU chrome, `OSC 7501`, and the general event s
 1. **General Event Stream (`iskra events --json`)** — *Implemented* ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md), see [docs/workflows.md](workflows.md)).
 2. **Command Palette & Scriptable Native UI Primitives (`iskra input` / `iskra pick`)** — *Implemented* (`PROTOCOL_VERSION = 13`, see [docs/workflows.md](workflows.md)).
 3. **Kitty Graphics Protocol Rendering** — *Implemented* (`PROTOCOL_VERSION = 15`, [ADR-0006](adr/0006-kitty-graphics-forwarding.md)); Unicode-placeholder (virtual) placements remain a follow-up.
-4. **Remote Transport over SSH** — Attach `iskra-gui` and `iskra` CLI to a remote `iskra-server` over an SSH transport using the existing `iskra-proto` wire protocol.
+4. **Agent Session Identity** — *Implemented* (`PROTOCOL_VERSION = 21`, [ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md)): an opaque per-pane `WireAgentSession` reported by agent hooks, plus CLI agent adapters, on which `iskra fork` / `review` / `handoff` are built.
+5. **Remote Transport over SSH** — Attach `iskra-gui` and `iskra` CLI to a remote `iskra-server` over an SSH transport using the existing `iskra-proto` wire protocol.

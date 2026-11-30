@@ -1,0 +1,61 @@
+{
+  "name": "iskra",
+  "description": "iskra terminal integration: live agent status in the sidebar, session tracking for fork/review/handoff, and /iskra:merge for forked worktrees",
+  "version": "0.1.0",
+  "author": {
+    "name": "iskra"
+  },
+  "license": "MIT",
+  "keywords": ["terminal", "iskra", "status", "worktree", "agent"],
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/agent-session.sh" }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/agent-session.sh" }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh working" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh working" }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt",
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh waiting \"needs approval\" permission" }
+        ]
+      },
+      {
+        "matcher": "elicitation_dialog",
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh waiting \"needs input\" question" }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh done" }
+        ]
+      }
+    ]
+  }
+}

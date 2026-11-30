@@ -12,6 +12,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0004](0004-mux-domain-and-layout-model.md) | Multiplexer Domain Model, Split Tree, Focus Routing, and Floating Layer | Accepted |
 | [0005](0005-event-stream-and-foundational-primitives.md) | General Event Stream & Foundational Primitives Boundary | Accepted |
 | [0006](0006-kitty-graphics-forwarding.md) | Kitty Graphics Forwarding & GPU Compositing | Accepted |
+| [0011](0011-agent-session-identity-and-cli-adapters.md) | Agent Session Identity Is Opaque Pane Metadata; Agent Behavior Lives in CLI Adapters | Accepted |
 
 ## Adding an ADR
 

@@ -1,5 +1,6 @@
 //! Shared static configuration loader, validation, themes, and keybinding specs for `iskra`.
 
+pub mod agent_adapters;
 pub mod agents;
 pub mod theme;
 pub mod theme_file;
@@ -346,6 +347,16 @@ pub enum ConfigAction {
     NextAttention,
     /// Send the focused pane's last OSC 133 command output to an agent (Slice 7A.1).
     SendLastOutputToAgent,
+    /// Fork the focused pane's agent conversation into a split (Slice 8F).
+    ForkAgent,
+    /// Fork it into a new git worktree tab, asking for the branch name.
+    ForkAgentWorktree,
+    /// Open another agent beside it for a read-only review of its changes.
+    ReviewAgentCross,
+    /// Hand its task to another agent (picker for the target).
+    HandoffAgent,
+    /// Ask the focused worktree's agent to commit, rebase and merge it (`/iskra:merge`).
+    FinishWorktree,
     SessionSwitcher,
     CommandPalette,
     CloseTab,
@@ -735,6 +746,11 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
         "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
         "send_last_output" | "send_last_output_to_agent" => Ok(ConfigAction::SendLastOutputToAgent),
+        "fork_agent" => Ok(ConfigAction::ForkAgent),
+        "fork_agent_worktree" => Ok(ConfigAction::ForkAgentWorktree),
+        "review_agent_cross" | "cross_review" => Ok(ConfigAction::ReviewAgentCross),
+        "handoff_agent" | "handoff" => Ok(ConfigAction::HandoffAgent),
+        "finish_worktree" | "merge_worktree" => Ok(ConfigAction::FinishWorktree),
         "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
         "command_palette" | "palette" | "commands" => Ok(ConfigAction::CommandPalette),
         "close_tab" => Ok(ConfigAction::CloseTab),

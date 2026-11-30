@@ -1,0 +1,800 @@
+//! Handoff briefs (Slice 8E): a compact markdown summary of where an agent's task stands, built
+//! from its transcript (Claude Code JSONL), git state and, as a fallback, its screen.
+//!
+//! The brief builder below the `iskra handoff` command is pure (transcript → turns → markdown);
+//! the command itself does the IO: reading the transcript, running git, capturing the pane and
+//! delivering the brief.
+
+use std::path::{Path, PathBuf};
+
+use iskra_config::Config;
+use iskra_config::agent_adapters::{canonical_app, expand_argv, known_apps, resolve_adapter};
+use iskra_config::agents::{resolve_context_dir, write_context_file};
+use iskra_proto::{ClientMsg, PaneId, ServerMsg, WirePickOption, WireUiPromptKind};
+
+use crate::agent::{
+    CliError, Placement, SourcePane, ask_text, ask_ui, branch_worktree, find_pane, get_overview,
+    git_str, load_config, no_session, on_path, open_placed, opt_pane_json, pick_agent,
+    resolve_source_pane, take_value,
+};
+use crate::json_parse::{self, Value};
+use crate::{AgentLaunch, json, resolve_target_panes, rpc, wt};
+
+/// One user turn: the prompt, the tools the agent ran, and what it said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Turn {
+    pub prompt: String,
+    pub tools: Vec<String>,
+    pub texts: Vec<String>,
+}
+
+const MAX_TOOLS_PER_TURN: usize = 12;
+const MAX_TEXTS_PER_TURN: usize = 3;
+const MAX_PROMPT_CHARS: usize = 600;
+const MAX_TEXT_CHARS: usize = 1500;
+
+/// Wrappers Claude Code writes as `user` entries that are not the user's own words.
+fn is_synthetic_prompt(text: &str) -> bool {
+    let t = text.trim_start();
+    [
+        "<command-name>",
+        "<local-command-",
+        "<command-message>",
+        "<task-notification>",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
+}
+
+/// The user's own prompt text in a `user` entry, or `None` for tool results / meta entries.
+fn user_prompt(entry: &Value) -> Option<String> {
+    if entry.get("isMeta").is_some_and(|v| *v == Value::Bool(true)) {
+        return None;
+    }
+    let content = entry.get("message")?.get("content")?;
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => {
+            if blocks
+                .iter()
+                .any(|b| b.str_field("type") == Some("tool_result"))
+            {
+                return None;
+            }
+            let parts: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.str_field("type") == Some("text"))
+                .filter_map(|b| b.str_field("text"))
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            parts.join("\n")
+        }
+        _ => return None,
+    };
+    (!text.trim().is_empty() && !is_synthetic_prompt(&text)).then_some(text)
+}
+
+/// Parse a Claude Code transcript into turns. Unparseable lines (e.g. a half-written last line)
+/// and sub-agent (`isSidechain`) entries are skipped. Assistant output before the first real
+/// prompt is dropped.
+pub fn claude_turns(jsonl: &str) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    for line in jsonl.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = json_parse::parse(line) else {
+            continue;
+        };
+        if entry
+            .get("isSidechain")
+            .is_some_and(|v| *v == Value::Bool(true))
+        {
+            continue;
+        }
+        match entry.str_field("type") {
+            Some("user") => {
+                if let Some(prompt) = user_prompt(&entry) {
+                    turns.push(Turn {
+                        prompt,
+                        ..Turn::default()
+                    });
+                }
+            }
+            Some("assistant") => {
+                let Some(turn) = turns.last_mut() else {
+                    continue;
+                };
+                let blocks = entry
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                    .unwrap_or_default();
+                for b in blocks {
+                    match b.str_field("type") {
+                        Some("tool_use") => {
+                            if let Some(name) = b.str_field("name")
+                                && turn.tools.last().map(String::as_str) != Some(name)
+                            {
+                                turn.tools.push(name.to_string());
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(t) = b.str_field("text").map(str::trim)
+                                && !t.is_empty()
+                            {
+                                turn.texts.push(t.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+fn clip(s: &str, max_chars: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max_chars) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// Everything a brief is built from.
+pub struct BriefInput<'a> {
+    pub source_pane: u64,
+    pub source_app: &'a str,
+    pub cwd: Option<&'a str>,
+    pub task: Option<&'a str>,
+    pub git: Option<&'a str>,
+    pub turns: &'a [Turn],
+    pub max_turns: usize,
+    /// Used only when there are no turns.
+    pub screen_tail: Option<&'a str>,
+    pub max_bytes: usize,
+}
+
+pub fn build_brief(input: &BriefInput) -> String {
+    let mut b = String::from("# Agent handoff\n\n");
+    b.push_str(&format!(
+        "- **From**: `{}` in pane %{}\n",
+        input.source_app, input.source_pane
+    ));
+    if let Some(cwd) = input.cwd {
+        b.push_str(&format!("- **Working directory**: `{cwd}`\n"));
+    }
+    if let Some(task) = input.task.map(str::trim).filter(|t| !t.is_empty()) {
+        b.push_str("\n## Your task\n\n");
+        b.push_str(task);
+        b.push('\n');
+    }
+    if let Some(git) = input.git.filter(|g| !g.trim().is_empty()) {
+        b.push_str("\n## Repository state\n\n");
+        b.push_str(git.trim_end());
+        b.push('\n');
+    }
+    if !input.turns.is_empty() {
+        b.push_str("\n## Recent turns of the previous agent\n");
+        let start = input.turns.len().saturating_sub(input.max_turns);
+        for (n, t) in input.turns.iter().enumerate().skip(start) {
+            b.push_str(&format!("\n### Turn {}\n\n", n + 1));
+            b.push_str(&format!(
+                "**Prompt**: {}\n",
+                clip(&t.prompt, MAX_PROMPT_CHARS)
+            ));
+            if !t.tools.is_empty() {
+                let mut tools: Vec<&str> = t
+                    .tools
+                    .iter()
+                    .take(MAX_TOOLS_PER_TURN)
+                    .map(String::as_str)
+                    .collect();
+                let more = t.tools.len().saturating_sub(MAX_TOOLS_PER_TURN);
+                let more_s = format!("(+{more} more)");
+                if more > 0 {
+                    tools.push(&more_s);
+                }
+                b.push_str(&format!("\n**Actions**: {}\n", tools.join(" → ")));
+            }
+            let texts = &t.texts[t.texts.len().saturating_sub(MAX_TEXTS_PER_TURN)..];
+            if !texts.is_empty() {
+                b.push_str("\n**Outcome**:\n\n");
+                for tx in texts {
+                    b.push_str(&clip(tx, MAX_TEXT_CHARS));
+                    b.push_str("\n\n");
+                }
+            }
+        }
+    } else if let Some(tail) = input.screen_tail.map(str::trim).filter(|t| !t.is_empty()) {
+        b.push_str("\n## Last screen of the previous agent\n\n```text\n");
+        b.push_str(tail);
+        b.push_str("\n```\n");
+    }
+    truncate_brief(b, input.max_bytes)
+}
+
+const TRUNCATED_NOTE: &str = "\n\n…[brief truncated]\n";
+
+fn truncate_brief(mut b: String, max_bytes: usize) -> String {
+    if b.len() <= max_bytes {
+        return b;
+    }
+    let mut cut = max_bytes.saturating_sub(TRUNCATED_NOTE.len());
+    while cut > 0 && !b.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    b.truncate(cut);
+    b.push_str(TRUNCATED_NOTE);
+    b
+}
+
+/// The message delivered to the receiving agent.
+pub fn delivery_text(
+    source_app: &str,
+    source_pane: u64,
+    cwd: Option<&str>,
+    brief_path: &str,
+    task: Option<&str>,
+) -> String {
+    let at = cwd.map(|c| format!(", {c}")).unwrap_or_default();
+    let then = match task.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("then: {t}"),
+        None => "then continue the work from where it stands.".to_string(),
+    };
+    format!(
+        "Handoff from {source_app} (pane %{source_pane}{at}): read the brief at @{brief_path} first, {then}"
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// iskra handoff (8E)
+// ---------------------------------------------------------------------------------------------
+
+pub fn handoff_usage() -> &'static str {
+    "usage: iskra handoff [<pane>] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH] [--to-agent APP] | --ask]\n       \
+     [-p TASK] [--turns N] [--no-git] [--no-carry] [--right|--down|--tab|--popup] [-b] [--json]"
+}
+
+/// Git summary for the brief: branch, diffstat and up to 12 changed files.
+fn git_summary(cwd: &Path) -> Option<String> {
+    git_str(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    let mut out = String::new();
+    if let Ok(b) = git_str(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        out.push_str(&format!("- **Branch**: `{b}`\n"));
+    }
+    if let Ok(h) = git_str(cwd, &["log", "-1", "--format=%h %s"]) {
+        out.push_str(&format!("- **HEAD**: {h}\n"));
+    }
+    if let Ok(stat) = git_str(cwd, &["diff", "HEAD", "--shortstat"])
+        && !stat.is_empty()
+    {
+        out.push_str(&format!("- **Uncommitted**: {stat}\n"));
+    }
+    let changed: Vec<String> = git_str(cwd, &["status", "--porcelain"])
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.get(3..).unwrap_or(l).to_string())
+        .collect();
+    if !changed.is_empty() {
+        let shown: Vec<String> = changed.iter().take(12).map(|f| format!("`{f}`")).collect();
+        let more = changed.len().saturating_sub(12);
+        out.push_str(&format!(
+            "- **Changed files**: {}{}\n",
+            shown.join(", "),
+            if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    Some(out)
+}
+
+fn capture_tail(socket: &Path, pane: PaneId, lines: usize) -> Option<String> {
+    match rpc(
+        socket,
+        ClientMsg::CapturePane {
+            pane,
+            lines: Some(lines),
+        },
+    ) {
+        Ok(ServerMsg::CapturedText { text, .. }) => Some(text),
+        _ => None,
+    }
+}
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+enum HandoffTarget {
+    Agent(String),
+    Worktree(String),
+    Pane(PaneId),
+}
+
+/// GUI picker: a new pane / new worktree for each other installed agent, or an existing agent pane.
+fn ask_handoff_target(
+    socket: &Path,
+    cfg: &Config,
+    src: &SourcePane,
+) -> Result<HandoffTarget, CliError> {
+    let source = src.app.as_deref().map(canonical_app);
+    let mut options = Vec::new();
+    for app in known_apps(&cfg.agents.adapters) {
+        let Some(adapter) = resolve_adapter(&app, &cfg.agents.adapters) else {
+            continue;
+        };
+        if adapter.prompt.is_none() || !on_path(&adapter.bin) {
+            continue;
+        }
+        let other = if Some(app.as_str()) == source {
+            " (same agent, fresh session)"
+        } else {
+            ""
+        };
+        options.push(WirePickOption {
+            value: format!("agent:{app}"),
+            label: format!("New {app} pane{other}"),
+            detail: Some("split next to this pane".to_string()),
+        });
+        options.push(WirePickOption {
+            value: format!("wt:{app}"),
+            label: format!("New {app} in a new worktree{other}"),
+            detail: Some("branch from HEAD, uncommitted changes carried".to_string()),
+        });
+    }
+    let overview = get_overview(socket)?;
+    for s in &overview {
+        for t in &s.tabs {
+            for p in &t.panes {
+                let app = p
+                    .agent_session
+                    .as_ref()
+                    .map(|a| a.app.clone())
+                    .or_else(|| p.agent.as_ref().and_then(|a| a.app.clone()));
+                if p.id == src.pane || app.is_none() {
+                    continue;
+                }
+                options.push(WirePickOption {
+                    value: format!("pane:{}", p.id.0),
+                    label: format!(
+                        "%{} {} in {}:{}",
+                        p.id.0,
+                        app.unwrap_or_default(),
+                        s.name,
+                        t.name
+                    ),
+                    detail: p.cwd.clone(),
+                });
+            }
+        }
+    }
+    if options.is_empty() {
+        return Err(no_session("no agent to hand off to".to_string()));
+    }
+    let values = ask_ui(
+        socket,
+        &src.session_name,
+        WireUiPromptKind::Pick {
+            title: format!("Hand off %{} to…", src.pane.0),
+            placeholder: Some("agent or pane".to_string()),
+            initial_query: String::new(),
+            options,
+            allow_custom: false,
+            multi: false,
+        },
+    )?;
+    let choice = values.into_iter().next().unwrap_or_default();
+    match choice.split_once(':') {
+        Some(("agent", app)) => Ok(HandoffTarget::Agent(app.to_string())),
+        Some(("wt", app)) => Ok(HandoffTarget::Worktree(app.to_string())),
+        Some(("pane", id)) => id
+            .parse()
+            .map(|n| HandoffTarget::Pane(PaneId(n)))
+            .map_err(|_| format!("bad choice `{choice}`").into()),
+        _ => Err(format!("bad choice `{choice}`").into()),
+    }
+}
+
+pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut target: Option<String> = None;
+    let mut to_agent: Option<String> = None;
+    let mut to_pane: Option<String> = None;
+    let mut wt_mode = false;
+    let mut branch: Option<String> = None;
+    let mut task: Option<String> = None;
+    let mut turns: Option<usize> = None;
+    let mut no_git = false;
+    let mut carry = true;
+    let mut submit = false;
+    let mut ask = false;
+    let mut placement = Placement::Right;
+    let mut background = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            flag if Placement::parse(flag).is_some() => {
+                placement = Placement::parse(flag).unwrap_or(Placement::Right);
+            }
+            "--to-agent" | "--agent" | "-a" => to_agent = Some(take_value(args, &mut i)?),
+            "--to-pane" => to_pane = Some(take_value(args, &mut i)?),
+            "--wt" | "--worktree" => {
+                wt_mode = true;
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    branch = Some(next.clone());
+                    i += 1;
+                }
+            }
+            "-p" | "--prompt" | "--task" => task = Some(take_value(args, &mut i)?),
+            "--turns" => {
+                let raw = take_value(args, &mut i)?;
+                turns = Some(
+                    raw.parse()
+                        .ok()
+                        .filter(|n| (1..=50).contains(n))
+                        .ok_or_else(|| format!("invalid --turns `{raw}` (1..=50)"))?,
+                );
+            }
+            "--no-git" => no_git = true,
+            "--no-carry" => carry = false,
+            "--submit" => submit = true,
+            "--ask" => ask = true,
+            "-b" | "--background" => background = true,
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
+            other => return Err(format!("unknown argument `{other}`\n{}", handoff_usage()).into()),
+        }
+        i += 1;
+    }
+    if to_pane.is_some() && (to_agent.is_some() || wt_mode) {
+        return Err("--to-pane can't be combined with --to-agent or --wt"
+            .to_string()
+            .into());
+    }
+    if submit && to_pane.is_none() {
+        return Err("--submit only applies with --to-pane".to_string().into());
+    }
+
+    let src = resolve_source_pane(socket, target.as_deref())?;
+    let cfg = load_config()?;
+    if ask && to_pane.is_none() && to_agent.is_none() && !wt_mode {
+        match ask_handoff_target(socket, &cfg, &src)? {
+            HandoffTarget::Agent(app) => to_agent = Some(app),
+            HandoffTarget::Worktree(app) => {
+                to_agent = Some(app);
+                wt_mode = true;
+            }
+            HandoffTarget::Pane(p) => {
+                to_pane = Some(p.0.to_string());
+                submit = true;
+            }
+        }
+        if task.is_none() {
+            let t = ask_text(
+                socket,
+                &src.session_name,
+                "Task for the receiving agent (optional)",
+                Some("continue the work from where it stands"),
+                "",
+            )?;
+            task = Some(t).filter(|t| !t.trim().is_empty());
+        }
+    }
+    let src_app = src.app.clone().unwrap_or_else(|| "agent".to_string());
+    let src_cwd = src.cwd().map(str::to_string);
+
+    // Brief inputs (all reads; nothing is created yet).
+    let transcript_turns = src
+        .session
+        .as_ref()
+        .filter(|s| canonical_app(&s.app) == "claude-code")
+        .and_then(|s| s.transcript.as_deref())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| claude_turns(&t))
+        .unwrap_or_default();
+    let screen_tail = if transcript_turns.is_empty() {
+        capture_tail(socket, src.pane, 60)
+    } else {
+        None
+    };
+    let git = if no_git {
+        None
+    } else {
+        src_cwd.as_deref().and_then(|c| git_summary(Path::new(c)))
+    };
+    let brief = build_brief(&BriefInput {
+        source_pane: src.pane.0,
+        source_app: &src_app,
+        cwd: src_cwd.as_deref(),
+        task: task.as_deref(),
+        git: git.as_deref(),
+        turns: &transcript_turns,
+        max_turns: turns.unwrap_or(cfg.agents.handoff_turns),
+        screen_tail: screen_tail.as_deref(),
+        max_bytes: cfg.agents.handoff_max_bytes,
+    });
+    let write_brief = |receiver_cwd: Option<&str>| -> Result<(PathBuf, String), CliError> {
+        let dir = resolve_context_dir(&cfg.agents, receiver_cwd, &process_env)?;
+        let path = write_context_file(&dir, src.pane.0, &brief)?;
+        let text = delivery_text(
+            &src_app,
+            src.pane.0,
+            src_cwd.as_deref(),
+            &path.to_string_lossy(),
+            task.as_deref(),
+        );
+        Ok((path, text))
+    };
+
+    // Into an existing pane: a bracketed paste, never into a waiting agent.
+    if let Some(dst) = to_pane {
+        let overview = get_overview(socket)?;
+        let dst = resolve_target_panes(&overview, &dst)
+            .map_err(|(code, message)| CliError { code, message })?[0];
+        if dst == src.pane {
+            return Err("the target pane is the source pane".to_string().into());
+        }
+        let dst_cwd = find_pane(&overview, dst).and_then(|(_, p)| p.cwd.clone());
+        let (path, text) = write_brief(dst_cwd.as_deref())?;
+        let send = |text: String, bracketed: bool| -> Result<(), CliError> {
+            match rpc(
+                socket,
+                ClientMsg::SendText {
+                    pane: dst,
+                    text,
+                    refuse_if_waiting: true,
+                    bracketed,
+                },
+            )? {
+                ServerMsg::Ok => Ok(()),
+                ServerMsg::SendRefused { .. } => Err(no_session(format!(
+                    "pane %{} is waiting for input; not delivering (brief kept at {})",
+                    dst.0,
+                    path.display()
+                ))),
+                ServerMsg::Error { message } => Err(message.into()),
+                other => Err(format!("unexpected reply: {other:?}").into()),
+            }
+        };
+        send(text, true)?;
+        if submit {
+            send("\r".to_string(), false)?;
+        }
+        if as_json {
+            println!(
+                "{{\"source_pane\":{},\"pane\":{},\"brief\":{},\"submitted\":{submit}}}",
+                src.pane.0,
+                dst.0,
+                json::escape_str(&path.to_string_lossy())
+            );
+        } else {
+            println!(
+                "handed off %{} to pane %{} (brief {}){}",
+                src.pane.0,
+                dst.0,
+                path.display(),
+                if submit {
+                    ""
+                } else {
+                    "; press Enter there to send"
+                }
+            );
+        }
+        return Ok(());
+    }
+
+    let (app, adapter) = pick_agent(
+        &cfg,
+        to_agent.as_deref(),
+        None,
+        src.app.as_deref(),
+        |a| a.prompt.is_some(),
+        "prompt",
+    )?;
+    let template = adapter.prompt.clone().unwrap_or_default();
+
+    if wt_mode {
+        let b = branch_worktree(src.pane, src_cwd.as_deref(), branch.as_deref(), carry)?;
+        let wt_cwd = b.created.path.to_string_lossy().into_owned();
+        let (path, text) = write_brief(Some(&wt_cwd))?;
+        let text = format!(
+            "{text}\n\nYou work in the git worktree `{wt_cwd}` (branch `{}`, base {}); the original \
+             checkout belongs to another agent, so edit files only under `{wt_cwd}`.",
+            b.branch,
+            &b.base[..b.base.len().min(12)]
+        );
+        let argv = expand_argv(&template, None, Some(&text))?;
+        let (tab, pane) = wt::open_worktree_tab(
+            socket,
+            &b.created,
+            None,
+            Some(&src.session_name),
+            &AgentLaunch::Argv(&argv),
+            !background,
+        )?;
+        if as_json {
+            println!(
+                "{{\"source_pane\":{},\"agent\":{},\"handle\":{},\"branch\":{},\"path\":{},\"tab\":{},\"pane\":{},\"brief\":{}}}",
+                src.pane.0,
+                json::escape_str(&app),
+                json::escape_str(&b.created.handle),
+                json::escape_str(&b.branch),
+                json::escape_str(&wt_cwd),
+                tab.0,
+                pane.0,
+                json::escape_str(&path.to_string_lossy())
+            );
+        } else {
+            println!(
+                "handed off %{} to {app} in worktree `{}` ({}) tab={} pane={}{}",
+                src.pane.0,
+                b.created.handle,
+                b.branch,
+                tab.0,
+                pane.0,
+                b.carried.describe()
+            );
+        }
+        return Ok(());
+    }
+
+    let (path, text) = write_brief(src_cwd.as_deref())?;
+    let argv = expand_argv(&template, None, Some(&text))?;
+    let pane = open_placed(
+        socket,
+        &src.session_name,
+        src.pane,
+        placement,
+        src_cwd.clone(),
+        argv,
+        !background,
+    )?;
+    let pane_s = opt_pane_json(pane);
+    if as_json {
+        println!(
+            "{{\"source_pane\":{},\"agent\":{},\"pane\":{pane_s},\"brief\":{}}}",
+            src.pane.0,
+            json::escape_str(&app),
+            json::escape_str(&path.to_string_lossy())
+        );
+    } else {
+        println!(
+            "handed off %{} to {app} pane={pane_s} (brief {})",
+            src.pane.0,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = concat!(
+        r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>x"}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":"fix the failing test"}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash"},{"type":"tool_use","name":"Edit"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","name":"Secret"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixed: off-by-one in parser."}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"now add a test"},{"type":"image"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Adding"},{"type":"tool_use","name":"Write"},{"type":"text","text":"Done."}]}}"#,
+        "\n",
+        r#"{"type":"ai-title","title":"x"}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assis"#,
+    );
+
+    #[test]
+    fn extracts_real_turns_from_claude_transcript() {
+        let turns = claude_turns(FIXTURE);
+        assert_eq!(
+            turns,
+            vec![
+                Turn {
+                    prompt: "fix the failing test".into(),
+                    tools: vec!["Bash".into(), "Edit".into()],
+                    texts: vec!["Fixed: off-by-one in parser.".into()],
+                },
+                Turn {
+                    prompt: "now add a test".into(),
+                    tools: vec!["Write".into()],
+                    texts: vec!["Adding".into(), "Done.".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn brief_contains_sections_and_respects_turn_limit() {
+        let turns = claude_turns(FIXTURE);
+        let b = build_brief(&BriefInput {
+            source_pane: 12,
+            source_app: "claude-code",
+            cwd: Some("/w/x"),
+            task: Some("finish the migration"),
+            git: Some("- **Branch**: `main`\n"),
+            turns: &turns,
+            max_turns: 1,
+            screen_tail: Some("ignored"),
+            max_bytes: 8192,
+        });
+        assert!(b.contains("`claude-code` in pane %12"));
+        assert!(b.contains("## Your task\n\nfinish the migration"));
+        assert!(b.contains("## Repository state\n\n- **Branch**: `main`"));
+        assert!(!b.contains("fix the failing test"), "only the last turn");
+        assert!(b.contains("### Turn 2"));
+        assert!(b.contains("**Actions**: Write"));
+        assert!(b.contains("Adding\n\nDone."));
+        assert!(!b.contains("ignored"));
+    }
+
+    #[test]
+    fn brief_falls_back_to_screen_and_truncates() {
+        let b = build_brief(&BriefInput {
+            source_pane: 1,
+            source_app: "codex",
+            cwd: None,
+            task: None,
+            git: None,
+            turns: &[],
+            max_turns: 6,
+            screen_tail: Some("$ cargo test\nok"),
+            max_bytes: 8192,
+        });
+        assert!(b.contains("```text\n$ cargo test\nok\n```"));
+        let long = "é".repeat(5000);
+        let b = build_brief(&BriefInput {
+            source_pane: 1,
+            source_app: "codex",
+            cwd: None,
+            task: Some(&long),
+            git: None,
+            turns: &[],
+            max_turns: 6,
+            screen_tail: None,
+            max_bytes: 600,
+        });
+        assert!(b.len() <= 600);
+        assert!(b.ends_with("[brief truncated]\n"));
+    }
+
+    #[test]
+    fn delivery_text_names_source_and_brief() {
+        assert_eq!(
+            delivery_text("claude-code", 12, Some("/w"), "/run/b.md", Some("go")),
+            "Handoff from claude-code (pane %12, /w): read the brief at @/run/b.md first, then: go"
+        );
+        assert!(
+            delivery_text("x", 1, None, "/b", None)
+                .ends_with("continue the work from where it stands.")
+        );
+    }
+}

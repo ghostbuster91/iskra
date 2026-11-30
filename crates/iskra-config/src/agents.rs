@@ -10,9 +10,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::agent_adapters::{AgentAdapterOverride, parse_adapters_table};
 use crate::toml;
 
 pub const DEFAULT_SEND_INLINE_MAX_BYTES: usize = 16 * 1024;
+pub const DEFAULT_HANDOFF_TURNS: usize = 6;
+pub const DEFAULT_HANDOFF_MAX_BYTES: usize = 8 * 1024;
 /// Context files older than this are removed the next time one is written to the same dir.
 const CONTEXT_FILE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const CONTEXT_FILE_PREFIX: &str = "iskra-ctx-";
@@ -26,6 +29,17 @@ pub struct AgentsConfig {
     /// resolved against the receiving agent pane's cwd (e.g. `.iskra/context` for an agent that
     /// is sandboxed to its worktree). `None` → `$XDG_RUNTIME_DIR/iskra/context`.
     pub context_dir: Option<String>,
+    /// `[agents.adapters.<app>]` overrides of the built-in agent adapters (Slice 8A).
+    pub adapters: BTreeMap<String, AgentAdapterOverride>,
+    /// Preferred reviewer app for `iskra review` (`None` → first installed agent that differs
+    /// from the author).
+    pub reviewer: Option<String>,
+    /// `iskra review` prompt template; `{diff_cmd}`, `{source_app}`, `{branch}` are substituted.
+    pub review_prompt: Option<String>,
+    /// Recent turns included in an `iskra handoff` brief.
+    pub handoff_turns: usize,
+    /// Size cap of an `iskra handoff` brief.
+    pub handoff_max_bytes: usize,
 }
 
 impl Default for AgentsConfig {
@@ -33,6 +47,11 @@ impl Default for AgentsConfig {
         Self {
             send_inline_max_bytes: DEFAULT_SEND_INLINE_MAX_BYTES,
             context_dir: None,
+            adapters: BTreeMap::new(),
+            reviewer: None,
+            review_prompt: None,
+            handoff_turns: DEFAULT_HANDOFF_TURNS,
+            handoff_max_bytes: DEFAULT_HANDOFF_MAX_BYTES,
         }
     }
 }
@@ -53,6 +72,30 @@ pub(crate) fn parse_agents_section(
             "context_dir" => match v.as_str() {
                 Some(s) if !s.trim().is_empty() => out.context_dir = Some(s.to_string()),
                 _ => warnings.push("`agents.context_dir` must be a non-empty string".to_string()),
+            },
+            "adapters" => match v.as_table() {
+                Some(t) => parse_adapters_table(t, &mut out.adapters, warnings),
+                None => warnings.push("`agents.adapters` must be a table".to_string()),
+            },
+            "reviewer" | "review_prompt" => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    let slot = if k == "reviewer" {
+                        &mut out.reviewer
+                    } else {
+                        &mut out.review_prompt
+                    };
+                    *slot = Some(s.to_string());
+                }
+                _ => warnings.push(format!("`agents.{k}` must be a non-empty string")),
+            },
+            "handoff_turns" => match v.as_i64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n @ 1..=50) => out.handoff_turns = n,
+                _ => warnings.push("`agents.handoff_turns` must be an integer 1..=50".to_string()),
+            },
+            "handoff_max_bytes" => match v.as_i64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n @ 512..=262_144) => out.handoff_max_bytes = n,
+                _ => warnings
+                    .push("`agents.handoff_max_bytes` must be an integer 512..=262144".to_string()),
             },
             other => warnings.push(format!("unknown key `agents.{other}`")),
         }

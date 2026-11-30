@@ -1,0 +1,16 @@
+{
+  "name": "iskra",
+  "owner": {
+    "name": "iskra"
+  },
+  "metadata": {
+    "description": "Claude Code plugin for the iskra terminal"
+  },
+  "plugins": [
+    {
+      "name": "iskra",
+      "source": "./contrib/claude-plugin",
+      "description": "Agent status, session tracking and /iskra:merge for the iskra terminal"
+    }
+  ]
+}

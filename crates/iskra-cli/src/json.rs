@@ -2,7 +2,8 @@
 
 use iskra_proto::{
     AttentionItem, LayoutSnapshot, PaneOverview, PanePlacement, SessionInfo, SessionOverview,
-    TabInfo, TabOverview, WireAgentStatus, WireEvent, WireEventKind, WireUiPromptResult,
+    TabInfo, TabOverview, WireAgentSession, WireAgentStatus, WireEvent, WireEventKind,
+    WireUiPromptResult,
 };
 
 pub fn escape_str(s: &str) -> String {
@@ -30,6 +31,19 @@ pub fn escape_str(s: &str) -> String {
 pub fn opt_str(v: Option<&str>) -> String {
     match v {
         Some(s) => escape_str(s),
+        None => "null".to_string(),
+    }
+}
+
+pub fn agent_session(s: Option<&WireAgentSession>) -> String {
+    match s {
+        Some(s) => format!(
+            "{{\"app\":{},\"id\":{},\"transcript\":{},\"cwd\":{}}}",
+            escape_str(&s.app),
+            escape_str(&s.id),
+            opt_str(s.transcript.as_deref()),
+            opt_str(s.cwd.as_deref()),
+        ),
         None => "null".to_string(),
     }
 }
@@ -150,7 +164,7 @@ pub fn layout(l: &LayoutSnapshot) -> String {
 fn pane_overview(p: &PaneOverview) -> String {
     let statuses: Vec<String> = p.statuses.iter().map(|s| agent_status(Some(s))).collect();
     format!(
-        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{},\"statuses\":[{}]}}",
+        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{},\"statuses\":[{}],\"agent_session\":{}}}",
         p.id.0,
         escape_str(&p.title),
         opt_str(p.cwd.as_deref()),
@@ -159,6 +173,7 @@ fn pane_overview(p: &PaneOverview) -> String {
         p.floating,
         agent_status(p.agent.as_ref()),
         statuses.join(","),
+        agent_session(p.agent_session.as_ref()),
     )
 }
 
@@ -388,6 +403,12 @@ pub fn event(ev: &WireEvent) -> String {
             opt_str(record_id.as_deref()),
             agent_status(status.as_deref()),
             agent_status(effective.as_deref())
+        ),
+        WireEventKind::AgentSessionChanged { tab, pane, session } => format!(
+            ",\"tab\":{},\"pane\":{},\"session\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            agent_session(session.as_deref())
         ),
     };
     format!("{{{base}{extra}}}")

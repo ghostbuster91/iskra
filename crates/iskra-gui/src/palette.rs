@@ -11,6 +11,7 @@ use iskra_proto::{Direction, SplitAxis, TabId, UiPromptId, WirePickOption, WireU
 use iskra_vt::Key;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
 
+use crate::agent_cli::AgentCliKind;
 use crate::keys::LocalAction;
 
 /// Clickable row hitbox inside an open `UiModal` (in physical surface pixels).
@@ -995,6 +996,31 @@ fn build_command_palette_entries(
         "Agent: Send Last Command Output".to_string(),
         Some("copy mode a".to_string()),
         PaletteAction::Local(LocalAction::SendLastOutputToAgent),
+    );
+    push(
+        "Agent: Fork Session".to_string(),
+        l("F"),
+        PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Fork)),
+    );
+    push(
+        "Agent: Fork Session into Worktree…".to_string(),
+        l("W"),
+        PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
+    );
+    push(
+        "Agent: Cross-Review Changes".to_string(),
+        l("V"),
+        PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Review)),
+    );
+    push(
+        "Agent: Hand Off…".to_string(),
+        l("X"),
+        PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Handoff)),
+    );
+    push(
+        "Agent: Merge Worktree (/iskra:merge)".to_string(),
+        l("M"),
+        PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
     );
 
     // Navigation, Copy & Hints

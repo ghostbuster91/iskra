@@ -61,6 +61,25 @@
 
             inherit (libs) buildInputs;
 
+            # `iskra-cli` tests build throwaway git repos and worktrees (fork / review).
+            nativeCheckInputs = [ pkgs.git ];
+
+            # Claude Code plugin (hooks + skills) from the same commit as the binary, with its
+            # hooks pinned to this build's `iskra` (still overridable with $ISKRA_BIN).
+            postInstall = ''
+              # zsh shell integration (OSC 133 prompt marks + OSC 7 cwd).
+              install -Dm644 contrib/shell/iskra.plugin.zsh \
+                "$out/share/zsh/plugins/iskra/iskra.plugin.zsh"
+
+              plugin="$out/share/iskra/claude-plugin"
+              mkdir -p "$(dirname "$plugin")"
+              cp -r contrib/claude-plugin "$plugin"
+              for f in "$plugin"/hooks/*.sh; do
+                substituteInPlace "$f" \
+                  --replace-fail 'ISKRA_BIN="''${ISKRA_BIN:-iskra}"' "ISKRA_BIN=\"\''${ISKRA_BIN:-$out/bin/iskra}\""
+              done
+            '';
+
             postFixup = ''
               if [ -x "$out/bin/iskra-gui" ]; then
                 wrapProgram "$out/bin/iskra-gui" \
@@ -70,6 +89,12 @@
 
             meta.mainProgram = "iskra-gui";
           };
+
+          # The plugin directory on its own, for a Claude Code plugin/marketplace list
+          # (e.g. home-manager): `inputs.iskra.packages.<system>.claude-plugin`.
+          claude-plugin = pkgs.runCommand "iskra-claude-plugin" { } ''
+            cp -r ${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/share/iskra/claude-plugin $out
+          '';
         }
       );
 

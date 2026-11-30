@@ -2,6 +2,7 @@
 //!
 //! Connects to `iskra-server` over `iskra-proto` with zero local PTY ownership and zero dual parsing.
 
+pub mod agent_cli;
 pub mod agent_send;
 pub mod block_elements;
 pub mod box_drawing;

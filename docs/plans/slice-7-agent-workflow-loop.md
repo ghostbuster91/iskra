@@ -593,7 +593,9 @@ while this happens.
    wrapper grant `{socket}` (7F.2)?
 5. Do annotations need an in-band OSC form before remote transport lands?
 6. Key choices (`a` in Copy Mode; `y`/`a`/`n`/`d` on the approval card; `q`/`Q` on sidebar rows;
-   `Ctrl+b d`/`P`/`R`): check for clashes.
+   `Ctrl+b d`/`P`/`R`): check for clashes. **Found (2026-11-30):** `Ctrl+b d` is already Detach and
+   `Ctrl+b P` is already TogglePopup (`iskra-gui/src/keys.rs` `match_leader_action`); `R` is free. Pick
+   new keys for 7C.3 and 7F.4. Slice 8 reserves `F`/`W`/`V`/`X`.
 7. Peek: should auto-peek ever be the default?
 8. Can the `libghostty-vt` formatter emit SGR-preserving VT for `capture --ansi` (7G.2)?
 9. Settled: Claude Code's built-in Bash sandbox can block Unix sockets on Linux; hooks and MCP servers

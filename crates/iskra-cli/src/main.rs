@@ -1,8 +1,11 @@
 //! `iskra` CLI for inspecting and controlling `iskra-server` sessions, tabs, splits, popups,
 //! agent statuses, declarative layouts, and git worktrees (`iskra wt`).
 
+mod agent;
+mod handoff;
 mod harness;
 mod json;
+mod json_parse;
 mod wt;
 
 use std::io::{BufRead, Write};
@@ -94,7 +97,7 @@ fn env_session() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn env_pane() -> Option<PaneId> {
+pub(crate) fn env_pane() -> Option<PaneId> {
     std::env::var("ISKRA_PANE")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -114,7 +117,7 @@ fn parse_direction(s: &str) -> Result<Direction, String> {
 }
 
 /// Resolve a target string (`42`, `%42`, `session:tab`, or `tab_name`) to one or more pane IDs.
-fn resolve_target_panes(
+pub(crate) fn resolve_target_panes(
     overview: &[SessionOverview],
     target: &str,
 ) -> Result<Vec<PaneId>, (i32, String)> {
@@ -259,25 +262,59 @@ fn split_shell_words(cmd: &str) -> Vec<String> {
     args
 }
 
-fn resolve_pane_command(
-    raw_cmd: Option<&str>,
-    agent: &str,
-    prompt: Option<&str>,
-) -> Option<Vec<String>> {
+/// What the layout's `<agent>` pane runs.
+pub(crate) enum AgentLaunch<'a> {
+    /// A fresh agent: `<agent>` expands to this command (shell words); `prompt` is appended.
+    Fresh {
+        agent: &'a str,
+        prompt: Option<&'a str>,
+    },
+    /// A complete agent argv (e.g. an adapter's fork command). Extra words written after
+    /// `<agent>` in the layout go right after the executable: `<agent> --x` + `[claude, --resume,
+    /// ID]` → `claude --x --resume ID`.
+    Argv(&'a [String]),
+}
+
+impl AgentLaunch<'_> {
+    fn executable(&self) -> &str {
+        match self {
+            Self::Fresh { agent, .. } => agent,
+            Self::Argv(argv) => argv.first().map(String::as_str).unwrap_or(""),
+        }
+    }
+}
+
+fn resolve_pane_command(raw_cmd: Option<&str>, launch: &AgentLaunch) -> Option<Vec<String>> {
     let raw = raw_cmd?.trim();
     if raw.is_empty() {
         return None;
     }
     let is_agent = raw == "<agent>" || raw.starts_with("<agent> ");
-    let expanded = raw.replace("<agent>", agent);
-    let mut argv = split_shell_words(&expanded);
-    if argv.is_empty() {
-        return None;
+    match launch {
+        AgentLaunch::Argv(argv) if is_agent && !argv.is_empty() => {
+            let extras = split_shell_words(&raw["<agent>".len()..]);
+            let mut out = Vec::with_capacity(argv.len() + extras.len());
+            out.push(argv[0].clone());
+            out.extend(extras);
+            out.extend(argv[1..].iter().cloned());
+            Some(out)
+        }
+        _ => {
+            let expanded = raw.replace("<agent>", launch.executable());
+            let mut argv = split_shell_words(&expanded);
+            if argv.is_empty() {
+                return None;
+            }
+            if is_agent
+                && let AgentLaunch::Fresh {
+                    prompt: Some(p), ..
+                } = launch
+            {
+                argv.push(p.to_string());
+            }
+            Some(argv)
+        }
     }
-    if is_agent && let Some(p) = prompt {
-        argv.push(p.to_string());
-    }
-    Some(argv)
 }
 
 /// Spawn a multi-pane tab matching `layout` on `iskra-server`, returning `(tab_id, focused_pane)`.
@@ -288,12 +325,11 @@ pub(crate) fn spawn_layout_tab(
     tab_name: &str,
     cwd: &str,
     layout: &LayoutSpec,
-    agent: &str,
-    prompt: Option<&str>,
+    launch: &AgentLaunch,
     focus_tab: bool,
 ) -> Result<(TabId, PaneId), String> {
     let first = layout.panes.first();
-    let first_cmd = resolve_pane_command(first.and_then(|p| p.command.as_deref()), agent, prompt);
+    let first_cmd = resolve_pane_command(first.and_then(|p| p.command.as_deref()), launch);
 
     let (tab_id, first_pane) = match rpc(
         socket,
@@ -320,7 +356,7 @@ pub(crate) fn spawn_layout_tab(
             .and_then(|idx| panes.get(idx).copied())
             .or_else(|| panes.last().copied())
             .unwrap_or(first_pane);
-        let cmd = resolve_pane_command(spec.command.as_deref(), agent, prompt);
+        let cmd = resolve_pane_command(spec.command.as_deref(), launch);
         match rpc(
             socket,
             ClientMsg::SplitPane {
@@ -431,6 +467,11 @@ fn usage() {
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
+           iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear)  Report the agent conversation a pane runs\n  \
+           iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b] [--json]  Fork a pane's agent conversation into a new pane\n  \
+           iskra fork [pane] --wt [BRANCH] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab\n  \
+           iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
+           iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [-b] [--json]  Hand the task to another agent with a brief\n  \
            iskra attention [--json]                 List agents needing you: waiting, then error, then done (longest first)\n  \
            iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
@@ -610,6 +651,10 @@ fn format_event_human(ev: &WireEvent) -> String {
                 format!("pane={}{id_s}", pane.0)
             }
         }
+        WireEventKind::AgentSessionChanged { pane, session, .. } => match session {
+            Some(s) => format!("pane={} app={} id={}", pane.0, s.app, s.id),
+            None => format!("pane={} cleared", pane.0),
+        },
     };
     if detail.is_empty() {
         format!("{}\t{:<20}\t{sess}", ev.seq, ev.kind.event_name())
@@ -2387,12 +2432,34 @@ fn main() {
                 &tname,
                 &cur_dir,
                 &layout,
-                &eff_agent,
-                prompt.as_deref(),
+                &AgentLaunch::Fresh {
+                    agent: &eff_agent,
+                    prompt: prompt.as_deref(),
+                },
                 focus,
             ) {
                 Ok((tab, pane)) => println!("tab={} pane={}", tab.0, pane.0),
                 Err(e) => fail(e),
+            }
+        }
+        Some("set-agent-session") => {
+            if let Err(e) = agent::run_set_agent_session(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
+            }
+        }
+        Some("fork") => {
+            if let Err(e) = agent::run_fork(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
+            }
+        }
+        Some("review") => {
+            if let Err(e) = agent::run_review(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
+            }
+        }
+        Some("handoff") => {
+            if let Err(e) = handoff::run_handoff(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
             }
         }
         Some("wt") | Some("worktree") => {
@@ -2534,6 +2601,45 @@ mod tests {
         assert_eq!(encode_named_key("C-d"), vec![0x04]);
         assert_eq!(encode_named_key("Up"), b"\x1b[A");
         assert_eq!(encode_named_key("hello"), b"hello");
+    }
+
+    #[test]
+    fn resolves_agent_pane_commands() {
+        let fresh = AgentLaunch::Fresh {
+            agent: "claude --model x",
+            prompt: Some("do it"),
+        };
+        assert_eq!(
+            resolve_pane_command(Some("<agent>"), &fresh).unwrap(),
+            vec!["claude", "--model", "x", "do it"]
+        );
+        assert_eq!(
+            resolve_pane_command(Some("nvim ."), &fresh).unwrap(),
+            vec!["nvim", "."]
+        );
+        assert_eq!(resolve_pane_command(Some("  "), &fresh), None);
+        let argv: Vec<String> = ["claude", "--resume", "ID", "--fork-session", "go"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let fork = AgentLaunch::Argv(&argv);
+        assert_eq!(resolve_pane_command(Some("<agent>"), &fork).unwrap(), argv);
+        assert_eq!(
+            resolve_pane_command(Some("<agent> --verbose 'a b'"), &fork).unwrap(),
+            vec![
+                "claude",
+                "--verbose",
+                "a b",
+                "--resume",
+                "ID",
+                "--fork-session",
+                "go"
+            ]
+        );
+        assert_eq!(
+            resolve_pane_command(Some("echo <agent>"), &fork).unwrap(),
+            vec!["echo", "claude"]
+        );
     }
 
     #[test]

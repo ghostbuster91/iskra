@@ -31,7 +31,10 @@ Two zero-polling ways to report status:
    ```
    `iskra-vt` also answers the standard `OSC 7501 ; ? ST` capability probe with `ESC ] 7501 ; ? ESC \` ahead of any trailing `CSI c` (DA1) query.
 
-A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/hooks/agent-status.sh). Example Claude Code hook snippet (`~/.claude/settings.json`):
+**Claude Code: install the plugin** ([§4.6](#46-claude-code-plugin)). It registers these hooks, the
+session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wrapper
+[contrib/hooks/agent-status.sh](../contrib/hooks/agent-status.sh) can be wired by hand in
+`~/.claude/settings.json`:
 
 ```json
 {
@@ -50,6 +53,27 @@ A ready-to-use hook wrapper lives at [contrib/hooks/agent-status.sh](../contrib/
   prompt) and auth notifications. An unfiltered hook would turn a `done` agent into `waiting`.
 - `AGENT_APP` sets `app=`, which picks the **Approve** key (`[notifications.approve_keys]`). The
   `permission` kind is what shows the **Approve** button.
+
+---
+
+## 1.5. Shell Integration (zsh)
+
+[contrib/shell/iskra.plugin.zsh](../contrib/shell/iskra.plugin.zsh) emits OSC 133 prompt marks
+(`A` prompt, `B` input, `C` output, `D;<exit>` finished) and OSC 7 (cwd). They drive prompt jumps,
+"send last command output", `iskra capture --last-output`, `pane.command_finished` exit codes, and
+tab names. Source it from `.zshrc` (before or after the prompt theme), or as a plugin:
+
+```nix
+# home-manager; the file needs no build, so this works on any host
+programs.zsh.plugins = [{
+  name = "iskra";
+  src = "${inputs.iskra}/contrib/shell";   # or "${iskra}/share/zsh/plugins/iskra"
+  file = "iskra.plugin.zsh";
+}];
+```
+
+Its precmd hook runs first, so it reads the real exit status even when a prompt theme (starship,
+…) also hooks precmd. `ISKRA_SHELL_INTEGRATION=0` turns it off.
 
 ---
 
@@ -252,6 +276,98 @@ iskra wt merge feat-auth --rebase
 iskra wt remove feat-auth --force
 iskra wt path feat-auth
 ```
+
+---
+
+## 4.5. Agent Session Interop: fork, review, hand off (Slice 8)
+
+iskra can act on the **conversation** running in an agent pane, not just its screen. It needs to know
+which conversation that is. The Claude Code plugin ([§4.6](#46-claude-code-plugin)) reports it from
+`SessionStart`/`SessionEnd`; by hand, the hook command is `iskra set-agent-session --from-claude-hook`
+on both events.
+
+The hook reads Claude Code's hook JSON from stdin, prints nothing and always exits 0, also outside
+iskra. `iskra status --json` then shows `agent_session: {app, id, transcript, cwd}` on that pane; `/clear`
+replaces it and quitting clears it. Other agents can report themselves with
+`iskra set-agent-session --app A --id ID [--transcript P] [--cwd D]`.
+
+```bash
+# Fork the conversation into a split next to it (or --down / --tab / --popup)
+iskra fork                       # source = $ISKRA_PANE, or pass a pane: iskra fork %12
+
+# Fork it into a NEW git worktree: branch fork/<repo>-N at the source HEAD, uncommitted
+# changes (tracked + untracked) carried over, layout tab opened, the fork told where it now lives
+iskra fork --wt                  # or: --wt my-branch, -p "try approach B", --no-carry
+iskra wt add try-b --fork        # same thing, from the worktree side
+iskra wt list                    # forks show ⑂ <branch>@<sha>
+
+# A different installed agent reviews the changes, read-only (Claude plan mode / Codex read-only)
+iskra review                     # --agent codex, --scope worktree|staged|branch
+
+# Merge a fork back (see "Merging a fork" below)
+iskra wt finish fork-iskra-1     # ask its agent to /iskra:merge: commit, rebase, merge, clean up
+iskra wt merge fork-iskra-1      # or do the mechanical merge yourself
+
+# Hand the task to another agent with a brief (recent turns, git state, or screen tail)
+iskra handoff --to-agent codex -p "finish the migration"
+iskra handoff --to-pane %7 --submit         # bracketed paste; refused while %7 is waiting (exit 3)
+iskra handoff --wt --to-agent codex          # into a new worktree
+```
+
+In the GUI: `Ctrl+b F` fork, `Ctrl+b W` fork into worktree (asks for the branch), `Ctrl+b V` review,
+`Ctrl+b X` hand off (picker), `Ctrl+b M` merge the focused worktree (`wt finish`), also in the command
+palette. They act on the focused pane; errors appear as a toast.
+
+### Merging a fork
+
+As in workmux, the agent does the part that needs judgement and the CLI does the mechanics.
+`iskra wt finish` (or `Ctrl+b M`) types `/iskra:merge` into the worktree's Claude Code pane. The skill
+commits everything with a real message, rebases onto the base branch (resolving conflicts, asking you
+if unsure), and runs `iskra wt merge --rebase`, which:
+
+- merges into the branch the fork came from (`git config branch.<fork>.iskra-base`, written by
+  `iskra fork --wt`), else `[worktree] base_branch`; `--into` overrides;
+- merges in whichever worktree has that branch checked out (the source checkout), not always the main one;
+- refuses before touching anything if the fork has uncommitted changes or no new commits;
+- handles the copies the fork carried: an uncommitted change in the target checkout that is still
+  exactly what was carried (`refs/iskra/carried/<fork>`) or exactly what the fork now has is
+  **stashed** (`iskra: superseded by <fork>`, never discarded). Any other uncommitted change there
+  belongs to whoever works in that checkout, so the merge refuses and lists the files;
+- removes the worktree, branch, carried ref and tab (unless `--keep`), which ends the fork's session.
+
+Agent command lines come from adapters. Override a built-in or add an agent in `config.toml`:
+
+```toml
+[agents]
+reviewer = "codex"               # preferred reviewer
+handoff_turns = 6                # turns in a handoff brief
+handoff_max_bytes = 8192
+# review_prompt = "... {diff_cmd} ... {source_app} ... {branch} ..."
+
+[agents.adapters.claude-code]
+review = ["claude", "--permission-mode", "plan", "--model", "opus", "{prompt}"]
+
+[agents.adapters.pi]
+fork = ["pi", "--fork", "{id}", "{prompt?}"]
+prompt = ["pi", "{prompt}"]
+```
+
+`{id}` is the session id and `{prompt}` the first prompt. An element that is exactly `{prompt?}` is
+dropped when there is no prompt. Placeholders are substituted per argument, never through a shell.
+
+### 4.6. Claude Code plugin
+
+`contrib/claude-plugin/` is a Claude Code plugin with the status hooks (§1), the session hook (§4.5)
+and the `/iskra:merge` skill. Install it in one of these ways:
+
+- **Nix / home-manager:** the flake exposes `packages.<system>.claude-plugin` (also at
+  `$out/share/iskra/claude-plugin` in the main package). Add it where your Claude Code setup lists
+  plugin directories. Its hooks call that build's own `iskra` binary, so plugin and CLI never drift.
+- **Marketplace:** `claude plugin marketplace add <path or git URL of this repo>`, then
+  `claude plugin install iskra@iskra`.
+- **While developing:** `claude --plugin-dir contrib/claude-plugin`.
+
+Remove any hand-written iskra hooks from `~/.claude/settings.json` afterwards, or they run twice.
 
 ---
 

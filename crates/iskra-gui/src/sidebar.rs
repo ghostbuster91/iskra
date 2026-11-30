@@ -634,6 +634,7 @@ mod tests {
                             floating: false,
                             agent: None,
                             statuses: Vec::new(),
+                            agent_session: None,
                         }],
                     },
                     TabOverview {
@@ -665,6 +666,7 @@ mod tests {
                                 "approve edit",
                                 100,
                             )],
+                            agent_session: None,
                         }],
                     },
                 ],
@@ -708,6 +710,7 @@ mod tests {
                             "tests green",
                             200,
                         )],
+                        agent_session: None,
                     }],
                 }],
                 floating: None,
