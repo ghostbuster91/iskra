@@ -182,9 +182,9 @@ mod tests {
 
     #[test]
     fn word_selection_expands_paths_and_identifiers() {
-        let frame = frame_from_lines(&["open /home/kghost/iskra now"], 30);
+        let frame = frame_from_lines(&["open /home/u/iskra now"], 30);
         let sel = Selection::new(PaneId(1), 0, 12, SelectionMode::Word);
-        assert_eq!(sel.extract_text(&frame), "/home/kghost/iskra");
+        assert_eq!(sel.extract_text(&frame), "/home/u/iskra");
     }
 
     #[test]

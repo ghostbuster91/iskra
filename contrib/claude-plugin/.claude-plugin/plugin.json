@@ -5,7 +5,7 @@
   "author": {
     "name": "iskra"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": ["terminal", "iskra", "status", "worktree", "agent"],
   "hooks": {
     "SessionStart": [

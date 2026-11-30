@@ -6042,11 +6042,11 @@ mod tests {
     #[test]
     fn tab_name_from_cwd_extracts_last_segment() {
         assert_eq!(
-            tab_name_from_cwd("/home/kghost/workspace/iskra").as_deref(),
+            tab_name_from_cwd("/home/u/workspace/iskra").as_deref(),
             Some("iskra")
         );
         assert_eq!(
-            tab_name_from_cwd("/home/kghost/workspace/iskra/").as_deref(),
+            tab_name_from_cwd("/home/u/workspace/iskra/").as_deref(),
             Some("iskra")
         );
         assert_eq!(tab_name_from_cwd("/tmp").as_deref(), Some("tmp"));

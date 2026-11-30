@@ -3259,8 +3259,8 @@ mod tests {
         assert_eq!(release, b"\x1b[<0;3;4m");
 
         // OSC 7 pwd reporting with percent-encoded space.
-        term.vt_write(b"\x1b]7;file://beast/home/kghost/my%20dir\x07");
-        assert_eq!(term.pwd().as_deref(), Some("/home/kghost/my dir"));
+        term.vt_write(b"\x1b]7;file://host/home/u/my%20dir\x07");
+        assert_eq!(term.pwd().as_deref(), Some("/home/u/my dir"));
     }
 
     #[test]
@@ -3278,7 +3278,7 @@ mod tests {
         // BEL.
         term.vt_write(b"\x07");
         // OSC 7 pwd change.
-        term.vt_write(b"\x1b]7;file://beast/tmp/demo\x07");
+        term.vt_write(b"\x1b]7;file://host/tmp/demo\x07");
 
         let events = term.take_events();
         assert!(events.contains(&TerminalEvent::ClipboardWrite {

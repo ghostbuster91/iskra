@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs are recorded here so every exploration branch (including parallel `maker` nodes) shares the same baseline context.
+Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs are recorded here so every branch of work shares the same baseline context.
 
 ## Index
 
@@ -14,9 +14,11 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0006](0006-kitty-graphics-forwarding.md) | Kitty Graphics Forwarding & GPU Compositing | Accepted |
 | [0011](0011-agent-session-identity-and-cli-adapters.md) | Agent Session Identity Is Opaque Pane Metadata; Agent Behavior Lives in CLI Adapters | Accepted |
 
+Numbers 0007–0010 are unused.
+
 ## Adding an ADR
 
-When a `maker` exploration branch converges on a durable architectural choice, add `NNNN-short-kebab-title.md` with:
+When work converges on a durable architectural choice, add `NNNN-short-kebab-title.md` with:
 1. **Status & Date** (`Proposed`, `Accepted`, `Superseded by NNNN`)
 2. **Context** (constraints and problem statement)
 3. **Decision** (what we chose and key invariants)

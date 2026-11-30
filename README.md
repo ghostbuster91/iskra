@@ -207,3 +207,7 @@ nix run .#bench -- --check baseline.json  # perf regression gate
 - [`libghostty-vt`](https://ghostty.org): the VT core that `iskra` is built on.
 - [Rex](https://www.superlogical.com/rex/) by Superlogical: the project closest to `iskra` in design (a persistent server with a native client on `libghostty`, a `--json` CLI) and a big influence on it. Mitchell Hashimoto and Superlogical also created the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([announcement](https://mitchellh.com/writing/program-status-osc7501)). It is an open, vendor-neutral protocol, and all of `iskra`'s agent status, sidebar and attention features are built on it.
 - [btmux](https://github.com/btmux-dev/btmux) and [key-to-photon](https://github.com/buntec/key-to-photon): ideas for the rendering and input pipeline.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

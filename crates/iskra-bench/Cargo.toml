@@ -3,6 +3,7 @@ name = "iskra-bench"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 iskra-proto.workspace = true

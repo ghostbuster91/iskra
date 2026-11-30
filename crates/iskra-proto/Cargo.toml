@@ -3,6 +3,7 @@ name = "iskra-proto"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 postcard = { version = "1", features = ["use-std"] }
