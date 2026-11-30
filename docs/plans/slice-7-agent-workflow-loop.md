@@ -29,7 +29,7 @@ without relying on keystroke-injection heuristics where a real protocol is possi
 
 | Sub-slice | Theme | Wire bump | ADR | Depends on |
 | :--- | :--- | :---: | :--- | :--- |
-| **7A** | Context in: send block to agent, `iskra` agent skill | yes (small) | — | — |
+| **7A** | Context in: send block / last agent turn to agent, `iskra` agent skill | yes (small) | 0010 (7A.3) | 7A.3: 7B.0 |
 | **7B** | Approvals as a protocol: `iskra ask`, remembered approvals, question answers | yes | 0007 | 7B.0 JSON parser |
 | **7C** | Annotations, prompt queue, review popup, diffstat watcher | yes | — | — |
 | **7D** | Babysitting signals: stalls, away digest, cost/context meter | yes | — | 7C.1, 7B.0 |
@@ -112,6 +112,73 @@ key, as a single bracketed paste, and is refused while that agent shows a permis
 
 **Done when.** Installing the plugin gives Claude Code the skill and the status hooks, and the drift
 test is green.
+
+### 7A.3 Agent Turn Protocol (`OSC 7502`) and sending the last agent turn
+
+**Why.** 7A.1 moves a shell command's output to an agent, because OSC 133 marks where a command starts
+and ends. An agent's reply has no such marks, and its screen is TUI output (spinners, tool boxes, the
+input box, hard wraps), so even exact boundaries would select the wrong text. Common hand-offs need
+the reply itself: "review what agent A just proposed" (A → B), "save this plan", or a 7G.2 script
+checking what a fake agent said.
+
+**Approach: a small open standard in the `OSC 7501` family.** At the end of each turn the agent
+emits its reply as clean text in-band: `OSC 7502` with `begin` / chunked Base64 `data` / `end`,
+plus a `?` probe. The full draft spec is in
+[protocols/agent-turn-protocol.md](../protocols/agent-turn-protocol.md). It's written so other
+terminals and agents can implement it without iskra.
+Until agents emit it natively, a hook shim feeds the same per-pane record over IPC.
+
+**Design.**
+- **Parser:** `iskra-vt/src/osc7502.rs`, a streaming scanner and validator like `osc7501.rs`. It
+  emits `TerminalEvent::AgentTurn { Begin | Chunk | End | Abort }`. It runs in the same pass over PTY
+  bytes as the 7501 scanner, not in a second loop. The 7502 parser owns no buffer: the reassembly
+  buffer belongs to the pane and exists only while a turn is open. The probe reply is written
+  before `ghostty_terminal_vt_write`, as for 7501. **Bench gate** (PTY read path).
+- **Server state:** per-pane `turn: Option<TurnState>`, created on first use. It holds the open turn's
+  `id`, next `seq` and buffer (capped at 1 MiB), plus `last: Option<LastTurn { text: Box<str>, app, prompt_preview,
+  bytes, lines, truncated, finished_at }>`. `end` commits the turn and frees the buffer. Following the
+  spec's trust rule, turns are accepted only while the pane has a live 7501 record with `app`. The
+  record is dropped when the pane closes.
+- **Wire (bump):** the pane overview gains `last_turn: Option<WireTurnMeta>` (no text).
+  `ClientMsg::QueryLastTurn { pane } → ServerMsg::LastTurn { meta, text }`. A new
+  `ClientMsg::SetLastTurn { pane, app, prompt_preview, text }` is the side channel for shims. Event
+  `agent.turn_finished` goes into the shared event table and stays one branch when there are no
+  subscribers.
+- **Shim for agents that don't emit 7502 yet:** `iskra set-turn [--pane P] (--stdin |
+  --from-claude-hook)` sends `SetLastTurn` over the socket. It never writes to `/dev/tty`, because
+  bytes from a hook can land inside the TUI's own escape sequences (see the spec). `--from-claude-hook`
+  reads the `Stop` hook JSON: `last_assistant_message` if present, otherwise the text blocks of the
+  `assistant` entries after the last real `user` entry of `transcript_path`. It needs the **7B.0 JSON
+  parser**. The 7A.2 plugin's `Stop` entry runs it after `agent-status.sh done`. It always exits 0 and
+  stays silent outside iskra.
+- **Send:** `iskra send <agent> --from-last-turn <pane>` and the palette action
+  `Agent: Send Last Agent Reply` (bindable as `send_last_turn`) on the focused agent pane. Targets
+  are resolved as in 7A.1, excluding the source pane. Payload:
+  `Reply from pane %12 (claude-code, ~/wt/feat-x):` then the text, or above
+  `send_inline_max_bytes` a 7A.1 context file in the **receiver's** `context_dir` (`…, 140 lines: @<path> `).
+  Delivery uses `SendText { bracketed: true, refuse_if_waiting: true }`. The header always names the
+  source, because the spec gives no authenticity.
+- **Read side:** `iskra capture <pane> --last-turn [--json]`. With `iskra events --filter
+  agent.turn_finished`, that's all an orchestrator needs (on a turn → capture → send).
+- **Upstream:** once the spec settles, propose native emission to Claude Code / Codex (issue + a
+  reference emitter in `contrib/`). Agents that emit natively make the shim unnecessary.
+
+**ADR-0010** — *Agent replies travel in-band as content (`OSC 7502`), not as screen regions.*
+
+**Not in v1.** Screen marks from `begin` for Copy Mode "jump to previous turn" (spec open question 2).
+Turn history. Tool calls or the prompt in the payload.
+
+**Tests.** Scanner: split across reads, 8-bit and BEL terminators, oversize sequence, bad Base64,
+`seq` gap, new `begin` discarding an open turn, `abort`, 1 MiB truncation, invalid UTF-8 at `end`,
+the probe reply ordered before DA1. Server: rejected when the pane has no 7501 `app`, replace on a new
+turn, drop on pane close. Hook extraction fixtures: plain reply, reply after tool calls, several text
+blocks, `last_assistant_message` present, a truncated last JSONL line. Payload header and file
+threshold. `--from-last-turn` with no turn → exit `3`.
+
+**Done when.** A scripted fake agent in a 7G.2 headless session emits a 7502 turn, and
+`iskra capture --last-turn` prints it byte-for-byte. Claude Code (via the hook shim) in pane A finishes
+a turn, and one palette action pastes its reply, with no TUI output, into the Codex pane B as a single
+bracketed paste.
 
 ---
 
@@ -532,3 +599,6 @@ while this happens.
 9. Settled: Claude Code's built-in Bash sandbox can block Unix sockets on Linux; hooks and MCP servers
    run outside it. The skill documents `sandbox.excludedCommands: ["iskra"]` (7A.2). Confirm on this
    machine that it lets an agent's `iskra capture` through.
+10. 7A.3: does the installed Claude Code put `last_assistant_message` in the `Stop` hook input? Check
+    with a hook that dumps its stdin. Also confirm the transcript is fully flushed when `Stop` fires.
+    If it isn't, retry the read once after a short delay.
