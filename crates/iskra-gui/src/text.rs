@@ -9,7 +9,7 @@ use cosmic_text::{
 };
 use iskra_vt::{Cell, CellWidth, hash_row_cells};
 
-use crate::block_elements;
+use crate::{block_elements, box_drawing};
 
 pub const ATLAS_SIZE: u32 = 2048;
 const MAX_CACHED_ROWS: usize = 1024;
@@ -96,12 +96,13 @@ pub struct TextEngine {
     entries: HashMap<CacheKey, Option<AtlasEntry>>,
     /// Flat O(1) cache for single printable ASCII glyphs (`0x21..=0x7E` x 4 bold/italic variants).
     ascii_cache: Vec<Option<Option<CachedAsciiGlyph>>>,
-    /// O(1) cache for single-char or repeated-char non-ASCII glyphs (box-drawing `│`/`─`, Nerd Font icons, etc.).
+    /// O(1) cache for single-char or repeated-char non-ASCII glyphs (Nerd Font icons, `ą`, etc.).
     char_cache: HashMap<(char, u8), Option<CachedAsciiGlyph>>,
     /// O(1) cache for contiguous narrow HarfBuzz runs (ASCII operator ligatures like `->`, `::`, `//`, `==`).
     run_cache: HashMap<(String, u8), Vec<CachedAsciiGlyph>>,
-    /// Procedurally rasterized, exactly cell-sized Block Elements (`█▀▄▌▐▖…`), see `block_elements`.
-    block_cache: HashMap<char, Option<AtlasEntry>>,
+    /// Procedurally rasterized, exactly cell-sized Block Elements (`█▀▄▌▐▖…`) and Box Drawing
+    /// (`─│┌╭═╬…`); see `block_elements` and `box_drawing`.
+    builtin_cache: HashMap<char, Option<AtlasEntry>>,
     /// Content-addressed row cache keyed by row hash so vertical scrolling (`Ctrl+d`/`Ctrl+u`)
     /// reuses already-shaped rows at any screen Y without re-shaping.
     row_cache: HashMap<u64, CachedRow>,
@@ -155,7 +156,7 @@ impl TextEngine {
             ascii_cache: vec![None; ASCII_COUNT * 4],
             char_cache: HashMap::with_capacity(128),
             run_cache: HashMap::with_capacity(256),
-            block_cache: HashMap::with_capacity(32),
+            builtin_cache: HashMap::with_capacity(32),
             row_cache: HashMap::with_capacity(256),
             scratch_run_text: String::with_capacity(256),
             scratch_byte_to_col: Vec::with_capacity(256),
@@ -232,7 +233,7 @@ impl TextEngine {
         self.ascii_cache.fill(None);
         self.char_cache.clear();
         self.run_cache.clear();
-        self.block_cache.clear();
+        self.builtin_cache.clear();
         self.row_cache.clear();
         self.dirty_y_min = 0;
         self.dirty_y_max = ATLAS_SIZE;
@@ -363,8 +364,8 @@ impl TextEngine {
                 continue;
             }
 
-            if let Some(ch) = block_element_char(cell) {
-                if let Some(entry) = self.get_or_rasterize_block(ch) {
+            if let Some(ch) = builtin_glyph_char(cell) {
+                if let Some(entry) = self.get_or_rasterize_builtin(ch) {
                     let alpha = if cell.faint { 0.65 } else { 1.0 };
                     out.push(RelativeGlyph {
                         dx: col as f32 * self.metrics.width,
@@ -400,7 +401,7 @@ impl TextEngine {
                 {
                     break;
                 }
-                if c.text == " " || block_element_char(c).is_some() {
+                if c.text == " " || builtin_glyph_char(c).is_some() {
                     break;
                 }
                 let cell_col = col;
@@ -836,15 +837,17 @@ impl TextEngine {
         (ax, ay)
     }
 
-    /// Exactly cell-sized alpha mask for a Block Element, placed at the cell's top-left corner.
-    fn get_or_rasterize_block(&mut self, ch: char) -> Option<AtlasEntry> {
-        if let Some(&cached) = self.block_cache.get(&ch) {
+    /// Exactly cell-sized alpha mask for a Block Element or Box Drawing char, placed at the cell's
+    /// top-left corner.
+    fn get_or_rasterize_builtin(&mut self, ch: char) -> Option<AtlasEntry> {
+        if let Some(&cached) = self.builtin_cache.get(&ch) {
             return cached;
         }
         // Cell metrics are whole pixels (`measure_cell` rounds width and ceils height).
         let w = self.metrics.width as u32;
         let h = self.metrics.height as u32;
         let entry = block_elements::rasterize(ch, w, h)
+            .or_else(|| box_drawing::rasterize(ch, w, h))
             .filter(|_| w > 0 && h > 0)
             .map(|mask| {
                 let (ax, ay) = self.alloc_atlas_slot(w, h);
@@ -867,19 +870,21 @@ impl TextEngine {
                     is_color: false,
                 }
             });
-        self.block_cache.insert(ch, entry);
+        self.builtin_cache.insert(ch, entry);
         entry
     }
 }
 
-/// The block element a single narrow cell holds, if any (drawn procedurally, not from the font).
-fn block_element_char(cell: &Cell) -> Option<char> {
+/// The block element or box-drawing char a single narrow cell holds, if any (drawn procedurally,
+/// not from the font).
+fn builtin_glyph_char(cell: &Cell) -> Option<char> {
     if cell.width != CellWidth::Narrow {
         return None;
     }
     let mut chars = cell.text.chars();
     let ch = chars.next()?;
-    (chars.next().is_none() && block_elements::is_block_element(ch)).then_some(ch)
+    let builtin = block_elements::is_block_element(ch) || box_drawing::is_box_drawing(ch);
+    (chars.next().is_none() && builtin).then_some(ch)
 }
 
 /// Operator characters that commonly participate in JetBrains Mono / Fira Code ligatures.
@@ -1098,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn block_elements_tile_the_cell_grid_at_any_scale() {
+    fn builtin_glyphs_tile_the_cell_grid_at_any_scale() {
         if FontSystem::new().db().is_empty() {
             return;
         }
@@ -1108,15 +1113,18 @@ mod tests {
             let mut engine = TextEngine::new(pt, scale);
             let m = engine.metrics();
             let fg = Rgb::new(0xd7, 0x77, 0x57);
-            // Claude Code logo row: block elements mixed with each other and with text.
-            let row: Vec<Cell> = "a▐▛███▜▌b▀▄".chars().map(|ch| make_cell(ch, fg)).collect();
+            // Claude Code logo row plus box drawing, mixed with each other and with text.
+            let row: Vec<Cell> = "a▐▛███▜▌b▀▄─┼╭║"
+                .chars()
+                .map(|ch| make_cell(ch, fg))
+                .collect();
             let mut out = Vec::new();
             engine.shape_row_cached(0, 0, &row, 0.0, 0.0, &mut out);
             let blocks: Vec<&PositionedGlyph> = out
                 .iter()
                 .filter(|g| g.entry.width == m.width as u32 && g.entry.height == m.height as u32)
                 .collect();
-            assert_eq!(blocks.len(), 9, "{pt}pt @ {scale}x: {m:?}");
+            assert_eq!(blocks.len(), 13, "{pt}pt @ {scale}x: {m:?}");
             let cols: Vec<usize> = blocks
                 .iter()
                 .map(|g| {
@@ -1125,9 +1133,9 @@ mod tests {
                     (g.x / m.width) as usize
                 })
                 .collect();
-            assert_eq!(cols, vec![1, 2, 3, 4, 5, 6, 7, 9, 10]);
+            assert_eq!(cols, vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14]);
             // The surrounding text still goes through the font path.
-            assert_eq!(out.len(), 11);
+            assert_eq!(out.len(), 15);
         }
     }
 

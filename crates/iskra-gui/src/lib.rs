@@ -4,6 +4,7 @@
 
 pub mod agent_send;
 pub mod block_elements;
+pub mod box_drawing;
 pub mod client;
 pub mod copymode;
 pub mod flash;
