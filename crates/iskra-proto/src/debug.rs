@@ -97,6 +97,8 @@ impl ClientMsg {
             Self::SelectTabById { .. } => "SelectTabById",
             Self::MoveTab { .. } => "MoveTab",
             Self::SwapPane { .. } => "SwapPane",
+            Self::SwapPanes { .. } => "SwapPanes",
+            Self::EqualizePanes { .. } => "EqualizePanes",
             Self::QueryAttention { .. } => "QueryAttention",
             Self::OpenInEditor { .. } => "OpenInEditor",
             Self::ReplyToWaiting { .. } => "ReplyToWaiting",

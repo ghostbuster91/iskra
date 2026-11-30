@@ -243,6 +243,46 @@ impl SplitNode {
         self.resize_nearest(target, wanted_axis, signed)
     }
 
+    /// Rebalance every split so panes sharing a row/column get equal space.
+    ///
+    /// Each split's ratio is weighted by how many cells its children occupy along the split's
+    /// axis: a chain of same-axis splits (`a | b | c`) becomes thirds rather than `1/2, 1/4, 1/4`,
+    /// while a nested cross-axis subtree counts as a single cell. Returns `true` if any ratio
+    /// changed.
+    pub fn equalize(&mut self) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let a = first.span(*axis) as f32;
+                let b = second.span(*axis) as f32;
+                let next = (a / (a + b)).clamp(MIN_RATIO, MAX_RATIO);
+                let changed = (*ratio - next).abs() > f32::EPSILON;
+                *ratio = next;
+                let first_changed = first.equalize();
+                let second_changed = second.equalize();
+                changed || first_changed || second_changed
+            }
+        }
+    }
+
+    /// Number of equal cells this subtree occupies along `axis` (see [`Self::equalize`]).
+    fn span(&self, axis: SplitAxis) -> u16 {
+        match self {
+            Self::Split {
+                axis: node_axis,
+                first,
+                second,
+                ..
+            } if *node_axis == axis => first.span(axis) + second.span(axis),
+            _ => 1,
+        }
+    }
+
     fn resize_nearest(&mut self, target: PaneId, axis: SplitAxis, signed_delta: f32) -> bool {
         match self {
             Self::Leaf(_) => false,
@@ -443,6 +483,36 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[1].0, PaneId(3));
         assert_eq!(after[1].1.rows, 40);
+    }
+
+    #[test]
+    fn equalize_gives_same_axis_chains_equal_cells() {
+        // `1 | 2 | 3` built by repeatedly splitting the right pane, with `3` further split
+        // top/bottom into `3` and `4`, then skewed by resizing.
+        let mut tree = SplitNode::leaf(PaneId(1));
+        assert!(tree.split(PaneId(1), PaneId(2), SplitAxis::Horizontal, 0.5));
+        assert!(tree.split(PaneId(2), PaneId(3), SplitAxis::Horizontal, 0.5));
+        assert!(tree.split(PaneId(3), PaneId(4), SplitAxis::Vertical, 0.5));
+        assert!(tree.resize_pane(PaneId(1), Direction::Right, 0.3));
+        assert!(tree.resize_pane(PaneId(3), Direction::Down, 0.3));
+
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            cols: 90,
+            rows: 40,
+        };
+        assert!(tree.equalize());
+        let rects = tree.compute_rects(bounds);
+        let cols: Vec<u16> = rects.iter().map(|(_, r)| r.cols).collect();
+        let rows: Vec<u16> = rects.iter().map(|(_, r)| r.rows).collect();
+        // Three equal columns; the cross-axis subtree counts as one column.
+        assert_eq!(cols, vec![30, 30, 30, 30]);
+        assert_eq!(rows, vec![40, 40, 20, 20]);
+
+        // Already balanced: nothing changes.
+        assert!(!tree.equalize());
+        assert!(!SplitNode::leaf(PaneId(9)).equalize());
     }
 
     #[test]

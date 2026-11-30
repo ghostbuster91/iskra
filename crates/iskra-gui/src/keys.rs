@@ -56,6 +56,10 @@ pub enum LocalAction {
     CommandPalette,
     CloseTab,
     SwapPane(Direction),
+    /// Label the panes of the active tab and swap the focused pane with the picked one.
+    SwapPick,
+    /// Rebalance the active tab's splits to equal sizes.
+    Equalize,
 }
 
 fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
@@ -108,6 +112,8 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
         ConfigAction::CloseTab => Some(LocalAction::CloseTab),
         ConfigAction::SwapPane(dir) => Some(LocalAction::SwapPane(dir)),
+        ConfigAction::SwapPick => Some(LocalAction::SwapPick),
+        ConfigAction::Equalize => Some(LocalAction::Equalize),
     }
 }
 
@@ -516,6 +522,8 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
             "r" => return Some(LocalAction::ReloadConfig),
             "[" => return Some(LocalAction::EnterCopyMode),
             "s" => return Some(LocalAction::StartFlash),
+            "S" => return Some(LocalAction::SwapPick),
+            "=" | "E" => return Some(LocalAction::Equalize),
             "/" => return Some(LocalAction::StartSearch),
             "u" => return Some(LocalAction::StartHints),
             "b" => return Some(LocalAction::ToggleSidebar),
@@ -620,6 +628,8 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::KeyR, false) => Some(LocalAction::ReloadConfig),
         (Key::BracketLeft, false) => Some(LocalAction::EnterCopyMode),
         (Key::KeyS, false) => Some(LocalAction::StartFlash),
+        (Key::KeyS, true) => Some(LocalAction::SwapPick),
+        (Key::Equal, false) | (Key::KeyE, true) => Some(LocalAction::Equalize),
         (Key::Slash, false) => Some(LocalAction::StartSearch),
         (Key::KeyU, false) => Some(LocalAction::StartHints),
         (Key::KeyB, false) => Some(LocalAction::ToggleSidebar),

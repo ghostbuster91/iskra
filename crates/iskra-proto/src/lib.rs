@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1212,6 +1212,18 @@ pub enum ClientMsg {
         session: Option<String>,
         pane: Option<PaneId>,
         dir: Direction,
+    },
+    /// Swap the tree positions of two panes in the same tab (any tab, not just the active one).
+    /// Focus stays on the same pane id, so the focused pane follows its content.
+    SwapPanes {
+        a: PaneId,
+        b: PaneId,
+    },
+    /// Rebalance every split ratio in a tab so sibling panes share space equally.
+    /// `tab: None` = the session's active tab.
+    EqualizePanes {
+        session: Option<String>,
+        tab: Option<TabId>,
     },
     /// List panes whose agent needs attention, most urgent first
     /// (`waiting`, then `error`, then `done`; oldest `state_since_ms` first within each).

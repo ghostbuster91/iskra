@@ -23,6 +23,7 @@ use iskra_gui::notify::{DesktopNotifier, Notification, NotifierEvent, Urgency};
 use iskra_gui::palette::{
     ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
 };
+use iskra_gui::pane_pick::{PanePick, PickUnavailable};
 use iskra_gui::renderer::{GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, tab_bar_height};
 use iskra_gui::selection::{Selection, SelectionMode};
 use iskra_gui::sidebar::{
@@ -235,6 +236,8 @@ struct App {
     pointer_buttons_down: u8,
     mouse_captured_pane: Option<PaneId>,
     rename_tab: Option<(TabId, String)>,
+    /// "Swap with…" picker labelling the active tab's panes (`Ctrl+b S`).
+    pane_pick: Option<PanePick>,
     attention_tabs: HashSet<TabId>,
     pane_progress: HashMap<PaneId, (WireProgressState, Option<u8>)>,
     hovered_link: Option<(PaneId, u16, u16, String)>,
@@ -896,6 +899,7 @@ impl App {
             pane_scrollbars: &self.pane_scrollbars,
             pane_placements: &self.pane_placements,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
+            pane_pick: self.pane_pick.as_ref(),
             attention_tabs: &self.attention_tabs,
             progress: active_progress,
             hovered_link,
@@ -1235,6 +1239,10 @@ impl App {
                 }
                 self.hovered_link = None;
                 self.last_link_query = None;
+                self.pane_pick = self
+                    .pane_pick
+                    .as_ref()
+                    .and_then(|pick| pick.refreshed(&layout));
                 self.text.prune_panes(&visible_ids);
                 self.layout = Some(layout);
                 self.request_redraw();
@@ -2155,6 +2163,73 @@ impl App {
         }
     }
 
+    /// Open the "swap with…" picker for the focused pane; with exactly one other pane in the
+    /// tab, swap right away.
+    fn start_pane_pick(&mut self) {
+        let (Some(layout), Some(source)) = (self.layout.as_ref(), self.focused_pane) else {
+            return;
+        };
+        if self.has_floating_popup() {
+            self.show_toast("Swap pane", "Close the popup first", Duration::from_secs(2));
+            return;
+        }
+        match PanePick::new(layout, source) {
+            Ok(pick) if pick.targets.len() == 1 => {
+                let target = pick.targets[0].0;
+                self.swap_panes(source, target);
+            }
+            Ok(pick) => {
+                self.copy_mode = None;
+                self.selection = None;
+                self.selecting = false;
+                self.pane_pick = Some(pick);
+                self.request_redraw();
+            }
+            Err(why) => {
+                let body = match why {
+                    PickUnavailable::Zoomed => "Unzoom the tab first",
+                    PickUnavailable::NothingToSwap => "No other pane in this tab",
+                };
+                self.show_toast("Swap pane", body, Duration::from_secs(2));
+            }
+        }
+    }
+
+    fn swap_panes(&mut self, a: PaneId, b: PaneId) {
+        let _ = self.client.send(&ClientMsg::SwapPanes { a, b });
+    }
+
+    /// Finish the picker on `target` (or cancel with `None`).
+    fn finish_pane_pick(&mut self, target: Option<PaneId>) {
+        if let Some(pick) = self.pane_pick.take()
+            && let Some(target) = target
+        {
+            self.swap_panes(pick.source, target);
+        }
+        self.request_redraw();
+    }
+
+    fn handle_pane_pick_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+        match action {
+            WireKeyAction::Release => {
+                self.keys.clear_swallowed_release(event.raw_code);
+            }
+            WireKeyAction::Repeat => {}
+            WireKeyAction::Press => {
+                if is_modifier_key(evdev_to_ghostty_key(event.raw_code)) {
+                    return;
+                }
+                self.keys.swallow_release(event.raw_code);
+                // A label picks; anything else (Esc included) cancels.
+                let target = event
+                    .utf8
+                    .as_deref()
+                    .and_then(|t| self.pane_pick.as_ref()?.target_for_text(t));
+                self.finish_pane_pick(target);
+            }
+        }
+    }
+
     fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
         if self.show_overlay {
             self.handle_overlay_key(&event, action);
@@ -2166,6 +2241,10 @@ impl App {
         }
         if self.rename_tab.is_some() {
             self.handle_rename_key(&event, action);
+            return;
+        }
+        if self.pane_pick.is_some() {
+            self.handle_pane_pick_key(&event, action);
             return;
         }
         if self.sidebar.switcher_open {
@@ -2567,6 +2646,15 @@ impl App {
                     self.request_redraw();
                 }
                 let _ = self.client.send(&ClientMsg::CloseTab {
+                    session: None,
+                    tab: None,
+                });
+            }
+            LocalAction::SwapPick if action == WireKeyAction::Press && !sidebar_focused => {
+                self.start_pane_pick();
+            }
+            LocalAction::Equalize if action == WireKeyAction::Press => {
+                let _ = self.client.send(&ClientMsg::EqualizePanes {
                     session: None,
                     tab: None,
                 });
@@ -3099,6 +3187,15 @@ impl PointerHandler for App {
                                 });
                             }
                         }
+                        continue;
+                    }
+                    if let Some(pick) = self.pane_pick.as_ref() {
+                        // Left click on a labelled pane picks it; any other click cancels.
+                        let target = (button == BTN_LEFT)
+                            .then(|| self.pane_at_physical(px, py))
+                            .flatten()
+                            .filter(|p| pick.is_target(*p));
+                        self.finish_pane_pick(target);
                         continue;
                     }
                     // Check bottom tab pills first on left click.
@@ -4029,6 +4126,7 @@ fn main() -> std::process::ExitCode {
         pointer_buttons_down: 0,
         mouse_captured_pane: None,
         rename_tab: None,
+        pane_pick: None,
         attention_tabs: HashSet::new(),
         pane_progress: HashMap::new(),
         hovered_link: None,

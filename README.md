@@ -166,6 +166,8 @@ Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"
 | `f`, `P` | Toggle Floating Popup |
 | `h` / `j` / `k` / `l`, arrows | Focus Pane Left / Down / Up / Right |
 | `H` / `J` / `K` / `L`, `Ctrl`/`Alt`+arrows | Resize Pane |
+| `S` | Swap Pane With… (label every pane in the tab, press one or click it; swaps immediately with 2 panes) |
+| `=`, `E` | Equalize Pane Sizes in the Tab |
 | `c` | New Tab |
 | `n` / `p` | Next / Previous Tab |
 | `1` - `9`, `0` | Go to Tab Slot 1 - 10 |

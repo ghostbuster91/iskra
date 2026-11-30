@@ -361,6 +361,10 @@ pub enum ConfigAction {
     CommandPalette,
     CloseTab,
     SwapPane(Direction),
+    /// Label every pane in the tab and swap the focused pane with the one picked.
+    SwapPick,
+    /// Rebalance all splits in the active tab to equal sizes.
+    Equalize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -758,6 +762,8 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "swap_right" => Ok(ConfigAction::SwapPane(Direction::Right)),
         "swap_up" => Ok(ConfigAction::SwapPane(Direction::Up)),
         "swap_down" => Ok(ConfigAction::SwapPane(Direction::Down)),
+        "swap_pick" | "swap_pane" | "pick_swap" => Ok(ConfigAction::SwapPick),
+        "equalize" | "equalize_panes" | "even" => Ok(ConfigAction::Equalize),
         _ => Err(format!("unknown action `{spec}`")),
     }
 }

@@ -116,6 +116,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **7A.1** (v20) | Sending the last command's output to an agent as one bracketed paste, or as a context file when it is large. |
 | **Theme import** | Ghostty and iTerm2 theme files, `iskra theme import`, and every theme in the palette picker with live preview. No wire change. |
 | **8** (v21) | Agent session interop: per-pane agent session ids, config-driven agent adapters, `iskra fork` (into a split, tab, popup or new worktree), `iskra review` by a second agent, `iskra handoff`, merging forks back with `iskra wt finish` / `/iskra:merge`, and the Claude Code plugin ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md), [plan](plans/slice-8-agent-session-interop.md)). |
+| **Pane rearranging** (v22) | Swapping the focused pane with any pane in its tab through a label picker (`Ctrl+b S`, `ClientMsg::SwapPanes`, `iskra swap <pane_id>`) and equalizing a tab's split ratios (`Ctrl+b =` / `E`, `ClientMsg::EqualizePanes`, `iskra equalize`). |
 
 ## Roadmap
 

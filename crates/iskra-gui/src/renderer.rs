@@ -23,6 +23,7 @@ use crate::copymode::CopyMode;
 use crate::flash::FlashMode;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
+use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph, format_elapsed};
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
@@ -78,6 +79,8 @@ pub struct SceneChrome<'a> {
     /// Kitty graphics placements per visible pane (viewport-relative).
     pub pane_placements: &'a HashMap<PaneId, Vec<WirePlacement>>,
     pub rename_prompt: Option<&'a str>,
+    /// Active "swap with…" picker: labels drawn over the active tab's panes.
+    pub pane_pick: Option<&'a PanePick>,
     pub attention_tabs: &'a HashSet<TabId>,
     pub progress: Option<(WireProgressState, Option<u8>)>,
     pub hovered_link: Option<(PaneId, u16, u16, &'a str)>,
@@ -1284,6 +1287,47 @@ impl GpuRenderer {
                 }
             }
 
+            // 2a. "Swap with…" picker: veil each target pane and badge it with its label;
+            // the source pane gets a `SWAP` badge instead.
+            if let Some(pick) = chrome.pane_pick {
+                let mut pick_glyphs = Vec::new();
+                for p in &tiled {
+                    let ox = content_x + p.rect.x as f32 * m.width;
+                    let oy = padding + p.rect.y as f32 * m.height;
+                    let pw = p.rect.cols as f32 * m.width;
+                    let ph = p.rect.rows as f32 * m.height;
+                    let (text_label, bg, fg) = if p.pane == pick.source {
+                        (" SWAP ".to_string(), colors.leader_bg, colors.leader_fg)
+                    } else if let Some(label) = pick.label_for(p.pane) {
+                        self.instances
+                            .push(Instance::solid(ox, oy, pw, ph, colors.flash_dim_veil));
+                        (
+                            format!("  {label}  "),
+                            colors.flash_label_bg,
+                            colors.flash_label_fg,
+                        )
+                    } else {
+                        continue;
+                    };
+                    let tw = text_label.chars().count() as f32 * m.width;
+                    let bw = tw.min(pw);
+                    let bh = (m.height * 3.0).min(ph);
+                    let bx = ox + ((pw - bw) * 0.5).floor();
+                    let by = oy + ((ph - bh) * 0.5).floor();
+                    self.instances.push(Instance::rounded(bx, by, bw, bh, bg));
+                    text.shape_label(
+                        &text_label,
+                        (bx, by + ((bh - m.height) * 0.5).floor()),
+                        true,
+                        fg,
+                        &mut pick_glyphs,
+                    );
+                }
+                for g in &pick_glyphs {
+                    self.instances.push(Instance::glyph(g));
+                }
+            }
+
             // 2b. Native GPU collapsible left-docked Agent Sidebar (`PinnedDock`).
             if sidebar_w > 0.0 {
                 self.instances.push(Instance::solid(
@@ -1629,6 +1673,35 @@ impl GpuRenderer {
                 cursor_x += badge_w + 10.0;
 
                 let prompt = format!("{rename_buf}_   [Enter save · Esc cancel]");
+                text.shape_label(
+                    &prompt,
+                    (cursor_x, text_y),
+                    false,
+                    colors.tab_active_fg,
+                    &mut bar_glyphs,
+                );
+            } else if let Some(pick) = chrome.pane_pick {
+                let badge = " SWAP PANE ";
+                let badge_w = badge.chars().count() as f32 * m.width;
+                self.instances.push(Instance::solid(
+                    cursor_x,
+                    bar_y + 3.0,
+                    badge_w,
+                    bar_h - 6.0,
+                    colors.flash_label_bg,
+                ));
+                text.shape_label(
+                    badge,
+                    (cursor_x, text_y),
+                    true,
+                    colors.flash_label_fg,
+                    &mut bar_glyphs,
+                );
+                cursor_x += badge_w + 10.0;
+                let prompt = format!(
+                    "pane {} with…  [label / click: swap · Esc: cancel]",
+                    pick.source.0
+                );
                 text.shape_label(
                     &prompt,
                     (cursor_x, text_y),
@@ -2914,8 +2987,8 @@ impl HelpOverlayContent {
                     "Resize focused pane",
                 ),
                 (
-                    format!("{leader} z / x / f"),
-                    "Zoom / close pane / floating popup",
+                    format!("{leader} z x f / S ="),
+                    "Zoom / close / popup · swap (pick) / equalize",
                 ),
                 (
                     format!("{leader} c / n p / , / &"),

@@ -489,7 +489,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra close-tab [tab_id|name] [--session S] Close a tab and all its panes\n  \
            iskra move-tab <new_slot> [--tab ID]     Move tab to a different slot\n  \
            iskra split [-h|-v] [--ratio R] [--pane ID] [--cwd D] [-b] [-- cmd...]  Split pane\n  \
-           iskra swap <left|right|up|down>          Swap active pane with neighbor\n  \
+           iskra swap <left|right|up|down|pane_id>  Swap active pane with a neighbor or any pane in its tab\n  \
+           iskra equalize                           Give all panes in the active tab equal space\n  \
            iskra zoom                               Toggle zoom on active pane\n  \
            iskra focus <left|right|up|down|pane_id> Move focus directionally or to pane ID\n  \
            iskra resize <left|right|up|down> [0.05] Resize pane boundary\n  \
@@ -1983,16 +1984,47 @@ fn main() {
             }
         }
         Some("swap") => {
-            let dir_str = args
+            let target = args
                 .get(1)
-                .unwrap_or_else(|| fail("usage: iskra swap <left|right|up|down>"));
-            let dir = parse_direction(dir_str).unwrap_or_else(|e| fail(e));
-            match rpc(
-                &socket,
+                .unwrap_or_else(|| fail("usage: iskra swap <left|right|up|down|pane_id>"));
+            let msg = if let Ok(pid) = target.strip_prefix('%').unwrap_or(target).parse::<u64>() {
+                let source = env_pane().unwrap_or_else(|| {
+                    match rpc(
+                        &socket,
+                        ClientMsg::GetLayout {
+                            session: env_session(),
+                        },
+                    ) {
+                        Ok(ServerMsg::LayoutUpdate(l)) => l.focused_pane,
+                        Ok(ServerMsg::Error { message }) => fail(message),
+                        Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                        Err(e) => fail(e),
+                    }
+                });
+                ClientMsg::SwapPanes {
+                    a: source,
+                    b: PaneId(pid),
+                }
+            } else {
                 ClientMsg::SwapPane {
                     session: env_session(),
                     pane: env_pane(),
-                    dir,
+                    dir: parse_direction(target).unwrap_or_else(|e| fail(e)),
+                }
+            };
+            match rpc(&socket, msg) {
+                Ok(ServerMsg::Ok) => {}
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("equalize") => {
+            match rpc(
+                &socket,
+                ClientMsg::EqualizePanes {
+                    session: env_session(),
+                    tab: None,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}

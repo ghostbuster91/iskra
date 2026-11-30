@@ -2200,6 +2200,66 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
+            ClientMsg::SwapPanes { a, b } => {
+                let located = self.panes.get(&a).map(|p| p.session_id).and_then(|sid| {
+                    self.sessions[&sid]
+                        .tabs
+                        .iter()
+                        .position(|t| t.tree.contains(a) && t.tree.contains(b))
+                        .map(|idx| (sid, idx))
+                });
+                let Some((sid, tab_idx)) = located else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("panes {} and {} are not in the same tab", a.0, b.0),
+                        },
+                    );
+                    return true;
+                };
+                let tab = &mut self.sessions.get_mut(&sid).unwrap().tabs[tab_idx];
+                let tab_id = tab.id;
+                if tab.tree.swap(a, b) {
+                    self.apply_session_layout_sizes(sid);
+                    self.emit_layout_changed(sid, tab_id);
+                    self.broadcast_layout_and_frames(sid, true);
+                    self.broadcast_overview_if_needed();
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
+            ClientMsg::EqualizePanes { session, tab } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching session".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                let s = self.sessions.get_mut(&sid).unwrap();
+                let tab_idx = match tab {
+                    None => Some(s.active_tab_idx),
+                    Some(id) => s.tabs.iter().position(|t| t.id == id),
+                };
+                let Some(tab_idx) = tab_idx else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "no matching tab".to_string(),
+                        },
+                    );
+                    return true;
+                };
+                let t = &mut s.tabs[tab_idx];
+                let tab_id = t.id;
+                if t.tree.equalize() {
+                    self.apply_session_layout_sizes(sid);
+                    self.emit_layout_changed(sid, tab_id);
+                    self.broadcast_layout_and_frames(sid, true);
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
             ClientMsg::OpenInEditor { pane, location } => {
                 let editor_pane = self.open_in_editor(pane, &location);
                 self.send_to_client(
@@ -5254,6 +5314,109 @@ mod tests {
         )
         .unwrap();
         wait_capture_contains(&sock, pane2, "^[[<0;2;3M");
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn swap_panes_by_id_and_equalize() {
+        let sock = temp_sock("swap-equalize");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut ctl = connect_ready(&sock);
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Attach {
+                session: Some("sw".to_string()),
+                cols: 120,
+                rows: 40,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane1 = match read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        let mut c2 = connect_ready(&sock);
+        let mut rpc = |msg: ClientMsg| -> ServerMsg {
+            write_frame_blocking(&mut c2, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut c2)
+                .unwrap()
+                .unwrap()
+        };
+        let split = |rpc: &mut dyn FnMut(ClientMsg) -> ServerMsg, target: PaneId| match rpc(
+            ClientMsg::SplitPane {
+                session: Some("sw".to_string()),
+                pane: Some(target),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: None,
+                focus: false,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // `1 | 2 | 3` with widths 60 / 30 / 30.
+        let pane2 = split(&mut rpc, pane1);
+        let pane3 = split(&mut rpc, pane2);
+        let layout = |rpc: &mut dyn FnMut(ClientMsg) -> ServerMsg| -> Vec<(PaneId, u16, u16)> {
+            match rpc(ClientMsg::GetLayout {
+                session: Some("sw".to_string()),
+            }) {
+                ServerMsg::LayoutUpdate(l) => l
+                    .panes
+                    .iter()
+                    .map(|p| (p.pane, p.rect.x, p.rect.cols))
+                    .collect(),
+                other => panic!("expected LayoutUpdate, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            layout(&mut rpc),
+            vec![(pane1, 0, 60), (pane2, 60, 30), (pane3, 90, 30)]
+        );
+
+        // Non-adjacent swap: pane3 takes pane1's slot (and size) and vice versa.
+        assert_eq!(
+            rpc(ClientMsg::SwapPanes { a: pane1, b: pane3 }),
+            ServerMsg::Ok
+        );
+        assert_eq!(
+            layout(&mut rpc),
+            vec![(pane3, 0, 60), (pane2, 60, 30), (pane1, 90, 30)]
+        );
+
+        assert_eq!(
+            rpc(ClientMsg::EqualizePanes {
+                session: Some("sw".to_string()),
+                tab: None,
+            }),
+            ServerMsg::Ok
+        );
+        assert_eq!(
+            layout(&mut rpc),
+            vec![(pane3, 0, 40), (pane2, 40, 40), (pane1, 80, 40)]
+        );
+
+        // Unknown pane: refused, layout untouched.
+        assert!(matches!(
+            rpc(ClientMsg::SwapPanes {
+                a: pane1,
+                b: PaneId(9999),
+            }),
+            ServerMsg::Error { .. }
+        ));
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();

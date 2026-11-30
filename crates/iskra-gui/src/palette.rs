@@ -924,6 +924,16 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::SwapPane(Direction::Down)),
     );
     push(
+        "Pane: Swap With…".to_string(),
+        l("S"),
+        PaletteAction::Local(LocalAction::SwapPick),
+    );
+    push(
+        "Pane: Equalize Sizes".to_string(),
+        l("="),
+        PaletteAction::Local(LocalAction::Equalize),
+    );
+    push(
         "Pane: Toggle Floating Popup".to_string(),
         l("f"),
         PaletteAction::Local(LocalAction::TogglePopup),
