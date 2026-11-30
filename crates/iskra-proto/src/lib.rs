@@ -3,6 +3,7 @@
 //! Core invariant: PTY bytes are parsed ONCE inside `iskra-server` by `libghostty-vt`.
 //! Clients exchange structured input/control messages and dirty `RenderState` row diffs.
 
+pub mod debug;
 pub mod framing;
 
 use std::path::PathBuf;

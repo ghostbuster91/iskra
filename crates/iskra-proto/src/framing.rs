@@ -89,6 +89,11 @@ impl FrameReader {
 
     /// Pop the next complete decoded message, if enough bytes have arrived.
     pub fn next_message<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        Ok(self.next_message_sized()?.map(|(msg, _)| msg))
+    }
+
+    /// Like [`Self::next_message`], also returning the payload length in bytes.
+    pub fn next_message_sized<T: DeserializeOwned>(&mut self) -> io::Result<Option<(T, usize)>> {
         let avail = self.buf.len() - self.offset;
         if avail < 4 {
             return Ok(None);
@@ -122,7 +127,7 @@ impl FrameReader {
             self.buf.drain(..self.offset);
             self.offset = 0;
         }
-        Ok(Some(msg))
+        Ok(Some((msg, len)))
     }
 }
 
@@ -141,8 +146,11 @@ impl FrameWriter {
         }
     }
 
-    pub fn enqueue<T: Serialize>(&mut self, msg: &T) -> io::Result<()> {
-        encode_frame(msg, &mut self.buf)
+    /// Queue one framed message. Returns its payload length in bytes.
+    pub fn enqueue<T: Serialize>(&mut self, msg: &T) -> io::Result<usize> {
+        let before = self.buf.len();
+        encode_frame(msg, &mut self.buf)?;
+        Ok(self.buf.len() - before - 4)
     }
 
     pub fn is_empty(&self) -> bool {

@@ -89,6 +89,7 @@ Each subsystem has an opt-in environment flag. It is read once at startup and co
 | `ISKRA_DEBUG_KEYS=1` | `iskra-gui` | Wayland key codes, keysyms, UTF-8, modifiers and raw XKB masks, leader transitions, and how each key was handled. |
 | `ISKRA_DEBUG_MOUSE=1` | `iskra-gui` | Button presses, pane and cell coordinates, the program's mouse-tracking state, and `Shift` bypass. |
 | `ISKRA_DEBUG_OSC=1` | `iskra-server` | Clipboard writes, pwd changes, hyperlink queries, notifications, progress reports, BEL and OSC 133 prompt marks. |
+| `ISKRA_DEBUG_IPC=1` | `iskra-server`, `iskra-gui` | Connections, disconnects with their reason, and each protocol message by name and size, plus server error text and event names. Frames, frame acks, key/mouse/scroll input and image data are skipped unless set to `all`. Payloads are never logged. |
 | `ISKRA_DEBUG_RENDER=1` | `iskra-gui`, `iskra-server` | Per-frame GPU phase timings, IPC decode, cache hit rates, and server-side VT/snapshot/sync-deferral timings. |
 
 `Ctrl+b ?` (or `Ctrl+Shift+O`) also opens an in-window overlay with the session, viewport size, tab and pane counts, live Kitty keyboard flags and the key reference.

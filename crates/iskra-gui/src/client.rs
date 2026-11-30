@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     ClientMsg, ServerMsg, WIRE_FLAG_BOLD, WIRE_FLAG_FAINT, WIRE_FLAG_HAS_EXPLICIT_BG,
@@ -22,24 +23,34 @@ pub struct ServerClient {
     stream: UnixStream,
     reader: FrameReader,
     writer: FrameWriter,
+    debug_ipc: IpcDebug,
 }
 
 impl ServerClient {
     /// Connect to `iskra-server` at `socket_path`, auto-starting a detached `iskra-server`
     /// process if none is currently listening.
     pub fn connect_or_spawn(socket_path: &Path) -> io::Result<Self> {
-        let stream = match UnixStream::connect(socket_path) {
-            Ok(s) => s,
+        let debug_ipc = IpcDebug::from_env();
+        let (stream, spawned) = match UnixStream::connect(socket_path) {
+            Ok(s) => (s, false),
             Err(_) => {
                 let mut child = spawn_server_daemon(socket_path)?;
-                wait_for_server(socket_path, &mut child, Duration::from_secs(3))?
+                let s = wait_for_server(socket_path, &mut child, Duration::from_secs(3))?;
+                (s, true)
             }
         };
         stream.set_nonblocking(true)?;
+        if debug_ipc.enabled() {
+            eprintln!(
+                "[iskra:ipc] gui connected socket={} spawned_server={spawned}",
+                socket_path.display()
+            );
+        }
         Ok(Self {
             stream,
             reader: FrameReader::new(),
             writer: FrameWriter::new(),
+            debug_ipc,
         })
     }
 
@@ -48,7 +59,10 @@ impl ServerClient {
     }
 
     pub fn send(&mut self, msg: &ClientMsg) -> io::Result<()> {
-        self.writer.enqueue(msg)?;
+        let len = self.writer.enqueue(msg)?;
+        if self.debug_ipc.logs(msg.is_high_frequency()) {
+            eprintln!("[iskra:ipc] gui send {} bytes={len}", msg.name());
+        }
         self.writer.flush_nonblocking(&mut self.stream)
     }
 
@@ -61,10 +75,35 @@ impl ServerClient {
 
     pub fn read_messages(&mut self, out: &mut Vec<ServerMsg>) -> io::Result<bool> {
         let eof = self.reader.read_available(&mut self.stream)?;
-        while let Some(msg) = self.reader.next_message::<ServerMsg>()? {
-            out.push(msg);
+        loop {
+            match self.reader.next_message_sized::<ServerMsg>() {
+                Ok(Some((msg, len))) => {
+                    if self.debug_ipc.logs(msg.is_high_frequency()) {
+                        log_received(&msg, len);
+                    }
+                    out.push(msg);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if self.debug_ipc.enabled() {
+                        eprintln!("[iskra:ipc] gui undecodable frame from server: {e}");
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if eof && self.debug_ipc.enabled() {
+            eprintln!("[iskra:ipc] gui disconnected reason=\"closed by server\"");
         }
         Ok(eof)
+    }
+}
+
+/// `ISKRA_DEBUG_IPC` line for a message the GUI received.
+fn log_received(msg: &ServerMsg, len: usize) {
+    match msg.debug_detail() {
+        Some(detail) => eprintln!("[iskra:ipc] gui recv {} bytes={len} {detail}", msg.name()),
+        None => eprintln!("[iskra:ipc] gui recv {} bytes={len}", msg.name()),
     }
 }
 

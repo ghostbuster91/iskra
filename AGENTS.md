@@ -33,7 +33,7 @@ nix run .#bench -- --filter text_shape            # run a subset
 nix run .#vtebench / nix run .#notcurses-bench    # external throughput suites
 ```
 
-Debug telemetry env vars (zero overhead when unset): `ISKRA_DEBUG_RENDER`, `ISKRA_DEBUG_KEYS`, `ISKRA_DEBUG_MOUSE`, `ISKRA_DEBUG_OSC`. Config: `~/.config/iskra/config.toml`, overridable via `$ISKRA_CONFIG` / `--config`.
+Debug telemetry env vars (zero overhead when unset): `ISKRA_DEBUG_RENDER`, `ISKRA_DEBUG_KEYS`, `ISKRA_DEBUG_MOUSE`, `ISKRA_DEBUG_OSC`, `ISKRA_DEBUG_IPC` (`=all` adds frames/input). Config: `~/.config/iskra/config.toml`, overridable via `$ISKRA_CONFIG` / `--config`.
 
 ## Architecture
 

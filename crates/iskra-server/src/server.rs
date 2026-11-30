@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use iskra_config::Config;
+use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter};
 use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
@@ -312,8 +313,23 @@ struct ServerState {
     shell_override: Option<String>,
     debug_render: bool,
     debug_osc: bool,
+    debug_ipc: IpcDebug,
     start_time: Instant,
     last_reap_check: Instant,
+}
+
+/// `ISKRA_DEBUG_IPC` line for a message the server sent.
+fn log_sent(client_id: ClientId, msg: &ServerMsg, len: usize) {
+    match msg.debug_detail() {
+        Some(detail) => eprintln!(
+            "[iskra:ipc] srv client={client_id} send {} bytes={len} {detail}",
+            msg.name()
+        ),
+        None => eprintln!(
+            "[iskra:ipc] srv client={client_id} send {} bytes={len}",
+            msg.name()
+        ),
+    }
 }
 
 impl ServerState {
@@ -374,6 +390,7 @@ impl ServerState {
             shell_override,
             debug_render,
             debug_osc,
+            debug_ipc: IpcDebug::from_env(),
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
         }
@@ -395,12 +412,20 @@ impl ServerState {
         let token = self
             .loop_handle
             .insert_source(source, move |readiness, _, state: &mut ServerState| {
-                if readiness.writable && !state.handle_client_writable(client_id) {
-                    state.disconnect_client(client_id);
-                    return Ok(PostAction::Remove);
+                let result = if readiness.writable {
+                    state.handle_client_writable(client_id)
+                } else {
+                    Ok(())
                 }
-                if readiness.readable && !state.handle_client_readable(client_id) {
-                    state.disconnect_client(client_id);
+                .and_then(|()| {
+                    if readiness.readable {
+                        state.handle_client_readable(client_id)
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(reason) = result {
+                    state.disconnect_client(client_id, &reason);
                     return Ok(PostAction::Remove);
                 }
                 Ok(PostAction::Continue)
@@ -425,48 +450,70 @@ impl ServerState {
                 token: Some(token),
             },
         );
+        if self.debug_ipc.enabled() {
+            eprintln!("[iskra:ipc] srv client={client_id} connected");
+        }
         Ok(())
     }
 
-    fn handle_client_writable(&mut self, client_id: ClientId) -> bool {
+    /// Flush queued output. `Err` carries the reason to drop the client.
+    fn handle_client_writable(&mut self, client_id: ClientId) -> Result<(), String> {
         let Some(client) = self.clients.get_mut(&client_id) else {
-            return false;
+            return Err("unknown client".to_string());
         };
         if client.writer.is_empty() {
-            return true;
+            return Ok(());
         }
-        client.writer.flush_nonblocking(&mut client.stream).is_ok()
+        client
+            .writer
+            .flush_nonblocking(&mut client.stream)
+            .map_err(|e| format!("write failed: {e}"))
     }
 
-    fn handle_client_readable(&mut self, client_id: ClientId) -> bool {
+    /// Read and handle every complete message. `Err` carries the reason to drop the client.
+    fn handle_client_readable(&mut self, client_id: ClientId) -> Result<(), String> {
         let mut msgs = Vec::new();
         let eof = {
             let Some(client) = self.clients.get_mut(&client_id) else {
-                return false;
+                return Err("unknown client".to_string());
             };
-            let eof = match client.reader.read_available(&mut client.stream) {
-                Ok(eof) => eof,
-                Err(_) => return false,
-            };
-            loop {
-                match client.reader.next_message::<ClientMsg>() {
-                    Ok(Some(msg)) => msgs.push(msg),
-                    Ok(None) => break,
-                    Err(_) => return false,
-                }
+            let eof = client
+                .reader
+                .read_available(&mut client.stream)
+                .map_err(|e| format!("read failed: {e}"))?;
+            while let Some((msg, len)) = client
+                .reader
+                .next_message_sized::<ClientMsg>()
+                .map_err(|e| format!("undecodable frame: {e}"))?
+            {
+                msgs.push((msg, len));
             }
             eof
         };
 
-        for msg in msgs {
+        for (msg, len) in msgs {
+            if self.debug_ipc.logs(msg.is_high_frequency()) {
+                eprintln!(
+                    "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
+                    msg.name()
+                );
+            }
+            let name = msg.name();
             if !self.handle_client_msg(client_id, msg) {
-                return false;
+                return Err(format!("{name} ended the connection"));
             }
         }
-        !eof
+        if eof {
+            Err("closed by client".to_string())
+        } else {
+            Ok(())
+        }
     }
 
-    fn disconnect_client(&mut self, client_id: ClientId) {
+    fn disconnect_client(&mut self, client_id: ClientId, reason: &str) {
+        if self.debug_ipc.enabled() && self.clients.contains_key(&client_id) {
+            eprintln!("[iskra:ipc] srv client={client_id} disconnected reason={reason:?}");
+        }
         self.waiters.retain(|w| w.client_id != client_id);
         self.cancel_ui_prompts_for_client(client_id, false);
         let detached_session = if let Some(client) = self.clients.remove(&client_id) {
@@ -637,7 +684,7 @@ impl ServerState {
                     && c.writer.pending_bytes() >= MAX_EVENT_SUBSCRIBER_BUFFER_BYTES
             });
             if overloaded {
-                self.disconnect_client(cid);
+                self.disconnect_client(cid, "event subscriber fell behind");
             } else {
                 self.send_to_client(cid, &msg);
             }
@@ -698,31 +745,42 @@ impl ServerState {
     }
 
     fn send_to_client(&mut self, client_id: ClientId, msg: &ServerMsg) {
-        let dead = if let Some(client) = self.clients.get_mut(&client_id) {
-            if client.writer.enqueue(msg).is_err() {
-                true
-            } else {
-                client.writer.flush_nonblocking(&mut client.stream).is_err()
-            }
-        } else {
-            false
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
         };
-        if dead {
-            self.disconnect_client(client_id);
+        let result = client
+            .writer
+            .enqueue(msg)
+            .map_err(|e| format!("encode {} failed: {e}", msg.name()))
+            .and_then(|len| {
+                client
+                    .writer
+                    .flush_nonblocking(&mut client.stream)
+                    .map(|()| len)
+                    .map_err(|e| format!("write failed: {e}"))
+            });
+        match result {
+            Ok(len) => {
+                if self.debug_ipc.logs(msg.is_high_frequency()) {
+                    log_sent(client_id, msg, len);
+                }
+            }
+            Err(reason) => self.disconnect_client(client_id, &reason),
         }
     }
 
     fn flush_all_clients(&mut self) {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
-            let dead = if let Some(client) = self.clients.get_mut(&id) {
-                !client.writer.is_empty()
-                    && client.writer.flush_nonblocking(&mut client.stream).is_err()
-            } else {
-                false
-            };
-            if dead {
-                self.disconnect_client(id);
+            let failed = self.clients.get_mut(&id).and_then(|client| {
+                if client.writer.is_empty() {
+                    None
+                } else {
+                    client.writer.flush_nonblocking(&mut client.stream).err()
+                }
+            });
+            if let Some(e) = failed {
+                self.disconnect_client(id, &format!("write failed: {e}"));
             }
         }
     }

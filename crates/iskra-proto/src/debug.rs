@@ -1,0 +1,200 @@
+//! `ISKRA_DEBUG_IPC`: message-level logging of the client/server protocol.
+//!
+//! Logs carry only message names, sizes and a few server-generated details, never payloads, so
+//! typed keys, pasted text and screen contents stay out of them. Read once at startup; when unset,
+//! every log site is a single branch on a `Copy` enum.
+
+use crate::{ClientMsg, ServerMsg};
+
+/// How much protocol traffic `ISKRA_DEBUG_IPC` logs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IpcDebug {
+    /// Unset, empty or `0`.
+    #[default]
+    Off,
+    /// Any other value: connections, disconnects with their reason, and every message except the
+    /// high-frequency ones (frames, frame acks, key/mouse/scroll input, image data).
+    Control,
+    /// `all`: every message.
+    All,
+}
+
+impl IpcDebug {
+    /// Read `ISKRA_DEBUG_IPC`.
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("ISKRA_DEBUG_IPC").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            None | Some("") | Some("0") => Self::Off,
+            Some("all") => Self::All,
+            Some(_) => Self::Control,
+        }
+    }
+
+    /// Whether connection-level events (connect, disconnect, decode errors) are logged.
+    #[inline]
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Whether a message with this frequency class is logged.
+    #[inline]
+    pub fn logs(self, high_frequency: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Control => !high_frequency,
+            Self::All => true,
+        }
+    }
+}
+
+impl ClientMsg {
+    /// The variant name, for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "Hello",
+            Self::Attach { .. } => "Attach",
+            Self::Detach { .. } => "Detach",
+            Self::ResizeViewport { .. } => "ResizeViewport",
+            Self::KeyInput { .. } => "KeyInput",
+            Self::MouseInput { .. } => "MouseInput",
+            Self::WindowFocus { .. } => "WindowFocus",
+            Self::Paste { .. } => "Paste",
+            Self::Scroll { .. } => "Scroll",
+            Self::ScrollTop { .. } => "ScrollTop",
+            Self::ScrollBottom { .. } => "ScrollBottom",
+            Self::ScrollToRow { .. } => "ScrollToRow",
+            Self::SearchScrollback { .. } => "SearchScrollback",
+            Self::ExtractRange { .. } => "ExtractRange",
+            Self::JumpPrompt { .. } => "JumpPrompt",
+            Self::QueryCommandOutput { .. } => "QueryCommandOutput",
+            Self::QueryHyperlink { .. } => "QueryHyperlink",
+            Self::FrameAck { .. } => "FrameAck",
+            Self::ListSessions { .. } => "ListSessions",
+            Self::KillSession { .. } => "KillSession",
+            Self::GetLayout { .. } => "GetLayout",
+            Self::NewSession { .. } => "NewSession",
+            Self::NewTab { .. } => "NewTab",
+            Self::SelectTab { .. } => "SelectTab",
+            Self::RenameTab { .. } => "RenameTab",
+            Self::SplitPane { .. } => "SplitPane",
+            Self::ClosePane { .. } => "ClosePane",
+            Self::ToggleZoom { .. } => "ToggleZoom",
+            Self::FocusDirection { .. } => "FocusDirection",
+            Self::FocusPane { .. } => "FocusPane",
+            Self::ResizePane { .. } => "ResizePane",
+            Self::OpenPopup { .. } => "OpenPopup",
+            Self::ClosePopup { .. } => "ClosePopup",
+            Self::SwitchSession { .. } => "SwitchSession",
+            Self::GetOverview { .. } => "GetOverview",
+            Self::SubscribeOverview { .. } => "SubscribeOverview",
+            Self::SubscribeEvents { .. } => "SubscribeEvents",
+            Self::SetAgentStatus { .. } => "SetAgentStatus",
+            Self::WaitForStatus { .. } => "WaitForStatus",
+            Self::CloseTab { .. } => "CloseTab",
+            Self::SelectTabById { .. } => "SelectTabById",
+            Self::MoveTab { .. } => "MoveTab",
+            Self::SwapPane { .. } => "SwapPane",
+            Self::QueryAttention { .. } => "QueryAttention",
+            Self::OpenInEditor { .. } => "OpenInEditor",
+            Self::ReplyToWaiting { .. } => "ReplyToWaiting",
+            Self::SendText { .. } => "SendText",
+            Self::CapturePane { .. } => "CapturePane",
+            Self::SetTheme { .. } => "SetTheme",
+            Self::ReloadConfig { .. } => "ReloadConfig",
+            Self::RequestUiPrompt { .. } => "RequestUiPrompt",
+            Self::RespondUiPrompt { .. } => "RespondUiPrompt",
+            Self::DisplayRefresh { .. } => "DisplayRefresh",
+            Self::SetAgentSession { .. } => "SetAgentSession",
+        }
+    }
+
+    /// Messages sent many times per second during normal use.
+    pub fn is_high_frequency(&self) -> bool {
+        matches!(
+            self,
+            Self::KeyInput { .. }
+                | Self::MouseInput { .. }
+                | Self::Scroll { .. }
+                | Self::FrameAck { .. }
+        )
+    }
+}
+
+impl ServerMsg {
+    /// The variant name, for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Welcome { .. } => "Welcome",
+            Self::Attached { .. } => "Attached",
+            Self::LayoutUpdate { .. } => "LayoutUpdate",
+            Self::OverviewUpdate { .. } => "OverviewUpdate",
+            Self::FrameUpdate { .. } => "FrameUpdate",
+            Self::ImageData { .. } => "ImageData",
+            Self::ImageDrop { .. } => "ImageDrop",
+            Self::Sessions { .. } => "Sessions",
+            Self::PaneCreated { .. } => "PaneCreated",
+            Self::FocusMoved { .. } => "FocusMoved",
+            Self::CapturedText { .. } => "CapturedText",
+            Self::WaitResult { .. } => "WaitResult",
+            Self::SendRefused { .. } => "SendRefused",
+            Self::EditorOpenResult { .. } => "EditorOpenResult",
+            Self::AttentionQueue { .. } => "AttentionQueue",
+            Self::ClipboardSet { .. } => "ClipboardSet",
+            Self::DesktopNotification { .. } => "DesktopNotification",
+            Self::ProgressReport { .. } => "ProgressReport",
+            Self::Bell { .. } => "Bell",
+            Self::HyperlinkUri { .. } => "HyperlinkUri",
+            Self::SearchResults { .. } => "SearchResults",
+            Self::ExtractedText { .. } => "ExtractedText",
+            Self::CommandOutputRange { .. } => "CommandOutputRange",
+            Self::SessionClosed { .. } => "SessionClosed",
+            Self::ConfigReloaded { .. } => "ConfigReloaded",
+            Self::Event { .. } => "Event",
+            Self::UiPromptRequest { .. } => "UiPromptRequest",
+            Self::UiPromptCancel { .. } => "UiPromptCancel",
+            Self::UiPromptResponse { .. } => "UiPromptResponse",
+            Self::Ok { .. } => "Ok",
+            Self::Error { .. } => "Error",
+        }
+    }
+
+    /// Messages sent many times per second during normal use.
+    pub fn is_high_frequency(&self) -> bool {
+        matches!(self, Self::FrameUpdate { .. } | Self::ImageData { .. })
+    }
+
+    /// A short, payload-free detail worth logging next to the name, if any.
+    pub fn debug_detail(&self) -> Option<String> {
+        match self {
+            Self::Error { message } => Some(format!("message={message:?}")),
+            Self::SendRefused { reason, .. } => Some(format!("reason={reason:?}")),
+            Self::Event(ev) => Some(format!("event={}", ev.kind.event_name())),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IpcDebug;
+
+    #[test]
+    fn parses_levels() {
+        assert_eq!(IpcDebug::parse(None), IpcDebug::Off);
+        assert_eq!(IpcDebug::parse(Some("")), IpcDebug::Off);
+        assert_eq!(IpcDebug::parse(Some("0")), IpcDebug::Off);
+        assert_eq!(IpcDebug::parse(Some("1")), IpcDebug::Control);
+        assert_eq!(IpcDebug::parse(Some("all")), IpcDebug::All);
+    }
+
+    #[test]
+    fn control_level_skips_high_frequency_messages() {
+        assert!(!IpcDebug::Off.logs(false));
+        assert!(IpcDebug::Control.logs(false));
+        assert!(!IpcDebug::Control.logs(true));
+        assert!(IpcDebug::All.logs(true));
+    }
+}
