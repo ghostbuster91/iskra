@@ -1,0 +1,119 @@
+# iskra configuration (`~/.config/iskra/config.toml`)
+# Changes are hot-reloaded live by `iskra-gui` (or via `iskra reload-config` / `Ctrl+Shift+R`).
+
+[font]
+# Leave commented to auto-select JetBrains Mono Nerd Font / monospace.
+# family = "JetBrains Mono Nerd Font"
+size = 12.0
+line_height = 1.25
+
+[window]
+padding = 6.0
+width = 1000
+height = 680
+
+[terminal]
+scrollback_lines = 100000
+# shell = "/run/current-system/sw/bin/zsh"
+
+[theme]
+# Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
+# catppuccin-mocha, catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord
+name = "kanagawa"
+# Optional color overrides on top of the selected theme:
+# foreground = "#dcd7ba"
+# background = "#1f1f28"
+# cursor = "#c8c093"
+# color4 = "#7e9cd8"
+
+[theme.chrome]
+# All GPU chrome colors are derived automatically from [theme].
+# Uncomment any field below to override it:
+# active_border = "#7e9cd8"
+# inactive_dim_alpha = 0.22
+
+[keys]
+# Prefix key for tmux-style multiplexing ("ctrl+b", "ctrl+a", "ctrl+space", or "none").
+leader = "ctrl+b"
+
+[keys.direct]
+# Override or add direct keybindings (use "none" to unbind a default):
+# "ctrl+equal" = "font_increase"
+# "ctrl+minus" = "font_decrease"
+# "ctrl+0" = "font_reset"
+# "ctrl+shift+r" = "reload_config"
+# "ctrl+shift+space" = "flash_jump"
+# "ctrl+shift+f" = "search_scrollback"
+# "ctrl+shift+x" = "enter_copy_mode"
+# "ctrl+shift+h" = "hints"
+# "ctrl+shift+p" = "command_palette"
+# "ctrl+shift+a" = "next_attention"
+
+[keys.leader_bindings]
+# Override or add post-leader keybindings:
+# "r" = "reload_config"
+# "[" = "enter_copy_mode"
+# "s" = "flash_jump"
+# "/" = "search_scrollback"
+# "u" = "hints"
+# "b" = "toggle_sidebar"
+# "B" = "focus_sidebar"
+# "a" = "next_attention"
+# "w" = "session_switcher"
+# ":" = "command_palette"
+# "&" = "close_tab"
+
+[sidebar]
+enabled = false
+width_cols = 28
+
+[notifications]
+# Desktop notification when an agent needs you while the iskra window is unfocused.
+# Clicking it focuses that agent's pane; "Approve" answers a permission prompt.
+agents = true
+agent_states = ["waiting", "error", "done"]
+
+[notifications.approve_keys]
+# Key the "Approve" button sends, by OSC 7501 `app=` (e.g. AGENT_APP for
+# contrib/hooks/agent-status.sh). "*" applies to any app; "none" removes the button.
+claude-code = "1"
+claude = "1"
+codex = "y"
+
+[agents]
+# Sending command output to an agent (Copy Mode `a`, palette "Agent: Send Last Command Output",
+# hint action SEND, `iskra send --from-last-output`). Output above this many bytes is written to a
+# file and pasted as `@<path>`; 0 always uses a file.
+send_inline_max_bytes = 16384
+# Where those files go (mode 0600, pruned after a day). `~` and `$VAR` expand; a relative path is
+# resolved against the agent pane's cwd, e.g. ".iskra/context" for an agent sandboxed to its worktree.
+# Default: "$XDG_RUNTIME_DIR/iskra/context".
+# context_dir = "~/.cache/iskra/context"
+
+[graphics]
+# Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).
+enabled = true
+# Per-pane image storage limit in MiB (0 disables image storage).
+storage_limit_mb = 320
+# Allowed transmission media besides direct (inline) data:
+allow_file = true
+allow_temp_file = true
+allow_shared_mem = true
+
+[worktree]
+dir_suffix = "__worktrees"
+default_agent = "claude"
+merge_strategy = "rebase"
+# base_branch = "main"
+# default_layout = "dev"
+# copy_files = [".env"]
+# symlink_files = ["node_modules"]
+# post_create = ["direnv allow"]
+
+# Declarative multi-pane layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`:
+# [layouts.dev]
+# panes = [
+#   { command = "nvim", focus = true },
+#   { split = "horizontal", ratio = 0.55, command = "<agent>" },
+#   { split = "vertical", ratio = 0.65 },
+# ]
