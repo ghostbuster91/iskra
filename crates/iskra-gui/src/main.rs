@@ -6,7 +6,9 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iskra_config::{ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, default_config_path};
+use iskra_config::{
+    ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette, default_config_path,
+};
 use iskra_gui::agent_send;
 use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
@@ -161,6 +163,12 @@ struct AgentNotice {
 /// the GUI starts doesn't announce an agent that has been waiting for an hour.
 const AGENT_NOTIFY_MAX_AGE_MS: u64 = 10_000;
 
+/// Theme in effect before the theme picker opened, and the theme currently previewed.
+struct ThemePreview {
+    original: ThemePalette,
+    shown: String,
+}
+
 struct Toast {
     title: String,
     body: String,
@@ -271,6 +279,8 @@ struct App {
     modifiers: Modifiers,
     keys: KeyDispatcher,
     needs_redraw: bool,
+    /// Live preview while the theme picker is open (see `sync_theme_preview`).
+    theme_preview: Option<ThemePreview>,
     pending_frame_ack: Option<u64>,
     last_ipc_ms: f64,
     last_ipc_msgs: usize,
@@ -822,6 +832,7 @@ impl App {
             return;
         }
         self.needs_redraw = false;
+        self.sync_theme_preview();
 
         let t0 = if self.debug_render {
             Some(Instant::now())
@@ -1858,6 +1869,47 @@ impl App {
                 return;
             }
         };
+        self.set_theme(palette);
+        let theme_name = self.config.theme.name.clone();
+        self.show_toast("Theme", theme_name, Duration::from_millis(1600));
+    }
+
+    /// Preview the highlighted theme while the theme picker is open, and restore the original
+    /// theme once the picker closes without a pick (Esc, or replaced by another modal).
+    /// Runs before each redraw, so every way of moving the selection (keys, wheel, filter
+    /// typing, paste) is covered; it is a single `None` check when no picker is open.
+    fn sync_theme_preview(&mut self) {
+        let Some(preview) = self.theme_preview.as_mut() else {
+            return;
+        };
+        let picker = self
+            .modal
+            .as_ref()
+            .filter(|m| m.origin == ModalOrigin::SwitchTheme);
+        let Some(picker) = picker else {
+            let original = self.theme_preview.take().map(|p| p.original);
+            if let Some(original) = original {
+                self.set_theme(original);
+            }
+            return;
+        };
+        // No match for the filter: keep showing whatever is previewed.
+        let Some(name) = picker.highlighted_value() else {
+            return;
+        };
+        if name == preview.shown {
+            return;
+        }
+        preview.shown = name.to_string();
+        let name = preview.shown.clone();
+        // An unreadable theme file just isn't previewed; picking it reports the error.
+        if let Ok(palette) = iskra_config::theme_file::resolve_theme(&name) {
+            self.set_theme(palette);
+        }
+    }
+
+    /// Make `palette` the active theme for the GUI chrome and (via the server) every pane.
+    fn set_theme(&mut self, palette: ThemePalette) {
         self.config.theme = palette;
         self.chrome_colors = self.config.chrome_colors();
         self.fallback_frame.default_fg = Rgb::new(
@@ -1873,8 +1925,6 @@ impl App {
         let _ = self.client.send(&ClientMsg::SetTheme {
             theme: self.config.wire_theme(),
         });
-        let theme_name = self.config.theme.name.clone();
-        self.show_toast("Theme", theme_name, Duration::from_millis(1600));
     }
 
     fn spawn_layout_from_palette(&mut self, layout_name: &str) {
@@ -1940,6 +1990,10 @@ impl App {
                                     self.dispatch_local_action(local, WireKeyAction::Press);
                                 }
                                 PaletteAction::SwitchThemePrompt => {
+                                    self.theme_preview = Some(ThemePreview {
+                                        original: self.config.theme.clone(),
+                                        shown: self.config.theme.name.clone(),
+                                    });
                                     self.modal =
                                         Some(UiModal::theme_picker(&self.config.theme.name));
                                 }
@@ -1988,6 +2042,8 @@ impl App {
                         }
                     }
                     ModalOrigin::SwitchTheme => {
+                        // Committed: the preview becomes the theme, nothing to restore.
+                        self.theme_preview = None;
                         if let Some(name) = values.first() {
                             self.apply_live_theme(name);
                         }
@@ -3950,6 +4006,7 @@ fn main() -> std::process::ExitCode {
         modifiers: Modifiers::default(),
         keys,
         needs_redraw: true,
+        theme_preview: None,
         pending_frame_ack: None,
         last_ipc_ms: 0.0,
         last_ipc_msgs: 0,

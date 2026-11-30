@@ -185,7 +185,7 @@ Files are private (`0600`, directory `0700`) and pruned after a day.
 
 ## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
 
-`iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.
+`iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, which previews the highlighted theme live as you move through the list and restores the previous one on `Esc`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.
 
 External scripts, shell functions, and coding agents can invoke the exact same native GPU modals (`rex.ui.input` / `rex.ui.pick` equivalents) over IPC without blocking background panes:
 

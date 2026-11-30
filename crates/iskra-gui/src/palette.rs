@@ -601,6 +601,18 @@ impl UiModal {
         }
     }
 
+    /// Value of the highlighted row of a single-select picker (`None` for inputs, multi-select
+    /// pickers, or when the filter matches nothing).
+    pub fn highlighted_value(&self) -> Option<&str> {
+        match &self.kind {
+            ModalKind::Pick(st) if !st.multi => st
+                .filtered
+                .get(st.selected_pos)
+                .map(|&(idx, _)| st.options[idx].value.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn paste_text(&mut self, text: &str) -> bool {
         // Take the first line for single-line modal prompts.
         let first_line = text.lines().next().unwrap_or("");
@@ -1102,6 +1114,35 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn highlighted_value_follows_selection_and_filter() {
+        let opt = |v: &str| WirePickOption {
+            value: v.to_string(),
+            label: v.to_string(),
+            detail: None,
+        };
+        let mut modal = UiModal {
+            origin: ModalOrigin::SwitchTheme,
+            kind: ModalKind::Pick(PickModalState::new(
+                "Switch Theme".to_string(),
+                None,
+                String::new(),
+                vec![opt("kanagawa"), opt("nord"), opt("Dracula")],
+                false,
+                false,
+            )),
+        };
+        let mods = Modifiers::default();
+        assert_eq!(modal.highlighted_value(), Some("kanagawa"));
+        modal.handle_key(Key::ArrowDown, None, &mods);
+        assert_eq!(modal.highlighted_value(), Some("nord"));
+        assert!(modal.handle_scroll(1));
+        assert_eq!(modal.highlighted_value(), Some("Dracula"));
+        assert!(modal.paste_text("zzz"));
+        assert_eq!(modal.highlighted_value(), None);
+        assert_eq!(UiModal::new_session_input().highlighted_value(), None);
     }
 
     #[test]
