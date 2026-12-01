@@ -74,12 +74,41 @@ impl FrameReader {
 
     /// Read all currently available bytes from a non-blocking stream.
     /// Returns `Ok(true)` if the peer closed the connection (EOF).
+    /// Fails early if a frame header declares more than `MAX_FRAME_LEN` bytes or the unread
+    /// buffer would grow past `MAX_FRAME_LEN + 4`.
     pub fn read_available<R: Read>(&mut self, reader: &mut R) -> io::Result<bool> {
         let mut tmp = [0u8; 16 * 1024];
         loop {
             match reader.read(&mut tmp) {
                 Ok(0) => return Ok(true),
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if self.offset > 0 && (self.buf.len() - self.offset) + n > MAX_FRAME_LEN + 4 {
+                        self.buf.drain(..self.offset);
+                        self.offset = 0;
+                    }
+                    let unread = self.buf.len() - self.offset;
+                    if unread + n > MAX_FRAME_LEN + 4 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incoming read buffer exceeds MAX_FRAME_LEN",
+                        ));
+                    }
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    if self.buf.len() - self.offset >= 4 {
+                        let len = u32::from_le_bytes([
+                            self.buf[self.offset],
+                            self.buf[self.offset + 1],
+                            self.buf[self.offset + 2],
+                            self.buf[self.offset + 3],
+                        ]) as usize;
+                        if len > MAX_FRAME_LEN {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "incoming frame exceeds MAX_FRAME_LEN",
+                            ));
+                        }
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),

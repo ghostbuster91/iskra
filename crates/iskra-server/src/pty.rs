@@ -5,6 +5,10 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr;
 
+/// Upper bound on buffered writes queued for a single PTY whose foreground process is not
+/// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
+const MAX_PENDING_WRITE_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct PtySpawnConfig<'a> {
     pub cols: u16,
     pub rows: u16,
@@ -204,6 +208,12 @@ impl Pty {
     pub fn queue_write(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
+        }
+        if self.pending_write.len().saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
+            let _ = self.flush_writes();
+            if self.pending_write.len().saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
+                return;
+            }
         }
         self.pending_write.extend_from_slice(data);
         let _ = self.flush_writes();

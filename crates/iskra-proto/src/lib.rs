@@ -152,12 +152,14 @@ impl WireAgentSession {
     pub const MAX_APP_LEN: usize = 32;
     pub const MAX_PATH_LEN: usize = 4096;
 
-    /// Whether `id` is safe to pass as a command-line argument: `[A-Za-z0-9._-]{1,128}`, not
-    /// starting with `-` (so it can never be read as a flag).
+    /// Whether `id` is safe to pass as a command-line argument or filename component:
+    /// `[A-Za-z0-9._-]{1,128}`, not starting with `-`, and not `.` or `..`.
     pub fn is_valid_id(id: &str) -> bool {
         !id.is_empty()
             && id.len() <= Self::MAX_ID_LEN
             && !id.starts_with('-')
+            && id != "."
+            && id != ".."
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -166,26 +168,47 @@ impl WireAgentSession {
     /// Validate every field; the server rejects (never truncates) an invalid record.
     pub fn validate(&self) -> Result<(), String> {
         if !Self::is_valid_id(&self.id) {
-            return Err(format!("invalid agent session id `{}`", self.id));
+            return Err(format!(
+                "invalid agent session id `{}`",
+                truncate_for_error(&self.id, 64)
+            ));
         }
         let app_ok = !self.app.is_empty()
             && self.app.len() <= Self::MAX_APP_LEN
+            && !self.app.starts_with('-')
             && self
                 .app
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         if !app_ok {
-            return Err(format!("invalid agent app `{}`", self.app));
+            return Err(format!(
+                "invalid agent app `{}`",
+                truncate_for_error(&self.app, 64)
+            ));
         }
         for (name, path) in [("transcript", &self.transcript), ("cwd", &self.cwd)] {
             if let Some(p) = path
-                && (p.is_empty() || p.len() > Self::MAX_PATH_LEN || p.contains('\0'))
+                && (p.is_empty()
+                    || p.len() > Self::MAX_PATH_LEN
+                    || p.bytes().any(|b| b < 0x20 || b == 0x7f))
             {
                 return Err(format!("invalid agent session {name} path"));
             }
         }
         Ok(())
     }
+}
+
+/// Truncate an untrusted string for inclusion in diagnostic error messages.
+pub fn truncate_for_error(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
 }
 
 /// Metadata of a completed agent turn (Agent Turn Protocol, `OSC 7502`, or `iskra set-turn`).
@@ -1688,20 +1711,44 @@ mod tests {
                 .is_ok()
         );
         assert!(session("codex", "rollout.v2_x").validate().is_ok());
-        for bad_id in ["", "-rf", "a b", "a;b", "a/b", "$(x)", &"x".repeat(129)] {
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "-rf",
+            "a b",
+            "a;b",
+            "a/b",
+            "$(x)",
+            &"x".repeat(129),
+        ] {
             assert!(session("codex", bad_id).validate().is_err(), "{bad_id:?}");
         }
-        for bad_app in ["", "claude code", &"a".repeat(33)] {
+        for bad_app in ["", "-codex", "claude code", &"a".repeat(33)] {
             assert!(session(bad_app, "abc").validate().is_err(), "{bad_app:?}");
         }
         let mut s = session("codex", "abc");
         s.cwd = Some(String::new());
+        assert!(s.validate().is_err());
+        s.cwd = Some("/tmp/bad\npath".to_string());
         assert!(s.validate().is_err());
         s.cwd = None;
         s.transcript = Some("a\0b".to_string());
         assert!(s.validate().is_err());
         s.transcript = None;
         assert!(s.validate().is_ok());
+
+        // Oversized invalid fields are truncated in error messages.
+        let huge = "x".repeat(500);
+        let err = session("codex", &huge).validate().unwrap_err();
+        assert!(err.len() < 120, "error message too long: {}", err.len());
+
+        // FrameReader rejects oversized frame header on the first chunk.
+        let mut bad_frame = ((framing::MAX_FRAME_LEN as u32) + 1).to_le_bytes().to_vec();
+        bad_frame.extend_from_slice(&[0u8; 32]);
+        let mut slice = bad_frame.as_slice();
+        let mut reader = FrameReader::new();
+        assert!(reader.read_available(&mut slice).is_err());
     }
 
     #[test]

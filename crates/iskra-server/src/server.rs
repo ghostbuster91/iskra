@@ -57,6 +57,16 @@ const PTY_READ_CHUNK: usize = 64 * 1024;
 const PTY_READ_BUDGET: usize = 256 * 1024;
 /// Slowest pacing a display report may select (keeps sub-30 Hz reports from feeling laggy).
 const BURST_FRAME_MAX_INTERVAL: Duration = Duration::from_millis(33);
+/// Hard upper bounds on terminal grid dimensions to prevent OOM from bogus resize/new-session requests.
+const MAX_TERM_COLS: u16 = 1024;
+const MAX_TERM_ROWS: u16 = 512;
+/// Hard upper bounds on concurrent sessions and panes in one daemon.
+const MAX_SESSIONS: usize = 128;
+const MAX_PANES: usize = 512;
+
+fn clamp_term_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(1, MAX_TERM_COLS), rows.clamp(1, MAX_TERM_ROWS))
+}
 
 /// Whether unprompted output is still inside its [`OUTPUT_SETTLE`] quiet period: more output
 /// arrived less than `OUTPUT_SETTLE` ago, and the first unsent output is younger than `cap`.
@@ -871,8 +881,7 @@ impl ServerState {
                 cell_height_px,
             } => {
                 let target_name = session.unwrap_or_else(|| "main".to_string());
-                let cols = cols.max(1);
-                let rows = rows.max(1);
+                let (cols, rows) = clamp_term_size(cols, rows);
                 let cw = cell_width_px.max(1);
                 let ch = cell_height_px.max(1);
 
@@ -969,10 +978,11 @@ impl ServerState {
                 cell_height_px,
             } => {
                 if let Some(sid) = self.resolve_session(client_id, None) {
+                    let (cols, rows) = clamp_term_size(cols, rows);
                     self.resize_session_viewport(
                         sid,
-                        cols.max(1),
-                        rows.max(1),
+                        cols,
+                        rows,
                         cell_width_px.max(1),
                         cell_height_px.max(1),
                     );
@@ -1334,11 +1344,23 @@ impl ServerState {
                 pinned,
                 hidden,
             } => {
-                if name.is_empty() || self.sessions.values().any(|s| s.name == name) {
+                if name.trim().is_empty() {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::Error {
-                            message: format!("session `{name}` already exists"),
+                            message: "session name cannot be empty".to_string(),
+                        },
+                    );
+                    return true;
+                }
+                if self.sessions.values().any(|s| s.name == name) {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!(
+                                "session `{}` already exists",
+                                iskra_proto::truncate_for_error(&name, 64)
+                            ),
                         },
                     );
                     return true;
@@ -1351,7 +1373,8 @@ impl ServerState {
                 };
                 // Client-less sessions have no cell metrics; 8×16 px keeps pixel-size
                 // reports (`CSI 14 t`, kitty graphics) plausible.
-                match self.create_session_with(name, cols.max(1), rows.max(1), 8, 16, spawn) {
+                let (cols, rows) = clamp_term_size(cols, rows);
+                match self.create_session_with(name, cols, rows, 8, 16, spawn) {
                     Ok(sid) => {
                         let s = &self.sessions[&sid];
                         let (tab, pane) = (s.active_tab().id, s.focused_pane());
@@ -1978,7 +2001,10 @@ impl ServerState {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::Error {
-                            message: format!("invalid status id `{record_id}`"),
+                            message: format!(
+                                "invalid status id `{}`",
+                                iskra_proto::truncate_for_error(record_id, 64)
+                            ),
                         },
                     );
                 } else if let Some(ref app_name) = app
@@ -1987,7 +2013,10 @@ impl ServerState {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::Error {
-                            message: format!("invalid status app `{app_name}`"),
+                            message: format!(
+                                "invalid status app `{}`",
+                                iskra_proto::truncate_for_error(app_name, 64)
+                            ),
                         },
                     );
                 } else if let Some(pct) = progress
@@ -2012,7 +2041,10 @@ impl ServerState {
                     WireTurnOp::Abort => None,
                 };
                 let message = if app.is_some_and(|a| !iskra_vt::osc7501::is_valid_app(a)) {
-                    Some(format!("invalid agent app `{}`", app.unwrap_or_default()))
+                    Some(format!(
+                        "invalid agent app `{}`",
+                        iskra_proto::truncate_for_error(app.unwrap_or_default(), 64)
+                    ))
                 } else if !self.panes.contains_key(&pane) {
                     Some(format!("pane {} not found", pane.0))
                 } else {
@@ -2503,11 +2535,15 @@ impl ServerState {
         cwd: Option<&str>,
         command: Option<&[String]>,
     ) -> io::Result<PaneId> {
+        if self.panes.len() >= MAX_PANES {
+            return Err(io::Error::other(format!(
+                "pane limit ({MAX_PANES}) reached"
+            )));
+        }
         let pane_id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
 
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        let (cols, rows) = clamp_term_size(cols, rows);
         let mut terminal = Terminal::new_with_config(
             cols,
             rows,
@@ -2696,6 +2732,12 @@ impl ServerState {
         cell_height_px: u32,
         spawn: SessionSpawn,
     ) -> io::Result<SessionId> {
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::other(format!(
+                "session limit ({MAX_SESSIONS}) reached"
+            )));
+        }
+        let (cols, rows) = clamp_term_size(cols, rows);
         let session_id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let tab_id = TabId(self.next_tab_id);
@@ -3030,8 +3072,9 @@ impl ServerState {
             if s.size_pinned {
                 return;
             }
-            s.total_cols = cols.max(1);
-            s.total_rows = rows.max(1);
+            let (cols, rows) = clamp_term_size(cols, rows);
+            s.total_cols = cols;
+            s.total_rows = rows;
             s.cell_width_px = cell_width_px.max(1);
             s.cell_height_px = cell_height_px.max(1);
         }
