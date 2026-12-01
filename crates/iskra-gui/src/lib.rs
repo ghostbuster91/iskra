@@ -18,6 +18,7 @@ pub mod renderer;
 pub mod selection;
 pub mod sidebar;
 pub mod text;
+pub mod titlebar;
 pub mod watch;
 
 use iskra_proto::PROTOCOL_VERSION;

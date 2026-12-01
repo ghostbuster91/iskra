@@ -11,6 +11,9 @@ line_height = 1.25
 padding = 6.0
 width = 1000
 height = 680
+# Window title bar (drawn by iskra on compositors without server-side decorations,
+# e.g. GNOME). `false` hides it, and asks KDE & co. to drop theirs too.
+titlebar = true
 
 [terminal]
 scrollback_lines = 100000

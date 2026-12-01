@@ -14,6 +14,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0006](0006-kitty-graphics-forwarding.md) | Kitty Graphics Forwarding & GPU Compositing | Accepted |
 | [0010](0010-agent-replies-in-band-as-content.md) | Agent Replies Travel as Content (`OSC 7502`); Turn Starts Are Tracked Marks | Accepted |
 | [0011](0011-agent-session-identity-and-cli-adapters.md) | Agent Session Identity Is Opaque Pane Metadata; Agent Behavior Lives in CLI Adapters | Accepted |
+| [0012](0012-client-side-title-bar.md) | GPU-Drawn Client-Side Title Bar | Accepted |
 
 Numbers 0007–0009 are unused.
 

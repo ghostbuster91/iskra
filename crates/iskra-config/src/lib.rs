@@ -228,6 +228,9 @@ pub struct WindowConfig {
     pub padding: f32,
     pub width: u32,
     pub height: u32,
+    /// Show the window title bar. Drawn by iskra itself when the compositor doesn't
+    /// provide server-side decorations (GNOME); `false` also asks KDE & co. to drop theirs.
+    pub titlebar: bool,
 }
 
 impl Default for WindowConfig {
@@ -236,6 +239,7 @@ impl Default for WindowConfig {
             padding: DEFAULT_PADDING_LOGICAL,
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
+            titlebar: true,
         }
     }
 }
@@ -836,6 +840,10 @@ fn parse_window_section(
                 Some(h) if h >= 160 => out.height = (h as u32).min(8192),
                 _ => warnings.push("`window.height` must be an integer >= 160".to_string()),
             },
+            "titlebar" => match v.as_bool() {
+                Some(b) => out.titlebar = b,
+                None => warnings.push("`window.titlebar` must be a boolean".to_string()),
+            },
             other => warnings.push(format!("unknown key `window.{other}`")),
         }
     }
@@ -1369,6 +1377,21 @@ mod tests {
         assert_eq!(cfg.theme.name, "kanagawa");
         assert!((cfg.font.size - 12.0).abs() < 1e-4);
         assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "b");
+    }
+
+    #[test]
+    fn window_titlebar_defaults_on_and_parses() {
+        assert!(WindowConfig::default().titlebar);
+        let (cfg, warnings) = Config::parse_toml("[window]\ntitlebar = false\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!cfg.window.titlebar);
+
+        let (cfg, warnings) = Config::parse_toml("[window]\ntitlebar = \"no\"\n").unwrap();
+        assert_eq!(
+            warnings,
+            vec!["`window.titlebar` must be a boolean".to_string()]
+        );
+        assert!(cfg.window.titlebar);
     }
 
     #[test]
