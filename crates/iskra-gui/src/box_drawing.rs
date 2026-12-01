@@ -209,6 +209,9 @@ impl Canvas {
     fn rect(&mut self, x0: i32, x1: i32, y0: i32, y1: i32) {
         let (x0, x1) = (x0.clamp(0, self.w), x1.clamp(0, self.w));
         let (y0, y1) = (y0.clamp(0, self.h), y1.clamp(0, self.h));
+        if x0 >= x1 {
+            return;
+        }
         for y in y0..y1 {
             let row = (y * self.w) as usize;
             self.px[row + x0 as usize..row + x1 as usize].fill(255);

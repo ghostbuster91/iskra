@@ -155,6 +155,60 @@ pub fn agent_state_glyph(state: WireAgentState) -> &'static str {
     }
 }
 
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn tab_process(t: &iskra_proto::TabOverview) -> Option<&str> {
+    t.panes
+        .iter()
+        .find(|p| p.id == t.active_pane)
+        .or_else(|| t.panes.first())
+        .and_then(|p| p.process.as_deref())
+}
+
+fn tab_waiting_pane(t: &iskra_proto::TabOverview) -> Option<PaneId> {
+    t.panes
+        .iter()
+        .find(|p| {
+            p.agent
+                .as_ref()
+                .is_some_and(|a| a.state == WireAgentState::Waiting)
+        })
+        .map(|p| p.id)
+}
+
+fn tab_matches_filter(t: &iskra_proto::TabOverview, sess_matches: bool, needle: &str) -> bool {
+    if sess_matches || needle.is_empty() {
+        return true;
+    }
+    contains_ascii_icase(&t.name, needle)
+        || tab_process(t).is_some_and(|p| contains_ascii_icase(p, needle))
+        || t.agent.as_ref().is_some_and(|a| {
+            a.state.as_str().contains(needle)
+                || contains_ascii_icase(&a.message, needle)
+                || a.title
+                    .as_deref()
+                    .is_some_and(|ti| contains_ascii_icase(ti, needle))
+                || a.app
+                    .as_deref()
+                    .is_some_and(|ap| contains_ascii_icase(ap, needle))
+                || a.id
+                    .as_deref()
+                    .is_some_and(|id| contains_ascii_icase(id, needle))
+                || a.kind.is_some_and(|k| k.as_str().contains(needle))
+        })
+}
+
 pub struct SidebarState {
     pub open: bool,
     pub focused: bool,
@@ -187,14 +241,50 @@ impl SidebarState {
     }
 
     /// Waiting agent pane under the cursor while the dock has keyboard focus.
-    pub fn selected_waiting_pane(&self, current_session: &str) -> Option<PaneId> {
+    ///
+    /// Walks `self.overview` without allocating `SidebarRow`s because the event loop checks this
+    /// on every tick while the dock is focused.
+    pub fn selected_waiting_pane(&self, _current_session: &str) -> Option<PaneId> {
         if !self.open || !self.focused || self.switcher_open {
             return None;
         }
-        match self.visible_rows(current_session).get(self.selected_idx) {
-            Some(SidebarRow::Tab { waiting_pane, .. }) => *waiting_pane,
-            _ => None,
+        let trimmed = self.filter.trim();
+        let needle_owned;
+        let needle = if trimmed.is_empty() {
+            ""
+        } else {
+            needle_owned = trimmed.to_ascii_lowercase();
+            &needle_owned
+        };
+        let mut row_idx = 0usize;
+        for s in &self.overview {
+            let sess_matches = needle.is_empty() || contains_ascii_icase(&s.name, needle);
+            let mut session_emitted = false;
+            if sess_matches {
+                if row_idx == self.selected_idx {
+                    return None;
+                }
+                row_idx += 1;
+                session_emitted = true;
+            }
+            for t in &s.tabs {
+                if !tab_matches_filter(t, sess_matches, needle) {
+                    continue;
+                }
+                if !session_emitted {
+                    if row_idx == self.selected_idx {
+                        return None;
+                    }
+                    row_idx += 1;
+                    session_emitted = true;
+                }
+                if row_idx == self.selected_idx {
+                    return tab_waiting_pane(t);
+                }
+                row_idx += 1;
+            }
         }
+        None
     }
 
     /// Drop reply mode and the preview once they no longer match the selected waiting pane.
@@ -281,44 +371,10 @@ impl SidebarState {
         let mut rows = Vec::new();
         for s in &self.overview {
             let is_cur_sess = s.name == current_session;
-            let sess_matches = needle.is_empty() || s.name.to_ascii_lowercase().contains(&needle);
+            let sess_matches = needle.is_empty() || contains_ascii_icase(&s.name, &needle);
             let mut matching_tabs = Vec::new();
             for t in &s.tabs {
-                let proc_name = t
-                    .panes
-                    .iter()
-                    .find(|p| p.id == t.active_pane)
-                    .or_else(|| t.panes.first())
-                    .and_then(|p| p.process.clone());
-                let tab_matches = sess_matches
-                    || t.name.to_ascii_lowercase().contains(&needle)
-                    || proc_name
-                        .as_deref()
-                        .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
-                    || t.agent.as_ref().is_some_and(|a| {
-                        a.state.as_str().contains(&needle)
-                            || a.message.to_ascii_lowercase().contains(&needle)
-                            || a.title
-                                .as_deref()
-                                .is_some_and(|ti| ti.to_ascii_lowercase().contains(&needle))
-                            || a.app
-                                .as_deref()
-                                .is_some_and(|ap| ap.to_ascii_lowercase().contains(&needle))
-                            || a.id
-                                .as_deref()
-                                .is_some_and(|id| id.to_ascii_lowercase().contains(&needle))
-                            || a.kind.is_some_and(|k| k.as_str().contains(&needle))
-                    });
-                if tab_matches {
-                    let waiting_pane = t
-                        .panes
-                        .iter()
-                        .find(|p| {
-                            p.agent
-                                .as_ref()
-                                .is_some_and(|a| a.state == WireAgentState::Waiting)
-                        })
-                        .map(|p| p.id);
+                if tab_matches_filter(t, sess_matches, &needle) {
                     matching_tabs.push(SidebarRow::Tab {
                         session_name: s.name.clone(),
                         tab_id: t.id,
@@ -328,8 +384,8 @@ impl SidebarState {
                         active_in_session: t.active,
                         is_current: is_cur_sess && t.active,
                         agent: t.agent.clone(),
-                        process: proc_name,
-                        waiting_pane,
+                        process: tab_process(t).map(str::to_string),
+                        waiting_pane: tab_waiting_pane(t),
                     });
                 }
             }
@@ -808,5 +864,29 @@ mod tests {
             preview_lines(screen),
             vec!["old", "Allow edit?", "❯ 1. Yes", "2. No"]
         );
+    }
+
+    #[test]
+    fn selected_waiting_pane_matches_visible_rows_unfiltered_and_filtered() {
+        let mut sb = SidebarState::new(true, 28);
+        sb.set_overview(sample_overview(), "iskra");
+        sb.focus_dock("iskra");
+
+        for filter in ["", "AUTH", "waiting", "ops", "nope"] {
+            sb.filter = filter.to_string();
+            let rows = sb.visible_rows("iskra");
+            for idx in 0..=rows.len() {
+                sb.selected_idx = idx;
+                let expected = match rows.get(idx) {
+                    Some(SidebarRow::Tab { waiting_pane, .. }) => *waiting_pane,
+                    _ => None,
+                };
+                assert_eq!(
+                    sb.selected_waiting_pane("iskra"),
+                    expected,
+                    "mismatch for filter={filter:?} idx={idx}"
+                );
+            }
+        }
     }
 }

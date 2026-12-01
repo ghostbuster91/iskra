@@ -253,8 +253,8 @@ struct App {
     /// Focus sequence per pane (higher = more recent), to prefer the last-used agent.
     focus_recency: HashMap<PaneId, u64>,
     focus_seq: u64,
-    /// When the waiting-agent preview was last captured (refreshed about once a second).
-    preview_captured_at: Option<Instant>,
+    /// Last waiting-agent preview capture requested `(pane, when)` (refreshed about once a second).
+    preview_captured: Option<(PaneId, Instant)>,
     /// Last redraw driven only by "time in state" labels ageing.
     agent_clock_tick: Instant,
     /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
@@ -702,15 +702,15 @@ impl App {
     /// even when the last capture is recent (status just changed).
     fn refresh_reply_preview(&mut self, force: bool) {
         let Some(pane) = self.sidebar.selected_waiting_pane(&self.session_name) else {
-            self.preview_captured_at = None;
+            self.preview_captured = None;
             return;
         };
+        let fresh_target = self.preview_captured.is_none_or(|(p, _)| p != pane);
         let stale = self
-            .preview_captured_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-        let fresh_target = self.sidebar.preview.as_ref().map(|(p, _)| *p) != Some(pane);
-        if force || stale || fresh_target {
-            self.preview_captured_at = Some(Instant::now());
+            .preview_captured
+            .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(1));
+        if force || fresh_target || stale {
+            self.preview_captured = Some((pane, Instant::now()));
             let _ = self.client.send(&ClientMsg::CapturePane {
                 pane,
                 lines: Some(60),
@@ -851,6 +851,11 @@ impl App {
             })
             .max()
             .map_or(0, |r| u32::try_from(r).unwrap_or(0));
+        // Keep the last known display rate while transiently off-output (e.g. moving between
+        // monitors or hidden) instead of resetting the server back to its 250 fps fallback.
+        if millihertz == 0 {
+            return;
+        }
         if millihertz != self.reported_refresh_mhz {
             self.reported_refresh_mhz = millihertz;
             let _ = self.client.send(&ClientMsg::DisplayRefresh { millihertz });
@@ -1861,7 +1866,7 @@ impl App {
                     event: to_wire_key_event(event, &self.modifiers, action),
                 });
                 // Show the agent's reaction without waiting for the next periodic capture.
-                self.preview_captured_at = None;
+                self.preview_captured = None;
             }
             SidebarCommand::None => {}
             SidebarCommand::Redraw => self.request_redraw(),
@@ -4127,7 +4132,7 @@ fn main() -> std::process::ExitCode {
         agent_send: None,
         focus_recency: HashMap::new(),
         focus_seq: 0,
-        preview_captured_at: None,
+        preview_captured: None,
         agent_clock_tick: Instant::now(),
         notifier,
         notifier_actions: None,
