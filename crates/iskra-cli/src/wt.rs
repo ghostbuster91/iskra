@@ -3,7 +3,7 @@
 //! Runs strictly inside `iskra-cli` — git subprocesses, file copies/symlinks, and `post_create`
 //! hooks never touch `iskra-server`'s single-threaded event loop.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, default_config_path};
@@ -151,11 +151,64 @@ fn load_effective_config(repo_root: &Path) -> Result<Config, String> {
         eprintln!("iskra config warning: {w}");
     }
     let project_cfg = repo_root.join(".iskra.toml");
-    let proj_warnings = cfg.apply_project_override(&project_cfg)?;
+    let proj_warnings = cfg.apply_project_override_trusted(&project_cfg)?;
     for w in proj_warnings {
         eprintln!("iskra project config warning: {w}");
     }
     Ok(cfg)
+}
+
+/// Validate a relative path from `.iskra.toml` (`copy_files`/`symlink_files`) so it cannot escape
+/// the repository/worktree via absolute paths or `..` segments.
+fn validate_relative_subpath(rel: &str, field: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(format!("invalid empty or NUL path in `{field}`"));
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(format!(
+            "`{field}` entry `{rel}` must be relative to the repository root"
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "`{field}` entry `{rel}` must not escape the repository root"
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("`{field}` entry `{rel}` resolves to empty path"));
+    }
+    Ok(clean)
+}
+
+/// Validate a single directory/handle suffix so `dir_suffix` and `--name` cannot escape `wt_parent`.
+fn validate_dir_component(val: &str, label: &str, allow_empty: bool) -> Result<(), String> {
+    if val.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(format!("{label} cannot be empty"))
+        };
+    }
+    if val == "."
+        || val == ".."
+        || val.contains('/')
+        || val.contains('\\')
+        || val.contains('\0')
+        || (!allow_empty && val.starts_with('-'))
+    {
+        return Err(format!(
+            "invalid {label} `{val}`: must be a single safe path segment"
+        ));
+    }
+    Ok(())
 }
 
 /// First free `fork/<source>-<n>` branch whose worktree directory doesn't exist either.
@@ -163,6 +216,7 @@ fn load_effective_config(repo_root: &Path) -> Result<Config, String> {
 pub(crate) fn next_fork_branch(src_root: &Path) -> Result<String, String> {
     let main_root = main_worktree_root(src_root)?;
     let cfg = load_effective_config(&main_root)?;
+    validate_dir_component(&cfg.worktree.dir_suffix, "worktree.dir_suffix", true)?;
     let repo_name = main_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -205,13 +259,20 @@ fn default_worktree_layout() -> LayoutSpec {
 }
 
 fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let link = std::fs::read_link(src)?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(link, dst)?;
+    } else if meta.is_dir() {
         std::fs::create_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
-    } else {
+    } else if meta.is_file() {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -221,18 +282,36 @@ fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), String> {
+    let main_canon = std::fs::canonicalize(main_root)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", main_root.display()))?;
     for rel in &cfg.worktree.copy_files {
-        let src = main_root.join(rel);
-        let dst = wt_root.join(rel);
-        if src.exists() && !dst.exists() {
+        let clean = validate_relative_subpath(rel, "worktree.copy_files")?;
+        let src = main_root.join(&clean);
+        let dst = wt_root.join(&clean);
+        if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
+            if let Ok(src_canon) = std::fs::canonicalize(&src)
+                && !src_canon.starts_with(&main_canon)
+            {
+                return Err(format!(
+                    "refusing to copy `{rel}`: resolves outside repository root"
+                ));
+            }
             copy_path_recursive(&src, &dst)
                 .map_err(|e| format!("failed to copy `{rel}` into worktree: {e}"))?;
         }
     }
     for rel in &cfg.worktree.symlink_files {
-        let src = main_root.join(rel);
-        let dst = wt_root.join(rel);
-        if src.exists() && !dst.exists() {
+        let clean = validate_relative_subpath(rel, "worktree.symlink_files")?;
+        let src = main_root.join(&clean);
+        let dst = wt_root.join(&clean);
+        if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
+            if let Ok(src_canon) = std::fs::canonicalize(&src)
+                && !src_canon.starts_with(&main_canon)
+            {
+                return Err(format!(
+                    "refusing to symlink `{rel}`: resolves outside repository root"
+                ));
+            }
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create parent for symlink `{rel}`: {e}"))?;
@@ -536,6 +615,8 @@ pub(crate) fn create_worktree(
         .handle
         .map(str::to_string)
         .unwrap_or_else(|| slugify_branch(opts.branch));
+    validate_dir_component(&handle, "worktree handle", false)?;
+    validate_dir_component(&cfg.worktree.dir_suffix, "worktree.dir_suffix", true)?;
     let wt_parent = main_root
         .parent()
         .unwrap_or(&main_root)
@@ -1344,5 +1425,33 @@ branch refs/heads/feat/auth
             assert!(!same_as_commit(&tmp, &tip, p), "{p} differs");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_escaping_worktree_paths_and_handles() {
+        assert!(validate_relative_subpath(".env", "copy_files").is_ok());
+        assert!(validate_relative_subpath("sub/dir/file", "copy_files").is_ok());
+        for bad in ["", "/etc/passwd", "../secret", "a/../../b", "a\0b"] {
+            assert!(
+                validate_relative_subpath(bad, "copy_files").is_err(),
+                "{bad:?}"
+            );
+        }
+
+        assert!(validate_dir_component("__worktrees", "dir_suffix", true).is_ok());
+        assert!(validate_dir_component("", "dir_suffix", true).is_ok());
+        for bad in ["..", ".", "../evil", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                validate_dir_component(bad, "dir_suffix", true).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(validate_dir_component("feat-1", "handle", false).is_ok());
+        for bad in ["", "-rf", "..", "a/b"] {
+            assert!(
+                validate_dir_component(bad, "handle", false).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

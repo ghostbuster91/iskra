@@ -539,6 +539,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra theme import <file> [--name N] [--force]  Add a Ghostty / iTerm2 (.itermcolors) theme\n  \
            iskra reload-config                      Reload config on server and attached GUIs\n  \
            iskra config <path|init|validate|themes> Manage ~/.config/iskra/config.toml\n  \
+           iskra trust [path]                       Trust a project-local .iskra.toml (by SHA-256 digest)\n  \
+           iskra untrust [path]                     Revoke trust for a project-local .iskra.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
            iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground";
 
@@ -2500,7 +2502,8 @@ fn main() {
             });
             let (mut cfg, _) =
                 Config::load_from_path(&default_config_path()).unwrap_or_else(|e| fail(e));
-            let _ = cfg.apply_project_override(&PathBuf::from(&cur_dir).join(".iskra.toml"));
+            cfg.apply_project_override_trusted(&PathBuf::from(&cur_dir).join(".iskra.toml"))
+                .unwrap_or_else(|e| fail(e));
             let layout = cfg.layouts.get(&layout_name).cloned().unwrap_or_else(|| {
                 fail(format!(
                     "layout `{layout_name}` not found in config or .iskra.toml"
@@ -2575,6 +2578,21 @@ fn main() {
                     Ok(other) => fail(format!("unexpected reply: {other:?}")),
                     Err(e) => fail(e),
                 }
+            }
+        }
+        Some("trust") => {
+            let target = resolve_project_config_arg(args.get(1).map(String::as_str));
+            match iskra_config::project_trust::trust_project_config(&target) {
+                Ok(canon) => println!("trusted {}", canon.display()),
+                Err(e) => fail(e),
+            }
+        }
+        Some("untrust") => {
+            let target = resolve_project_config_arg(args.get(1).map(String::as_str));
+            match iskra_config::project_trust::untrust_project_config(&target) {
+                Ok(true) => println!("untrusted {}", target.display()),
+                Ok(false) => println!("not trusted: {}", target.display()),
+                Err(e) => fail(e),
             }
         }
         Some("reload-config") => match rpc(&socket, ClientMsg::ReloadConfig) {
@@ -2675,6 +2693,16 @@ fn main() {
             usage();
         }
     }
+}
+
+fn resolve_project_config_arg(arg: Option<&str>) -> PathBuf {
+    let p = match arg {
+        Some(raw) => PathBuf::from(raw),
+        None => std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".iskra.toml"),
+    };
+    if p.is_dir() { p.join(".iskra.toml") } else { p }
 }
 
 #[cfg(test)]

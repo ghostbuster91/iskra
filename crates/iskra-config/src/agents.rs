@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::agent_adapters::{AgentAdapterOverride, parse_adapters_table};
@@ -105,13 +105,14 @@ pub(crate) fn parse_agents_section(
 /// Expand a leading `~` and `$VAR` / `${VAR}` references using `env`.
 pub fn expand_path(raw: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
     let home = || env("HOME").ok_or_else(|| "`~` used but $HOME is not set".to_string());
-    let rest = match raw.strip_prefix('~') {
+    let (prefix, tail) = match raw.strip_prefix('~') {
         Some("") => return home(),
-        Some(r) if r.starts_with('/') => format!("{}{r}", home()?),
-        _ => raw.to_string(),
+        Some(r) if r.starts_with('/') => (home()?, r),
+        _ => (String::new(), raw),
     };
-    let mut out = String::with_capacity(rest.len());
-    let mut chars = rest.chars().peekable();
+    let mut out = String::with_capacity(prefix.len() + tail.len());
+    out.push_str(&prefix);
+    let mut chars = tail.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '$' {
             out.push(c);
@@ -147,6 +148,10 @@ fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+fn current_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
 /// Directory context files go to for an agent whose pane cwd is `target_cwd`.
 pub fn resolve_context_dir(
     cfg: &AgentsConfig,
@@ -158,7 +163,10 @@ pub fn resolve_context_dir(
             Some(rt) => Path::new(&rt).join("iskra").join("context"),
             None => std::env::temp_dir().join(format!(
                 "iskra-context-{}",
-                env("USER").unwrap_or_else(|| "user".to_string())
+                current_uid()
+                    .map(|u| u.to_string())
+                    .or_else(|| env("USER"))
+                    .unwrap_or_else(|| "user".to_string())
             )),
         });
     };
@@ -166,10 +174,33 @@ pub fn resolve_context_dir(
     if expanded.is_absolute() {
         return Ok(expanded);
     }
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "agents.context_dir `{raw}` must not contain `..` segments"
+        ));
+    }
     let cwd = target_cwd.ok_or_else(|| {
         format!("agents.context_dir `{raw}` is relative but the agent pane's cwd is unknown")
     })?;
-    Ok(Path::new(cwd).join(expanded))
+    let cwd_path = Path::new(cwd);
+    if !cwd_path.is_absolute()
+        || cwd.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || cwd_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("target pane cwd is not a clean absolute path".to_string());
+    }
+    Ok(cwd_path.join(expanded))
+}
+
+fn sanitize_header_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// What is being sent: a command's output or an agent's reply (with the agent's `app`).
@@ -188,18 +219,26 @@ pub fn context_header(
     source_cwd: Option<&str>,
     home: Option<&str>,
 ) -> String {
-    let short = source_cwd.map(|cwd| match home.filter(|h| !h.is_empty()) {
-        Some(h) if cwd == h => "~".to_string(),
-        Some(h) => match cwd.strip_prefix(h).filter(|r| r.starts_with('/')) {
-            Some(r) => format!("~{r}"),
+    let short = source_cwd.map(|cwd| {
+        let s = match home.filter(|h| !h.is_empty()) {
+            Some(h) if cwd == h => "~".to_string(),
+            Some(h) => match cwd.strip_prefix(h).filter(|r| r.starts_with('/')) {
+                Some(r) => format!("~{r}"),
+                None => cwd.to_string(),
+            },
             None => cwd.to_string(),
-        },
-        None => cwd.to_string(),
+        };
+        sanitize_header_field(&s)
     });
     match kind {
         ContextKind::Output => output_header(source_pane, short.as_deref()),
         ContextKind::Reply { app } => {
-            let detail: Vec<&str> = app.into_iter().chain(short.as_deref()).collect();
+            let clean_app = app.map(sanitize_header_field);
+            let detail: Vec<&str> = clean_app
+                .as_deref()
+                .into_iter()
+                .chain(short.as_deref())
+                .collect();
             if detail.is_empty() {
                 format!("Reply from pane %{source_pane}")
             } else {
@@ -248,6 +287,27 @@ pub fn write_context_file(dir: &Path, source_pane: u64, body: &str) -> Result<Pa
         .mode(0o700)
         .create(dir)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to write context files to non-directory or symlink {}",
+            dir.display()
+        ));
+    }
+    if let Some(uid) = current_uid()
+        && meta.uid() != uid
+    {
+        return Err(format!(
+            "refusing to write context files to {} owned by another user",
+            dir.display()
+        ));
+    }
+    if (meta.mode() & 0o002) != 0 {
+        let tightened = std::fs::Permissions::from_mode(meta.mode() & !0o022);
+        std::fs::set_permissions(dir, tightened)
+            .map_err(|e| format!("cannot tighten permissions on {}: {e}", dir.display()))?;
+    }
     prune_context_files(dir);
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -468,6 +528,27 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert!(!stale.exists(), "stale context file should be pruned");
         assert!(keep.exists(), "unrelated files are left alone");
+
+        // Symlinks are refused as context directories.
+        let link = dir.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(write_context_file(&link, 7, "nope").is_err());
+
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn expand_path_does_not_reexpand_home_and_rejects_relative_traversal() {
+        let env = env_of(&[("HOME", "/home/$USER"), ("USER", "evil")]);
+        assert_eq!(expand_path("~/ctx", &env).unwrap(), "/home/$USER/ctx");
+
+        let mut cfg = AgentsConfig {
+            context_dir: Some("../escape".into()),
+            ..Default::default()
+        };
+        assert!(resolve_context_dir(&cfg, Some("/home/u/wt"), &env).is_err());
+        cfg.context_dir = Some(".iskra/ctx".into());
+        assert!(resolve_context_dir(&cfg, Some("relative/cwd"), &env).is_err());
+        assert!(resolve_context_dir(&cfg, Some("/home/u\n/wt"), &env).is_err());
     }
 }

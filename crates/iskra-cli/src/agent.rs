@@ -677,7 +677,8 @@ pub fn carry_changes(src_root: &Path, dst: &Path) -> Result<Carried, String> {
         let rel = Path::new(std::str::from_utf8(rel).map_err(|_| "non-UTF-8 path".to_string())?);
         let from = src_root.join(rel);
         let to = dst.join(rel);
-        if to.exists() {
+        // Use `symlink_metadata` so a dangling symlink checked into git is not followed/overwritten.
+        if to.symlink_metadata().is_ok() {
             continue;
         }
         if let Some(parent) = to.parent() {
@@ -690,10 +691,15 @@ pub fn carry_changes(src_root: &Path, dst: &Path) -> Result<Carried, String> {
             let link = std::fs::read_link(&from)
                 .map_err(|e| format!("failed to read link {}: {e}", from.display()))?;
             std::os::unix::fs::symlink(link, &to)
+                .map_err(|e| format!("failed to copy {}: {e}", rel.display()))?;
+        } else if meta.file_type().is_file() {
+            std::fs::copy(&from, &to)
+                .map(|_| ())
+                .map_err(|e| format!("failed to copy {}: {e}", rel.display()))?;
         } else {
-            std::fs::copy(&from, &to).map(|_| ())
+            // Skip FIFOs, sockets, device nodes, etc. rather than hanging on `fs::copy`.
+            continue;
         }
-        .map_err(|e| format!("failed to copy {}: {e}", rel.display()))?;
         carried.untracked += 1;
     }
     Ok(carried)
@@ -786,11 +792,8 @@ pub fn carried_ref(branch: &str) -> String {
 /// throwaway index, so neither the worktree's index nor any branch changes, and point
 /// [`carried_ref`] at it.
 fn snapshot_carried(wt_path: &Path, branch: &str) -> Result<(), String> {
-    let index = std::env::temp_dir().join(format!(
-        "iskra-carried-{}-{}.index",
-        std::process::id(),
-        branch.replace('/', "-")
-    ));
+    let git_dir = git_str(wt_path, &["rev-parse", "--absolute-git-dir"])?;
+    let index = Path::new(&git_dir).join(format!("iskra-carried-{}.index", std::process::id()));
     let git_idx = |args: &[&str]| -> Result<String, String> {
         let out = Command::new("git")
             .args(args)

@@ -2,6 +2,7 @@
 
 pub mod agent_adapters;
 pub mod agents;
+pub mod project_trust;
 pub mod theme;
 pub mod theme_file;
 pub mod toml;
@@ -559,7 +560,20 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
         };
-        let root = toml::parse(&contents).map_err(|e| format!("TOML syntax error: {e}"))?;
+        self.apply_project_override_str(&contents)
+    }
+
+    /// Merge a project-local `.iskra.toml` only after verifying it in the user's trust store
+    /// (`iskra trust`). Missing files are ignored silently; present untrusted files return `Err`.
+    pub fn apply_project_override_trusted(&mut self, path: &Path) -> Result<Vec<String>, String> {
+        let Some(contents) = project_trust::read_trusted_project_config(path)? else {
+            return Ok(Vec::new());
+        };
+        self.apply_project_override_str(&contents)
+    }
+
+    fn apply_project_override_str(&mut self, contents: &str) -> Result<Vec<String>, String> {
+        let root = toml::parse(contents).map_err(|e| format!("TOML syntax error: {e}"))?;
         let mut warnings = Vec::new();
         if let Some(val) = root.get("worktree") {
             if let Some(tbl) = val.as_table() {
