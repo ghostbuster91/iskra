@@ -760,10 +760,35 @@ fn lineage_toml(
     )
 }
 
+/// Resolve a worktree's git directory directly from `<wt_path>/.git` without spawning `git`,
+/// falling back to `git rev-parse --absolute-git-dir` only when `.git` isn't at `wt_path`.
+fn fast_worktree_git_dir(wt_path: &Path) -> Option<PathBuf> {
+    let dot_git = wt_path.join(".git");
+    if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+        if meta.is_dir() {
+            return Some(dot_git);
+        }
+        if meta.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(raw) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:"))
+        {
+            let p = Path::new(raw.trim());
+            return Some(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                wt_path.join(p)
+            });
+        }
+    }
+    git_str(wt_path, &["rev-parse", "--absolute-git-dir"])
+        .ok()
+        .map(PathBuf::from)
+}
+
 /// `(branch, sha)` a worktree was forked from, if it has a lineage record.
 pub fn read_lineage(wt_path: &Path) -> Option<(String, String)> {
-    let git_dir = git_str(wt_path, &["rev-parse", "--absolute-git-dir"]).ok()?;
-    let text = std::fs::read_to_string(Path::new(&git_dir).join(LINEAGE_FILE)).ok()?;
+    let git_dir = fast_worktree_git_dir(wt_path)?;
+    let text = std::fs::read_to_string(git_dir.join(LINEAGE_FILE)).ok()?;
     let root = iskra_config::toml::parse(&text).ok()?;
     let f = root.get("forked_from")?.as_table()?;
     Some((

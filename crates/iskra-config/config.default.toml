@@ -94,6 +94,20 @@ send_inline_max_bytes = 16384
 # resolved against the agent pane's cwd, e.g. ".iskra/context" for an agent sandboxed to its worktree.
 # Default: "$XDG_RUNTIME_DIR/iskra/context".
 # context_dir = "~/.cache/iskra/context"
+# Preferred reviewer agent for `iskra review` (default: pick another installed agent).
+# reviewer = "codex"
+# Custom prompt template for `iskra review` (placeholders: `{diff_cmd}`, `{source_app}`, `{branch}`).
+# review_prompt = "..."
+# Recent transcript turns and byte budget included in `iskra handoff` briefs.
+handoff_turns = 6
+handoff_max_bytes = 12288
+
+# Per-agent CLI argv templates for `iskra fork`, `iskra review`, and `iskra handoff`.
+# Placeholders (`{id}`, `{prompt}`, `{prompt?}`) are expanded per element without a shell.
+# [agents.adapters.claude-code]
+# fork = ["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]
+# prompt = ["claude", "{prompt}"]
+# review = ["claude", "--permission-mode", "plan", "{prompt}"]
 
 [graphics]
 # Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).

@@ -141,11 +141,46 @@ impl ScreenWait {
     }
 }
 
-fn roundtrip(stream: &mut UnixStream, msg: &ClientMsg) -> Result<ServerMsg, String> {
-    write_frame_blocking(stream, msg).map_err(|e| e.to_string())?;
-    read_frame_blocking::<_, ServerMsg>(stream)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "server closed connection".to_string())
+fn roundtrip_with_deadline(
+    stream: &mut UnixStream,
+    msg: &ClientMsg,
+    deadline: Option<Instant>,
+) -> Result<ServerMsg, (i32, String)> {
+    if let Some(d) = deadline {
+        let rem = d.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err((124, "timeout".to_string()));
+        }
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|e| (1, e.to_string()))?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|e| (1, e.to_string()))?;
+    }
+    write_frame_blocking(stream, msg).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            (124, "timeout".to_string())
+        } else {
+            (1, e.to_string())
+        }
+    })?;
+    match read_frame_blocking::<_, ServerMsg>(stream) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err((1, "server closed connection".to_string())),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err((124, "timeout".to_string()))
+        }
+        Err(e) => Err((1, e.to_string())),
+    }
 }
 
 /// Poll `CapturePane` on one connection until `cond` holds. Exit 124 on timeout, 7 when the
@@ -159,22 +194,31 @@ pub(crate) fn wait_screen(
     let deadline = timeout.map(|t| Instant::now() + t);
     let mut stream = connect_handshake(socket).unwrap_or_else(|e| fail(e));
     loop {
-        let screen = match roundtrip(&mut stream, &ClientMsg::CapturePane { pane, lines: None }) {
+        let screen = match roundtrip_with_deadline(
+            &mut stream,
+            &ClientMsg::CapturePane { pane, lines: None },
+            deadline,
+        ) {
             Ok(ServerMsg::CapturedText { text, .. }) => text,
             Ok(ServerMsg::Error { .. }) => {
                 fail_code(7, format!("agent_gone: pane {} exited", pane.0))
             }
             Ok(other) => fail(format!("unexpected reply: {other:?}")),
-            Err(e) => fail(e),
+            Err((code, msg)) => fail_code(code, msg),
         };
         let now = Instant::now();
         if cond.observe(&screen, now) {
             return;
         }
-        if deadline.is_some_and(|d| now >= d) {
-            fail_code(124, "timeout");
+        if let Some(d) = deadline {
+            if now >= d {
+                fail_code(124, "timeout");
+            }
+            let sleep = SCREEN_POLL.min(d.saturating_duration_since(now));
+            std::thread::sleep(sleep);
+        } else {
+            std::thread::sleep(SCREEN_POLL);
         }
-        std::thread::sleep(SCREEN_POLL);
     }
 }
 

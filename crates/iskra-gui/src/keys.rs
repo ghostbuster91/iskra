@@ -639,6 +639,11 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
         (Key::Semicolon, true) => Some(LocalAction::CommandPalette),
         (Key::Digit7, true) => Some(LocalAction::CloseTab),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
+        (Key::KeyF, true) => Some(LocalAction::AgentCli(AgentCliKind::Fork)),
+        (Key::KeyW, true) => Some(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
+        (Key::KeyV, true) => Some(LocalAction::AgentCli(AgentCliKind::Review)),
+        (Key::KeyX, true) => Some(LocalAction::AgentCli(AgentCliKind::Handoff)),
+        (Key::KeyM, true) => Some(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
         (Key::KeyH, false) => Some(LocalAction::FocusDir(Direction::Left)),
         (Key::KeyJ, false) => Some(LocalAction::FocusDir(Direction::Down)),
         (Key::KeyK, false) => Some(LocalAction::FocusDir(Direction::Up)),
@@ -1455,5 +1460,26 @@ leader = "ctrl+a"
             disp.process(&mk_event(53, Some("?")), &shift(), WireKeyAction::Release),
             KeyDisposition::Forward
         );
+    }
+
+    #[test]
+    fn physical_leader_fallback_covers_agent_cli_bindings() {
+        let mut disp = KeyDispatcher::new();
+        for (evdev, expected) in [
+            (33, AgentCliKind::Fork),           // KeyF + Shift
+            (17, AgentCliKind::ForkWorktree),   // KeyW + Shift
+            (47, AgentCliKind::Review),         // KeyV + Shift
+            (45, AgentCliKind::Handoff),        // KeyX + Shift
+            (50, AgentCliKind::FinishWorktree), // KeyM + Shift
+        ] {
+            assert_eq!(
+                disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+                KeyDisposition::Consumed { redraw: true }
+            );
+            assert_eq!(
+                disp.process(&mk_event(evdev, None), &shift(), WireKeyAction::Press),
+                KeyDisposition::Action(LocalAction::AgentCli(expected))
+            );
+        }
     }
 }

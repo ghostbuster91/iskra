@@ -89,6 +89,14 @@ impl DesktopNotifier {
             .spawn(move || {
                 if let Err(e) = serve(&rx, &events) {
                     eprintln!("iskra-gui: desktop notifications unavailable: {e}");
+                    // Release any tags queued before startup failed so `pending_notices` never leaks.
+                    while let Ok(req) = rx.try_recv() {
+                        if let Request::Show(Notification { tag: Some(tag), .. }) = req
+                            && events.send(NotifierEvent::Failed { tag }).is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             });
         if let Err(e) = spawned {
@@ -123,40 +131,48 @@ fn serve(rx: &mpsc::Receiver<Request>, events: &LoopSender<NotifierEvent>) -> zb
         None,
     )?;
     let signal_events = events.clone();
-    std::thread::Builder::new()
+    let signal_thread = std::thread::Builder::new()
         .name("iskra-notify-signals".to_string())
         .spawn(move || listen(signals, &signal_events))
         .map_err(|e| zbus::Error::Failure(e.to_string()))?;
 
-    if events.send(NotifierEvent::Ready { actions }).is_err() {
-        return Ok(());
-    }
-    while let Ok(req) = rx.recv() {
-        match req {
-            Request::Show(n) => match notify(&conn, &n, actions, body_markup) {
-                Ok(id) => {
-                    if let Some(tag) = n.tag
-                        && events.send(NotifierEvent::Shown { tag, id }).is_err()
-                    {
-                        return Ok(());
+    let run = || -> zbus::Result<()> {
+        if events.send(NotifierEvent::Ready { actions }).is_err() {
+            return Ok(());
+        }
+        while let Ok(req) = rx.recv() {
+            match req {
+                Request::Show(n) => match notify(&conn, &n, actions, body_markup) {
+                    Ok(id) => {
+                        if let Some(tag) = n.tag
+                            && events.send(NotifierEvent::Shown { tag, id }).is_err()
+                        {
+                            return Ok(());
+                        }
                     }
-                }
-                Err(e) => {
-                    eprintln!("iskra-gui: desktop notification failed: {e}");
-                    if let Some(tag) = n.tag
-                        && events.send(NotifierEvent::Failed { tag }).is_err()
-                    {
-                        return Ok(());
+                    Err(e) => {
+                        eprintln!("iskra-gui: desktop notification failed: {e}");
+                        if let Some(tag) = n.tag
+                            && events.send(NotifierEvent::Failed { tag }).is_err()
+                        {
+                            return Ok(());
+                        }
                     }
+                },
+                Request::Close(id) => {
+                    // The daemon may already have dropped it; nothing to do on error.
+                    let _ =
+                        conn.call_method(Some(DEST), PATH, Some(IFACE), "CloseNotification", &id);
                 }
-            },
-            Request::Close(id) => {
-                // The daemon may already have dropped it; nothing to do on error.
-                let _ = conn.call_method(Some(DEST), PATH, Some(IFACE), "CloseNotification", &id);
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    let res = run();
+    // Closing the D-Bus connection wakes `iskra-notify-signals` cleanly when `DesktopNotifier` drops.
+    let _ = conn.close();
+    let _ = signal_thread.join();
+    res
 }
 
 /// Escape XML/Pango markup characters (`&`, `<`, `>`) when the notification daemon advertises

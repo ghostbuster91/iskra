@@ -624,6 +624,242 @@ fn bench_scroll_one_line(iters: usize, reuse: bool) -> BenchResult {
     }
 }
 
+/// Non-scroll sparse update (4 dirty rows on a 220×68 screen) through `RowShadow::apply`,
+/// guarding against full-viewport HashMap rebuild regressions on ordinary prompt/status updates.
+fn bench_row_shadow_sparse(iters: usize) -> BenchResult {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    let frame_ansi = build_telescope_ansi(0);
+    term.vt_write(&frame_ansi);
+    let mut shadow = RowShadow::default();
+    let mut first = term.snapshot_dirty(true).expect("full frame");
+    shadow.apply(&mut first, true);
+
+    let mut tick = 0u32;
+    let mut copies = 0usize;
+    let mut dirty_rows = 0usize;
+    let r = measure("row_shadow_sparse_update", 10, iters, String::new(), |_| {
+        tick = tick.wrapping_add(1);
+        let update = format!(
+            "\x1b[1;1Hstatus tick={tick:06}\x1b[K\
+                 \x1b[20;5Hcursor={tick:06}\x1b[K\
+                 \x1b[40;5Hmetric={tick:06}\x1b[K\
+                 \x1b[68;1Hfooter={tick:06}\x1b[K"
+        );
+        term.vt_write(update.as_bytes());
+        let mut dirty = term.snapshot_dirty(false).expect("sparse dirty");
+        shadow.apply(&mut dirty, false);
+        copies = dirty.row_copies.len();
+        dirty_rows = dirty.dirty_rows.len();
+        black_box((copies, dirty_rows));
+    });
+    BenchResult {
+        note: format!("{dirty_rows} dirty rows, {copies} copies"),
+        ..r
+    }
+}
+
+/// ESC-heavy ANSI output containing an in-band `OSC 7502` turn (`begin` + `data` + `end`),
+/// measuring the shared scanner + split-write cursor mark path.
+fn bench_osc7502_scan_and_mark(iters: usize) -> BenchResult {
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    term.set_track_inband_turns(true);
+    let mut payload = Vec::with_capacity(8192);
+    payload.extend_from_slice(b"\x1b[H\x1b]7502;t=begin:id=bench:app=claude-code\x1b\\");
+    for i in 0..24 {
+        payload.extend_from_slice(
+            format!(
+                "\x1b[38;5;{}mline {i:02}\x1b[0m: \x1b[36mfn\x1b[0m run() -> \x1b[33mResult\x1b[0m<()> {{ ok }}\r\n",
+                16 + (i * 7) % 200
+            )
+            .as_bytes(),
+        );
+    }
+    payload.extend_from_slice(
+        b"\x1b]7502;t=data:id=bench:seq=0:d=SSBmaXhlZCB0aGUgYnVnIGFuZCBhZGRlZCBhIHJlZ3Jlc3Npb24gdGVzdC4K\x1b\\",
+    );
+    payload.extend_from_slice(b"\x1b]7502;t=end:id=bench:n=44\x1b\\");
+
+    let mut marks_created = 0usize;
+    let r = measure(
+        "osc7502_scan_and_mark",
+        10,
+        iters,
+        format!("{}B ESC+OSC7502 chunk", payload.len()),
+        |_| {
+            term.vt_write(&payload);
+            let events = term.take_events();
+            marks_created = 0;
+            for ev in events {
+                if let iskra_vt::TerminalEvent::AgentTurn(
+                    iskra_vt::TurnMessage::Begin { mark: Some(m), .. }
+                    | iskra_vt::TurnMessage::End { mark: Some(m), .. },
+                ) = ev
+                {
+                    marks_created += 1;
+                    term.release_mark(m);
+                }
+            }
+            black_box(marks_created);
+        },
+    );
+    BenchResult {
+        note: format!(
+            "{}B chunk, {marks_created} tracked marks/iter",
+            payload.len()
+        ),
+        ..r
+    }
+}
+
+/// End-to-end server burst with `ClientMsg::DisplayRefresh` (60 Hz) and unprompted output settle,
+/// guarding display-rate pacing and FrameAck coalescing.
+fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
+    let runs = (iters / 20).clamp(3, 8);
+    let sock = std::env::temp_dir().join(format!("iskra-bench-paced-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_shutdown = shutdown.clone();
+    let srv_sock = sock.clone();
+    let srv = std::thread::spawn(move || {
+        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "paced bench server socket timeout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .expect("hello");
+    assert_eq!(
+        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome"),
+        Some(ServerMsg::Welcome {
+            protocol_version: PROTOCOL_VERSION
+        })
+    );
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::DisplayRefresh { millihertz: 60_000 },
+    )
+    .expect("display refresh");
+    write_frame_blocking(
+        &mut stream,
+        &ClientMsg::Attach {
+            session: Some("bench-paced".to_string()),
+            cols: COLS,
+            rows: ROWS,
+            cell_width_px: CELL_W_PX,
+            cell_height_px: CELL_H_PX,
+        },
+    )
+    .expect("attach");
+    let pane = match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("attached") {
+        Some(ServerMsg::Attached { pane, .. }) => pane,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    let _ = read_frame_blocking::<_, ServerMsg>(&mut stream).expect("layout");
+    if let Some(ServerMsg::FrameUpdate(upd)) =
+        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("init frame")
+        && upd.seq != 0
+    {
+        write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq: upd.seq }).expect("ack");
+    }
+
+    let mut samples = Vec::with_capacity(runs);
+    let mut total_frames = 0usize;
+    for run in 0..(1 + runs) {
+        let marker = format!("PACED_DONE_{run}");
+        // Unprompted burst without DEC 2026 so DisplayRefresh + OUTPUT_SETTLE both engage.
+        let cmd = format!(
+            "i=0; while [ $i -lt 40 ]; do \
+               printf 'line %02d payload -> a::b == c\\n' \"$i\"; \
+               i=$((i+1)); \
+             done; printf 'PACED_%s_%s\\n' DONE {run}\n"
+        );
+        let t0 = Instant::now();
+        write_frame_blocking(
+            &mut stream,
+            &ClientMsg::SendText {
+                pane,
+                text: cmd,
+                refuse_if_waiting: false,
+                bracketed: false,
+                require_bracketed: false,
+            },
+        )
+        .expect("send");
+
+        let mut frame = Frame::blank(
+            COLS,
+            ROWS,
+            iskra_vt::Rgb::new(220, 220, 220),
+            iskra_vt::Rgb::new(20, 20, 20),
+        );
+        let mut frames = 0usize;
+        let mut saw_marker = false;
+        let run_deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_marker && Instant::now() < run_deadline {
+            match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read") {
+                Some(ServerMsg::FrameUpdate(upd)) => {
+                    let seq = upd.seq;
+                    frame.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+                    frames += 1;
+                    if seq != 0 {
+                        write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq })
+                            .expect("ack");
+                    }
+                    let screen: String = (0..frame.rows as usize)
+                        .map(|r| {
+                            let row = &frame.cells
+                                [r * frame.cols as usize..(r + 1) * frame.cols as usize];
+                            row.iter().map(|c| c.text.as_str()).collect::<String>()
+                        })
+                        .collect();
+                    if screen.contains(&marker) {
+                        saw_marker = true;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("server closed during paced bench"),
+            }
+        }
+        assert!(saw_marker, "timed out waiting for {marker}");
+        if run >= 1 {
+            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            total_frames += frames;
+        }
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = UnixStream::connect(&sock);
+    let _ = srv.join();
+    let _ = fs::remove_file(&sock);
+
+    summarize(
+        "server_paced_display_refresh",
+        samples,
+        format!(
+            "60Hz DisplayRefresh + OUTPUT_SETTLE, avg {:.1} frames/burst",
+            total_frames as f64 / runs as f64
+        ),
+    )
+}
+
 fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
     if FontSystem::new().db().is_empty() {
         eprintln!(
@@ -1422,6 +1658,12 @@ fn main() -> ExitCode {
             results.push(bench_scroll_one_line(cfg.iters, reuse));
         }
     }
+    if want("row_shadow_sparse_update") {
+        results.push(bench_row_shadow_sparse(cfg.iters));
+    }
+    if want("osc7502_scan_and_mark") {
+        results.push(bench_osc7502_scan_and_mark(cfg.iters));
+    }
     if want("text_shape_") {
         for r in bench_text_shaping(cfg.iters) {
             if want(&r.name) {
@@ -1437,6 +1679,9 @@ fn main() -> ExitCode {
     }
     if want("server_e2e_frame_ack_burst") {
         results.push(bench_server_e2e(cfg.iters));
+    }
+    if want("server_paced_display_refresh") {
+        results.push(bench_server_paced_display_refresh(cfg.iters));
     }
     if want("server_key_to_frame_single_char") {
         results.push(bench_server_key_to_frame(cfg.iters));

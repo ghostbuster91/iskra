@@ -100,7 +100,7 @@ impl Default for NotificationsConfig {
                 WireAgentState::Error,
                 WireAgentState::Done,
             ],
-            approve_keys: [("claude-code", "1"), ("claude", "1"), ("codex", "y")]
+            approve_keys: [("claude-code", "1"), ("codex", "y")]
                 .into_iter()
                 .map(|(a, k)| (a.to_string(), k.to_string()))
                 .collect(),
@@ -111,13 +111,17 @@ impl Default for NotificationsConfig {
 impl NotificationsConfig {
     /// Single character to send for "Approve" on `app`, if one is configured.
     pub fn approve_key(&self, app: Option<&str>) -> Option<char> {
-        app.and_then(|a| self.approve_keys.get(a))
-            .or_else(|| self.approve_keys.get("*"))
-            .filter(|k| k.as_str() != "none")
-            .and_then(|k| {
-                let mut chars = k.chars();
-                chars.next().filter(|_| chars.next().is_none())
-            })
+        app.and_then(|a| {
+            self.approve_keys
+                .get(a)
+                .or_else(|| self.approve_keys.get(agent_adapters::canonical_app(a)))
+        })
+        .or_else(|| self.approve_keys.get("*"))
+        .filter(|k| k.as_str() != "none")
+        .and_then(|k| {
+            let mut chars = k.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        })
     }
 }
 
@@ -1152,11 +1156,11 @@ fn parse_notifications_section(
             },
             "approve_keys" => match v.as_table() {
                 Some(keys) => {
-                    out.approve_keys.clear();
                     for (app, key) in keys {
                         match key.as_str() {
                             Some(k) if k == "none" || k.chars().count() == 1 => {
-                                out.approve_keys.insert(app.clone(), k.to_string());
+                                let canon = agent_adapters::canonical_app(app);
+                                out.approve_keys.insert(canon.to_string(), k.to_string());
                             }
                             _ => warnings.push(format!(
                                 "`notifications.approve_keys.{app}` must be a single character or \"none\""
@@ -1530,6 +1534,10 @@ aider = "1"
             None,
             "none hides the button"
         );
+        // Built-in defaults not overridden (e.g. codex) are preserved when merging.
+        assert_eq!(n.approve_key(Some("codex")), Some('y'));
+        // Canonical alias resolution applies on lookup (`claude` -> `claude-code`).
+        assert_eq!(n.approve_key(Some("claude")), None);
         assert_eq!(n.approve_key(None), Some('y'));
 
         let defaults = NotificationsConfig::default();

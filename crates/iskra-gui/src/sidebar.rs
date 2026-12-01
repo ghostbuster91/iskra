@@ -361,6 +361,13 @@ impl SidebarState {
         self.select_current(current_session);
     }
 
+    pub fn unfocus_dock(&mut self) {
+        self.focused = false;
+        self.filtering = false;
+        self.replying = None;
+        self.filter.clear();
+    }
+
     fn select_current(&mut self, current_session: &str) {
         let rows = self.visible_rows(current_session);
         if let Some(pos) = rows.iter().position(|r| {

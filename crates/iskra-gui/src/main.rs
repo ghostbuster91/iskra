@@ -13,7 +13,7 @@ use iskra_config::{
 };
 use iskra_gui::agent_cli::{self, AgentCliDone, AgentCliOutcome};
 use iskra_gui::agent_send;
-use iskra_gui::client::{ServerClient, wire_update_to_dirty_frame};
+use iskra_gui::client::{ServerClient, find_sibling_binary, wire_update_to_dirty_frame};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::HintAction;
 use iskra_gui::images::ImageAssembler;
@@ -572,6 +572,7 @@ impl App {
             }
             WireEventKind::PaneExited { pane, .. } => {
                 self.agent_seen.remove(&pane);
+                self.focus_recency.remove(&pane);
                 self.close_agent_notice(pane);
             }
             _ => {}
@@ -1179,6 +1180,12 @@ impl App {
                 }
                 self.show_overlay = false;
                 self.rename_tab = None;
+                self.pane_pick = None;
+                self.agent_send = None;
+                self.copy_mode = None;
+                if self.sidebar.focused {
+                    self.sidebar.unfocus_dock();
+                }
                 if self.sidebar.switcher_open {
                     self.sidebar.close_switcher();
                     self.sync_overview_subscription();
@@ -1533,6 +1540,8 @@ impl App {
             }
             ServerMsg::Error { message } => {
                 self.pending_focus_moves.clear();
+                self.agent_send = None;
+                self.attention_jump_pending = false;
                 eprintln!("iskra-server error: {message}");
             }
         }
@@ -2460,11 +2469,15 @@ impl App {
                     return;
                 }
                 self.keys.swallow_release(event.raw_code);
-                // A label picks; anything else (Esc included) cancels.
-                let target = event
-                    .utf8
-                    .as_deref()
-                    .and_then(|t| self.pane_pick.as_ref()?.target_for_text(t));
+                // Ignore modified chords (Ctrl/Alt/Logo) so e.g. Alt+a cancels rather than swapping.
+                let target = if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo {
+                    None
+                } else {
+                    event
+                        .utf8
+                        .as_deref()
+                        .and_then(|t| self.pane_pick.as_ref()?.target_for_text(t))
+                };
                 self.finish_pane_pick(target);
             }
         }
@@ -3987,18 +4000,6 @@ fn choose_text_mime(mimes: &[String]) -> Option<String> {
         .iter()
         .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
         .cloned()
-}
-
-fn find_sibling_binary(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(name);
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    PathBuf::from(name)
 }
 
 fn split_shell_words(cmd: &str) -> Vec<String> {

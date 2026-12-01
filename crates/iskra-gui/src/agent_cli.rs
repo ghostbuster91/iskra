@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iskra_proto::PaneId;
 
@@ -80,8 +81,40 @@ pub fn classify(code: Option<i32>, stdout: &str, stderr: &str) -> AgentCliOutcom
     }
 }
 
+/// Maximum concurrent background `iskra` CLI runs launched from GUI keybindings.
+const MAX_CONCURRENT_AGENT_CLI: usize = 4;
+static ACTIVE_AGENT_CLI: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveSlot;
+
+impl ActiveSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_AGENT_CLI.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_CONCURRENT_AGENT_CLI {
+                return None;
+            }
+            match ACTIVE_AGENT_CLI.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        ACTIVE_AGENT_CLI.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Run `cli <kind args>` against `socket` in the background; `done` is called from the waiting
-/// thread with the outcome.
+/// thread with the outcome. Capped at [`MAX_CONCURRENT_AGENT_CLI`] concurrent runs.
 pub fn spawn(
     cli: PathBuf,
     socket: PathBuf,
@@ -89,10 +122,18 @@ pub fn spawn(
     pane: PaneId,
     done: impl FnOnce(AgentCliDone) + Send + 'static,
 ) {
+    let Some(slot) = ActiveSlot::try_acquire() else {
+        done(AgentCliDone {
+            kind,
+            outcome: AgentCliOutcome::Failed("too many agent commands already running".to_string()),
+        });
+        return;
+    };
     let args = kind.args(pane);
     let spawned = std::thread::Builder::new()
         .name("iskra-agent-cli".to_string())
         .spawn(move || {
+            let _slot = slot;
             let outcome = match Command::new(&cli)
                 .args(&args)
                 .env("ISKRA_SOCKET", &socket)

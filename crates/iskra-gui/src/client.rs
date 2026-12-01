@@ -60,8 +60,12 @@ impl ServerClient {
 
     pub fn send(&mut self, msg: &ClientMsg) -> io::Result<()> {
         let len = self.writer.enqueue(msg)?;
-        if self.debug_ipc.logs(msg.is_high_frequency()) {
-            eprintln!("[iskra:ipc] gui send {} bytes={len}", msg.name());
+        if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency()) {
+            if matches!(msg, ClientMsg::RespondUiPrompt { .. }) {
+                eprintln!("[iskra:ipc] gui send {}", msg.name());
+            } else {
+                eprintln!("[iskra:ipc] gui send {} bytes={len}", msg.name());
+            }
         }
         self.writer.flush_nonblocking(&mut self.stream)
     }
@@ -79,7 +83,8 @@ impl ServerClient {
             loop {
                 match self.reader.next_message_sized::<ServerMsg>() {
                     Ok(Some((msg, len))) => {
-                        if self.debug_ipc.logs(msg.is_high_frequency()) {
+                        if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency())
+                        {
                             log_received(&msg, len);
                         }
                         out.push(msg);
@@ -115,13 +120,26 @@ fn log_received(msg: &ServerMsg, len: usize) {
     }
 }
 
-fn find_sibling_binary(name: &str) -> PathBuf {
+/// Locate a sibling `iskra` binary next to the running executable, falling back to absolute
+/// directories on `$PATH` (never empty or relative `.` entries) to prevent CWD hijacking.
+pub fn find_sibling_binary(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join(name);
         if sibling.is_file() {
             return sibling;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand;
+            }
         }
     }
     PathBuf::from(name)

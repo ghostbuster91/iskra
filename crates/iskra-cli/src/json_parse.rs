@@ -206,6 +206,7 @@ impl Parser<'_> {
         let h = self
             .s
             .get(self.i..self.i + 4)
+            .filter(|b| b.iter().all(u8::is_ascii_hexdigit))
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(|t| u32::from_str_radix(t, 16).ok())
             .ok_or_else(|| self.err("invalid \\u escape"))?;
@@ -341,6 +342,8 @@ mod tests {
             "\"a\nb\"",
             "\"abc",
             r#""\u12""#,
+            r#""\u+041""#,
+            r#""\u-041""#,
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

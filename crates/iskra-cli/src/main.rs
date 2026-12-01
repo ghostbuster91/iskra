@@ -17,7 +17,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iskra_config::theme_file::{
-    format_ghostty_theme, load_theme_file, resolve_theme, theme_catalog, user_themes_dir,
+    ThemeSource, format_ghostty_theme, load_theme_file, resolve_theme, theme_catalog,
+    user_themes_dir,
 };
 use iskra_config::{
     Config, LayoutSpec, ThemePalette, default_config_path, default_config_toml, format_hex_rgb,
@@ -556,7 +557,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
            iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
-           iskra wt <add|list|open|close|remove|merge|path> ...  Native git worktree manager\n  \
+           iskra wt <add|list|open|close|remove|merge|finish|path> ...  Native git worktree manager\n  \
            iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
            iskra theme <name|list>                  Switch active theme live or list all themes\n  \
            iskra theme import <file> [--name N] [--force]  Add a Ghostty / iTerm2 (.itermcolors) theme\n  \
@@ -743,17 +744,27 @@ fn fail_code(code: i32, msg: impl std::fmt::Display) -> ! {
 fn print_themes() {
     for entry in theme_catalog() {
         let source = entry.source.label();
-        match entry.load() {
-            Ok(t) => {
-                let mode = if t.is_light() { "light" } else { "dark " };
-                println!(
-                    "{:<28} {source:<8}  {mode}  bg={}  fg={}",
-                    entry.name,
-                    format_hex_rgb(t.background),
-                    format_hex_rgb(t.foreground)
-                );
+        match entry.source {
+            ThemeSource::Builtin => {
+                if let Some(t) = ThemePalette::by_name(&entry.name) {
+                    let mode = if t.is_light() { "light" } else { "dark " };
+                    println!(
+                        "{:<28} {source:<8}  {mode}  bg={}  fg={}",
+                        entry.name,
+                        format_hex_rgb(t.background),
+                        format_hex_rgb(t.foreground)
+                    );
+                }
             }
-            Err(e) => println!("{:<28} {source:<8}  error: {e}", entry.name),
+            ThemeSource::User | ThemeSource::Ghostty => {
+                // Don't eagerly read and parse every theme file on disk just to list names.
+                let loc = entry
+                    .path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                println!("{:<28} {source:<8}  {loc}", entry.name);
+            }
         }
     }
 }

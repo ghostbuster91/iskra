@@ -584,10 +584,14 @@ impl ServerState {
             for (msg, len) in msgs {
                 let debug_ipc = self.debug_ipc;
                 if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
-                    eprintln!(
-                        "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
-                        msg.name()
-                    );
+                    if matches!(msg, ClientMsg::RespondUiPrompt { .. }) {
+                        eprintln!("[iskra:ipc] srv client={client_id} recv {}", msg.name());
+                    } else {
+                        eprintln!(
+                            "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
+                            msg.name()
+                        );
+                    }
                 }
                 let name = if debug_ipc.enabled() { msg.name() } else { "" };
                 if !self.handle_client_msg(client_id, msg) {
@@ -995,18 +999,24 @@ impl ServerState {
 
                 let session_id = match existing {
                     Some(sid) => sid,
-                    None => match self.create_session(target_name, cols, rows, cw, ch) {
-                        Ok(sid) => sid,
-                        Err(e) => {
-                            self.send_to_client(
-                                client_id,
-                                &ServerMsg::Error {
-                                    message: format!("failed to spawn session: {e}"),
-                                },
-                            );
+                    None => {
+                        if let Err(message) = validate_session_name(&target_name) {
+                            self.send_to_client(client_id, &ServerMsg::Error { message });
                             return true;
                         }
-                    },
+                        match self.create_session(target_name, cols, rows, cw, ch) {
+                            Ok(sid) => sid,
+                            Err(e) => {
+                                self.send_to_client(
+                                    client_id,
+                                    &ServerMsg::Error {
+                                        message: format!("failed to spawn session: {e}"),
+                                    },
+                                );
+                                return true;
+                            }
+                        }
+                    }
                 };
 
                 let prev_session = self
@@ -1469,13 +1479,8 @@ impl ServerState {
                 pinned,
                 hidden,
             } => {
-                if name.trim().is_empty() {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "session name cannot be empty".to_string(),
-                        },
-                    );
+                if let Err(message) = validate_session_name(&name) {
+                    self.send_to_client(client_id, &ServerMsg::Error { message });
                     return true;
                 }
                 if self.sessions.values().any(|s| s.name == name) {
@@ -1954,8 +1959,7 @@ impl ServerState {
                 cell_width_px,
                 cell_height_px,
             } => {
-                let cols = cols.max(1);
-                let rows = rows.max(1);
+                let (cols, rows) = clamp_term_size(cols, rows);
                 let cw = cell_width_px.max(1);
                 let ch = cell_height_px.max(1);
 
@@ -1968,6 +1972,10 @@ impl ServerState {
                 let session_id = match existing {
                     Some(sid) => sid,
                     None if create_if_missing => {
+                        if let Err(message) = validate_session_name(&session) {
+                            self.send_to_client(client_id, &ServerMsg::Error { message });
+                            return true;
+                        }
                         match self.create_session(session, cols, rows, cw, ch) {
                             Ok(sid) => sid,
                             Err(e) => {
@@ -2413,13 +2421,17 @@ impl ServerState {
                     );
                     return true;
                 };
+                let is_active_tab = self.sessions[&sid].active_tab_idx == tab_idx;
                 let tab = &mut self.sessions.get_mut(&sid).unwrap().tabs[tab_idx];
                 let tab_id = tab.id;
                 if tab.tree.swap(a, b) {
-                    self.apply_session_layout_sizes(sid);
                     self.emit_layout_changed(sid, tab_id);
-                    self.broadcast_layout_and_frames(sid, true);
-                    self.broadcast_overview_if_needed();
+                    if is_active_tab {
+                        self.apply_session_layout_sizes(sid);
+                        self.broadcast_layout_and_frames(sid, true);
+                    } else {
+                        self.broadcast_overview_if_needed();
+                    }
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
@@ -2447,12 +2459,17 @@ impl ServerState {
                     );
                     return true;
                 };
+                let is_active_tab = tab_idx == s.active_tab_idx;
                 let t = &mut s.tabs[tab_idx];
                 let tab_id = t.id;
                 if t.tree.equalize() {
-                    self.apply_session_layout_sizes(sid);
                     self.emit_layout_changed(sid, tab_id);
-                    self.broadcast_layout_and_frames(sid, true);
+                    if is_active_tab {
+                        self.apply_session_layout_sizes(sid);
+                        self.broadcast_layout_and_frames(sid, true);
+                    } else {
+                        self.broadcast_overview_if_needed();
+                    }
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
@@ -3311,10 +3328,15 @@ impl ServerState {
             };
             let mut total = 0usize;
             let mut res = Ok(Some(0));
+            let mut saw_sync_on = pane.terminal.sync_output_enabled();
+            let mut saw_sync_end = false;
             while total < PTY_READ_BUDGET {
                 match pane.pty.read_chunk(&mut self.read_buf, PTY_READ_CHUNK) {
                     Ok(Some(n)) if n > 0 => {
                         total += n;
+                        if !saw_sync_end && has_dec2026_end(&self.read_buf) {
+                            saw_sync_end = true;
+                        }
                         let vt_t0 = debug_render.then(Instant::now);
                         pane.terminal.vt_write(&self.read_buf);
                         if let Some(t0) = vt_t0 {
@@ -3322,6 +3344,11 @@ impl ServerState {
                             pane.perf.pty_reads += 1;
                             pane.perf.vt_ms += t0.elapsed().as_secs_f64() * 1000.0;
                         }
+                        let sync_now = pane.terminal.sync_output_enabled();
+                        if saw_sync_on && !sync_now {
+                            saw_sync_end = true;
+                        }
+                        saw_sync_on = sync_now;
                     }
                     Ok(Some(_)) => break,
                     other => {
@@ -3332,13 +3359,15 @@ impl ServerState {
             }
             match res {
                 // Bytes already parsed take precedence; EOF/EIO is seen again on the next wakeup.
-                _ if total > 0 => Ok(Some(total)),
-                other => other,
+                _ if total > 0 => Ok(Some((total, saw_sync_end))),
+                Ok(Some(_)) => Ok(Some((0, false))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
             }
         };
 
         match read_res {
-            Ok(Some(n)) if n > 0 => {
+            Ok(Some((n, saw_sync_end))) if n > 0 => {
                 let (session_id, tab_id, title_changed, events, defer_sync) = if let Some(pane) =
                     self.panes.get_mut(&pane_id)
                 {
@@ -3364,8 +3393,9 @@ impl ServerState {
                         }
                         true
                     } else {
-                        // An update the app bracketed with DEC 2026 is complete by definition.
-                        let sync_ended = pane.sync_deferred_since.take().is_some();
+                        // An update the app bracketed with DEC 2026 is complete by definition
+                        // (whether split across reads or self-contained within one read).
+                        let sync_ended = pane.sync_deferred_since.take().is_some() || saw_sync_end;
                         let now = Instant::now();
                         pane.output_pending_since.get_or_insert(now);
                         pane.output_settle_at = (!sync_ended).then(|| now + OUTPUT_SETTLE);
@@ -4793,6 +4823,37 @@ impl ServerState {
         }
         timeout
     }
+}
+
+/// Validate a session name before creating a new session.
+/// Rejects empty/whitespace-only names and purely numeric names (which shadow `SessionId` lookup).
+fn validate_session_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("session name cannot be empty".to_string());
+    }
+    if name.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "session name `{}` cannot be purely numeric",
+            iskra_proto::truncate_for_error(name, 64)
+        ));
+    }
+    Ok(())
+}
+
+/// Fast ESC-skipping scan for DEC Mode 2026 end (`CSI ? 2026 l`), so a self-contained synchronized
+/// redraw arriving inside a single PTY read skips the 500 µs `OUTPUT_SETTLE` delay.
+#[inline]
+fn has_dec2026_end(bytes: &[u8]) -> bool {
+    const SEQ: &[u8] = b"\x1b[?2026l";
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+        let pos = i + rel;
+        if bytes[pos..].starts_with(SEQ) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// Extract the display name for an automatic tab from a directory path's last segment
@@ -8163,5 +8224,18 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn validates_session_names_and_detects_single_read_dec2026_end() {
+        assert!(validate_session_name("main").is_ok());
+        assert!(validate_session_name("work-1").is_ok());
+        assert!(validate_session_name("").is_err());
+        assert!(validate_session_name("   ").is_err());
+        assert!(validate_session_name("42").is_err());
+
+        assert!(has_dec2026_end(b"\x1b[?2026hhello\x1b[?2026l"));
+        assert!(!has_dec2026_end(b"\x1b[?2026hhello"));
+        assert!(!has_dec2026_end(b"plain text without esc"));
     }
 }

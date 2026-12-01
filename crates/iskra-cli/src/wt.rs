@@ -3,8 +3,10 @@
 //! Runs strictly inside `iskra-cli` — git subprocesses, file copies/symlinks, and `post_create`
 //! hooks never touch `iskra-server`'s single-threaded event loop.
 
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, default_config_path};
 use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
@@ -241,9 +243,21 @@ pub(crate) fn next_fork_branch(src_root: &Path) -> Result<String, String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
     );
+    let existing: HashSet<String> = git_output(
+        &main_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/fork/",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_string)
+    .collect();
     (1..1000)
         .map(|n| format!("fork/{source}-{n}"))
-        .find(|b| !git_branch_exists(&main_root, b) && !wt_parent.join(slugify_branch(b)).exists())
+        .find(|b| !existing.contains(b) && !wt_parent.join(slugify_branch(b)).exists())
         .ok_or_else(|| format!("no free fork/{source}-N branch name"))
 }
 
@@ -1099,13 +1113,28 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     .filter(|c| !c.is_empty());
     let check_superseded = |dirty: &[String]| -> Result<(), String> {
         let tip = git_output(&main_root, &["rev-parse", &branch])?;
+        let tip_blobs = read_commit_blobs(&merge_dir, &tip, dirty);
+        let carried_blobs = carried
+            .as_deref()
+            .map(|c| read_commit_blobs(&merge_dir, c, dirty));
         let differing: Vec<&String> = dirty
             .iter()
             .filter(|p| {
-                !same_as_commit(&merge_dir, &tip, p)
-                    && !carried
-                        .as_deref()
-                        .is_some_and(|c| same_as_commit(&merge_dir, c, p))
+                if p.contains('\n') || p.contains('\r') {
+                    return !same_as_commit(&merge_dir, &tip, p)
+                        && !carried
+                            .as_deref()
+                            .is_some_and(|c| same_as_commit(&merge_dir, c, p));
+                }
+                let Some(wt_state) = read_worktree_entry(&merge_dir, p) else {
+                    return true;
+                };
+                let matches_tip = tip_blobs.get(p.as_str()).is_some_and(|b| *b == wt_state);
+                let matches_carried = carried_blobs
+                    .as_ref()
+                    .and_then(|m| m.get(p.as_str()))
+                    .is_some_and(|b| *b == wt_state);
+                !matches_tip && !matches_carried
             })
             .collect();
         if !differing.is_empty() {
@@ -1232,23 +1261,107 @@ pub(crate) fn dirty_paths(dir: &Path) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+/// Read a worktree entry for comparison against a git blob: `Some(Some(bytes))` for a regular
+/// file or symlink target, `Some(None)` if absent (`NotFound`), or `None` on any read/type error.
+fn read_worktree_entry(dir: &Path, path: &str) -> Option<Option<Vec<u8>>> {
+    let full = dir.join(path);
+    match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&full)
+            .ok()
+            .map(|t| Some(t.to_string_lossy().into_owned().into_bytes())),
+        Ok(m) if m.is_file() => std::fs::read(&full).ok().map(Some),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// Batch-read `commit:<path>` blobs using one `git cat-file --batch` subprocess instead of
+/// spawning `git cat-file blob` per dirty path.
+fn read_commit_blobs(
+    dir: &Path,
+    commit: &str,
+    paths: &[String],
+) -> HashMap<String, Option<Vec<u8>>> {
+    let mut out = HashMap::with_capacity(paths.len());
+    let clean: Vec<&String> = paths
+        .iter()
+        .filter(|p| !p.contains('\n') && !p.contains('\r'))
+        .collect();
+    if clean.is_empty() {
+        return out;
+    }
+    let Ok(mut child) = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return out;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.wait();
+        return out;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.wait();
+        return out;
+    };
+    let specs: Vec<String> = clean.iter().map(|p| format!("{commit}:{p}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        for spec in specs {
+            if stdin.write_all(spec.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut reader = BufReader::new(stdout);
+    let mut header = String::new();
+    for path in clean {
+        header.clear();
+        let Ok(n) = reader.read_line(&mut header) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line = header.trim_end_matches(['\r', '\n']);
+        if line.ends_with(" missing") {
+            out.insert(path.clone(), None);
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (_oid, kind, size) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(o), Some(k), Some(s)) => match s.parse::<usize>() {
+                Ok(sz) => (o, k, sz),
+                Err(_) => break,
+            },
+            _ => break,
+        };
+        let mut buf = vec![0u8; size];
+        if reader.read_exact(&mut buf).is_err() {
+            break;
+        }
+        let mut lf = [0u8; 1];
+        if reader.read_exact(&mut lf).is_err() {
+            break;
+        }
+        out.insert(path.clone(), (kind == "blob").then_some(buf));
+    }
+    let _ = writer.join();
+    let _ = child.wait();
+    out
+}
+
 /// Whether the working-tree state of `path` in `dir` equals its state in `commit`
 /// (same bytes, or absent in both). Symlinks compare by target, as git stores them.
 /// Any read/permission error returns `false` rather than being mistaken for absence.
 pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
-    let full = dir.join(path);
-    let worktree = match std::fs::symlink_metadata(&full) {
-        Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(&full) {
-            Ok(t) => Some(t.to_string_lossy().into_owned().into_bytes()),
-            Err(_) => return false,
-        },
-        Ok(m) if m.is_file() => match std::fs::read(&full) {
-            Ok(bytes) => Some(bytes),
-            Err(_) => return false,
-        },
-        Ok(_) => return false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return false,
+    let Some(worktree) = read_worktree_entry(dir, path) else {
+        return false;
     };
     let in_commit = git_bytes(dir, &["cat-file", "blob", &format!("{commit}:{path}")]).ok();
     worktree == in_commit

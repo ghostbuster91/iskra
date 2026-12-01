@@ -189,8 +189,34 @@ pub fn load_theme_file(path: &Path) -> Result<ThemePalette, String> {
     load_theme_file_named(path, &name)
 }
 
+/// Maximum size of a Ghostty or iTerm2 theme file accepted by [`load_theme_file`].
+const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
+
 fn load_theme_file_named(path: &Path, name: &str) -> Result<ThemePalette, String> {
-    let text = std::fs::read_to_string(path)
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read theme file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "cannot read theme file {}: not a regular file",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read theme file {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_THEME_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read theme file {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "theme file {} exceeds {} KiB limit",
+            path.display(),
+            MAX_THEME_FILE_BYTES / 1024
+        ));
+    }
+    let text = String::from_utf8(buf)
         .map_err(|e| format!("cannot read theme file {}: {e}", path.display()))?;
     parse_theme_text(&text, name).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -334,11 +360,19 @@ fn plist_tokens(text: &str) -> Vec<Tok<'_>> {
         if !between.is_empty() {
             toks.push(Tok::Text(between));
         }
-        let Some(gt) = rest[lt..].find('>') else {
+        let after_lt = &rest[lt..];
+        if let Some(comment_body) = after_lt.strip_prefix("<!--") {
+            let Some(end) = comment_body.find("-->") else {
+                break;
+            };
+            rest = &comment_body[end + 3..];
+            continue;
+        }
+        let Some(gt) = after_lt.find('>') else {
             break;
         };
-        let tag = &rest[lt + 1..lt + gt];
-        rest = &rest[lt + gt + 1..];
+        let tag = &after_lt[1..gt];
+        rest = &after_lt[gt + 1..];
         if tag.starts_with(['?', '!']) || tag.ends_with('/') {
             continue;
         }
@@ -387,9 +421,10 @@ pub fn parse_itermcolors(text: &str, name: &str) -> Result<ThemePalette, String>
                 depth = depth.saturating_sub(1);
             }
             Tok::Open("key") => {
-                if let Some(Tok::Text(k)) = toks.peek() {
-                    last_key = Some(k);
-                }
+                last_key = match toks.peek() {
+                    Some(Tok::Text(k)) => Some(k),
+                    _ => None,
+                };
             }
             Tok::Open("real" | "integer") if depth == 2 => {
                 if let (Some(k), Some(Tok::Text(v))) = (last_key, toks.peek())
@@ -604,6 +639,45 @@ selection-foreground = #ffffff
                 PathBuf::from("/usr/local/share/ghostty/themes"),
                 PathBuf::from("/usr/share/ghostty/themes"),
             ]
+        );
+    }
+
+    #[test]
+    fn itermcolors_handles_comment_gt_and_empty_key() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- comment with > angle bracket -->
+<plist version="1.0"><dict>
+  <key>Background Color</key>
+  <dict>
+    <key>Red Component</key><real>0.0</real>
+    <key></key><real>1.0</real>
+    <key>Green Component</key><real>0.5</real>
+    <key>Blue Component</key><real>1.0</real>
+  </dict>
+  <key>Foreground Color</key>
+  <dict>
+    <key>Red Component</key><real>1.0</real>
+    <key>Green Component</key><real>1.0</real>
+    <key>Blue Component</key><real>1.0</real>
+  </dict>
+</dict></plist>"#;
+        let pal = parse_itermcolors(xml, "test").expect("valid itermcolors");
+        // Empty <key></key> must not overwrite Red Component (0.0 -> 0) with 1.0 (255).
+        assert_eq!(
+            pal.background,
+            WireRgb {
+                r: 0,
+                g: 128,
+                b: 255
+            }
+        );
+        assert_eq!(
+            pal.foreground,
+            WireRgb {
+                r: 255,
+                g: 255,
+                b: 255
+            }
         );
     }
 }

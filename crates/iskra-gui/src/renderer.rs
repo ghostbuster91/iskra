@@ -1389,6 +1389,7 @@ impl GpuRenderer {
                     let bx = ox + ((pw - bw) * 0.5).floor();
                     let by = oy + ((ph - bh) * 0.5).floor();
                     self.instances.push(Instance::rounded(bx, by, bw, bh, bg));
+                    let start = pick_glyphs.len();
                     text.shape_label(
                         &text_label,
                         (bx, by + ((bh - m.height) * 0.5).floor()),
@@ -1396,9 +1397,11 @@ impl GpuRenderer {
                         fg,
                         &mut pick_glyphs,
                     );
-                }
-                for g in &pick_glyphs {
-                    self.instances.push(Instance::glyph(g));
+                    for g in &pick_glyphs[start..] {
+                        if g.x >= ox - 2.0 && g.x + g.entry.width as f32 <= ox + pw + 2.0 {
+                            self.instances.push(Instance::glyph(g));
+                        }
+                    }
                 }
             }
 
@@ -1812,7 +1815,7 @@ impl GpuRenderer {
                                 colors.flash_label_bg,
                                 colors.flash_label_fg,
                                 format!(
-                                    "{pfx_info}{} target(s)  [label: pick · Tab: YANK/PASTE/OPEN/SELECT · Esc: cancel]",
+                                    "{pfx_info}{} target(s)  [label: pick · Tab: YANK/PASTE/OPEN/SEND/SELECT · Esc: cancel]",
                                     fl.targets.len()
                                 ),
                             )
@@ -1862,7 +1865,7 @@ impl GpuRenderer {
                         colors.copy_cursor_bg,
                         colors.copy_cursor_fg,
                         format!(
-                            "L {}/{} C {}{search_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · q:exit]",
+                            "L {}/{} C {}{search_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · q:exit]",
                             cm.cursor.0 + 1,
                             total,
                             cm.cursor.1 + 1
