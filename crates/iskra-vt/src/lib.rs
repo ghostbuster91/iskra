@@ -1684,6 +1684,9 @@ impl Terminal {
         let cur = sb.offset.min(max_offset);
 
         let is_prompt_row = |y: u64| -> bool {
+            if extra.binary_search(&y).is_ok() {
+                return true;
+            }
             let Ok(y32) = u32::try_from(y) else {
                 return false;
             };
@@ -1711,7 +1714,7 @@ impl Terminal {
                     (&mut sem as *mut c_int).cast(),
                 );
             }
-            sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT || extra.binary_search(&y).is_ok()
+            sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT
         };
 
         let target: Option<u64> = if delta < 0 {
@@ -1900,20 +1903,33 @@ impl Terminal {
 
     /// Absolute screen row of the nearest OSC 133 prompt at or above `row`.
     pub fn prompt_row_at_or_above(&self, row: u64) -> Option<u64> {
+        self.prompt_row_in_range(0, row)
+    }
+
+    /// Absolute screen row of the nearest OSC 133 prompt in `min_inclusive..=max_inclusive`.
+    pub fn prompt_row_in_range(&self, min_inclusive: u64, max_inclusive: u64) -> Option<u64> {
         let sb = self.scrollbar();
         if sb.total == 0 {
             return None;
         }
-        self.prev_prompt_row(row.min(sb.total - 1))
+        let hi = max_inclusive.min(sb.total - 1);
+        if min_inclusive > hi {
+            return None;
+        }
+        self.prev_prompt_row_bounded(hi, min_inclusive)
     }
 
     fn prev_prompt_row(&self, from_inclusive: u64) -> Option<u64> {
+        self.prev_prompt_row_bounded(from_inclusive, 0)
+    }
+
+    fn prev_prompt_row_bounded(&self, from_inclusive: u64, min_inclusive: u64) -> Option<u64> {
         let mut y = from_inclusive;
         loop {
             if self.row_semantic_prompt(y) == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT {
                 return Some(y);
             }
-            if y == 0 {
+            if y <= min_inclusive {
                 return None;
             }
             y -= 1;

@@ -52,6 +52,7 @@ impl IpcDebug {
 
 impl ClientMsg {
     /// The variant name, for logs.
+    #[inline]
     pub fn name(&self) -> &'static str {
         match self {
             Self::Hello { .. } => "Hello",
@@ -115,6 +116,7 @@ impl ClientMsg {
     }
 
     /// Messages sent many times per second during normal use.
+    #[inline]
     pub fn is_high_frequency(&self) -> bool {
         matches!(
             self,
@@ -128,6 +130,7 @@ impl ClientMsg {
 
 impl ServerMsg {
     /// The variant name, for logs.
+    #[inline]
     pub fn name(&self) -> &'static str {
         match self {
             Self::Welcome { .. } => "Welcome",
@@ -165,6 +168,7 @@ impl ServerMsg {
     }
 
     /// Messages sent many times per second during normal use.
+    #[inline]
     pub fn is_high_frequency(&self) -> bool {
         matches!(self, Self::FrameUpdate { .. } | Self::ImageData { .. })
     }

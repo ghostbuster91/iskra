@@ -79,6 +79,54 @@ fn output_still_settling(
     settle_at.is_some_and(|t| now < t) && pending_since.is_none_or(|t| now.duration_since(t) < cap)
 }
 
+/// How long to wait before a paced dirty pane may be flushed, combining burst throttling and
+/// `OUTPUT_SETTLE` (clamped at `pending_since + interval`). Returns `None` if neither blocks it.
+fn pane_wait_duration(
+    now: Instant,
+    last_sent: Option<Instant>,
+    settle_at: Option<Instant>,
+    pending_since: Option<Instant>,
+    interval: Duration,
+) -> Option<Duration> {
+    let burst_rem = last_sent.and_then(|last| {
+        let elapsed = now.duration_since(last);
+        (elapsed < interval).then(|| (interval - elapsed).max(Duration::from_micros(500)))
+    });
+    let settle_rem = if output_still_settling(now, settle_at, pending_since, interval) {
+        settle_at.map(|t| {
+            let deadline = match pending_since {
+                Some(since) => t.min(since + interval),
+                None => t,
+            };
+            deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_micros(50))
+        })
+    } else {
+        None
+    };
+    match (burst_rem, settle_rem) {
+        (Some(b), Some(s)) => Some(b.max(s)),
+        (Some(b), None) => Some(b),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+/// How [`ServerState::build_frame_update`] extracts rows and whether [`RowShadow`] may turn
+/// shifted rows into `row_copies`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameSnapshotMode {
+    /// Only dirty rows; library full redraws (scrolls) may reuse prior rows via `RowShadow`.
+    Dirty,
+    /// Snapshot every row (e.g. viewport scrollback jump), but attached clients already hold the
+    /// prior frame so `RowShadow` may turn shifted rows into `row_copies`.
+    Scroll,
+    /// Snapshot every row and send a real full frame (`full = true`, no `row_copies`): used when
+    /// a client may hold no prior state (attach, tab switch, resize, theme change).
+    ForcedFull,
+}
+
 /// Pacing interval for unprompted frames on a display refreshing at `millihertz`.
 ///
 /// Uses 90% of the refresh period, so a `Mailbox` client always has a fresh frame for every
@@ -321,6 +369,7 @@ struct ServerState {
     event_subscriber_count: usize,
     next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
+    dirty_scratch: Vec<PaneId>,
     next_session_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
@@ -398,6 +447,7 @@ impl ServerState {
             event_subscriber_count: 0,
             next_event_seq: 1,
             dirty_panes: HashSet::new(),
+            dirty_scratch: Vec::new(),
             next_session_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
@@ -508,13 +558,14 @@ impl ServerState {
         };
 
         for (msg, len) in msgs {
-            if self.debug_ipc.logs(msg.is_high_frequency()) {
+            let debug_ipc = self.debug_ipc;
+            if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
                 eprintln!(
                     "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
                     msg.name()
                 );
             }
-            let name = msg.name();
+            let name = if debug_ipc.enabled() { msg.name() } else { "" };
             if !self.handle_client_msg(client_id, msg) {
                 return Err(format!("{name} ended the connection"));
             }
@@ -777,7 +828,7 @@ impl ServerState {
             });
         match result {
             Ok(len) => {
-                if self.debug_ipc.logs(msg.is_high_frequency()) {
+                if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency()) {
                     log_sent(client_id, msg, len);
                 }
             }
@@ -991,6 +1042,7 @@ impl ServerState {
             }
             ClientMsg::KeyInput { pane, event } => {
                 let mut need_scroll_redraw = false;
+                let mut had_input = false;
                 if let Some(p) = self.panes.get_mut(&pane) {
                     if p.scrolled_up
                         && matches!(
@@ -1007,13 +1059,18 @@ impl ServerState {
                     if !bytes.is_empty() {
                         p.pty.queue_write(&bytes);
                         p.immediate_flush_requested = true;
+                        had_input = true;
                         if self.debug_render {
                             p.perf.key_inputs += 1;
                         }
                     }
                 }
                 if need_scroll_redraw {
-                    self.broadcast_pane_frame(pane, true);
+                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
+                    // Preserve 0 ms echo flush for the keystroke just written to the PTY.
+                    if had_input && let Some(p) = self.panes.get_mut(&pane) {
+                        p.immediate_flush_requested = true;
+                    }
                 }
             }
             ClientMsg::MouseInput { pane, event } => {
@@ -1059,6 +1116,7 @@ impl ServerState {
             }
             ClientMsg::Paste { pane, text } => {
                 let mut need_scroll_redraw = false;
+                let mut had_input = false;
                 if let Some(p) = self.panes.get_mut(&pane) {
                     if p.scrolled_up {
                         p.terminal.scroll_bottom();
@@ -1069,10 +1127,14 @@ impl ServerState {
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
                         p.immediate_flush_requested = true;
+                        had_input = true;
                     }
                 }
                 if need_scroll_redraw {
-                    self.broadcast_pane_frame(pane, true);
+                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
+                    if had_input && let Some(p) = self.panes.get_mut(&pane) {
+                        p.immediate_flush_requested = true;
+                    }
                 }
             }
             ClientMsg::Scroll { pane, delta } => {
@@ -1080,14 +1142,14 @@ impl ServerState {
                     p.terminal.scroll_delta(delta);
                     p.scrolled_up = !p.terminal.viewport_active();
                 }
-                self.broadcast_pane_frame(pane, true);
+                self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
             }
             ClientMsg::ScrollTop { pane } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.terminal.scroll_top();
                     p.scrolled_up = !p.terminal.viewport_active();
                 }
-                self.broadcast_pane_frame(pane, true);
+                self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
             }
             ClientMsg::ScrollBottom { pane } => {
                 let was_scrolled = if let Some(p) = self.panes.get_mut(&pane) {
@@ -1102,7 +1164,7 @@ impl ServerState {
                     false
                 };
                 if was_scrolled {
-                    self.broadcast_pane_frame(pane, true);
+                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
                 }
             }
             ClientMsg::ScrollToRow { pane, row } => {
@@ -1110,7 +1172,7 @@ impl ServerState {
                     p.terminal.scroll_to_row(row);
                     p.scrolled_up = !p.terminal.viewport_active();
                 }
-                self.broadcast_pane_frame(pane, true);
+                self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
             }
             ClientMsg::SearchScrollback {
                 pane,
@@ -1189,7 +1251,7 @@ impl ServerState {
                     );
                 }
                 if moved {
-                    self.broadcast_pane_frame(pane, true);
+                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
                 }
             }
             ClientMsg::QueryCommandOutput {
@@ -2518,7 +2580,7 @@ impl ServerState {
             }
         }
         for pid in pane_ids {
-            self.broadcast_pane_frame(pid, true);
+            self.broadcast_pane_frame(pid, FrameSnapshotMode::ForcedFull);
         }
     }
 
@@ -3452,7 +3514,6 @@ impl ServerState {
     fn on_agent_turn(&mut self, pane_id: PaneId, msg: TurnMessage) {
         let want_meta = self.event_subscriber_count > 0;
         let debug = self.debug_osc;
-        let now = Self::unix_now_ms();
         let Some(p) = self.panes.get_mut(&pane_id) else {
             return;
         };
@@ -3491,6 +3552,7 @@ impl ServerState {
             }
             TurnMessage::End { id, n } => {
                 let end = p.terminal.mark_cursor_row();
+                let now = Self::unix_now_ms();
                 turns
                     .end(&id, n, end, now, &mut released)
                     .map(|t| finished_info(t, want_meta))
@@ -3506,7 +3568,6 @@ impl ServerState {
     /// A turn step reported over IPC (`iskra set-turn`), for agents that don't emit `OSC 7502`.
     fn set_turn_ipc(&mut self, pane_id: PaneId, op: WireTurnOp) {
         let want_meta = self.event_subscriber_count > 0;
-        let now = Self::unix_now_ms();
         let Some(p) = self.panes.get_mut(&pane_id) else {
             return;
         };
@@ -3541,6 +3602,7 @@ impl ServerState {
             }
             WireTurnOp::End { app, text } => {
                 let end = p.terminal.mark_cursor_row();
+                let now = Self::unix_now_ms();
                 let turn = p.turns.get_or_insert_with(Default::default).end_ipc(
                     app,
                     text,
@@ -3955,13 +4017,14 @@ impl ServerState {
     fn build_frame_update(
         &mut self,
         pane_id: PaneId,
-        force_full: bool,
+        mode: FrameSnapshotMode,
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
-        let dirty = pane.terminal.snapshot_dirty(force_full);
+        let snapshot_full = mode != FrameSnapshotMode::Dirty;
+        let dirty = pane.terminal.snapshot_dirty(snapshot_full);
         let placements = pane
             .kitty
-            .refresh(&mut pane.terminal, dirty.is_some(), force_full);
+            .refresh(&mut pane.terminal, dirty.is_some(), snapshot_full);
         let mut dirty = match dirty {
             Some(dirty) => dirty,
             // Placement-only change (e.g. image retransmitted under an existing placement):
@@ -3977,7 +4040,8 @@ impl ServerState {
         } else {
             Some(pane.title.clone())
         };
-        pane.row_shadow.apply(&mut dirty, force_full);
+        pane.row_shadow
+            .apply(&mut dirty, mode == FrameSnapshotMode::ForcedFull);
         Some(dirty_frame_to_wire(
             pane.id,
             &dirty,
@@ -4054,11 +4118,13 @@ impl ServerState {
                     .collect()
             })
             .unwrap_or_default();
+        let multi_client = self.attached_client_count(session_id) > 1;
         for pid in visible {
-            if let Some(upd) = self.build_frame_update(pid, true) {
-                // Only this client received the full frame; other clients may now lag the
-                // shadow, so stop reusing rows until the next frame every client receives.
-                if let Some(pane) = self.panes.get_mut(&pid) {
+            if let Some(upd) = self.build_frame_update(pid, FrameSnapshotMode::ForcedFull) {
+                // Only this client received the full frame; if other clients are attached to the
+                // same session they may now lag the shadow, so stop reusing rows until the next
+                // full frame every client receives.
+                if multi_client && let Some(pane) = self.panes.get_mut(&pid) {
                     pane.row_shadow.invalidate();
                 }
                 self.send_pane_frame_to_client(client_id, upd);
@@ -4094,7 +4160,7 @@ impl ServerState {
                 })
                 .unwrap_or_default();
             for pid in visible {
-                if let Some(upd) = self.build_frame_update(pid, true) {
+                if let Some(upd) = self.build_frame_update(pid, FrameSnapshotMode::ForcedFull) {
                     for &cid in &clients {
                         self.send_pane_frame_to_client(cid, upd.clone());
                     }
@@ -4103,20 +4169,29 @@ impl ServerState {
         }
     }
 
-    fn broadcast_pane_frame(&mut self, pane_id: PaneId, force_full: bool) {
-        let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
-            return;
-        };
-        // Only send frames for panes currently visible on the active tab or floating layer.
-        let is_visible = self.sessions.get(&sid).is_some_and(|s| {
+    fn is_pane_visible(&self, sid: SessionId, pane_id: PaneId) -> bool {
+        self.sessions.get(&sid).is_some_and(|s| {
             s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id)
                 || if s.active_tab().zoomed && s.active_tab().tree.pane_count() > 1 {
                     s.active_tab().active_pane == pane_id
                 } else {
                     s.active_tab().tree.contains(pane_id)
                 }
-        });
-        if !is_visible {
+        })
+    }
+
+    fn has_attached_clients(&self, sid: SessionId) -> bool {
+        self.clients
+            .values()
+            .any(|c| c.attached_session == Some(sid))
+    }
+
+    fn broadcast_pane_frame(&mut self, pane_id: PaneId, mode: FrameSnapshotMode) {
+        let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
+            return;
+        };
+        // Only send frames for panes currently visible on the active tab or floating layer.
+        if !self.is_pane_visible(sid, pane_id) {
             return;
         }
         let targets: Vec<ClientId> = self
@@ -4128,7 +4203,7 @@ impl ServerState {
             return;
         }
         let snap_t0 = self.debug_render.then(Instant::now);
-        let Some(update) = self.build_frame_update(pane_id, force_full) else {
+        let Some(update) = self.build_frame_update(pane_id, mode) else {
             return;
         };
         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -4176,7 +4251,7 @@ impl ServerState {
 
     fn handle_pane_exited(&mut self, pane_id: PaneId) {
         if self.dirty_panes.remove(&pane_id) {
-            self.broadcast_pane_frame(pane_id, false);
+            self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
         }
         let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
@@ -4433,9 +4508,11 @@ impl ServerState {
             return;
         }
         let now = Instant::now();
-        let pending: Vec<PaneId> = self.dirty_panes.drain().collect();
-        let mut intervals: HashMap<SessionId, Duration> = HashMap::new();
-        for pid in pending {
+        let mut pending = std::mem::take(&mut self.dirty_scratch);
+        pending.clear();
+        pending.extend(self.dirty_panes.drain());
+        let mut cached_interval: Option<(SessionId, Duration)> = None;
+        for &pid in &pending {
             let Some((sid, immediate, last_sent, settle_at, pending_since)) =
                 self.panes.get(&pid).map(|p| {
                     (
@@ -4449,9 +4526,24 @@ impl ServerState {
             else {
                 continue;
             };
-            let interval = *intervals
-                .entry(sid)
-                .or_insert_with(|| self.session_frame_interval(sid));
+            // Drop dirty/settle state for hidden or detached panes immediately so they never hold
+            // `dirty_panes` open or wake the event loop every 500 µs.
+            if !self.is_pane_visible(sid, pid) || !self.has_attached_clients(sid) {
+                if let Some(p) = self.panes.get_mut(&pid) {
+                    p.immediate_flush_requested = false;
+                    p.output_settle_at = None;
+                    p.output_pending_since = None;
+                }
+                continue;
+            }
+            let interval = match cached_interval {
+                Some((s, iv)) if s == sid => iv,
+                _ => {
+                    let iv = self.session_frame_interval(sid);
+                    cached_interval = Some((sid, iv));
+                    iv
+                }
+            };
             let burst_throttled = !immediate
                 && last_sent.is_some_and(|sent_at| now.duration_since(sent_at) < interval);
             let settling =
@@ -4468,8 +4560,10 @@ impl ServerState {
                 self.dirty_panes.insert(pid);
                 continue;
             }
-            self.broadcast_pane_frame(pid, false);
+            self.broadcast_pane_frame(pid, FrameSnapshotMode::Dirty);
         }
+        pending.clear();
+        self.dirty_scratch = pending;
     }
 
     /// Unprompted-frame pacing interval for a session: the fastest display among its attached
@@ -4489,7 +4583,12 @@ impl ServerState {
         if self.dirty_panes.is_empty() && !has_sync_deferred {
             return Duration::from_millis(50);
         }
-        let mut timeout = Duration::from_millis(4);
+        let mut timeout = if has_sync_deferred {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(50)
+        };
+        let mut cached_interval: Option<(SessionId, Duration)> = None;
         for pid in &self.dirty_panes {
             let Some(pane) = self.panes.get(pid) else {
                 continue;
@@ -4497,24 +4596,21 @@ impl ServerState {
             if pane.immediate_flush_requested {
                 continue;
             }
-            let interval = self.session_frame_interval(pane.session_id);
-            if let Some(last) = pane.last_frame_sent_at {
-                let elapsed = now.duration_since(last);
-                if elapsed < interval {
-                    let rem = (interval - elapsed).max(Duration::from_micros(500));
-                    timeout = timeout.min(rem);
+            let interval = match cached_interval {
+                Some((s, iv)) if s == pane.session_id => iv,
+                _ => {
+                    let iv = self.session_frame_interval(pane.session_id);
+                    cached_interval = Some((pane.session_id, iv));
+                    iv
                 }
-            }
-            if output_still_settling(
+            };
+            if let Some(rem) = pane_wait_duration(
                 now,
+                pane.last_frame_sent_at,
                 pane.output_settle_at,
                 pane.output_pending_since,
                 interval,
-            ) && let Some(settle_at) = pane.output_settle_at
-            {
-                let rem = settle_at
-                    .saturating_duration_since(now)
-                    .max(Duration::from_micros(50));
+            ) {
                 timeout = timeout.min(rem);
             }
         }
@@ -4730,7 +4826,7 @@ fn resolve_block(p: &Pane, at_row: Option<u64>, yank: bool, source: WireBlockSou
         },
         (Some(_), None) => (
             last_done,
-            last_done.and_then(|t| t.begin.or(t.end)).and_then(row_of),
+            last_done.and_then(|t| t.begin.and_then(row_of).or_else(|| t.end.and_then(row_of))),
         ),
     };
     if source == WireBlockSource::Turn {
@@ -4741,8 +4837,9 @@ fn resolve_block(p: &Pane, at_row: Option<u64>, yank: bool, source: WireBlockSou
     };
     let use_turn = match at_row {
         // Whichever anchor is nearer above the row: a shell prompt or a turn start.
+        // Only scan the rows strictly between `t` and `row` instead of walking all scrollback.
         Some(row) => {
-            turn_start.is_some_and(|t| term.prompt_row_at_or_above(row).is_none_or(|p| t >= p))
+            turn_start.is_some_and(|t| term.prompt_row_in_range(t.saturating_add(1), row).is_none())
         }
         // The newer of the last command output and the last turn. A turn without marks wins
         // while the pane runs a reported agent.
@@ -4794,6 +4891,46 @@ mod tests {
         ));
         // Synchronized update just ended / non-PTY dirty: no wait.
         assert!(!output_still_settling(t0, None, Some(t0), cap));
+    }
+
+    #[test]
+    fn pane_wait_duration_combines_burst_and_clamped_settle() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let interval = ms(15);
+
+        // Burst-throttled (14 ms left) + settling (0.5 ms left): wait full 14 ms, not 0.5 ms.
+        let now = t0 + ms(1);
+        assert_eq!(
+            pane_wait_duration(
+                now,
+                Some(t0),
+                Some(now + OUTPUT_SETTLE),
+                Some(now),
+                interval
+            ),
+            Some(ms(14))
+        );
+
+        // Idle pane settling near the `pending_since + interval` cap: clamp to remaining cap.
+        let near_cap = t0 + ms(15) - us(120);
+        assert_eq!(
+            pane_wait_duration(
+                near_cap,
+                None,
+                Some(near_cap + OUTPUT_SETTLE),
+                Some(t0),
+                interval
+            ),
+            Some(us(120))
+        );
+
+        // Neither burst-throttled nor settling -> None.
+        assert_eq!(
+            pane_wait_duration(t0 + ms(20), Some(t0), None, None, interval),
+            None
+        );
     }
 
     #[test]

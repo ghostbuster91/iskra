@@ -25,6 +25,10 @@ const MAX_HASH_DUPLICATES: u8 = 2;
 /// Minimum number of dirty rows agreeing on a delta before copies are emitted.
 const MIN_DELTA_VOTES: u32 = 2;
 
+/// Below this many dirty rows, scan `self.hashes` linearly instead of clearing and rebuilding the
+/// full-viewport `HashMap` on every sparse update (e.g., cursor move + statusline edit).
+const LINEAR_SCAN_MAX_DIRTY: usize = 8;
+
 #[derive(Debug, Default)]
 pub struct RowShadow {
     cols: u16,
@@ -36,6 +40,10 @@ pub struct RowShadow {
     index: HashMap<u64, (u16, u8)>,
     /// Per-update scratch: hashes of the new dirty rows, parallel to `dirty_rows`.
     new_hashes: Vec<u64>,
+    /// Per-update scratch: delta vote counts `(delta, count)`.
+    votes: Vec<(i32, u32)>,
+    /// Per-update scratch: hashes of dirty rows retained after extracting copies.
+    kept_hashes: Vec<u64>,
 }
 
 impl RowShadow {
@@ -56,12 +64,20 @@ impl RowShadow {
         {
             dirty.full = false;
         }
-        if resized || dirty.full {
+        if resized {
             self.cols = dirty.cols;
-            self.rows.clear();
             self.rows.resize_with(rows, Vec::new);
-            self.hashes.clear();
+            self.rows.truncate(rows);
+            for r in &mut self.rows {
+                r.clear();
+            }
             self.hashes.resize(rows, 0);
+            self.hashes.fill(0);
+        } else if dirty.full {
+            for r in &mut self.rows {
+                r.clear();
+            }
+            self.hashes.fill(0);
         }
         if dirty.dirty_rows.is_empty() {
             return;
@@ -75,17 +91,24 @@ impl RowShadow {
                 .map(|(_, cells)| hash_row_cells(cells)),
         );
 
-        let copies = if dirty.full || resized {
-            Vec::new()
-        } else {
-            self.plan_copies(dirty)
-        };
+        if !(dirty.full || resized) {
+            self.plan_copies(dirty);
+        }
 
-        // Commit copies first (same in-place order as the receiver), then the encoded rows.
-        for &(dst, src) in &copies {
+        // Commit copies first (same in-place order as the receiver), reusing each destination
+        // row's Vec allocation instead of allocating a fresh Vec<Cell> per copied row.
+        for &(dst, src) in &dirty.row_copies {
             let (dst, src) = (dst as usize, src as usize);
-            let row = self.rows[src].clone();
-            self.rows[dst] = row;
+            if dst == src || dst >= rows || src >= rows {
+                continue;
+            }
+            if dst < src {
+                let (head, tail) = self.rows.split_at_mut(src);
+                head[dst].clone_from(&tail[0]);
+            } else {
+                let (head, tail) = self.rows.split_at_mut(dst);
+                tail[0].clone_from(&head[src]);
+            }
             self.hashes[dst] = self.hashes[src];
         }
         for ((y, cells), &h) in dirty.dirty_rows.iter().zip(&self.new_hashes) {
@@ -95,7 +118,6 @@ impl RowShadow {
                 self.hashes[y] = h;
             }
         }
-        dirty.row_copies = copies;
     }
 
     /// Forget the published state (e.g. after a full frame went to only some clients), so no
@@ -104,58 +126,96 @@ impl RowShadow {
         self.rows.iter_mut().for_each(Vec::clear);
     }
 
-    /// Pick the dominant scroll delta and move matching rows out of `dirty.dirty_rows`.
-    fn plan_copies(&mut self, dirty: &mut DirtyFrame) -> Vec<(u16, u16)> {
+    /// Pick the dominant scroll delta and move matching rows out of `dirty.dirty_rows` into
+    /// `dirty.row_copies`.
+    fn plan_copies(&mut self, dirty: &mut DirtyFrame) {
         if dirty.dirty_rows.len() < MIN_DELTA_VOTES as usize {
-            return Vec::new();
+            return;
         }
         let rows = self.rows.len();
-        self.index.clear();
-        for (i, (row, &h)) in self.rows.iter().zip(&self.hashes).enumerate() {
-            if row.is_empty() {
-                continue;
+        self.votes.clear();
+
+        if dirty.dirty_rows.len() <= LINEAR_SCAN_MAX_DIRTY {
+            // Small partial update: scan the contiguous `hashes` slice directly rather than
+            // clearing and rebuilding the full-viewport `HashMap` on every sparse frame.
+            for ((y, _), &h) in dirty.dirty_rows.iter().zip(&self.new_hashes) {
+                if usize::from(*y) >= rows {
+                    continue;
+                }
+                let mut found_src = 0u16;
+                let mut count = 0u8;
+                for (i, &oh) in self.hashes.iter().enumerate() {
+                    if oh == h && !self.rows[i].is_empty() {
+                        if count == 0 {
+                            found_src = i as u16;
+                        }
+                        count = count.saturating_add(1);
+                        if count > MAX_HASH_DUPLICATES + 1 {
+                            break;
+                        }
+                    }
+                }
+                if count == 0 || count > MAX_HASH_DUPLICATES + 1 || found_src == *y {
+                    continue;
+                }
+                let delta = i32::from(found_src) - i32::from(*y);
+                match self.votes.iter_mut().find(|(d, _)| *d == delta) {
+                    Some((_, n)) => *n += 1,
+                    None => self.votes.push((delta, 1)),
+                }
             }
-            self.index
-                .entry(h)
-                .and_modify(|(_, dups)| *dups = dups.saturating_add(1))
-                .or_insert((i as u16, 0));
+        } else {
+            self.index.clear();
+            for (i, (row, &h)) in self.rows.iter().zip(&self.hashes).enumerate() {
+                if row.is_empty() {
+                    continue;
+                }
+                self.index
+                    .entry(h)
+                    .and_modify(|(_, dups)| *dups = dups.saturating_add(1))
+                    .or_insert((i as u16, 0));
+            }
+
+            // Vote: delta = src - dst for every dirty row with an unambiguous old match elsewhere.
+            for ((y, _), h) in dirty.dirty_rows.iter().zip(&self.new_hashes) {
+                if usize::from(*y) >= rows {
+                    continue;
+                }
+                let Some(&(src, dups)) = self.index.get(h) else {
+                    continue;
+                };
+                if dups > MAX_HASH_DUPLICATES || src == *y {
+                    continue;
+                }
+                let delta = i32::from(src) - i32::from(*y);
+                match self.votes.iter_mut().find(|(d, _)| *d == delta) {
+                    Some((_, n)) => *n += 1,
+                    None => self.votes.push((delta, 1)),
+                }
+            }
         }
 
-        // Vote: delta = src - dst for every dirty row with an unambiguous old match elsewhere.
-        let mut votes: Vec<(i32, u32)> = Vec::new();
-        for ((y, _), h) in dirty.dirty_rows.iter().zip(&self.new_hashes) {
-            let Some(&(src, dups)) = self.index.get(h) else {
-                continue;
-            };
-            if dups > MAX_HASH_DUPLICATES || src == *y {
-                continue;
-            }
-            let delta = i32::from(src) - i32::from(*y);
-            match votes.iter_mut().find(|(d, _)| *d == delta) {
-                Some((_, n)) => *n += 1,
-                None => votes.push((delta, 1)),
-            }
-        }
-        let Some(&(delta, n)) = votes.iter().max_by_key(|(_, n)| *n) else {
-            return Vec::new();
+        let Some(&(delta, n)) = self.votes.iter().max_by_key(|(_, n)| *n) else {
+            return;
         };
         if n < MIN_DELTA_VOTES {
-            return Vec::new();
+            return;
         }
 
         // Every dirty row whose shifted old row is identical becomes a copy (including repeated
         // rows such as blanks that were too ambiguous to vote).
-        let mut copies = Vec::new();
-        let mut kept_hashes = Vec::with_capacity(self.new_hashes.len());
+        self.kept_hashes.clear();
         let old_rows = &self.rows;
         let old_hashes = &self.hashes;
         let new_hashes = &self.new_hashes;
+        let kept_hashes = &mut self.kept_hashes;
+        let copies = &mut dirty.row_copies;
         let mut i = 0;
         dirty.dirty_rows.retain(|(y, cells)| {
             let h = new_hashes[i];
             i += 1;
             let src = i32::from(*y) + delta;
-            let copy = (0..rows as i32).contains(&src) && {
+            let copy = usize::from(*y) < rows && (0..rows as i32).contains(&src) && {
                 let src = src as usize;
                 old_hashes[src] == h && old_rows[src] == *cells
             };
@@ -166,13 +226,14 @@ impl RowShadow {
             }
             !copy
         });
-        self.new_hashes = kept_hashes;
+        std::mem::swap(&mut self.new_hashes, &mut self.kept_hashes);
         if delta > 0 {
-            copies.sort_unstable_by_key(|&(dst, _)| dst);
+            dirty.row_copies.sort_unstable_by_key(|&(dst, _)| dst);
         } else {
-            copies.sort_unstable_by_key(|&(dst, _)| std::cmp::Reverse(dst));
+            dirty
+                .row_copies
+                .sort_unstable_by_key(|&(dst, _)| std::cmp::Reverse(dst));
         }
-        copies
     }
 }
 
@@ -368,5 +429,33 @@ mod tests {
         let mut next = a();
         shadow.apply(&mut next, false);
         assert!(next.full && next.row_copies.is_empty());
+    }
+
+    #[test]
+    fn out_of_bounds_dirty_row_does_not_panic() {
+        let mut shadow = RowShadow::default();
+        let mut first = frame(true, &screen(["a", "b", "c", "d", "e"]));
+        shadow.apply(&mut first, false);
+
+        // Synthetic malformed update with y >= rows and a negative-delta match.
+        let mut bad = frame(false, &[(1, "a"), (2, "b"), (5, "e")]);
+        shadow.apply(&mut bad, false);
+        assert!(bad.row_copies.iter().all(|&(dst, src)| dst < 5 && src < 5));
+    }
+
+    #[test]
+    fn sparse_non_scroll_update_does_not_populate_index() {
+        let mut shadow = RowShadow::default();
+        let mut first = frame(true, &screen(["a", "b", "c", "d", "e"]));
+        shadow.apply(&mut first, false);
+        assert!(shadow.index.is_empty());
+
+        let mut sparse = frame(false, &[(0, "x"), (4, "y")]);
+        shadow.apply(&mut sparse, false);
+        assert!(sparse.row_copies.is_empty());
+        assert!(
+            shadow.index.is_empty(),
+            "small partial updates should use linear hash scan, not rebuild index"
+        );
     }
 }
