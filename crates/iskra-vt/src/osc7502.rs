@@ -7,7 +7,7 @@
 //! ESC ] 7502 ; t=data:id=<id>:seq=<n>:d=<b64> ST
 //! ESC ] 7502 ; t=end:id=<id>[:n=<bytes>] ST
 //! ESC ] 7502 ; t=abort:id=<id> ST
-//! ESC ] 7502 ; ? ST   -->   terminal replies with   ESC ] 7502 ; ? ST
+//! ESC ] 7502 ; ? ST   -->   terminal replies with   ESC ] 7502 ; ?:v=1 ST
 //! ```
 //!
 //! This module only validates single sequences. The byte scanner is shared with `OSC 7501`
@@ -17,7 +17,7 @@
 use crate::osc7501::{MAX_KEY_BYTES, b64_val, is_valid_app};
 
 /// `OSC 7502 ; ? ST` capability probe response written back to the PTY.
-pub const PROBE_RESPONSE: &[u8] = b"\x1b]7502;?\x1b\\";
+pub const PROBE_RESPONSE: &[u8] = b"\x1b]7502;?:v=1\x1b\\";
 
 /// Maximum turn `id` length (`[A-Za-z0-9_.+-]{1,64}`).
 pub const MAX_ID_BYTES: usize = 64;
