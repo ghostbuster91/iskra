@@ -75,6 +75,8 @@ pub enum TurnMessage {
         id: String,
         /// Total decoded byte count announced by the agent, for verification.
         n: Option<u64>,
+        /// Row the cursor was on right after the `end` sequence (filled in by `Terminal`).
+        mark: Option<MarkId>,
     },
     Abort {
         id: String,
@@ -267,6 +269,7 @@ pub fn parse_payload(payload: &[u8]) -> Option<TurnMessage> {
                 Some(v) => Some(decimal(v)?),
                 None => None,
             },
+            mark: None,
         }),
         b"abort" => Some(TurnMessage::Abort { id }),
         _ => None,
@@ -315,7 +318,8 @@ mod tests {
             parse_payload(b"t=end:id=42:n=25"),
             Some(TurnMessage::End {
                 id: "42".into(),
-                n: Some(25)
+                n: Some(25),
+                mark: None,
             })
         );
         assert_eq!(

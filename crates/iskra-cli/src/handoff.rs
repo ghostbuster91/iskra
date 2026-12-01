@@ -47,7 +47,7 @@ use crate::agent::{
     resolve_source_pane, take_value,
 };
 use crate::json_parse::{self, Value};
-use crate::{AgentLaunch, json, resolve_target_panes, rpc, wt};
+use crate::{AgentLaunch, json, resolve_single_pane, rpc, wt};
 
 /// One user turn: the prompt, the tools the agent ran, and what it said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -189,13 +189,21 @@ pub struct BriefInput<'a> {
     pub max_bytes: usize,
 }
 
+fn sanitize_inline_meta(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 pub fn build_brief(input: &BriefInput) -> String {
     let mut b = String::from("# Agent handoff\n\n");
+    let source_app = sanitize_inline_meta(input.source_app);
     b.push_str(&format!(
-        "- **From**: `{}` in pane %{}\n",
-        input.source_app, input.source_pane
+        "- **From**: `{source_app}` in pane %{}\n",
+        input.source_pane
     ));
     if let Some(cwd) = input.cwd {
+        let cwd = sanitize_inline_meta(cwd);
         b.push_str(&format!("- **Working directory**: `{cwd}`\n"));
     }
     if let Some(task) = input.task.map(str::trim).filter(|t| !t.is_empty()) {
@@ -290,13 +298,17 @@ pub fn delivery_text(
     brief_path: &str,
     task: Option<&str>,
 ) -> String {
-    let at = cwd.map(|c| format!(", {c}")).unwrap_or_default();
+    let source_app = sanitize_inline_meta(source_app);
+    let at = cwd
+        .map(|c| format!(", {}", sanitize_inline_meta(c)))
+        .unwrap_or_default();
+    let mention = iskra_config::agents::format_at_path(Path::new(brief_path));
     let then = match task.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => format!("then: {t}"),
         None => "then continue the work from where it stands.".to_string(),
     };
     format!(
-        "Handoff from {source_app} (pane %{source_pane}{at}): read the brief at @{brief_path} first, {then}"
+        "Handoff from {source_app} (pane %{source_pane}{at}): read the brief at {mention} first, {then}"
     )
 }
 
@@ -585,8 +597,8 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
     // Into an existing pane: a bracketed paste, never into a waiting agent.
     if let Some(dst) = to_pane {
         let overview = get_overview(socket)?;
-        let dst = resolve_target_panes(&overview, &dst)
-            .map_err(|(code, message)| CliError { code, message })?[0];
+        let dst = resolve_single_pane(&overview, &dst)
+            .map_err(|(code, message)| CliError { code, message })?;
         if dst == src.pane {
             return Err("the target pane is the source pane".to_string().into());
         }
@@ -867,5 +879,28 @@ mod tests {
             delivery_text("x", 1, None, "/b", None)
                 .ends_with("continue the work from where it stands.")
         );
+        // Paths with spaces are quoted and control characters in metadata are neutralized.
+        let text = delivery_text(
+            "claude\ncode",
+            5,
+            Some("/tmp/a\tb"),
+            "/tmp/my dir/brief.md",
+            None,
+        );
+        assert!(text.contains("Handoff from claude code (pane %5, /tmp/a b):"));
+        assert!(text.contains("@\"/tmp/my dir/brief.md\""));
+        let brief = build_brief(&BriefInput {
+            source_pane: 5,
+            source_app: "claude\ncode",
+            cwd: Some("/tmp/a\rb"),
+            task: None,
+            git: None,
+            turns: &[],
+            max_turns: 4,
+            screen_tail: None,
+            max_bytes: 4096,
+        });
+        assert!(brief.contains("- **From**: `claude code` in pane %5\n"));
+        assert!(brief.contains("- **Working directory**: `/tmp/a b`\n"));
     }
 }

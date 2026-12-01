@@ -201,7 +201,7 @@ fn verify_peer_cred(stream: &UnixStream, allowed_pids: &[u32]) -> io::Result<()>
         ));
     }
     let peer_pid = u32::try_from(cred.pid).ok();
-    if !allowed_pids.is_empty() && !peer_pid.is_some_and(|p| allowed_pids.contains(&p)) {
+    if allowed_pids.is_empty() || !peer_pid.is_some_and(|p| allowed_pids.contains(&p)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "neovim socket peer pid mismatch",
@@ -271,6 +271,123 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(len as u32).to_be_bytes());
     }
     out.extend_from_slice(s.as_bytes());
+}
+
+/// Candidate pane snapshot captured on the event loop for off-thread Neovim probing.
+pub struct CandidatePane {
+    pub pane: iskra_proto::PaneId,
+    pub fg_pgid: i32,
+    pub child_pid: i32,
+}
+
+/// Off-thread request for opening a hinted location in a same-tab Neovim instance.
+pub struct OpenInEditorRequest {
+    pub location: String,
+    pub runtime_dir: PathBuf,
+    pub home: Option<PathBuf>,
+    pub source_osc7_cwd: Option<String>,
+    pub source_fg_pgid: Option<i32>,
+    pub source_child_pid: i32,
+    pub candidates: Vec<CandidatePane>,
+    pub debug_osc: bool,
+}
+
+/// Resolve `req.location` and dispatch to the first Neovim in `req.candidates`.
+/// Runs on a worker thread so `/proc`, `std::fs::metadata` (potentially NFS/FUSE),
+/// `$XDG_RUNTIME_DIR` scans, and socket probes never touch the server's `calloop` thread.
+pub fn run_open_in_editor(req: &OpenInEditorRequest) -> Option<iskra_proto::PaneId> {
+    let (path, line, col) = split_location(&req.location);
+    if path.is_empty() {
+        return None;
+    }
+    let abs = if let Some(rest) = path.strip_prefix("~/") {
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            return None;
+        }
+        req.home.as_deref().map(|h| h.join(rest))?
+    } else if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        let cwd = resolve_source_cwd(
+            req.source_osc7_cwd.as_deref(),
+            req.source_fg_pgid,
+            req.source_child_pid,
+        )?;
+        cwd.join(path)
+    };
+    // Never send special files (FIFOs, devices like `/dev/zero`, sockets) to `:edit`.
+    if let Ok(meta) = std::fs::metadata(&abs)
+        && !meta.is_file()
+        && !meta.is_dir()
+    {
+        return None;
+    }
+    let abs_str = abs.to_string_lossy();
+    for cand in &req.candidates {
+        if !foreground_comm(cand.fg_pgid, cand.child_pid).is_some_and(|c| c.contains("nvim")) {
+            continue;
+        }
+        let found = find_sockets(cand.fg_pgid, &req.runtime_dir);
+        for socket in found.sockets {
+            match open_file(&socket, &found.allowed_pids, &abs_str, line, col) {
+                Ok(()) => return Some(cand.pane),
+                Err(e) => {
+                    if req.debug_osc {
+                        eprintln!("[iskra:nvim] {}: {e}", socket.display());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_source_cwd(
+    osc7_cwd: Option<&str>,
+    fg_pgid: Option<i32>,
+    child_pid: i32,
+) -> Option<PathBuf> {
+    if let Some(cwd) = osc7_cwd {
+        let p = PathBuf::from(cwd);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(pgid) = fg_pgid
+        && pgid > 0
+        && let Ok(p) = std::fs::read_link(format!("/proc/{pgid}/cwd"))
+        && p.is_dir()
+    {
+        return Some(p);
+    }
+    if child_pid > 0
+        && let Ok(p) = std::fs::read_link(format!("/proc/{child_pid}/cwd"))
+        && p.is_dir()
+    {
+        return Some(p);
+    }
+    None
+}
+
+fn foreground_comm(fg_pgid: i32, child_pid: i32) -> Option<String> {
+    if fg_pgid > 0
+        && let Ok(comm) = std::fs::read_to_string(format!("/proc/{fg_pgid}/comm"))
+    {
+        let trimmed = comm.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if child_pid > 0
+        && let Ok(comm) = std::fs::read_to_string(format!("/proc/{child_pid}/comm"))
+    {
+        let trimmed = comm.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 /// Split a hint like `src/main.rs:42:7` into `("src/main.rs", 42, 7)`; missing parts are `0`.

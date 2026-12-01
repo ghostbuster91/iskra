@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use iskra_config::theme_file::{ThemeSource, theme_catalog};
+use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{LayoutSpec, ThemePalette};
 use iskra_proto::{Direction, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind};
 use iskra_vt::Key;
@@ -499,11 +499,11 @@ impl UiModal {
         }
     }
 
-    /// Picker over every theme in the catalog (built-ins, user themes, Ghostty themes).
+    /// Picker over every theme in `catalog` (built-ins, user themes, Ghostty themes).
     /// Only built-ins show light/dark: external themes are not read until one is picked.
-    pub fn theme_picker(current_theme: &str) -> Self {
-        let options: Vec<WirePickOption> = theme_catalog()
-            .into_iter()
+    pub fn theme_picker(current_theme: &str, catalog: &[ThemeEntry]) -> Self {
+        let options: Vec<WirePickOption> = catalog
+            .iter()
             .map(|entry| {
                 let kind = match entry.source {
                     ThemeSource::Builtin => ThemePalette::by_name(&entry.name)
@@ -511,14 +511,14 @@ impl UiModal {
                         .unwrap_or("built-in"),
                     other => other.label(),
                 };
-                let detail = if entry.name == current_theme {
+                let detail = if entry.name.eq_ignore_ascii_case(current_theme) {
                     format!("{kind} · active")
                 } else {
                     kind.to_string()
                 };
                 WirePickOption {
                     value: entry.name.clone(),
-                    label: entry.name,
+                    label: entry.name.clone(),
                     detail: Some(detail),
                 }
             })
@@ -531,7 +531,11 @@ impl UiModal {
             false,
             false,
         );
-        if let Some(pos) = pick.options.iter().position(|o| o.value == current_theme) {
+        if let Some(pos) = pick
+            .options
+            .iter()
+            .position(|o| o.value.eq_ignore_ascii_case(current_theme))
+        {
             pick.selected_pos = pos;
         }
         Self {
@@ -1321,5 +1325,23 @@ mod tests {
             }
             other => panic!("expected command palette submit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn theme_picker_matches_active_theme_case_insensitively() {
+        let catalog = vec![
+            ThemeEntry {
+                name: "kanagawa".to_string(),
+                source: ThemeSource::Builtin,
+                path: None,
+            },
+            ThemeEntry {
+                name: "Dracula".to_string(),
+                source: ThemeSource::Ghostty,
+                path: None,
+            },
+        ];
+        let modal = UiModal::theme_picker("dracula", &catalog);
+        assert_eq!(modal.highlighted_value(), Some("Dracula"));
     }
 }

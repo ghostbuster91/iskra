@@ -6,8 +6,10 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
-    ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette, default_config_path,
+    BUILTIN_THEME_NAMES, ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette,
+    default_config_path,
 };
 use iskra_gui::agent_cli::{self, AgentCliDone, AgentCliOutcome};
 use iskra_gui::agent_send;
@@ -24,7 +26,9 @@ use iskra_gui::palette::{
     ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
 };
 use iskra_gui::pane_pick::{PanePick, PickUnavailable};
-use iskra_gui::renderer::{GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, tab_bar_height};
+use iskra_gui::renderer::{
+    GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, tab_bar_height,
+};
 use iskra_gui::selection::{Selection, SelectionMode};
 use iskra_gui::sidebar::{
     SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget, preview_lines,
@@ -174,6 +178,30 @@ struct ThemePreview {
     shown: String,
 }
 
+enum ThemeWorkerEvent {
+    Catalog(Vec<ThemeEntry>),
+    Loaded {
+        name: String,
+        result: Result<ThemePalette, String>,
+    },
+}
+
+struct AgentSendPrepared {
+    target: agent_send::AgentCandidate,
+    result: Result<String, String>,
+}
+
+fn builtin_theme_entries() -> Vec<ThemeEntry> {
+    BUILTIN_THEME_NAMES
+        .iter()
+        .map(|&name| ThemeEntry {
+            name: name.to_string(),
+            source: ThemeSource::Builtin,
+            path: None,
+        })
+        .collect()
+}
+
 struct Toast {
     title: String,
     body: String,
@@ -265,6 +293,20 @@ struct App {
     socket_path: PathBuf,
     /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
     agent_cli_tx: loop_channel::Sender<AgentCliDone>,
+    /// Off-thread context-file payload preparation for `deliver_agent_send`.
+    agent_send_tx: loop_channel::Sender<AgentSendPrepared>,
+    /// Off-thread theme catalog scans and external theme file loads.
+    theme_events_tx: loop_channel::Sender<ThemeWorkerEvent>,
+    /// Cached catalog of built-in + user + Ghostty themes (refreshed off-thread).
+    theme_catalog: Vec<ThemeEntry>,
+    /// Cached parsed external themes keyed by lowercase theme name (cleared on reload).
+    theme_cache: HashMap<String, ThemePalette>,
+    /// Lowercase names of external themes currently being loaded off-thread.
+    theme_loading: HashSet<String>,
+    /// Theme name committed by the user while its external file was still loading.
+    theme_commit_pending: Option<String>,
+    /// Avoids spamming `RequestResync` when multiple partial frames arrive for an absent pane.
+    resync_requested: bool,
     activation: Option<ActivationState>,
     /// Last effective `(state, state_since_ms)` per pane seen on the event stream.
     agent_seen: HashMap<PaneId, (WireAgentState, u64)>,
@@ -367,6 +409,11 @@ impl App {
                 let theme_changed = new_cfg.theme != self.config.theme;
 
                 self.config = new_cfg;
+                self.theme_cache.clear();
+                self.theme_loading.clear();
+                self.theme_preview = None;
+                self.theme_commit_pending = None;
+                self.spawn_theme_catalog_refresh();
                 self.sidebar.width_cols = self.config.sidebar.width_cols;
                 self.chrome_colors = self.config.chrome_colors();
                 self.keys.set_config(self.config.keys.clone());
@@ -896,6 +943,11 @@ impl App {
             self.text.family_name()
         );
         let leader_label = self.keys.leader_label();
+        let theme_remap = self
+            .theme_preview
+            .as_ref()
+            .filter(|p| p.original != self.config.theme)
+            .map(|p| ThemeRemap::new(&p.original, &self.config.theme));
         let chrome = SceneChrome {
             padding: pad,
             window_focused: self.focused,
@@ -907,6 +959,7 @@ impl App {
             font_info: &font_info,
             leader_label: &leader_label,
             chrome_colors: &self.chrome_colors,
+            theme_remap,
             selection: self.selection,
             copy_mode: self.copy_mode.as_ref(),
             sidebar: &self.sidebar,
@@ -1445,6 +1498,22 @@ impl App {
                     }
                 }
                 let dirty = wire_update_to_dirty_frame(upd);
+                let absent = !self.frames.contains_key(&pane_id);
+                if absent && !dirty.full {
+                    // Partial update (possibly with `row_copies`) for a pane we don't have yet:
+                    // don't apply copies against blank rows; ack backpressure and ask for a resync.
+                    if let Some(seq) = self.pending_frame_ack.take() {
+                        let _ = self.client.send(&ClientMsg::FrameAck { seq });
+                    }
+                    if !self.resync_requested {
+                        self.resync_requested = true;
+                        let _ = self.client.send(&ClientMsg::RequestResync);
+                    }
+                    return;
+                }
+                if dirty.full {
+                    self.resync_requested = false;
+                }
                 let frame = self.frames.entry(pane_id).or_insert_with(|| {
                     Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg)
                 });
@@ -1641,28 +1710,62 @@ impl App {
             return;
         };
         let text = p.text.unwrap_or_default();
-        let payload = if p.is_output {
-            match iskra_config::agents::build_context_payload(
-                &self.config.agents,
-                p.source.0,
-                match &p.turn {
-                    Some(t) => iskra_config::agents::ContextKind::Reply {
-                        app: t.app.as_deref(),
-                    },
-                    None => iskra_config::agents::ContextKind::Output,
-                },
-                p.source_cwd.as_deref(),
-                target.cwd.as_deref(),
-                &text,
-            ) {
-                Ok(payload) => payload,
-                Err(e) => {
-                    self.show_toast("Not sent to agent", e, Duration::from_millis(2600));
-                    return;
-                }
+        if !p.is_output {
+            self.finish_agent_send(target, Ok(format!("{text} ")));
+            return;
+        }
+        // Build the context payload off the Wayland thread so large outputs that spill to disk
+        // (creating/pruning/writing context files) never stall rendering or input.
+        let cfg = self.config.agents.clone();
+        let source_id = p.source.0;
+        let is_reply = p.turn.is_some();
+        let turn_app = p.turn.and_then(|t| t.app);
+        let source_cwd = p.source_cwd;
+        let tx = self.agent_send_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("iskra-agent-send".to_string())
+            .spawn(move || {
+                let kind = if is_reply {
+                    iskra_config::agents::ContextKind::Reply {
+                        app: turn_app.as_deref(),
+                    }
+                } else {
+                    iskra_config::agents::ContextKind::Output
+                };
+                let result = iskra_config::agents::build_context_payload(
+                    &cfg,
+                    source_id,
+                    kind,
+                    source_cwd.as_deref(),
+                    target.cwd.as_deref(),
+                    &text,
+                );
+                let _ = tx.send(AgentSendPrepared { target, result });
+            });
+        if let Err(e) = spawned {
+            self.show_toast(
+                "Not sent to agent",
+                format!("cannot start background send worker: {e}"),
+                Duration::from_millis(2600),
+            );
+        }
+    }
+
+    fn handle_agent_send_prepared(&mut self, done: AgentSendPrepared) {
+        self.finish_agent_send(done.target, done.result);
+    }
+
+    fn finish_agent_send(
+        &mut self,
+        target: agent_send::AgentCandidate,
+        payload: Result<String, String>,
+    ) {
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.show_toast("Not sent to agent", e, Duration::from_millis(2600));
+                return;
             }
-        } else {
-            format!("{text} ")
         };
         let _ = self.client.send(&ClientMsg::SendText {
             pane: target.pane,
@@ -1941,23 +2044,97 @@ impl App {
         }
     }
 
-    fn apply_live_theme(&mut self, name: &str) {
-        let palette = match iskra_config::theme_file::resolve_theme(name) {
-            Ok(palette) => palette,
-            Err(e) => {
-                self.show_toast("Theme", e, Duration::from_millis(4000));
-                return;
-            }
-        };
-        self.set_theme(palette);
-        let theme_name = self.config.theme.name.clone();
-        self.show_toast("Theme", theme_name, Duration::from_millis(1600));
+    fn spawn_theme_catalog_refresh(&self) {
+        let tx = self.theme_events_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("iskra-theme-catalog".to_string())
+            .spawn(move || {
+                let catalog = iskra_config::theme_file::theme_catalog();
+                let _ = tx.send(ThemeWorkerEvent::Catalog(catalog));
+            });
     }
 
-    /// Preview the highlighted theme while the theme picker is open, and restore the original
-    /// theme once the picker closes without a pick (Esc, or replaced by another modal).
-    /// Runs before each redraw, so every way of moving the selection (keys, wheel, filter
-    /// typing, paste) is covered; it is a single `None` check when no picker is open.
+    fn resolve_cached_theme(&self, name: &str) -> Option<ThemePalette> {
+        if let Some(p) = ThemePalette::by_name(name) {
+            return Some(p);
+        }
+        self.theme_cache.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    fn request_theme_load(&mut self, name: &str) {
+        let key = name.to_ascii_lowercase();
+        if !self.theme_loading.insert(key) {
+            return;
+        }
+        let name_owned = name.to_string();
+        let tx = self.theme_events_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("iskra-theme-load".to_string())
+            .spawn(move || {
+                let result = iskra_config::theme_file::resolve_theme(&name_owned);
+                let _ = tx.send(ThemeWorkerEvent::Loaded {
+                    name: name_owned,
+                    result,
+                });
+            });
+    }
+
+    fn handle_theme_worker_event(&mut self, ev: ThemeWorkerEvent) {
+        match ev {
+            ThemeWorkerEvent::Catalog(catalog) => {
+                self.theme_catalog = catalog;
+            }
+            ThemeWorkerEvent::Loaded { name, result } => {
+                let key = name.to_ascii_lowercase();
+                self.theme_loading.remove(&key);
+                match result {
+                    Ok(palette) => {
+                        self.theme_cache.insert(key, palette.clone());
+                        if self
+                            .theme_commit_pending
+                            .as_deref()
+                            .is_some_and(|pending| pending.eq_ignore_ascii_case(&name))
+                        {
+                            self.theme_commit_pending = None;
+                            self.commit_theme(palette);
+                        } else if self
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| p.shown.eq_ignore_ascii_case(&name))
+                        {
+                            self.apply_local_theme(palette);
+                            self.request_redraw();
+                        }
+                    }
+                    Err(e) => {
+                        if self
+                            .theme_commit_pending
+                            .as_deref()
+                            .is_some_and(|pending| pending.eq_ignore_ascii_case(&name))
+                        {
+                            self.theme_commit_pending = None;
+                            self.show_toast("Theme", e, Duration::from_millis(4000));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_live_theme(&mut self, name: &str) {
+        if let Some(palette) = self.resolve_cached_theme(name) {
+            self.theme_commit_pending = None;
+            self.commit_theme(palette);
+        } else {
+            self.theme_commit_pending = Some(name.to_string());
+            self.request_theme_load(name);
+        }
+    }
+
+    /// Preview the highlighted theme locally while the theme picker is open, and restore the
+    /// original theme once the picker closes without a pick (Esc, or replaced by another modal).
+    /// Runs before each redraw without touching disk or broadcasting `SetTheme` to the daemon;
+    /// external theme files load asynchronously and are cached in `theme_cache`.
     fn sync_theme_preview(&mut self) {
         let Some(preview) = self.theme_preview.as_mut() else {
             return;
@@ -1969,7 +2146,7 @@ impl App {
         let Some(picker) = picker else {
             let original = self.theme_preview.take().map(|p| p.original);
             if let Some(original) = original {
-                self.set_theme(original);
+                self.apply_local_theme(original);
             }
             return;
         };
@@ -1977,19 +2154,20 @@ impl App {
         let Some(name) = picker.highlighted_value() else {
             return;
         };
-        if name == preview.shown {
+        if name.eq_ignore_ascii_case(&preview.shown) {
             return;
         }
         preview.shown = name.to_string();
         let name = preview.shown.clone();
-        // An unreadable theme file just isn't previewed; picking it reports the error.
-        if let Ok(palette) = iskra_config::theme_file::resolve_theme(&name) {
-            self.set_theme(palette);
+        if let Some(palette) = self.resolve_cached_theme(&name) {
+            self.apply_local_theme(palette);
+        } else {
+            self.request_theme_load(&name);
         }
     }
 
-    /// Make `palette` the active theme for the GUI chrome and (via the server) every pane.
-    fn set_theme(&mut self, palette: ThemePalette) {
+    /// Update this window's local chrome/preview theme without sending `ClientMsg::SetTheme`.
+    fn apply_local_theme(&mut self, palette: ThemePalette) {
         self.config.theme = palette;
         self.chrome_colors = self.config.chrome_colors();
         self.fallback_frame.default_fg = Rgb::new(
@@ -2002,9 +2180,16 @@ impl App {
             self.config.theme.background.g,
             self.config.theme.background.b,
         );
+    }
+
+    /// Commit `palette` as the active theme locally and on the daemon (once).
+    fn commit_theme(&mut self, palette: ThemePalette) {
+        self.apply_local_theme(palette);
         let _ = self.client.send(&ClientMsg::SetTheme {
             theme: self.config.wire_theme(),
         });
+        let theme_name = self.config.theme.name.clone();
+        self.show_toast("Theme", theme_name, Duration::from_millis(1600));
     }
 
     fn spawn_layout_from_palette(&mut self, layout_name: &str) {
@@ -2074,8 +2259,10 @@ impl App {
                                         original: self.config.theme.clone(),
                                         shown: self.config.theme.name.clone(),
                                     });
-                                    self.modal =
-                                        Some(UiModal::theme_picker(&self.config.theme.name));
+                                    self.modal = Some(UiModal::theme_picker(
+                                        &self.config.theme.name,
+                                        &self.theme_catalog,
+                                    ));
                                 }
                                 PaletteAction::NewSessionPrompt => {
                                     self.modal = Some(UiModal::new_session_input());
@@ -3940,6 +4127,18 @@ fn main() -> std::process::ExitCode {
             app.handle_agent_cli_done(done);
         }
     });
+    let (agent_send_tx, agent_send_rx) = loop_channel::channel::<AgentSendPrepared>();
+    let _ = loop_handle.insert_source(agent_send_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(done) = event {
+            app.handle_agent_send_prepared(done);
+        }
+    });
+    let (theme_events_tx, theme_events_rx) = loop_channel::channel::<ThemeWorkerEvent>();
+    let _ = loop_handle.insert_source(theme_events_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(ev) = event {
+            app.handle_theme_worker_event(ev);
+        }
+    });
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
@@ -4159,6 +4358,13 @@ fn main() -> std::process::ExitCode {
         notifier_actions: None,
         socket_path: socket_path.clone(),
         agent_cli_tx,
+        agent_send_tx,
+        theme_events_tx,
+        theme_catalog: builtin_theme_entries(),
+        theme_cache: HashMap::new(),
+        theme_loading: HashSet::new(),
+        theme_commit_pending: None,
+        resync_requested: false,
         activation,
         agent_seen: HashMap::new(),
         agent_notices: HashMap::new(),
@@ -4210,6 +4416,7 @@ fn main() -> std::process::ExitCode {
         detach_requested: false,
         incoming: Vec::with_capacity(32),
     };
+    app.spawn_theme_catalog_refresh();
 
     while !app.exit {
         let timeout = if let Some(ref t) = app.toast {

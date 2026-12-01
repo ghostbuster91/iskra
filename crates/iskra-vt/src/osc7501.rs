@@ -404,11 +404,11 @@ pub(crate) struct Osc7501Scanner {
     turn: bool,
 }
 
-/// Where an `OSC 7502` `begin` ended inside the chunk passed to [`Osc7501Scanner::feed`], so the
-/// terminal can mark the cursor row at exactly that point of the stream.
+/// Where an `OSC 7502` `begin` or `end` ended inside the chunk passed to [`Osc7501Scanner::feed`],
+/// so the terminal can mark the cursor row at exactly that point of the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TurnBeginAt {
-    /// Index of the `TerminalEvent::AgentTurn` begin event in the event vector.
+pub(crate) struct TurnMarkAt {
+    /// Index of the `TerminalEvent::AgentTurn` begin/end event in the event vector.
     pub event_index: usize,
     /// Byte offset just past the sequence terminator.
     pub offset: usize,
@@ -443,7 +443,7 @@ impl Osc7501Scanner {
         bytes: &[u8],
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
-        turn_begins: &mut Vec<TurnBeginAt>,
+        turn_marks: &mut Vec<TurnMarkAt>,
     ) {
         if self.phase == Osc7501Phase::Ground && !bytes.iter().any(|&b| b == 0x1b || b == 0x9d) {
             return;
@@ -500,7 +500,7 @@ impl Osc7501Scanner {
                 }
                 Osc7501Phase::Payload => {
                     if b == 0x07 || b == 0x9c {
-                        self.finish(1, pos + 1, out, pty_writes, turn_begins);
+                        self.finish(1, pos + 1, out, pty_writes, turn_marks);
                         self.reset();
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::PayloadEsc;
@@ -520,7 +520,7 @@ impl Osc7501Scanner {
                 }
                 Osc7501Phase::PayloadEsc => {
                     if b == b'\\' {
-                        self.finish(2, pos + 1, out, pty_writes, turn_begins);
+                        self.finish(2, pos + 1, out, pty_writes, turn_marks);
                         self.reset();
                     } else if b == b']' {
                         // New OSC started without terminating the previous one.
@@ -547,7 +547,7 @@ impl Osc7501Scanner {
         end_offset: usize,
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
-        turn_begins: &mut Vec<TurnBeginAt>,
+        turn_marks: &mut Vec<TurnMarkAt>,
     ) {
         if self.overflowed || self.seq_bytes.saturating_add(term_len) > MAX_SEQUENCE_BYTES {
             return;
@@ -556,8 +556,12 @@ impl Osc7501Scanner {
             if self.payload == b"?" {
                 pty_writes.push(crate::osc7502::PROBE_RESPONSE.to_vec());
             } else if let Some(msg) = crate::osc7502::parse_payload(&self.payload) {
-                if matches!(msg, crate::osc7502::TurnMessage::Begin { .. }) {
-                    turn_begins.push(TurnBeginAt {
+                if matches!(
+                    msg,
+                    crate::osc7502::TurnMessage::Begin { .. }
+                        | crate::osc7502::TurnMessage::End { .. }
+                ) {
+                    turn_marks.push(TurnMarkAt {
                         event_index: out.len(),
                         offset: end_offset,
                     });

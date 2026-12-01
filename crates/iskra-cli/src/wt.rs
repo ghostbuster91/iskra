@@ -418,17 +418,17 @@ pub(crate) const WT_USAGE: &str = "Usage: iskra wt <subcommand> [options]\n\n\
            iskra wt finish [handle] [--pane P] [--keep]   Ask the worktree's agent to /iskra:merge\n  \
            iskra wt path <handle>                   Print worktree filesystem path";
 
-pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), String> {
+pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), crate::agent::CliError> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
     match args.first().map(String::as_str) {
         Some("add") => cmd_wt_add(socket, &cwd, &args[1..]),
-        Some("list") | Some("ls") => cmd_wt_list(socket, &cwd, &args[1..]),
-        Some("open") => cmd_wt_open(socket, &cwd, &args[1..]),
-        Some("close") => cmd_wt_close(socket, &cwd, &args[1..]),
-        Some("remove") | Some("rm") => cmd_wt_remove(socket, &cwd, &args[1..]),
-        Some("merge") => cmd_wt_merge(socket, &cwd, &args[1..]),
-        Some("finish") => cmd_wt_finish(socket, &cwd, &args[1..]),
-        Some("path") => cmd_wt_path(&cwd, &args[1..]),
+        Some("list") | Some("ls") => Ok(cmd_wt_list(socket, &cwd, &args[1..])?),
+        Some("open") => Ok(cmd_wt_open(socket, &cwd, &args[1..])?),
+        Some("close") => Ok(cmd_wt_close(socket, &cwd, &args[1..])?),
+        Some("remove") | Some("rm") => Ok(cmd_wt_remove(socket, &cwd, &args[1..])?),
+        Some("merge") => Ok(cmd_wt_merge(socket, &cwd, &args[1..])?),
+        Some("finish") => Ok(cmd_wt_finish(socket, &cwd, &args[1..])?),
+        Some("path") => Ok(cmd_wt_path(&cwd, &args[1..])?),
         _ => {
             wt_usage();
             Ok(())
@@ -436,7 +436,7 @@ pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
+fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::agent::CliError> {
     let mut branch: Option<String> = None;
     let mut base: Option<String> = None;
     let mut handle_override: Option<String> = None;
@@ -501,7 +501,7 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
             other if !other.starts_with('-') && branch.is_none() => {
                 branch = Some(other.to_string());
             }
-            other => return Err(format!("unknown flag `{other}` for `iskra wt add`")),
+            other => return Err(format!("unknown flag `{other}` for `iskra wt add`").into()),
         }
         i += 1;
     }
@@ -510,13 +510,15 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
     if let Some(src_target) = fork {
         if base.is_some() || agent_override.is_some() || headless || handle_override.is_some() {
             return Err(
-                "--base, --agent, --name and --headless can't be combined with --fork".to_string(),
+                "--base, --agent, --name and --headless can't be combined with --fork"
+                    .to_string()
+                    .into(),
             );
         }
         let mut fork_args = Vec::new();
         if let Some(target) = src_target {
             if target.starts_with('-') {
-                return Err(format!("invalid --fork target `{target}`"));
+                return Err(format!("invalid --fork target `{target}`").into());
             }
             fork_args.push(target);
         }
@@ -538,9 +540,11 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
             fork_args.push("--json".to_string());
         }
         if no_hooks || no_file_ops {
-            return Err("--no-hooks and --no-file-ops can't be combined with --fork".to_string());
+            return Err("--no-hooks and --no-file-ops can't be combined with --fork"
+                .to_string()
+                .into());
         }
-        return crate::agent::run_fork(socket, &fork_args).map_err(|e| e.message);
+        return crate::agent::run_fork(socket, &fork_args);
     }
     let wt = create_worktree(
         cwd,
@@ -1078,14 +1082,10 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         ));
     }
 
-    if strategy == MergeStrategy::Rebase {
-        git_output(&wt.path, &["rebase", &target_branch])?;
-    }
-
     // Uncommitted changes in the target checkout are usually the copies a fork carried over.
     // A change is superseded when it is still exactly what was carried (the fork took it over)
-    // or exactly what the branch now has. Stash superseded changes (never discard); anything
-    // else belongs to whoever works there, so refuse.
+    // or exactly what the branch now has. Check this BEFORE rebasing so a refused merge never
+    // mutates the source worktree branch, then re-verify right before stashing.
     let carried = git_output(
         &main_root,
         &[
@@ -1097,30 +1097,45 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     )
     .ok()
     .filter(|c| !c.is_empty());
+    let check_superseded = |dirty: &[String]| -> Result<(), String> {
+        let tip = git_output(&main_root, &["rev-parse", &branch])?;
+        let differing: Vec<&String> = dirty
+            .iter()
+            .filter(|p| {
+                !same_as_commit(&merge_dir, &tip, p)
+                    && !carried
+                        .as_deref()
+                        .is_some_and(|c| same_as_commit(&merge_dir, c, p))
+            })
+            .collect();
+        if !differing.is_empty() {
+            let shown: Vec<&str> = differing.iter().take(10).map(|s| s.as_str()).collect();
+            return Err(format!(
+                "{} has uncommitted changes that `{branch}` doesn't contain: {}{}. \
+                 Commit or stash them there first.",
+                merge_dir.display(),
+                shown.join(", "),
+                if differing.len() > 10 { ", …" } else { "" }
+            ));
+        }
+        Ok(())
+    };
+    if checked_out_at.is_some() {
+        let dirty = dirty_paths(&merge_dir)?;
+        if !dirty.is_empty() {
+            check_superseded(&dirty)?;
+        }
+    }
+
+    if strategy == MergeStrategy::Rebase {
+        git_output(&wt.path, &["rebase", &target_branch])?;
+    }
+
     let mut stashed = 0;
     if checked_out_at.is_some() {
         let dirty = dirty_paths(&merge_dir)?;
         if !dirty.is_empty() {
-            let tip = git_output(&main_root, &["rev-parse", &branch])?;
-            let differing: Vec<&String> = dirty
-                .iter()
-                .filter(|p| {
-                    !same_as_commit(&merge_dir, &tip, p)
-                        && !carried
-                            .as_deref()
-                            .is_some_and(|c| same_as_commit(&merge_dir, c, p))
-                })
-                .collect();
-            if !differing.is_empty() {
-                let shown: Vec<&str> = differing.iter().take(10).map(|s| s.as_str()).collect();
-                return Err(format!(
-                    "{} has uncommitted changes that `{branch}` doesn't contain: {}{}. \
-                     Commit or stash them there first.",
-                    merge_dir.display(),
-                    shown.join(", "),
-                    if differing.len() > 10 { ", …" } else { "" }
-                ));
-            }
+            check_superseded(&dirty)?;
             git_output(
                 &merge_dir,
                 &[
@@ -1219,15 +1234,21 @@ pub(crate) fn dirty_paths(dir: &Path) -> Result<Vec<String>, String> {
 
 /// Whether the working-tree state of `path` in `dir` equals its state in `commit`
 /// (same bytes, or absent in both). Symlinks compare by target, as git stores them.
+/// Any read/permission error returns `false` rather than being mistaken for absence.
 pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
     let full = dir.join(path);
     let worktree = match std::fs::symlink_metadata(&full) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&full)
-            .ok()
-            .map(|t| t.to_string_lossy().into_owned().into_bytes()),
-        Ok(m) if m.is_file() => std::fs::read(&full).ok(),
+        Ok(m) if m.file_type().is_symlink() => match std::fs::read_link(&full) {
+            Ok(t) => Some(t.to_string_lossy().into_owned().into_bytes()),
+            Err(_) => return false,
+        },
+        Ok(m) if m.is_file() => match std::fs::read(&full) {
+            Ok(bytes) => Some(bytes),
+            Err(_) => return false,
+        },
         Ok(_) => return false,
-        Err(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return false,
     };
     let in_commit = git_bytes(dir, &["cat-file", "blob", &format!("{commit}:{path}")]).ok();
     worktree == in_commit
@@ -1561,5 +1582,40 @@ branch refs/heads/feat/auth
         assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_as_commit_does_not_treat_unreadable_file_as_absent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("iskra-wt-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-q"]);
+        git_ok(&["config", "user.email", "t@t"]);
+        git_ok(&["config", "user.name", "t"]);
+        git_ok(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "hi").unwrap();
+        git_ok(&["add", "a.txt"]);
+        git_ok(&["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let secret = dir.join("unreadable.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Absent from HEAD and unreadable on disk: must be `false`, never `None == None`.
+        // (Skip assertion only if running as root where mode 0000 is still readable.)
+        if std::fs::read(&secret).is_err() {
+            assert!(!same_as_commit(&dir, "HEAD", "unreadable.txt"));
+        }
+        let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

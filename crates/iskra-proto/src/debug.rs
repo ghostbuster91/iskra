@@ -73,6 +73,7 @@ impl ClientMsg {
             Self::QueryCommandOutput { .. } => "QueryCommandOutput",
             Self::QueryHyperlink { .. } => "QueryHyperlink",
             Self::FrameAck { .. } => "FrameAck",
+            Self::RequestResync => "RequestResync",
             Self::ListSessions { .. } => "ListSessions",
             Self::KillSession { .. } => "KillSession",
             Self::GetLayout { .. } => "GetLayout",

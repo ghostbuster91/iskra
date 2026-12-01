@@ -8,12 +8,12 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_config::ChromeColors;
+use iskra_config::{ChromeColors, ThemePalette};
 use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireImageLayer, WirePlacement,
     WireProgressState, WireScrollbar,
 };
-use iskra_vt::{CursorStyle, Frame, UnderlineStyle};
+use iskra_vt::{CursorStyle, Frame, Rgb, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -59,6 +59,59 @@ pub struct SceneHitboxes {
     pub modal_bounds: ModalBounds,
 }
 
+/// Local color remapping used only while live-previewing a theme in the picker, so the GUI
+/// previews terminal fg/bg/cursor/ANSI colors without mutating the daemon theme or broadcasting
+/// full frames to every attached window.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeRemap {
+    rgb_pairs: [(Rgb, Rgb); 19],
+    rgba_pairs: [([f32; 3], [f32; 3]); 19],
+}
+
+impl ThemeRemap {
+    pub fn new(from: &ThemePalette, to: &ThemePalette) -> Self {
+        let to_vt = |c: iskra_proto::WireRgb| Rgb::new(c.r, c.g, c.b);
+        let mut rgb_pairs = [(Rgb::new(0, 0, 0), Rgb::new(0, 0, 0)); 19];
+        rgb_pairs[0] = (to_vt(from.background), to_vt(to.background));
+        rgb_pairs[1] = (to_vt(from.foreground), to_vt(to.foreground));
+        rgb_pairs[2] = (to_vt(from.cursor), to_vt(to.cursor));
+        for i in 0..16 {
+            rgb_pairs[3 + i] = (to_vt(from.ansi_16[i]), to_vt(to.ansi_16[i]));
+        }
+        let mut rgba_pairs = [([0.0; 3], [0.0; 3]); 19];
+        for (slot, &(a, b)) in rgba_pairs.iter_mut().zip(&rgb_pairs) {
+            let af = a.to_f32_rgba(1.0);
+            let bf = b.to_f32_rgba(1.0);
+            *slot = ([af[0], af[1], af[2]], [bf[0], bf[1], bf[2]]);
+        }
+        Self {
+            rgb_pairs,
+            rgba_pairs,
+        }
+    }
+
+    #[inline]
+    fn map_rgb(&self, c: Rgb) -> Rgb {
+        for &(from, to) in &self.rgb_pairs {
+            if c == from {
+                return to;
+            }
+        }
+        c
+    }
+
+    #[inline]
+    fn map_rgba(&self, c: [f32; 4]) -> [f32; 4] {
+        let rgb = [c[0], c[1], c[2]];
+        for &(from, to) in &self.rgba_pairs {
+            if rgb == from {
+                return [to[0], to[1], to[2], c[3]];
+            }
+        }
+        c
+    }
+}
+
 /// Scene-level UI chrome state passed to `GpuRenderer::render_scene`.
 pub struct SceneChrome<'a> {
     pub padding: f32,
@@ -71,6 +124,8 @@ pub struct SceneChrome<'a> {
     pub font_info: &'a str,
     pub leader_label: &'a str,
     pub chrome_colors: &'a ChromeColors,
+    /// Present only while previewing another theme in the theme picker.
+    pub theme_remap: Option<ThemeRemap>,
     pub selection: Option<Selection>,
     pub copy_mode: Option<&'a CopyMode>,
     pub sidebar: &'a SidebarState,
@@ -667,6 +722,7 @@ impl GpuRenderer {
         scrollbar: Option<WireScrollbar>,
         hovered_link: Option<(PaneId, u16, u16, &str)>,
         colors: &ChromeColors,
+        theme_remap: Option<ThemeRemap>,
         images: &mut PaneImages<'_>,
     ) {
         let (origin_x, origin_y) = origin;
@@ -710,13 +766,16 @@ impl GpuRenderer {
             let y = origin_y + r as f32 * m.height;
             let row_slice = &frame.cells[r * cols..r * cols + vis_cols];
             if frame.row_has_decor(r) {
+                let map_rgb = |c: Rgb| theme_remap.map_or(c, |rm| rm.map_rgb(c));
                 // Merge adjacent cells sharing the same explicit background into one solid quad
                 // so full-screen TUIs emit ~10x fewer background instances.
                 let mut bg_run: Option<(usize, usize, iskra_vt::Rgb)> = None;
                 for (c, cell) in row_slice.iter().enumerate() {
+                    let cell_fg = map_rgb(cell.fg);
                     if cell.has_explicit_bg {
+                        let cell_bg = map_rgb(cell.bg);
                         match bg_run {
-                            Some((start, end, col)) if col == cell.bg && end == c => {
+                            Some((start, end, col)) if col == cell_bg && end == c => {
                                 bg_run = Some((start, c + 1, col));
                             }
                             Some((start, end, col)) => {
@@ -727,10 +786,10 @@ impl GpuRenderer {
                                     m.height,
                                     col.to_f32_rgba(1.0),
                                 ));
-                                bg_run = Some((c, c + 1, cell.bg));
+                                bg_run = Some((c, c + 1, cell_bg));
                             }
                             None => {
-                                bg_run = Some((c, c + 1, cell.bg));
+                                bg_run = Some((c, c + 1, cell_bg));
                             }
                         }
                     } else if let Some((start, end, col)) = bg_run.take() {
@@ -751,7 +810,7 @@ impl GpuRenderer {
                                 let (thick, col) = if is_hovered {
                                     (1.75, colors.link_fg)
                                 } else {
-                                    (1.0, cell.fg.to_f32_rgba(0.4))
+                                    (1.0, cell_fg.to_f32_rgba(0.4))
                                 };
                                 instances.push(Instance::solid(
                                     x,
@@ -768,11 +827,11 @@ impl GpuRenderer {
                                 y + m.height - 3.5,
                                 m.width,
                                 3.0,
-                                cell.fg.to_f32_rgba(1.0),
+                                cell_fg.to_f32_rgba(1.0),
                             ));
                         }
                         UnderlineStyle::Double => {
-                            let col = cell.fg.to_f32_rgba(1.0);
+                            let col = cell_fg.to_f32_rgba(1.0);
                             instances.push(Instance::solid(
                                 x,
                                 y + m.height - 3.0,
@@ -794,7 +853,7 @@ impl GpuRenderer {
                                 y + m.height - 2.0,
                                 m.width,
                                 1.25,
-                                cell.fg.to_f32_rgba(1.0),
+                                cell_fg.to_f32_rgba(1.0),
                             ));
                         }
                     }
@@ -804,7 +863,7 @@ impl GpuRenderer {
                             y + m.height * 0.5,
                             m.width,
                             1.25,
-                            cell.fg.to_f32_rgba(0.9),
+                            cell_fg.to_f32_rgba(0.9),
                         ));
                     }
                 }
@@ -897,7 +956,8 @@ impl GpuRenderer {
         {
             let cx = origin_x + cur.x as f32 * m.width;
             let cy = origin_y + cur.y as f32 * m.height;
-            let color = cur.color.to_f32_rgba(if pane_focused { 0.85 } else { 0.4 });
+            let cur_rgb = theme_remap.map_or(cur.color, |rm| rm.map_rgb(cur.color));
+            let color = cur_rgb.to_f32_rgba(if pane_focused { 0.85 } else { 0.4 });
             match cur.style {
                 CursorStyle::Bar => {
                     instances.push(Instance::solid(cx, cy, 2.0, m.height, color));
@@ -924,6 +984,13 @@ impl GpuRenderer {
             }
         }
 
+        if let Some(rm) = theme_remap {
+            for g in &mut glyphs[glyph_start..] {
+                if !g.entry.is_color {
+                    g.color = rm.map_rgba(g.color);
+                }
+            }
+        }
         for g in &glyphs[glyph_start..] {
             instances.push(Instance::glyph(g));
         }
@@ -1205,7 +1272,10 @@ impl GpuRenderer {
         let bar_y = (vh - bar_h).max(0.0);
         let sidebar_w = chrome.sidebar.width_px(m.width, vw);
         let content_x = sidebar_w + padding;
-        let clear_bg = resolve_window_clear_bg(layout, frames, fallback_frame.default_bg);
+        let raw_clear_bg = resolve_window_clear_bg(layout, frames, fallback_frame.default_bg);
+        let clear_bg = chrome
+            .theme_remap
+            .map_or(raw_clear_bg, |rm| rm.map_rgb(raw_clear_bg));
 
         if let Some(layout) = layout {
             let tiled: Vec<&PanePlacement> = layout.panes.iter().filter(|p| !p.floating).collect();
@@ -1221,13 +1291,16 @@ impl GpuRenderer {
 
                 if let Some(frame) = frames.get(&p.pane) {
                     // Isolate per-pane OSC 11 / OSC 111 default_bg overrides in split layouts.
-                    if frame.default_bg != clear_bg {
+                    let pane_bg = chrome
+                        .theme_remap
+                        .map_or(frame.default_bg, |rm| rm.map_rgb(frame.default_bg));
+                    if pane_bg != clear_bg {
                         self.instances.push(Instance::solid(
                             ox,
                             oy,
                             pw,
                             ph,
-                            frame.default_bg.to_f32_rgba(1.0),
+                            pane_bg.to_f32_rgba(1.0),
                         ));
                     }
                     Self::emit_pane_contents(
@@ -1245,6 +1318,7 @@ impl GpuRenderer {
                         chrome.pane_scrollbars.get(&p.pane).copied(),
                         chrome.hovered_link,
                         colors,
+                        chrome.theme_remap,
                         &mut PaneImages {
                             placements: chrome
                                 .pane_placements
@@ -1983,7 +2057,11 @@ impl GpuRenderer {
                 // Rounded GPU popup container (honoring popup pane's own OSC 11 default_bg).
                 let pop_bg = frames
                     .get(&pop.pane)
-                    .map(|f| f.default_bg)
+                    .map(|f| {
+                        chrome
+                            .theme_remap
+                            .map_or(f.default_bg, |rm| rm.map_rgb(f.default_bg))
+                    })
                     .unwrap_or(clear_bg);
                 self.instances.push(Instance::rounded(
                     (ox - frame_pad).max(0.0),
@@ -2013,6 +2091,7 @@ impl GpuRenderer {
                         chrome.pane_scrollbars.get(&pop.pane).copied(),
                         chrome.hovered_link,
                         colors,
+                        chrome.theme_remap,
                         &mut PaneImages {
                             placements: chrome
                                 .pane_placements
@@ -2040,6 +2119,7 @@ impl GpuRenderer {
                 None,
                 chrome.hovered_link,
                 colors,
+                chrome.theme_remap,
                 &mut PaneImages {
                     placements: &[],
                     textures: &self.gpu_images,

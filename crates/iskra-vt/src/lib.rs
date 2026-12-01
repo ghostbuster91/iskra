@@ -1115,13 +1115,13 @@ extern "C" fn on_device_attributes(
     true
 }
 
-/// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
-///
-/// Intentionally `!Send` / `!Sync`.
 /// Maximum live tracked row marks per terminal (32 turns × 2 marks + headroom).
 /// Bounds `libghostty-vt` tracked grid-ref bookkeeping against hostile `OSC 7502` floods.
 pub const MAX_TRACKED_MARKS: usize = 128;
 
+/// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
+///
+/// Intentionally `!Send` / `!Sync`.
 pub struct Terminal {
     raw: ffi::GhosttyTerminal,
     render_state: ffi::GhosttyRenderState,
@@ -1136,9 +1136,9 @@ pub struct Terminal {
     callbacks: Box<CallbackState>,
     osc133: osc133::Osc133Scanner,
     osc7501: osc7501::Osc7501Scanner,
-    /// `OSC 7502` begins found by the scanner in the chunk being written (reused buffer).
-    turn_begins: Vec<osc7501::TurnBeginAt>,
-    /// Whether `vt_write` should split and create tracked marks for in-band `OSC 7502` `begin`
+    /// `OSC 7502` begins and ends found by the scanner in the chunk being written (reused buffer).
+    turn_marks: Vec<osc7501::TurnMarkAt>,
+    /// Whether `vt_write` should split and create tracked marks for in-band `OSC 7502` `begin`/`end`
     /// sequences. Controlled by the server from `ProgramStatusStore::has_app()`.
     track_inband_turns: bool,
     /// Tracked rows handed out by [`Terminal::mark_cursor_row`], keyed by id.
@@ -1367,7 +1367,7 @@ impl Terminal {
             callbacks,
             osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
-            turn_begins: Vec::new(),
+            turn_marks: Vec::new(),
             track_inband_turns: true,
             marks: HashMap::new(),
             next_mark: 0,
@@ -1448,26 +1448,26 @@ impl Terminal {
             bytes,
             &mut self.callbacks.events,
             &mut self.callbacks.pty_writes,
-            &mut self.turn_begins,
+            &mut self.turn_marks,
         );
         self.osc133.feed(bytes, &mut self.callbacks.events);
         let allow_turn_marks = self.track_inband_turns
-            || (!self.turn_begins.is_empty()
+            || (!self.turn_marks.is_empty()
                 && self.callbacks.events[prev_events..]
                     .iter()
                     .any(|e| matches!(e, TerminalEvent::ProgramStatus(r) if r.app.is_some())));
-        if self.turn_begins.is_empty() || !allow_turn_marks {
-            self.turn_begins.clear();
+        if self.turn_marks.is_empty() || !allow_turn_marks {
+            self.turn_marks.clear();
             unsafe {
                 ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
             return;
         }
-        // An `OSC 7502` begin marks the cursor row as it is right after the sequence, so feed
-        // the VT up to each begin, mark, then continue with the rest of the chunk.
-        let begins = std::mem::take(&mut self.turn_begins);
+        // `OSC 7502` begin and end mark the cursor row as it is right after each sequence, so feed
+        // the VT up to each mark point, pin the cursor row, then continue with the rest of the chunk.
+        let marks = std::mem::take(&mut self.turn_marks);
         let mut done = 0usize;
-        for at in &begins {
+        for at in &marks {
             if self.marks.len() >= MAX_TRACKED_MARKS {
                 break;
             }
@@ -1479,12 +1479,18 @@ impl Terminal {
                 done = upto;
             }
             let mark = self.mark_cursor_row();
-            if let Some(TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })) =
-                self.callbacks.events.get_mut(at.event_index)
-            {
-                *slot = mark;
-            } else if let Some(m) = mark {
-                self.release_mark(m);
+            match self.callbacks.events.get_mut(at.event_index) {
+                Some(
+                    TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })
+                    | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. }),
+                ) => {
+                    *slot = mark;
+                }
+                _ => {
+                    if let Some(m) = mark {
+                        self.release_mark(m);
+                    }
+                }
             }
         }
         if done < bytes.len() {
@@ -1496,8 +1502,8 @@ impl Terminal {
                 );
             }
         }
-        self.turn_begins = begins;
-        self.turn_begins.clear();
+        self.turn_marks = marks;
+        self.turn_marks.clear();
     }
 
     fn active_screen(&self) -> c_int {
@@ -3728,20 +3734,24 @@ mod tests {
                 data: b"I fixed it.\n".to_vec()
             }
         );
-        assert_eq!(
-            turn[2],
-            TurnMessage::End {
-                id: "1".into(),
-                n: Some(12)
-            }
-        );
+        let TurnMessage::End {
+            id: ref end_id,
+            n: Some(12),
+            mark: Some(end_mark),
+        } = turn[2]
+        else {
+            panic!("end without mark: {turn:?}");
+        };
+        assert_eq!(end_id, "1");
         assert_eq!(term.mark_row(mark), Some(3));
+        assert_eq!(term.mark_row(end_mark), Some(5));
 
         // Scrolling into scrollback keeps the mark on the same content row.
         for i in 0..10 {
             term.vt_write(format!("line {i}\r\n").as_bytes());
         }
         assert_eq!(term.mark_row(mark), Some(3));
+        assert_eq!(term.mark_row(end_mark), Some(5));
         let row_text = term.extract_screen_range(3, 0, 3, 19, ExtractMode::Line);
         assert_eq!(row_text.trim_end(), "reply");
 
@@ -3753,17 +3763,70 @@ mod tests {
         // Alternate screen: primary-screen marks are not reported.
         term.vt_write(b"\x1b[?1049h");
         assert_eq!(term.mark_row(mark), None);
+        assert_eq!(term.mark_row(end_mark), None);
         term.vt_write(b"\x1b[?1049l");
         assert_eq!(term.mark_row(mark), Some(3));
+        assert_eq!(term.mark_row(end_mark), Some(5));
 
-        assert_eq!(term.mark_count(), 1);
+        assert_eq!(term.mark_count(), 2);
         term.release_mark(mark);
+        term.release_mark(end_mark);
         assert_eq!(term.mark_count(), 0);
         assert_eq!(term.mark_row(mark), None);
 
         // A 7502 sequence must not be mistaken for 7501 (or vice versa).
         term.vt_write(b"\x1b]7502;state=working\x07\x1b]7501;t=begin:id=2\x07");
         assert!(term.take_events().is_empty());
+    }
+
+    #[test]
+    fn osc_7502_end_mark_pins_at_stream_offset_before_trailing_output_and_alt_screen() {
+        let mut term = Terminal::new(20, 6, 10, 20).expect("terminal init");
+        term.set_track_inband_turns(true);
+
+        // Single vt_write containing begin on row 1, reply line on row 2, end on row 2,
+        // followed immediately by more lines and an alt-screen switch.
+        let chunk = concat!(
+            "hdr\r\n",
+            "\x1b]7502;t=begin:id=7\x1b\\",
+            "reply line 1\r\n",
+            "reply line 2",
+            "\x1b]7502;t=end:id=7\x1b\\",
+            "\r\ntrailing 1\r\ntrailing 2\r\n",
+            "\x1b[?1049h",
+        );
+        term.vt_write(chunk.as_bytes());
+        let events: Vec<TurnMessage> = term
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                TerminalEvent::AgentTurn(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        let TurnMessage::Begin {
+            mark: Some(begin_mark),
+            ..
+        } = events[0]
+        else {
+            panic!("expected begin mark, got {events:?}");
+        };
+        let TurnMessage::End {
+            mark: Some(end_mark),
+            ..
+        } = events[1]
+        else {
+            panic!("expected end mark, got {events:?}");
+        };
+        // Currently on alt screen: primary-screen marks must not report.
+        assert_eq!(term.mark_row(begin_mark), None);
+        assert_eq!(term.mark_row(end_mark), None);
+        // Back to primary screen: end_mark is on row 2, not row 5 (where trailing output landed).
+        term.vt_write(b"\x1b[?1049l");
+        assert_eq!(term.mark_row(begin_mark), Some(1));
+        assert_eq!(term.mark_row(end_mark), Some(2));
+        term.release_mark(begin_mark);
+        term.release_mark(end_mark);
     }
 
     #[test]

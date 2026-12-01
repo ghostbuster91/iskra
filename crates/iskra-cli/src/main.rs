@@ -173,6 +173,26 @@ pub(crate) fn resolve_target_panes(
     }
 }
 
+/// Resolve `target` to exactly one pane, returning exit code `4` (`ambiguous_target`) when
+/// multiple panes match.
+pub(crate) fn resolve_single_pane(
+    overview: &[SessionOverview],
+    target: &str,
+) -> Result<PaneId, (i32, String)> {
+    let panes = resolve_target_panes(overview, target)?;
+    if panes.len() > 1 {
+        let ids: Vec<String> = panes.iter().map(|p| p.0.to_string()).collect();
+        return Err((
+            4,
+            format!(
+                "ambiguous_target: `{target}` matches multiple panes ({}); pass a pane ID",
+                ids.join(", ")
+            ),
+        ));
+    }
+    Ok(panes[0])
+}
+
 /// Translate tmux-style key names (`Enter`, `Tab`, `Esc`, `C-c`, `Up`, etc.) into terminal bytes.
 pub(crate) fn encode_named_key(token: &str) -> Vec<u8> {
     match token {
@@ -472,8 +492,8 @@ fn last_output_payload(
     target: PaneId,
     turn: bool,
 ) -> String {
-    let src = resolve_target_panes(overview, source)
-        .unwrap_or_else(|(code, msg)| fail_code(code, msg))[0];
+    let src =
+        resolve_single_pane(overview, source).unwrap_or_else(|(code, msg)| fail_code(code, msg));
     let (output, meta) = last_block(socket, src, turn);
     let kind = match &meta {
         Some(m) => iskra_config::agents::ContextKind::Reply {
@@ -1520,9 +1540,12 @@ fn main() {
                 );
             }
             if screen_contains.is_some() || stable_ms.is_some() {
+                if targets_raw.len() > 1 {
+                    fail("`iskra wait --screen-contains` / `--stable` accepts a single target");
+                }
                 let overview = get_overview_or_fail(&socket);
-                let pane = resolve_target_panes(&overview, &targets_raw[0])
-                    .unwrap_or_else(|(code, msg)| fail_code(code, msg))[0];
+                let pane = resolve_single_pane(&overview, &targets_raw[0])
+                    .unwrap_or_else(|(code, msg)| fail_code(code, msg));
                 harness::wait_screen(
                     &socket,
                     pane,
@@ -2294,19 +2317,8 @@ fn main() {
                 fail("--from-last-output / --from-last-turn can't be combined with text or -f");
             }
             let overview = get_overview_or_fail(&socket);
-            let panes = resolve_target_panes(&overview, &target)
+            let pane = resolve_single_pane(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
-            if panes.len() > 1 {
-                let ids: Vec<String> = panes.iter().map(|p| p.0.to_string()).collect();
-                fail_code(
-                    4,
-                    format!(
-                        "ambiguous_target: `{target}` matches multiple panes ({}); pass a pane ID",
-                        ids.join(", ")
-                    ),
-                );
-            }
-            let pane = panes[0];
             let bracketed = from_last_output.is_some();
             let mut payload = match from_last_output.as_deref() {
                 Some(src) => last_output_payload(&socket, &overview, src, pane, from_last_turn),
@@ -2384,9 +2396,8 @@ fn main() {
                 fail("usage: iskra send-keys <target> <key>...");
             }
             let overview = get_overview_or_fail(&socket);
-            let panes = resolve_target_panes(&overview, &target)
+            let pane = resolve_single_pane(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
-            let pane = panes[0];
             let mut raw = Vec::new();
             for tok in &args[2..] {
                 raw.extend_from_slice(&encode_named_key(tok));
@@ -2444,9 +2455,8 @@ fn main() {
                 fail(CAPTURE_USAGE);
             }
             let overview = get_overview_or_fail(&socket);
-            let panes = resolve_target_panes(&overview, &target)
+            let pane = resolve_single_pane(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
-            let pane = panes[0];
             if last_turn {
                 let (text, meta) = last_block(&socket, pane, true);
                 if as_json {
@@ -2570,7 +2580,7 @@ fn main() {
         }
         Some("wt") | Some("worktree") => {
             if let Err(e) = wt::run_wt(&socket, &args[1..]) {
-                fail(e);
+                fail_code(e.code, e.message);
             }
         }
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
@@ -2824,5 +2834,59 @@ mod tests {
                 detail: None,
             }
         );
+    }
+
+    #[test]
+    fn resolve_single_pane_rejects_ambiguous_target_with_code_4() {
+        use iskra_proto::{PaneOverview, SessionId, TabOverview};
+
+        let mk_pane = |id: u64| PaneOverview {
+            id: PaneId(id),
+            title: String::new(),
+            cwd: None,
+            process: None,
+            focused: true,
+            floating: false,
+            agent: None,
+            statuses: Vec::new(),
+            agent_session: None,
+        };
+        let overview = vec![SessionOverview {
+            id: SessionId(1),
+            name: "main".to_string(),
+            active_tab: TabId(1),
+            focused_pane: PaneId(10),
+            cols: 80,
+            rows: 24,
+            attached_clients: 1,
+            hidden: false,
+            tabs: vec![
+                TabOverview {
+                    id: TabId(1),
+                    index: 1,
+                    name: "work".to_string(),
+                    active: true,
+                    zoomed: false,
+                    active_pane: PaneId(10),
+                    agent: None,
+                    panes: vec![mk_pane(10)],
+                },
+                TabOverview {
+                    id: TabId(2),
+                    index: 2,
+                    name: "work".to_string(),
+                    active: false,
+                    zoomed: false,
+                    active_pane: PaneId(20),
+                    agent: None,
+                    panes: vec![mk_pane(20)],
+                },
+            ],
+            floating: None,
+        }];
+        let err = resolve_single_pane(&overview, "work").unwrap_err();
+        assert_eq!(err.0, 4);
+        assert!(err.1.contains("ambiguous_target"));
+        assert_eq!(resolve_single_pane(&overview, "%20"), Ok(PaneId(20)));
     }
 }

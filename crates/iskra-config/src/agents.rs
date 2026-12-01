@@ -556,6 +556,25 @@ fn prune_context_files(dir: &Path) {
     }
 }
 
+/// Format a file path as an `@path` mention for coding agents, stripping control characters and
+/// quoting with `@"..."` when the path contains whitespace or quotes.
+pub fn format_at_path(path: &Path) -> String {
+    let clean: String = path
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if clean
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\''))
+    {
+        let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("@\"{escaped}\"")
+    } else {
+        format!("@{clean}")
+    }
+}
+
 /// Text to paste into the agent for `output` from `source_pane`, writing a context file when it
 /// exceeds `cfg.send_inline_max_bytes`. No trailing Enter: the user types the instruction.
 pub fn build_context_payload(
@@ -576,7 +595,7 @@ pub fn build_context_payload(
         PayloadPlan::Inline(text) => Ok(text),
         PayloadPlan::File { lead, body } => {
             let path = write_context_file_for(cfg, target_cwd, source_pane, &body)?;
-            Ok(format!("{lead}@{} ", path.display()))
+            Ok(format!("{lead}{} ", format_at_path(&path)))
         }
     }
 }
@@ -764,5 +783,18 @@ mod tests {
         cfg.context_dir = Some(".iskra/ctx".into());
         assert!(resolve_context_dir(&cfg, Some("relative/cwd"), &env).is_err());
         assert!(resolve_context_dir(&cfg, Some("/home/u\n/wt"), &env).is_err());
+    }
+
+    #[test]
+    fn format_at_path_quotes_whitespace_and_strips_controls() {
+        assert_eq!(format_at_path(Path::new("/run/ctx.txt")), "@/run/ctx.txt");
+        assert_eq!(
+            format_at_path(Path::new("/home/u/my proj/ctx.txt")),
+            "@\"/home/u/my proj/ctx.txt\""
+        );
+        assert_eq!(
+            format_at_path(Path::new("/tmp/a\"b\nc.txt")),
+            "@\"/tmp/a\\\"bc.txt\""
+        );
     }
 }

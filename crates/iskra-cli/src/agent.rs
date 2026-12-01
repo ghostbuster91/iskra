@@ -19,7 +19,7 @@ use iskra_proto::{
 };
 
 use crate::wt::{self, WtCreateOpts};
-use crate::{AgentLaunch, env_pane, json, json_parse, resolve_target_panes, rpc};
+use crate::{AgentLaunch, env_pane, json, json_parse, resolve_single_pane, rpc};
 
 /// Exit code for "the source pane has no agent session / no such capability" (as `send` uses 3
 /// for a refused delivery: the request was understood but can't be done in the current state).
@@ -291,8 +291,8 @@ impl SourcePane {
 pub fn resolve_source_pane(socket: &Path, target: Option<&str>) -> Result<SourcePane, CliError> {
     let overview = get_overview(socket)?;
     let pane = match target {
-        Some(t) => resolve_target_panes(&overview, t)
-            .map_err(|(code, message)| CliError { code, message })?[0],
+        Some(t) => resolve_single_pane(&overview, t)
+            .map_err(|(code, message)| CliError { code, message })?,
         None => env_pane().ok_or_else(|| {
             "no source pane (pass a pane, or run inside an iskra pane with $ISKRA_PANE)".to_string()
         })?,

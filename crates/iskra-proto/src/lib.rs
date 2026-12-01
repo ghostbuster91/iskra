@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1151,6 +1151,9 @@ pub enum ClientMsg {
     FrameAck {
         seq: u64,
     },
+    /// Request fresh full frames for all visible panes in the client's attached session (used when
+    /// a partial update with `row_copies` arrives for a pane not currently in the client's cache).
+    RequestResync,
 
     // ---- Multiplexer control plane ----
     ListSessions,
@@ -1525,7 +1528,27 @@ pub fn default_socket_path() -> PathBuf {
             .join("iskra")
             .join(format!("server-v{PROTOCOL_VERSION}.sock"));
     }
-    PathBuf::from("/tmp").join(format!("iskra-server-v{PROTOCOL_VERSION}.sock"))
+    fallback_tmp_socket_dir().join(format!("server-v{PROTOCOL_VERSION}.sock"))
+}
+
+fn fallback_tmp_socket_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return PathBuf::from("/tmp").join(format!("iskra-{}", meta.uid()));
+        }
+    }
+    let user = std::env::var("USER")
+        .ok()
+        .map(|u| {
+            u.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect::<String>()
+        })
+        .filter(|u| !u.is_empty() && u != "." && u != "..")
+        .unwrap_or_else(|| "user".to_string());
+    PathBuf::from("/tmp").join(format!("iskra-{user}"))
 }
 
 #[cfg(test)]

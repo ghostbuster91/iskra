@@ -6,12 +6,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use calloop::channel as loop_channel;
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use iskra_config::Config;
@@ -293,6 +295,22 @@ impl Session {
 /// Upper bound on queued outbound bytes for an unattached event-stream subscriber before we drop
 /// the slow consumer so a stalled reader can never grow daemon memory unboundedly.
 const MAX_EVENT_SUBSCRIBER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on queued outbound bytes for any attached/control client before disconnecting it so
+/// a wedged client cannot grow daemon memory unboundedly.
+const MAX_CLIENT_OUTBOUND_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum queued off-thread `OpenInEditor` requests.
+const MAX_QUEUED_EDITOR_OPENS: usize = 16;
+
+struct EditorOpenJob {
+    client_id: ClientId,
+    req: crate::nvim::OpenInEditorRequest,
+}
+
+struct EditorOpenDone {
+    client_id: ClientId,
+    editor_pane: Option<PaneId>,
+    location: String,
+}
 
 struct EventSubscription {
     session_filter: Option<String>,
@@ -337,6 +355,7 @@ struct ClientConn {
     stream: UnixStream,
     reader: FrameReader,
     writer: FrameWriter,
+    handshaked: bool,
     attached_session: Option<SessionId>,
     window_focused: bool,
     last_focus_seq: u64,
@@ -379,6 +398,7 @@ struct ServerState {
     debug_render: bool,
     debug_osc: bool,
     debug_ipc: IpcDebug,
+    editor_tx: Option<mpsc::SyncSender<EditorOpenJob>>,
     start_time: Instant,
     last_reap_check: Instant,
 }
@@ -457,12 +477,14 @@ impl ServerState {
             debug_render,
             debug_osc,
             debug_ipc: IpcDebug::from_env(),
+            editor_tx: None,
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
         }
     }
 
     fn accept_client(&mut self, stream: UnixStream) -> io::Result<()> {
+        verify_client_peer_uid(&stream)?;
         stream.set_nonblocking(true)?;
         tune_unix_socket_buffers(stream.as_raw_fd());
         let client_id = self.next_client_id;
@@ -504,6 +526,7 @@ impl ServerState {
                 stream,
                 reader: FrameReader::new(),
                 writer: FrameWriter::new(),
+                handshaked: false,
                 attached_session: None,
                 window_focused: true,
                 last_focus_seq: 0,
@@ -817,6 +840,10 @@ impl ServerState {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
+        if client.writer.pending_bytes() > MAX_CLIENT_OUTBOUND_BUFFER_BYTES {
+            self.disconnect_client(client_id, "client outbound buffer exceeded limit");
+            return;
+        }
         let result = client
             .writer
             .enqueue(msg)
@@ -832,6 +859,13 @@ impl ServerState {
             Ok(len) => {
                 if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency()) {
                     log_sent(client_id, msg, len);
+                }
+                if self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|c| c.writer.pending_bytes() > MAX_CLIENT_OUTBOUND_BUFFER_BYTES)
+                {
+                    self.disconnect_client(client_id, "client outbound buffer exceeded limit");
                 }
             }
             Err(reason) => self.disconnect_client(client_id, &reason),
@@ -906,6 +940,18 @@ impl ServerState {
     }
 
     fn handle_client_msg(&mut self, client_id: ClientId, msg: ClientMsg) -> bool {
+        if !matches!(msg, ClientMsg::Hello { .. })
+            && !self.clients.get(&client_id).is_some_and(|c| c.handshaked)
+        {
+            self.send_to_client(
+                client_id,
+                &ServerMsg::Error {
+                    message: "protocol error: expected ClientMsg::Hello handshake first"
+                        .to_string(),
+                },
+            );
+            return false;
+        }
         match msg {
             ClientMsg::Hello { protocol_version } => {
                 if protocol_version != PROTOCOL_VERSION {
@@ -918,6 +964,9 @@ impl ServerState {
                         },
                     );
                     return false;
+                }
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.handshaked = true;
                 }
                 self.send_to_client(
                     client_id,
@@ -1332,6 +1381,18 @@ impl ServerState {
                         }
                     }
                     client.in_flight_frame = None;
+                }
+            }
+            ClientMsg::RequestResync => {
+                if let Some(sid) = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.attached_session)
+                {
+                    if let Some(client) = self.clients.get_mut(&client_id) {
+                        client.in_flight_frame = None;
+                    }
+                    self.send_full_visible_frames_to_client(client_id, sid);
                 }
             }
             ClientMsg::ListSessions => {
@@ -1924,7 +1985,10 @@ impl ServerState {
                         self.send_to_client(
                             client_id,
                             &ServerMsg::Error {
-                                message: format!("session not found: {session}"),
+                                message: format!(
+                                    "session not found: {}",
+                                    iskra_proto::truncate_for_error(&session, 64)
+                                ),
                             },
                         );
                         return true;
@@ -2022,7 +2086,8 @@ impl ServerState {
                             client_id,
                             &ServerMsg::Error {
                                 message: format!(
-                                    "unknown event filter `{bad}` (valid categories: {}; run `iskra events --list-types` for all event names)",
+                                    "unknown event filter `{}` (valid categories: {}; run `iskra events --list-types` for all event names)",
+                                    iskra_proto::truncate_for_error(&bad, 64),
                                     WireEventKind::ALL_CATEGORIES.join(", ")
                                 ),
                             },
@@ -2392,14 +2457,7 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
             ClientMsg::OpenInEditor { pane, location } => {
-                let editor_pane = self.open_in_editor(pane, &location);
-                self.send_to_client(
-                    client_id,
-                    &ServerMsg::EditorOpenResult {
-                        editor_pane,
-                        location,
-                    },
-                );
+                self.dispatch_open_in_editor(client_id, pane, location);
             }
             ClientMsg::QueryAttention => {
                 let queue = self.build_attention_queue();
@@ -2592,7 +2650,8 @@ impl ServerState {
                         client_id,
                         &ServerMsg::Error {
                             message: format!(
-                                "no attached GUI client available for `{target}` to display UI prompt"
+                                "no attached GUI client available for `{}` to display UI prompt",
+                                iskra_proto::truncate_for_error(target, 64)
                             ),
                         },
                     );
@@ -3581,7 +3640,9 @@ impl ServerState {
                     msg.id()
                 );
             }
-            if let TurnMessage::Begin { mark: Some(m), .. } = msg {
+            if let TurnMessage::Begin { mark: Some(m), .. }
+            | TurnMessage::End { mark: Some(m), .. } = msg
+            {
                 p.terminal.release_mark(m);
             }
             return;
@@ -3606,8 +3667,8 @@ impl ServerState {
                 turns.data(&id, seq, &data);
                 None
             }
-            TurnMessage::End { id, n } => {
-                let end = p.terminal.mark_cursor_row();
+            TurnMessage::End { id, n, mark } => {
+                let end = mark.or_else(|| p.terminal.mark_cursor_row());
                 let now = Self::unix_now_ms();
                 turns
                     .end(&id, n, end, now, &mut released)
@@ -3810,74 +3871,134 @@ impl ServerState {
         best
     }
 
-    /// Send `location` to the first Neovim found in `pane`'s tab.
-    fn open_in_editor(&self, pane: PaneId, location: &str) -> Option<PaneId> {
+    /// Snapshot pane/tab metadata on the event loop and dispatch Neovim socket discovery + RPC
+    /// to a bounded background worker so `/proc`, `std::fs::metadata` (potentially NFS/FUSE),
+    /// `$XDG_RUNTIME_DIR` scans, and socket probes never touch the `calloop` thread.
+    fn dispatch_open_in_editor(&mut self, client_id: ClientId, pane: PaneId, location: String) {
+        let Some(req) = self.build_open_in_editor_request(pane, &location) else {
+            self.send_to_client(
+                client_id,
+                &ServerMsg::EditorOpenResult {
+                    editor_pane: None,
+                    location,
+                },
+            );
+            return;
+        };
+        let Some(tx) = self.ensure_editor_worker() else {
+            self.send_to_client(
+                client_id,
+                &ServerMsg::EditorOpenResult {
+                    editor_pane: None,
+                    location,
+                },
+            );
+            return;
+        };
+        if tx.try_send(EditorOpenJob { client_id, req }).is_err() {
+            self.send_to_client(
+                client_id,
+                &ServerMsg::EditorOpenResult {
+                    editor_pane: None,
+                    location,
+                },
+            );
+        }
+    }
+
+    fn build_open_in_editor_request(
+        &self,
+        pane: PaneId,
+        location: &str,
+    ) -> Option<crate::nvim::OpenInEditorRequest> {
         if location.is_empty()
             || location.len() > crate::nvim::MAX_LOCATION_BYTES
             || location.bytes().any(|b| b < 0x20 || b == 0x7f)
         {
             return None;
         }
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
-        let sid = self.panes.get(&pane)?.session_id;
-        let session = self.sessions.get(&sid)?;
-        let (path, line, col) = crate::nvim::split_location(location);
-        if path.is_empty() {
-            return None;
-        }
-        let abs = if let Some(rest) = path.strip_prefix("~/") {
-            let rest = rest.trim_start_matches('/');
-            if rest.is_empty() {
-                return None;
-            }
-            std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(rest))?
-        } else if std::path::Path::new(path).is_absolute() {
-            std::path::PathBuf::from(path)
-        } else {
-            std::path::Path::new(&self.pane_cwd(pane)?).join(path)
-        };
-        // Never send special files (FIFOs, devices like `/dev/zero`, sockets) to `:edit`.
-        if let Ok(meta) = std::fs::metadata(&abs)
-            && !meta.is_file()
-            && !meta.is_dir()
-        {
-            return None;
-        }
-        let abs = abs.to_string_lossy();
-        // Only the source pane's own tab; a floating popup counts as part of the active tab.
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+        let src = self.panes.get(&pane)?;
+        let session = self.sessions.get(&src.session_id)?;
         let tab = session
             .tabs
             .iter()
             .find(|t| t.tree.contains(pane))
             .unwrap_or_else(|| session.active_tab());
-        for cand in tab.tree.panes() {
-            let Some(p) = self.panes.get(&cand) else {
-                continue;
-            };
-            // `nvim`, or a wrapper such as `.nvim-wrapped`; the socket probe weeds out the rest.
-            if !p
-                .pty
-                .foreground_process()
-                .is_some_and(|c| c.contains("nvim"))
-            {
-                continue;
-            }
-            let Some(pgid) = p.pty.foreground_pgid() else {
-                continue;
-            };
-            let found = crate::nvim::find_sockets(pgid, &runtime_dir);
-            for socket in found.sockets {
-                match crate::nvim::open_file(&socket, &found.allowed_pids, &abs, line, col) {
-                    Ok(()) => return Some(cand),
-                    Err(e) => {
-                        if self.debug_osc {
-                            eprintln!("[iskra:nvim] {}: {e}", socket.display());
-                        }
+        let candidates: Vec<crate::nvim::CandidatePane> = tab
+            .tree
+            .panes()
+            .into_iter()
+            .filter_map(|cand| {
+                let p = self.panes.get(&cand)?;
+                let fg_pgid = p.pty.foreground_pgid()?;
+                Some(crate::nvim::CandidatePane {
+                    pane: cand,
+                    fg_pgid,
+                    child_pid: p.pty.child_pid(),
+                })
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(crate::nvim::OpenInEditorRequest {
+            location: location.to_string(),
+            runtime_dir,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            source_osc7_cwd: src.pwd.clone().or_else(|| src.terminal.pwd()),
+            source_fg_pgid: src.pty.foreground_pgid(),
+            source_child_pid: src.pty.child_pid(),
+            candidates,
+            debug_osc: self.debug_osc,
+        })
+    }
+
+    fn ensure_editor_worker(&mut self) -> Option<mpsc::SyncSender<EditorOpenJob>> {
+        if let Some(ref tx) = self.editor_tx {
+            return Some(tx.clone());
+        }
+        let (done_tx, done_rx) = loop_channel::channel::<EditorOpenDone>();
+        if self
+            .loop_handle
+            .insert_source(done_rx, |event, _, state: &mut ServerState| {
+                if let loop_channel::Event::Msg(done) = event {
+                    state.send_to_client(
+                        done.client_id,
+                        &ServerMsg::EditorOpenResult {
+                            editor_pane: done.editor_pane,
+                            location: done.location,
+                        },
+                    );
+                }
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let (job_tx, job_rx) = mpsc::sync_channel::<EditorOpenJob>(MAX_QUEUED_EDITOR_OPENS);
+        let spawned = std::thread::Builder::new()
+            .name("iskra-editor-open".to_string())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let editor_pane = crate::nvim::run_open_in_editor(&job.req);
+                    if done_tx
+                        .send(EditorOpenDone {
+                            client_id: job.client_id,
+                            editor_pane,
+                            location: job.req.location,
+                        })
+                        .is_err()
+                    {
+                        break;
                     }
                 }
-            }
+            });
+        if spawned.is_err() {
+            return None;
         }
-        None
+        self.editor_tx = Some(job_tx.clone());
+        Some(job_tx)
     }
 
     /// Panes whose agent needs the user, most urgent first: `waiting`, `error`, `done`,
@@ -4725,6 +4846,75 @@ pub fn run_server(
     run_server_with_config(socket_path, shutdown, shell_override, None)
 }
 
+fn verify_client_peer_uid(stream: &UnixStream) -> io::Result<()> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if cred.uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "client peer uid {} does not match server uid {euid}",
+                cred.uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_socket_parent(parent: &Path) -> io::Result<()> {
+    if parent.as_os_str().is_empty() || parent == Path::new("/tmp") {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("socket parent {} is not a real directory", parent.display()),
+                ));
+            }
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "socket parent {} is owned by uid {}, expected {euid}",
+                        parent.display(),
+                        meta.uid()
+                    ),
+                ));
+            }
+            // Tighten permissions if inside `/tmp` (fallback socket directory).
+            if parent.starts_with("/tmp") && (meta.mode() & 0o077) != 0 {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent),
+        Err(e) => Err(e),
+    }
+}
+
 /// Bind `socket_path` and run the daemon with an optional `config_path` for initial theme,
 /// scrollback limit, shell, and `ClientMsg::ReloadConfig`.
 pub fn run_server_with_config(
@@ -4734,7 +4924,7 @@ pub fn run_server_with_config(
     config_path: Option<PathBuf>,
 ) -> io::Result<()> {
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ensure_private_socket_parent(parent)?;
     }
 
     if socket_path.exists() {
@@ -4748,6 +4938,7 @@ pub fn run_server_with_config(
     }
 
     let listener = UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
     let mut event_loop: EventLoop<ServerState> =
@@ -7893,6 +8084,82 @@ mod tests {
             }
         }
         assert!(saw_reset, "expected OSC 111 default_bg reset");
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_messages_before_hello_and_sets_0600_socket_and_handles_resync() {
+        let sock = temp_sock("hello-resync");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        // Wait for the server socket to come up via a normal handshaked client.
+        let mut gui = connect_ready(&sock);
+
+        // Socket permissions are restricted to 0600.
+        let sock_mode = std::fs::symlink_metadata(&sock).unwrap().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600);
+
+        // Sending a command before `ClientMsg::Hello` returns an error and closes the stream.
+        let mut raw = UnixStream::connect(&sock).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write_frame_blocking(&mut raw, &ClientMsg::ListSessions).unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut raw).unwrap() {
+            Some(ServerMsg::Error { message }) => {
+                assert!(message.contains("Hello"), "unexpected error: {message}");
+            }
+            other => panic!("expected Error before Hello, got {other:?}"),
+        }
+        assert_eq!(read_frame_blocking::<_, ServerMsg>(&mut raw).unwrap(), None);
+
+        // Normal handshaked client receives full frames on `ClientMsg::RequestResync`.
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("resync".to_string()),
+                cols: 40,
+                rows: 10,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            },
+        )
+        .unwrap();
+        let mut pane = None;
+        for _ in 0..10 {
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::FrameUpdate(upd)) if upd.full => {
+                    pane = Some(upd.pane);
+                    if upd.seq != 0 {
+                        write_frame_blocking(&mut gui, &ClientMsg::FrameAck { seq: upd.seq })
+                            .unwrap();
+                    }
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("gui disconnected"),
+            }
+        }
+        let pane = pane.expect("initial full frame");
+
+        write_frame_blocking(&mut gui, &ClientMsg::RequestResync).unwrap();
+        let mut got_resync = false;
+        for _ in 0..10 {
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::FrameUpdate(upd)) if upd.pane == pane && upd.full => {
+                    got_resync = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("gui disconnected"),
+            }
+        }
+        assert!(got_resync, "expected full FrameUpdate after RequestResync");
 
         shutdown.store(true, Ordering::Relaxed);
         srv.join().unwrap();
