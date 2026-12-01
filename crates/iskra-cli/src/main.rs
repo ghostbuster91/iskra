@@ -2309,14 +2309,14 @@ fn main() {
                 Some(src) => last_output_payload(&socket, &overview, src, pane, from_last_turn),
                 None => text.unwrap_or_else(|| fail(SEND_USAGE)),
             };
-            if append_enter && !payload.ends_with('\r') && !payload.ends_with('\n') {
+            if append_enter && !bracketed && !payload.ends_with('\r') && !payload.ends_with('\n') {
                 payload.push('\r');
             }
-            match rpc(
+            let send_once = |text: String, bracketed: bool| match rpc(
                 &socket,
                 ClientMsg::SendText {
                     pane,
-                    text: payload,
+                    text,
                     refuse_if_waiting: !force,
                     bracketed,
                 },
@@ -2334,6 +2334,12 @@ fn main() {
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
                 Err(e) => fail(e),
+            };
+            send_once(payload, bracketed);
+            // Submit a bracketed paste with a separate unbracketed Return so bracketed-paste-aware
+            // TUIs treat it as Enter rather than pasting a literal CR.
+            if bracketed && append_enter {
+                send_once("\r".to_string(), false);
             }
             if wait_after {
                 match rpc_with_timeout(

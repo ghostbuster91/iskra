@@ -123,15 +123,10 @@ pub fn run_set_turn(socket: &Path, args: &[String]) -> Result<(), CliError> {
         };
         let app = Some(app.unwrap_or_else(|| "claude-code".to_string()));
         let op = match claude_turn_hook(&input, |path| {
-            let p = Path::new(path);
-            if !std::fs::metadata(p).is_ok_and(|m| m.is_file()) {
-                return None;
-            }
-            let f = std::fs::File::open(p).ok()?;
-            if !f.metadata().is_ok_and(|m| m.is_file()) {
-                return None;
-            }
-            read_capped(f).ok()
+            crate::handoff::read_regular_file_capped(
+                Path::new(path),
+                crate::handoff::MAX_TRANSCRIPT_BYTES,
+            )
         }) {
             Ok(TurnHook::Begin { prompt }) => WireTurnOp::Begin { app, prompt },
             Ok(TurnHook::End { text }) => WireTurnOp::End { app, text },
@@ -239,5 +234,29 @@ mod tests {
             Ok(TurnHook::Ignore)
         );
         assert!(claude_turn_hook("not json", no_file).is_err());
+    }
+
+    #[test]
+    fn oversized_transcript_reads_tail_not_head() {
+        let dir = std::env::temp_dir().join(format!("iskra-turn-tail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("transcript.jsonl");
+        let filler = format!(
+            "{{\"type\":\"user\",\"message\":{{\"content\":\"old {}\"}}}}\n{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"stale\"}}]}}}}\n",
+            "x".repeat(200)
+        );
+        let latest = "{\"type\":\"user\",\"message\":{\"content\":\"latest\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"fresh reply\"}]}}\n";
+        let content = format!("{}{}{}", filler, filler, latest);
+        std::fs::write(&path, &content).unwrap();
+
+        // Cap smaller than the whole file, larger than the last turn.
+        let tail = crate::handoff::read_regular_file_capped(&path, (latest.len() + 32) as u64)
+            .expect("tail read");
+        let turns = claude_turns(&tail);
+        assert_eq!(
+            turns.last().map(|t| t.texts.join("\n\n")).as_deref(),
+            Some("fresh reply")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -365,11 +365,10 @@ fn find_tab_for_handle(
     for s in overview {
         for t in &s.tabs {
             let path_matches = wt_path.is_some_and(|p| {
-                let p_str = p.to_string_lossy();
                 t.panes.iter().any(|pane| {
                     pane.cwd
                         .as_deref()
-                        .is_some_and(|c| c.starts_with(p_str.as_ref()))
+                        .is_some_and(|c| Path::new(c).starts_with(p))
                 })
             });
             if t.name == handle || path_matches {
@@ -1480,5 +1479,52 @@ branch refs/heads/feat/auth
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn find_tab_for_handle_uses_path_components_not_string_prefix() {
+        let mk_tab = |id: u64, name: &str, cwd: &str| iskra_proto::TabOverview {
+            id: TabId(id),
+            index: id as usize,
+            name: name.to_string(),
+            active: false,
+            zoomed: false,
+            active_pane: iskra_proto::PaneId(id),
+            agent: None,
+            panes: vec![iskra_proto::PaneOverview {
+                id: iskra_proto::PaneId(id),
+                title: String::new(),
+                cwd: Some(cwd.to_string()),
+                process: None,
+                focused: true,
+                floating: false,
+                agent: None,
+                statuses: Vec::new(),
+                agent_session: None,
+            }],
+        };
+        let overview = vec![SessionOverview {
+            id: iskra_proto::SessionId(1),
+            name: "main".to_string(),
+            active_tab: TabId(1),
+            focused_pane: iskra_proto::PaneId(1),
+            cols: 80,
+            rows: 24,
+            attached_clients: 1,
+            hidden: false,
+            tabs: vec![
+                mk_tab(1, "other", "/w/repo__worktrees/feat-2"),
+                mk_tab(2, "inside", "/w/repo__worktrees/feat/src"),
+            ],
+            floating: None,
+        }];
+
+        // `/w/repo__worktrees/feat-2` must not match `/w/repo__worktrees/feat`.
+        let found = find_tab_for_handle(
+            &overview,
+            "feat",
+            Some(Path::new("/w/repo__worktrees/feat")),
+        );
+        assert_eq!(found.map(|(_, tid, _)| tid), Some(TabId(2)));
     }
 }

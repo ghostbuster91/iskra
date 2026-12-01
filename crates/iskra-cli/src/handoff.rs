@@ -9,11 +9,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Cap transcript bytes read into RAM for handoff briefs (tail is kept when larger).
-const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read a regular file (never blocking on FIFOs or OOMing on `/dev/zero`), keeping the last
 /// `max_bytes` when the file is larger than the cap.
-fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return None;
     }
