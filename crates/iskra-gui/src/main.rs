@@ -33,7 +33,8 @@ use iskra_gui::sidebar::{
 };
 use iskra_gui::text::TextEngine;
 use iskra_gui::titlebar::{
-    DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizeEdge, TitlebarButton,
+    DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
+    ResizeEdge, TitlebarButton,
 };
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
@@ -220,7 +221,7 @@ struct App {
     window_title: String,
     titlebar_hover: Option<TitlebarButton>,
     titlebar_pressed: Option<TitlebarButton>,
-    last_titlebar_click: Option<Instant>,
+    last_titlebar_click: Option<(Instant, f32, f32)>,
     loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, App>,
 
     config_path: PathBuf,
@@ -395,6 +396,10 @@ impl App {
                         } else {
                             DecorationMode::Client
                         }));
+                    if !new_cfg.window.titlebar {
+                        self.titlebar_hover = None;
+                        self.titlebar_pressed = None;
+                    }
                 }
 
                 self.config = new_cfg;
@@ -505,14 +510,22 @@ impl App {
         } else {
             0.0
         };
+        let resizable = if self.window_state.contains(WindowState::MAXIMIZED) {
+            ResizableEdges::NONE
+        } else {
+            ResizableEdges {
+                top: !self.window_state.contains(WindowState::TILED_TOP),
+                bottom: !self.window_state.contains(WindowState::TILED_BOTTOM),
+                left: !self.window_state.contains(WindowState::TILED_LEFT),
+                right: !self.window_state.contains(WindowState::TILED_RIGHT),
+            }
+        };
         Decorations {
             width: pw as f32,
             height: ph as f32,
             scale,
             titlebar_h,
-            resizable: !self
-                .window_state
-                .intersects(WindowState::MAXIMIZED | WindowState::TILED),
+            resizable,
             minimize: self
                 .wm_capabilities
                 .contains(WindowManagerCapabilities::MINIMIZE),
@@ -546,9 +559,18 @@ impl App {
     fn handle_decoration_pointer(&mut self, ev: &PointerEvent, x: f32, y: f32) -> bool {
         let deco = self.decorations();
         let hit = deco.hit(x, y);
-        let hover = match hit {
-            DecorationHit::Button(b) => Some(b),
-            _ => None,
+        let dragging = self.selecting || self.mouse_captured_pane.is_some();
+        let hover = if matches!(ev.kind, PointerEventKind::Leave { .. }) || dragging {
+            None
+        } else {
+            match hit {
+                DecorationHit::Button(b)
+                    if self.titlebar_pressed.is_none() || self.titlebar_pressed == Some(b) =>
+                {
+                    Some(b)
+                }
+                _ => None,
+            }
         };
         if hover != self.titlebar_hover {
             self.titlebar_hover = hover;
@@ -568,9 +590,15 @@ impl App {
                 false
             }
             PointerEventKind::Motion { .. } => {
-                let dragging = self.selecting || self.mouse_captured_pane.is_some();
+                if self.titlebar_pressed.is_some() {
+                    return true;
+                }
                 if !dragging {
                     self.update_cursor(hit, x, y - deco.titlebar_h);
+                    if hit != DecorationHit::Content && self.hovered_link.take().is_some() {
+                        self.last_link_query = None;
+                        self.request_redraw();
+                    }
                 }
                 !dragging && hit != DecorationHit::Content
             }
@@ -592,14 +620,21 @@ impl App {
                     }
                     (DecorationHit::Titlebar, BTN_LEFT) => {
                         let now = Instant::now();
-                        let double = self.last_titlebar_click.is_some_and(|t| {
+                        let max_dist = DOUBLE_CLICK_MAX_DIST_LOGICAL * deco.scale;
+                        let double = self.last_titlebar_click.is_some_and(|(t, lx, ly)| {
                             now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                                && (x - lx).abs() <= max_dist
+                                && (y - ly).abs() <= max_dist
                         });
-                        if double {
+                        if double
+                            && self
+                                .wm_capabilities
+                                .contains(WindowManagerCapabilities::MAXIMIZE)
+                        {
                             self.last_titlebar_click = None;
                             self.toggle_maximized();
                         } else {
-                            self.last_titlebar_click = Some(now);
+                            self.last_titlebar_click = Some((now, x, y));
                             self.window.move_(&seat, serial);
                         }
                     }
@@ -653,6 +688,7 @@ impl App {
             DecorationHit::Content => {
                 if self.modal.is_none()
                     && !self.show_overlay
+                    && self.pane_pick.is_none()
                     && self.pane_hit_at_physical(x, scene_y).is_some()
                 {
                     CursorIcon::Text
@@ -1143,7 +1179,9 @@ impl App {
                 focused: self.focused,
                 maximized: self.window_state.contains(WindowState::MAXIMIZED),
                 hovered: self.titlebar_hover,
-                pressed: self.titlebar_pressed,
+                pressed: self
+                    .titlebar_pressed
+                    .filter(|p| self.titlebar_hover == Some(*p)),
             }),
         };
         if let Some(renderer) = self.renderer.as_mut() {
@@ -3051,9 +3089,14 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
+        if surface != self.window.wl_surface() {
+            // Cursor surface scale changed; drop cached icon so SHM fallback re-renders at new DPI.
+            self.cursor_icon = None;
+            return;
+        }
         let new_factor = new_factor.max(1);
         if self.scale_factor != new_factor {
             self.scale_factor = new_factor;
@@ -3269,6 +3312,7 @@ impl SeatHandler for App {
         {
             ptr.pointer().release();
             self.pointer_seat = None;
+            self.cursor_icon = None;
         }
     }
 

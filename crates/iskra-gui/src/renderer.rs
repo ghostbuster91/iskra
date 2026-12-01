@@ -221,6 +221,17 @@ struct PaneImages<'a> {
     marks: &'a mut Vec<(u32, ImageKey)>,
 }
 
+struct TitlebarTitleCache {
+    title: String,
+    bold: bool,
+    width_bits: u32,
+    titlebar_h_bits: u32,
+    avail_x0_bits: u32,
+    avail_x1_bits: u32,
+    atlas_gen: u64,
+    glyphs: Vec<PositionedGlyph>,
+}
+
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -230,6 +241,7 @@ pub struct GpuRenderer {
     uniform_buf: wgpu::Buffer,
     /// Title bar height the uniforms currently shift the scene by.
     scene_origin_y: f32,
+    titlebar_title_cache: Option<TitlebarTitleCache>,
     atlas_tex: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -485,6 +497,7 @@ impl GpuRenderer {
             pipeline,
             uniform_buf,
             scene_origin_y: 0.0,
+            titlebar_title_cache: None,
             atlas_tex,
             bind_group,
             bind_group_layout,
@@ -1265,9 +1278,10 @@ impl GpuRenderer {
                     self.push_outline(cx - r, cy - r, r * 2.0, r * 2.0, t, icon_fg);
                 }
                 TitlebarButton::Close => {
-                    // Two diagonals as 1px-stepped squares (no line primitive in the shader).
-                    let n = (r * 2.0) as i32;
+                    // Two diagonals as 1px-stepped squares (no line primitive in the shader),
+                    // bounded strictly within `[cx - r, cx + r] × [cy - r, cy + r]`.
                     let dot = t + 1.0;
+                    let n = (r * 2.0 - dot).max(0.0) as i32 + 1;
                     for i in 0..n {
                         let fi = i as f32;
                         self.instances.push(Instance::solid(
@@ -1297,24 +1311,59 @@ impl GpuRenderer {
         if avail_w < m.width || tb.title.is_empty() {
             return;
         }
-        let max_chars = (avail_w / m.width).floor() as usize;
-        let mut label = Self::truncate_chars(tb.title, max_chars);
-        let mut label_w = text.measure_label(&label, tb.focused);
-        let mut chars = label.chars().count();
-        while label_w > avail_w && chars > 1 {
-            chars -= 1;
-            label = Self::truncate_chars(tb.title, chars);
-            label_w = text.measure_label(&label, tb.focused);
+        let atlas_gen = text.atlas_generation();
+        let cache_hit = self.titlebar_title_cache.as_ref().is_some_and(|c| {
+            c.atlas_gen == atlas_gen
+                && c.bold == tb.focused
+                && c.width_bits == d.width.to_bits()
+                && c.titlebar_h_bits == h.to_bits()
+                && c.avail_x0_bits == avail_x0.to_bits()
+                && c.avail_x1_bits == avail_x1.to_bits()
+                && c.title == tb.title
+        });
+        if !cache_hit {
+            let max_chars = (avail_w / m.width).floor() as usize;
+            let mut label = Self::truncate_chars(tb.title, max_chars);
+            let mut label_w = text.measure_label(&label, tb.focused);
+            if label_w > avail_w {
+                let mut lo = 1usize;
+                let mut hi = label.chars().count();
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let cand = Self::truncate_chars(tb.title, mid);
+                    if text.measure_label(&cand, tb.focused) <= avail_w {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                label = Self::truncate_chars(tb.title, lo);
+                label_w = text.measure_label(&label, tb.focused);
+            }
+            let x = ((d.width - label_w) * 0.5)
+                .clamp(avail_x0, (avail_x1 - label_w).max(avail_x0))
+                .round();
+            let y = (y0 + (h - m.height) * 0.5).floor();
+            let mut glyphs = Vec::new();
+            text.shape_label(&label, (x, y), tb.focused, fg, &mut glyphs);
+            glyphs
+                .retain(|g| g.x >= avail_x0 - 1.0 && g.x + g.entry.width as f32 <= avail_x1 + 1.0);
+            self.titlebar_title_cache = Some(TitlebarTitleCache {
+                title: tb.title.to_owned(),
+                bold: tb.focused,
+                width_bits: d.width.to_bits(),
+                titlebar_h_bits: h.to_bits(),
+                avail_x0_bits: avail_x0.to_bits(),
+                avail_x1_bits: avail_x1.to_bits(),
+                atlas_gen: text.atlas_generation(),
+                glyphs,
+            });
         }
-        let x = ((d.width - label_w) * 0.5)
-            .clamp(avail_x0, (avail_x1 - label_w).max(avail_x0))
-            .round();
-        let y = (y0 + (h - m.height) * 0.5).floor();
-        let mut glyphs = Vec::new();
-        text.shape_label(&label, (x, y), tb.focused, fg, &mut glyphs);
-        for g in &glyphs {
-            if g.x >= avail_x0 - 1.0 && g.x + g.entry.width as f32 <= avail_x1 + 1.0 {
-                self.instances.push(Instance::glyph(g));
+        if let Some(cached) = self.titlebar_title_cache.as_ref() {
+            for g in &cached.glyphs {
+                let mut inst = Instance::glyph(g);
+                inst.color = fg;
+                self.instances.push(inst);
             }
         }
     }

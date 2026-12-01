@@ -12,6 +12,37 @@ pub const RESIZE_BORDER_LOGICAL: f32 = 5.0;
 pub const RESIZE_CORNER_LOGICAL: f32 = 14.0;
 /// Double-click window on the title bar that toggles maximize.
 pub const DOUBLE_CLICK_MS: u64 = 400;
+/// Maximum pointer travel (logical pixels) between clicks to count as a double-click.
+pub const DOUBLE_CLICK_MAX_DIST_LOGICAL: f32 = 8.0;
+
+/// Which window edges accept interactive resize drags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizableEdges {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl ResizableEdges {
+    pub const ALL: Self = Self {
+        top: true,
+        bottom: true,
+        left: true,
+        right: true,
+    };
+
+    pub const NONE: Self = Self {
+        top: false,
+        bottom: false,
+        left: false,
+        right: false,
+    };
+
+    pub fn any(self) -> bool {
+        self.top || self.bottom || self.left || self.right
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarButton {
@@ -58,8 +89,8 @@ pub struct Decorations {
     pub scale: f32,
     /// `0.0` when no title bar is drawn (hidden, server-side decorations, or fullscreen).
     pub titlebar_h: f32,
-    /// Whether the edge band starts resizes (off when maximized, tiled or fullscreen).
-    pub resizable: bool,
+    /// Which edge bands start resizes (all off when maximized or fullscreen; tiled edges off).
+    pub resizable: ResizableEdges,
     pub minimize: bool,
     pub maximize: bool,
 }
@@ -72,7 +103,7 @@ impl Decorations {
             height,
             scale,
             titlebar_h: 0.0,
-            resizable: false,
+            resizable: ResizableEdges::NONE,
             minimize: false,
             maximize: false,
         }
@@ -132,23 +163,24 @@ impl Decorations {
     }
 
     fn resize_edge(&self, x: f32, y: f32) -> Option<ResizeEdge> {
-        if !self.resizable {
+        let edges = self.resizable;
+        if !edges.any() {
             return None;
         }
         let border = (RESIZE_BORDER_LOGICAL * self.scale).round();
         let corner = (RESIZE_CORNER_LOGICAL * self.scale).round();
         let (w, h) = (self.width, self.height);
-        let left = x < border;
-        let right = x >= w - border;
-        let top = y < border;
-        let bottom = y >= h - border;
+        let left = edges.left && x < border;
+        let right = edges.right && x >= w - border;
+        let top = edges.top && y < border;
+        let bottom = edges.bottom && y >= h - border;
         if !(left || right || top || bottom) {
             return None;
         }
-        let near_left = x < corner;
-        let near_right = x >= w - corner;
-        let near_top = y < corner;
-        let near_bottom = y >= h - corner;
+        let near_left = edges.left && x < corner;
+        let near_right = edges.right && x >= w - corner;
+        let near_top = edges.top && y < corner;
+        let near_bottom = edges.bottom && y >= h - corner;
         Some(if (top && near_left) || (left && near_top) {
             ResizeEdge::TopLeft
         } else if (top && near_right) || (right && near_top) {
@@ -179,7 +211,7 @@ mod tests {
             height: 600.0,
             scale: 1.0,
             titlebar_h: 30.0,
-            resizable: true,
+            resizable: ResizableEdges::ALL,
             minimize: true,
             maximize: true,
         }
@@ -233,11 +265,38 @@ mod tests {
     #[test]
     fn not_resizable_means_no_edges() {
         let d = Decorations {
-            resizable: false,
+            resizable: ResizableEdges::NONE,
             ..deco()
         };
         assert_eq!(d.hit(400.0, 2.0), DecorationHit::Titlebar);
         assert_eq!(d.hit(2.0, 300.0), DecorationHit::Content);
+    }
+
+    #[test]
+    fn half_tiled_keeps_free_edge_resizable() {
+        // Left-snapped window (top/bottom/left tiled, right edge free).
+        let d = Decorations {
+            resizable: ResizableEdges {
+                top: false,
+                bottom: false,
+                left: false,
+                right: true,
+            },
+            ..deco()
+        };
+        assert_eq!(d.hit(2.0, 300.0), DecorationHit::Content);
+        assert_eq!(d.hit(400.0, 2.0), DecorationHit::Titlebar);
+        assert_eq!(d.hit(400.0, 598.0), DecorationHit::Content);
+        assert_eq!(
+            d.hit(798.0, 300.0),
+            DecorationHit::Resize(ResizeEdge::Right)
+        );
+        // Corner near tiled top stays plain Right rather than diagonal TopRight.
+        assert_eq!(d.hit(798.0, 2.0), DecorationHit::Resize(ResizeEdge::Right));
+        assert_eq!(
+            d.hit(790.0, 2.0),
+            DecorationHit::Button(TitlebarButton::Close)
+        );
     }
 
     #[test]
