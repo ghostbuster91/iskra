@@ -188,6 +188,16 @@ fn validate_relative_subpath(rel: &str, field: &str) -> Result<PathBuf, String> 
     Ok(clean)
 }
 
+/// Validate a git branch/ref name before passing it as a positional CLI argument to `git`.
+fn validate_git_ref(val: &str, label: &str) -> Result<(), String> {
+    if val.is_empty() || val.starts_with('-') || val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "invalid {label} `{val}`: must be non-empty, not start with `-`, and contain no control characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a single directory/handle suffix so `dir_suffix` and `--name` cannot escape `wt_parent`.
 fn validate_dir_component(val: &str, label: &str, allow_empty: bool) -> Result<(), String> {
     if val.is_empty() {
@@ -493,7 +503,13 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> 
             );
         }
         let mut fork_args = Vec::new();
-        fork_args.extend(src_target);
+        if let Some(target) = src_target {
+            if target.starts_with('-') {
+                return Err(format!("invalid --fork target `{target}`"));
+            }
+            fork_args.push(target);
+        }
+        validate_git_ref(&branch, "branch")?;
         fork_args.extend(["--wt".to_string(), branch]);
         if let Some(l) = layout_name {
             fork_args.extend(["--layout".to_string(), l]);
@@ -623,6 +639,10 @@ pub(crate) fn create_worktree(
         .join(format!("{repo_name}{}", cfg.worktree.dir_suffix));
     let wt_path = wt_parent.join(&handle);
     let branch = opts.branch;
+    validate_git_ref(branch, "branch")?;
+    if let Some(base) = opts.base {
+        validate_git_ref(base, "base ref")?;
+    }
 
     if opts.require_new {
         if wt_path.exists() {
@@ -646,6 +666,7 @@ pub(crate) fn create_worktree(
                 .or_else(|| cfg.worktree.base_branch.clone())
                 .or_else(|| current_branch(cwd))
                 .unwrap_or_else(|| "HEAD".to_string());
+            validate_git_ref(&base_ref, "base ref")?;
             git_output(
                 &main_root,
                 &["worktree", "add", "-b", branch, &wt_path_str, &base_ref],
@@ -926,14 +947,18 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
 
     let wt_str = wt.path.to_string_lossy().into_owned();
     if force {
-        git_output(&main_root, &["worktree", "remove", "--force", &wt_str])?;
+        git_output(
+            &main_root,
+            &["worktree", "remove", "--force", "--", &wt_str],
+        )?;
     } else {
-        git_output(&main_root, &["worktree", "remove", &wt_str])?;
+        git_output(&main_root, &["worktree", "remove", "--", &wt_str])?;
     }
 
     if !keep_branch && let Some(ref br) = wt.branch {
+        validate_git_ref(br, "branch")?;
         let del_flag = if force { "-D" } else { "-d" };
-        let _ = git_output(&main_root, &["branch", del_flag, br]);
+        let _ = git_output(&main_root, &["branch", del_flag, "--", br]);
     }
     println!("removed worktree `{handle}`");
     Ok(())
@@ -999,6 +1024,8 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         .or(cfg.worktree.base_branch.clone())
         .or_else(|| current_branch(&main_root))
         .unwrap_or_else(|| "main".to_string());
+    validate_git_ref(&branch, "branch")?;
+    validate_git_ref(&target_branch, "target branch")?;
 
     if branch == target_branch {
         return Err(format!("cannot merge `{branch}` into itself"));
@@ -1133,13 +1160,13 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         let overview = fetch_overview_best_effort(socket);
         let wt_str = wt.path.to_string_lossy().into_owned();
         // Remove the worktree before closing its tab: the merge often runs from inside it.
-        git_output(&main_root, &["worktree", "remove", &wt_str])?;
+        git_output(&main_root, &["worktree", "remove", "--", &wt_str])?;
         let del_flag = if strategy == MergeStrategy::Squash {
             "-D"
         } else {
             "-d"
         };
-        let _ = git_output(&main_root, &["branch", del_flag, &branch]);
+        let _ = git_output(&main_root, &["branch", del_flag, "--", &branch]);
         let _ = git_output(
             &main_root,
             &["update-ref", "-d", &crate::agent::carried_ref(&branch)],

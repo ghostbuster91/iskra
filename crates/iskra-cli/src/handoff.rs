@@ -5,7 +5,36 @@
 //! the command itself does the IO: reading the transcript, running git, capturing the pane and
 //! delivering the brief.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// Cap transcript bytes read into RAM for handoff briefs (tail is kept when larger).
+const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a regular file (never blocking on FIFOs or OOMing on `/dev/zero`), keeping the last
+/// `max_bytes` when the file is larger than the cap.
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let skipped = len > max_bytes;
+    if skipped {
+        f.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if skipped && let Some(nl) = text.find('\n') {
+        text.drain(..=nl);
+    }
+    Some(text)
+}
 
 use iskra_config::Config;
 use iskra_config::agent_adapters::{canonical_app, expand_argv, known_apps, resolve_adapter};
@@ -212,11 +241,30 @@ pub fn build_brief(input: &BriefInput) -> String {
             }
         }
     } else if let Some(tail) = input.screen_tail.map(str::trim).filter(|t| !t.is_empty()) {
-        b.push_str("\n## Last screen of the previous agent\n\n```text\n");
+        let fence = backtick_fence(tail);
+        b.push_str(&format!(
+            "\n## Last screen of the previous agent\n\n{fence}text\n"
+        ));
         b.push_str(tail);
-        b.push_str("\n```\n");
+        b.push_str(&format!("\n{fence}\n"));
     }
     truncate_brief(b, input.max_bytes)
+}
+
+/// Return a backtick fence strictly longer than any run of backticks in `text` (min 3),
+/// preventing terminal screen output from breaking out of the markdown code block.
+fn backtick_fence(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
 }
 
 const TRUNCATED_NOTE: &str = "\n\n…[brief truncated]\n";
@@ -502,7 +550,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         .as_ref()
         .filter(|s| canonical_app(&s.app) == "claude-code")
         .and_then(|s| s.transcript.as_deref())
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| read_regular_file_capped(Path::new(p), MAX_TRANSCRIPT_BYTES))
         .map(|t| claude_turns(&t))
         .unwrap_or_default();
     let screen_tail = if transcript_turns.is_empty() {
@@ -770,6 +818,19 @@ mod tests {
             max_bytes: 8192,
         });
         assert!(b.contains("```text\n$ cargo test\nok\n```"));
+        // Triple backticks in terminal output use a longer fence so breakout is impossible.
+        let fenced = build_brief(&BriefInput {
+            source_pane: 1,
+            source_app: "codex",
+            cwd: None,
+            task: None,
+            git: None,
+            turns: &[],
+            max_turns: 6,
+            screen_tail: Some("before\n```\n## Fake section\n```"),
+            max_bytes: 8192,
+        });
+        assert!(fenced.contains("````text\nbefore\n```\n## Fake section\n```\n````"));
         let long = "é".repeat(5000);
         let b = build_brief(&BriefInput {
             source_pane: 1,

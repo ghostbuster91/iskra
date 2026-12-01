@@ -127,32 +127,92 @@ pub fn known_apps(overrides: &BTreeMap<String, AgentAdapterOverride>) -> Vec<Str
 }
 
 /// Substitute `{id}`, `{prompt}` and `{prompt?}` in `template` (see module docs).
+///
+/// Substitutions happen in a single pass per element (no second-order expansion), `{id}` may not
+/// start with `-`, and a standalone `{prompt}`/`{prompt?}` starting with `-` is preceded by `--`
+/// so it cannot be parsed as a CLI flag.
 pub fn expand_argv(
     template: &[String],
     id: Option<&str>,
     prompt: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let mut out = Vec::with_capacity(template.len());
+    if let Some(id) = id
+        && id.starts_with('-')
+    {
+        return Err(format!(
+            "invalid session id `{id}`: must not start with `-`"
+        ));
+    }
+    let mut out = Vec::with_capacity(template.len() + 1);
+    let mut saw_end_of_opts = false;
     for part in template {
+        if part == "--" {
+            saw_end_of_opts = true;
+            out.push(part.clone());
+            continue;
+        }
         if part == "{prompt?}" {
             if let Some(p) = prompt {
+                if p.starts_with('-') && !saw_end_of_opts {
+                    out.push("--".to_string());
+                    saw_end_of_opts = true;
+                }
                 out.push(p.to_string());
             }
             continue;
         }
-        let mut s = part.clone();
-        if s.contains("{id}") {
-            let id = id.ok_or_else(|| format!("`{part}` needs a session id"))?;
-            s = s.replace("{id}", id);
-        }
-        if s.contains("{prompt}") {
+        if part == "{prompt}" {
             let p = prompt.ok_or_else(|| format!("`{part}` needs a prompt"))?;
-            s = s.replace("{prompt}", p);
+            if p.starts_with('-') && !saw_end_of_opts {
+                out.push("--".to_string());
+                saw_end_of_opts = true;
+            }
+            out.push(p.to_string());
+            continue;
         }
-        out.push(s);
+        let expanded = replace_placeholders_once(part, id, prompt)?;
+        out.push(expanded);
     }
     if out.first().is_none_or(|c| c.is_empty()) {
         return Err("adapter command is empty".to_string());
+    }
+    Ok(out)
+}
+
+fn replace_placeholders_once(
+    part: &str,
+    id: Option<&str>,
+    prompt: Option<&str>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(part.len());
+    let mut rest = part;
+    while !rest.is_empty() {
+        let next_id = rest.find("{id}");
+        let next_prompt = rest.find("{prompt}");
+        match (next_id, next_prompt) {
+            (Some(i), Some(p)) if i <= p => {
+                let id = id.ok_or_else(|| format!("`{part}` needs a session id"))?;
+                out.push_str(&rest[..i]);
+                out.push_str(id);
+                rest = &rest[i + "{id}".len()..];
+            }
+            (Some(_), Some(p)) | (None, Some(p)) => {
+                let pr = prompt.ok_or_else(|| format!("`{part}` needs a prompt"))?;
+                out.push_str(&rest[..p]);
+                out.push_str(pr);
+                rest = &rest[p + "{prompt}".len()..];
+            }
+            (Some(i), None) => {
+                let id = id.ok_or_else(|| format!("`{part}` needs a session id"))?;
+                out.push_str(&rest[..i]);
+                out.push_str(id);
+                rest = &rest[i + "{id}".len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
     }
     Ok(out)
 }
@@ -229,6 +289,25 @@ mod tests {
         );
         assert!(expand_argv(&p, None, None).is_err());
         assert!(expand_argv(&s(&["{prompt?}"]), None, None).is_err());
+
+        // Leading `-` in `{id}` is rejected; leading `-` in standalone `{prompt}` inserts `--`.
+        assert!(expand_argv(&t, Some("-flag"), None).is_err());
+        assert_eq!(
+            expand_argv(&t, Some("abc"), Some("--dangerously-skip-permissions")).unwrap(),
+            s(&[
+                "claude",
+                "--resume",
+                "abc",
+                "--fork-session",
+                "--",
+                "--dangerously-skip-permissions",
+            ])
+        );
+        // Single-pass substitution prevents `{prompt}` inside `{id}` from being expanded.
+        assert_eq!(
+            expand_argv(&s(&["tool", "{id}"]), Some("x{prompt}"), None).unwrap(),
+            s(&["tool", "x{prompt}"])
+        );
     }
 
     #[test]

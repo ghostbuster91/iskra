@@ -123,9 +123,15 @@ pub fn run_set_turn(socket: &Path, args: &[String]) -> Result<(), CliError> {
         };
         let app = Some(app.unwrap_or_else(|| "claude-code".to_string()));
         let op = match claude_turn_hook(&input, |path| {
-            std::fs::File::open(path)
-                .ok()
-                .and_then(|f| read_capped(f).ok())
+            let p = Path::new(path);
+            if !std::fs::metadata(p).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let f = std::fs::File::open(p).ok()?;
+            if !f.metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            read_capped(f).ok()
         }) {
             Ok(TurnHook::Begin { prompt }) => WireTurnOp::Begin { app, prompt },
             Ok(TurnHook::End { text }) => WireTurnOp::End { app, text },

@@ -1048,20 +1048,37 @@ pub fn review_prompt(
     source_app: Option<&str>,
     branch: Option<&str>,
 ) -> String {
-    template
-        .replace("{diff_cmd}", diff_cmd)
-        .replace(
-            "{source_app}",
-            &source_app
-                .map(|a| format!("the `{a}` agent"))
-                .unwrap_or_else(|| "the previous agent".to_string()),
-        )
-        .replace(
-            "{branch}",
-            &branch
-                .map(|b| format!(" on branch `{b}`"))
-                .unwrap_or_default(),
-        )
+    let app_val = source_app
+        .map(|a| format!("the `{a}` agent"))
+        .unwrap_or_else(|| "the previous agent".to_string());
+    let branch_val = branch
+        .map(|b| format!(" on branch `{b}`"))
+        .unwrap_or_default();
+    let pairs = [
+        ("{diff_cmd}", diff_cmd),
+        ("{source_app}", app_val.as_str()),
+        ("{branch}", branch_val.as_str()),
+    ];
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next = pairs
+            .iter()
+            .filter_map(|&(pat, val)| rest.find(pat).map(|idx| (idx, pat.len(), val)))
+            .min_by_key(|&(idx, _, _)| idx);
+        match next {
+            Some((idx, pat_len, val)) => {
+                out.push_str(&rest[..idx]);
+                out.push_str(val);
+                rest = &rest[idx + pat_len..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Whether `cwd` is a linked worktree (not the main checkout).
@@ -1093,6 +1110,7 @@ fn diff_command(
             };
             let mb = candidates
                 .iter()
+                .filter(|b| !b.starts_with('-') && !b.is_empty())
                 .find_map(|b| git_str(cwd, &["merge-base", "HEAD", b]).ok())
                 .ok_or_else(|| {
                     format!(
@@ -1416,6 +1434,14 @@ review = ["sh", "{prompt}"]
             diff_command(&wt, ReviewScope::Worktree, None).unwrap(),
             "git diff HEAD"
         );
+        // Single-pass review_prompt does not expand `{branch}` injected via `source_app`.
+        let p = review_prompt(
+            "{source_app}{branch} {diff_cmd}",
+            "git diff HEAD",
+            Some("evil{branch}"),
+            Some("main"),
+        );
+        assert!(p.contains("`evil{branch}`"), "unexpected expansion: {p}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
