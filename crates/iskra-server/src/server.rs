@@ -2731,7 +2731,6 @@ impl ServerState {
         )
         .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
         terminal.set_kitty_graphics(&self.graphics);
-        terminal.set_track_inband_turns(false);
 
         let pixel_w = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
         let pixel_h = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
@@ -3536,6 +3535,17 @@ impl ServerState {
                     });
                 }
                 TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
+                TerminalEvent::TerminalReset => {
+                    let mut released = Vec::new();
+                    if let Some(p) = self.panes.get_mut(&pane_id)
+                        && let Some(turns) = p.turns.as_mut()
+                    {
+                        turns.abort_open(&mut released);
+                    }
+                    if !released.is_empty() {
+                        self.after_turn_change(pane_id, released, None);
+                    }
+                }
                 TerminalEvent::ProgramStatus(rep) => {
                     let wire_state = program_status_state_to_wire(rep.state);
                     let wire_kind = rep.kind.map(blocked_kind_to_wire);
@@ -3597,7 +3607,6 @@ impl ServerState {
             self.panes.get_mut(&pane_id).map(|p| {
                 p.status_store
                     .apply(id, state, kind, progress, app, title, message, now);
-                p.terminal.set_track_inband_turns(p.status_store.has_app());
                 let (st, eff) = if self.event_subscriber_count > 0 {
                     (
                         p.status_store.status_for(record_id_for_event.as_deref()),
@@ -3624,29 +3633,13 @@ impl ServerState {
         self.resolve_waiters();
     }
 
-    /// An in-band `OSC 7502` message. Following the spec's trust rule, turns are accepted only
-    /// while the pane runs a reported agent (an `OSC 7501` record with `app`).
+    /// An in-band `OSC 7502` message (independent of `OSC 7501`).
     fn on_agent_turn(&mut self, pane_id: PaneId, msg: TurnMessage) {
         let want_meta = self.event_subscriber_count > 0;
         let debug = self.debug_osc;
         let Some(p) = self.panes.get_mut(&pane_id) else {
             return;
         };
-        if !p.status_store.has_app() {
-            if debug {
-                eprintln!(
-                    "[iskra:osc] pane={} osc7502 ignored (no agent status with app) id={}",
-                    pane_id.0,
-                    msg.id()
-                );
-            }
-            if let TurnMessage::Begin { mark: Some(m), .. }
-            | TurnMessage::End { mark: Some(m), .. } = msg
-            {
-                p.terminal.release_mark(m);
-            }
-            return;
-        }
         if debug && !matches!(msg, TurnMessage::Data { .. }) {
             eprintln!("[iskra:osc] pane={} osc7502 {msg:?}", pane_id.0);
         }
@@ -7754,12 +7747,14 @@ mod tests {
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
         };
         let reply = iskra_vt::osc7501::encode_b64(b"I fixed it.\nAll green.");
-        // A turn before any agent status is ignored (trust rule); then a shell command block,
-        // an agent status with `app`, and a complete in-band turn.
+        // A turn without any prior OSC 7501 status is accepted (7502 is independent), an open
+        // turn interrupted by RIS (`ESC c`) is discarded, and a second turn inside an OSC 133
+        // command block with `app=fake` commits cleanly.
         let script = format!(
             concat!(
                 "printf '\\033[2J\\033[H",
                 "\\033]7502;t=begin:id=0\\007\\033]7502;t=data:id=0:seq=0:d={r}\\007\\033]7502;t=end:id=0\\007",
+                "\\033]7502;t=begin:id=ris\\007\\033]7502;t=data:id=ris:seq=0:d={r}\\007\\033c\\033]7502;t=end:id=ris\\007",
                 "\\033]133;A\\007$ \\033]133;B\\007agent\\r\\n\\033]133;C\\007",
                 "\\033]7501;state=working:app=fake\\007",
                 "\\033]7502;t=begin:id=1:app=fake\\007> fix it\\r\\nthinking\\r\\n",
@@ -7790,6 +7785,10 @@ mod tests {
             }
             panic!("expected agent.turn_finished");
         };
+        let meta0 = wait_turn(&mut sub);
+        assert_eq!(meta0.app, None);
+        assert_eq!((meta0.bytes, meta0.lines), (22, 2));
+        // The `id=ris` turn was aborted by `ESC c`, so the next completed turn is `id=1`.
         let meta = wait_turn(&mut sub);
         assert_eq!(meta.app.as_deref(), Some("fake"));
         assert_eq!((meta.bytes, meta.lines), (22, 2));
