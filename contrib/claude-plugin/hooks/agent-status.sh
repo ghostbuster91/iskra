@@ -37,14 +37,28 @@ fi
 
 if [ -w /dev/tty ]; then
   case "$STATE" in
-    waiting|input|needs_input|prompt) WIRE_STATE="blocked" ;;
-    *) WIRE_STATE="$STATE" ;;
+    waiting|input|needs_input|prompt|blocked) WIRE_STATE="blocked" ;;
+    working|done|error|idle|clear) WIRE_STATE="$STATE" ;;
+    *) exit 0 ;;
   esac
   PAYLOAD="state=${WIRE_STATE}"
-  [ -n "${AGENT_ID:-}" ] && PAYLOAD="${PAYLOAD}:id=${AGENT_ID}"
-  [ -n "${AGENT_APP:-}" ] && PAYLOAD="${PAYLOAD}:app=${AGENT_APP}"
+  if [ -n "${AGENT_ID:-}" ]; then
+    case "$AGENT_ID" in
+      *[!A-Za-z0-9._/-]*) ;;
+      *) PAYLOAD="${PAYLOAD}:id=${AGENT_ID}" ;;
+    esac
+  fi
+  if [ -n "${AGENT_APP:-}" ]; then
+    case "$AGENT_APP" in
+      *[!A-Za-z0-9._-]*) ;;
+      *) PAYLOAD="${PAYLOAD}:app=${AGENT_APP}" ;;
+    esac
+  fi
   if [ "$WIRE_STATE" = "blocked" ] && [ -n "$KIND" ]; then
-    PAYLOAD="${PAYLOAD}:kind=${KIND}"
+    case "$KIND" in
+      *[!a-z0-9_-]*) ;;
+      *) PAYLOAD="${PAYLOAD}:kind=${KIND}" ;;
+    esac
   fi
   if [ -n "${AGENT_TITLE:-}" ] && command -v base64 >/dev/null 2>&1; then
     TITLE_B64="$(printf '%s' "$AGENT_TITLE" | base64 | tr -d '\r\n')"

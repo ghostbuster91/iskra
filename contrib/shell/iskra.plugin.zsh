@@ -46,22 +46,25 @@ _iskra_line_init() {
 _iskra_urlencode() {
   emulate -L zsh
   setopt extendedglob
-  local LC_ALL=C c out=
+  local LC_ALL=C c hex out=
   local -i i
   for (( i = 1; i <= ${#1}; i++ )); do
     c=${1[i]}
     if [[ "$c" == [A-Za-z0-9/._~-] ]]; then
       out+=$c
     else
-      out+=$(printf '%%%02X' "'$c")
+      printf -v hex '%%%02X' "'$c"
+      out+=$hex
     fi
   done
   REPLY=$out
 }
 
 _iskra_report_cwd() {
+  local host=${HOST:-localhost}
+  host=${host//[^A-Za-z0-9._-]/}
   _iskra_urlencode "$PWD"
-  printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$REPLY"
+  printf '\e]7;file://%s%s\a' "${host:-localhost}" "$REPLY"
 }
 
 # Run first in precmd so no other hook (prompt themes included) changes `$?` before we read it.

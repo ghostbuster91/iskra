@@ -11,29 +11,29 @@
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/agent-session.sh" }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-session.sh\"" }
         ]
       }
     ],
     "SessionEnd": [
       {
         "hooks": [
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/agent-session.sh" }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-session.sh\"" }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh working" },
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/agent-turn.sh" }
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" working" },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-turn.sh\"" }
         ]
       }
     ],
     "PostToolUse": [
       {
         "hooks": [
-          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh working" }
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" working" }
         ]
       }
     ],
@@ -41,21 +41,21 @@
       {
         "matcher": "permission_prompt",
         "hooks": [
-          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh waiting \"needs approval\" permission" }
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" waiting \"needs approval\" permission" }
         ]
       },
       {
         "matcher": "elicitation_dialog",
         "hooks": [
-          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh waiting \"needs input\" question" }
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" waiting \"needs input\" question" }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "AGENT_APP=claude-code ${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh done" },
-          { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/agent-turn.sh" }
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" done" },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-turn.sh\"" }
         ]
       }
     ]
