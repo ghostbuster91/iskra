@@ -10,9 +10,14 @@
 //! digest and requires re-running `iskra trust`.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+/// Maximum accepted size of a project `.iskra.toml` file (1 MiB).
+const MAX_PROJECT_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Maximum accepted size of the trust store file (4 MiB).
+const MAX_TRUST_STORE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default location of the trust store (`$XDG_STATE_HOME/iskra/trusted-project-configs.tsv`,
 /// falling back to `$HOME/.local/state/iskra/trusted-project-configs.tsv`).
@@ -44,17 +49,82 @@ pub fn read_trusted_project_config(path: &Path) -> Result<Option<String>, String
     read_trusted_project_config_with_store(path, &store)
 }
 
+fn current_uid() -> Result<u32, String> {
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| format!("cannot determine current user id: {e}"))
+}
+
+/// Canonicalize `path`'s parent directory and keep `path`'s leaf filename without following a
+/// symlink at the leaf.
+fn canonical_leaf_location(path: &Path) -> Result<PathBuf, String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("invalid project config path `{}`", path.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", parent.display()))?;
+    Ok(canon_parent.join(file_name))
+}
+
+/// Open and read a regular, non-symlink file capped at `max_bytes`, verifying inode identity
+/// across `symlink_metadata` -> `open` -> `fstat` to prevent symlink/FIFO/swap attacks.
+/// Returns `Ok(None)` when `path` does not exist.
+fn read_regular_no_symlink(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<(std::fs::Metadata, String)>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to stat {label} {}: {e}", path.display())),
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read {label} `{}`: must be a regular file (not a symlink or special file)",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open {label} {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat open {label} {}: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() || fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+        return Err(format!(
+            "refusing to read {label} `{}`: file changed during open",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "refusing to read {label} `{}`: exceeds {max_bytes}-byte limit",
+            path.display()
+        ));
+    }
+    let contents = String::from_utf8(buf)
+        .map_err(|e| format!("{label} `{}` is not valid UTF-8: {e}", path.display()))?;
+    Ok(Some((fmeta, contents)))
+}
+
 pub(crate) fn read_trusted_project_config_with_store(
     path: &Path,
     store_path: &Path,
 ) -> Result<Option<String>, String> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    let Some((_, contents)) =
+        read_regular_no_symlink(path, MAX_PROJECT_CONFIG_BYTES, "project config")?
+    else {
+        return Ok(None);
     };
-    let canon = std::fs::canonicalize(path)
-        .map_err(|e| format!("failed to canonicalize {}: {e}", path.display()))?;
+    let canon = canonical_leaf_location(path)?;
     let digest = sha256_hex(contents.as_bytes());
     let entries = load_store(store_path)?;
     let key = canon.to_string_lossy();
@@ -79,10 +149,15 @@ pub(crate) fn trust_project_config_with_store(
     path: &Path,
     store_path: &Path,
 ) -> Result<PathBuf, String> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let canon = std::fs::canonicalize(path)
-        .map_err(|e| format!("failed to canonicalize {}: {e}", path.display()))?;
+    let Some((_, contents)) =
+        read_regular_no_symlink(path, MAX_PROJECT_CONFIG_BYTES, "project config")?
+    else {
+        return Err(format!(
+            "project config `{}` does not exist",
+            path.display()
+        ));
+    };
+    let canon = canonical_leaf_location(path)?;
     let key = canon.to_string_lossy().into_owned();
     if key.contains('\n') || key.contains('\r') || key.contains('\t') {
         return Err(format!("unsupported control character in path `{key}`"));
@@ -104,7 +179,7 @@ pub(crate) fn untrust_project_config_with_store(
     path: &Path,
     store_path: &Path,
 ) -> Result<bool, String> {
-    let key = std::fs::canonicalize(path)
+    let key = canonical_leaf_location(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned();
@@ -117,32 +192,25 @@ pub(crate) fn untrust_project_config_with_store(
 }
 
 fn load_store(store_path: &Path) -> Result<BTreeMap<String, String>, String> {
-    let meta = match std::fs::symlink_metadata(store_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => {
-            return Err(format!(
-                "failed to stat trust store {}: {e}",
-                store_path.display()
-            ));
-        }
+    let Some((meta, raw)) =
+        read_regular_no_symlink(store_path, MAX_TRUST_STORE_BYTES, "trust store")?
+    else {
+        return Ok(BTreeMap::new());
     };
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "trust store {} must be a regular file",
-            store_path.display()
-        ));
-    }
-    if let Ok(self_meta) = std::fs::metadata("/proc/self")
-        && meta.uid() != self_meta.uid()
-    {
+    let uid = current_uid()?;
+    if meta.uid() != uid {
         return Err(format!(
             "trust store {} is not owned by the current user",
             store_path.display()
         ));
     }
-    let raw = std::fs::read_to_string(store_path)
-        .map_err(|e| format!("failed to read trust store {}: {e}", store_path.display()))?;
+    if (meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "trust store {} is group- or world-writable (mode {:04o}); chmod 0600 to use",
+            store_path.display(),
+            meta.mode() & 0o777
+        ));
+    }
     let mut out = BTreeMap::new();
     for line in raw.lines() {
         let Some((digest, path)) = line.split_once('\t') else {
@@ -156,29 +224,77 @@ fn load_store(store_path: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn save_store(store_path: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
-    if let Some(parent) = store_path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let uid = current_uid()?;
+    if let Some(parent) = store_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "trust store parent {} must be a directory (not a symlink)",
+                    parent.display()
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(format!(
+                    "trust store parent {} is not owned by the current user",
+                    parent.display()
+                ));
+            }
+            if (meta.mode() & 0o022) != 0 {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("failed to tighten {}: {e}", parent.display()))?;
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
     }
-    let tmp = store_path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    for (path, digest) in entries {
-        writeln!(f, "{digest}\t{path}")
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    let pid = std::process::id();
+    let (tmp, mut f) = {
+        let mut created = None;
+        for attempt in 0u32..64 {
+            let candidate = store_path.with_extension(format!("tmp-{pid}-{attempt}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("failed to create {}: {e}", candidate.display()));
+                }
+            }
+        }
+        created.ok_or_else(|| {
+            format!(
+                "failed to create unique temporary file for {}",
+                store_path.display()
+            )
+        })?
+    };
+    let write_res = (|| -> Result<(), String> {
+        for (path, digest) in entries {
+            writeln!(f, "{digest}\t{path}")
+                .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        }
+        f.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, store_path)
+            .map_err(|e| format!("failed to update {}: {e}", store_path.display()))
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    f.sync_all()
-        .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, store_path)
-        .map_err(|e| format!("failed to update {}: {e}", store_path.display()))
+    write_res
 }
 
 /// FIPS 180-4 SHA-256 (zero-dependency implementation for content-addressed trust digests).
@@ -315,6 +431,30 @@ mod tests {
         trust_project_config_with_store(&cfg, &store).unwrap();
         assert!(untrust_project_config_with_store(&cfg, &store).unwrap());
         assert!(read_trusted_project_config_with_store(&cfg, &store).is_err());
+
+        // Symlinked .iskra.toml pointing to a trusted repo's config must NOT inherit trust.
+        trust_project_config_with_store(&cfg, &store).unwrap();
+        let evil_repo = root.join("evil-repo");
+        std::fs::create_dir_all(&evil_repo).unwrap();
+        let evil_cfg = evil_repo.join(".iskra.toml");
+        std::os::unix::fs::symlink(&cfg, &evil_cfg).unwrap();
+        assert!(
+            read_trusted_project_config_with_store(&evil_cfg, &store).is_err(),
+            "symlinked .iskra.toml must be refused even when target is trusted"
+        );
+        assert!(
+            trust_project_config_with_store(&evil_cfg, &store).is_err(),
+            "trusting a symlinked .iskra.toml must be refused"
+        );
+
+        // Group/world-writable trust store is refused.
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(
+            read_trusted_project_config_with_store(&cfg, &store).is_err(),
+            "group-writable trust store must be refused"
+        );
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_trusted_project_config_with_store(&cfg, &store).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
     }

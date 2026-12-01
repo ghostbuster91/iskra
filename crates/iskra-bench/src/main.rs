@@ -813,6 +813,7 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
                 text: cmd,
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .expect("send");
@@ -949,6 +950,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
             text: "stty -icanon echo; printf 'K2F_%s\\n' READY; cat >/dev/null\n".to_string(),
             refuse_if_waiting: false,
             bracketed: false,
+            require_bracketed: false,
         },
     )
     .expect("setup echo");

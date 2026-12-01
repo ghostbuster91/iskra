@@ -93,8 +93,12 @@ pub enum SidebarCommand {
         session: String,
         tab: TabId,
     },
-    /// Encode the key being handled and send it to this waiting agent's pane.
-    ReplyKey(PaneId),
+    /// Encode the key being handled and send it to this waiting agent's pane, verified against
+    /// the observed `state_since_ms` so a late keystroke never answers a newer prompt.
+    ReplyKey {
+        pane: PaneId,
+        state_since_ms: u64,
+    },
 }
 
 /// Most lines of a waiting agent's screen shown under the sidebar rows.
@@ -176,15 +180,15 @@ fn tab_process(t: &iskra_proto::TabOverview) -> Option<&str> {
         .and_then(|p| p.process.as_deref())
 }
 
+fn tab_waiting_target(t: &iskra_proto::TabOverview) -> Option<(PaneId, u64)> {
+    t.panes.iter().find_map(|p| {
+        let st = p.agent.as_ref()?;
+        (st.state == WireAgentState::Waiting).then_some((p.id, st.state_since_ms))
+    })
+}
+
 fn tab_waiting_pane(t: &iskra_proto::TabOverview) -> Option<PaneId> {
-    t.panes
-        .iter()
-        .find(|p| {
-            p.agent
-                .as_ref()
-                .is_some_and(|a| a.state == WireAgentState::Waiting)
-        })
-        .map(|p| p.id)
+    tab_waiting_target(t).map(|(p, _)| p)
 }
 
 fn tab_matches_filter(t: &iskra_proto::TabOverview, sess_matches: bool, needle: &str) -> bool {
@@ -218,8 +222,9 @@ pub struct SidebarState {
     pub selected_idx: usize,
     pub filter: String,
     pub filtering: bool,
-    /// Pane receiving every key (`r` on a waiting agent) until `Escape`.
-    pub replying: Option<PaneId>,
+    /// Pane (and its observed `state_since_ms`) receiving every key (`r` on a waiting agent)
+    /// until `Escape`.
+    pub replying: Option<(PaneId, u64)>,
     /// Captured tail of the selected waiting agent's screen.
     pub preview: Option<(PaneId, Vec<String>)>,
 }
@@ -240,11 +245,12 @@ impl SidebarState {
         }
     }
 
-    /// Waiting agent pane under the cursor while the dock has keyboard focus.
+    /// Waiting agent pane (and its `state_since_ms`) under the cursor while the dock has
+    /// keyboard focus.
     ///
     /// Walks `self.overview` without allocating `SidebarRow`s because the event loop checks this
     /// on every tick while the dock is focused.
-    pub fn selected_waiting_pane(&self, _current_session: &str) -> Option<PaneId> {
+    pub fn selected_waiting_target(&self, _current_session: &str) -> Option<(PaneId, u64)> {
         if !self.open || !self.focused || self.switcher_open {
             return None;
         }
@@ -279,7 +285,7 @@ impl SidebarState {
                     session_emitted = true;
                 }
                 if row_idx == self.selected_idx {
-                    return tab_waiting_pane(t);
+                    return tab_waiting_target(t);
                 }
                 row_idx += 1;
             }
@@ -287,13 +293,19 @@ impl SidebarState {
         None
     }
 
+    /// Waiting agent pane under the cursor while the dock has keyboard focus.
+    pub fn selected_waiting_pane(&self, current_session: &str) -> Option<PaneId> {
+        self.selected_waiting_target(current_session)
+            .map(|(p, _)| p)
+    }
+
     /// Drop reply mode and the preview once they no longer match the selected waiting pane.
     pub fn sync_reply_target(&mut self, current_session: &str) {
-        let target = self.selected_waiting_pane(current_session);
+        let target = self.selected_waiting_target(current_session);
         if self.replying.is_some() && self.replying != target {
             self.replying = None;
         }
-        if self.preview.as_ref().map(|(p, _)| *p) != target {
+        if self.preview.as_ref().map(|(p, _)| *p) != target.map(|(p, _)| p) {
             self.preview = None;
         }
     }
@@ -538,18 +550,18 @@ impl SidebarState {
             }
         }
 
-        let waiting_pane = match rows.get(self.selected_idx) {
-            Some(SidebarRow::Tab { waiting_pane, .. }) => *waiting_pane,
-            _ => None,
-        };
-        if let Some(pane) = self.replying {
+        let waiting_target = self.selected_waiting_target(current_session);
+        if let Some((pane, state_since_ms)) = self.replying {
             if key == Key::Escape {
                 self.replying = None;
                 return SidebarCommand::Redraw;
             }
-            return SidebarCommand::ReplyKey(pane);
+            return SidebarCommand::ReplyKey {
+                pane,
+                state_since_ms,
+            };
         }
-        if let Some(pane) = waiting_pane
+        if let Some((pane, state_since_ms)) = waiting_target
             && !mods.ctrl
             && !mods.alt
             && !mods.logo
@@ -564,9 +576,14 @@ impl SidebarState {
                 | Key::Digit7
                 | Key::Digit8
                 | Key::Digit9
-                | Key::KeyY => return SidebarCommand::ReplyKey(pane),
+                | Key::KeyY => {
+                    return SidebarCommand::ReplyKey {
+                        pane,
+                        state_since_ms,
+                    };
+                }
                 Key::KeyR => {
-                    self.replying = Some(pane);
+                    self.replying = Some((pane, state_since_ms));
                     return SidebarCommand::Redraw;
                 }
                 _ => {}
@@ -825,15 +842,21 @@ mod tests {
         assert_eq!(sb.selected_waiting_pane("iskra"), Some(PaneId(2)));
         assert_eq!(
             sb.handle_key(Key::Digit2, Some("2"), &mods, "iskra"),
-            SidebarCommand::ReplyKey(PaneId(2))
+            SidebarCommand::ReplyKey {
+                pane: PaneId(2),
+                state_since_ms: 100,
+            }
         );
 
         // `r` forwards every key (including `j`, normally navigation) until Escape.
         sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");
-        assert_eq!(sb.replying, Some(PaneId(2)));
+        assert_eq!(sb.replying, Some((PaneId(2), 100)));
         assert_eq!(
             sb.handle_key(Key::KeyJ, Some("j"), &mods, "iskra"),
-            SidebarCommand::ReplyKey(PaneId(2))
+            SidebarCommand::ReplyKey {
+                pane: PaneId(2),
+                state_since_ms: 100,
+            }
         );
         assert_eq!(
             sb.handle_key(Key::Escape, None, &mods, "iskra"),
@@ -841,6 +864,20 @@ mod tests {
         );
         assert_eq!(sb.replying, None);
         assert!(sb.focused, "Escape leaves reply mode, not the dock");
+
+        // A newer prompt (`state_since_ms` changed) also exits reply mode so keystrokes don't
+        // bleed into a different prompt.
+        sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");
+        assert_eq!(sb.replying, Some((PaneId(2), 100)));
+        let mut newer = sample_overview();
+        newer[0].tabs[1].agent.as_mut().unwrap().state_since_ms = 200;
+        newer[0].tabs[1].panes[0]
+            .agent
+            .as_mut()
+            .unwrap()
+            .state_since_ms = 200;
+        sb.set_overview(newer, "iskra");
+        assert_eq!(sb.replying, None);
 
         // Once the agent stops waiting, reply mode ends on the next overview push.
         sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");

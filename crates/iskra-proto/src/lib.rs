@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1314,10 +1314,17 @@ pub enum ClientMsg {
         location: String,
     },
     /// Encode and write a key to `pane` only while its agent is `waiting`
-    /// (answering a permission prompt from the sidebar). Replies `Ok` or `SendRefused`.
+    /// (answering a permission prompt from the sidebar or a desktop notification).
+    /// Replies `Ok`, `SendRefused`, or `Error`.
     ReplyToWaiting {
         pane: PaneId,
         event: WireKeyEvent,
+        /// When set, refuse with `"agent_prompt_changed"` if the waiting status's
+        /// `state_since_ms` no longer matches (prevents answering a newer prompt).
+        expected_state_since_ms: Option<u64>,
+        /// When set, refuse with `"agent_prompt_changed"` unless the waiting status's `kind`
+        /// matches (e.g. `Permission` for notification Approve actions).
+        expected_kind: Option<WireBlockedKind>,
     },
     SendText {
         pane: PaneId,
@@ -1327,6 +1334,9 @@ pub enum ClientMsg {
         /// When `true`, deliver as a paste: wrapped in bracketed-paste markers if the pane enabled
         /// DEC 2004 (one atomic paste for TUIs), with the same sanitizing as `Paste`.
         bracketed: bool,
+        /// When `true`, refuse with `SendRefused { reason: "bracketed_paste_disabled" }` if the
+        /// pane does not currently have DEC 2004 enabled (prevents raw multi-line execution).
+        require_bracketed: bool,
     },
     CapturePane {
         pane: PaneId,
@@ -1749,6 +1759,35 @@ mod tests {
         let mut slice = bad_frame.as_slice();
         let mut reader = FrameReader::new();
         assert!(reader.read_available(&mut slice).is_err());
+
+        // FrameReader handles valid pipelined bursts whose combined size exceeds MAX_FRAME_LEN
+        // by pausing with ReadStatus::BufferFull so the caller drains frames first.
+        let big = ClientMsg::SendText {
+            pane: PaneId(1),
+            text: "a".repeat(20 * 1024 * 1024),
+            refuse_if_waiting: false,
+            bracketed: false,
+            require_bracketed: false,
+        };
+        let mut wire = Vec::new();
+        encode_frame(&big, &mut wire).unwrap();
+        encode_frame(&big, &mut wire).unwrap();
+        assert!(wire.len() > framing::MAX_FRAME_LEN + 4);
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        let mut decoded = 0usize;
+        loop {
+            let status = reader.read_step(&mut slice).unwrap();
+            while let Some(msg) = reader.next_message::<ClientMsg>().unwrap() {
+                assert_eq!(msg, big);
+                decoded += 1;
+            }
+            match status {
+                framing::ReadStatus::BufferFull => continue,
+                framing::ReadStatus::Eof | framing::ReadStatus::WouldBlock => break,
+            }
+        }
+        assert_eq!(decoded, 2);
     }
 
     #[test]

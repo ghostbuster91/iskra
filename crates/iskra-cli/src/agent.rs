@@ -885,7 +885,12 @@ pub(crate) fn branch_worktree(
     if let Some(src_branch) = &src_branch {
         let _ = git_str(
             &src_root,
-            &["config", &format!("branch.{branch}.iskra-base"), src_branch],
+            &[
+                "config",
+                "--",
+                &format!("branch.{branch}.iskra-base"),
+                src_branch,
+            ],
         );
     }
     if carried.any() {

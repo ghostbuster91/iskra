@@ -38,7 +38,7 @@ pub(crate) fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<St
 
 use iskra_config::Config;
 use iskra_config::agent_adapters::{canonical_app, expand_argv, known_apps, resolve_adapter};
-use iskra_config::agents::{resolve_context_dir, write_context_file};
+use iskra_config::agents::write_context_file_for;
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WirePickOption, WireUiPromptKind};
 
 use crate::agent::{
@@ -358,10 +358,6 @@ fn capture_tail(socket: &Path, pane: PaneId, lines: usize) -> Option<String> {
     }
 }
 
-fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 enum HandoffTarget {
     Agent(String),
     Worktree(String),
@@ -575,8 +571,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         max_bytes: cfg.agents.handoff_max_bytes,
     });
     let write_brief = |receiver_cwd: Option<&str>| -> Result<(PathBuf, String), CliError> {
-        let dir = resolve_context_dir(&cfg.agents, receiver_cwd, &process_env)?;
-        let path = write_context_file(&dir, src.pane.0, &brief)?;
+        let path = write_context_file_for(&cfg.agents, receiver_cwd, src.pane.0, &brief)?;
         let text = delivery_text(
             &src_app,
             src.pane.0,
@@ -597,7 +592,10 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         }
         let dst_cwd = find_pane(&overview, dst).and_then(|(_, p)| p.cwd.clone());
         let (path, text) = write_brief(dst_cwd.as_deref())?;
-        let send = |text: String, bracketed: bool| -> Result<(), CliError> {
+        let send = |text: String,
+                    bracketed: bool,
+                    require_bracketed: bool|
+         -> Result<(), CliError> {
             match rpc(
                 socket,
                 ClientMsg::SendText {
@@ -605,21 +603,33 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
                     text,
                     refuse_if_waiting: true,
                     bracketed,
+                    require_bracketed,
                 },
             )? {
                 ServerMsg::Ok => Ok(()),
-                ServerMsg::SendRefused { .. } => Err(no_session(format!(
-                    "pane %{} is waiting for input; not delivering (brief kept at {})",
-                    dst.0,
-                    path.display()
-                ))),
+                ServerMsg::SendRefused { reason, .. } => {
+                    let detail = if reason == "bracketed_paste_disabled" {
+                        format!(
+                            "pane %{} does not have bracketed paste enabled; not delivering (brief kept at {})",
+                            dst.0,
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "pane %{} is waiting for input; not delivering (brief kept at {})",
+                            dst.0,
+                            path.display()
+                        )
+                    };
+                    Err(no_session(detail))
+                }
                 ServerMsg::Error { message } => Err(message.into()),
                 other => Err(format!("unexpected reply: {other:?}").into()),
             }
         };
-        send(text, true)?;
+        send(text, true, true)?;
         if submit {
-            send("\r".to_string(), false)?;
+            send("\r".to_string(), false, false)?;
         }
         if as_json {
             println!(

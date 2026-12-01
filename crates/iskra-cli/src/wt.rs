@@ -299,12 +299,18 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
         let src = main_root.join(&clean);
         let dst = wt_root.join(&clean);
         if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
-            if let Ok(src_canon) = std::fs::canonicalize(&src)
-                && !src_canon.starts_with(&main_canon)
-            {
-                return Err(format!(
-                    "refusing to copy `{rel}`: resolves outside repository root"
-                ));
+            match std::fs::canonicalize(&src) {
+                Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to copy `{rel}`: resolves outside repository root"
+                    ));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "refusing to copy `{rel}`: target cannot be resolved inside repository root"
+                    ));
+                }
             }
             copy_path_recursive(&src, &dst)
                 .map_err(|e| format!("failed to copy `{rel}` into worktree: {e}"))?;
@@ -315,12 +321,18 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
         let src = main_root.join(&clean);
         let dst = wt_root.join(&clean);
         if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
-            if let Ok(src_canon) = std::fs::canonicalize(&src)
-                && !src_canon.starts_with(&main_canon)
-            {
-                return Err(format!(
-                    "refusing to symlink `{rel}`: resolves outside repository root"
-                ));
+            match std::fs::canonicalize(&src) {
+                Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to symlink `{rel}`: resolves outside repository root"
+                    ));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "refusing to symlink `{rel}`: target cannot be resolved inside repository root"
+                    ));
+                }
             }
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
@@ -1337,6 +1349,7 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
                 text: text.to_string(),
                 refuse_if_waiting: true,
                 bracketed: false,
+                require_bracketed: false,
             },
         )? {
             ServerMsg::Ok => {}
@@ -1526,5 +1539,27 @@ branch refs/heads/feat/auth
             Some(Path::new("/w/repo__worktrees/feat")),
         );
         assert_eq!(found.map(|(_, tid, _)| tid), Some(TabId(2)));
+    }
+
+    #[test]
+    fn apply_file_ops_refuses_dangling_symlinks() {
+        let root = std::env::temp_dir().join(format!("iskra-wt-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_root = root.join("main");
+        let wt_root = root.join("wt");
+        std::fs::create_dir_all(&main_root).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/outside/target", main_root.join("dangling"))
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.worktree.copy_files = vec!["dangling".to_string()];
+        assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
+
+        cfg.worktree.copy_files.clear();
+        cfg.worktree.symlink_files = vec!["dangling".to_string()];
+        assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

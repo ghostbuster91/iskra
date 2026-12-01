@@ -148,31 +148,39 @@ fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-fn current_uid() -> Option<u32> {
-    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+fn current_uid() -> Result<u32, String> {
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| format!("cannot determine current user id: {e}"))
 }
 
-/// Directory context files go to for an agent whose pane cwd is `target_cwd`.
-pub fn resolve_context_dir(
+enum ResolvedContextDir {
+    Absolute(PathBuf),
+    RelativeToCwd { base: PathBuf, dir: PathBuf },
+}
+
+fn resolve_context_dir_kind(
     cfg: &AgentsConfig,
     target_cwd: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<PathBuf, String> {
+) -> Result<ResolvedContextDir, String> {
     let Some(raw) = cfg.context_dir.as_deref() else {
-        return Ok(match env("XDG_RUNTIME_DIR") {
+        let dir = match env("XDG_RUNTIME_DIR") {
             Some(rt) => Path::new(&rt).join("iskra").join("context"),
             None => std::env::temp_dir().join(format!(
                 "iskra-context-{}",
                 current_uid()
+                    .ok()
                     .map(|u| u.to_string())
                     .or_else(|| env("USER"))
                     .unwrap_or_else(|| "user".to_string())
             )),
-        });
+        };
+        return Ok(ResolvedContextDir::Absolute(dir));
     };
     let expanded = PathBuf::from(expand_path(raw, env)?);
     if expanded.is_absolute() {
-        return Ok(expanded);
+        return Ok(ResolvedContextDir::Absolute(expanded));
     }
     if expanded
         .components()
@@ -180,6 +188,14 @@ pub fn resolve_context_dir(
     {
         return Err(format!(
             "agents.context_dir `{raw}` must not contain `..` segments"
+        ));
+    }
+    if !expanded
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!(
+            "relative agents.context_dir `{raw}` must name a subdirectory"
         ));
     }
     let cwd = target_cwd.ok_or_else(|| {
@@ -194,7 +210,23 @@ pub fn resolve_context_dir(
     {
         return Err("target pane cwd is not a clean absolute path".to_string());
     }
-    Ok(cwd_path.join(expanded))
+    Ok(ResolvedContextDir::RelativeToCwd {
+        base: cwd_path.to_path_buf(),
+        dir: cwd_path.join(expanded),
+    })
+}
+
+/// Directory context files go to for an agent whose pane cwd is `target_cwd`.
+pub fn resolve_context_dir(
+    cfg: &AgentsConfig,
+    target_cwd: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    match resolve_context_dir_kind(cfg, target_cwd, env)? {
+        ResolvedContextDir::Absolute(dir) | ResolvedContextDir::RelativeToCwd { dir, .. } => {
+            Ok(dir)
+        }
+    }
 }
 
 fn sanitize_header_field(s: &str) -> String {
@@ -279,14 +311,135 @@ pub fn plan_payload(header: &str, output: &str, max_inline: usize) -> PayloadPla
     }
 }
 
-/// Write `body` to a new `0600` file in `dir` (created `0700` if missing) and prune context
-/// files older than a day. Returns the file path.
-pub fn write_context_file(dir: &Path, source_pane: u64, body: &str) -> Result<PathBuf, String> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+fn ensure_private_dir(base: Option<&Path>, dir: &Path) -> Result<(), String> {
+    let uid = current_uid()?;
+
+    // Verify any existing target before creating anything so a pre-existing symlink is never
+    // traversed by recursive creation.
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && !meta.file_type().is_dir()
+    {
+        return Err(format!(
+            "refusing to write context files to non-directory or symlink {}",
+            dir.display()
+        ));
+    }
+
+    if let Some(base) = base {
+        let base_meta = std::fs::metadata(base).map_err(|e| {
+            format!(
+                "refusing to create relative context_dir: target pane cwd {} is not accessible: {e}",
+                base.display()
+            )
+        })?;
+        if !base_meta.is_dir() || base_meta.uid() != uid {
+            return Err(format!(
+                "refusing to create relative context_dir inside {}: must be an existing directory owned by the current user",
+                base.display()
+            ));
+        }
+        let rel = dir.strip_prefix(base).map_err(|_| {
+            format!(
+                "context directory {} escaped target cwd {}",
+                dir.display(),
+                base.display()
+            )
+        })?;
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => continue,
+                Component::Normal(part) => cur.push(part),
+                _ => {
+                    return Err(format!(
+                        "invalid relative context directory component in {}",
+                        dir.display()
+                    ));
+                }
+            }
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) => {
+                    if !m.file_type().is_dir() {
+                        return Err(format!(
+                            "refusing to traverse symlink or non-directory {} inside context path",
+                            cur.display()
+                        ));
+                    }
+                    if m.uid() != uid {
+                        return Err(format!(
+                            "refusing to write context files inside {} owned by another user",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&cur)
+                        .map_err(|e| format!("cannot create {}: {e}", cur.display()))?;
+                }
+                Err(e) => return Err(format!("cannot stat {}: {e}", cur.display())),
+            }
+        }
+    } else {
+        // Walk up to the deepest existing ancestor, then create missing components one by one
+        // without following symlinks on newly checked components.
+        let mut missing = Vec::new();
+        let mut ancestor = dir;
+        loop {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(m) => {
+                    if missing.is_empty() && !m.file_type().is_dir() {
+                        return Err(format!(
+                            "refusing to write context files to non-directory or symlink {}",
+                            ancestor.display()
+                        ));
+                    }
+                    // Allow system mount symlinks (e.g. `/var/run -> /run`) on pre-existing
+                    // ancestors, but verify the resolved ancestor is a directory.
+                    let resolved = std::fs::metadata(ancestor)
+                        .map_err(|e| format!("cannot stat {}: {e}", ancestor.display()))?;
+                    if !resolved.is_dir() {
+                        return Err(format!(
+                            "refusing to write context files under non-directory {}",
+                            ancestor.display()
+                        ));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = ancestor.file_name() else {
+                        return Err(format!("cannot create {}", dir.display()));
+                    };
+                    missing.push(name.to_os_string());
+                    let Some(parent) = ancestor.parent() else {
+                        return Err(format!("cannot create {}", dir.display()));
+                    };
+                    ancestor = parent;
+                }
+                Err(e) => return Err(format!("cannot stat {}: {e}", ancestor.display())),
+            }
+        }
+        let mut cur = ancestor.to_path_buf();
+        for part in missing.into_iter().rev() {
+            cur.push(part);
+            match std::fs::DirBuilder::new().mode(0o700).create(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let m = std::fs::symlink_metadata(&cur)
+                        .map_err(|e| format!("cannot stat {}: {e}", cur.display()))?;
+                    if !m.file_type().is_dir() {
+                        return Err(format!(
+                            "refusing to write context files to non-directory or symlink {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(format!("cannot create {}: {e}", cur.display())),
+            }
+        }
+    }
+
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
     if !meta.file_type().is_dir() {
@@ -295,19 +448,56 @@ pub fn write_context_file(dir: &Path, source_pane: u64, body: &str) -> Result<Pa
             dir.display()
         ));
     }
-    if let Some(uid) = current_uid()
-        && meta.uid() != uid
-    {
+    if meta.uid() != uid {
         return Err(format!(
             "refusing to write context files to {} owned by another user",
             dir.display()
         ));
     }
-    if (meta.mode() & 0o002) != 0 {
-        let tightened = std::fs::Permissions::from_mode(meta.mode() & !0o022);
-        std::fs::set_permissions(dir, tightened)
+    if (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot tighten permissions on {}: {e}", dir.display()))?;
+        let recheck = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+        if !recheck.file_type().is_dir() || recheck.uid() != uid {
+            return Err(format!(
+                "context directory {} changed during verification",
+                dir.display()
+            ));
+        }
     }
+    Ok(())
+}
+
+/// Write `body` to a new `0600` file in `dir` (created `0700` if missing) and prune context
+/// files older than a day. Returns the file path.
+pub fn write_context_file(dir: &Path, source_pane: u64, body: &str) -> Result<PathBuf, String> {
+    write_context_file_in(None, dir, source_pane, body)
+}
+
+/// Resolve `cfg.context_dir` for `target_cwd` and write a private `0600` context file, enforcing
+/// base-directory ownership and symlink checks when `context_dir` is relative to `target_cwd`.
+pub fn write_context_file_for(
+    cfg: &AgentsConfig,
+    target_cwd: Option<&str>,
+    source_pane: u64,
+    body: &str,
+) -> Result<PathBuf, String> {
+    match resolve_context_dir_kind(cfg, target_cwd, &process_env)? {
+        ResolvedContextDir::Absolute(dir) => write_context_file_in(None, &dir, source_pane, body),
+        ResolvedContextDir::RelativeToCwd { base, dir } => {
+            write_context_file_in(Some(&base), &dir, source_pane, body)
+        }
+    }
+}
+
+fn write_context_file_in(
+    base: Option<&Path>,
+    dir: &Path,
+    source_pane: u64,
+    body: &str,
+) -> Result<PathBuf, String> {
+    ensure_private_dir(base, dir)?;
     prune_context_files(dir);
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -351,6 +541,9 @@ fn prune_context_files(dir: &Path) {
         if !name.starts_with(CONTEXT_FILE_PREFIX) || !name.ends_with(".txt") {
             continue;
         }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -382,8 +575,7 @@ pub fn build_context_payload(
     match plan_payload(&header, output, cfg.send_inline_max_bytes) {
         PayloadPlan::Inline(text) => Ok(text),
         PayloadPlan::File { lead, body } => {
-            let dir = resolve_context_dir(cfg, target_cwd, &process_env)?;
-            let path = write_context_file(&dir, source_pane, &body)?;
+            let path = write_context_file_for(cfg, target_cwd, source_pane, &body)?;
             Ok(format!("{lead}@{} ", path.display()))
         }
     }
@@ -534,6 +726,26 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         assert!(write_context_file(&link, 7, "nope").is_err());
 
+        // Pre-existing group/world-accessible dir is tightened to 0700.
+        let loose = dir.parent().unwrap().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_context_file(&loose, 7, "body").unwrap();
+        let loose_mode = std::fs::symlink_metadata(&loose).unwrap().mode() & 0o777;
+        assert_eq!(loose_mode, 0o700);
+
+        // Relative context_dir rejects symlinked intermediate segments and missing base cwd.
+        let base = dir.parent().unwrap().join("worktree");
+        std::fs::create_dir(&base).unwrap();
+        std::os::unix::fs::symlink(&loose, base.join(".iskra")).unwrap();
+        let rel_cfg = AgentsConfig {
+            context_dir: Some(".iskra/ctx".into()),
+            ..Default::default()
+        };
+        assert!(write_context_file_for(&rel_cfg, base.to_str(), 7, "nope").is_err());
+        let missing = dir.parent().unwrap().join("does-not-exist");
+        assert!(write_context_file_for(&rel_cfg, missing.to_str(), 7, "nope").is_err());
+
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -546,6 +758,8 @@ mod tests {
             context_dir: Some("../escape".into()),
             ..Default::default()
         };
+        assert!(resolve_context_dir(&cfg, Some("/home/u/wt"), &env).is_err());
+        cfg.context_dir = Some(".".into());
         assert!(resolve_context_dir(&cfg, Some("/home/u/wt"), &env).is_err());
         cfg.context_dir = Some(".iskra/ctx".into());
         assert!(resolve_context_dir(&cfg, Some("relative/cwd"), &env).is_err());

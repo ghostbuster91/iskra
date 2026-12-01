@@ -16,7 +16,7 @@ use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use iskra_config::Config;
 use iskra_proto::debug::IpcDebug;
-use iskra_proto::framing::{FrameReader, FrameWriter};
+use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
     PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
@@ -538,42 +538,44 @@ impl ServerState {
 
     /// Read and handle every complete message. `Err` carries the reason to drop the client.
     fn handle_client_readable(&mut self, client_id: ClientId) -> Result<(), String> {
-        let mut msgs = Vec::new();
-        let eof = {
-            let Some(client) = self.clients.get_mut(&client_id) else {
-                return Err("unknown client".to_string());
+        loop {
+            let mut msgs = Vec::new();
+            let status = {
+                let Some(client) = self.clients.get_mut(&client_id) else {
+                    return Err("unknown client".to_string());
+                };
+                let status = client
+                    .reader
+                    .read_step(&mut client.stream)
+                    .map_err(|e| format!("read failed: {e}"))?;
+                while let Some((msg, len)) = client
+                    .reader
+                    .next_message_sized::<ClientMsg>()
+                    .map_err(|e| format!("undecodable frame: {e}"))?
+                {
+                    msgs.push((msg, len));
+                }
+                status
             };
-            let eof = client
-                .reader
-                .read_available(&mut client.stream)
-                .map_err(|e| format!("read failed: {e}"))?;
-            while let Some((msg, len)) = client
-                .reader
-                .next_message_sized::<ClientMsg>()
-                .map_err(|e| format!("undecodable frame: {e}"))?
-            {
-                msgs.push((msg, len));
-            }
-            eof
-        };
 
-        for (msg, len) in msgs {
-            let debug_ipc = self.debug_ipc;
-            if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
-                eprintln!(
-                    "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
-                    msg.name()
-                );
+            for (msg, len) in msgs {
+                let debug_ipc = self.debug_ipc;
+                if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
+                    eprintln!(
+                        "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
+                        msg.name()
+                    );
+                }
+                let name = if debug_ipc.enabled() { msg.name() } else { "" };
+                if !self.handle_client_msg(client_id, msg) {
+                    return Err(format!("{name} ended the connection"));
+                }
             }
-            let name = if debug_ipc.enabled() { msg.name() } else { "" };
-            if !self.handle_client_msg(client_id, msg) {
-                return Err(format!("{name} ended the connection"));
+            match status {
+                ReadStatus::WouldBlock => return Ok(()),
+                ReadStatus::BufferFull => continue,
+                ReadStatus::Eof => return Err("closed by client".to_string()),
             }
-        }
-        if eof {
-            Err("closed by client".to_string())
-        } else {
-            Ok(())
         }
     }
 
@@ -2403,7 +2405,21 @@ impl ServerState {
                 let queue = self.build_attention_queue();
                 self.send_to_client(client_id, &ServerMsg::AttentionQueue(queue));
             }
-            ClientMsg::ReplyToWaiting { pane, event } => {
+            ClientMsg::ReplyToWaiting {
+                pane,
+                event,
+                expected_state_since_ms,
+                expected_kind,
+            } => {
+                if event.utf8.as_deref().is_some_and(|s| s.len() > 64) {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "reply key event payload too large".to_string(),
+                        },
+                    );
+                    return true;
+                }
                 let Some(p) = self.panes.get_mut(&pane) else {
                     self.send_to_client(
                         client_id,
@@ -2413,11 +2429,11 @@ impl ServerState {
                     );
                     return true;
                 };
-                let waiting = p
+                let Some(st) = p
                     .status_store
                     .effective_status()
-                    .is_some_and(|st| st.state == WireAgentState::Waiting);
-                if !waiting {
+                    .filter(|st| st.state == WireAgentState::Waiting)
+                else {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::SendRefused {
@@ -2426,10 +2442,30 @@ impl ServerState {
                         },
                     );
                     return true;
+                };
+                if expected_state_since_ms.is_some_and(|ms| st.state_since_ms != ms)
+                    || expected_kind.is_some_and(|kind| st.kind != Some(kind))
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::SendRefused {
+                            pane,
+                            reason: "agent_prompt_changed".to_string(),
+                        },
+                    );
+                    return true;
                 }
                 let bytes = p.terminal.encode_key(&wire_to_key_input(&event));
                 if !bytes.is_empty() {
-                    p.pty.queue_write(&bytes);
+                    if !p.pty.queue_write(&bytes) {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!("pane {} input buffer is full", pane.0),
+                            },
+                        );
+                        return true;
+                    }
                     p.immediate_flush_requested = true;
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
@@ -2439,6 +2475,7 @@ impl ServerState {
                 text,
                 refuse_if_waiting,
                 bracketed,
+                require_bracketed,
             } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     if refuse_if_waiting
@@ -2455,12 +2492,31 @@ impl ServerState {
                         );
                         return true;
                     }
-                    if bracketed {
+                    if require_bracketed && !p.terminal.bracketed_paste_enabled() {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::SendRefused {
+                                pane,
+                                reason: "bracketed_paste_disabled".to_string(),
+                            },
+                        );
+                        return true;
+                    }
+                    let queued = if bracketed || require_bracketed {
                         // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
                         let encoded = p.terminal.encode_paste(&text);
-                        p.pty.queue_write(&encoded);
+                        p.pty.queue_write(&encoded)
                     } else {
-                        p.pty.queue_write(text.as_bytes());
+                        p.pty.queue_write(text.as_bytes())
+                    };
+                    if !queued {
+                        self.send_to_client(
+                            client_id,
+                            &ServerMsg::Error {
+                                message: format!("pane {} input buffer is full", pane.0),
+                            },
+                        );
+                        return true;
                     }
                     p.immediate_flush_requested = true;
                     self.send_to_client(client_id, &ServerMsg::Ok);
@@ -5252,7 +5308,25 @@ mod tests {
         wait_capture_contains(&sock, without, "ready");
 
         let mut ctl = connect_ready(&sock);
-        for pane in [with_2004, without] {
+        // `require_bracketed: true` refuses panes without DEC 2004 instead of executing raw lines.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: without,
+                text: "echo nope\n".to_string(),
+                refuse_if_waiting: true,
+                bracketed: true,
+                require_bracketed: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::SendRefused { pane, reason })
+                if pane == without && reason == "bracketed_paste_disabled"
+        ));
+
+        for (pane, require_bracketed) in [(with_2004, true), (without, false)] {
             write_frame_blocking(
                 &mut ctl,
                 &ClientMsg::SendText {
@@ -5260,6 +5334,7 @@ mod tests {
                     text: "hi\n".to_string(),
                     refuse_if_waiting: true,
                     bracketed: true,
+                    require_bracketed,
                 },
             )
             .unwrap();
@@ -5278,6 +5353,7 @@ mod tests {
                 text: "\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -5325,6 +5401,7 @@ mod tests {
                 text: "printf '\\033[?1004h'; cat -v\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -5429,6 +5506,7 @@ mod tests {
                 text: "echo ENV:$ISKRA_SESSION:$ISKRA_TAB:$ISKRA_PANE\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -5671,6 +5749,7 @@ mod tests {
                 text: "cd /tmp && printf 'CD_%s\\n' DONE\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -5702,6 +5781,7 @@ mod tests {
                 text: "pwd\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -5774,6 +5854,7 @@ mod tests {
                 text: "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; cat -v\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -5950,6 +6031,7 @@ mod tests {
                 .to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -6097,6 +6179,7 @@ mod tests {
                         .to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -6234,6 +6317,7 @@ mod tests {
                 text: "i=1; while [ $i -le 20 ]; do printf 'ITEM_%02d %s_tok\\n' \"$i\" needle; i=$((i+1)); done; printf 'DONE_%s\\n' MARKER\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -6545,7 +6629,7 @@ mod tests {
             Some(ServerMsg::Ok)
         );
 
-        match rpc(ClientMsg::QueryAttention) {
+        let waiting_since_ms = match rpc(ClientMsg::QueryAttention) {
             Some(ServerMsg::AttentionQueue(items)) => {
                 let order: Vec<(PaneId, &str)> = items
                     .iter()
@@ -6553,9 +6637,10 @@ mod tests {
                     .collect();
                 assert_eq!(order, vec![(waiting_pane, "beta"), (done_pane, "alpha")]);
                 assert!(items.iter().all(|it| it.status.state_since_ms > 0));
+                items[0].status.state_since_ms
             }
             other => panic!("expected AttentionQueue, got {other:?}"),
-        }
+        };
 
         let key = |ch: &str| WireKeyEvent {
             action: WireKeyAction::Press,
@@ -6567,13 +6652,48 @@ mod tests {
             unshifted_codepoint: ch.chars().next().map_or(0, |c| c as u32),
         };
         assert!(matches!(
-            rpc(ClientMsg::ReplyToWaiting { pane: done_pane, event: key("1") }),
+            rpc(ClientMsg::ReplyToWaiting {
+                pane: done_pane,
+                event: key("1"),
+                expected_state_since_ms: None,
+                expected_kind: None,
+            }),
             Some(ServerMsg::SendRefused { reason, .. }) if reason == "agent_not_waiting"
+        ));
+        // Stale `state_since_ms` or mismatched `kind` is refused to prevent TOCTOU approval.
+        assert!(matches!(
+            rpc(ClientMsg::ReplyToWaiting {
+                pane: waiting_pane,
+                event: key("1"),
+                expected_state_since_ms: Some(waiting_since_ms.saturating_sub(1)),
+                expected_kind: None,
+            }),
+            Some(ServerMsg::SendRefused { reason, .. }) if reason == "agent_prompt_changed"
+        ));
+        assert!(matches!(
+            rpc(ClientMsg::ReplyToWaiting {
+                pane: waiting_pane,
+                event: key("1"),
+                expected_state_since_ms: Some(waiting_since_ms),
+                expected_kind: Some(WireBlockedKind::Permission),
+            }),
+            Some(ServerMsg::SendRefused { reason, .. }) if reason == "agent_prompt_changed"
+        ));
+        assert!(matches!(
+            rpc(ClientMsg::ReplyToWaiting {
+                pane: waiting_pane,
+                event: key(&"x".repeat(65)),
+                expected_state_since_ms: Some(waiting_since_ms),
+                expected_kind: None,
+            }),
+            Some(ServerMsg::Error { .. })
         ));
         assert_eq!(
             rpc(ClientMsg::ReplyToWaiting {
                 pane: waiting_pane,
-                event: key("1")
+                event: key("1"),
+                expected_state_since_ms: Some(waiting_since_ms),
+                expected_kind: None,
             }),
             Some(ServerMsg::Ok)
         );
@@ -6661,6 +6781,7 @@ mod tests {
                 text: "blocked\n".to_string(),
                 refuse_if_waiting: true,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -6681,6 +6802,7 @@ mod tests {
                 ),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -6824,6 +6946,7 @@ mod tests {
                 ),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -6903,6 +7026,7 @@ mod tests {
                 ),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -7159,6 +7283,7 @@ mod tests {
                 text: "printf '\\033]0;hello-ev\\007\\007'\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -7457,6 +7582,7 @@ mod tests {
                 text: script,
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             }),
             Some(ServerMsg::Ok)
         );
@@ -7633,6 +7759,7 @@ mod tests {
                 .to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();
@@ -7739,6 +7866,7 @@ mod tests {
                 text: "printf '\\033]111\\007'\n".to_string(),
                 refuse_if_waiting: false,
                 bracketed: false,
+                require_bracketed: false,
             },
         )
         .unwrap();

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use iskra_proto::debug::IpcDebug;
-use iskra_proto::framing::{FrameReader, FrameWriter};
+use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::{
     ClientMsg, ServerMsg, WIRE_FLAG_BOLD, WIRE_FLAG_FAINT, WIRE_FLAG_HAS_EXPLICIT_BG,
     WIRE_FLAG_HAS_HYPERLINK, WIRE_FLAG_INVISIBLE, WIRE_FLAG_ITALIC, WIRE_FLAG_STRIKETHROUGH,
@@ -74,28 +74,36 @@ impl ServerClient {
     }
 
     pub fn read_messages(&mut self, out: &mut Vec<ServerMsg>) -> io::Result<bool> {
-        let eof = self.reader.read_available(&mut self.stream)?;
         loop {
-            match self.reader.next_message_sized::<ServerMsg>() {
-                Ok(Some((msg, len))) => {
-                    if self.debug_ipc.logs(msg.is_high_frequency()) {
-                        log_received(&msg, len);
+            let status = self.reader.read_step(&mut self.stream)?;
+            loop {
+                match self.reader.next_message_sized::<ServerMsg>() {
+                    Ok(Some((msg, len))) => {
+                        if self.debug_ipc.logs(msg.is_high_frequency()) {
+                            log_received(&msg, len);
+                        }
+                        out.push(msg);
                     }
-                    out.push(msg);
+                    Ok(None) => break,
+                    Err(e) => {
+                        if self.debug_ipc.enabled() {
+                            eprintln!("[iskra:ipc] gui undecodable frame from server: {e}");
+                        }
+                        return Err(e);
+                    }
                 }
-                Ok(None) => break,
-                Err(e) => {
+            }
+            match status {
+                ReadStatus::WouldBlock => return Ok(false),
+                ReadStatus::BufferFull => continue,
+                ReadStatus::Eof => {
                     if self.debug_ipc.enabled() {
-                        eprintln!("[iskra:ipc] gui undecodable frame from server: {e}");
+                        eprintln!("[iskra:ipc] gui disconnected reason=\"closed by server\"");
                     }
-                    return Err(e);
+                    return Ok(true);
                 }
             }
         }
-        if eof && self.debug_ipc.enabled() {
-            eprintln!("[iskra:ipc] gui disconnected reason=\"closed by server\"");
-        }
-        Ok(eof)
     }
 }
 

@@ -205,18 +205,21 @@ impl Pty {
         }
     }
 
-    pub fn queue_write(&mut self, data: &[u8]) {
+    /// Queue bytes to write to the PTY master. Returns `false` if the pending write buffer would
+    /// exceed [`MAX_PENDING_WRITE_BYTES`] even after attempting a non-blocking flush.
+    pub fn queue_write(&mut self, data: &[u8]) -> bool {
         if data.is_empty() {
-            return;
+            return true;
         }
         if self.pending_write.len().saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
             let _ = self.flush_writes();
             if self.pending_write.len().saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
-                return;
+                return false;
             }
         }
         self.pending_write.extend_from_slice(data);
         let _ = self.flush_writes();
+        true
     }
 
     pub fn has_pending_writes(&self) -> bool {

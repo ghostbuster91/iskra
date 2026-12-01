@@ -662,6 +662,8 @@ impl App {
                         let _ = self.client.send(&ClientMsg::ReplyToWaiting {
                             pane: notice.pane,
                             event: char_key_event(ch),
+                            expected_state_since_ms: Some(notice.since_ms),
+                            expected_kind: Some(WireBlockedKind::Permission),
                         });
                     }
                 } else {
@@ -1197,11 +1199,24 @@ impl App {
                         "agent is no longer waiting",
                         Duration::from_millis(1600),
                     );
+                } else if reason == "agent_prompt_changed" {
+                    self.sidebar.replying = None;
+                    self.show_toast(
+                        "Reply not sent",
+                        "agent prompt changed",
+                        Duration::from_millis(1800),
+                    );
                 } else if reason == "agent_waiting" {
                     self.show_toast(
                         "Not sent to agent",
                         "it is waiting for your answer",
                         Duration::from_millis(2000),
+                    );
+                } else if reason == "bracketed_paste_disabled" {
+                    self.show_toast(
+                        "Not sent to agent",
+                        "target pane does not support bracketed paste",
+                        Duration::from_millis(2400),
                     );
                 }
             }
@@ -1654,6 +1669,7 @@ impl App {
             text: payload,
             refuse_if_waiting: true,
             bracketed: true,
+            require_bracketed: true,
         });
         self.show_toast(
             "Sent to agent",
@@ -1860,10 +1876,15 @@ impl App {
         self.sidebar.sync_reply_target(&self.session_name);
         self.refresh_reply_preview(false);
         match cmd {
-            SidebarCommand::ReplyKey(pane) => {
+            SidebarCommand::ReplyKey {
+                pane,
+                state_since_ms,
+            } => {
                 let _ = self.client.send(&ClientMsg::ReplyToWaiting {
                     pane,
                     event: to_wire_key_event(event, &self.modifiers, action),
+                    expected_state_since_ms: Some(state_since_ms),
+                    expected_kind: None,
                 });
                 // Show the agent's reaction without waiting for the next periodic capture.
                 self.preview_captured = None;

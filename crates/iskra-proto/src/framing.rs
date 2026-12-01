@@ -57,6 +57,19 @@ pub fn write_frame_blocking<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> 
     writer.flush()
 }
 
+/// Outcome of a bounded non-blocking read step on [`FrameReader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    /// Socket hit `WouldBlock`; no more bytes are immediately ready.
+    WouldBlock,
+    /// Internal read buffer reached `MAX_FRAME_LEN + 4`; drain complete messages via
+    /// [`FrameReader::next_message`] / [`FrameReader::next_message_sized`] and call
+    /// [`FrameReader::read_step`] again (required under edge-triggered epoll).
+    BufferFull,
+    /// Peer closed the connection (EOF).
+    Eof,
+}
+
 /// Incremental non-blocking frame reader backed by a reusable byte buffer.
 #[derive(Default)]
 pub struct FrameReader {
@@ -72,27 +85,26 @@ impl FrameReader {
         }
     }
 
-    /// Read all currently available bytes from a non-blocking stream.
-    /// Returns `Ok(true)` if the peer closed the connection (EOF).
-    /// Fails early if a frame header declares more than `MAX_FRAME_LEN` bytes or the unread
-    /// buffer would grow past `MAX_FRAME_LEN + 4`.
-    pub fn read_available<R: Read>(&mut self, reader: &mut R) -> io::Result<bool> {
+    /// Read available bytes from a non-blocking stream without letting unread bytes exceed
+    /// `MAX_FRAME_LEN + 4`. Fails immediately if the next frame header declares more than
+    /// `MAX_FRAME_LEN` bytes, while allowing valid pipelined bursts larger than `MAX_FRAME_LEN`
+    /// by returning [`ReadStatus::BufferFull`] once the buffer cap is reached.
+    pub fn read_step<R: Read>(&mut self, reader: &mut R) -> io::Result<ReadStatus> {
         let mut tmp = [0u8; 16 * 1024];
         loop {
-            match reader.read(&mut tmp) {
-                Ok(0) => return Ok(true),
+            if self.offset > 0 && (self.buf.len() - self.offset) + tmp.len() > MAX_FRAME_LEN + 4 {
+                self.buf.drain(..self.offset);
+                self.offset = 0;
+            }
+            let unread = self.buf.len() - self.offset;
+            let room = (MAX_FRAME_LEN + 4).saturating_sub(unread);
+            if room == 0 {
+                return Ok(ReadStatus::BufferFull);
+            }
+            let to_read = tmp.len().min(room);
+            match reader.read(&mut tmp[..to_read]) {
+                Ok(0) => return Ok(ReadStatus::Eof),
                 Ok(n) => {
-                    if self.offset > 0 && (self.buf.len() - self.offset) + n > MAX_FRAME_LEN + 4 {
-                        self.buf.drain(..self.offset);
-                        self.offset = 0;
-                    }
-                    let unread = self.buf.len() - self.offset;
-                    if unread + n > MAX_FRAME_LEN + 4 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "incoming read buffer exceeds MAX_FRAME_LEN",
-                        ));
-                    }
                     self.buf.extend_from_slice(&tmp[..n]);
                     if self.buf.len() - self.offset >= 4 {
                         let len = u32::from_le_bytes([
@@ -109,11 +121,19 @@ impl FrameReader {
                         }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(ReadStatus::WouldBlock);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Convenience wrapper over [`Self::read_step`] for callers reading small slices/buffers.
+    /// Returns `Ok(true)` on EOF.
+    pub fn read_available<R: Read>(&mut self, reader: &mut R) -> io::Result<bool> {
+        Ok(self.read_step(reader)? == ReadStatus::Eof)
     }
 
     /// Pop the next complete decoded message, if enough bytes have arrived.

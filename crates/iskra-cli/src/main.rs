@@ -312,6 +312,9 @@ fn resolve_pane_command(raw_cmd: Option<&str>, launch: &AgentLaunch) -> Option<V
                     prompt: Some(p), ..
                 } = launch
             {
+                if p.starts_with('-') && !argv.iter().any(|a| a == "--") {
+                    argv.push("--".to_string());
+                }
                 argv.push(p.to_string());
             }
             Some(argv)
@@ -2312,34 +2315,40 @@ fn main() {
             if append_enter && !bracketed && !payload.ends_with('\r') && !payload.ends_with('\n') {
                 payload.push('\r');
             }
-            let send_once = |text: String, bracketed: bool| match rpc(
+            let send_once = |text: String, bracketed: bool, require_bracketed: bool| match rpc(
                 &socket,
                 ClientMsg::SendText {
                     pane,
                     text,
                     refuse_if_waiting: !force,
                     bracketed,
+                    require_bracketed,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}
                 Ok(ServerMsg::SendRefused { reason, .. }) => {
-                    fail_code(
-                        3,
+                    let detail = if reason == "bracketed_paste_disabled" {
+                        format!(
+                            "{reason}: pane {} does not have bracketed paste (DEC 2004) enabled (pass --force to override)",
+                            pane.0
+                        )
+                    } else {
                         format!(
                             "{reason}: pane {} is waiting for input (pass --force to override)",
                             pane.0
-                        ),
-                    );
+                        )
+                    };
+                    fail_code(3, detail);
                 }
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
                 Err(e) => fail(e),
             };
-            send_once(payload, bracketed);
+            send_once(payload, bracketed, bracketed && !force);
             // Submit a bracketed paste with a separate unbracketed Return so bracketed-paste-aware
             // TUIs treat it as Enter rather than pasting a literal CR.
             if bracketed && append_enter {
-                send_once("\r".to_string(), false);
+                send_once("\r".to_string(), false, false);
             }
             if wait_after {
                 match rpc_with_timeout(
@@ -2390,6 +2399,7 @@ fn main() {
                     text,
                     refuse_if_waiting: false,
                     bracketed: false,
+                    require_bracketed: false,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}
@@ -2761,6 +2771,14 @@ mod tests {
         assert_eq!(
             resolve_pane_command(Some("echo <agent>"), &fork).unwrap(),
             vec!["echo", "claude"]
+        );
+        let dash_prompt = AgentLaunch::Fresh {
+            agent: "claude",
+            prompt: Some("--dangerously-skip-permissions"),
+        };
+        assert_eq!(
+            resolve_pane_command(Some("<agent>"), &dash_prompt).unwrap(),
+            vec!["claude", "--", "--dangerously-skip-permissions"]
         );
     }
 
