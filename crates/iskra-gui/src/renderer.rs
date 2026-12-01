@@ -27,6 +27,7 @@ use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph, format_elapsed};
 use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
+use crate::titlebar::{Decorations, TitlebarButton};
 
 const KIND_SOLID: u32 = 0;
 const KIND_GLYPH_MASK: u32 = 1;
@@ -142,6 +143,18 @@ pub struct SceneChrome<'a> {
     pub toast: Option<(&'a str, &'a str)>,
     /// Wall-clock now (Unix ms) for "time in state" labels.
     pub now_ms: u64,
+    /// Client-side title bar; the whole scene is shifted below it.
+    pub titlebar: Option<TitlebarScene<'a>>,
+}
+
+/// Client-side title bar state (see `crate::titlebar`).
+pub struct TitlebarScene<'a> {
+    pub decorations: Decorations,
+    pub title: &'a str,
+    pub focused: bool,
+    pub maximized: bool,
+    pub hovered: Option<TitlebarButton>,
+    pub pressed: Option<TitlebarButton>,
 }
 
 #[repr(C)]
@@ -149,6 +162,20 @@ pub struct SceneChrome<'a> {
 struct Uniforms {
     viewport: [f32; 2],
     atlas_size: [f32; 2],
+    /// Added to every instance position: scene space starts below the title bar.
+    origin: [f32; 2],
+    _pad: [f32; 2],
+}
+
+impl Uniforms {
+    fn new(width: u32, height: u32, origin_y: f32) -> Self {
+        Self {
+            viewport: [width as f32, height as f32],
+            atlas_size: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
+            origin: [0.0, origin_y],
+            _pad: [0.0; 2],
+        }
+    }
 }
 
 #[repr(C)]
@@ -249,6 +276,17 @@ struct PaneImages<'a> {
     marks: &'a mut Vec<(u32, ImageKey)>,
 }
 
+struct TitlebarTitleCache {
+    title: String,
+    bold: bool,
+    width_bits: u32,
+    titlebar_h_bits: u32,
+    avail_x0_bits: u32,
+    avail_x1_bits: u32,
+    atlas_gen: u64,
+    glyphs: Vec<PositionedGlyph>,
+}
+
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -256,6 +294,9 @@ pub struct GpuRenderer {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
+    /// Title bar height the uniforms currently shift the scene by.
+    scene_origin_y: f32,
+    titlebar_title_cache: Option<TitlebarTitleCache>,
     atlas_tex: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -347,10 +388,7 @@ impl GpuRenderer {
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iskra-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms {
-                viewport: [config.width as f32, config.height as f32],
-                atlas_size: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
-            }),
+            contents: bytemuck::bytes_of(&Uniforms::new(config.width, config.height, 0.0)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -513,6 +551,8 @@ impl GpuRenderer {
             config,
             pipeline,
             uniform_buf,
+            scene_origin_y: 0.0,
+            titlebar_title_cache: None,
             atlas_tex,
             bind_group,
             bind_group_layout,
@@ -696,13 +736,18 @@ impl GpuRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.write_uniforms();
+    }
+
+    fn write_uniforms(&self) {
         self.queue.write_buffer(
             &self.uniform_buf,
             0,
-            bytemuck::bytes_of(&Uniforms {
-                viewport: [width as f32, height as f32],
-                atlas_size: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
-            }),
+            bytemuck::bytes_of(&Uniforms::new(
+                self.config.width,
+                self.config.height,
+                self.scene_origin_y,
+            )),
         );
     }
 
@@ -1224,6 +1269,181 @@ impl GpuRenderer {
         }
     }
 
+    /// Paint the client-side title bar into the strip above the scene (y in `[-h, 0)`).
+    fn emit_titlebar(
+        &mut self,
+        tb: &TitlebarScene<'_>,
+        text: &mut TextEngine,
+        colors: &ChromeColors,
+    ) {
+        let d = &tb.decorations;
+        let h = d.titlebar_h;
+        let y0 = -h;
+        let s = d.scale.max(1.0);
+        let m = text.metrics();
+        let fg = if tb.focused {
+            colors.tab_active_fg
+        } else {
+            colors.tab_inactive_fg
+        };
+
+        self.instances
+            .push(Instance::solid(0.0, y0, d.width, h, colors.tab_bar_bg));
+        self.instances.push(Instance::solid(
+            0.0,
+            -s.round(),
+            d.width,
+            s.round(),
+            colors.tab_bar_border,
+        ));
+
+        // Buttons: hover/press plate plus an icon drawn from axis-aligned quads.
+        let t = s.round();
+        let r = (5.0 * s).round();
+        for b in d.buttons() {
+            let pressed = tb.pressed == Some(b.button);
+            let hovered = tb.hovered == Some(b.button);
+            let mut icon_fg = fg;
+            if pressed || hovered {
+                let plate = match (b.button, pressed) {
+                    (TitlebarButton::Close, _) => {
+                        icon_fg = colors.tab_active_fg;
+                        colors.status_error
+                    }
+                    (_, true) => colors.tab_active_bg,
+                    (_, false) => colors.tab_inactive_bg,
+                };
+                let inset_y = (5.0 * s).round();
+                let inset_x = (3.0 * s).round();
+                self.instances.push(Instance::solid(
+                    b.x0 + inset_x,
+                    y0 + inset_y,
+                    (b.x1 - b.x0 - inset_x * 2.0).max(0.0),
+                    (h - inset_y * 2.0).max(0.0),
+                    plate,
+                ));
+            }
+            let cx = ((b.x0 + b.x1) * 0.5).floor();
+            let cy = (y0 + h * 0.5).floor();
+            match b.button {
+                TitlebarButton::Minimize => {
+                    self.instances
+                        .push(Instance::solid(cx - r, cy + r - t, r * 2.0, t, icon_fg));
+                }
+                TitlebarButton::Maximize if tb.maximized => {
+                    // Restore: a back square peeking out above/right of a front square.
+                    let off = (2.0 * s).round();
+                    let side = r * 2.0 - off;
+                    let (bx, by) = (cx - r + off, cy - r);
+                    self.instances
+                        .push(Instance::solid(bx, by, side, t, icon_fg));
+                    self.instances
+                        .push(Instance::solid(bx + side - t, by, t, side, icon_fg));
+                    self.push_outline(cx - r, cy - r + off, side, side, t, icon_fg);
+                }
+                TitlebarButton::Maximize => {
+                    self.push_outline(cx - r, cy - r, r * 2.0, r * 2.0, t, icon_fg);
+                }
+                TitlebarButton::Close => {
+                    // Two diagonals as 1px-stepped squares (no line primitive in the shader),
+                    // bounded strictly within `[cx - r, cx + r] × [cy - r, cy + r]`.
+                    let dot = t + 1.0;
+                    let n = (r * 2.0 - dot).max(0.0) as i32 + 1;
+                    for i in 0..n {
+                        let fi = i as f32;
+                        self.instances.push(Instance::solid(
+                            cx - r + fi,
+                            cy - r + fi,
+                            dot,
+                            dot,
+                            icon_fg,
+                        ));
+                        self.instances.push(Instance::solid(
+                            cx + r - fi - dot,
+                            cy - r + fi,
+                            dot,
+                            dot,
+                            icon_fg,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Title: centred on the window, clamped to the space left of the buttons.
+        let margin = (12.0 * s).round();
+        let avail_x0 = margin;
+        let avail_x1 = (d.buttons_x0() - margin).max(avail_x0);
+        let avail_w = avail_x1 - avail_x0;
+        if avail_w < m.width || tb.title.is_empty() {
+            return;
+        }
+        let atlas_gen = text.atlas_generation();
+        let cache_hit = self.titlebar_title_cache.as_ref().is_some_and(|c| {
+            c.atlas_gen == atlas_gen
+                && c.bold == tb.focused
+                && c.width_bits == d.width.to_bits()
+                && c.titlebar_h_bits == h.to_bits()
+                && c.avail_x0_bits == avail_x0.to_bits()
+                && c.avail_x1_bits == avail_x1.to_bits()
+                && c.title == tb.title
+        });
+        if !cache_hit {
+            let max_chars = (avail_w / m.width).floor() as usize;
+            let mut label = Self::truncate_chars(tb.title, max_chars);
+            let mut label_w = text.measure_label(&label, tb.focused);
+            if label_w > avail_w {
+                let mut lo = 1usize;
+                let mut hi = label.chars().count();
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let cand = Self::truncate_chars(tb.title, mid);
+                    if text.measure_label(&cand, tb.focused) <= avail_w {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                label = Self::truncate_chars(tb.title, lo);
+                label_w = text.measure_label(&label, tb.focused);
+            }
+            let x = ((d.width - label_w) * 0.5)
+                .clamp(avail_x0, (avail_x1 - label_w).max(avail_x0))
+                .round();
+            let y = (y0 + (h - m.height) * 0.5).floor();
+            let mut glyphs = Vec::new();
+            text.shape_label(&label, (x, y), tb.focused, fg, &mut glyphs);
+            glyphs
+                .retain(|g| g.x >= avail_x0 - 1.0 && g.x + g.entry.width as f32 <= avail_x1 + 1.0);
+            self.titlebar_title_cache = Some(TitlebarTitleCache {
+                title: tb.title.to_owned(),
+                bold: tb.focused,
+                width_bits: d.width.to_bits(),
+                titlebar_h_bits: h.to_bits(),
+                avail_x0_bits: avail_x0.to_bits(),
+                avail_x1_bits: avail_x1.to_bits(),
+                atlas_gen: text.atlas_generation(),
+                glyphs,
+            });
+        }
+        if let Some(cached) = self.titlebar_title_cache.as_ref() {
+            for g in &cached.glyphs {
+                let mut inst = Instance::glyph(g);
+                inst.color = fg;
+                self.instances.push(inst);
+            }
+        }
+    }
+
+    fn push_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
+        self.instances.push(Instance::solid(x, y, w, t, color));
+        self.instances
+            .push(Instance::solid(x, y + h - t, w, t, color));
+        self.instances.push(Instance::solid(x, y, t, h, color));
+        self.instances
+            .push(Instance::solid(x + w - t, y, t, h, color));
+    }
+
     fn truncate_chars(s: &str, max_chars: usize) -> String {
         if max_chars == 0 {
             return String::new();
@@ -1266,8 +1486,17 @@ impl GpuRenderer {
         let mut hitboxes = SceneHitboxes::default();
 
         let m = text.metrics();
+        let titlebar_h = chrome
+            .titlebar
+            .as_ref()
+            .map_or(0.0, |t| t.decorations.titlebar_h);
+        if titlebar_h != self.scene_origin_y {
+            self.scene_origin_y = titlebar_h;
+            self.write_uniforms();
+        }
         let vw = self.config.width as f32;
-        let vh = self.config.height as f32;
+        // Scene space: everything below the title bar, which is drawn at negative y.
+        let vh = (self.config.height as f32 - titlebar_h).max(1.0);
         let bar_h = tab_bar_height(m.height);
         let bar_y = (vh - bar_h).max(0.0);
         let sidebar_w = chrome.sidebar.width_px(m.width, vw);
@@ -2886,6 +3115,14 @@ impl GpuRenderer {
                     self.instances.push(Instance::glyph(g));
                 }
             }
+        }
+
+        if let Some(tb) = chrome
+            .titlebar
+            .as_ref()
+            .filter(|t| t.decorations.titlebar_h > 0.0)
+        {
+            self.emit_titlebar(tb, text, colors);
         }
 
         // Upload only the newly rasterized horizontal band of the glyph atlas.

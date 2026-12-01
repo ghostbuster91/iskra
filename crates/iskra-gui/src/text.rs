@@ -173,6 +173,10 @@ impl TextEngine {
         &self.family_name
     }
 
+    pub fn atlas_generation(&self) -> u64 {
+        self.atlas_generation
+    }
+
     pub fn take_stats(&mut self) -> ShapeStats {
         std::mem::take(&mut self.stats)
     }

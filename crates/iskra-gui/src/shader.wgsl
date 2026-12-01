@@ -9,6 +9,9 @@
 struct Uniforms {
     viewport: vec2<f32>,
     atlas_size: vec2<f32>,
+    // Scene-space origin on the surface (shifted down below the client-side title bar).
+    origin: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0)
@@ -47,7 +50,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
         vec2<f32>(0.0, 1.0),
     );
     let c = corners[vid];
-    let px = inst.rect.xy + c * inst.rect.zw;
+    let px = inst.rect.xy + c * inst.rect.zw + u.origin;
     let ndc = vec2<f32>(
         (px.x / u.viewport.x) * 2.0 - 1.0,
         1.0 - (px.y / u.viewport.y) * 2.0,

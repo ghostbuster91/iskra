@@ -27,13 +27,17 @@ use iskra_gui::palette::{
 };
 use iskra_gui::pane_pick::{PanePick, PickUnavailable};
 use iskra_gui::renderer::{
-    GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, tab_bar_height,
+    GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, tab_bar_height,
 };
 use iskra_gui::selection::{Selection, SelectionMode};
 use iskra_gui::sidebar::{
     SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget, preview_lines,
 };
 use iskra_gui::text::TextEngine;
+use iskra_gui::titlebar::{
+    DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
+    ResizeEdge, TitlebarButton,
+};
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg,
@@ -136,18 +140,21 @@ use smithay_client_toolkit::reexports::client::protocol::{
     wl_data_device, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
 };
 use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
+use smithay_client_toolkit::reexports::csd_frame::{WindowManagerCapabilities, WindowState};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keysym, Modifiers, RepeatInfo,
 };
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler,
+    ThemeSpec, ThemedPointer,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
-    Window, WindowConfigure, WindowDecorations, WindowHandler,
+    DecorationMode, Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
@@ -225,8 +232,22 @@ struct App {
     qh: QueueHandle<App>,
     last_serial: u32,
     window: Window,
+    compositor: CompositorState,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointer: Option<ThemedPointer>,
+    /// Seat owning `pointer`, for `xdg_toplevel` move/resize/menu requests.
+    pointer_seat: Option<wl_seat::WlSeat>,
+    /// Cursor last set on the pointer (reset on enter, when the compositor forgets it).
+    cursor_icon: Option<CursorIcon>,
+    /// Who draws decorations, from the last configure (`Client` until told otherwise).
+    decoration_mode: DecorationMode,
+    window_state: WindowState,
+    wm_capabilities: WindowManagerCapabilities,
+    /// Current toplevel title, mirrored into the client-side title bar.
+    window_title: String,
+    titlebar_hover: Option<TitlebarButton>,
+    titlebar_pressed: Option<TitlebarButton>,
+    last_titlebar_click: Option<(Instant, f32, f32)>,
     loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, App>,
 
     config_path: PathBuf,
@@ -407,6 +428,19 @@ impl App {
                 let sidebar_width_changed =
                     new_cfg.sidebar.width_cols != self.config.sidebar.width_cols;
                 let theme_changed = new_cfg.theme != self.config.theme;
+                let titlebar_changed = new_cfg.window.titlebar != self.config.window.titlebar;
+                if titlebar_changed {
+                    self.window
+                        .request_decoration_mode(Some(if new_cfg.window.titlebar {
+                            DecorationMode::Server
+                        } else {
+                            DecorationMode::Client
+                        }));
+                    if !new_cfg.window.titlebar {
+                        self.titlebar_hover = None;
+                        self.titlebar_pressed = None;
+                    }
+                }
 
                 self.config = new_cfg;
                 self.theme_cache.clear();
@@ -438,7 +472,11 @@ impl App {
                     self.config.font.line_height,
                     self.scale_factor as f32,
                 );
-                if font_changed || pad_changed || (self.sidebar.open && sidebar_width_changed) {
+                if font_changed
+                    || pad_changed
+                    || titlebar_changed
+                    || (self.sidebar.open && sidebar_width_changed)
+                {
                     self.selection = None;
                     self.selecting = false;
                     self.send_resize();
@@ -485,6 +523,226 @@ impl App {
 
     fn content_origin_x(&self) -> f32 {
         self.sidebar_width_px() + self.padding_px()
+    }
+
+    /// Closing the window detaches; the session keeps running in the server.
+    fn close_window(&mut self) {
+        self.detach_requested = true;
+        let _ = self.client.send(&ClientMsg::Detach);
+        self.exit = true;
+    }
+
+    fn set_window_title(&mut self, title: String) {
+        self.window.set_title(title.clone());
+        if title != self.window_title {
+            self.window_title = title;
+            self.request_redraw();
+        }
+    }
+
+    /// Client-side decoration geometry for the current surface. Empty when the compositor
+    /// draws decorations; the title bar is also dropped when hidden or fullscreen.
+    fn decorations(&self) -> Decorations {
+        let (pw, ph) = self.physical_size();
+        let scale = self.scale_factor.max(1) as f32;
+        if self.decoration_mode != DecorationMode::Client
+            || self.window_state.contains(WindowState::FULLSCREEN)
+        {
+            return Decorations::none(pw as f32, ph as f32, scale);
+        }
+        let titlebar_h = if self.config.window.titlebar {
+            Decorations::titlebar_height(scale, self.text.metrics().height)
+        } else {
+            0.0
+        };
+        let resizable = if self.window_state.contains(WindowState::MAXIMIZED) {
+            ResizableEdges::NONE
+        } else {
+            ResizableEdges {
+                top: !self.window_state.contains(WindowState::TILED_TOP),
+                bottom: !self.window_state.contains(WindowState::TILED_BOTTOM),
+                left: !self.window_state.contains(WindowState::TILED_LEFT),
+                right: !self.window_state.contains(WindowState::TILED_RIGHT),
+            }
+        };
+        Decorations {
+            width: pw as f32,
+            height: ph as f32,
+            scale,
+            titlebar_h,
+            resizable,
+            minimize: self
+                .wm_capabilities
+                .contains(WindowManagerCapabilities::MINIMIZE),
+            maximize: self
+                .wm_capabilities
+                .contains(WindowManagerCapabilities::MAXIMIZE),
+        }
+    }
+
+    fn toggle_maximized(&self) {
+        if self.window_state.contains(WindowState::MAXIMIZED) {
+            self.window.unset_maximized();
+        } else {
+            self.window.set_maximized();
+        }
+    }
+
+    fn set_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == Some(icon) {
+            return;
+        }
+        if let Some(ptr) = self.pointer.as_ref()
+            && ptr.set_cursor(&self.conn, icon).is_ok()
+        {
+            self.cursor_icon = Some(icon);
+        }
+    }
+
+    /// Title bar / resize-border half of pointer handling. `y` is in surface pixels;
+    /// returns `true` when the event was consumed and must not reach the scene.
+    fn handle_decoration_pointer(&mut self, ev: &PointerEvent, x: f32, y: f32) -> bool {
+        let deco = self.decorations();
+        let hit = deco.hit(x, y);
+        let dragging = self.selecting || self.mouse_captured_pane.is_some();
+        let hover = if matches!(ev.kind, PointerEventKind::Leave { .. }) || dragging {
+            None
+        } else {
+            match hit {
+                DecorationHit::Button(b)
+                    if self.titlebar_pressed.is_none() || self.titlebar_pressed == Some(b) =>
+                {
+                    Some(b)
+                }
+                _ => None,
+            }
+        };
+        if hover != self.titlebar_hover {
+            self.titlebar_hover = hover;
+            self.request_redraw();
+        }
+        match ev.kind {
+            PointerEventKind::Enter { .. } => {
+                self.cursor_icon = None;
+                self.update_cursor(hit, x, y - deco.titlebar_h);
+                false
+            }
+            PointerEventKind::Leave { .. } => {
+                self.cursor_icon = None;
+                if self.titlebar_pressed.take().is_some() {
+                    self.request_redraw();
+                }
+                false
+            }
+            PointerEventKind::Motion { .. } => {
+                if self.titlebar_pressed.is_some() {
+                    return true;
+                }
+                if !dragging {
+                    self.update_cursor(hit, x, y - deco.titlebar_h);
+                    if hit != DecorationHit::Content && self.hovered_link.take().is_some() {
+                        self.last_link_query = None;
+                        self.request_redraw();
+                    }
+                }
+                !dragging && hit != DecorationHit::Content
+            }
+            PointerEventKind::Press { button, serial, .. } => {
+                if hit == DecorationHit::Content {
+                    return false;
+                }
+                self.last_serial = serial;
+                let Some(seat) = self.pointer_seat.clone() else {
+                    return true;
+                };
+                match (hit, button) {
+                    (DecorationHit::Resize(edge), BTN_LEFT) => {
+                        self.window.resize(&seat, serial, xdg_resize_edge(edge));
+                    }
+                    (DecorationHit::Button(b), BTN_LEFT) => {
+                        self.titlebar_pressed = Some(b);
+                        self.request_redraw();
+                    }
+                    (DecorationHit::Titlebar, BTN_LEFT) => {
+                        let now = Instant::now();
+                        let max_dist = DOUBLE_CLICK_MAX_DIST_LOGICAL * deco.scale;
+                        let double = self.last_titlebar_click.is_some_and(|(t, lx, ly)| {
+                            now.duration_since(t) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                                && (x - lx).abs() <= max_dist
+                                && (y - ly).abs() <= max_dist
+                        });
+                        if double
+                            && self
+                                .wm_capabilities
+                                .contains(WindowManagerCapabilities::MAXIMIZE)
+                        {
+                            self.last_titlebar_click = None;
+                            self.toggle_maximized();
+                        } else {
+                            self.last_titlebar_click = Some((now, x, y));
+                            self.window.move_(&seat, serial);
+                        }
+                    }
+                    (DecorationHit::Titlebar | DecorationHit::Button(_), BTN_RIGHT)
+                        if self
+                            .wm_capabilities
+                            .contains(WindowManagerCapabilities::WINDOW_MENU) =>
+                    {
+                        let (lx, ly) = ev.position;
+                        self.window
+                            .show_window_menu(&seat, serial, (lx as i32, ly as i32));
+                    }
+                    _ => {}
+                }
+                true
+            }
+            PointerEventKind::Release { button, .. } => {
+                if button != BTN_LEFT {
+                    return false;
+                }
+                let Some(pressed) = self.titlebar_pressed.take() else {
+                    return false;
+                };
+                self.request_redraw();
+                if hit == DecorationHit::Button(pressed) {
+                    match pressed {
+                        TitlebarButton::Minimize => self.window.set_minimized(),
+                        TitlebarButton::Maximize => self.toggle_maximized(),
+                        TitlebarButton::Close => self.close_window(),
+                    }
+                }
+                true
+            }
+            PointerEventKind::Axis { .. } => hit != DecorationHit::Content,
+        }
+    }
+
+    fn update_cursor(&mut self, hit: DecorationHit, x: f32, scene_y: f32) {
+        let icon = match hit {
+            DecorationHit::Resize(edge) => match edge {
+                ResizeEdge::Top => CursorIcon::NResize,
+                ResizeEdge::Bottom => CursorIcon::SResize,
+                ResizeEdge::Left => CursorIcon::WResize,
+                ResizeEdge::Right => CursorIcon::EResize,
+                ResizeEdge::TopLeft => CursorIcon::NwResize,
+                ResizeEdge::TopRight => CursorIcon::NeResize,
+                ResizeEdge::BottomLeft => CursorIcon::SwResize,
+                ResizeEdge::BottomRight => CursorIcon::SeResize,
+            },
+            DecorationHit::Button(_) | DecorationHit::Titlebar => CursorIcon::Default,
+            DecorationHit::Content => {
+                if self.modal.is_none()
+                    && !self.show_overlay
+                    && self.pane_pick.is_none()
+                    && self.pane_hit_at_physical(x, scene_y).is_some()
+                {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Default
+                }
+            }
+        };
+        self.set_cursor(icon);
     }
 
     fn sync_overview_subscription(&mut self) {
@@ -860,7 +1118,7 @@ impl App {
         let (pw, ph) = self.physical_size();
         let pad = self.padding_px();
         let m = self.text.metrics();
-        let bar_h = tab_bar_height(m.height);
+        let bar_h = tab_bar_height(m.height) + self.decorations().titlebar_h;
         let sidebar_w = self.sidebar.width_px(m.width, pw as f32);
         let avail_w = (pw as f32 - sidebar_w - pad * 2.0).max(m.width);
         let avail_h = (ph as f32 - bar_h - pad * 2.0).max(m.height);
@@ -974,6 +1232,16 @@ impl App {
             hovered_link,
             toast: active_toast,
             now_ms: unix_now_ms(),
+            titlebar: Some(TitlebarScene {
+                decorations: self.decorations(),
+                title: &self.window_title,
+                focused: self.focused,
+                maximized: self.window_state.contains(WindowState::MAXIMIZED),
+                hovered: self.titlebar_hover,
+                pressed: self
+                    .titlebar_pressed
+                    .filter(|p| self.titlebar_hover == Some(*p)),
+            }),
         };
         if let Some(renderer) = self.renderer.as_mut() {
             if self.images.has_ops() {
@@ -1288,8 +1556,7 @@ impl App {
                 self.pending_focus_moves.clear();
                 self.images.clear();
                 self.pane_placements.clear();
-                self.window
-                    .set_title(format!("iskra [{}]", self.session_name));
+                self.set_window_title(format!("iskra [{}]", self.session_name));
                 self.sync_overview_subscription();
                 if self.configured {
                     self.send_resize();
@@ -1500,8 +1767,7 @@ impl App {
                         && *title != self.last_title
                     {
                         self.last_title = title.clone();
-                        self.window
-                            .set_title(format!("{title} — iskra [{}]", self.session_name));
+                        self.set_window_title(format!("{title} — iskra [{}]", self.session_name));
                     }
                 }
                 let dirty = wire_update_to_dirty_frame(upd);
@@ -3047,9 +3313,14 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
+        if surface != self.window.wl_surface() {
+            // Cursor surface scale changed; drop cached icon so SHM fallback re-renders at new DPI.
+            self.cursor_icon = None;
+            return;
+        }
         let new_factor = new_factor.max(1);
         if self.scale_factor != new_factor {
             self.scale_factor = new_factor;
@@ -3143,9 +3414,7 @@ impl OutputHandler for App {
 
 impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.detach_requested = true;
-        let _ = self.client.send(&ClientMsg::Detach);
-        self.exit = true;
+        self.close_window();
     }
 
     fn configure(
@@ -3169,6 +3438,9 @@ impl WindowHandler for App {
         self.logical_width = new_w.max(64);
         self.logical_height = new_h.max(64);
         self.configured = true;
+        self.decoration_mode = configure.decoration_mode;
+        self.window_state = configure.state;
+        self.wm_capabilities = configure.capabilities;
 
         let (pw, ph) = self.physical_size();
         if self.renderer.is_none() {
@@ -3233,9 +3505,17 @@ impl SeatHandler for App {
         }
         if capability == Capability::Pointer
             && self.pointer.is_none()
-            && let Ok(ptr) = self.seat_state.get_pointer(qh, &seat)
+            && let Ok(ptr) = self.seat_state.get_pointer_with_theme(
+                qh,
+                &seat,
+                self.shm.wl_shm(),
+                self.compositor.create_surface(qh),
+                ThemeSpec::System,
+            )
         {
             self.pointer = Some(ptr);
+            self.pointer_seat = Some(seat);
+            self.cursor_icon = None;
         }
     }
 
@@ -3254,7 +3534,9 @@ impl SeatHandler for App {
         if capability == Capability::Pointer
             && let Some(ptr) = self.pointer.take()
         {
-            ptr.release();
+            ptr.pointer().release();
+            self.pointer_seat = None;
+            self.cursor_icon = None;
         }
     }
 
@@ -3373,6 +3655,19 @@ impl KeyboardHandler for App {
     }
 }
 
+fn xdg_resize_edge(edge: ResizeEdge) -> xdg_toplevel::ResizeEdge {
+    match edge {
+        ResizeEdge::Top => xdg_toplevel::ResizeEdge::Top,
+        ResizeEdge::Bottom => xdg_toplevel::ResizeEdge::Bottom,
+        ResizeEdge::Left => xdg_toplevel::ResizeEdge::Left,
+        ResizeEdge::Right => xdg_toplevel::ResizeEdge::Right,
+        ResizeEdge::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
+        ResizeEdge::TopRight => xdg_toplevel::ResizeEdge::TopRight,
+        ResizeEdge::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft,
+        ResizeEdge::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
+    }
+}
+
 fn button_to_wire(button: u32) -> Option<(WireMouseButton, u8)> {
     match button {
         BTN_LEFT => Some((WireMouseButton::Left, 1 << 0)),
@@ -3406,7 +3701,12 @@ impl PointerHandler for App {
         let mods_bits = translate_mods(&self.modifiers).0;
         for ev in events {
             let px = ev.position.0 as f32 * scale;
-            let py = ev.position.1 as f32 * scale;
+            let surface_y = ev.position.1 as f32 * scale;
+            if self.handle_decoration_pointer(ev, px, surface_y) {
+                continue;
+            }
+            // Everything below works in scene space, which starts under the title bar.
+            let py = surface_y - self.decorations().titlebar_h;
             match ev.kind {
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
@@ -4142,8 +4442,14 @@ fn main() -> std::process::ExitCode {
     });
 
     let surface = compositor.create_surface(&qh);
-    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title(format!("iskra [{session_name}]"));
+    let decorations = if config.window.titlebar {
+        WindowDecorations::RequestServer
+    } else {
+        WindowDecorations::RequestClient
+    };
+    let window = xdg_shell.create_window(surface, decorations, &qh);
+    let window_title = format!("iskra [{session_name}]");
+    window.set_title(window_title.clone());
     window.set_app_id("iskra");
     window.set_min_size(Some((240, 160)));
     window.commit();
@@ -4162,7 +4468,13 @@ fn main() -> std::process::ExitCode {
     let init_cols = ((init_w as f32 - init_pad * 2.0) / m.width)
         .floor()
         .max(1.0) as u16;
-    let init_rows = ((init_h as f32 - bar_h - init_pad * 2.0) / m.height)
+    // First guess assumes we draw the title bar; the first configure corrects it.
+    let init_titlebar_h = if config.window.titlebar {
+        Decorations::titlebar_height(1.0, m.height)
+    } else {
+        0.0
+    };
+    let init_rows = ((init_h as f32 - bar_h - init_titlebar_h - init_pad * 2.0) / m.height)
         .floor()
         .max(1.0) as u16;
 
@@ -4327,8 +4639,18 @@ fn main() -> std::process::ExitCode {
         qh,
         last_serial: 0,
         window,
+        compositor,
         keyboard: None,
         pointer: None,
+        pointer_seat: None,
+        cursor_icon: None,
+        decoration_mode: DecorationMode::Client,
+        window_state: WindowState::empty(),
+        wm_capabilities: WindowManagerCapabilities::all(),
+        window_title,
+        titlebar_hover: None,
+        titlebar_pressed: None,
+        last_titlebar_click: None,
         loop_handle,
         config_path,
         config,
