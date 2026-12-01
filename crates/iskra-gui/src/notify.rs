@@ -6,6 +6,7 @@
 //! signals. Everything the GUI needs to react to arrives as a `NotifierEvent` on a calloop
 //! channel, so the Wayland loop never blocks on D-Bus.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
 
@@ -17,6 +18,8 @@ const DEST: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const IFACE: &str = "org.freedesktop.Notifications";
 const APP_NAME: &str = "iskra";
+/// Upper bound on queued D-Bus notification requests so a spamming PTY cannot OOM the GUI.
+const MAX_QUEUED_REQUESTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Urgency {
@@ -47,6 +50,10 @@ pub enum NotifierEvent {
         tag: u64,
         id: u32,
     },
+    /// Sending the notification with `tag` failed (daemon error/unavailable); caller should drop it.
+    Failed {
+        tag: u64,
+    },
     /// Sent just before `Action` by daemons implementing spec 1.2 (GNOME, KDE): an
     /// xdg-activation token that lets us raise our own window.
     ActivationToken {
@@ -67,16 +74,16 @@ enum Request {
     Close(u32),
 }
 
-/// Handle to the notifier threads; dropping it ends them once the D-Bus calls return.
+/// Handle to the notifier threads; dropping it closes the request channel.
 pub struct DesktopNotifier {
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::SyncSender<Request>,
 }
 
 impl DesktopNotifier {
     /// Start the notifier. Without a session bus or notification service it logs once and
     /// every later `show` is a no-op.
     pub fn spawn(events: LoopSender<NotifierEvent>) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REQUESTS);
         let spawned = std::thread::Builder::new()
             .name("iskra-notify".to_string())
             .spawn(move || {
@@ -90,12 +97,13 @@ impl DesktopNotifier {
         Self { requests: tx }
     }
 
-    pub fn show(&self, notification: Notification) {
-        let _ = self.requests.send(Request::Show(notification));
+    /// Queue a notification for delivery. Returns `false` if the notifier is unavailable or full.
+    pub fn show(&self, notification: Notification) -> bool {
+        self.requests.try_send(Request::Show(notification)).is_ok()
     }
 
     pub fn close(&self, id: u32) {
-        let _ = self.requests.send(Request::Close(id));
+        let _ = self.requests.try_send(Request::Close(id));
     }
 }
 
@@ -106,9 +114,11 @@ fn serve(rx: &mpsc::Receiver<Request>, events: &LoopSender<NotifierEvent>) -> zb
         .body()
         .deserialize()?;
     let actions = caps.iter().any(|c| c == "actions");
+    let body_markup = caps.iter().any(|c| c == "body-markup");
 
+    // Pin `sender` to `org.freedesktop.Notifications` so other bus peers cannot spoof actions.
     let signals = MessageIterator::for_match_rule(
-        "type='signal',interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications'",
+        "type='signal',sender='org.freedesktop.Notifications',interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications'",
         &conn,
         None,
     )?;
@@ -123,14 +133,23 @@ fn serve(rx: &mpsc::Receiver<Request>, events: &LoopSender<NotifierEvent>) -> zb
     }
     while let Ok(req) = rx.recv() {
         match req {
-            Request::Show(n) => {
-                let id = notify(&conn, &n, actions)?;
-                if let Some(tag) = n.tag
-                    && events.send(NotifierEvent::Shown { tag, id }).is_err()
-                {
-                    return Ok(());
+            Request::Show(n) => match notify(&conn, &n, actions, body_markup) {
+                Ok(id) => {
+                    if let Some(tag) = n.tag
+                        && events.send(NotifierEvent::Shown { tag, id }).is_err()
+                    {
+                        return Ok(());
+                    }
                 }
-            }
+                Err(e) => {
+                    eprintln!("iskra-gui: desktop notification failed: {e}");
+                    if let Some(tag) = n.tag
+                        && events.send(NotifierEvent::Failed { tag }).is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+            },
             Request::Close(id) => {
                 // The daemon may already have dropped it; nothing to do on error.
                 let _ = conn.call_method(Some(DEST), PATH, Some(IFACE), "CloseNotification", &id);
@@ -140,7 +159,30 @@ fn serve(rx: &mpsc::Receiver<Request>, events: &LoopSender<NotifierEvent>) -> zb
     Ok(())
 }
 
-fn notify(conn: &Connection, n: &Notification, actions_supported: bool) -> zbus::Result<u32> {
+/// Escape XML/Pango markup characters (`&`, `<`, `>`) when the notification daemon advertises
+/// `body-markup`, so untrusted terminal text cannot inject links/tags or break XML parsing.
+fn escape_markup(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn notify(
+    conn: &Connection,
+    n: &Notification,
+    actions_supported: bool,
+    body_markup: bool,
+) -> zbus::Result<u32> {
     let actions: Vec<&str> = if actions_supported {
         n.actions
             .iter()
@@ -152,12 +194,17 @@ fn notify(conn: &Connection, n: &Notification, actions_supported: bool) -> zbus:
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("urgency", Value::U8(n.urgency as u8));
     hints.insert("desktop-entry", Value::from(APP_NAME));
+    let body_text = if body_markup {
+        escape_markup(&n.body)
+    } else {
+        Cow::Borrowed(n.body.as_str())
+    };
     let body = (
         APP_NAME,
         0u32, // replaces_id
         "utilities-terminal",
         n.summary.as_str(),
-        n.body.as_str(),
+        body_text.as_ref(),
         actions,
         hints,
         -1i32, // server default timeout
@@ -195,5 +242,22 @@ fn listen(signals: MessageIterator, events: &LoopSender<NotifierEvent>) {
         {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_xml_markup_only_when_needed() {
+        assert!(matches!(
+            escape_markup("plain text"),
+            Cow::Borrowed("plain text")
+        ));
+        assert_eq!(
+            escape_markup("run <a href=\"x\">cmd</a> && echo > out"),
+            "run &lt;a href=\"x\"&gt;cmd&lt;/a&gt; &amp;&amp; echo &gt; out"
+        );
     }
 }

@@ -585,17 +585,7 @@ impl App {
         }
         let tag = self.next_notice_tag;
         self.next_notice_tag += 1;
-        self.pending_notices.insert(
-            tag,
-            AgentNotice {
-                pane,
-                session_name,
-                state,
-                since_ms,
-                approve_key,
-            },
-        );
-        self.notifier.show(Notification {
+        let queued = self.notifier.show(Notification {
             summary,
             body,
             actions,
@@ -606,6 +596,18 @@ impl App {
             },
             tag: Some(tag),
         });
+        if queued {
+            self.pending_notices.insert(
+                tag,
+                AgentNotice {
+                    pane,
+                    session_name,
+                    state,
+                    since_ms,
+                    approve_key,
+                },
+            );
+        }
     }
 
     fn handle_agent_cli_done(&mut self, done: AgentCliDone) {
@@ -640,6 +642,9 @@ impl App {
                     self.notifier.close(old);
                 }
                 self.agent_notices.insert(id, notice);
+            }
+            NotifierEvent::Failed { tag } => {
+                self.pending_notices.remove(&tag);
             }
             NotifierEvent::ActivationToken { id, token } => {
                 if self.agent_notices.contains_key(&id) {
