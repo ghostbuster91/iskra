@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 
 use iskra_proto::{WireAgentState, WireAgentStatus, WireBlockedKind};
 
+/// Maximum concurrent `OSC 7501` status records stored per pane. Prevents untrusted terminal
+/// output with unique `id=` keys from growing per-pane memory and scan times without bound.
+pub const MAX_RECORDS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredRecord {
     state: WireAgentState,
@@ -68,6 +72,24 @@ impl ProgramStatusStore {
             None
         };
 
+        if !self.records.contains_key(&key) && self.records.len() >= MAX_RECORDS {
+            // Evict the oldest non-root record so child-id spam cannot displace the root `app`.
+            let victim = self
+                .records
+                .iter()
+                .filter(|(k, _)| !k.is_empty())
+                .min_by_key(|(_, rec)| rec.updated_at_ms)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    self.records
+                        .iter()
+                        .min_by_key(|(_, rec)| rec.updated_at_ms)
+                        .map(|(k, _)| k.clone())
+                });
+            if let Some(victim) = victim {
+                self.records.remove(&victim);
+            }
+        }
         let state_since_ms = self
             .records
             .get(&key)
@@ -301,6 +323,39 @@ mod tests {
         assert_eq!(
             store.effective_status().expect("waiting").state_since_ms,
             500
+        );
+    }
+
+    #[test]
+    fn caps_record_count_and_preserves_root_app() {
+        let mut store = ProgramStatusStore::default();
+        store.apply(
+            None,
+            Some(WireAgentState::Working),
+            None,
+            None,
+            Some("claude-code".to_string()),
+            None,
+            String::new(),
+            1,
+        );
+        for i in 0..(MAX_RECORDS * 2) {
+            store.apply(
+                Some(format!("child/{i}")),
+                Some(WireAgentState::Working),
+                None,
+                None,
+                None,
+                None,
+                String::new(),
+                10 + i as u64,
+            );
+        }
+        assert_eq!(store.all_statuses().len(), MAX_RECORDS);
+        assert!(store.has_app());
+        assert_eq!(
+            store.status_for(None).and_then(|s| s.app).as_deref(),
+            Some("claude-code")
         );
     }
 }

@@ -15,6 +15,7 @@ pub use kitty_graphics::{
 pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
 pub use osc7502::{MarkId, TurnFormat, TurnMessage};
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -1117,6 +1118,10 @@ extern "C" fn on_device_attributes(
 /// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
 ///
 /// Intentionally `!Send` / `!Sync`.
+/// Maximum live tracked row marks per terminal (32 turns × 2 marks + headroom).
+/// Bounds `libghostty-vt` tracked grid-ref bookkeeping against hostile `OSC 7502` floods.
+pub const MAX_TRACKED_MARKS: usize = 128;
+
 pub struct Terminal {
     raw: ffi::GhosttyTerminal,
     render_state: ffi::GhosttyRenderState,
@@ -1133,8 +1138,11 @@ pub struct Terminal {
     osc7501: osc7501::Osc7501Scanner,
     /// `OSC 7502` begins found by the scanner in the chunk being written (reused buffer).
     turn_begins: Vec<osc7501::TurnBeginAt>,
+    /// Whether `vt_write` should split and create tracked marks for in-band `OSC 7502` `begin`
+    /// sequences. Controlled by the server from `ProgramStatusStore::has_app()`.
+    track_inband_turns: bool,
     /// Tracked rows handed out by [`Terminal::mark_cursor_row`], keyed by id.
-    marks: Vec<(MarkId, TrackedMark)>,
+    marks: HashMap<MarkId, TrackedMark>,
     next_mark: u64,
     /// Cursor of the last snapshot handed out by `snapshot_dirty`/`snapshot_header`.
     /// `libghostty-vt` does not mark the render state dirty for cursor-only changes (a bare
@@ -1360,7 +1368,8 @@ impl Terminal {
             osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
             turn_begins: Vec::new(),
-            marks: Vec::new(),
+            track_inband_turns: true,
+            marks: HashMap::new(),
             next_mark: 0,
             last_cursor: None,
             _not_send_sync: PhantomData,
@@ -1420,6 +1429,13 @@ impl Terminal {
         }
     }
 
+    /// Enable or disable in-band `OSC 7502` tracked-mark creation during [`Self::vt_write`].
+    /// Callers enforcing the `OSC 7502` trust rule disable this when no `OSC 7501` `app` is set
+    /// so untrusted PTY output cannot trigger split writes or C-level tracked grid-ref allocations.
+    pub fn set_track_inband_turns(&mut self, enabled: bool) {
+        self.track_inband_turns = enabled;
+    }
+
     pub fn vt_write(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -1427,6 +1443,7 @@ impl Terminal {
         // Scan OSC 7501/7502 BEFORE `ghostty_terminal_vt_write` so a capability probe
         // (`OSC 7501;? ST`) followed by a DA1 query (`CSI c`) in the same write emits the OSC
         // 7501 reply first.
+        let prev_events = self.callbacks.events.len();
         self.osc7501.feed(
             bytes,
             &mut self.callbacks.events,
@@ -1434,7 +1451,13 @@ impl Terminal {
             &mut self.turn_begins,
         );
         self.osc133.feed(bytes, &mut self.callbacks.events);
-        if self.turn_begins.is_empty() {
+        let allow_turn_marks = self.track_inband_turns
+            || (!self.turn_begins.is_empty()
+                && self.callbacks.events[prev_events..]
+                    .iter()
+                    .any(|e| matches!(e, TerminalEvent::ProgramStatus(r) if r.app.is_some())));
+        if self.turn_begins.is_empty() || !allow_turn_marks {
+            self.turn_begins.clear();
             unsafe {
                 ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
@@ -1445,6 +1468,9 @@ impl Terminal {
         let begins = std::mem::take(&mut self.turn_begins);
         let mut done = 0usize;
         for at in &begins {
+            if self.marks.len() >= MAX_TRACKED_MARKS {
+                break;
+            }
             let upto = at.offset.min(bytes.len());
             if upto > done {
                 unsafe {
@@ -1508,6 +1534,9 @@ impl Terminal {
 
     /// Start tracking row `y` of the active area (see [`Self::mark_cursor_row`]).
     pub fn mark_active_row(&mut self, y: u16) -> Option<MarkId> {
+        if self.marks.len() >= MAX_TRACKED_MARKS {
+            return None;
+        }
         let point = ffi::GhosttyPoint {
             tag: ffi::GHOSTTY_POINT_TAG_ACTIVE,
             value: ffi::GhosttyPointValue {
@@ -1524,20 +1553,20 @@ impl Terminal {
         }
         let id = MarkId(self.next_mark);
         self.next_mark += 1;
-        self.marks.push((
+        self.marks.insert(
             id,
             TrackedMark {
                 raw: tracked,
                 screen: self.active_screen(),
             },
-        ));
+        );
         Some(id)
     }
 
     /// Absolute screen row (as used by [`Self::scrollbar`] and copy-mode coordinates) of a mark,
     /// or `None` if its row was discarded or it belongs to the screen that is not active.
     pub fn mark_row(&self, id: MarkId) -> Option<u64> {
-        let (_, mark) = self.marks.iter().find(|(m, _)| *m == id)?;
+        let mark = self.marks.get(&id)?;
         if mark.screen != self.active_screen() {
             return None;
         }
@@ -1550,8 +1579,7 @@ impl Terminal {
 
     /// Stop tracking a mark. Unknown ids are ignored.
     pub fn release_mark(&mut self, id: MarkId) {
-        if let Some(i) = self.marks.iter().position(|(m, _)| *m == id) {
-            let (_, mark) = self.marks.swap_remove(i);
+        if let Some(mark) = self.marks.remove(&id) {
             unsafe { ffi::ghostty_tracked_grid_ref_free(mark.raw) };
         }
     }
@@ -3225,7 +3253,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe {
-            for (_, mark) in self.marks.drain(..) {
+            for (_, mark) in self.marks.drain() {
                 ffi::ghostty_tracked_grid_ref_free(mark.raw);
             }
             if !self.kitty_iter.is_null() {
@@ -3913,5 +3941,41 @@ mod tests {
             location: ClipboardLocation::Standard,
             text: "iterm2-copy".to_string(),
         }));
+    }
+
+    #[test]
+    fn osc_7502_marks_are_gated_when_disabled_and_capped() {
+        let mut term = Terminal::new(40, 10, 10, 20).expect("terminal init");
+        term.set_track_inband_turns(false);
+
+        // Untrusted flood of begins must allocate zero tracked marks.
+        let mut flood = Vec::new();
+        for i in 0..300 {
+            flood.extend_from_slice(format!("\x1b]7502;t=begin:id={i}\x07").as_bytes());
+        }
+        term.vt_write(&flood);
+        assert_eq!(term.mark_count(), 0);
+        let events = term.take_events();
+        assert!(events.iter().all(|e| !matches!(
+            e,
+            TerminalEvent::AgentTurn(TurnMessage::Begin { mark: Some(_), .. })
+        )));
+
+        // Same-chunk OSC 7501 with app= enables mark creation for that chunk.
+        term.vt_write(
+            b"\x1b]7501;state=working:app=claude-code\x07\x1b]7502;t=begin:id=ok\x07reply\r\n",
+        );
+        assert_eq!(term.mark_count(), 1);
+        for e in term.take_events() {
+            if let TerminalEvent::AgentTurn(TurnMessage::Begin { mark: Some(m), .. }) = e {
+                term.release_mark(m);
+            }
+        }
+        assert_eq!(term.mark_count(), 0);
+
+        // Even when enabled, live marks are capped at MAX_TRACKED_MARKS.
+        term.set_track_inband_turns(true);
+        term.vt_write(&flood);
+        assert_eq!(term.mark_count(), MAX_TRACKED_MARKS);
     }
 }

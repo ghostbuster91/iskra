@@ -2518,6 +2518,7 @@ impl ServerState {
         )
         .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
         terminal.set_kitty_graphics(&self.graphics);
+        terminal.set_track_inband_turns(false);
 
         let pixel_w = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
         let pixel_h = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
@@ -3376,6 +3377,7 @@ impl ServerState {
             self.panes.get_mut(&pane_id).map(|p| {
                 p.status_store
                     .apply(id, state, kind, progress, app, title, message, now);
+                p.terminal.set_track_inband_turns(p.status_store.has_app());
                 let (st, eff) = if self.event_subscriber_count > 0 {
                     (
                         p.status_store.status_for(record_id_for_event.as_deref()),
