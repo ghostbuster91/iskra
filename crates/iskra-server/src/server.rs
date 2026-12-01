@@ -3651,17 +3651,37 @@ impl ServerState {
 
     /// Send `location` to the first Neovim found in `pane`'s tab.
     fn open_in_editor(&self, pane: PaneId, location: &str) -> Option<PaneId> {
+        if location.is_empty()
+            || location.len() > crate::nvim::MAX_LOCATION_BYTES
+            || location.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return None;
+        }
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
         let sid = self.panes.get(&pane)?.session_id;
         let session = self.sessions.get(&sid)?;
         let (path, line, col) = crate::nvim::split_location(location);
+        if path.is_empty() {
+            return None;
+        }
         let abs = if let Some(rest) = path.strip_prefix("~/") {
+            let rest = rest.trim_start_matches('/');
+            if rest.is_empty() {
+                return None;
+            }
             std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(rest))?
         } else if std::path::Path::new(path).is_absolute() {
             std::path::PathBuf::from(path)
         } else {
             std::path::Path::new(&self.pane_cwd(pane)?).join(path)
         };
+        // Never send special files (FIFOs, devices like `/dev/zero`, sockets) to `:edit`.
+        if let Ok(meta) = std::fs::metadata(&abs)
+            && !meta.is_file()
+            && !meta.is_dir()
+        {
+            return None;
+        }
         let abs = abs.to_string_lossy();
         // Only the source pane's own tab; a floating popup counts as part of the active tab.
         let tab = session
@@ -3684,8 +3704,9 @@ impl ServerState {
             let Some(pgid) = p.pty.foreground_pgid() else {
                 continue;
             };
-            for socket in crate::nvim::find_sockets(pgid, &runtime_dir) {
-                match crate::nvim::open_file(&socket, &abs, line, col) {
+            let found = crate::nvim::find_sockets(pgid, &runtime_dir);
+            for socket in found.sockets {
+                match crate::nvim::open_file(&socket, &found.allowed_pids, &abs, line, col) {
                     Ok(()) => return Some(cand),
                     Err(e) => {
                         if self.debug_osc {

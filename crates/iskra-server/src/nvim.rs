@@ -2,13 +2,22 @@
 //!
 //! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default, where `<pid>` is the
 //! embedded server process: a child of the TUI process that owns the terminal's foreground
-//! process group. We send a single msgpack-rpc *notification* (no reply to wait for), so a
-//! busy editor never stalls the server; errors surface inside Neovim itself.
+//! process group. We connect and write non-blockingly (`SOCK_NONBLOCK`) with a single
+//! msgpack-rpc *notification* (no reply to wait for), verifying socket type and `SO_PEERCRED`,
+//! so a wedged or spoofed socket can never stall or hijack the single-threaded daemon.
 
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+
+/// Cap on candidate Neovim sockets probed per pane.
+const MAX_CANDIDATE_SOCKETS: usize = 16;
+
+/// Cap on `location` byte length accepted from IPC before path resolution.
+pub const MAX_LOCATION_BYTES: usize = 4096;
 
 /// Runs inside Neovim. Leaves floating windows (pickers, popups) for a normal window, edits
 /// the file, then places the cursor (`line`/`col` are 1-based; `0` = keep).
@@ -30,28 +39,73 @@ if line > 0 then
 end
 "#;
 
+/// Candidate Neovim server sockets and the allowed peer PIDs (`pgid` and its direct children).
+pub struct CandidateSockets {
+    pub sockets: Vec<PathBuf>,
+    pub allowed_pids: Vec<u32>,
+}
+
 /// Neovim server sockets owned by the process group leader `pgid` or its direct children.
-pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> Vec<PathBuf> {
-    let pids: Vec<u32> = std::iter::once(pgid as u32)
-        .chain(child_pids(pgid as u32))
+/// Rejects symlinks, non-sockets, non-numeric suffixes, and sockets not owned by the current UID.
+pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
+    let Ok(pgid_u32) = u32::try_from(pgid) else {
+        return CandidateSockets {
+            sockets: Vec::new(),
+            allowed_pids: Vec::new(),
+        };
+    };
+    let euid = unsafe { libc::geteuid() };
+    let Ok(dir_meta) = std::fs::symlink_metadata(runtime_dir) else {
+        return CandidateSockets {
+            sockets: Vec::new(),
+            allowed_pids: Vec::new(),
+        };
+    };
+    if !dir_meta.is_dir() || dir_meta.uid() != euid {
+        return CandidateSockets {
+            sockets: Vec::new(),
+            allowed_pids: Vec::new(),
+        };
+    }
+
+    let pids: Vec<u32> = std::iter::once(pgid_u32)
+        .chain(child_pids(pgid_u32))
         .collect();
     let Ok(entries) = std::fs::read_dir(runtime_dir) else {
-        return Vec::new();
+        return CandidateSockets {
+            sockets: Vec::new(),
+            allowed_pids: pids,
+        };
     };
     let mut sockets: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.strip_prefix("nvim.")
+            let valid_name = name
+                .strip_prefix("nvim.")
                 .and_then(|rest| rest.split_once('.'))
-                .and_then(|(pid, _)| pid.parse::<u32>().ok())
-                .is_some_and(|pid| pids.contains(&pid))
+                .and_then(|(pid, seq)| {
+                    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    pid.parse::<u32>().ok()
+                })
+                .is_some_and(|pid| pids.contains(&pid));
+            if !valid_name {
+                return false;
+            }
+            std::fs::symlink_metadata(e.path())
+                .is_ok_and(|m| m.file_type().is_socket() && m.uid() == euid)
         })
         .map(|e| e.path())
         .collect();
     sockets.sort();
-    sockets
+    sockets.truncate(MAX_CANDIDATE_SOCKETS);
+    CandidateSockets {
+        sockets,
+        allowed_pids: pids,
+    }
 }
 
 fn child_pids(pid: u32) -> Vec<u32> {
@@ -69,11 +123,114 @@ fn child_pids(pid: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Connect to a Unix domain socket without ever blocking the caller.
+fn connect_nonblocking(socket: &Path) -> io::Result<UnixStream> {
+    let path_bytes = socket.as_os_str().as_bytes();
+    if path_bytes.is_empty() || path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid socket path",
+        ));
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path too long",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr().cast::<libc::c_char>(),
+            addr.sun_path.as_mut_ptr(),
+            path_bytes.len(),
+        );
+    }
+
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    let rc = unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(UnixStream::from(owned))
+}
+
+fn verify_peer_cred(stream: &UnixStream, allowed_pids: &[u32]) -> io::Result<()> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if cred.uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "neovim socket peer uid mismatch",
+        ));
+    }
+    let peer_pid = u32::try_from(cred.pid).ok();
+    if !allowed_pids.is_empty() && !peer_pid.is_some_and(|p| allowed_pids.contains(&p)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "neovim socket peer pid mismatch",
+        ));
+    }
+    Ok(())
+}
+
 /// Ask the Neovim behind `socket` to open `path` at `line`/`col` (1-based, `0` = unset).
-pub fn open_file(socket: &Path, path: &str, line: u32, col: u32) -> std::io::Result<()> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(Duration::from_millis(200)))?;
-    stream.write_all(&open_notification(path, line, col))
+/// Fully non-blocking: if connect or write would block, returns immediately with an error so the
+/// single-threaded server loop is never stalled.
+pub fn open_file(
+    socket: &Path,
+    allowed_pids: &[u32],
+    path: &str,
+    line: u32,
+    col: u32,
+) -> io::Result<()> {
+    let mut stream = connect_nonblocking(socket)?;
+    verify_peer_cred(&stream, allowed_pids)?;
+    let msg = open_notification(path, line, col);
+    let written = stream.write(&msg)?;
+    if written != msg.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "short non-blocking write to neovim socket",
+        ));
+    }
+    Ok(())
 }
 
 /// msgpack-rpc notification `[2, "nvim_exec_lua", [OPEN_LUA, [path, line, col]]]`.
@@ -167,15 +324,39 @@ mod tests {
     }
 
     #[test]
-    fn finds_sockets_of_group_leader() {
-        let dir = std::env::temp_dir().join(format!("iskra-nvim-test-{}", std::process::id()));
+    fn finds_sockets_of_group_leader_and_rejects_regular_files_and_symlinks() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iskra-nvim-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let me = std::process::id();
-        std::fs::write(dir.join(format!("nvim.{me}.0")), b"").unwrap();
-        std::fs::write(dir.join("nvim.1.0"), b"").unwrap();
-        std::fs::write(dir.join(format!("nvim-mcp.{me}.sock")), b"").unwrap();
+        let real_sock = dir.join(format!("nvim.{me}.0"));
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+        // Regular file, symlink to real socket, non-numeric suffix, wrong PID: all rejected.
+        std::fs::write(dir.join(format!("nvim.{me}.1")), b"").unwrap();
+        std::os::unix::fs::symlink(&real_sock, dir.join(format!("nvim.{me}.2"))).unwrap();
+        let non_numeric = dir.join(format!("nvim.{me}.sock"));
+        let _listener2 = UnixListener::bind(&non_numeric).unwrap();
+        let other_pid = dir.join("nvim.1.0");
+        let _listener3 = UnixListener::bind(&other_pid).unwrap();
+
         let found = find_sockets(me as i32, &dir);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found, vec![dir.join(format!("nvim.{me}.0"))]);
+        assert_eq!(found.sockets, vec![real_sock.clone()]);
+        assert!(found.allowed_pids.contains(&me));
+
+        // Non-blocking open_file verifies SO_PEERCRED and writes the notification.
+        open_file(&real_sock, &found.allowed_pids, "/tmp/demo.rs", 10, 2).unwrap();
+        // Wrong PID allowlist is rejected by SO_PEERCRED.
+        let err = open_file(&real_sock, &[u32::MAX], "/tmp/demo.rs", 10, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
