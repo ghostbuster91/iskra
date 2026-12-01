@@ -144,7 +144,7 @@ pub fn is_valid_app(app: &str) -> bool {
 }
 
 #[inline]
-fn b64_val(b: u8) -> Option<u8> {
+pub(crate) fn b64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
@@ -387,7 +387,8 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
     })
 }
 
-/// Zero-overhead streaming byte scanner for `OSC 7501` sequences and `?` capability probes.
+/// Zero-overhead streaming byte scanner for `OSC 7501` and `OSC 7502` sequences and their `?`
+/// capability probes. Both protocols share framing and limits, so PTY output is walked once.
 ///
 /// Supports 7-bit (`ESC ]` .. `ESC \` / `BEL`) and 8-bit (`0x9D` .. `0x9C`) framing across
 /// arbitrary `vt_write` chunk boundaries. When idle and a chunk contains neither `ESC` (`0x1b`)
@@ -399,6 +400,18 @@ pub(crate) struct Osc7501Scanner {
     /// Byte count of the sequence currently being scanned (from initiator through payload).
     seq_bytes: usize,
     overflowed: bool,
+    /// `true` while the current sequence is `OSC 7502` (Agent Turn Protocol).
+    turn: bool,
+}
+
+/// Where an `OSC 7502` `begin` ended inside the chunk passed to [`Osc7501Scanner::feed`], so the
+/// terminal can mark the cursor row at exactly that point of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnBeginAt {
+    /// Index of the `TerminalEvent::AgentTurn` begin event in the event vector.
+    pub event_index: usize,
+    /// Byte offset just past the sequence terminator.
+    pub offset: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -406,7 +419,7 @@ enum Osc7501Phase {
     #[default]
     Ground,
     SawEsc,
-    /// Matched `ESC ]` or `0x9d`, matching prefix bytes `"7501;"` at index `0..5`.
+    /// Matched `ESC ]` or `0x9d`, matching prefix bytes `"7501;"` / `"7502;"` at index `0..5`.
     Prefix(u8),
     /// Collecting payload until BEL (`0x07`), ST (`ESC \`), or 8-bit ST (`0x9c`).
     Payload,
@@ -422,6 +435,7 @@ impl Osc7501Scanner {
         self.payload.clear();
         self.seq_bytes = 0;
         self.overflowed = false;
+        self.turn = false;
     }
 
     pub(crate) fn feed(
@@ -429,11 +443,12 @@ impl Osc7501Scanner {
         bytes: &[u8],
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
+        turn_begins: &mut Vec<TurnBeginAt>,
     ) {
         if self.phase == Osc7501Phase::Ground && !bytes.iter().any(|&b| b == 0x1b || b == 0x9d) {
             return;
         }
-        for &b in bytes {
+        for (pos, &b) in bytes.iter().enumerate() {
             match self.phase {
                 Osc7501Phase::Ground => {
                     if b == 0x1b {
@@ -454,7 +469,16 @@ impl Osc7501Scanner {
                     }
                 }
                 Osc7501Phase::Prefix(idx) => {
-                    if b == Self::PREFIX[idx as usize] {
+                    let matched = if idx == 3 && b == b'2' {
+                        self.turn = true;
+                        true
+                    } else {
+                        if idx == 3 {
+                            self.turn = false;
+                        }
+                        b == Self::PREFIX[idx as usize]
+                    };
+                    if matched {
                         self.seq_bytes += 1;
                         let next = idx + 1;
                         if next as usize == Self::PREFIX.len() {
@@ -476,7 +500,7 @@ impl Osc7501Scanner {
                 }
                 Osc7501Phase::Payload => {
                     if b == 0x07 || b == 0x9c {
-                        self.finish(1, out, pty_writes);
+                        self.finish(1, pos + 1, out, pty_writes, turn_begins);
                         self.reset();
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::PayloadEsc;
@@ -496,7 +520,7 @@ impl Osc7501Scanner {
                 }
                 Osc7501Phase::PayloadEsc => {
                     if b == b'\\' {
-                        self.finish(2, out, pty_writes);
+                        self.finish(2, pos + 1, out, pty_writes, turn_begins);
                         self.reset();
                     } else if b == b']' {
                         // New OSC started without terminating the previous one.
@@ -520,10 +544,26 @@ impl Osc7501Scanner {
     fn finish(
         &mut self,
         term_len: usize,
+        end_offset: usize,
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
+        turn_begins: &mut Vec<TurnBeginAt>,
     ) {
         if self.overflowed || self.seq_bytes.saturating_add(term_len) > MAX_SEQUENCE_BYTES {
+            return;
+        }
+        if self.turn {
+            if self.payload == b"?" {
+                pty_writes.push(crate::osc7502::PROBE_RESPONSE.to_vec());
+            } else if let Some(msg) = crate::osc7502::parse_payload(&self.payload) {
+                if matches!(msg, crate::osc7502::TurnMessage::Begin { .. }) {
+                    turn_begins.push(TurnBeginAt {
+                        event_index: out.len(),
+                        offset: end_offset,
+                    });
+                }
+                out.push(TerminalEvent::AgentTurn(msg));
+            }
             return;
         }
         if self.payload == b"?" {
@@ -646,8 +686,8 @@ mod tests {
         let mut pty_writes = Vec::new();
 
         // Probe split across chunks.
-        scanner.feed(b"\x1b]75", &mut events, &mut pty_writes);
-        scanner.feed(b"01;?\x1b\\", &mut events, &mut pty_writes);
+        scanner.feed(b"\x1b]75", &mut events, &mut pty_writes, &mut Vec::new());
+        scanner.feed(b"01;?\x1b\\", &mut events, &mut pty_writes, &mut Vec::new());
         assert!(events.is_empty());
         assert_eq!(pty_writes, vec![PROBE_RESPONSE.to_vec()]);
 
@@ -655,7 +695,7 @@ mod tests {
         let mut huge = Vec::from(&b"\x1b]7501;state=working:ext="[..]);
         huge.extend(std::iter::repeat_n(b'a', 4100));
         huge.extend_from_slice(b"\x1b\\");
-        scanner.feed(&huge, &mut events, &mut pty_writes);
+        scanner.feed(&huge, &mut events, &mut pty_writes, &mut Vec::new());
         assert!(events.is_empty());
 
         // Subsequent valid sequence parses cleanly.
@@ -663,6 +703,7 @@ mod tests {
             b"\x1b]7501;state=clear:id=build/test\x07",
             &mut events,
             &mut pty_writes,
+            &mut Vec::new(),
         );
         assert_eq!(
             events,

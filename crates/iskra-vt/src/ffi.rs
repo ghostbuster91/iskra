@@ -23,6 +23,7 @@ pub enum GhosttyKeyEventImpl {}
 pub enum GhosttyMouseEncoderImpl {}
 pub enum GhosttyMouseEventImpl {}
 pub enum GhosttyFormatterImpl {}
+pub enum GhosttyTrackedGridRefImpl {}
 
 pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
 pub type GhosttyRenderState = *mut GhosttyRenderStateImpl;
@@ -33,6 +34,7 @@ pub type GhosttyKeyEvent = *mut GhosttyKeyEventImpl;
 pub type GhosttyMouseEncoder = *mut GhosttyMouseEncoderImpl;
 pub type GhosttyMouseEvent = *mut GhosttyMouseEventImpl;
 pub type GhosttyFormatter = *mut GhosttyFormatterImpl;
+pub type GhosttyTrackedGridRef = *mut GhosttyTrackedGridRefImpl;
 
 pub type GhosttyCell = u64;
 pub type GhosttyRow = u64;
@@ -362,6 +364,9 @@ pub const GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT: c_int = 30;
 // Terminal data (GhosttyTerminalData)
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
 pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: c_int = 4;
+pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: c_int = 6;
+pub const GHOSTTY_TERMINAL_SCREEN_PRIMARY: c_int = 0;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS: c_int = 8;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
 pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: c_int = 11;
@@ -634,6 +639,17 @@ unsafe extern "C" {
         terminal: GhosttyTerminal,
         behavior: GhosttyTerminalScrollViewport,
     );
+    pub fn ghostty_terminal_grid_ref_track(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyTrackedGridRef,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_free(tracked: GhosttyTrackedGridRef);
+    pub fn ghostty_tracked_grid_ref_point(
+        tracked: GhosttyTrackedGridRef,
+        tag: c_int,
+        out_point: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
     pub fn ghostty_terminal_grid_ref(
         terminal: GhosttyTerminal,
         point: GhosttyPoint,

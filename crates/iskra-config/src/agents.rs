@@ -172,20 +172,46 @@ pub fn resolve_context_dir(
     Ok(Path::new(cwd).join(expanded))
 }
 
-/// `Output of pane %12 (~/workspace/iskra)` with `$HOME` shortened to `~`.
-pub fn context_header(source_pane: u64, source_cwd: Option<&str>, home: Option<&str>) -> String {
-    match source_cwd {
-        Some(cwd) => {
-            let short = match home.filter(|h| !h.is_empty()) {
-                Some(h) if cwd == h => "~".to_string(),
-                Some(h) => match cwd.strip_prefix(h).filter(|r| r.starts_with('/')) {
-                    Some(r) => format!("~{r}"),
-                    None => cwd.to_string(),
-                },
-                None => cwd.to_string(),
-            };
-            format!("Output of pane %{source_pane} ({short})")
+/// What is being sent: a command's output or an agent's reply (with the agent's `app`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextKind<'a> {
+    Output,
+    Reply { app: Option<&'a str> },
+}
+
+/// `Output of pane %12 (~/workspace/iskra)` or `Reply from pane %12 (claude-code, ~/wt/x)`, with
+/// `$HOME` shortened to `~`. A reply always names its source: the Agent Turn Protocol has no
+/// authentication, so the receiver must be able to tell where the text came from.
+pub fn context_header(
+    source_pane: u64,
+    kind: ContextKind<'_>,
+    source_cwd: Option<&str>,
+    home: Option<&str>,
+) -> String {
+    let short = source_cwd.map(|cwd| match home.filter(|h| !h.is_empty()) {
+        Some(h) if cwd == h => "~".to_string(),
+        Some(h) => match cwd.strip_prefix(h).filter(|r| r.starts_with('/')) {
+            Some(r) => format!("~{r}"),
+            None => cwd.to_string(),
+        },
+        None => cwd.to_string(),
+    });
+    match kind {
+        ContextKind::Output => output_header(source_pane, short.as_deref()),
+        ContextKind::Reply { app } => {
+            let detail: Vec<&str> = app.into_iter().chain(short.as_deref()).collect();
+            if detail.is_empty() {
+                format!("Reply from pane %{source_pane}")
+            } else {
+                format!("Reply from pane %{source_pane} ({})", detail.join(", "))
+            }
         }
+    }
+}
+
+fn output_header(source_pane: u64, short_cwd: Option<&str>) -> String {
+    match short_cwd {
+        Some(short) => format!("Output of pane %{source_pane} ({short})"),
         None => format!("Output of pane %{source_pane}"),
     }
 }
@@ -282,11 +308,17 @@ fn prune_context_files(dir: &Path) {
 pub fn build_context_payload(
     cfg: &AgentsConfig,
     source_pane: u64,
+    kind: ContextKind<'_>,
     source_cwd: Option<&str>,
     target_cwd: Option<&str>,
     output: &str,
 ) -> Result<String, String> {
-    let header = context_header(source_pane, source_cwd, process_env("HOME").as_deref());
+    let header = context_header(
+        source_pane,
+        kind,
+        source_cwd,
+        process_env("HOME").as_deref(),
+    );
     match plan_payload(&header, output, cfg.send_inline_max_bytes) {
         PayloadPlan::Inline(text) => Ok(text),
         PayloadPlan::File { lead, body } => {
@@ -353,18 +385,42 @@ mod tests {
     #[test]
     fn header_shortens_home() {
         assert_eq!(
-            context_header(12, Some("/home/u/workspace/iskra"), Some("/home/u")),
+            context_header(
+                12,
+                ContextKind::Output,
+                Some("/home/u/workspace/iskra"),
+                Some("/home/u")
+            ),
             "Output of pane %12 (~/workspace/iskra)"
         );
         assert_eq!(
-            context_header(3, Some("/home/u"), Some("/home/u")),
+            context_header(3, ContextKind::Output, Some("/home/u"), Some("/home/u")),
             "Output of pane %3 (~)"
         );
         assert_eq!(
-            context_header(3, Some("/home/user2/x"), Some("/home/u")),
+            context_header(
+                3,
+                ContextKind::Output,
+                Some("/home/user2/x"),
+                Some("/home/u")
+            ),
             "Output of pane %3 (/home/user2/x)"
         );
-        assert_eq!(context_header(3, None, None), "Output of pane %3");
+        assert_eq!(
+            context_header(3, ContextKind::Output, None, None),
+            "Output of pane %3"
+        );
+        let reply = ContextKind::Reply {
+            app: Some("claude-code"),
+        };
+        assert_eq!(
+            context_header(12, reply, Some("/home/u/wt/x"), Some("/home/u")),
+            "Reply from pane %12 (claude-code, ~/wt/x)"
+        );
+        assert_eq!(
+            context_header(4, ContextKind::Reply { app: None }, None, None),
+            "Reply from pane %4"
+        );
     }
 
     #[test]

@@ -110,6 +110,7 @@ impl ClientMsg {
             Self::RespondUiPrompt { .. } => "RespondUiPrompt",
             Self::DisplayRefresh { .. } => "DisplayRefresh",
             Self::SetAgentSession { .. } => "SetAgentSession",
+            Self::SetTurn { .. } => "SetTurn",
         }
     }
 

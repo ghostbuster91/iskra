@@ -7,11 +7,13 @@ mod ffi;
 pub mod kitty_graphics;
 pub mod osc133;
 pub mod osc7501;
+pub mod osc7502;
 
 pub use kitty_graphics::{
     KittyGraphicsOptions, KittyImageFormat, KittyImageRef, KittyLayer, KittyPlacement,
 };
 pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
+pub use osc7502::{MarkId, TurnFormat, TurnMessage};
 
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt;
@@ -367,6 +369,10 @@ pub enum TerminalEvent {
     },
     /// Standard Program Status Protocol report (`OSC 7501;<key>=<value>[:...] ST/BEL`).
     ProgramStatus(ProgramStatusReport),
+    /// Agent Turn Protocol message (`OSC 7502;t=<type>:...`). A `Begin` carries a tracked mark of
+    /// the cursor row at that point of the stream; the consumer must release it
+    /// ([`Terminal::release_mark`]) when it no longer needs it.
+    AgentTurn(TurnMessage),
 }
 
 #[derive(Debug, Clone)]
@@ -870,6 +876,12 @@ impl Theme {
     }
 }
 
+/// A tracked row owned by a `Terminal`, plus the screen (primary/alternate) it belongs to.
+struct TrackedMark {
+    raw: ffi::GhosttyTrackedGridRef,
+    screen: c_int,
+}
+
 struct CallbackState {
     pty_writes: Vec<Vec<u8>>,
     events: Vec<TerminalEvent>,
@@ -1119,6 +1131,11 @@ pub struct Terminal {
     callbacks: Box<CallbackState>,
     osc133: osc133::Osc133Scanner,
     osc7501: osc7501::Osc7501Scanner,
+    /// `OSC 7502` begins found by the scanner in the chunk being written (reused buffer).
+    turn_begins: Vec<osc7501::TurnBeginAt>,
+    /// Tracked rows handed out by [`Terminal::mark_cursor_row`], keyed by id.
+    marks: Vec<(MarkId, TrackedMark)>,
+    next_mark: u64,
     /// Cursor of the last snapshot handed out by `snapshot_dirty`/`snapshot_header`.
     /// `libghostty-vt` does not mark the render state dirty for cursor-only changes (a bare
     /// `CSI C`, DECTCEM, DECSCUSR), so these are detected by comparing against this.
@@ -1342,6 +1359,9 @@ impl Terminal {
             callbacks,
             osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
+            turn_begins: Vec::new(),
+            marks: Vec::new(),
+            next_mark: 0,
             last_cursor: None,
             _not_send_sync: PhantomData,
         };
@@ -1404,17 +1424,141 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
-        // Scan OSC 7501 BEFORE `ghostty_terminal_vt_write` so a capability probe (`OSC 7501;? ST`)
-        // followed by a DA1 query (`CSI c`) in the same write emits the OSC 7501 reply first.
+        // Scan OSC 7501/7502 BEFORE `ghostty_terminal_vt_write` so a capability probe
+        // (`OSC 7501;? ST`) followed by a DA1 query (`CSI c`) in the same write emits the OSC
+        // 7501 reply first.
         self.osc7501.feed(
             bytes,
             &mut self.callbacks.events,
             &mut self.callbacks.pty_writes,
+            &mut self.turn_begins,
         );
         self.osc133.feed(bytes, &mut self.callbacks.events);
-        unsafe {
-            ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
+        if self.turn_begins.is_empty() {
+            unsafe {
+                ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
+            }
+            return;
         }
+        // An `OSC 7502` begin marks the cursor row as it is right after the sequence, so feed
+        // the VT up to each begin, mark, then continue with the rest of the chunk.
+        let begins = std::mem::take(&mut self.turn_begins);
+        let mut done = 0usize;
+        for at in &begins {
+            let upto = at.offset.min(bytes.len());
+            if upto > done {
+                unsafe {
+                    ffi::ghostty_terminal_vt_write(self.raw, bytes[done..].as_ptr(), upto - done);
+                }
+                done = upto;
+            }
+            let mark = self.mark_cursor_row();
+            if let Some(TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })) =
+                self.callbacks.events.get_mut(at.event_index)
+            {
+                *slot = mark;
+            } else if let Some(m) = mark {
+                self.release_mark(m);
+            }
+        }
+        if done < bytes.len() {
+            unsafe {
+                ffi::ghostty_terminal_vt_write(
+                    self.raw,
+                    bytes[done..].as_ptr(),
+                    bytes.len() - done,
+                );
+            }
+        }
+        self.turn_begins = begins;
+        self.turn_begins.clear();
+    }
+
+    fn active_screen(&self) -> c_int {
+        let mut screen: c_int = ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&mut screen as *mut c_int).cast(),
+            );
+        }
+        screen
+    }
+
+    /// Start tracking the row the cursor is on. The mark follows that row through scrolling,
+    /// scrollback pruning and reflow. Release it with [`Self::release_mark`].
+    pub fn mark_cursor_row(&mut self) -> Option<MarkId> {
+        let y = self.cursor_active_row()?;
+        self.mark_active_row(y)
+    }
+
+    /// Cursor row within the active area (0-based).
+    pub fn cursor_active_row(&self) -> Option<u16> {
+        let mut y: u16 = 0;
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                (&mut y as *mut u16).cast(),
+            )
+        };
+        (res == ffi::GHOSTTY_SUCCESS).then_some(y)
+    }
+
+    /// Start tracking row `y` of the active area (see [`Self::mark_cursor_row`]).
+    pub fn mark_active_row(&mut self, y: u16) -> Option<MarkId> {
+        let point = ffi::GhosttyPoint {
+            tag: ffi::GHOSTTY_POINT_TAG_ACTIVE,
+            value: ffi::GhosttyPointValue {
+                coordinate: ffi::GhosttyPointCoordinate {
+                    x: 0,
+                    y: u32::from(y),
+                },
+            },
+        };
+        let mut tracked: ffi::GhosttyTrackedGridRef = ptr::null_mut();
+        let res = unsafe { ffi::ghostty_terminal_grid_ref_track(self.raw, point, &mut tracked) };
+        if res != ffi::GHOSTTY_SUCCESS || tracked.is_null() {
+            return None;
+        }
+        let id = MarkId(self.next_mark);
+        self.next_mark += 1;
+        self.marks.push((
+            id,
+            TrackedMark {
+                raw: tracked,
+                screen: self.active_screen(),
+            },
+        ));
+        Some(id)
+    }
+
+    /// Absolute screen row (as used by [`Self::scrollbar`] and copy-mode coordinates) of a mark,
+    /// or `None` if its row was discarded or it belongs to the screen that is not active.
+    pub fn mark_row(&self, id: MarkId) -> Option<u64> {
+        let (_, mark) = self.marks.iter().find(|(m, _)| *m == id)?;
+        if mark.screen != self.active_screen() {
+            return None;
+        }
+        let mut out = ffi::GhosttyPointCoordinate::default();
+        let res = unsafe {
+            ffi::ghostty_tracked_grid_ref_point(mark.raw, ffi::GHOSTTY_POINT_TAG_SCREEN, &mut out)
+        };
+        (res == ffi::GHOSTTY_SUCCESS).then_some(u64::from(out.y))
+    }
+
+    /// Stop tracking a mark. Unknown ids are ignored.
+    pub fn release_mark(&mut self, id: MarkId) {
+        if let Some(i) = self.marks.iter().position(|(m, _)| *m == id) {
+            let (_, mark) = self.marks.swap_remove(i);
+            unsafe { ffi::ghostty_tracked_grid_ref_free(mark.raw) };
+        }
+    }
+
+    /// Number of live marks (for tests and leak checks).
+    pub fn mark_count(&self) -> usize {
+        self.marks.len()
     }
 
     pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
@@ -1488,6 +1632,12 @@ impl Terminal {
     /// Jump viewport to the previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt row.
     /// Returns `true` if the viewport scrolled.
     pub fn jump_to_prompt(&mut self, delta: isize) -> bool {
+        self.jump_to_anchor(delta, &[])
+    }
+
+    /// Like [`Self::jump_to_prompt`], but the absolute screen rows in `extra` (sorted ascending,
+    /// e.g. agent turn marks) are stops too.
+    pub fn jump_to_anchor(&mut self, delta: isize, extra: &[u64]) -> bool {
         if delta == 0 {
             return false;
         }
@@ -1533,7 +1683,7 @@ impl Terminal {
                     (&mut sem as *mut c_int).cast(),
                 );
             }
-            sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT
+            sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT || extra.binary_search(&y).is_ok()
         };
 
         let target: Option<u64> = if delta < 0 {
@@ -1718,6 +1868,15 @@ impl Terminal {
             }
         }
         first_out.zip(last_out)
+    }
+
+    /// Absolute screen row of the nearest OSC 133 prompt at or above `row`.
+    pub fn prompt_row_at_or_above(&self, row: u64) -> Option<u64> {
+        let sb = self.scrollbar();
+        if sb.total == 0 {
+            return None;
+        }
+        self.prev_prompt_row(row.min(sb.total - 1))
     }
 
     fn prev_prompt_row(&self, from_inclusive: u64) -> Option<u64> {
@@ -3066,6 +3225,9 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe {
+            for (_, mark) in self.marks.drain(..) {
+                ffi::ghostty_tracked_grid_ref_free(mark.raw);
+            }
             if !self.kitty_iter.is_null() {
                 ffi::ghostty_kitty_graphics_placement_iterator_free(self.kitty_iter);
             }
@@ -3472,6 +3634,92 @@ mod tests {
             tail,
             "line 07 alpha Beta 中x\nline 08 alpha Beta 中x\nline 09 alpha Beta 中x"
         );
+    }
+
+    #[test]
+    fn osc_7502_turns_mark_rows_that_follow_scrollback_and_serve_as_jump_stops() {
+        let mut term = Terminal::new_with_config(20, 4, 10, 20, &Theme::kanagawa(), 1000)
+            .expect("terminal init");
+
+        // Probe before DA1 answers 7502 first.
+        term.vt_write(b"\x1b]7502;?\x07\x1b[c");
+        let writes = term.take_pty_writes();
+        assert_eq!(writes[0], osc7502::PROBE_RESPONSE);
+
+        // Three lines of output, then a begin in the middle of a chunk: the mark is the row the
+        // cursor is on right after the sequence (row 3), not where the chunk ends.
+        let data = osc7501::encode_b64("I fixed it.\n".as_bytes());
+        term.vt_write(
+            b"a\r\nb\r\nc\r\n\x1b]7502;t=begin:id=1:app=claude-code\x1b\\reply\r\nmore\r\n\
+              \x1b]7502;t=da",
+        );
+        // 8-bit ST (0x9c) on the data chunk.
+        let mut tail = format!("ta:id=1:seq=0:d={data}").into_bytes();
+        tail.push(0x9c);
+        tail.extend_from_slice(b"\x1b]7502;t=end:id=1:n=12\x07");
+        term.vt_write(&tail);
+        let events = term.take_events();
+        let turn: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                TerminalEvent::AgentTurn(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turn.len(), 3, "{events:?}");
+        let TurnMessage::Begin {
+            mark: Some(mark),
+            ref app,
+            ..
+        } = turn[0]
+        else {
+            panic!("begin without mark: {turn:?}");
+        };
+        assert_eq!(app.as_deref(), Some("claude-code"));
+        assert_eq!(
+            turn[1],
+            TurnMessage::Data {
+                id: "1".into(),
+                seq: 0,
+                data: b"I fixed it.\n".to_vec()
+            }
+        );
+        assert_eq!(
+            turn[2],
+            TurnMessage::End {
+                id: "1".into(),
+                n: Some(12)
+            }
+        );
+        assert_eq!(term.mark_row(mark), Some(3));
+
+        // Scrolling into scrollback keeps the mark on the same content row.
+        for i in 0..10 {
+            term.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(term.mark_row(mark), Some(3));
+        let row_text = term.extract_screen_range(3, 0, 3, 19, ExtractMode::Line);
+        assert_eq!(row_text.trim_end(), "reply");
+
+        // The mark is a jump stop (no OSC 133 prompts in this terminal).
+        assert!(term.jump_to_anchor(-1, &[3]));
+        assert_eq!(term.scrollbar().offset, 3);
+        assert!(!term.jump_to_prompt(-1));
+
+        // Alternate screen: primary-screen marks are not reported.
+        term.vt_write(b"\x1b[?1049h");
+        assert_eq!(term.mark_row(mark), None);
+        term.vt_write(b"\x1b[?1049l");
+        assert_eq!(term.mark_row(mark), Some(3));
+
+        assert_eq!(term.mark_count(), 1);
+        term.release_mark(mark);
+        assert_eq!(term.mark_count(), 0);
+        assert_eq!(term.mark_row(mark), None);
+
+        // A 7502 sequence must not be mistaken for 7501 (or vice versa).
+        term.vt_write(b"\x1b]7502;state=working\x07\x1b]7501;t=begin:id=2\x07");
+        assert!(term.take_events().is_empty());
     }
 
     #[test]

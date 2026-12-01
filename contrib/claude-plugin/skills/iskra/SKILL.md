@@ -39,6 +39,7 @@ iskra status api-tests       # just one target
 iskra attention --json       # agents waiting for the user, then errored, then done
 iskra capture 42 -n 80       # the last 80 lines of a pane, scrollback included
 iskra capture 42 --last-output   # output of the last finished shell command (needs OSC 133 prompts)
+iskra capture 42 --last-turn     # the last reply of the agent in pane 42, as clean text (add --json for metadata)
 ```
 
 In `iskra status --json`, each pane has `id`, `process`, `cwd`, `focused`, and an `agent` object
@@ -67,6 +68,7 @@ iskra send 42 "cargo test" --enter             # text, then Enter
 iskra send-keys 42 C-c                         # named keys: Enter, Tab, Esc, Up, C-c, F5, ...
 iskra send api-tests -f /tmp/brief.md --enter  # a file's contents
 iskra send 42 --from-last-output 17            # pane 17's last command output, as one paste
+iskra send 42 --from-last-turn 17              # the last reply of the agent in pane 17, labelled with its source
 ```
 
 `iskra send` refuses a pane whose agent is `waiting` for the user (exit code 3), so you never

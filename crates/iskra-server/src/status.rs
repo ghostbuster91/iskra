@@ -119,6 +119,11 @@ impl ProgramStatusStore {
         }
     }
 
+    /// Whether any record names an `app`, i.e. the pane runs a reported agent.
+    pub fn has_app(&self) -> bool {
+        self.records.values().any(|r| r.app.is_some())
+    }
+
     /// Return the materialized record for `id` (`None` for the root record), if present.
     pub fn status_for(&self, id: Option<&str>) -> Option<WireAgentStatus> {
         let key = id.unwrap_or("");

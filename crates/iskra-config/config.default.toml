@@ -86,9 +86,9 @@ claude = "1"
 codex = "y"
 
 [agents]
-# Sending command output to an agent (Copy Mode `a`, palette "Agent: Send Last Command Output",
-# hint action SEND, `iskra send --from-last-output`). Output above this many bytes is written to a
-# file and pasted as `@<path>`; 0 always uses a file.
+# Sending command output or an agent's reply to an agent (Copy Mode `a`, palette "Agent: Send Last
+# Command Output / Agent Reply", hint action SEND, `iskra send --from-last-output|--from-last-turn`).
+# Text above this many bytes is written to a file and pasted as `@<path>`; 0 always uses a file.
 send_inline_max_bytes = 16384
 # Where those files go (mode 0600, pruned after a day). `~` and `$VAR` expand; a relative path is
 # resolved against the agent pane's cwd, e.g. ".iskra/context" for an agent sandboxed to its worktree.

@@ -33,9 +33,10 @@ use iskra_gui::text::TextEngine;
 use iskra_gui::watch::ConfigWatcher;
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg,
-    TabId, WireAgentState, WireAgentStatus, WireBlockedKind, WireEvent, WireEventKind,
-    WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WirePlacement,
-    WireProgressState, WireScrollbar, WireUiPromptResult, default_socket_path,
+    TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
+    WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
+    WirePlacement, WireProgressState, WireScrollbar, WireTurnMeta, WireUiPromptResult,
+    default_socket_path,
 };
 
 /// Summary and body for an agent notification, e.g. "claude-code wants permission" /
@@ -47,6 +48,8 @@ struct PendingAgentSend {
     text: Option<String>,
     /// Command output gets a header (or a context file); hint text is pasted as-is.
     is_output: bool,
+    /// Set when the block turned out to be an agent turn (`OSC 7502`): the header says "Reply".
+    turn: Option<WireTurnMeta>,
     source_cwd: Option<String>,
     /// Agents offered in the picker; non-empty while it's open.
     candidates: Vec<agent_send::AgentCandidate>,
@@ -1333,15 +1336,18 @@ impl App {
             ServerMsg::ExtractedText { text, .. } => {
                 self.finish_yank(text, true);
             }
-            ServerMsg::CommandOutputRange { pane, text, .. }
-                if self
-                    .agent_send
-                    .as_ref()
-                    .is_some_and(|p| p.source == pane && p.text.is_none()) =>
+            ServerMsg::CommandOutputRange {
+                pane, text, turn, ..
+            } if self
+                .agent_send
+                .as_ref()
+                .is_some_and(|p| p.source == pane && p.text.is_none()) =>
             {
-                self.on_agent_send_output(pane, text);
+                self.on_agent_send_output(pane, text, turn);
             }
-            ServerMsg::CommandOutputRange { pane, range, text } => {
+            ServerMsg::CommandOutputRange {
+                pane, range, text, ..
+            } => {
                 if let Some(txt) = text {
                     let exit_cm = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
                     self.finish_yank(txt, exit_cm);
@@ -1372,7 +1378,7 @@ impl App {
                 } else {
                     self.show_toast(
                         "Command output",
-                        "No OSC 133 output found",
+                        "No command output or agent reply found",
                         Duration::from_millis(1600),
                     );
                 }
@@ -1524,6 +1530,7 @@ impl App {
             source,
             text,
             is_output,
+            turn: None,
             source_cwd: None,
             candidates: Vec::new(),
         });
@@ -1532,13 +1539,19 @@ impl App {
                 pane: source,
                 at_row,
                 yank: true,
+                source: WireBlockSource::Any,
             });
         } else {
             let _ = self.client.send(&ClientMsg::GetOverview);
         }
     }
 
-    fn on_agent_send_output(&mut self, pane: PaneId, text: Option<String>) {
+    fn on_agent_send_output(
+        &mut self,
+        pane: PaneId,
+        text: Option<String>,
+        turn: Option<WireTurnMeta>,
+    ) {
         if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane) {
             self.copy_mode = None;
             self.request_redraw();
@@ -1547,6 +1560,7 @@ impl App {
             Some(t) => {
                 if let Some(p) = self.agent_send.as_mut() {
                     p.text = Some(t);
+                    p.turn = turn;
                 }
                 let _ = self.client.send(&ClientMsg::GetOverview);
             }
@@ -1554,7 +1568,7 @@ impl App {
                 self.agent_send = None;
                 self.show_toast(
                     "Send to agent",
-                    "No OSC 133 output found",
+                    "No command output or agent reply found",
                     Duration::from_millis(1600),
                 );
             }
@@ -1606,6 +1620,12 @@ impl App {
             match iskra_config::agents::build_context_payload(
                 &self.config.agents,
                 p.source.0,
+                match &p.turn {
+                    Some(t) => iskra_config::agents::ContextKind::Reply {
+                        app: t.app.as_deref(),
+                    },
+                    None => iskra_config::agents::ContextKind::Output,
+                },
                 p.source_cwd.as_deref(),
                 target.cwd.as_deref(),
                 &text,
@@ -1675,6 +1695,7 @@ impl App {
                     pane,
                     at_row,
                     yank: true,
+                    source: WireBlockSource::Any,
                 });
             }
             CopyCommand::SelectCommandOutput { at_row } => {
@@ -1682,6 +1703,7 @@ impl App {
                     pane,
                     at_row,
                     yank: false,
+                    source: WireBlockSource::Any,
                 });
             }
             CopyCommand::SearchScrollback { query } => {
@@ -2385,6 +2407,7 @@ impl App {
                         pane,
                         at_row: None,
                         yank: true,
+                        source: WireBlockSource::Any,
                     });
                 }
             }
@@ -2394,6 +2417,7 @@ impl App {
                         pane,
                         at_row: None,
                         yank: false,
+                        source: WireBlockSource::Any,
                     });
                 }
             }

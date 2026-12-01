@@ -21,9 +21,12 @@ use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
     PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
     TabInfo, TabOverview, UiPromptId, WireAgentSession, WireAgentState, WireAgentStatus,
-    WireBlockedKind, WireEvent, WireEventKind, WireUiPromptKind, WireUiPromptResult,
+    WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireTurnMeta, WireTurnOp,
+    WireUiPromptKind, WireUiPromptResult,
 };
-use iskra_vt::{KittyGraphicsOptions, Terminal, TerminalEvent, Theme};
+use iskra_vt::{
+    ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
+};
 
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
@@ -35,6 +38,7 @@ use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
+use crate::turns::{DoneTurn, PaneTurns, TurnAt};
 
 type ClientId = u64;
 
@@ -105,6 +109,8 @@ struct Pane {
     status_store: ProgramStatusStore,
     /// Agent conversation reported by the agent's hooks (`SetAgentSession`); opaque here.
     agent_session: Option<Box<WireAgentSession>>,
+    /// Agent turns (`OSC 7502` / `iskra set-turn`), created on the first turn message.
+    turns: Option<Box<PaneTurns>>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
@@ -1153,7 +1159,12 @@ impl ServerState {
             }
             ClientMsg::JumpPrompt { pane, delta } => {
                 let moved = if let Some(p) = self.panes.get_mut(&pane) {
-                    let moved = p.terminal.jump_to_prompt(delta);
+                    let anchors = p
+                        .turns
+                        .as_deref()
+                        .map(|t| t.anchor_rows(|m| p.terminal.mark_row(m)))
+                        .unwrap_or_default();
+                    let moved = p.terminal.jump_to_anchor(delta, &anchors);
                     if moved {
                         p.scrolled_up = !p.terminal.viewport_active();
                     }
@@ -1171,26 +1182,30 @@ impl ServerState {
                     self.broadcast_pane_frame(pane, true);
                 }
             }
-            ClientMsg::QueryCommandOutput { pane, at_row, yank } => {
+            ClientMsg::QueryCommandOutput {
+                pane,
+                at_row,
+                yank,
+                source,
+            } => {
                 if let Some(p) = self.panes.get(&pane) {
-                    let (range, text) = if yank {
-                        match p.terminal.extract_command_output(at_row) {
-                            Some((sr, er, txt)) => (Some((sr, er)), Some(txt)),
-                            None => (None, None),
-                        }
-                    } else {
-                        (p.terminal.command_output_range(at_row), None)
-                    };
+                    let (range, text, turn) = resolve_block(p, at_row, yank, source);
                     if self.debug_osc {
                         eprintln!(
-                            "[iskra:osc] pane={} osc133 query_output at_row={at_row:?} yank={yank} range={range:?} bytes={}",
+                            "[iskra:osc] pane={} query_output at_row={at_row:?} yank={yank} source={source:?} turn={} range={range:?} bytes={}",
                             pane.0,
+                            turn.is_some(),
                             text.as_ref().map_or(0, String::len)
                         );
                     }
                     self.send_to_client(
                         client_id,
-                        &ServerMsg::CommandOutputRange { pane, range, text },
+                        &ServerMsg::CommandOutputRange {
+                            pane,
+                            range,
+                            text,
+                            turn,
+                        },
                     );
                 } else {
                     self.send_to_client(
@@ -1991,6 +2006,26 @@ impl ServerState {
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 }
             }
+            ClientMsg::SetTurn { pane, op } => {
+                let app = match &op {
+                    WireTurnOp::Begin { app, .. } | WireTurnOp::End { app, .. } => app.as_deref(),
+                    WireTurnOp::Abort => None,
+                };
+                let message = if app.is_some_and(|a| !iskra_vt::osc7501::is_valid_app(a)) {
+                    Some(format!("invalid agent app `{}`", app.unwrap_or_default()))
+                } else if !self.panes.contains_key(&pane) {
+                    Some(format!("pane {} not found", pane.0))
+                } else {
+                    None
+                };
+                match message {
+                    Some(message) => self.send_to_client(client_id, &ServerMsg::Error { message }),
+                    None => {
+                        self.set_turn_ipc(pane, op);
+                        self.send_to_client(client_id, &ServerMsg::Ok);
+                    }
+                }
+            }
             ClientMsg::SetAgentSession { pane, session } => {
                 let checked = match session.as_ref().map(WireAgentSession::validate) {
                     Some(Err(e)) => Err(e),
@@ -2555,6 +2590,7 @@ impl ServerState {
                 cwd_dirty: false,
                 status_store: ProgramStatusStore::default(),
                 agent_session: None,
+                turns: None,
                 scrolled_up: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
@@ -3278,6 +3314,7 @@ impl ServerState {
                         exit_code,
                     });
                 }
+                TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
                 TerminalEvent::ProgramStatus(rep) => {
                     let wire_state = program_status_state_to_wire(rep.state);
                     let wire_kind = rep.kind.map(blocked_kind_to_wire);
@@ -3363,6 +3400,147 @@ impl ServerState {
         self.broadcast_layout_and_frames(sid, false);
         self.broadcast_overview_if_needed();
         self.resolve_waiters();
+    }
+
+    /// An in-band `OSC 7502` message. Following the spec's trust rule, turns are accepted only
+    /// while the pane runs a reported agent (an `OSC 7501` record with `app`).
+    fn on_agent_turn(&mut self, pane_id: PaneId, msg: TurnMessage) {
+        let want_meta = self.event_subscriber_count > 0;
+        let debug = self.debug_osc;
+        let now = Self::unix_now_ms();
+        let Some(p) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        if !p.status_store.has_app() {
+            if debug {
+                eprintln!(
+                    "[iskra:osc] pane={} osc7502 ignored (no agent status with app) id={}",
+                    pane_id.0,
+                    msg.id()
+                );
+            }
+            if let TurnMessage::Begin { mark: Some(m), .. } = msg {
+                p.terminal.release_mark(m);
+            }
+            return;
+        }
+        if debug && !matches!(msg, TurnMessage::Data { .. }) {
+            eprintln!("[iskra:osc] pane={} osc7502 {msg:?}", pane_id.0);
+        }
+        let mut released = Vec::new();
+        let turns = p.turns.get_or_insert_with(Default::default);
+        let finished = match msg {
+            TurnMessage::Begin {
+                id,
+                app,
+                prompt,
+                mark,
+                ..
+            } => {
+                turns.begin(id, app, prompt, mark, &mut released);
+                None
+            }
+            TurnMessage::Data { id, seq, data } => {
+                turns.data(&id, seq, &data);
+                None
+            }
+            TurnMessage::End { id, n } => {
+                let end = p.terminal.mark_cursor_row();
+                turns
+                    .end(&id, n, end, now, &mut released)
+                    .map(|t| finished_info(t, want_meta))
+            }
+            TurnMessage::Abort { id } => {
+                turns.abort(&id, &mut released);
+                None
+            }
+        };
+        self.after_turn_change(pane_id, released, finished);
+    }
+
+    /// A turn step reported over IPC (`iskra set-turn`), for agents that don't emit `OSC 7502`.
+    fn set_turn_ipc(&mut self, pane_id: PaneId, op: WireTurnOp) {
+        let want_meta = self.event_subscriber_count > 0;
+        let now = Self::unix_now_ms();
+        let Some(p) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        if self.debug_osc {
+            eprintln!(
+                "[iskra:osc] pane={} set_turn {}",
+                pane_id.0,
+                match &op {
+                    WireTurnOp::Begin { .. } => "begin".to_string(),
+                    WireTurnOp::End { text, .. } => format!("end bytes={}", text.len()),
+                    WireTurnOp::Abort => "abort".to_string(),
+                }
+            );
+        }
+        let mut released = Vec::new();
+        let finished = match op {
+            WireTurnOp::Begin { app, prompt } => {
+                let mark = mark_turn_start(&mut p.terminal, prompt.as_deref());
+                let prompt = prompt.as_deref().and_then(|t| {
+                    iskra_vt::osc7502::sanitize_preview(
+                        t,
+                        iskra_vt::osc7502::MAX_PROMPT_DECODED_BYTES,
+                    )
+                });
+                p.turns.get_or_insert_with(Default::default).begin_ipc(
+                    app,
+                    prompt,
+                    mark,
+                    &mut released,
+                );
+                None
+            }
+            WireTurnOp::End { app, text } => {
+                let end = p.terminal.mark_cursor_row();
+                let turn = p.turns.get_or_insert_with(Default::default).end_ipc(
+                    app,
+                    text,
+                    end,
+                    now,
+                    &mut released,
+                );
+                Some(finished_info(turn, want_meta))
+            }
+            WireTurnOp::Abort => {
+                if let Some(t) = p.turns.as_mut() {
+                    t.abort_ipc(&mut released);
+                }
+                None
+            }
+        };
+        self.after_turn_change(pane_id, released, finished);
+    }
+
+    fn after_turn_change(
+        &mut self,
+        pane_id: PaneId,
+        released: Vec<MarkId>,
+        finished: Option<(u64, Option<WireTurnMeta>)>,
+    ) {
+        let Some(p) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        for m in released {
+            p.terminal.release_mark(m);
+        }
+        let Some((bytes, meta)) = finished else {
+            return;
+        };
+        let (sid, tab) = (p.session_id, p.tab_id);
+        if self.debug_osc {
+            eprintln!("[iskra:osc] pane={} turn finished bytes={bytes}", pane_id.0);
+        }
+        if let Some(meta) = meta {
+            self.emit_session_event(sid, || WireEventKind::AgentTurnFinished {
+                tab,
+                pane: pane_id,
+                turn: Box::new(meta),
+            });
+        }
     }
 
     fn set_pane_agent_session(&mut self, pane_id: PaneId, session: Option<WireAgentSession>) {
@@ -4411,6 +4589,109 @@ struct SocketGuard {
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Byte count (for logs) and, when someone subscribes to events, the metadata of a finished turn.
+fn finished_info(turn: &DoneTurn, want_meta: bool) -> (u64, Option<WireTurnMeta>) {
+    (turn.meta.bytes, want_meta.then(|| turn.meta.clone()))
+}
+
+/// Mark where a turn reported over IPC starts. A TUI agent echoes the prompt near the cursor,
+/// usually a few rows above it, and a hook can't know where. So look bottom-up from the cursor row
+/// to the top of the active area for the prompt's first line, falling back to the cursor row.
+fn mark_turn_start(term: &mut Terminal, prompt: Option<&str>) -> Option<MarkId> {
+    let cursor = term.cursor_active_row()?;
+    let needle: Option<String> = prompt
+        .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
+        .map(|l| l.chars().take(32).collect())
+        .filter(|n: &String| n.chars().count() >= 3);
+    if let Some(needle) = needle {
+        let sb = term.scrollbar();
+        let top = sb.total.saturating_sub(sb.len);
+        for y in (0..=cursor).rev() {
+            let row = top + u64::from(y);
+            let text = term.extract_screen_range(row, 0, row, u16::MAX, ExtractMode::Line);
+            if text.contains(&needle) {
+                return term.mark_active_row(y);
+            }
+        }
+    }
+    term.mark_active_row(cursor)
+}
+
+type Block = (Option<(u64, u64)>, Option<String>, Option<WireTurnMeta>);
+
+/// The OSC 133 output block or agent turn a `QueryCommandOutput` targets (see its docs).
+fn resolve_block(p: &Pane, at_row: Option<u64>, yank: bool, source: WireBlockSource) -> Block {
+    let term = &p.terminal;
+    let command = || -> Block {
+        if yank {
+            match term.extract_command_output(at_row) {
+                Some((sr, er, txt)) => (Some((sr, er)), Some(txt), None),
+                None => (None, None, None),
+            }
+        } else {
+            (term.command_output_range(at_row), None, None)
+        }
+    };
+    if source == WireBlockSource::Command {
+        return command();
+    }
+    let row_of = |m: MarkId| term.mark_row(m);
+    let turn_block = |t: &DoneTurn| -> Block {
+        let begin = t.begin.and_then(row_of);
+        let end = t.end.and_then(row_of);
+        let range = begin.map(|b| (b, end.filter(|&e| e >= b).unwrap_or(b)));
+        (
+            range,
+            yank.then(|| t.text.to_string()),
+            Some(t.meta.clone()),
+        )
+    };
+    let turns = p.turns.as_deref();
+    let last_done = turns.and_then(|t| t.last_done());
+
+    // The turn the query lands on, and the row its start mark is on (`None` without a mark).
+    let (turn, turn_start): (Option<&DoneTurn>, Option<u64>) = match (turns, at_row) {
+        (None, _) => (None, None),
+        (Some(t), Some(row)) => match t.turn_at(row, row_of) {
+            Some(TurnAt::Done(i, start)) => (t.done(i), Some(start)),
+            // Still in progress: fall back to the previous completed turn, as an idle prompt
+            // falls back to the previous command.
+            Some(TurnAt::Open(start)) => (t.last_done_index().and_then(|i| t.done(i)), Some(start)),
+            None => (None, None),
+        },
+        (Some(_), None) => (
+            last_done,
+            last_done.and_then(|t| t.begin.or(t.end)).and_then(row_of),
+        ),
+    };
+    if source == WireBlockSource::Turn {
+        return turn.map(turn_block).unwrap_or((None, None, None));
+    }
+    let Some(turn) = turn else {
+        return command();
+    };
+    let use_turn = match at_row {
+        // Whichever anchor is nearer above the row: a shell prompt or a turn start.
+        Some(row) => {
+            turn_start.is_some_and(|t| term.prompt_row_at_or_above(row).is_none_or(|p| t >= p))
+        }
+        // The newer of the last command output and the last turn. A turn without marks wins
+        // while the pane runs a reported agent.
+        None => match (turn_start, term.command_output_range(None)) {
+            // A turn starting on the command's first output row (the agent's own command)
+            // is the turn.
+            (Some(t), Some((sr, _))) => t >= sr,
+            (Some(_), None) => true,
+            (None, cmd) => cmd.is_none() || p.status_store.has_app(),
+        },
+    };
+    if use_turn {
+        turn_block(turn)
+    } else {
+        command()
     }
 }
 
@@ -6907,6 +7188,191 @@ mod tests {
     }
 
     #[test]
+    fn agent_turns_in_band_and_over_ipc_are_queryable_blocks() {
+        let sock = temp_sock("turns");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut gui = connect_ready(&sock);
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("turns".to_string()),
+                cols: 60,
+                rows: 10,
+                cell_width_px: 10,
+                cell_height_px: 20,
+            },
+        )
+        .unwrap();
+        let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+            Some(ServerMsg::Attached { pane, .. }) => pane,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        let mut sub = connect_ready(&sock);
+        write_frame_blocking(
+            &mut sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: Some("turns".to_string()),
+                filters: vec!["agent.turn_finished".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut sub).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let mut ctl = connect_ready(&sock);
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let reply = iskra_vt::osc7501::encode_b64(b"I fixed it.\nAll green.");
+        // A turn before any agent status is ignored (trust rule); then a shell command block,
+        // an agent status with `app`, and a complete in-band turn.
+        let script = format!(
+            concat!(
+                "printf '\\033[2J\\033[H",
+                "\\033]7502;t=begin:id=0\\007\\033]7502;t=data:id=0:seq=0:d={r}\\007\\033]7502;t=end:id=0\\007",
+                "\\033]133;A\\007$ \\033]133;B\\007agent\\r\\n\\033]133;C\\007",
+                "\\033]7501;state=working:app=fake\\007",
+                "\\033]7502;t=begin:id=1:app=fake\\007> fix it\\r\\nthinking\\r\\n",
+                "\\033]7502;t=data:id=1:seq=0:d={r}\\007\\033]7502;t=end:id=1:n=22\\007'\n"
+            ),
+            r = reply
+        );
+        assert_eq!(
+            rpc(ClientMsg::SendText {
+                pane,
+                text: script,
+                refuse_if_waiting: false,
+                bracketed: false,
+            }),
+            Some(ServerMsg::Ok)
+        );
+
+        let wait_turn = |sub: &mut UnixStream| -> WireTurnMeta {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if let Ok(Some(ServerMsg::Event(ev))) = read_frame_blocking::<_, ServerMsg>(sub)
+                    && let WireEventKind::AgentTurnFinished { pane: p, turn, .. } = ev.kind
+                    && p == pane
+                {
+                    return *turn;
+                }
+            }
+            panic!("expected agent.turn_finished");
+        };
+        let meta = wait_turn(&mut sub);
+        assert_eq!(meta.app.as_deref(), Some("fake"));
+        assert_eq!((meta.bytes, meta.lines), (22, 2));
+
+        // The last block of an agent pane is its turn, with the reported text (not the screen).
+        let (range, text, turn) = match rpc(ClientMsg::QueryCommandOutput {
+            pane,
+            at_row: None,
+            yank: true,
+            source: WireBlockSource::Any,
+        }) {
+            Some(ServerMsg::CommandOutputRange {
+                range, text, turn, ..
+            }) => (range, text, turn),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(text.as_deref(), Some("I fixed it.\nAll green."));
+        assert_eq!(turn, Some(meta.clone()));
+        let (start, end) = range.expect("turn has marks");
+        assert!(end >= start + 2, "{start}..{end}");
+
+        // Positional: a row inside the turn finds it; `Command` still sees only OSC 133.
+        match rpc(ClientMsg::QueryCommandOutput {
+            pane,
+            at_row: Some(start + 1),
+            yank: false,
+            source: WireBlockSource::Any,
+        }) {
+            Some(ServerMsg::CommandOutputRange {
+                range,
+                text: None,
+                turn: Some(_),
+                ..
+            }) => assert_eq!(range, Some((start, end))),
+            other => panic!("unexpected {other:?}"),
+        }
+        match rpc(ClientMsg::QueryCommandOutput {
+            pane,
+            at_row: None,
+            yank: true,
+            source: WireBlockSource::Command,
+        }) {
+            Some(ServerMsg::CommandOutputRange { turn: None, .. }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // IPC side channel.
+        assert_eq!(
+            rpc(ClientMsg::SetTurn {
+                pane,
+                op: WireTurnOp::Begin {
+                    app: Some("claude-code".into()),
+                    prompt: Some("second\nprompt".into()),
+                },
+            }),
+            Some(ServerMsg::Ok)
+        );
+        assert_eq!(
+            rpc(ClientMsg::SetTurn {
+                pane,
+                op: WireTurnOp::End {
+                    app: None,
+                    text: "Second reply.".into(),
+                },
+            }),
+            Some(ServerMsg::Ok)
+        );
+        let meta2 = wait_turn(&mut sub);
+        assert_eq!(meta2.app.as_deref(), Some("claude-code"));
+        assert_eq!(meta2.prompt.as_deref(), Some("second prompt"));
+        match rpc(ClientMsg::QueryCommandOutput {
+            pane,
+            at_row: None,
+            yank: true,
+            source: WireBlockSource::Turn,
+        }) {
+            Some(ServerMsg::CommandOutputRange {
+                text: Some(t),
+                turn: Some(m),
+                ..
+            }) => {
+                assert_eq!(t, "Second reply.");
+                assert_eq!(m, meta2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            rpc(ClientMsg::SetTurn {
+                pane,
+                op: WireTurnOp::Begin {
+                    app: Some("bad app".into()),
+                    prompt: None,
+                },
+            }),
+            Some(ServerMsg::Error { .. })
+        ));
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock);
+        srv.join().unwrap();
+    }
+
+    #[test]
     fn osc133_command_output_query_command_finished_event_and_osc11_reset_over_ipc() {
         let sock = temp_sock("osc133-osc11");
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -6999,6 +7465,7 @@ mod tests {
                 pane,
                 at_row: None,
                 yank: true,
+                source: WireBlockSource::Any,
             },
         )
         .unwrap();
@@ -7007,6 +7474,7 @@ mod tests {
                 pane: p,
                 range: Some((sr, er)),
                 text: Some(txt),
+                turn: None,
             }) => {
                 assert_eq!(p, pane);
                 assert_eq!(txt, "hello_out_1\nhello_out_2");
@@ -7021,6 +7489,7 @@ mod tests {
                 pane,
                 at_row: Some(sr),
                 yank: false,
+                source: WireBlockSource::Any,
             },
         )
         .unwrap();
@@ -7030,6 +7499,7 @@ mod tests {
                 pane,
                 range: Some((sr, er)),
                 text: None,
+                turn: None,
             })
         );
 

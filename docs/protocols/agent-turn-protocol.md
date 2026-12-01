@@ -32,7 +32,7 @@ duplicate wins. One sequence is at most **4,096 bytes**; a longer one is discard
 
 | `t=` | Keys | Meaning |
 | :--- | :--- | :--- |
-| `begin` | `id`, `app`?, `fmt`?, `prompt`? | A turn starts. The terminal may record the cursor row as a "turn start" mark. |
+| `begin` | `id`, `app`?, `fmt`?, `prompt`? | A turn starts. The terminal may record the cursor row as a "turn start" mark (see Screen marks). |
 | `data` | `id`, `seq`, `d` | One chunk of the reply. `d` = standard Base64 (padding optional) of UTF-8 bytes. |
 | `end` | `id`, `n`? | The turn is complete. `n` = total decoded byte count, for verification. |
 | `abort` | `id` | Discard the turn (cancelled or interrupted). |
@@ -54,7 +54,19 @@ arguments and tool output unless the agent showed them as part of the reply.
 
 - Decoded reply: at most **1 MiB** per turn. Above that the terminal keeps the first 1 MiB and marks the
   turn `truncated`. Agents should not send more.
-- The terminal keeps **only the latest completed turn** per pane (history is optional for terminals).
+- The terminal must keep at least the latest completed turn per pane. History is optional (iskra
+  keeps the last 32 turns, at most 4 MiB, per pane).
+
+### Screen marks
+
+A terminal may record the cursor row as it is right after a `begin` sequence (before the bytes that
+follow it) as the turn's start, and use it like an `OSC 133` prompt mark: a stop for "jump to
+previous/next prompt", and the anchor that maps a screen row back to a turn (so copying "the block
+under the cursor" copies that turn's reply). Because a TUI rewrites its rows constantly, the mark
+should follow the row (e.g. a tracked position), not be stored as a flag in the row's cells.
+
+Agents should therefore emit `begin` when the turn becomes visible: after the prompt is echoed and
+before the reply is drawn. Content stays authoritative; the mark is only navigation.
 
 ### Feature detection
 
@@ -96,7 +108,8 @@ pane. The protocol has no authentication. Terminals must therefore:
 
 1. Is `7502` free? Check it against known OSC registries and coordinate with the `OSC 7501` / Rex
    authors before calling this a standard.
-2. Should `begin`/`end` also give screen marks (turn-start rows) for Copy Mode "jump to previous turn",
-   or should that stay terminal-specific?
-3. Should a turn optionally carry a structured part (a list of files touched, the final tool calls)?
+2. Should a turn optionally carry a structured part (a list of files touched, the final tool calls)?
    Out of scope for v1.
+
+Resolved: `begin` doubles as a screen mark (see Screen marks); how a terminal uses it is up to the
+terminal.

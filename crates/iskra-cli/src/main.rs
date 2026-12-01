@@ -7,6 +7,7 @@ mod harness;
 mod json;
 mod json_parse;
 mod skill;
+mod turn;
 mod wt;
 
 use std::io::{BufRead, Write};
@@ -24,8 +25,8 @@ use iskra_config::{
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
-    WireAgentState, WireBlockedKind, WireEvent, WireEventKind, WirePickOption, WireTheme,
-    WireUiPromptKind, WireUiPromptResult, default_socket_path,
+    WireAgentState, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WirePickOption,
+    WireTheme, WireTurnMeta, WireUiPromptKind, WireUiPromptResult, default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -419,39 +420,69 @@ fn pane_cwd(overview: &[SessionOverview], pane: PaneId) -> Option<String> {
         .and_then(|p| p.cwd.clone())
 }
 
-/// `iskra send <agent> --from-last-output SRC`: SRC's last OSC 133 output under a header line,
-/// or a context file reference when it exceeds `[agents] send_inline_max_bytes`.
+/// The last OSC 133 output (`turn: false`) or completed agent turn (`turn: true`) of `pane`,
+/// with the turn's metadata. Fails (exit 1) when there is none.
+fn last_block(socket: &Path, pane: PaneId, turn: bool) -> (String, Option<WireTurnMeta>) {
+    let source = if turn {
+        WireBlockSource::Turn
+    } else {
+        WireBlockSource::Command
+    };
+    match rpc(
+        socket,
+        ClientMsg::QueryCommandOutput {
+            pane,
+            at_row: None,
+            yank: true,
+            source,
+        },
+    ) {
+        Ok(ServerMsg::CommandOutputRange {
+            text: Some(text),
+            turn: meta,
+            ..
+        }) => (text, meta),
+        Ok(ServerMsg::CommandOutputRange { text: None, .. }) if turn => fail_code(
+            1,
+            format!(
+                "no agent turn recorded in pane {} (the agent needs OSC 7502 or `iskra set-turn` hooks)",
+                pane.0
+            ),
+        ),
+        Ok(ServerMsg::CommandOutputRange { text: None, .. }) => fail_code(
+            1,
+            format!("no OSC 133 command output found in pane {}", pane.0),
+        ),
+        Ok(ServerMsg::Error { message }) => fail(message),
+        Ok(other) => fail(format!("unexpected reply: {other:?}")),
+        Err(e) => fail(e),
+    }
+}
+
+/// `iskra send <agent> --from-last-output|--from-last-turn SRC`: SRC's last OSC 133 output or
+/// agent reply under a header line, or a context file reference when it exceeds
+/// `[agents] send_inline_max_bytes`.
 fn last_output_payload(
     socket: &Path,
     overview: &[SessionOverview],
     source: &str,
     target: PaneId,
+    turn: bool,
 ) -> String {
     let src = resolve_target_panes(overview, source)
         .unwrap_or_else(|(code, msg)| fail_code(code, msg))[0];
-    let output = match rpc(
-        socket,
-        ClientMsg::QueryCommandOutput {
-            pane: src,
-            at_row: None,
-            yank: true,
+    let (output, meta) = last_block(socket, src, turn);
+    let kind = match &meta {
+        Some(m) => iskra_config::agents::ContextKind::Reply {
+            app: m.app.as_deref(),
         },
-    ) {
-        Ok(ServerMsg::CommandOutputRange {
-            text: Some(text), ..
-        }) => text,
-        Ok(ServerMsg::CommandOutputRange { text: None, .. }) => fail_code(
-            1,
-            format!("no OSC 133 command output found in pane {}", src.0),
-        ),
-        Ok(ServerMsg::Error { message }) => fail(message),
-        Ok(other) => fail(format!("unexpected reply: {other:?}")),
-        Err(e) => fail(e),
+        None => iskra_config::agents::ContextKind::Output,
     };
     let (cfg, _) = Config::load_from_path(&default_config_path()).unwrap_or_else(|e| fail(e));
     iskra_config::agents::build_context_payload(
         &cfg.agents,
         src.0,
+        kind,
         pane_cwd(overview, src).as_deref(),
         pane_cwd(overview, target).as_deref(),
         &output,
@@ -471,6 +502,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear)  Report the agent conversation a pane runs\n  \
+           iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
            iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b] [--json]  Fork a pane's agent conversation into a new pane\n  \
            iskra fork [pane] --wt [BRANCH] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab\n  \
            iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
@@ -497,9 +529,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra close-pane [pane_id]               Close pane\n  \
            iskra popup [--width W] [--height H] [--cwd D] [-- cmd...] Open floating PTY popup\n  \
            iskra close-popup                        Close active floating popup\n  \
-           iskra send <target> [<text> | -f FILE | --from-last-output PANE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
+           iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
-           iskra capture <target> [-n LINES | --last-output]  Capture viewport, scrollback tail, or last OSC 133 output\n  \
+           iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
            iskra wt <add|list|open|close|remove|merge|path> ...  Native git worktree manager\n  \
            iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
@@ -658,6 +690,14 @@ fn format_event_human(ev: &WireEvent) -> String {
             Some(s) => format!("pane={} app={} id={}", pane.0, s.app, s.id),
             None => format!("pane={} cleared", pane.0),
         },
+        WireEventKind::AgentTurnFinished { pane, turn, .. } => format!(
+            "pane={} app={} bytes={} lines={}{}",
+            pane.0,
+            turn.app.as_deref().unwrap_or("-"),
+            turn.bytes,
+            turn.lines,
+            if turn.truncated { " truncated" } else { "" }
+        ),
     };
     if detail.is_empty() {
         format!("{}\t{:<20}\t{sess}", ev.seq, ev.kind.event_name())
@@ -2182,15 +2222,21 @@ fn main() {
             ];
             let mut timeout_secs: Option<u64> = None;
             let mut from_last_output: Option<String> = None;
+            let mut from_last_turn = false;
 
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--from-last-output" => {
+                    flag @ ("--from-last-output" | "--from-last-turn") => {
                         i += 1;
-                        from_last_output = Some(args.get(i).cloned().unwrap_or_else(|| {
-                            fail("missing source pane after --from-last-output")
-                        }));
+                        if from_last_output.is_some() {
+                            fail("--from-last-output and --from-last-turn are exclusive");
+                        }
+                        from_last_turn = flag == "--from-last-turn";
+                        from_last_output =
+                            Some(args.get(i).cloned().unwrap_or_else(|| {
+                                fail(format!("missing source pane after {flag}"))
+                            }));
                     }
                     "-f" | "--file" => {
                         i += 1;
@@ -2237,10 +2283,10 @@ fn main() {
                 }
                 i += 1;
             }
-            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE] [--enter] [--force] [--wait]";
+            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--enter] [--force] [--wait]";
             let target = target.unwrap_or_else(|| fail(SEND_USAGE));
             if from_last_output.is_some() && text.is_some() {
-                fail("--from-last-output can't be combined with text or -f");
+                fail("--from-last-output / --from-last-turn can't be combined with text or -f");
             }
             let overview = get_overview_or_fail(&socket);
             let panes = resolve_target_panes(&overview, &target)
@@ -2258,7 +2304,7 @@ fn main() {
             let pane = panes[0];
             let bracketed = from_last_output.is_some();
             let mut payload = match from_last_output.as_deref() {
-                Some(src) => last_output_payload(&socket, &overview, src, pane),
+                Some(src) => last_output_payload(&socket, &overview, src, pane, from_last_turn),
                 None => text.unwrap_or_else(|| fail(SEND_USAGE)),
             };
             if append_enter && !payload.ends_with('\r') && !payload.ends_with('\n') {
@@ -2348,6 +2394,8 @@ fn main() {
             let mut target: Option<String> = None;
             let mut lines: Option<usize> = None;
             let mut last_output = false;
+            let mut last_turn = false;
+            let mut as_json = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2362,6 +2410,8 @@ fn main() {
                     "--last-output" => {
                         last_output = true;
                     }
+                    "--last-turn" => last_turn = true,
+                    "--json" => as_json = true,
                     other if !other.starts_with('-') && target.is_none() => {
                         target = Some(other.to_string());
                     }
@@ -2369,32 +2419,30 @@ fn main() {
                 }
                 i += 1;
             }
-            let target = target.unwrap_or_else(|| {
-                fail("usage: iskra capture <target> [-n LINES | --last-output]")
-            });
+            const CAPTURE_USAGE: &str =
+                "usage: iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]";
+            let target = target.unwrap_or_else(|| fail(CAPTURE_USAGE));
+            if (last_output && last_turn) || (as_json && !last_turn) {
+                fail(CAPTURE_USAGE);
+            }
             let overview = get_overview_or_fail(&socket);
             let panes = resolve_target_panes(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
             let pane = panes[0];
-            if last_output {
-                match rpc(
-                    &socket,
-                    ClientMsg::QueryCommandOutput {
-                        pane,
-                        at_row: None,
-                        yank: true,
-                    },
-                ) {
-                    Ok(ServerMsg::CommandOutputRange {
-                        text: Some(text), ..
-                    }) => println!("{text}"),
-                    Ok(ServerMsg::CommandOutputRange { text: None, .. }) => {
-                        fail_code(1, "no OSC 133 command output found in pane");
+            if last_turn {
+                let (text, meta) = last_block(&socket, pane, true);
+                if as_json {
+                    println!("{}", json::turn(pane, meta.as_ref(), &text));
+                } else {
+                    // Byte-for-byte: the reply as the agent reported it.
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
                     }
-                    Ok(ServerMsg::Error { message }) => fail(message),
-                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
-                    Err(e) => fail(e),
                 }
+            } else if last_output {
+                let (text, _) = last_block(&socket, pane, false);
+                println!("{text}");
             } else {
                 match rpc(&socket, ClientMsg::CapturePane { pane, lines }) {
                     Ok(ServerMsg::CapturedText { text, .. }) => println!("{text}"),
@@ -2474,6 +2522,11 @@ fn main() {
             ) {
                 Ok((tab, pane)) => println!("tab={} pane={}", tab.0, pane.0),
                 Err(e) => fail(e),
+            }
+        }
+        Some("set-turn") => {
+            if let Err(e) = turn::run_set_turn(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
             }
         }
         Some("set-agent-session") => {

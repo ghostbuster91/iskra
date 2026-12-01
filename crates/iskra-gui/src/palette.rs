@@ -1003,7 +1003,7 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::NextAttention),
     );
     push(
-        "Agent: Send Last Command Output".to_string(),
+        "Agent: Send Last Command Output / Agent Reply".to_string(),
         Some("copy mode a".to_string()),
         PaletteAction::Local(LocalAction::SendLastOutputToAgent),
     );
@@ -1055,22 +1055,22 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::StartHints),
     );
     push(
-        "Prompt: Jump to Previous Shell Prompt".to_string(),
+        "Prompt: Jump to Previous Shell Prompt / Agent Turn".to_string(),
         Some("Ctrl+Shift+Up".to_string()),
         PaletteAction::Local(LocalAction::JumpPrompt(-1)),
     );
     push(
-        "Prompt: Jump to Next Shell Prompt".to_string(),
+        "Prompt: Jump to Next Shell Prompt / Agent Turn".to_string(),
         Some("Ctrl+Shift+Down".to_string()),
         PaletteAction::Local(LocalAction::JumpPrompt(1)),
     );
     push(
-        "Prompt: Yank Last Command Output".to_string(),
+        "Prompt: Yank Last Command Output / Agent Reply".to_string(),
         Some("Copy: Y".to_string()),
         PaletteAction::Local(LocalAction::YankLastOutput),
     );
     push(
-        "Prompt: Select Last Command Output".to_string(),
+        "Prompt: Select Last Command Output / Agent Turn".to_string(),
         Some("Copy: O".to_string()),
         PaletteAction::Local(LocalAction::SelectLastOutput),
     );

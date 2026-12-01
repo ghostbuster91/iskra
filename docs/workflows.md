@@ -207,6 +207,49 @@ Files are private (`0600`, directory `0700`) and pruned after a day.
 
 ---
 
+## 3.8. Agent Turns: Jump Between and Copy Agent Replies (`OSC 7502`)
+
+Agent turns behave like shell commands with OSC 133: every turn start is a jump stop, and the block
+under the cursor can be copied or sent. What gets copied is the reply the agent reported, as clean
+Markdown, never the TUI's spinners, tool boxes or hard wraps.
+
+- **Jump:** `Ctrl+Shift+Up` / `Ctrl+Shift+Down` and copy mode `{` / `}` stop at turn starts as well as
+  shell prompts.
+- **Copy:** in copy mode, `y` copies the reply of the turn the cursor is in, `o` selects its rows on
+  screen, and `a` sends it to another agent. Palette `Prompt: Yank Last Command Output / Agent Reply`
+  (and `Select …`) act on the newest block, whichever kind it is. A row belongs to the nearest anchor
+  above it, a shell prompt or a turn start. While a turn is still running, its block falls back to
+  the previous finished turn.
+- **Send:** `Agent: Send Last Command Output / Agent Reply` (or copy mode `a`) pastes
+  `Reply from pane %12 (claude-code, ~/wt/x):` and the reply into the target agent, with the same
+  target rules, `waiting` refusal and context-file threshold as §3.7.
+- **CLI:**
+
+```bash
+iskra capture 12 --last-turn            # the last reply, byte for byte
+iskra capture 12 --last-turn --json     # {"pane":12,"turn":{"app":…,"prompt":…,"bytes":…,"lines":…},"text":…}
+iskra send codex --from-last-turn 12    # pane 12's last reply into the Codex pane
+iskra events --json --filter agent.turn_finished   # an orchestrator's trigger: on a turn, capture, send
+```
+
+**Where turns come from.** The Claude Code plugin (§4.6) reports them from its hooks:
+`UserPromptSubmit` marks the turn start and `Stop` sends the reply (`last_assistant_message`, or the
+transcript's last turn), both through `iskra set-turn --from-claude-hook`. Any other agent or script
+can do the same:
+
+```bash
+iskra set-turn --begin --app my-agent --prompt "fix the test"   # marks the pane's cursor row
+iskra set-turn --end --stdin < reply.md                          # records the reply
+iskra set-turn --abort
+```
+
+An agent can also emit the [Agent Turn Protocol](protocols/agent-turn-protocol.md) in-band (`OSC 7502`
+`begin` / Base64 `data` / `end`, probe with `ESC ] 7502 ; ? ST`). iskra then marks the exact cursor row
+of each `begin`. In-band turns are accepted only while the pane reports an agent status with `app=`
+(§1). iskra keeps the last 32 turns per pane (up to 1 MiB each, 4 MiB in total).
+
+---
+
 ## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
 
 `iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, which previews the highlighted theme live as you move through the list and restores the previous one on `Esc`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.
@@ -357,7 +400,7 @@ dropped when there is no prompt. Placeholders are substituted per argument, neve
 
 ### 4.6. Claude Code plugin
 
-`contrib/claude-plugin/` is a Claude Code plugin with the status hooks (§1), the session hook (§4.5),
+`contrib/claude-plugin/` is a Claude Code plugin with the status hooks (§1), the turn hook (§3.8), the session hook (§4.5),
 the `/iskra:merge` skill, and the `iskra` skill: an agent-facing guide to driving iskra from inside a
 pane (targets, `status`/`capture`, `split`/`send`/`wait`, `input`/`pick`, hidden TUI sessions,
 `wt`, exit codes). Claude Code loads it on its own when `$ISKRA_PANE` is set and the task involves

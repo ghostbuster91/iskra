@@ -116,13 +116,13 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **7A.1** (v20) | Sending the last command's output to an agent as one bracketed paste, or as a context file when it is large. |
 | **Theme import** | Ghostty and iTerm2 theme files, `iskra theme import`, and every theme in the palette picker with live preview. No wire change. |
 | **8** (v21) | Agent session interop: per-pane agent session ids, config-driven agent adapters, `iskra fork` (into a split, tab, popup or new worktree), `iskra review` by a second agent, `iskra handoff`, merging forks back with `iskra wt finish` / `/iskra:merge`, and the Claude Code plugin ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md), [plan](plans/slice-8-agent-session-interop.md)). |
+| **7A.3** (v23) | Agent turns: the Agent Turn Protocol ([`OSC 7502`](protocols/agent-turn-protocol.md)) and its `iskra set-turn` side channel (the Claude Code plugin reports turns from its hooks). Turn starts are tracked rows that prompt jumps stop at, and copy mode `y`/`o`/`a`, yank-last-output and send-to-agent pick a turn's clean reply text the way they pick OSC 133 output. Also `iskra capture --last-turn`, `iskra send --from-last-turn` and the `agent.turn_finished` event ([ADR-0010](adr/0010-agent-replies-in-band-as-content.md)). |
 | **Pane rearranging** (v22) | Swapping the focused pane with any pane in its tab through a label picker (`Ctrl+b S`, `ClientMsg::SwapPanes`, `iskra swap <pane_id>`) and equalizing a tab's split ratios (`Ctrl+b =` / `E`, `ClientMsg::EqualizePanes`, `iskra equalize`). |
 
 ## Roadmap
 
-**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A.1, 7A.2 (the agent-facing `iskra` skill and `iskra skill print`), 7B.0 (the JSON parser) and 7G.2 are in. Still to come:
+**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A (sending output and agent replies to agents, the `iskra` skill, the Agent Turn Protocol), 7B.0 (the JSON parser) and 7G.2 are in. Still to come:
 
-- **7A.3**: the Agent Turn Protocol ([`OSC 7502`](protocols/agent-turn-protocol.md)) and sending an agent's last turn elsewhere.
 - **7B**: permission prompts and questions as a request/response protocol, answered from the sidebar.
 - **7C**: pane annotations, a prompt queue delivered one item per `done`, a review popup and a live diffstat.
 - **7D**: stall detection, a "while you were away" digest and a cost/context meter.

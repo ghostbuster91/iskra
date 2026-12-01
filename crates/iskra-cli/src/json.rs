@@ -1,9 +1,9 @@
 //! Minimal zero-dependency RFC 8259 JSON formatting helpers for `iskra --json` CLI output.
 
 use iskra_proto::{
-    AttentionItem, LayoutSnapshot, PaneOverview, PanePlacement, SessionInfo, SessionOverview,
-    TabInfo, TabOverview, WireAgentSession, WireAgentStatus, WireEvent, WireEventKind,
-    WireUiPromptResult,
+    AttentionItem, LayoutSnapshot, PaneId, PaneOverview, PanePlacement, SessionInfo,
+    SessionOverview, TabInfo, TabOverview, WireAgentSession, WireAgentStatus, WireEvent,
+    WireEventKind, WireTurnMeta, WireUiPromptResult,
 };
 
 pub fn escape_str(s: &str) -> String {
@@ -46,6 +46,28 @@ pub fn agent_session(s: Option<&WireAgentSession>) -> String {
         ),
         None => "null".to_string(),
     }
+}
+
+pub fn turn_meta(t: &WireTurnMeta) -> String {
+    format!(
+        "{{\"app\":{},\"prompt\":{},\"bytes\":{},\"lines\":{},\"truncated\":{},\"finished_at_ms\":{}}}",
+        opt_str(t.app.as_deref()),
+        opt_str(t.prompt.as_deref()),
+        t.bytes,
+        t.lines,
+        t.truncated,
+        t.finished_at_ms
+    )
+}
+
+/// `iskra capture --last-turn --json`: the turn's metadata plus its text.
+pub fn turn(pane: PaneId, meta: Option<&WireTurnMeta>, text: &str) -> String {
+    format!(
+        "{{\"pane\":{},\"turn\":{},\"text\":{}}}",
+        pane.0,
+        meta.map_or_else(|| "null".to_string(), turn_meta),
+        escape_str(text)
+    )
 }
 
 pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
@@ -409,6 +431,12 @@ pub fn event(ev: &WireEvent) -> String {
             opt_u64(tab.map(|t| t.0)),
             pane.0,
             agent_session(session.as_deref())
+        ),
+        WireEventKind::AgentTurnFinished { tab, pane, turn } => format!(
+            ",\"tab\":{},\"pane\":{},\"turn\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            turn_meta(turn)
         ),
     };
     format!("{{{base}{extra}}}")

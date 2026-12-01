@@ -119,6 +119,15 @@ test is green.
 
 ### 7A.3 Agent Turn Protocol (`OSC 7502`) and sending the last agent turn
 
+**Status: done** (`PROTOCOL_VERSION = 23`, usage in [workflows.md](../workflows.md) §3.8,
+[ADR-0010](../adr/0010-agent-replies-in-band-as-content.md)). Changes from the design below: screen
+marks from `begin` are in v1 (tracked grid refs; prompt jumps stop at turn starts, and copy mode
+`y`/`o`/`a` resolve a row to a turn or an OSC 133 block, whichever anchor is nearer). Turn history
+is kept (32 turns per pane). Instead of a separate `QueryLastTurn` and an overview field,
+`QueryCommandOutput` gained `source` and `CommandOutputRange` a `turn` meta. The side channel is
+`SetTurn { Begin | End | Abort }`, so a hook can mark the turn start too. No turn → exit `1` (like
+`--last-output`; `3` means "send refused").
+
 **Why.** 7A.1 moves a shell command's output to an agent, because OSC 133 marks where a command starts
 and ends. An agent's reply has no such marks, and its screen is TUI output (spinners, tool boxes, the
 input box, hard wraps), so even exact boundaries would select the wrong text. Common hand-offs need

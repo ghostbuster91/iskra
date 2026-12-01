@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,6 +186,49 @@ impl WireAgentSession {
         }
         Ok(())
     }
+}
+
+/// Metadata of a completed agent turn (Agent Turn Protocol, `OSC 7502`, or `iskra set-turn`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTurnMeta {
+    /// Agent that produced the reply (`claude-code`, `codex`, ...), when known.
+    pub app: Option<String>,
+    /// One-line preview of the prompt that started the turn (display only).
+    pub prompt: Option<String>,
+    /// Size of the reply text in bytes.
+    pub bytes: u64,
+    /// Number of lines in the reply text.
+    pub lines: u32,
+    /// The reply was longer than the per-turn cap and was cut.
+    pub truncated: bool,
+    pub finished_at_ms: u64,
+}
+
+/// Which blocks `ClientMsg::QueryCommandOutput` considers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WireBlockSource {
+    /// Whichever is closest: an OSC 133 command output or an agent turn.
+    #[default]
+    Any,
+    /// OSC 133 command output only.
+    Command,
+    /// Agent turns only.
+    Turn,
+}
+
+/// One step of an agent turn reported over IPC (`iskra set-turn`), the side channel for agents
+/// that do not emit `OSC 7502` themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireTurnOp {
+    /// A turn starts; the server marks the pane's cursor row as the turn start.
+    Begin {
+        app: Option<String>,
+        prompt: Option<String>,
+    },
+    /// The turn is complete with reply `text` (capped at 1 MiB by the server).
+    End { app: Option<String>, text: String },
+    /// Discard the open turn.
+    Abort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -574,6 +617,13 @@ pub enum WireEventKind {
         pane: PaneId,
         session: Option<Box<WireAgentSession>>,
     },
+    /// An agent completed a turn (`OSC 7502` end or `iskra set-turn --end`); read the reply
+    /// with `iskra capture --last-turn`.
+    AgentTurnFinished {
+        tab: Option<TabId>,
+        pane: PaneId,
+        turn: Box<WireTurnMeta>,
+    },
 }
 
 impl WireEventKind {
@@ -600,6 +650,7 @@ impl WireEventKind {
         "status.changed",
         "config.reloaded",
         "agent.session_changed",
+        "agent.turn_finished",
     ];
 
     pub const ALL_CATEGORIES: &'static [&'static str] = &[
@@ -630,6 +681,7 @@ impl WireEventKind {
             Self::ProgramStatusChanged { .. } => "status.changed",
             Self::ConfigReloaded => "config.reloaded",
             Self::AgentSessionChanged { .. } => "agent.session_changed",
+            Self::AgentTurnFinished { .. } => "agent.turn_finished",
         }
     }
 
@@ -1044,21 +1096,25 @@ pub enum ClientMsg {
         end_col: u16,
         mode: WireSelectionMode,
     },
-    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt.
+    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt or
+    /// agent turn start.
     JumpPrompt {
         pane: PaneId,
         delta: isize,
     },
-    /// Locate (and optionally extract) an OSC 133 command's output range.
+    /// Locate (and optionally extract) an OSC 133 command's output range or an agent turn.
     ///
-    /// - `at_row: None`: targets the most recent non-empty command output.
-    /// - `at_row: Some(row)`: targets the command output enclosing `row` (falling back to the
-    ///   preceding command when `row` is on an idle prompt).
-    /// - `yank: true`: also extracts and returns the plain-text output in `ServerMsg::CommandOutputRange`.
+    /// - `at_row: None`: targets the most recent non-empty command output / completed turn.
+    /// - `at_row: Some(row)`: targets the block enclosing `row`: the command output after the
+    ///   nearest prompt above it, or the turn whose start mark is the nearest anchor above it
+    ///   (falling back to the preceding block when that one is still empty or in progress).
+    /// - `yank: true`: also extracts and returns the plain text in `ServerMsg::CommandOutputRange`.
+    ///   For a turn this is the reply the agent reported, not screen text.
     QueryCommandOutput {
         pane: PaneId,
         at_row: Option<u64>,
         yank: bool,
+        source: WireBlockSource,
     },
     /// Query the OSC 8 hyperlink URI at a 0-based viewport `(row, col)` cell.
     QueryHyperlink {
@@ -1282,6 +1338,12 @@ pub enum ClientMsg {
         pane: PaneId,
         session: Option<WireAgentSession>,
     },
+    /// Report an agent turn step for a pane (`iskra set-turn`). Replies `Ok`, or `Error` for an
+    /// unknown pane or invalid `app`.
+    SetTurn {
+        pane: PaneId,
+        op: WireTurnOp,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1378,10 +1440,13 @@ pub enum ServerMsg {
     /// Response to `ClientMsg::QueryCommandOutput`.
     CommandOutputRange {
         pane: PaneId,
-        /// Inclusive absolute screen row range `(start_row, end_row)` if an OSC 133 output block exists.
+        /// Inclusive absolute screen row range `(start_row, end_row)` of the block on screen, if
+        /// known (a turn reported without marks has text but no range).
         range: Option<(u64, u64)>,
         /// Extracted plain text when requested with `yank: true`.
         text: Option<String>,
+        /// Set when the block is an agent turn rather than OSC 133 command output.
+        turn: Option<WireTurnMeta>,
     },
     SessionClosed {
         session: SessionId,
