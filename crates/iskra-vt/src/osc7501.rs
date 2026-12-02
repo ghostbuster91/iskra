@@ -110,7 +110,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 #[inline]
-fn is_key_byte(b: u8) -> bool {
+pub(crate) fn is_key_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
 }
 
@@ -462,6 +462,10 @@ impl Osc7501Scanner {
                     if b == b']' {
                         self.phase = Osc7501Phase::Prefix(0);
                         self.seq_bytes = 2;
+                    } else if b == b'c' {
+                        // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502 turn.
+                        out.push(TerminalEvent::TerminalReset);
+                        self.phase = Osc7501Phase::Ground;
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::SawEsc;
                     } else {
@@ -528,6 +532,9 @@ impl Osc7501Scanner {
                         self.overflowed = false;
                         self.seq_bytes = 2;
                         self.phase = Osc7501Phase::Prefix(0);
+                    } else if b == b'c' {
+                        out.push(TerminalEvent::TerminalReset);
+                        self.reset();
                     } else if b == 0x1b {
                         self.payload.clear();
                         self.overflowed = false;

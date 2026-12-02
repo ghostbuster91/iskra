@@ -47,9 +47,10 @@ sequences.
    new keys.
 5. **One scanner pass.** `OSC 7502` shares the `OSC 7501` byte scanner (same framing and limits). The
    prefix match takes `7501;` or `7502;`, so PTY output is still walked once.
-6. **Trust.** In-band turns are accepted only while the pane has an `OSC 7501` record with `app`.
-   Anything sent elsewhere is labelled with its source pane and app (`Reply from pane %12
-   (claude-code, ~/wt/x):`). Nothing acts on a turn by itself.
+6. **Trust.** Any pane may emit turns (no `OSC 7501` prerequisite; live tracked marks are capped
+   against floods). Anything sent elsewhere is labelled with its source pane and app (`Reply from
+   pane %12 (claude-code, ~/wt/x):`), C0/DEL/C1 control characters other than `LF` and `HT` are
+   stripped when pasting into a pane, and nothing acts on a turn by itself.
 
 ## Consequences
 

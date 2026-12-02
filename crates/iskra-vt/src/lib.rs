@@ -374,6 +374,8 @@ pub enum TerminalEvent {
     /// the cursor row at that point of the stream; the consumer must release it
     /// ([`Terminal::release_mark`]) when it no longer needs it.
     AgentTurn(TurnMessage),
+    /// Terminal hard reset (`RIS`, `ESC c`). Consumers should abort any unfinished `OSC 7502` turn.
+    TerminalReset,
 }
 
 #[derive(Debug, Clone)]
@@ -1138,9 +1140,6 @@ pub struct Terminal {
     osc7501: osc7501::Osc7501Scanner,
     /// `OSC 7502` begins and ends found by the scanner in the chunk being written (reused buffer).
     turn_marks: Vec<osc7501::TurnMarkAt>,
-    /// Whether `vt_write` should split and create tracked marks for in-band `OSC 7502` `begin`/`end`
-    /// sequences. Controlled by the server from `ProgramStatusStore::has_app()`.
-    track_inband_turns: bool,
     /// Tracked rows handed out by [`Terminal::mark_cursor_row`], keyed by id.
     marks: HashMap<MarkId, TrackedMark>,
     next_mark: u64,
@@ -1368,7 +1367,6 @@ impl Terminal {
             osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
             turn_marks: Vec::new(),
-            track_inband_turns: true,
             marks: HashMap::new(),
             next_mark: 0,
             last_cursor: None,
@@ -1429,13 +1427,6 @@ impl Terminal {
         }
     }
 
-    /// Enable or disable in-band `OSC 7502` tracked-mark creation during [`Self::vt_write`].
-    /// Callers enforcing the `OSC 7502` trust rule disable this when no `OSC 7501` `app` is set
-    /// so untrusted PTY output cannot trigger split writes or C-level tracked grid-ref allocations.
-    pub fn set_track_inband_turns(&mut self, enabled: bool) {
-        self.track_inband_turns = enabled;
-    }
-
     pub fn vt_write(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -1443,7 +1434,6 @@ impl Terminal {
         // Scan OSC 7501/7502 BEFORE `ghostty_terminal_vt_write` so a capability probe
         // (`OSC 7501;? ST`) followed by a DA1 query (`CSI c`) in the same write emits the OSC
         // 7501 reply first.
-        let prev_events = self.callbacks.events.len();
         self.osc7501.feed(
             bytes,
             &mut self.callbacks.events,
@@ -1451,13 +1441,7 @@ impl Terminal {
             &mut self.turn_marks,
         );
         self.osc133.feed(bytes, &mut self.callbacks.events);
-        let allow_turn_marks = self.track_inband_turns
-            || (!self.turn_marks.is_empty()
-                && self.callbacks.events[prev_events..]
-                    .iter()
-                    .any(|e| matches!(e, TerminalEvent::ProgramStatus(r) if r.app.is_some())));
-        if self.turn_marks.is_empty() || !allow_turn_marks {
-            self.turn_marks.clear();
+        if self.turn_marks.is_empty() {
             unsafe {
                 ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
@@ -3782,7 +3766,6 @@ mod tests {
     #[test]
     fn osc_7502_end_mark_pins_at_stream_offset_before_trailing_output_and_alt_screen() {
         let mut term = Terminal::new(20, 6, 10, 20).expect("terminal init");
-        term.set_track_inband_turns(true);
 
         // Single vt_write containing begin on row 1, reply line on row 2, end on row 2,
         // followed immediately by more lines and an alt-screen switch.
@@ -4023,28 +4006,16 @@ mod tests {
     }
 
     #[test]
-    fn osc_7502_marks_are_gated_when_disabled_and_capped() {
+    fn osc_7502_marks_are_capped_and_ris_emits_terminal_reset() {
         let mut term = Terminal::new(40, 10, 10, 20).expect("terminal init");
-        term.set_track_inband_turns(false);
 
-        // Untrusted flood of begins must allocate zero tracked marks.
+        // Even without OSC 7501, OSC 7502 marks are created and capped at MAX_TRACKED_MARKS.
         let mut flood = Vec::new();
         for i in 0..300 {
             flood.extend_from_slice(format!("\x1b]7502;t=begin:id={i}\x07").as_bytes());
         }
         term.vt_write(&flood);
-        assert_eq!(term.mark_count(), 0);
-        let events = term.take_events();
-        assert!(events.iter().all(|e| !matches!(
-            e,
-            TerminalEvent::AgentTurn(TurnMessage::Begin { mark: Some(_), .. })
-        )));
-
-        // Same-chunk OSC 7501 with app= enables mark creation for that chunk.
-        term.vt_write(
-            b"\x1b]7501;state=working:app=claude-code\x07\x1b]7502;t=begin:id=ok\x07reply\r\n",
-        );
-        assert_eq!(term.mark_count(), 1);
+        assert_eq!(term.mark_count(), MAX_TRACKED_MARKS);
         for e in term.take_events() {
             if let TerminalEvent::AgentTurn(TurnMessage::Begin { mark: Some(m), .. }) = e {
                 term.release_mark(m);
@@ -4052,9 +4023,14 @@ mod tests {
         }
         assert_eq!(term.mark_count(), 0);
 
-        // Even when enabled, live marks are capped at MAX_TRACKED_MARKS.
-        term.set_track_inband_turns(true);
-        term.vt_write(&flood);
-        assert_eq!(term.mark_count(), MAX_TRACKED_MARKS);
+        // RIS (ESC c) emits TerminalReset so consumers abort any unfinished turn.
+        term.vt_write(b"\x1b]7502;t=begin:id=open\x07hello\x1bc");
+        let events = term.take_events();
+        assert!(events.contains(&TerminalEvent::TerminalReset));
+        for e in events {
+            if let TerminalEvent::AgentTurn(TurnMessage::Begin { mark: Some(m), .. }) = e {
+                term.release_mark(m);
+            }
+        }
     }
 }

@@ -235,6 +235,29 @@ fn sanitize_header_field(s: &str) -> String {
         .collect()
 }
 
+/// Remove C0 (`U+0000`–`U+001F`), `DEL` (`U+007F`), and C1 (`U+0080`–`U+009F`) control characters
+/// other than `LF` (`\n`) and `HT` (`\t`), normalizing `CRLF` to `LF`, before pasting a turn or
+/// output inline into a pane. Prevents `ESC`, UTF-8–encoded C1 `CSI` (`U+009B`), and
+/// bracketed-paste breakout (`ESC [ 201 ~`).
+pub fn sanitize_paste_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// What is being sent: a command's output or an agent's reply (with the agent's `app`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextKind<'a> {
@@ -592,7 +615,7 @@ pub fn build_context_payload(
         process_env("HOME").as_deref(),
     );
     match plan_payload(&header, output, cfg.send_inline_max_bytes) {
-        PayloadPlan::Inline(text) => Ok(text),
+        PayloadPlan::Inline(text) => Ok(sanitize_paste_text(&text)),
         PayloadPlan::File { lead, body } => {
             let path = write_context_file_for(cfg, target_cwd, source_pane, &body)?;
             Ok(format!("{lead}{} ", format_at_path(&path)))
@@ -699,6 +722,12 @@ mod tests {
         assert_eq!(
             plan_payload("H", "a\nb\n\n", 100),
             PayloadPlan::Inline("H:\na\nb\n".to_string())
+        );
+        // Paste sanitization removes C0, DEL, and UTF-8 C1 controls (except LF and HT) and
+        // normalizes CRLF, defeating bracketed-paste breakout and C1 CSI injection.
+        assert_eq!(
+            sanitize_paste_text("ok\r\n\t\x1b[201~evil\x03\x7f\u{009b}31mred\rnext"),
+            "ok\n\t[201~evil31mrednext"
         );
         assert_eq!(
             plan_payload("H", "a\nb", 5),

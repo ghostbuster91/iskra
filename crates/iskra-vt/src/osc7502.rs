@@ -7,17 +7,17 @@
 //! ESC ] 7502 ; t=data:id=<id>:seq=<n>:d=<b64> ST
 //! ESC ] 7502 ; t=end:id=<id>[:n=<bytes>] ST
 //! ESC ] 7502 ; t=abort:id=<id> ST
-//! ESC ] 7502 ; ? ST   -->   terminal replies with   ESC ] 7502 ; ? ST
+//! ESC ] 7502 ; ? ST   -->   terminal replies with   ESC ] 7502 ; ?:v=1 ST
 //! ```
 //!
 //! This module only validates single sequences. The byte scanner is shared with `OSC 7501`
 //! (`osc7501::Osc7501Scanner`) so PTY output is walked once, and the reassembly buffer for a turn
 //! belongs to the consumer (the server's pane), which exists only while a turn is open.
 
-use crate::osc7501::{MAX_KEY_BYTES, b64_val, is_valid_app};
+use crate::osc7501::{MAX_KEY_BYTES, b64_val, is_key_byte, is_valid_app};
 
 /// `OSC 7502 ; ? ST` capability probe response written back to the PTY.
-pub const PROBE_RESPONSE: &[u8] = b"\x1b]7502;?\x1b\\";
+pub const PROBE_RESPONSE: &[u8] = b"\x1b]7502;?:v=1\x1b\\";
 
 /// Maximum turn `id` length (`[A-Za-z0-9_.+-]{1,64}`).
 pub const MAX_ID_BYTES: usize = 64;
@@ -171,49 +171,18 @@ pub fn sanitize_preview(text: &str, max_bytes: usize) -> Option<String> {
 /// Parse an `OSC 7502` payload (`t=<type>:<key>=<value>...`). `None` if the message is invalid
 /// (discarded whole per spec).
 pub fn parse_payload(payload: &[u8]) -> Option<TurnMessage> {
-    let mut t: Option<&[u8]> = None;
-    let mut id: Option<&[u8]> = None;
-    let mut app: Option<&[u8]> = None;
-    let mut fmt: Option<&[u8]> = None;
-    let mut prompt: Option<&[u8]> = None;
-    let mut seq: Option<&[u8]> = None;
-    let mut d: Option<&[u8]> = None;
-    let mut n: Option<&[u8]> = None;
-
-    for pair in payload.split(|&b| b == b':') {
-        let Some(eq) = pair.iter().position(|&b| b == b'=') else {
-            continue;
-        };
-        let (key, val) = (&pair[..eq], &pair[eq + 1..]);
-        if key.is_empty() {
-            continue;
-        }
-        if key.len() > MAX_KEY_BYTES
-            || val
-                .iter()
-                .any(|&b| b == b';' || b.is_ascii_control() || b >= 0x80)
-        {
-            return None;
-        }
-        let slot = match key {
-            b"t" => &mut t,
-            b"id" => &mut id,
-            b"app" => &mut app,
-            b"fmt" => &mut fmt,
-            b"prompt" => &mut prompt,
-            b"seq" => &mut seq,
-            b"d" => &mut d,
-            b"n" => &mut n,
-            _ => continue,
-        };
-        *slot = Some(val);
-    }
-
-    let id = std::str::from_utf8(id?).ok()?;
-    if !is_valid_turn_id(id) {
+    if payload.is_empty() {
         return None;
     }
-    let id = id.to_string();
+
+    #[derive(Clone, Copy)]
+    enum MsgKind {
+        Begin,
+        Data,
+        End,
+        Abort,
+    }
+
     let decimal = |v: &[u8]| -> Option<u64> {
         if v.is_empty() || v.len() > 20 || !v.iter().all(u8::is_ascii_digit) {
             return None;
@@ -221,58 +190,93 @@ pub fn parse_payload(payload: &[u8]) -> Option<TurnMessage> {
         std::str::from_utf8(v).ok()?.parse().ok()
     };
 
-    match t? {
-        b"begin" => {
-            let app = match app {
-                Some(a) => {
-                    let a = std::str::from_utf8(a).ok()?;
-                    if !is_valid_app(a) {
-                        return None;
-                    }
-                    Some(a.to_string())
-                }
-                None => None,
-            };
-            let fmt = match fmt {
-                None | Some(b"markdown") => TurnFormat::Markdown,
-                Some(b"text") => TurnFormat::Text,
-                // Unknown formats are shown as plain text rather than dropping the turn.
-                Some(_) => TurnFormat::Text,
-            };
-            let prompt = match prompt {
-                Some(p) => {
-                    let raw = decode_b64(p)?;
-                    if raw.len() > MAX_PROMPT_DECODED_BYTES {
-                        return None;
-                    }
-                    let text = String::from_utf8(raw).ok()?;
-                    sanitize_preview(&text, MAX_PROMPT_DECODED_BYTES)
-                }
-                None => None,
-            };
-            Some(TurnMessage::Begin {
-                id,
-                app,
-                fmt,
-                prompt,
-                mark: None,
-            })
+    let mut kind: Option<MsgKind> = None;
+    let mut id: Option<&str> = None;
+    let mut app: Option<&str> = None;
+    let mut fmt: Option<TurnFormat> = None;
+    let mut prompt: Option<Option<String>> = None;
+    let mut seq: Option<u64> = None;
+    let mut d: Option<Vec<u8>> = None;
+    let mut n: Option<u64> = None;
+
+    for pair in payload.split(|&b| b == b':') {
+        let eq = pair.iter().position(|&b| b == b'=')?;
+        let (key, val) = (&pair[..eq], &pair[eq + 1..]);
+        if key.is_empty() || key.len() > MAX_KEY_BYTES || !key.iter().copied().all(is_key_byte) {
+            return None;
         }
-        b"data" => Some(TurnMessage::Data {
+        // Values are printable non-space ASCII without ':' or ';' (0x21..=0x7E).
+        if val.iter().any(|&b| b <= 0x20 || b >= 0x7f || b == b';') {
+            return None;
+        }
+        match key {
+            b"t" => {
+                kind = Some(match val {
+                    b"begin" => MsgKind::Begin,
+                    b"data" => MsgKind::Data,
+                    b"end" => MsgKind::End,
+                    b"abort" => MsgKind::Abort,
+                    _ => return None,
+                });
+            }
+            b"id" => {
+                let s = std::str::from_utf8(val).ok()?;
+                if !is_valid_turn_id(s) {
+                    return None;
+                }
+                id = Some(s);
+            }
+            b"app" => {
+                let s = std::str::from_utf8(val).ok()?;
+                if !is_valid_app(s) {
+                    return None;
+                }
+                app = Some(s);
+            }
+            b"fmt" => {
+                if val.is_empty() {
+                    return None;
+                }
+                fmt = Some(match val {
+                    b"markdown" => TurnFormat::Markdown,
+                    // Unknown formats are treated as plain text rather than dropping the turn.
+                    _ => TurnFormat::Text,
+                });
+            }
+            b"prompt" => {
+                let raw = decode_b64(val)?;
+                let text = String::from_utf8(raw).ok()?;
+                prompt = Some(sanitize_preview(&text, MAX_PROMPT_DECODED_BYTES));
+            }
+            b"seq" => {
+                seq = Some(decimal(val)?);
+            }
+            b"d" => {
+                d = Some(decode_b64(val)?);
+            }
+            b"n" => {
+                n = Some(decimal(val)?);
+            }
+            _ => {}
+        }
+    }
+
+    let id = id?.to_string();
+    match kind? {
+        MsgKind::Begin => Some(TurnMessage::Begin {
             id,
-            seq: decimal(seq?)?,
-            data: decode_b64(d?)?,
-        }),
-        b"end" => Some(TurnMessage::End {
-            id,
-            n: match n {
-                Some(v) => Some(decimal(v)?),
-                None => None,
-            },
+            app: app.map(str::to_string),
+            fmt: fmt.unwrap_or(TurnFormat::Markdown),
+            prompt: prompt.flatten(),
             mark: None,
         }),
-        b"abort" => Some(TurnMessage::Abort { id }),
-        _ => None,
+        MsgKind::Data => Some(TurnMessage::Data {
+            id,
+            seq: seq?,
+            data: d?,
+        }),
+        MsgKind::End => Some(TurnMessage::End { id, n, mark: None }),
+        MsgKind::Abort => Some(TurnMessage::Abort { id }),
     }
 }
 
@@ -344,10 +348,48 @@ mod tests {
         assert_eq!(parse_payload(b"t=data:id=1:seq=0:d=a"), None); // bad base64
         assert_eq!(parse_payload(b"t=data:id=1:seq=0:d=a!=="), None);
         assert_eq!(parse_payload(b"t=end:id=1:n=x"), None);
-        let big = encode_b64(&[b'a'; 257]);
+        // Empty pairs, missing '=', invalid keys, spaces in values, and invalid earlier duplicates.
+        assert_eq!(parse_payload(b""), None);
+        assert_eq!(parse_payload(b"t=end:id=1:"), None);
+        assert_eq!(parse_payload(b"t=end:garbage:id=1"), None);
+        assert_eq!(parse_payload(b"T=end:id=1"), None);
+        assert_eq!(parse_payload(b"t=end:id=1:ext=has space"), None);
+        assert_eq!(parse_payload(b"t=end:id=1:n=bad:n=5"), None);
+        assert_eq!(parse_payload(b"t=begin:id=1:fmt="), None);
+        // Malformed Base64 or invalid UTF-8 prompt still discards `begin`.
+        assert_eq!(parse_payload(b"t=begin:id=1:prompt=a"), None);
+        let bad_utf8 = encode_b64(&[0xff, 0xfe]);
         assert_eq!(
-            parse_payload(format!("t=begin:id=1:prompt={big}").as_bytes()),
+            parse_payload(format!("t=begin:id=1:prompt={bad_utf8}").as_bytes()),
             None
+        );
+    }
+
+    #[test]
+    fn truncates_long_prompt_on_char_boundary_and_supports_duplicates() {
+        let mut long = "a".repeat(MAX_PROMPT_DECODED_BYTES - 1);
+        long.push('é'); // 2-byte char straddling the 256-byte cap
+        long.push_str(" tail");
+        let encoded = encode_b64(long.as_bytes());
+        let parsed =
+            parse_payload(format!("t=begin:id=1:prompt={encoded}").as_bytes()).expect("valid");
+        let TurnMessage::Begin {
+            prompt: Some(prompt),
+            ..
+        } = parsed
+        else {
+            panic!("expected Begin with truncated prompt, got {parsed:?}");
+        };
+        assert_eq!(prompt.len(), MAX_PROMPT_DECODED_BYTES - 1);
+
+        // Last duplicate wins when all occurrences are valid.
+        assert_eq!(
+            parse_payload(b"t=end:id=1:n=10:n=25:future_ext=ok"),
+            Some(TurnMessage::End {
+                id: "1".into(),
+                n: Some(25),
+                mark: None,
+            })
         );
     }
 

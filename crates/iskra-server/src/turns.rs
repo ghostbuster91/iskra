@@ -27,6 +27,8 @@ struct OpenTurn {
     prompt: Option<String>,
     next_seq: u64,
     buf: Vec<u8>,
+    /// Total decoded bytes received across all chunks (continues counting past `MAX_TURN_BYTES`).
+    total_bytes: u64,
     truncated: bool,
     /// A `seq` gap or repeat: the turn is dropped at `end`.
     broken: bool,
@@ -93,6 +95,7 @@ impl PaneTurns {
             prompt,
             next_seq: 0,
             buf: Vec::new(),
+            total_bytes: 0,
             truncated: false,
             broken: false,
             begin: mark,
@@ -110,6 +113,7 @@ impl PaneTurns {
             return;
         }
         open.next_seq += 1;
+        open.total_bytes = open.total_bytes.saturating_add(data.len() as u64);
         let room = MAX_TURN_BYTES.saturating_sub(open.buf.len());
         if data.len() > room {
             open.truncated = true;
@@ -137,7 +141,7 @@ impl PaneTurns {
             released.extend(open.begin);
             released.extend(end_mark);
         };
-        if open.broken || n.is_some_and(|n| !open.truncated && n != open.buf.len() as u64) {
+        if open.broken || n.is_some_and(|n| n != open.total_bytes) {
             fail(released);
             return None;
         }
@@ -172,6 +176,11 @@ impl PaneTurns {
         if self.open.as_ref().is_some_and(|o| o.id == id) {
             self.drop_open(released);
         }
+    }
+
+    /// Discard any open turn (e.g. on terminal reset `RIS`).
+    pub fn abort_open(&mut self, released: &mut Vec<MarkId>) {
+        self.drop_open(released);
     }
 
     /// IPC `begin` (no id, no data chunks).
@@ -407,6 +416,24 @@ mod tests {
             .unwrap();
         assert!(done.meta.truncated);
         assert_eq!(done.text.len(), MAX_TURN_BYTES - 1);
+
+        // `n` mismatch still drops a truncated turn.
+        t.begin("2".into(), None, None, m(9), &mut rel);
+        t.data("2", 0, &big);
+        assert!(
+            t.end("2", Some(big.len() as u64 + 1), m(10), 0, &mut rel)
+                .is_none()
+        );
+        assert_eq!(rel, vec![MarkId::for_tests(9), MarkId::for_tests(10)]);
+
+        // `abort_open` discards an unfinished turn without affecting completed history.
+        rel.clear();
+        t.begin("3".into(), None, None, m(11), &mut rel);
+        t.data("3", 0, b"partial");
+        t.abort_open(&mut rel);
+        assert_eq!(rel, vec![MarkId::for_tests(11)]);
+        assert!(t.end("3", None, None, 0, &mut rel).is_none());
+        assert_eq!(t.last_done().unwrap().text.len(), MAX_TURN_BYTES - 1);
 
         let ipc = t.end_ipc(None, "x".repeat(MAX_TURN_BYTES + 3), None, 0, &mut rel);
         assert!(ipc.meta.truncated);
