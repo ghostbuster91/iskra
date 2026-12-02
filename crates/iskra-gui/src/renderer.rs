@@ -92,6 +92,32 @@ impl ThemeRemap {
     }
 }
 
+/// Brief visual highlight flashed over yanked rows (e.g. `YankLastOutput` / Copy Mode `Y`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YankHighlight {
+    pub pane: PaneId,
+    /// Inclusive absolute screen row range (`start_row..=end_row`).
+    pub start_row: u64,
+    pub end_row: u64,
+}
+
+impl YankHighlight {
+    /// Viewport-relative `(first_row, row_count)` intersecting `[vp_offset..vp_offset + vis_rows)`.
+    pub fn visible_row_span(&self, vp_offset: u64, vis_rows: usize) -> Option<(usize, usize)> {
+        if vis_rows == 0 {
+            return None;
+        }
+        let vp_end = vp_offset.saturating_add(vis_rows as u64 - 1);
+        let sr = self.start_row.max(vp_offset);
+        let er = self.end_row.min(vp_end);
+        if sr <= er {
+            Some(((sr - vp_offset) as usize, (er - sr + 1) as usize))
+        } else {
+            None
+        }
+    }
+}
+
 /// Scene-level UI chrome state passed to `GpuRenderer::render_scene`.
 pub struct SceneChrome<'a> {
     pub padding: f32,
@@ -108,6 +134,7 @@ pub struct SceneChrome<'a> {
     pub theme_remap: Option<ThemeRemap>,
     pub selection: Option<Selection>,
     pub copy_mode: Option<&'a CopyMode>,
+    pub yank_highlight: Option<YankHighlight>,
     pub sidebar: &'a SidebarState,
     pub modal: Option<&'a UiModal>,
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
@@ -823,6 +850,7 @@ impl GpuRenderer {
         pane_focused: bool,
         selection: Option<Selection>,
         copy_mode: Option<&CopyMode>,
+        yank_highlight: Option<YankHighlight>,
         scrollbar: Option<WireScrollbar>,
         hovered_link: Option<(PaneId, u16, u16, &str)>,
         colors: &ChromeColors,
@@ -838,6 +866,7 @@ impl GpuRenderer {
         let ph = vis_rows as f32 * m.height;
         let pane_sel = selection.filter(|s| s.pane == pane_id);
         let pane_cm = copy_mode.filter(|cm| cm.pane == pane_id);
+        let pane_yank = yank_highlight.filter(|yh| yh.pane == pane_id);
         let sb = scrollbar.unwrap_or(WireScrollbar {
             total: u64::from(frame.rows),
             offset: 0,
@@ -1079,6 +1108,21 @@ impl GpuRenderer {
                     instances.push(Instance::solid(sx, y, sw, m.height, colors.selection_bg));
                 }
             }
+        }
+
+        // Brief yank highlight (e.g. YankLastOutput / Copy Mode `Y`), emitted as a single quad
+        // covering the visible intersection of `[yh.start_row..=yh.end_row]`.
+        if let Some(yh) = pane_yank
+            && vis_cols > 0
+            && let Some((r0, count)) = yh.visible_row_span(sb.offset, vis_rows)
+        {
+            instances.push(Instance::solid(
+                origin_x,
+                origin_y + r0 as f32 * m.height,
+                pw,
+                count as f32 * m.height,
+                colors.selection_bg,
+            ));
         }
 
         // Kitty i32::MIN/2 <= z < 0: above cell backgrounds, below text.
@@ -1658,6 +1702,7 @@ impl GpuRenderer {
                         && chrome.theme_remap.is_none()
                         && chrome.selection.is_none_or(|s| s.pane != p.pane)
                         && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
+                        && chrome.yank_highlight.is_none_or(|yh| yh.pane != p.pane)
                         && chrome
                             .hovered_link
                             .is_none_or(|(pid, _, _, _)| pid != p.pane);
@@ -1703,6 +1748,7 @@ impl GpuRenderer {
                             pane_focused,
                             chrome.selection,
                             chrome.copy_mode,
+                            chrome.yank_highlight,
                             chrome.pane_scrollbars.get(&p.pane).copied(),
                             chrome.hovered_link,
                             colors,
@@ -2497,6 +2543,7 @@ impl GpuRenderer {
                         window_focused,
                         chrome.selection,
                         chrome.copy_mode,
+                        chrome.yank_highlight,
                         chrome.pane_scrollbars.get(&pop.pane).copied(),
                         chrome.hovered_link,
                         colors,
@@ -2524,6 +2571,7 @@ impl GpuRenderer {
                 window_focused,
                 chrome.selection,
                 chrome.copy_mode,
+                chrome.yank_highlight,
                 None,
                 chrome.hovered_link,
                 colors,
@@ -3986,5 +4034,20 @@ mod tests {
             resolve_window_clear_bg(Some(&split_layout), &frames, theme_bg),
             theme_bg
         );
+    }
+
+    #[test]
+    fn yank_highlight_visible_row_span_clamps_to_viewport() {
+        let yh = YankHighlight {
+            pane: PaneId(1),
+            start_row: 10,
+            end_row: 25,
+        };
+        assert_eq!(yh.visible_row_span(0, 0), None);
+        assert_eq!(yh.visible_row_span(0, 10), None);
+        assert_eq!(yh.visible_row_span(26, 20), None);
+        assert_eq!(yh.visible_row_span(5, 30), Some((5, 16)));
+        assert_eq!(yh.visible_row_span(15, 20), Some((0, 11)));
+        assert_eq!(yh.visible_row_span(15, 5), Some((0, 5)));
     }
 }

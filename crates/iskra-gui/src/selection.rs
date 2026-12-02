@@ -114,7 +114,7 @@ fn is_word_char(text: &str) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~')
 }
 
-fn word_bounds_at(frame: &Frame, row: u16, col: u16) -> (u16, u16) {
+pub(crate) fn word_bounds_at(frame: &Frame, row: u16, col: u16) -> (u16, u16) {
     let cols = frame.cols;
     if cols == 0 {
         return (0, 0);

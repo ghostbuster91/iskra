@@ -79,6 +79,14 @@ impl Default for SidebarConfig {
     }
 }
 
+/// `[copy_mode]`: Copy Mode interaction settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CopyModeConfig {
+    /// Exit Copy Mode after releasing a mouse drag selection that copies to the clipboard.
+    /// Defaults to `false` (stay in Copy Mode).
+    pub exit_on_mouse_copy: bool,
+}
+
 /// `[notifications]`: desktop notifications for agents while the window is unfocused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationsConfig {
@@ -413,6 +421,7 @@ pub struct Config {
     pub chrome_overrides: ChromeOverrides,
     pub keys: KeysConfig,
     pub sidebar: SidebarConfig,
+    pub copy_mode: CopyModeConfig,
     pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
     pub graphics: GraphicsConfig,
@@ -430,6 +439,7 @@ impl Default for Config {
             chrome_overrides: ChromeOverrides::default(),
             keys: KeysConfig::default(),
             sidebar: SidebarConfig::default(),
+            copy_mode: CopyModeConfig::default(),
             notifications: NotificationsConfig::default(),
             agents: AgentsConfig::default(),
             graphics: GraphicsConfig::default(),
@@ -507,6 +517,13 @@ impl Config {
                         continue;
                     };
                     parse_sidebar_section(tbl, &mut cfg.sidebar, &mut warnings);
+                }
+                "copy_mode" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`copy_mode` must be a table".to_string());
+                        continue;
+                    };
+                    parse_copy_mode_section(tbl, &mut cfg.copy_mode, &mut warnings);
                 }
                 "notifications" => {
                     let Some(tbl) = value.as_table() else {
@@ -1131,6 +1148,24 @@ fn parse_sidebar_section(
     }
 }
 
+fn parse_copy_mode_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut CopyModeConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "exit_on_mouse_copy" => match v.as_bool() {
+                Some(b) => out.exit_on_mouse_copy = b,
+                None => {
+                    warnings.push("`copy_mode.exit_on_mouse_copy` must be a boolean".to_string())
+                }
+            },
+            other => warnings.push(format!("unknown key `copy_mode.{other}`")),
+        }
+    }
+}
+
 fn parse_notifications_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut NotificationsConfig,
@@ -1381,6 +1416,26 @@ mod tests {
         assert_eq!(cfg.theme.name, "kanagawa");
         assert!((cfg.font.size - 12.0).abs() < 1e-4);
         assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "b");
+    }
+
+    #[test]
+    fn copy_mode_exit_on_mouse_copy_defaults_false_and_parses() {
+        assert!(!CopyModeConfig::default().exit_on_mouse_copy);
+        let (cfg, warnings) =
+            Config::parse_toml("[copy_mode]\nexit_on_mouse_copy = true\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.copy_mode.exit_on_mouse_copy);
+
+        let (cfg, warnings) =
+            Config::parse_toml("[copy_mode]\nexit_on_mouse_copy = \"yes\"\nbogus = 1\n").unwrap();
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown key `copy_mode.bogus`".to_string(),
+                "`copy_mode.exit_on_mouse_copy` must be a boolean".to_string(),
+            ]
+        );
+        assert!(!cfg.copy_mode.exit_on_mouse_copy);
     }
 
     #[test]

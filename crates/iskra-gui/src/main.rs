@@ -27,9 +27,10 @@ use iskra_gui::palette::{
 };
 use iskra_gui::pane_pick::{PanePick, PickUnavailable};
 use iskra_gui::renderer::{
-    GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, tab_bar_height,
+    GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight,
+    tab_bar_height,
 };
-use iskra_gui::selection::{Selection, SelectionMode};
+use iskra_gui::selection::SelectionMode;
 use iskra_gui::sidebar::{
     SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget, preview_lines,
 };
@@ -209,10 +210,26 @@ fn builtin_theme_entries() -> Vec<ThemeEntry> {
         .collect()
 }
 
+const YANK_HIGHLIGHT_DURATION: Duration = Duration::from_millis(250);
+
 struct Toast {
     title: String,
     body: String,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MouseDrag {
+    pane: PaneId,
+    /// Absolute `(abs_row, col)` where the left mouse button went down.
+    anchor: (u64, u16),
+    /// Selection mode (`Char` for click-drag, `Word` for double-click, `Line` for triple-click).
+    mode: SelectionMode,
+    /// `true` once a visual selection is active (immediately for double/triple-click,
+    /// or upon moving to another cell during a single-click drag).
+    active: bool,
+    /// `true` for double/triple-click selections, which always exit Copy Mode on release.
+    always_exit_on_release: bool,
 }
 
 struct App {
@@ -281,10 +298,13 @@ struct App {
     kitty_flags: u8,
     last_title: String,
 
-    selection: Option<Selection>,
-    selecting: bool,
+    mouse_drag: Option<MouseDrag>,
     copy_mode: Option<CopyMode>,
-    last_click: Option<(Instant, PaneId, u16, u16, u8)>,
+    /// Whether each in-flight `ClientMsg::ExtractRange` reply should exit Copy Mode.
+    pending_extract_exits: VecDeque<bool>,
+    /// Brief visual flash over yanked command output rows.
+    yank_highlight: Option<(YankHighlight, Instant)>,
+    last_click: Option<(Instant, PaneId, u64, u16, u8)>,
     pointer_buttons_down: u8,
     mouse_captured_pane: Option<PaneId>,
     rename_tab: Option<(TabId, String)>,
@@ -402,8 +422,7 @@ impl App {
             self.scale_factor as f32,
         );
         if changed {
-            self.selection = None;
-            self.selecting = false;
+            self.mouse_drag = None;
             self.send_resize();
         }
         let body = format!("{clamped_size:.1} pt · {}", self.text.family_name());
@@ -477,8 +496,7 @@ impl App {
                     || titlebar_changed
                     || (self.sidebar.open && sidebar_width_changed)
                 {
-                    self.selection = None;
-                    self.selecting = false;
+                    self.mouse_drag = None;
                     self.send_resize();
                 }
                 if sync_theme_to_server && theme_changed {
@@ -604,7 +622,7 @@ impl App {
     fn handle_decoration_pointer(&mut self, ev: &PointerEvent, x: f32, y: f32) -> bool {
         let deco = self.decorations();
         let hit = deco.hit(x, y);
-        let dragging = self.selecting || self.mouse_captured_pane.is_some();
+        let dragging = self.mouse_drag.is_some() || self.mouse_captured_pane.is_some();
         let hover = if matches!(ev.kind, PointerEventKind::Leave { .. }) || dragging {
             None
         } else {
@@ -763,8 +781,7 @@ impl App {
             self.sidebar.filter.clear();
         }
         self.sync_overview_subscription();
-        self.selection = None;
-        self.selecting = false;
+        self.mouse_drag = None;
         self.send_resize();
         self.request_redraw();
     }
@@ -799,8 +816,7 @@ impl App {
 
     /// Show `pane` (in `session`) in this window, switching session when needed.
     fn focus_agent_pane(&mut self, session: &str, pane: PaneId) {
-        self.selection = None;
-        self.selecting = false;
+        self.mouse_drag = None;
         self.copy_mode = None;
         // Focus first so the session arrives already showing the target pane.
         let _ = self.client.send(&ClientMsg::FocusPane { pane });
@@ -1044,6 +1060,14 @@ impl App {
                     .max(Duration::from_millis(1)),
             );
         }
+        if let Some((_, expires_at)) = self.yank_highlight {
+            let now = Instant::now();
+            clamp(
+                expires_at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1)),
+            );
+        }
         if let Some((_, captured_at)) = self.preview_captured {
             let rem = Duration::from_secs(1).saturating_sub(captured_at.elapsed());
             clamp(rem.max(Duration::from_millis(1)));
@@ -1138,8 +1162,7 @@ impl App {
     }
 
     fn execute_sidebar_target(&mut self, target: SidebarTarget) {
-        self.selection = None;
-        self.selecting = false;
+        self.mouse_drag = None;
         self.copy_mode = None;
         let (cols, rows, cw, ch) = self.grid_dimensions();
         match target {
@@ -1261,11 +1284,16 @@ impl App {
             .hovered_link
             .as_ref()
             .map(|(p, r, c, u)| (*p, *r, *c, u.as_str()));
+        let now_inst = Instant::now();
         let active_toast = self
             .toast
             .as_ref()
-            .filter(|t| t.expires_at > Instant::now())
+            .filter(|t| t.expires_at > now_inst)
             .map(|t| (t.title.as_str(), t.body.as_str()));
+        let active_yank_highlight = self
+            .yank_highlight
+            .filter(|(_, exp)| *exp > now_inst)
+            .map(|(yh, _)| yh);
         let font_info = if self.show_overlay {
             format!(
                 "{:.1}pt {}",
@@ -1302,8 +1330,9 @@ impl App {
             leader_label: &leader_label,
             chrome_colors: &self.chrome_colors,
             theme_remap,
-            selection: self.selection,
+            selection: None,
             copy_mode: self.copy_mode.as_ref(),
+            yank_highlight: active_yank_highlight,
             sidebar: &self.sidebar,
             modal: self.modal.as_ref(),
             pane_scrollbars: &self.pane_scrollbars,
@@ -1479,17 +1508,30 @@ impl App {
         }
     }
 
+    fn flash_yank_highlight(&mut self, pane: PaneId, start_row: u64, end_row: u64) {
+        let (start_row, end_row) = if start_row <= end_row {
+            (start_row, end_row)
+        } else {
+            (end_row, start_row)
+        };
+        self.yank_highlight = Some((
+            YankHighlight {
+                pane,
+                start_row,
+                end_row,
+            },
+            Instant::now() + YANK_HIGHLIGHT_DURATION,
+        ));
+        self.request_redraw();
+    }
+
     fn copy_selection_to_clipboard(&mut self) {
-        let Some(sel) = self.selection else {
-            return;
-        };
-        let Some(frame) = self.frames.get(&sel.pane) else {
-            return;
-        };
-        let text = sel.extract_text(frame);
-        if !text.is_empty() {
-            self.show_copied_toast(&text);
-            self.set_clipboard_text(text);
+        if let Some((pane, cmd)) = self.copy_mode.as_ref().and_then(|cm| {
+            let frame = self.frames.get(&cm.pane)?;
+            let sb = self.pane_scrollbar(cm.pane, frame);
+            Some((cm.pane, cm.yank_or_redraw(frame, sb)))
+        }) {
+            self.execute_copy_command(pane, cmd);
         }
     }
 
@@ -1541,7 +1583,7 @@ impl App {
                     self.sidebar.close_switcher();
                     self.sync_overview_subscription();
                 }
-                self.selecting = false;
+                self.mouse_drag = None;
                 self.modal = Some(UiModal::from_wire(id, prompt));
                 self.request_redraw();
             }
@@ -1637,6 +1679,9 @@ impl App {
                 self.session_name = session_name;
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
+                self.pending_extract_exits.clear();
+                self.mouse_drag = None;
+                self.yank_highlight = None;
                 self.images.clear();
                 self.pane_placements.clear();
                 self.set_window_title(format!("iskra [{}]", self.session_name));
@@ -1664,14 +1709,20 @@ impl App {
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_placements
                     .retain(|pid, _| visible_ids.contains(&pid.0));
-                if let Some(sel) = self.selection
-                    && !visible_ids.contains(&sel.pane.0)
+                if let Some(drag) = self.mouse_drag
+                    && !visible_ids.contains(&drag.pane.0)
                 {
-                    self.selection = None;
-                    self.selecting = false;
+                    self.mouse_drag = None;
+                }
+                if let Some((yh, _)) = self.yank_highlight
+                    && !visible_ids.contains(&yh.pane.0)
+                {
+                    self.yank_highlight = None;
                 }
                 if let Some(ref cm) = self.copy_mode
-                    && (!visible_ids.contains(&cm.pane.0) || cm.pane != layout.focused_pane)
+                    && (!visible_ids.contains(&cm.pane.0)
+                        || (cm.pane != layout.focused_pane
+                            && self.mouse_drag.is_none_or(|d| d.pane != cm.pane)))
                 {
                     self.copy_mode = None;
                 }
@@ -1769,7 +1820,8 @@ impl App {
                 self.execute_copy_command(pane, cmd);
             }
             ServerMsg::ExtractedText { text, .. } => {
-                self.finish_yank(text, true);
+                let exit_cm = self.pending_extract_exits.pop_front().unwrap_or(true);
+                self.finish_yank(text, exit_cm);
             }
             ServerMsg::CommandOutputRange {
                 pane, text, turn, ..
@@ -1784,6 +1836,11 @@ impl App {
                 pane, range, text, ..
             } => {
                 if let Some(txt) = text {
+                    if !txt.is_empty()
+                        && let Some((sr, er)) = range
+                    {
+                        self.flash_yank_highlight(pane, sr, er);
+                    }
                     let exit_cm = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
                     self.finish_yank(txt, exit_cm);
                 } else if let Some((sr, er)) = range {
@@ -1799,8 +1856,7 @@ impl App {
                                 });
                         let need_new = self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane);
                         if need_new {
-                            self.selection = None;
-                            self.selecting = false;
+                            self.mouse_drag = None;
                             self.copy_mode = Some(CopyMode::enter(pane, &frame, sb));
                         }
                         let cmd = self
@@ -2150,7 +2206,63 @@ impl App {
         }
         if exit_copy_mode {
             self.copy_mode = None;
+            self.mouse_drag = None;
             self.request_redraw();
+        }
+    }
+
+    fn finish_mouse_copy(&mut self, pane: PaneId, exit_copy_mode: bool) {
+        let cmd = self.frames.get(&pane).and_then(|frame| {
+            let sb = self
+                .pane_scrollbars
+                .get(&pane)
+                .copied()
+                .unwrap_or(WireScrollbar {
+                    total: u64::from(frame.rows),
+                    offset: 0,
+                    len: u64::from(frame.rows),
+                });
+            let cm = self.copy_mode.as_mut()?;
+            if cm.pane != pane || cm.visual.is_none() {
+                return None;
+            }
+            let cmd = cm.yank_or_redraw(frame, sb);
+            if !exit_copy_mode {
+                cm.visual = None;
+            }
+            Some(cmd)
+        });
+        let Some(cmd) = cmd else {
+            if exit_copy_mode && self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane) {
+                self.copy_mode = None;
+                self.request_redraw();
+            }
+            return;
+        };
+        match cmd {
+            CopyCommand::YankLocal(text) => {
+                self.finish_yank(text, exit_copy_mode);
+                self.request_redraw();
+            }
+            CopyCommand::YankRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => {
+                self.pending_extract_exits.push_back(exit_copy_mode);
+                let _ = self.client.send(&ClientMsg::ExtractRange {
+                    pane,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    mode,
+                });
+                self.request_redraw();
+            }
+            other => self.execute_copy_command(pane, other),
         }
     }
 
@@ -2160,6 +2272,7 @@ impl App {
             CopyCommand::Redraw => self.request_redraw(),
             CopyCommand::Exit { scroll_bottom } => {
                 self.copy_mode = None;
+                self.mouse_drag = None;
                 if scroll_bottom {
                     let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
                 }
@@ -2215,6 +2328,7 @@ impl App {
                 end_col,
                 mode,
             } => {
+                self.pending_extract_exits.push_back(true);
                 let _ = self.client.send(&ClientMsg::ExtractRange {
                     pane,
                     start_row,
@@ -2782,8 +2896,7 @@ impl App {
             }
             Ok(pick) => {
                 self.copy_mode = None;
-                self.selection = None;
-                self.selecting = false;
+                self.mouse_drag = None;
                 self.pane_pick = Some(pick);
                 self.request_redraw();
             }
@@ -2915,15 +3028,6 @@ impl App {
         if action == WireKeyAction::Release && (self.kitty_flags & 0b00010) == 0 {
             return;
         }
-        let key = evdev_to_ghostty_key(event.raw_code);
-        if matches!(action, WireKeyAction::Press | WireKeyAction::Repeat)
-            && !is_modifier_key(key)
-            && self.selection.take().is_some()
-        {
-            self.selecting = false;
-            self.request_redraw();
-        }
-
         let wire_event = to_wire_key_event(&event, &self.modifiers, action);
         let _ = self.client.send(&ClientMsg::KeyInput {
             pane,
@@ -2937,7 +3041,7 @@ impl App {
             LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
                 self.show_overlay = !self.show_overlay;
                 if self.show_overlay {
-                    self.selecting = false;
+                    self.mouse_drag = None;
                 }
                 self.request_redraw();
             }
@@ -3155,8 +3259,7 @@ impl App {
                     && let Some(frame) = self.frames.get(&pane)
                 {
                     let sb = self.pane_scrollbar(pane, frame);
-                    self.selection = None;
-                    self.selecting = false;
+                    self.mouse_drag = None;
                     self.copy_mode = Some(CopyMode::enter(pane, frame, sb));
                     self.request_redraw();
                 }
@@ -3169,8 +3272,7 @@ impl App {
                     && let Some(frame) = self.frames.get(&pane)
                 {
                     let sb = self.pane_scrollbar(pane, frame);
-                    self.selection = None;
-                    self.selecting = false;
+                    self.mouse_drag = None;
                     self.copy_mode = Some(CopyMode::enter_with_flash(pane, frame, sb));
                     self.request_redraw();
                 }
@@ -3183,8 +3285,7 @@ impl App {
                     && let Some(frame) = self.frames.get(&pane)
                 {
                     let sb = self.pane_scrollbar(pane, frame);
-                    self.selection = None;
-                    self.selecting = false;
+                    self.mouse_drag = None;
                     self.copy_mode = Some(CopyMode::enter_with_search(pane, frame, sb, true));
                     self.request_redraw();
                 }
@@ -3205,8 +3306,7 @@ impl App {
                             Duration::from_millis(1200),
                         );
                     } else {
-                        self.selection = None;
-                        self.selecting = false;
+                        self.mouse_drag = None;
                         self.copy_mode = Some(cm);
                         self.request_redraw();
                     }
@@ -3243,7 +3343,7 @@ impl App {
                 if sidebar_focused {
                     self.sidebar.focused = false;
                 }
-                self.selecting = false;
+                self.mouse_drag = None;
                 let leader = self.keys.leader_label();
                 self.modal = Some(UiModal::command_palette(&leader, &self.config.layouts));
                 self.request_redraw();
@@ -3847,8 +3947,7 @@ impl PointerHandler for App {
                             .iter()
                             .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
                     {
-                        self.selection = None;
-                        self.selecting = false;
+                        self.mouse_drag = None;
                         self.copy_mode = None;
                         self.sidebar.focused = false;
                         let _ = self.client.send(&ClientMsg::SelectTab {
@@ -3882,6 +3981,7 @@ impl PointerHandler for App {
                     if self.focused_pane != Some(pane) {
                         // Switching focus to another pane exits Copy Mode / Flash / Search on the
                         // previous pane so jumping and selection never span across split panes.
+                        self.mouse_drag = None;
                         if self.copy_mode.take().is_some() {
                             self.request_redraw();
                         }
@@ -3903,36 +4003,17 @@ impl PointerHandler for App {
                         continue;
                     }
 
-                    if let Some(ref mut cm) = self.copy_mode
-                        && cm.pane == pane
-                    {
-                        if button == BTN_LEFT
-                            && let Some(frame) = self.frames.get(&pane)
-                        {
-                            let sb =
-                                self.pane_scrollbars
-                                    .get(&pane)
-                                    .copied()
-                                    .unwrap_or(WireScrollbar {
-                                        total: u64::from(frame.rows),
-                                        offset: 0,
-                                        len: u64::from(frame.rows),
-                                    });
-                            cm.cursor = (sb.offset + u64::from(row), col);
-                            self.request_redraw();
-                        }
-                        continue;
-                    }
-
-                    let app_wants_mouse = self
-                        .pane_mouse_tracking
-                        .get(&pane)
-                        .copied()
-                        .unwrap_or(false)
+                    let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
+                    let app_wants_mouse = !in_copy_mode
+                        && self
+                            .pane_mouse_tracking
+                            .get(&pane)
+                            .copied()
+                            .unwrap_or(false)
                         && !self.modifiers.shift;
                     if self.debug_mouse {
                         eprintln!(
-                            "[iskra:mouse] Press btn={button} pane={} pos=({lx:.1},{ly:.1}) cell=({row},{col}) app_mouse={app_wants_mouse} shift={}",
+                            "[iskra:mouse] Press btn={button} pane={} pos=({lx:.1},{ly:.1}) cell=({row},{col}) in_cm={in_copy_mode} app_mouse={app_wants_mouse} shift={}",
                             pane.0, self.modifiers.shift
                         );
                     }
@@ -3941,10 +4022,7 @@ impl PointerHandler for App {
                         if let Some((wbtn, bit)) = button_to_wire(button) {
                             self.pointer_buttons_down |= bit;
                             self.mouse_captured_pane = Some(pane);
-                            if self.selection.take().is_some() {
-                                self.selecting = false;
-                                self.request_redraw();
-                            }
+                            self.mouse_drag = None;
                             let _ = self.client.send(&ClientMsg::MouseInput {
                                 pane,
                                 event: WireMouseEvent {
@@ -3957,35 +4035,72 @@ impl PointerHandler for App {
                                 },
                             });
                         }
-                    } else if button == BTN_LEFT {
+                    } else if button == BTN_LEFT
+                        && let Some(frame) = self.frames.get(&pane).cloned()
+                    {
+                        let sb = self.pane_scrollbar(pane, &frame);
+                        let abs_pos = (sb.offset + u64::from(row), col);
                         let now = Instant::now();
                         let click_count = match self.last_click {
                             Some((prev_t, prev_p, prev_r, prev_c, prev_n))
                                 if prev_p == pane
-                                    && prev_r == row
-                                    && prev_c == col
+                                    && prev_r == abs_pos.0
+                                    && prev_c == abs_pos.1
                                     && now.duration_since(prev_t) <= Duration::from_millis(350) =>
                             {
                                 (prev_n % 3) + 1
                             }
                             _ => 1,
                         };
-                        self.last_click = Some((now, pane, row, col, click_count));
-                        let mode = match click_count {
-                            2 => SelectionMode::Word,
-                            3 => SelectionMode::Line,
-                            _ => SelectionMode::Char,
-                        };
-                        self.selection = Some(Selection::new(pane, row, col, mode));
-                        self.selecting = true;
-                        self.request_redraw();
+                        self.last_click = Some((now, pane, abs_pos.0, abs_pos.1, click_count));
+
+                        if click_count == 1 {
+                            if let Some(ref mut cm) = self.copy_mode
+                                && cm.pane == pane
+                            {
+                                cm.cursor = abs_pos;
+                                cm.visual = None;
+                                cm.flash = None;
+                                cm.search.editing = false;
+                                cm.entered_for_prompt = false;
+                                self.request_redraw();
+                            }
+                            self.mouse_drag = Some(MouseDrag {
+                                pane,
+                                anchor: abs_pos,
+                                mode: SelectionMode::Char,
+                                active: false,
+                                always_exit_on_release: false,
+                            });
+                        } else {
+                            let mode = if click_count == 2 {
+                                SelectionMode::Word
+                            } else {
+                                SelectionMode::Line
+                            };
+                            let cm = match self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+                                Some(cm) => cm,
+                                None => self.copy_mode.insert(CopyMode::enter_at(pane, abs_pos)),
+                            };
+                            cm.start_mouse_selection(abs_pos, abs_pos, mode, &frame, sb);
+                            self.mouse_drag = Some(MouseDrag {
+                                pane,
+                                anchor: abs_pos,
+                                mode,
+                                active: true,
+                                always_exit_on_release: true,
+                            });
+                            self.request_redraw();
+                        }
                     }
                 }
                 PointerEventKind::Motion { .. } => {
                     if self.show_overlay || self.modal.is_some() {
                         continue;
                     }
-                    if self.modifiers.ctrl && !self.selecting && self.mouse_captured_pane.is_none()
+                    if self.modifiers.ctrl
+                        && self.mouse_drag.is_none()
+                        && self.mouse_captured_pane.is_none()
                     {
                         if let Some((pane, _, _, row, col)) = self.pane_hit_at_physical(px, py)
                             && self.cell_has_hyperlink(pane, row, col)
@@ -4018,17 +4133,45 @@ impl PointerHandler for App {
                                 },
                             });
                         }
-                    } else if self.selecting {
-                        if let Some(mut sel) = self.selection
-                            && let Some((_, _, row, col)) =
-                                self.cell_in_pane_clamped(sel.pane, px, py)
-                            && sel.head != (row, col)
+                    } else if let Some(mut drag) = self.mouse_drag {
+                        if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
+                            && let Some(frame) = self.frames.get(&drag.pane).cloned()
                         {
-                            sel.update_head(row, col);
-                            self.selection = Some(sel);
-                            self.request_redraw();
+                            let sb = self.pane_scrollbar(drag.pane, &frame);
+                            let abs_pos = (sb.offset + u64::from(row), col);
+                            if !drag.active {
+                                if abs_pos != drag.anchor {
+                                    drag.active = true;
+                                    self.mouse_drag = Some(drag);
+                                    let cm = match self
+                                        .copy_mode
+                                        .as_mut()
+                                        .filter(|cm| cm.pane == drag.pane)
+                                    {
+                                        Some(cm) => cm,
+                                        None => self
+                                            .copy_mode
+                                            .insert(CopyMode::enter_at(drag.pane, drag.anchor)),
+                                    };
+                                    cm.start_mouse_selection(
+                                        drag.anchor,
+                                        abs_pos,
+                                        drag.mode,
+                                        &frame,
+                                        sb,
+                                    );
+                                    self.request_redraw();
+                                }
+                            } else if let Some(ref mut cm) = self.copy_mode
+                                && cm.pane == drag.pane
+                                && cm.cursor != abs_pos
+                            {
+                                cm.cursor = abs_pos;
+                                self.request_redraw();
+                            }
                         }
                     } else if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py)
+                        && self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane)
                         && self
                             .pane_mouse_tracking
                             .get(&pane)
@@ -4050,7 +4193,8 @@ impl PointerHandler for App {
                         });
                     }
                 }
-                PointerEventKind::Release { button, .. } => {
+                PointerEventKind::Release { button, serial, .. } => {
+                    self.last_serial = serial;
                     if let Some((wbtn, bit)) = button_to_wire(button)
                         && (self.pointer_buttons_down & bit) != 0
                     {
@@ -4082,16 +4226,23 @@ impl PointerHandler for App {
                                 },
                             });
                         }
-                    } else if button == BTN_LEFT && self.selecting {
-                        self.selecting = false;
-                        if let Some(sel) = self.selection
-                            && sel.mode == SelectionMode::Char
-                            && sel.anchor == sel.head
+                    } else if button == BTN_LEFT
+                        && let Some(drag) = self.mouse_drag.take()
+                        && drag.active
+                    {
+                        if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
+                            && let Some(frame) = self.frames.get(&drag.pane)
                         {
-                            // Single click without drag clears any previous highlight.
-                            self.selection = None;
-                            self.request_redraw();
+                            let sb = self.pane_scrollbar(drag.pane, frame);
+                            if let Some(ref mut cm) = self.copy_mode
+                                && cm.pane == drag.pane
+                            {
+                                cm.cursor = (sb.offset + u64::from(row), col);
+                            }
                         }
+                        let exit_cm =
+                            drag.always_exit_on_release || self.config.copy_mode.exit_on_mouse_copy;
+                        self.finish_mouse_copy(drag.pane, exit_cm);
                     }
                 }
                 PointerEventKind::Axis {
@@ -4791,9 +4942,10 @@ fn main() -> std::process::ExitCode {
         pending_focus_moves: VecDeque::new(),
         kitty_flags: 0,
         last_title: String::new(),
-        selection: None,
-        selecting: false,
+        mouse_drag: None,
         copy_mode: None,
+        pending_extract_exits: VecDeque::new(),
+        yank_highlight: None,
         last_click: None,
         pointer_buttons_down: 0,
         mouse_captured_pane: None,
@@ -4834,10 +4986,17 @@ fn main() -> std::process::ExitCode {
         event_loop
             .dispatch(timeout, &mut app)
             .expect("calloop dispatch");
+        let now = Instant::now();
         if let Some(ref t) = app.toast
-            && Instant::now() >= t.expires_at
+            && now >= t.expires_at
         {
             app.toast = None;
+            app.request_redraw();
+        }
+        if let Some((_, expires_at)) = app.yank_highlight
+            && now >= expires_at
+        {
+            app.yank_highlight = None;
             app.request_redraw();
         }
         app.tick_agent_clock();

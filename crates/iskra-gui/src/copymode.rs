@@ -8,7 +8,7 @@ use iskra_vt::{CellWidth, Frame, Key};
 use smithay_client_toolkit::seat::keyboard::Modifiers;
 
 use crate::flash::{FlashMode, FlashOutcome, FlashSession, HintAction};
-use crate::selection::SelectionMode;
+use crate::selection::{SelectionMode, word_bounds_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindKind {
@@ -22,6 +22,19 @@ pub enum FindKind {
 pub struct VisualSelection {
     pub anchor: (u64, u16),
     pub mode: SelectionMode,
+    /// Precomputed inclusive column bounds of the word under `anchor` for `SelectionMode::Word`,
+    /// preserving exact word boundaries if `anchor` scrolls out of the viewport.
+    pub anchor_word: Option<(u16, u16)>,
+}
+
+impl VisualSelection {
+    pub fn new(anchor: (u64, u16), mode: SelectionMode) -> Self {
+        Self {
+            anchor,
+            mode,
+            anchor_word: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,9 +112,13 @@ impl CopyMode {
                 let mid_row = sb.offset + u64::from(frame.rows.saturating_sub(1));
                 (mid_row, 0)
             });
+        Self::enter_at(pane, cur)
+    }
+
+    pub fn enter_at(pane: PaneId, cursor: (u64, u16)) -> Self {
         Self {
             pane,
-            cursor: cur,
+            cursor,
             visual: None,
             pending_g: false,
             pending_find: None,
@@ -110,6 +127,43 @@ impl CopyMode {
             flash: None,
             entered_for_prompt: false,
         }
+    }
+
+    /// Begin or replace a visual selection initiated by the mouse.
+    pub fn start_mouse_selection(
+        &mut self,
+        anchor: (u64, u16),
+        cursor: (u64, u16),
+        mode: SelectionMode,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) {
+        let max_c = frame.cols.saturating_sub(1);
+        let anchor = (anchor.0, anchor.1.min(max_c));
+        let cursor = (cursor.0, cursor.1.min(max_c));
+        let anchor_word = if mode == SelectionMode::Word
+            && anchor.0 >= sb.offset
+            && anchor.0 < sb.offset + u64::from(frame.rows)
+        {
+            Some(word_bounds_at(
+                frame,
+                (anchor.0 - sb.offset) as u16,
+                anchor.1,
+            ))
+        } else {
+            None
+        };
+        self.flash = None;
+        self.search.editing = false;
+        self.entered_for_prompt = false;
+        self.pending_g = false;
+        self.pending_find = None;
+        self.cursor = cursor;
+        self.visual = Some(VisualSelection {
+            anchor,
+            mode,
+            anchor_word,
+        });
     }
 
     pub fn enter_with_flash(pane: PaneId, frame: &Frame, sb: WireScrollbar) -> Self {
@@ -192,9 +246,22 @@ impl CopyMode {
         match vis.mode {
             SelectionMode::Line => Some((0, max_c)),
             SelectionMode::Block => Some((sc.min(ec), sc.max(ec))),
-            SelectionMode::Char | SelectionMode::Word => {
+            SelectionMode::Char => {
                 let c0 = if abs_row == sr { sc } else { 0 };
                 let c1 = if abs_row == er { ec } else { max_c };
+                Some((c0, c1))
+            }
+            SelectionMode::Word => {
+                let c0 = if abs_row == sr {
+                    word_bounds_at(frame, vp_row, sc).0
+                } else {
+                    0
+                };
+                let c1 = if abs_row == er {
+                    word_bounds_at(frame, vp_row, ec).1
+                } else {
+                    max_c
+                };
                 Some((c0, c1))
             }
         }
@@ -298,10 +365,7 @@ impl CopyMode {
         let sr = start_row.min(max_row);
         let er = end_row.min(max_row);
         let (sr, er) = if sr <= er { (sr, er) } else { (er, sr) };
-        self.visual = Some(VisualSelection {
-            anchor: (sr, 0),
-            mode: SelectionMode::Line,
-        });
+        self.visual = Some(VisualSelection::new((sr, 0), SelectionMode::Line));
         self.cursor = (er, max_col);
         self.ensure_cursor_visible_cmd(frame, sb)
     }
@@ -315,6 +379,10 @@ impl CopyMode {
         if let Some(ref mut vis) = self.visual {
             vis.anchor.0 = vis.anchor.0.min(max_row);
             vis.anchor.1 = vis.anchor.1.min(max_col);
+            if let Some((ref mut wl, ref mut wr)) = vis.anchor_word {
+                *wl = (*wl).min(max_col);
+                *wr = (*wr).min(max_col);
+            }
         }
         let origin = self.viewport_cursor(frame, sb);
         if let Some(ref mut flash) = self.flash {
@@ -581,10 +649,10 @@ impl CopyMode {
             Some("y") => {
                 if self.visual.is_none() {
                     // `y` without an active selection yanks the current line cleanly.
-                    self.visual = Some(VisualSelection {
-                        anchor: (self.cursor.0, 0),
-                        mode: SelectionMode::Line,
-                    });
+                    self.visual = Some(VisualSelection::new(
+                        (self.cursor.0, 0),
+                        SelectionMode::Line,
+                    ));
                 }
                 self.build_yank_cmd(frame, sb)
             }
@@ -747,10 +815,10 @@ impl CopyMode {
                                     self.cursor = (abs_row, target.start_col);
                                 }
                             } else {
-                                self.visual = Some(VisualSelection {
-                                    anchor: (abs_row, target.start_col),
-                                    mode: SelectionMode::Char,
-                                });
+                                self.visual = Some(VisualSelection::new(
+                                    (abs_row, target.start_col),
+                                    SelectionMode::Char,
+                                ));
                                 self.cursor = (abs_row, target.end_col);
                             }
                             CopyCommand::Redraw
@@ -860,10 +928,7 @@ impl CopyMode {
                 vis.mode = mode;
             }
             None => {
-                self.visual = Some(VisualSelection {
-                    anchor: self.cursor,
-                    mode,
-                });
+                self.visual = Some(VisualSelection::new(self.cursor, mode));
             }
         }
     }
@@ -938,6 +1003,26 @@ impl CopyMode {
             CopyCommand::YankLocal(local_sel.extract_text(frame))
         } else {
             // Spans scrollback beyond the visible viewport -> extract cleanly on server.
+            let (start_col, end_col) = if vis.mode == SelectionMode::Word {
+                let forward = a <= b;
+                let exp_sc = if sr >= sb.offset && sr < vp_end {
+                    word_bounds_at(frame, (sr - sb.offset) as u16, sc).0
+                } else if forward {
+                    vis.anchor_word.map_or(sc, |(wl, _)| wl.min(max_c))
+                } else {
+                    sc
+                };
+                let exp_ec = if er >= sb.offset && er < vp_end {
+                    word_bounds_at(frame, (er - sb.offset) as u16, ec).1
+                } else if !forward {
+                    vis.anchor_word.map_or(ec, |(_, wr)| wr.min(max_c))
+                } else {
+                    ec
+                };
+                (exp_sc, exp_ec)
+            } else {
+                (sc, ec)
+            };
             let wire_mode = match vis.mode {
                 SelectionMode::Line => WireSelectionMode::Line,
                 SelectionMode::Block => WireSelectionMode::Block,
@@ -945,9 +1030,9 @@ impl CopyMode {
             };
             CopyCommand::YankRange {
                 start_row: sr,
-                start_col: sc,
+                start_col,
                 end_row: er,
-                end_col: ec,
+                end_col,
                 mode: wire_mode,
             }
         }
@@ -1270,10 +1355,7 @@ mod tests {
         let mods = Modifiers::default();
         let mut cm = CopyMode::enter_with_flash(PaneId(42), &wide_frame, wide_sb);
         cm.cursor = (4, 38);
-        cm.visual = Some(VisualSelection {
-            anchor: (4, 35),
-            mode: SelectionMode::Char,
-        });
+        cm.visual = Some(VisualSelection::new((4, 35), SelectionMode::Char));
         cm.handle_key(Key::KeyE, Some("e"), &mods, &wide_frame, wide_sb);
 
         // Simulate splitting the pane in half (40 cols -> 18 cols).
@@ -1363,15 +1445,56 @@ mod tests {
         assert_eq!(sel_cmd, CopyCommand::Redraw);
         assert_eq!(
             cm.visual,
-            Some(VisualSelection {
-                anchor: (1, 0),
-                mode: SelectionMode::Line,
-            })
+            Some(VisualSelection::new((1, 0), SelectionMode::Line))
         );
         assert_eq!(cm.cursor, (2, 19));
         assert_eq!(cm.visual_row_span(&frame, sb, 0), None);
         assert_eq!(cm.visual_row_span(&frame, sb, 1), Some((0, 19)));
         assert_eq!(cm.visual_row_span(&frame, sb, 2), Some((0, 19)));
         assert_eq!(cm.visual_row_span(&frame, sb, 3), None);
+    }
+
+    #[test]
+    fn mouse_word_and_line_selection_in_copy_mode_expand_and_yank() {
+        let frame = frame_from_lines(&["open /home/u/iskra now", "second line"], 30);
+        let sb = WireScrollbar {
+            total: 10,
+            offset: 8,
+            len: 2,
+        };
+        let mut cm = CopyMode::enter_at(PaneId(3), (8, 12));
+        cm.start_mouse_selection((8, 12), (8, 12), SelectionMode::Word, &frame, sb);
+        assert_eq!(cm.visual_row_span(&frame, sb, 0), Some((5, 17)));
+        assert_eq!(
+            cm.yank_or_redraw(&frame, sb),
+            CopyCommand::YankLocal("/home/u/iskra".to_string())
+        );
+
+        // Extending across scrollback preserves the word bounds of both endpoints.
+        let scrolled_sb = WireScrollbar {
+            total: 10,
+            offset: 9,
+            len: 2,
+        };
+        let scrolled_frame = frame_from_lines(&["second line", "third"], 30);
+        cm.cursor = (9, 2);
+        assert_eq!(
+            cm.yank_or_redraw(&scrolled_frame, scrolled_sb),
+            CopyCommand::YankRange {
+                start_row: 8,
+                start_col: 5,
+                end_row: 9,
+                end_col: 5,
+                mode: WireSelectionMode::Char,
+            }
+        );
+
+        // Triple-click line selection yanks full trimmed line.
+        cm.start_mouse_selection((8, 12), (8, 12), SelectionMode::Line, &frame, sb);
+        assert_eq!(cm.visual_row_span(&frame, sb, 0), Some((0, 29)));
+        assert_eq!(
+            cm.yank_or_redraw(&frame, sb),
+            CopyCommand::YankLocal("open /home/u/iskra now".to_string())
+        );
     }
 }

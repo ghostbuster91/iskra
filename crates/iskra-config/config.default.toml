@@ -75,6 +75,12 @@ leader = "ctrl+b"
 enabled = false
 width_cols = 28
 
+[copy_mode]
+# Exit Copy Mode after releasing a mouse drag selection that copies to the clipboard.
+# When false (default), iskra stays in Copy Mode so you can keep browsing scrollback.
+# Double- and triple-click always copy the word/line and exit Copy Mode.
+exit_on_mouse_copy = false
+
 [notifications]
 # Desktop notification when an agent needs you while the iskra window is unfocused.
 # Clicking it focuses that agent's pane; "Approve" answers a permission prompt.
