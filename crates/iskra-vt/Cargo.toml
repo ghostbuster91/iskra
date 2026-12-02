@@ -12,4 +12,5 @@ pkg-config = "0.3"
 workspace = true
 
 [dependencies]
+memchr = "2"
 png = "0.18.1"

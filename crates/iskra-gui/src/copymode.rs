@@ -960,7 +960,7 @@ impl CopyMode {
         let mut out = Vec::with_capacity(cols);
         for c in 0..cols {
             let cell = &frame.cells[base + c];
-            if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+            if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
                 continue;
             }
             let ch = cell.text.chars().next().unwrap_or(' ');

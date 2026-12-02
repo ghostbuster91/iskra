@@ -13,7 +13,7 @@ use iskra_config::{
 };
 use iskra_gui::agent_cli::{self, AgentCliDone, AgentCliOutcome};
 use iskra_gui::agent_send;
-use iskra_gui::client::{ServerClient, find_sibling_binary, wire_update_to_dirty_frame};
+use iskra_gui::client::{ServerClient, apply_wire_update, find_sibling_binary};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::HintAction;
 use iskra_gui::images::ImageAssembler;
@@ -1026,10 +1026,65 @@ impl App {
         }
     }
 
-    /// Redraw while "time in state" labels are visible: every second while any is under a
-    /// minute old, otherwise every 30 s. Also keeps the reply preview fresh.
-    fn tick_agent_clock(&mut self) {
-        self.refresh_reply_preview(false);
+    /// Compute the next wakeup interval for background GUI timers (toast expiry, agent elapsed
+    /// clock, waiting-agent preview refresh), or `None` when completely idle (0 Hz wakeups).
+    fn next_idle_timeout(&self) -> Option<Duration> {
+        let mut timeout: Option<Duration> = None;
+        let mut clamp = |d: Duration| {
+            timeout = Some(match timeout {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+        if let Some(ref t) = self.toast {
+            let now = Instant::now();
+            clamp(
+                t.expires_at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1)),
+            );
+        }
+        if let Some((_, captured_at)) = self.preview_captured {
+            let rem = Duration::from_secs(1).saturating_sub(captured_at.elapsed());
+            clamp(rem.max(Duration::from_millis(1)));
+        } else if self
+            .sidebar
+            .selected_waiting_pane(&self.session_name)
+            .is_some()
+        {
+            clamp(Duration::from_millis(1));
+        }
+        if let Some(period) = self.agent_clock_period() {
+            let rem = period.saturating_sub(self.agent_clock_tick.elapsed());
+            clamp(rem.max(Duration::from_millis(1)));
+        }
+        timeout
+    }
+
+    fn has_non_idle_agent(&self) -> bool {
+        let layout_non_idle = self.layout.as_ref().is_some_and(|l| {
+            l.tabs
+                .iter()
+                .filter_map(|t| t.agent.as_ref())
+                .any(|st| st.state != WireAgentState::Idle)
+        });
+        if layout_non_idle {
+            return true;
+        }
+        self.sidebar.open
+            && self
+                .sidebar
+                .overview
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .filter_map(|t| t.agent.as_ref())
+                .any(|st| st.state != WireAgentState::Idle)
+    }
+
+    fn agent_clock_period(&self) -> Option<Duration> {
+        if !self.has_non_idle_agent() {
+            return None;
+        }
         let now_ms = unix_now_ms();
         let mut youngest: Option<u64> = None;
         let mut note = |st: &iskra_proto::WireAgentStatus| {
@@ -1053,13 +1108,28 @@ impl App {
                 .filter_map(|t| t.agent.as_ref())
                 .for_each(&mut note);
         }
-        let Some(youngest) = youngest else {
-            return;
-        };
-        let period = if youngest < 60_000 {
-            Duration::from_secs(1)
+        youngest.map(|age| {
+            if age < 60_000 {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(30)
+            }
+        })
+    }
+
+    /// Redraw while "time in state" labels are visible: every second while any is under a
+    /// minute old, otherwise every 30 s. Also keeps the reply preview fresh.
+    fn tick_agent_clock(&mut self) {
+        if self.sidebar.open {
+            self.refresh_reply_preview(false);
         } else {
-            Duration::from_secs(30)
+            self.preview_captured = None;
+        }
+        if self.agent_clock_tick.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let Some(period) = self.agent_clock_period() else {
+            return;
         };
         if self.agent_clock_tick.elapsed() >= period {
             self.agent_clock_tick = Instant::now();
@@ -1196,12 +1266,25 @@ impl App {
             .as_ref()
             .filter(|t| t.expires_at > Instant::now())
             .map(|t| (t.title.as_str(), t.body.as_str()));
-        let font_info = format!(
-            "{:.1}pt {}",
-            self.effective_font_size_pt(),
-            self.text.family_name()
-        );
-        let leader_label = self.keys.leader_label();
+        let font_info = if self.show_overlay {
+            format!(
+                "{:.1}pt {}",
+                self.effective_font_size_pt(),
+                self.text.family_name()
+            )
+        } else {
+            String::new()
+        };
+        let leader_label = if self.show_overlay {
+            self.keys.leader_label()
+        } else {
+            String::new()
+        };
+        let now_ms = if self.has_non_idle_agent() {
+            unix_now_ms()
+        } else {
+            0
+        };
         let theme_remap = self
             .theme_preview
             .as_ref()
@@ -1231,7 +1314,7 @@ impl App {
             progress: active_progress,
             hovered_link,
             toast: active_toast,
-            now_ms: unix_now_ms(),
+            now_ms,
             titlebar: Some(TitlebarScene {
                 decorations: self.decorations(),
                 title: &self.window_title,
@@ -1424,7 +1507,7 @@ impl App {
         self.frames
             .get(&pane)
             .and_then(|f| f.cell(row, col))
-            .is_some_and(|c| c.has_hyperlink)
+            .is_some_and(|c| c.has_hyperlink())
     }
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
@@ -1770,11 +1853,10 @@ impl App {
                         self.set_window_title(format!("{title} — iskra [{}]", self.session_name));
                     }
                 }
-                let dirty = wire_update_to_dirty_frame(upd);
                 let absent = !self.frames.contains_key(&pane_id);
-                if absent && !dirty.full {
+                if absent && !upd.full {
                     // Partial update (possibly with `row_copies`) for a pane we don't have yet:
-                    // don't apply copies against blank rows; ack backpressure and ask for a resync.
+                    // skip decoding entirely, ack backpressure, and ask for a resync.
                     if let Some(seq) = self.pending_frame_ack.take() {
                         let _ = self.client.send(&ClientMsg::FrameAck { seq });
                     }
@@ -1784,13 +1866,18 @@ impl App {
                     }
                     return;
                 }
-                if dirty.full {
+                if upd.full {
                     self.resync_requested = false;
                 }
                 let frame = self.frames.entry(pane_id).or_insert_with(|| {
-                    Frame::blank(dirty.cols, dirty.rows, dirty.default_fg, dirty.default_bg)
+                    Frame::blank(
+                        upd.cols,
+                        upd.rows,
+                        iskra_vt::Rgb::new(upd.default_fg.r, upd.default_fg.g, upd.default_fg.b),
+                        iskra_vt::Rgb::new(upd.default_bg.r, upd.default_bg.g, upd.default_bg.b),
+                    )
                 });
-                frame.apply_dirty_rows(dirty);
+                apply_wire_update(frame, upd);
                 if let Some(ref mut cm) = self.copy_mode
                     && cm.pane == pane_id
                 {
@@ -4552,11 +4639,12 @@ fn main() -> std::process::ExitCode {
             app.incoming.clear();
             match app.client.read_messages(&mut app.incoming) {
                 Ok(eof) => {
-                    let msgs = std::mem::take(&mut app.incoming);
+                    let mut msgs = std::mem::take(&mut app.incoming);
                     let count = msgs.len();
-                    for msg in msgs {
+                    for msg in msgs.drain(..) {
                         app.handle_server_msg(msg);
                     }
+                    app.incoming = msgs;
                     if let Some(t0) = ipc_t0 {
                         app.last_ipc_ms += t0.elapsed().as_secs_f64() * 1000.0;
                         app.last_ipc_msgs += count;
@@ -4742,18 +4830,7 @@ fn main() -> std::process::ExitCode {
     app.spawn_theme_catalog_refresh();
 
     while !app.exit {
-        let timeout = if let Some(ref t) = app.toast {
-            let now = Instant::now();
-            if t.expires_at <= now {
-                Duration::from_millis(1)
-            } else {
-                t.expires_at
-                    .duration_since(now)
-                    .min(Duration::from_millis(250))
-            }
-        } else {
-            Duration::from_millis(250)
-        };
+        let timeout = app.next_idle_timeout();
         event_loop
             .dispatch(timeout, &mut app)
             .expect("calloop dispatch");

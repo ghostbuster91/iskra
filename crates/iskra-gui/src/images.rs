@@ -64,6 +64,19 @@ impl ImageAssembler {
             self.pending.remove(&key);
             return false;
         }
+        // Zero-copy fast path for single-chunk images (<= 4 MiB, the common case): move
+        // `chunk.bytes` straight into `to_rgba` without touching `self.pending` or memcpying.
+        if chunk.offset == 0 && chunk.bytes.len() == total_len {
+            self.pending.remove(&key);
+            self.ops.push(ImageOp::Upload(CompletedImage {
+                key,
+                generation: chunk.generation,
+                width: chunk.width,
+                height: chunk.height,
+                rgba: to_rgba(chunk.format, chunk.bytes),
+            }));
+            return true;
+        }
         if chunk.offset == 0 {
             self.pending.insert(
                 key,
@@ -128,19 +141,29 @@ impl ImageAssembler {
 pub fn to_rgba(format: WireImageFormat, data: Vec<u8>) -> Vec<u8> {
     match format {
         WireImageFormat::Rgba => data,
-        WireImageFormat::Rgb => data
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 255])
-            .collect(),
-        WireImageFormat::Gray => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        WireImageFormat::GrayAlpha => data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|&[g, a]| [g, g, g, a])
-            .collect(),
+        WireImageFormat::Rgb => {
+            let chunks = data.as_chunks::<3>().0;
+            let mut out = Vec::with_capacity(chunks.len() * 4);
+            for &[r, g, b] in chunks {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        WireImageFormat::Gray => {
+            let mut out = Vec::with_capacity(data.len() * 4);
+            for &g in &data {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        WireImageFormat::GrayAlpha => {
+            let chunks = data.as_chunks::<2>().0;
+            let mut out = Vec::with_capacity(chunks.len() * 4);
+            for &[g, a] in chunks {
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            out
+        }
     }
 }
 

@@ -8,9 +8,10 @@
 use std::collections::HashMap;
 
 use iskra_config::GraphicsConfig;
+use iskra_proto::framing::FrameWriter;
 use iskra_proto::{
-    IMAGE_CHUNK_BYTES, PaneId, ServerMsg, WireImageChunk, WireImageFormat, WireImageLayer,
-    WirePlacement,
+    IMAGE_CHUNK_BYTES, PaneId, ServerMsg, ServerMsgImageDataRef, WireImageChunk, WireImageChunkRef,
+    WireImageFormat, WireImageLayer, WirePlacement,
 };
 use iskra_vt::{
     KittyGraphicsOptions, KittyImageFormat, KittyImageRef, KittyLayer, KittyPlacement, Terminal,
@@ -86,6 +87,9 @@ pub fn push_image_chunks(pane: PaneId, img: &KittyImageRef<'_>, out: &mut Vec<Se
 #[derive(Default)]
 pub struct PaneKitty {
     generation_seen: u64,
+    /// `true` if `libghostty-vt` storage contained any placement (visible or scrolled-off) on the
+    /// last generation check. When `false` and generation hasn't changed, dirty rows skip FFI.
+    storage_has_placements: bool,
     placements: Vec<WirePlacement>,
     /// Images referenced by `placements`: image id -> generation.
     images: HashMap<u32, u64>,
@@ -101,7 +105,7 @@ impl PaneKitty {
     ///
     /// Returns the value for `WireFrameUpdate::placements`: `Some` when the
     /// visible placement set changed (or `force_full`), `None` otherwise.
-    /// Zero-cost when the pane never used Kitty graphics.
+    /// Zero-cost when the pane has no stored Kitty placements.
     pub fn refresh(
         &mut self,
         term: &mut Terminal,
@@ -113,19 +117,28 @@ impl PaneKitty {
             return force_full.then(Vec::new);
         }
         let generation_changed = generation != self.generation_seen;
-        if !generation_changed && !rows_dirty && !force_full {
+        if !generation_changed && (!self.storage_has_placements || !rows_dirty) && !force_full {
             return None;
         }
         self.generation_seen = generation;
 
-        term.kitty_placements(&mut self.scratch);
-        let next: Vec<WirePlacement> = self.scratch.iter().map(placement_to_wire).collect();
-        let changed = next != self.placements;
+        self.storage_has_placements = term.kitty_placements(&mut self.scratch);
+        let changed = self.scratch.len() != self.placements.len()
+            || self
+                .scratch
+                .iter()
+                .zip(&self.placements)
+                .any(|(a, b)| placement_to_wire(a) != *b);
         if changed {
+            self.placements.clear();
+            self.placements
+                .extend(self.scratch.iter().map(placement_to_wire));
             self.images.clear();
-            self.images
-                .extend(next.iter().map(|p| (p.image_id, p.image_generation)));
-            self.placements = next;
+            self.images.extend(
+                self.placements
+                    .iter()
+                    .map(|p| (p.image_id, p.image_generation)),
+            );
         }
         (changed || force_full).then(|| self.placements.clone())
     }
@@ -190,6 +203,75 @@ impl ClientImages {
             sent.insert(image_id, generation);
         }
         bytes
+    }
+
+    /// Zero-copy variant of [`Self::sync_pane`] that encodes `ImageDrop` and borrowed `ImageData`
+    /// chunks directly into `writer`, avoiding per-chunk pixel `Vec<u8>` allocations and copies.
+    /// Returns `(msg_count, pixel_bytes)`.
+    pub fn sync_pane_into_writer(
+        &mut self,
+        pane: PaneId,
+        kitty: &PaneKitty,
+        term: &Terminal,
+        writer: &mut FrameWriter,
+    ) -> std::io::Result<(usize, usize)> {
+        let wanted = kitty.images();
+        if wanted.is_empty() && self.sent.get(&pane).is_none_or(|m| m.is_empty()) {
+            return Ok((0, 0));
+        }
+        let sent = self.sent.entry(pane).or_default();
+        let mut msg_count = 0usize;
+        let mut encode_err: Option<std::io::Error> = None;
+        sent.retain(|&image_id, _| {
+            let keep = wanted.contains_key(&image_id);
+            if !keep && encode_err.is_none() {
+                if let Err(e) = writer.enqueue(&ServerMsg::ImageDrop { pane, image_id }) {
+                    encode_err = Some(e);
+                } else {
+                    msg_count += 1;
+                }
+            }
+            keep
+        });
+        if let Some(e) = encode_err {
+            return Err(e);
+        }
+        let mut bytes = 0usize;
+        for (&image_id, &generation) in wanted {
+            if sent.get(&image_id) == Some(&generation) {
+                continue;
+            }
+            let Some(img) = term.kitty_image(image_id) else {
+                continue;
+            };
+            if img.generation != generation {
+                continue;
+            }
+            let Ok(total_len) = u32::try_from(img.data.len()) else {
+                continue;
+            };
+            let format = format_to_wire(img.format);
+            let mut offset = 0usize;
+            for chunk in img.data.chunks(IMAGE_CHUNK_BYTES) {
+                writer.reserve(chunk.len() + 64);
+                writer.enqueue(&ServerMsgImageDataRef(WireImageChunkRef {
+                    pane,
+                    image_id: img.id,
+                    generation: img.generation,
+                    width: img.width,
+                    height: img.height,
+                    format,
+                    total_len,
+                    offset: offset as u32,
+                    bytes: chunk,
+                }))?;
+                offset += chunk.len();
+                msg_count += 1;
+            }
+            bytes += img.data.len();
+            sent.insert(image_id, generation);
+        }
+        Ok((msg_count, bytes))
     }
 }
 

@@ -25,3 +25,6 @@ iskra-gui = { path = "crates/iskra-gui" }
 
 [workspace.lints.clippy]
 all = "warn"
+
+[profile.release]
+lto = "thin"

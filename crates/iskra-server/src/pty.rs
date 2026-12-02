@@ -30,6 +30,7 @@ pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
     pending_write: Vec<u8>,
+    pending_write_offset: usize,
     exit_status: Option<PtyExitStatus>,
 }
 
@@ -153,6 +154,7 @@ impl Pty {
             master,
             child_pid: pid,
             pending_write: Vec::new(),
+            pending_write_offset: 0,
             exit_status: None,
         })
     }
@@ -211,9 +213,49 @@ impl Pty {
         if data.is_empty() {
             return true;
         }
-        if self.pending_write.len().saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
+        // Fast path: when no bytes are buffered, write directly to the PTY fd without allocating
+        // or copying into `pending_write`.
+        if self.pending_write_offset >= self.pending_write.len() {
+            let mut off = 0usize;
+            while off < data.len() {
+                let n = unsafe {
+                    libc::write(
+                        self.master.as_raw_fd(),
+                        data[off..].as_ptr().cast(),
+                        data.len() - off,
+                    )
+                };
+                if n > 0 {
+                    off += n as usize;
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::WouldBlock => break,
+                        io::ErrorKind::Interrupted => continue,
+                        _ => return true,
+                    }
+                }
+            }
+            if off >= data.len() {
+                return true;
+            }
+            let tail = &data[off..];
+            if tail.len() > MAX_PENDING_WRITE_BYTES {
+                return false;
+            }
+            self.pending_write.clear();
+            self.pending_write_offset = 0;
+            self.pending_write.extend_from_slice(tail);
+            return true;
+        }
+
+        let unread = self.pending_write.len() - self.pending_write_offset;
+        if unread.saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
             let _ = self.flush_writes();
-            if self.pending_write.len().saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
+            let unread = self.pending_write.len() - self.pending_write_offset;
+            if unread.saturating_add(data.len()) > MAX_PENDING_WRITE_BYTES {
                 return false;
             }
         }
@@ -223,20 +265,16 @@ impl Pty {
     }
 
     pub fn has_pending_writes(&self) -> bool {
-        !self.pending_write.is_empty()
+        self.pending_write_offset < self.pending_write.len()
     }
 
     pub fn flush_writes(&mut self) -> io::Result<()> {
-        while !self.pending_write.is_empty() {
-            let n = unsafe {
-                libc::write(
-                    self.master.as_raw_fd(),
-                    self.pending_write.as_ptr().cast(),
-                    self.pending_write.len(),
-                )
-            };
+        while self.pending_write_offset < self.pending_write.len() {
+            let slice = &self.pending_write[self.pending_write_offset..];
+            let n =
+                unsafe { libc::write(self.master.as_raw_fd(), slice.as_ptr().cast(), slice.len()) };
             if n > 0 {
-                self.pending_write.drain(..n as usize);
+                self.pending_write_offset += n as usize;
             } else if n == 0 {
                 break;
             } else {
@@ -247,6 +285,16 @@ impl Pty {
                     _ => return Err(err),
                 }
             }
+        }
+        if self.pending_write_offset >= self.pending_write.len() {
+            self.pending_write.clear();
+            self.pending_write_offset = 0;
+            if self.pending_write.capacity() > 256 * 1024 {
+                self.pending_write.shrink_to(64 * 1024);
+            }
+        } else if self.pending_write_offset > 64 * 1024 {
+            self.pending_write.drain(..self.pending_write_offset);
+            self.pending_write_offset = 0;
         }
         Ok(())
     }

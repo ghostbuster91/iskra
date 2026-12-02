@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic_text::FontSystem;
-use iskra_gui::client::wire_update_to_dirty_frame;
+use iskra_gui::client::apply_wire_update;
 use iskra_gui::text::TextEngine;
 use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
 use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
@@ -550,8 +550,7 @@ fn bench_ipc_wire(iters: usize) -> (BenchResult, BenchResult) {
             else {
                 panic!("expected FrameUpdate");
             };
-            let d = wire_update_to_dirty_frame(upd);
-            frame.apply_dirty_rows(d);
+            apply_wire_update(&mut frame, upd);
             black_box(frame.cells.len());
         },
     );
@@ -599,12 +598,15 @@ fn bench_scroll_one_line(iters: usize, reuse: bool) -> BenchResult {
         next_line(&mut term);
         let mut dirty = term.snapshot_dirty(false).expect("scroll is dirty");
         if reuse {
-            shadow.apply(&mut dirty, false);
+            shadow.plan(&mut dirty, false);
         }
         copies = dirty.row_copies.len();
         encoded = dirty.dirty_rows.len();
         wire_bytes.clear();
         let upd = dirty_frame_to_wire(PaneId(1), &dirty, sb, 0, false, None, None);
+        if reuse {
+            shadow.commit_owned(dirty);
+        }
         encode_frame(&ServerMsg::FrameUpdate(upd), &mut wire_bytes).expect("encode");
         let mut slice = wire_bytes.as_slice();
         reader.read_available(&mut slice).expect("read");
@@ -612,7 +614,7 @@ fn bench_scroll_one_line(iters: usize, reuse: bool) -> BenchResult {
         else {
             panic!("expected FrameUpdate");
         };
-        frame.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+        apply_wire_update(&mut frame, upd);
         black_box(frame.cells.len());
     });
     BenchResult {
@@ -662,7 +664,6 @@ fn bench_row_shadow_sparse(iters: usize) -> BenchResult {
 /// measuring the shared scanner + split-write cursor mark path.
 fn bench_osc7502_scan_and_mark(iters: usize) -> BenchResult {
     let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
-    term.set_track_inband_turns(true);
     let mut payload = Vec::with_capacity(8192);
     payload.extend_from_slice(b"\x1b[H\x1b]7502;t=begin:id=bench:app=claude-code\x1b\\");
     for i in 0..24 {
@@ -817,7 +818,7 @@ fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
             match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read") {
                 Some(ServerMsg::FrameUpdate(upd)) => {
                     let seq = upd.seq;
-                    frame.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+                    apply_wire_update(&mut frame, upd);
                     frames += 1;
                     if seq != 0 {
                         write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq })
@@ -1064,8 +1065,7 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
             match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read msg") {
                 Some(ServerMsg::FrameUpdate(upd)) => {
                     let seq = upd.seq;
-                    let dirty = wire_update_to_dirty_frame(upd);
-                    frame_buf.apply_dirty_rows(dirty);
+                    apply_wire_update(&mut frame_buf, upd);
                     run_frames += 1;
                     if seq != 0 {
                         write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq })
@@ -1171,7 +1171,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
         read_frame_blocking::<_, ServerMsg>(&mut stream).expect("init frame")
     {
         let seq = upd.seq;
-        frame_buf.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+        apply_wire_update(&mut frame_buf, upd);
         if seq != 0 {
             write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq }).expect("ack");
         }
@@ -1195,7 +1195,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
             read_frame_blocking::<_, ServerMsg>(&mut stream).expect("setup read")
         {
             let seq = upd.seq;
-            frame_buf.apply_dirty_rows(wire_update_to_dirty_frame(upd));
+            apply_wire_update(&mut frame_buf, upd);
             if seq != 0 {
                 write_frame_blocking(&mut stream, &ClientMsg::FrameAck { seq }).expect("ack");
             }
@@ -1261,10 +1261,9 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
             match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read key frame") {
                 Some(ServerMsg::FrameUpdate(upd)) => {
                     let seq = upd.seq;
-                    let dr = upd.dirty_rows.len();
-                    let wr: usize = upd.dirty_rows.iter().map(|(_, r)| r.len()).sum();
-                    let dirty = wire_update_to_dirty_frame(upd);
-                    frame_buf.apply_dirty_rows(dirty);
+                    let dr = upd.dirty_row_count as usize;
+                    let wr = iskra_proto::rows_blob::count_runs(&upd.rows_blob);
+                    apply_wire_update(&mut frame_buf, upd);
                     if let Some(ref mut eng) = engine {
                         glyphs.clear();
                         let m = eng.metrics();
@@ -1509,14 +1508,9 @@ fn run_external_in_iskra(
                 let seq = upd.seq;
                 let t0 = Instant::now();
                 total_frames += 1;
-                total_dirty_rows += upd.dirty_rows.len() as u64;
-                total_wire_runs += upd
-                    .dirty_rows
-                    .iter()
-                    .map(|(_, r)| r.len() as u64)
-                    .sum::<u64>();
-                let dirty = wire_update_to_dirty_frame(upd);
-                frame_buf.apply_dirty_rows(dirty);
+                total_dirty_rows += u64::from(upd.dirty_row_count);
+                total_wire_runs += iskra_proto::rows_blob::count_runs(&upd.rows_blob) as u64;
+                apply_wire_update(&mut frame_buf, upd);
                 if let Some(ref mut eng) = engine {
                     glyphs.clear();
                     let m = eng.metrics();
@@ -1587,7 +1581,7 @@ fn run_external_in_iskra(
                 let mut line = String::with_capacity(c);
                 for cell in &frame_buf.cells[r * c..(r + 1) * c] {
                     if matches!(
-                        cell.width,
+                        cell.width(),
                         iskra_vt::CellWidth::SpacerTail | iskra_vt::CellWidth::SpacerHead
                     ) {
                         continue;

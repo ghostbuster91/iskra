@@ -13,7 +13,7 @@ use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireImageLayer, WirePlacement,
     WireProgressState, WireScrollbar,
 };
-use iskra_vt::{CursorStyle, Frame, Rgb, UnderlineStyle};
+use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -26,7 +26,7 @@ use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
 use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph, format_elapsed};
-use crate::text::{ATLAS_SIZE, PositionedGlyph, TextEngine};
+use crate::text::{ATLAS_SIZE, AtlasEntry, PositionedGlyph, TextEngine};
 use crate::titlebar::{Decorations, TitlebarButton};
 
 const KIND_SOLID: u32 = 0;
@@ -66,7 +66,6 @@ pub struct SceneHitboxes {
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeRemap {
     rgb_pairs: [(Rgb, Rgb); 19],
-    rgba_pairs: [([f32; 3], [f32; 3]); 19],
 }
 
 impl ThemeRemap {
@@ -79,16 +78,7 @@ impl ThemeRemap {
         for i in 0..16 {
             rgb_pairs[3 + i] = (to_vt(from.ansi_16[i]), to_vt(to.ansi_16[i]));
         }
-        let mut rgba_pairs = [([0.0; 3], [0.0; 3]); 19];
-        for (slot, &(a, b)) in rgba_pairs.iter_mut().zip(&rgb_pairs) {
-            let af = a.to_f32_rgba(1.0);
-            let bf = b.to_f32_rgba(1.0);
-            *slot = ([af[0], af[1], af[2]], [bf[0], bf[1], bf[2]]);
-        }
-        Self {
-            rgb_pairs,
-            rgba_pairs,
-        }
+        Self { rgb_pairs }
     }
 
     #[inline]
@@ -96,17 +86,6 @@ impl ThemeRemap {
         for &(from, to) in &self.rgb_pairs {
             if c == from {
                 return to;
-            }
-        }
-        c
-    }
-
-    #[inline]
-    fn map_rgba(&self, c: [f32; 4]) -> [f32; 4] {
-        let rgb = [c[0], c[1], c[2]];
-        for &(from, to) in &self.rgba_pairs {
-            if rgb == from {
-                return [to[0], to[1], to[2], c[3]];
             }
         }
         c
@@ -178,74 +157,100 @@ impl Uniforms {
     }
 }
 
+#[inline]
+fn pack_rgba(c: [f32; 4]) -> [u8; 4] {
+    [
+        (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+    ]
+}
+
+#[inline]
+fn pack_rgb(c: Rgb, a: u8) -> [u8; 4] {
+    [c.r, c.g, c.b, a]
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Instance {
     rect: [f32; 4],
     uv: [f32; 4],
-    color: [f32; 4],
+    color: [u8; 4],
     kind: u32,
-    _pad: [u32; 3],
 }
 
+const _: () = assert!(std::mem::size_of::<Instance>() == 40);
+
 impl Instance {
-    fn solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Self {
+    #[inline]
+    fn solid_rgba8(x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) -> Self {
         Self {
             rect: [x, y, w, h],
             uv: [0.0; 4],
             color,
             kind: KIND_SOLID,
-            _pad: [0; 3],
         }
     }
 
+    #[inline]
+    fn solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Self {
+        Self::solid_rgba8(x, y, w, h, pack_rgba(color))
+    }
+
+    #[inline]
     fn rounded(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Self {
         Self {
             rect: [x, y, w, h],
             uv: [0.0; 4],
-            color,
+            color: pack_rgba(color),
             kind: KIND_ROUNDED_CARD,
-            _pad: [0; 3],
         }
     }
 
-    fn undercurl(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Self {
+    #[inline]
+    fn undercurl_rgba8(x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) -> Self {
         Self {
             rect: [x, y, w, h],
             uv: [0.0; 4],
             color,
             kind: KIND_UNDERCURL,
-            _pad: [0; 3],
         }
     }
 
+    #[inline]
     fn image(r: QuadRect, uv: [f32; 4]) -> Self {
         Self {
             rect: [r.x, r.y, r.w, r.h],
             uv,
-            color: [1.0, 1.0, 1.0, 1.0],
+            color: [255, 255, 255, 255],
             kind: KIND_IMAGE,
-            _pad: [0; 3],
         }
     }
 
-    fn glyph(g: &PositionedGlyph) -> Self {
+    #[inline]
+    fn glyph_parts(x: f32, y: f32, entry: AtlasEntry, color: [u8; 4]) -> Self {
         Self {
-            rect: [g.x, g.y, g.entry.width as f32, g.entry.height as f32],
+            rect: [x, y, entry.width as f32, entry.height as f32],
             uv: [
-                g.entry.x as f32,
-                g.entry.y as f32,
-                (g.entry.x + g.entry.width) as f32,
-                (g.entry.y + g.entry.height) as f32,
+                entry.x as f32,
+                entry.y as f32,
+                (entry.x + entry.width) as f32,
+                (entry.y + entry.height) as f32,
             ],
-            color: g.color,
-            kind: if g.entry.is_color {
+            color,
+            kind: if entry.is_color {
                 KIND_GLYPH_COLOR
             } else {
                 KIND_GLYPH_MASK
             },
-            _pad: [0; 3],
         }
+    }
+
+    #[inline]
+    fn glyph(g: &PositionedGlyph) -> Self {
+        Self::glyph_parts(g.x, g.y, g.entry, pack_rgba(g.color))
     }
 }
 
@@ -264,8 +269,25 @@ struct GpuImage {
     generation: u64,
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaneCacheKey {
+    frame_gen: u64,
+    ox_bits: u32,
+    oy_bits: u32,
+    cols: u16,
+    rows: u16,
+    focused: bool,
+    clear_bg: Rgb,
+    atlas_gen: u64,
+}
+
+struct CachedPane {
+    key: PaneCacheKey,
+    instances: Vec<Instance>,
 }
 
 /// Per-pane Kitty image inputs/outputs for `emit_pane_contents`.
@@ -302,11 +324,11 @@ pub struct GpuRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     image_sampler: wgpu::Sampler,
     gpu_images: HashMap<ImageKey, GpuImage>,
+    pane_cache: HashMap<PaneId, CachedPane>,
     image_marks: Vec<(u32, ImageKey)>,
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
     instances: Vec<Instance>,
-    glyphs: Vec<PositionedGlyph>,
     backend_summary: String,
     last_timings: RenderTimings,
 }
@@ -493,10 +515,10 @@ impl GpuRenderer {
                 wgpu::VertexAttribute {
                     offset: 32,
                     shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
+                    format: wgpu::VertexFormat::Unorm8x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 48,
+                    offset: 36,
                     shader_location: 3,
                     format: wgpu::VertexFormat::Uint32,
                 },
@@ -522,7 +544,10 @@ impl GpuRenderer {
                 })],
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
@@ -558,11 +583,11 @@ impl GpuRenderer {
             bind_group_layout,
             image_sampler,
             gpu_images: HashMap::new(),
+            pane_cache: HashMap::new(),
             image_marks: Vec::new(),
             instance_buf,
             instance_cap,
             instances: Vec::with_capacity(instance_cap),
-            glyphs: Vec::with_capacity(4096),
             backend_summary,
             last_timings: RenderTimings::default(),
         }
@@ -609,6 +634,41 @@ impl GpuRenderer {
                         height: img.height,
                         depth_or_array_layers: 1,
                     };
+                    // Reuse existing GPU texture + bind group when an animation retransmits the
+                    // same `(pane, image_id)` at identical dimensions (avoids VkImage churn).
+                    if let Some(existing) = self.gpu_images.get_mut(&img.key)
+                        && existing.width == img.width
+                        && existing.height == img.height
+                    {
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &existing.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &img.rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(img.width * 4),
+                                rows_per_image: Some(img.height),
+                            },
+                            size,
+                        );
+                        existing.generation = img.generation;
+                        if let Some(t0) = t0 {
+                            eprintln!(
+                                "[iskra:gui] kitty update pane={} id={} {}x{} ({} KiB) {:.2}ms",
+                                img.key.0.0,
+                                img.key.1,
+                                img.width,
+                                img.height,
+                                img.rgba.len() / 1024,
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                        continue;
+                    }
                     let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("iskra-kitty-image"),
                         size,
@@ -670,7 +730,7 @@ impl GpuRenderer {
                             generation: img.generation,
                             width: img.width,
                             height: img.height,
-                            _texture: texture,
+                            texture,
                             bind_group,
                         },
                     );
@@ -754,7 +814,6 @@ impl GpuRenderer {
     #[allow(clippy::too_many_arguments)]
     fn emit_pane_contents(
         instances: &mut Vec<Instance>,
-        glyphs: &mut Vec<PositionedGlyph>,
         pane_id: PaneId,
         frame: &Frame,
         max_cols: u16,
@@ -777,7 +836,6 @@ impl GpuRenderer {
         let vis_rows = (frame.rows.min(max_rows)) as usize;
         let pw = vis_cols as f32 * m.width;
         let ph = vis_rows as f32 * m.height;
-        let glyph_start = glyphs.len();
         let pane_sel = selection.filter(|s| s.pane == pane_id);
         let pane_cm = copy_mode.filter(|cm| cm.pane == pane_id);
         let sb = scrollbar.unwrap_or(WireScrollbar {
@@ -807,29 +865,28 @@ impl GpuRenderer {
             image_clip,
         );
 
+        let link_hover_col = pack_rgba(colors.link_fg);
         for r in 0..vis_rows {
             let y = origin_y + r as f32 * m.height;
             let row_slice = &frame.cells[r * cols..r * cols + vis_cols];
-            if frame.row_has_decor(r) {
-                let map_rgb = |c: Rgb| theme_remap.map_or(c, |rm| rm.map_rgb(c));
-                // Merge adjacent cells sharing the same explicit background into one solid quad
-                // so full-screen TUIs emit ~10x fewer background instances.
-                let mut bg_run: Option<(usize, usize, iskra_vt::Rgb)> = None;
+            let decor_flags = frame.row_decor_flags(r);
+            if decor_flags == ROW_DECOR_BG {
+                // Fast path for the 99% TUI case (explicit bg only, no underline/hyperlink/strike).
+                let mut bg_run: Option<(usize, usize, Rgb)> = None;
                 for (c, cell) in row_slice.iter().enumerate() {
-                    let cell_fg = map_rgb(cell.fg);
-                    if cell.has_explicit_bg {
-                        let cell_bg = map_rgb(cell.bg);
+                    if cell.has_explicit_bg() {
+                        let cell_bg = theme_remap.map_or(cell.bg, |rm| rm.map_rgb(cell.bg));
                         match bg_run {
                             Some((start, end, col)) if col == cell_bg && end == c => {
                                 bg_run = Some((start, c + 1, col));
                             }
                             Some((start, end, col)) => {
-                                instances.push(Instance::solid(
+                                instances.push(Instance::solid_rgba8(
                                     origin_x + start as f32 * m.width,
                                     y,
                                     (end - start) as f32 * m.width,
                                     m.height,
-                                    col.to_f32_rgba(1.0),
+                                    pack_rgb(col, 255),
                                 ));
                                 bg_run = Some((c, c + 1, cell_bg));
                             }
@@ -838,87 +895,137 @@ impl GpuRenderer {
                             }
                         }
                     } else if let Some((start, end, col)) = bg_run.take() {
-                        instances.push(Instance::solid(
+                        instances.push(Instance::solid_rgba8(
                             origin_x + start as f32 * m.width,
                             y,
                             (end - start) as f32 * m.width,
                             m.height,
-                            col.to_f32_rgba(1.0),
-                        ));
-                    }
-
-                    let x = origin_x + c as f32 * m.width;
-                    match cell.underline {
-                        UnderlineStyle::None => {
-                            if cell.has_hyperlink {
-                                let is_hovered = link_row_hover == Some((r, c));
-                                let (thick, col) = if is_hovered {
-                                    (1.75, colors.link_fg)
-                                } else {
-                                    (1.0, cell_fg.to_f32_rgba(0.4))
-                                };
-                                instances.push(Instance::solid(
-                                    x,
-                                    y + m.height - 2.0,
-                                    m.width,
-                                    thick,
-                                    col,
-                                ));
-                            }
-                        }
-                        UnderlineStyle::Curly => {
-                            instances.push(Instance::undercurl(
-                                x,
-                                y + m.height - 3.5,
-                                m.width,
-                                3.0,
-                                cell_fg.to_f32_rgba(1.0),
-                            ));
-                        }
-                        UnderlineStyle::Double => {
-                            let col = cell_fg.to_f32_rgba(1.0);
-                            instances.push(Instance::solid(
-                                x,
-                                y + m.height - 3.0,
-                                m.width,
-                                1.0,
-                                col,
-                            ));
-                            instances.push(Instance::solid(
-                                x,
-                                y + m.height - 1.0,
-                                m.width,
-                                1.0,
-                                col,
-                            ));
-                        }
-                        _ => {
-                            instances.push(Instance::solid(
-                                x,
-                                y + m.height - 2.0,
-                                m.width,
-                                1.25,
-                                cell_fg.to_f32_rgba(1.0),
-                            ));
-                        }
-                    }
-                    if cell.strikethrough {
-                        instances.push(Instance::solid(
-                            x,
-                            y + m.height * 0.5,
-                            m.width,
-                            1.25,
-                            cell_fg.to_f32_rgba(0.9),
+                            pack_rgb(col, 255),
                         ));
                     }
                 }
                 if let Some((start, end, col)) = bg_run {
-                    instances.push(Instance::solid(
+                    instances.push(Instance::solid_rgba8(
                         origin_x + start as f32 * m.width,
                         y,
                         (end - start) as f32 * m.width,
                         m.height,
-                        col.to_f32_rgba(1.0),
+                        pack_rgb(col, 255),
+                    ));
+                }
+            } else if decor_flags != 0 {
+                let map_rgb = |c: Rgb| theme_remap.map_or(c, |rm| rm.map_rgb(c));
+                let has_bg = (decor_flags & ROW_DECOR_BG) != 0;
+                let has_line = (decor_flags & ROW_DECOR_LINE) != 0;
+                let mut bg_run: Option<(usize, usize, Rgb)> = None;
+                for (c, cell) in row_slice.iter().enumerate() {
+                    if has_bg {
+                        if cell.has_explicit_bg() {
+                            let cell_bg = map_rgb(cell.bg);
+                            match bg_run {
+                                Some((start, end, col)) if col == cell_bg && end == c => {
+                                    bg_run = Some((start, c + 1, col));
+                                }
+                                Some((start, end, col)) => {
+                                    instances.push(Instance::solid_rgba8(
+                                        origin_x + start as f32 * m.width,
+                                        y,
+                                        (end - start) as f32 * m.width,
+                                        m.height,
+                                        pack_rgb(col, 255),
+                                    ));
+                                    bg_run = Some((c, c + 1, cell_bg));
+                                }
+                                None => {
+                                    bg_run = Some((c, c + 1, cell_bg));
+                                }
+                            }
+                        } else if let Some((start, end, col)) = bg_run.take() {
+                            instances.push(Instance::solid_rgba8(
+                                origin_x + start as f32 * m.width,
+                                y,
+                                (end - start) as f32 * m.width,
+                                m.height,
+                                pack_rgb(col, 255),
+                            ));
+                        }
+                    }
+
+                    if has_line {
+                        let cell_fg = map_rgb(cell.fg);
+                        let x = origin_x + c as f32 * m.width;
+                        match cell.underline() {
+                            UnderlineStyle::None => {
+                                if cell.has_hyperlink() {
+                                    let is_hovered = link_row_hover == Some((r, c));
+                                    let (thick, col) = if is_hovered {
+                                        (1.75, link_hover_col)
+                                    } else {
+                                        (1.0, pack_rgb(cell_fg, 102))
+                                    };
+                                    instances.push(Instance::solid_rgba8(
+                                        x,
+                                        y + m.height - 2.0,
+                                        m.width,
+                                        thick,
+                                        col,
+                                    ));
+                                }
+                            }
+                            UnderlineStyle::Curly => {
+                                instances.push(Instance::undercurl_rgba8(
+                                    x,
+                                    y + m.height - 3.5,
+                                    m.width,
+                                    3.0,
+                                    pack_rgb(cell_fg, 255),
+                                ));
+                            }
+                            UnderlineStyle::Double => {
+                                let col = pack_rgb(cell_fg, 255);
+                                instances.push(Instance::solid_rgba8(
+                                    x,
+                                    y + m.height - 3.0,
+                                    m.width,
+                                    1.0,
+                                    col,
+                                ));
+                                instances.push(Instance::solid_rgba8(
+                                    x,
+                                    y + m.height - 1.0,
+                                    m.width,
+                                    1.0,
+                                    col,
+                                ));
+                            }
+                            _ => {
+                                instances.push(Instance::solid_rgba8(
+                                    x,
+                                    y + m.height - 2.0,
+                                    m.width,
+                                    1.25,
+                                    pack_rgb(cell_fg, 255),
+                                ));
+                            }
+                        }
+                        if cell.strikethrough() {
+                            instances.push(Instance::solid_rgba8(
+                                x,
+                                y + m.height * 0.5,
+                                m.width,
+                                1.25,
+                                pack_rgb(cell_fg, 230),
+                            ));
+                        }
+                    }
+                }
+                if let Some((start, end, col)) = bg_run {
+                    instances.push(Instance::solid_rgba8(
+                        origin_x + start as f32 * m.width,
+                        y,
+                        (end - start) as f32 * m.width,
+                        m.height,
+                        pack_rgb(col, 255),
                     ));
                 }
             }
@@ -972,16 +1079,6 @@ impl GpuRenderer {
                     instances.push(Instance::solid(sx, y, sw, m.height, colors.selection_bg));
                 }
             }
-
-            text.shape_row_with_hash(
-                pane_id.0,
-                r,
-                row_slice,
-                frame.row_hash(r),
-                origin_x,
-                y,
-                glyphs,
-            );
         }
 
         // Kitty i32::MIN/2 <= z < 0: above cell backgrounds, below text.
@@ -1002,13 +1099,13 @@ impl GpuRenderer {
             let cx = origin_x + cur.x as f32 * m.width;
             let cy = origin_y + cur.y as f32 * m.height;
             let cur_rgb = theme_remap.map_or(cur.color, |rm| rm.map_rgb(cur.color));
-            let color = cur_rgb.to_f32_rgba(if pane_focused { 0.85 } else { 0.4 });
+            let color = pack_rgb(cur_rgb, if pane_focused { 217 } else { 102 });
             match cur.style {
                 CursorStyle::Bar => {
-                    instances.push(Instance::solid(cx, cy, 2.0, m.height, color));
+                    instances.push(Instance::solid_rgba8(cx, cy, 2.0, m.height, color));
                 }
                 CursorStyle::Underline => {
-                    instances.push(Instance::solid(
+                    instances.push(Instance::solid_rgba8(
                         cx,
                         cy + m.height - 2.5,
                         m.width,
@@ -1017,27 +1114,55 @@ impl GpuRenderer {
                     ));
                 }
                 CursorStyle::Block if pane_focused => {
-                    instances.push(Instance::solid(cx, cy, m.width, m.height, color));
+                    instances.push(Instance::solid_rgba8(cx, cy, m.width, m.height, color));
                 }
                 CursorStyle::Block | CursorStyle::BlockHollow => {
                     let t = 1.5;
-                    instances.push(Instance::solid(cx, cy, m.width, t, color));
-                    instances.push(Instance::solid(cx, cy + m.height - t, m.width, t, color));
-                    instances.push(Instance::solid(cx, cy, t, m.height, color));
-                    instances.push(Instance::solid(cx + m.width - t, cy, t, m.height, color));
+                    instances.push(Instance::solid_rgba8(cx, cy, m.width, t, color));
+                    instances.push(Instance::solid_rgba8(
+                        cx,
+                        cy + m.height - t,
+                        m.width,
+                        t,
+                        color,
+                    ));
+                    instances.push(Instance::solid_rgba8(cx, cy, t, m.height, color));
+                    instances.push(Instance::solid_rgba8(
+                        cx + m.width - t,
+                        cy,
+                        t,
+                        m.height,
+                        color,
+                    ));
                 }
             }
         }
 
+        // Pass 2: emit glyph instances directly into `instances` (no intermediate `self.glyphs`
+        // buffer write/read pass).
+        let glyph_inst_start = instances.len();
+        for r in 0..vis_rows {
+            let y = origin_y + r as f32 * m.height;
+            let row_slice = &frame.cells[r * cols..r * cols + vis_cols];
+            text.emit_row_with_hash(
+                row_slice,
+                frame.row_hash(r),
+                origin_x,
+                y,
+                |x, gy, entry, color| {
+                    instances.push(Instance::glyph_parts(x, gy, entry, pack_rgba(color)));
+                },
+            );
+        }
+        let glyph_inst_end = instances.len();
+
         if let Some(rm) = theme_remap {
-            for g in &mut glyphs[glyph_start..] {
-                if !g.entry.is_color {
-                    g.color = rm.map_rgba(g.color);
+            for inst in &mut instances[glyph_inst_start..glyph_inst_end] {
+                if inst.kind == KIND_GLYPH_MASK {
+                    let mapped = rm.map_rgb(Rgb::new(inst.color[0], inst.color[1], inst.color[2]));
+                    inst.color = [mapped.r, mapped.g, mapped.b, inst.color[3]];
                 }
             }
-        }
-        for g in &glyphs[glyph_start..] {
-            instances.push(Instance::glyph(g));
         }
 
         // Kitty z >= 0: above text (UI overlays below still draw on top).
@@ -1102,7 +1227,7 @@ impl GpuRenderer {
             ));
 
             let max_c = (vis_cols - 1) as u16;
-            let pane_glyphs = &glyphs[glyph_start..];
+            let crisp_fg = pack_rgba(colors.tab_active_fg);
             for target in &flash.targets {
                 if (target.row as usize) >= vis_rows || target.start_col > max_c {
                     continue;
@@ -1133,15 +1258,15 @@ impl GpuRenderer {
                 let span_x1 = (tx + tw).min(origin_x + pw) + 1.0;
                 let span_y0 = ty - 1.0;
                 let span_y1 = ty + m.height + 1.0;
-                for g in pane_glyphs {
-                    let gx = g.x + g.entry.width as f32 * 0.5;
-                    let gy = g.y + g.entry.height as f32 * 0.5;
+                for gi in glyph_inst_start..glyph_inst_end {
+                    let mut crisp = instances[gi];
+                    let gx = crisp.rect[0] + crisp.rect[2] * 0.5;
+                    let gy = crisp.rect[1] + crisp.rect[3] * 0.5;
                     if gx >= span_x0 && gx <= span_x1 && gy >= span_y0 && gy <= span_y1 {
-                        let mut crisp = *g;
-                        if !crisp.entry.is_color {
-                            crisp.color = colors.tab_active_fg;
+                        if crisp.kind == KIND_GLYPH_MASK {
+                            crisp.color = crisp_fg;
                         }
-                        instances.push(Instance::glyph(&crisp));
+                        instances.push(crisp);
                     }
                 }
             }
@@ -1427,9 +1552,10 @@ impl GpuRenderer {
             });
         }
         if let Some(cached) = self.titlebar_title_cache.as_ref() {
+            let fg_packed = pack_rgba(fg);
             for g in &cached.glyphs {
                 let mut inst = Instance::glyph(g);
-                inst.color = fg;
+                inst.color = fg_packed;
                 self.instances.push(inst);
             }
         }
@@ -1481,8 +1607,10 @@ impl GpuRenderer {
         let colors = chrome.chrome_colors;
 
         self.instances.clear();
-        self.glyphs.clear();
         self.image_marks.clear();
+        if self.pane_cache.len() > frames.len() {
+            self.pane_cache.retain(|pid, _| frames.contains_key(pid));
+        }
         let mut hitboxes = SceneHitboxes::default();
 
         let m = text.metrics();
@@ -1519,44 +1647,94 @@ impl GpuRenderer {
                 let ph = p.rect.rows as f32 * m.height;
 
                 if let Some(frame) = frames.get(&p.pane) {
-                    // Isolate per-pane OSC 11 / OSC 111 default_bg overrides in split layouts.
-                    let pane_bg = chrome
-                        .theme_remap
-                        .map_or(frame.default_bg, |rm| rm.map_rgb(frame.default_bg));
-                    if pane_bg != clear_bg {
-                        self.instances.push(Instance::solid(
-                            ox,
-                            oy,
-                            pw,
-                            ph,
-                            pane_bg.to_f32_rgba(1.0),
-                        ));
+                    let pane_focused =
+                        window_focused && p.focused && !chrome.sidebar.captures_keys();
+                    let pane_placements: &[WirePlacement] = chrome
+                        .pane_placements
+                        .get(&p.pane)
+                        .map_or(&[], Vec::as_slice);
+                    let cacheable = multi_tiled
+                        && pane_placements.is_empty()
+                        && chrome.theme_remap.is_none()
+                        && chrome.selection.is_none_or(|s| s.pane != p.pane)
+                        && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
+                        && chrome
+                            .hovered_link
+                            .is_none_or(|(pid, _, _, _)| pid != p.pane);
+                    let cache_key = PaneCacheKey {
+                        frame_gen: frame.generation,
+                        ox_bits: ox.to_bits(),
+                        oy_bits: oy.to_bits(),
+                        cols: p.rect.cols,
+                        rows: p.rect.rows,
+                        focused: pane_focused,
+                        clear_bg,
+                        atlas_gen: text.atlas_generation(),
+                    };
+                    if cacheable
+                        && let Some(cached) = self.pane_cache.get(&p.pane)
+                        && cached.key == cache_key
+                    {
+                        self.instances.extend_from_slice(&cached.instances);
+                    } else {
+                        let pane_inst_start = self.instances.len();
+                        let atlas_before = text.atlas_generation();
+                        // Isolate per-pane OSC 11 / OSC 111 default_bg overrides in split layouts.
+                        let pane_bg = chrome
+                            .theme_remap
+                            .map_or(frame.default_bg, |rm| rm.map_rgb(frame.default_bg));
+                        if pane_bg != clear_bg {
+                            self.instances.push(Instance::solid_rgba8(
+                                ox,
+                                oy,
+                                pw,
+                                ph,
+                                pack_rgb(pane_bg, 255),
+                            ));
+                        }
+                        Self::emit_pane_contents(
+                            &mut self.instances,
+                            p.pane,
+                            frame,
+                            p.rect.cols,
+                            p.rect.rows,
+                            text,
+                            (ox, oy),
+                            pane_focused,
+                            chrome.selection,
+                            chrome.copy_mode,
+                            chrome.pane_scrollbars.get(&p.pane).copied(),
+                            chrome.hovered_link,
+                            colors,
+                            chrome.theme_remap,
+                            &mut PaneImages {
+                                placements: pane_placements,
+                                textures: &self.gpu_images,
+                                marks: &mut self.image_marks,
+                            },
+                        );
+                        if cacheable && text.atlas_generation() == atlas_before {
+                            let slice = &self.instances[pane_inst_start..];
+                            match self.pane_cache.get_mut(&p.pane) {
+                                Some(entry) => {
+                                    entry.key = cache_key;
+                                    entry.instances.clear();
+                                    entry.instances.extend_from_slice(slice);
+                                }
+                                None => {
+                                    self.pane_cache.insert(
+                                        p.pane,
+                                        CachedPane {
+                                            key: cache_key,
+                                            instances: slice.to_vec(),
+                                        },
+                                    );
+                                }
+                            }
+                        } else {
+                            self.pane_cache.remove(&p.pane);
+                        }
                     }
-                    Self::emit_pane_contents(
-                        &mut self.instances,
-                        &mut self.glyphs,
-                        p.pane,
-                        frame,
-                        p.rect.cols,
-                        p.rect.rows,
-                        text,
-                        (ox, oy),
-                        window_focused && p.focused && !chrome.sidebar.captures_keys(),
-                        chrome.selection,
-                        chrome.copy_mode,
-                        chrome.pane_scrollbars.get(&p.pane).copied(),
-                        chrome.hovered_link,
-                        colors,
-                        chrome.theme_remap,
-                        &mut PaneImages {
-                            placements: chrome
-                                .pane_placements
-                                .get(&p.pane)
-                                .map_or(&[], Vec::as_slice),
-                            textures: &self.gpu_images,
-                            marks: &mut self.image_marks,
-                        },
-                    );
                 }
 
                 // Subtle dim veil on inactive tiled panes when split.
@@ -2310,7 +2488,6 @@ impl GpuRenderer {
                 if let Some(frame) = frames.get(&pop.pane) {
                     Self::emit_pane_contents(
                         &mut self.instances,
-                        &mut self.glyphs,
                         pop.pane,
                         frame,
                         pop.rect.cols,
@@ -2338,7 +2515,6 @@ impl GpuRenderer {
         } else {
             Self::emit_pane_contents(
                 &mut self.instances,
-                &mut self.glyphs,
                 PaneId(0),
                 fallback_frame,
                 fallback_frame.cols,
@@ -3225,7 +3401,7 @@ impl GpuRenderer {
                         },
                     };
                     pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..6, range);
+                    pass.draw(0..4, range);
                 }
             }
         }
@@ -3627,7 +3803,7 @@ mod tests {
         assert_eq!(inst.kind, KIND_IMAGE);
         assert_eq!(inst.rect, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(inst.uv, [0.0, 0.25, 1.0, 0.75]);
-        assert_eq!(inst.color, [1.0; 4]);
+        assert_eq!(inst.color, [255; 4]);
     }
 
     fn sample_content() -> HelpOverlayContent {

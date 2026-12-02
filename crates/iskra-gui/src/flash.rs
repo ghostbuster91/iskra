@@ -274,11 +274,11 @@ fn build_row_text_map(frame: &Frame, row: u16) -> RowTextMap {
 
     for c in 0..cols {
         let cell = &frame.cells[base + c];
-        if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+        if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
             continue;
         }
         let s_col = c as u16;
-        let e_col = if cell.width == CellWidth::Wide {
+        let e_col = if cell.width() == CellWidth::Wide {
             s_col.saturating_add(1).min(frame.cols.saturating_sub(1))
         } else {
             s_col

@@ -5,12 +5,13 @@
 
 pub mod debug;
 pub mod framing;
+pub mod rows_blob;
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -812,11 +813,16 @@ pub struct WireFrameUpdate {
     /// When `false`, only rows marked dirty by `libghostty-vt` are present.
     pub full: bool,
     /// `(dst, src)` whole-row copies from the client's previous state for this pane, applied in
-    /// order and in place **before** `dirty_rows`. The server orders them so in-place application
+    /// order and in place **before** `rows_blob`. The server orders them so in-place application
     /// is correct (one scroll delta per update). Used to ship scrolled rows without re-encoding
     /// them; always empty when `full` is `true`.
     pub row_copies: Vec<(u16, u16)>,
-    pub dirty_rows: Vec<(u16, Vec<WireCellRun>)>,
+    /// Number of dirty rows encoded inside `rows_blob`.
+    pub dirty_row_count: u16,
+    /// Flat binary stream of dirty rows (see [`crate::rows_blob`]), serialized as a single byte
+    /// string (`memcpy`) to eliminate per-row `Vec`/`String` allocations across server and GUI.
+    #[serde(with = "serde_byte_buf")]
+    pub rows_blob: Vec<u8>,
     /// Kitty graphics placements visible in this pane's viewport.
     /// `None` = unchanged since the previous update; `Some(vec![])` = clear all.
     /// Always `Some` when `full` is `true`. Every referenced image is delivered via
@@ -898,6 +904,32 @@ pub struct WireImageChunk {
     pub offset: u32,
     #[serde(with = "serde_byte_buf")]
     pub bytes: Vec<u8>,
+}
+
+/// Borrowed zero-copy serialization twin of [`WireImageChunk`], encoding identically to
+/// `ServerMsg::ImageData(WireImageChunk)` without copying up to 4 MiB of pixels into a `Vec<u8>`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct WireImageChunkRef<'a> {
+    pub pane: PaneId,
+    pub image_id: u32,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: WireImageFormat,
+    pub total_len: u32,
+    pub offset: u32,
+    #[serde(serialize_with = "serde_byte_buf::serialize")]
+    pub bytes: &'a [u8],
+}
+
+/// Serializes identically to `ServerMsg::ImageData(WireImageChunk)` from a borrowed pixel slice.
+pub struct ServerMsgImageDataRef<'a>(pub WireImageChunkRef<'a>);
+
+impl Serialize for ServerMsgImageDataRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Variant index 5 == `ServerMsg::ImageData` (verified by unit test).
+        serializer.serialize_newtype_variant("ServerMsg", 5, "ImageData", &self.0)
+    }
 }
 
 /// Serialize `Vec<u8>` as a single byte string (memcpy) instead of a per-element sequence.
@@ -1611,6 +1643,25 @@ mod tests {
         // Length prefix + small header + raw bytes (no per-byte overhead).
         assert!(wire.len() < bytes.len() + 64, "wire len {}", wire.len());
 
+        // Zero-copy borrowed twin must produce byte-for-byte identical framing.
+        let mut wire_ref = Vec::new();
+        encode_frame(
+            &ServerMsgImageDataRef(WireImageChunkRef {
+                pane: PaneId(3),
+                image_id: 42,
+                generation: 99,
+                width: 128,
+                height: 128,
+                format: WireImageFormat::Rgba,
+                total_len: 64 * 1024,
+                offset: 0,
+                bytes: &bytes,
+            }),
+            &mut wire_ref,
+        )
+        .unwrap();
+        assert_eq!(wire, wire_ref);
+
         let mut reader = FrameReader::new();
         let mut slice = &wire[..];
         reader.read_available(&mut slice).unwrap();
@@ -1650,7 +1701,8 @@ mod tests {
             title: None,
             full: false,
             row_copies: vec![(0, 3), (1, 4)],
-            dirty_rows: Vec::new(),
+            dirty_row_count: 0,
+            rows_blob: Vec::new(),
             placements: Some(vec![placement]),
         });
         let mut wire = Vec::new();

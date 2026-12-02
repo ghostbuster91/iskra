@@ -91,7 +91,7 @@ impl Selection {
             let mut line = String::new();
             for col in c0..=c1 {
                 if let Some(cell) = frame.cell(row, col) {
-                    if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                    if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
                         continue;
                     }
                     if cell.text.is_empty() {

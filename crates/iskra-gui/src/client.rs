@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
+use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
 use iskra_proto::{
-    ClientMsg, ServerMsg, WIRE_FLAG_BOLD, WIRE_FLAG_FAINT, WIRE_FLAG_HAS_EXPLICIT_BG,
-    WIRE_FLAG_HAS_HYPERLINK, WIRE_FLAG_INVISIBLE, WIRE_FLAG_ITALIC, WIRE_FLAG_STRIKETHROUGH,
-    WireCell, WireCellRun, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireRgb,
-    WireUnderline, unpack_underline,
+    ClientMsg, ServerMsg, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireRgb,
 };
 use iskra_vt::{
-    Cell, CellText, CellWidth, CursorState, CursorStyle, DirtyFrame, Rgb, UnderlineStyle,
+    CELL_FLAG_HAS_EXPLICIT_BG, CELL_FLAG_LINE_DECOR_MASK, CELL_FLAG_WIRE_MASK, Cell, CellText,
+    CellWidth, CursorState, CursorStyle, DirtyFrame, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb,
+    hash_and_decor_row_cells, hash_row_cells,
 };
 
 pub struct ServerClient {
@@ -215,120 +215,105 @@ fn wire_cursor(c: WireCursor) -> CursorState {
 }
 
 #[inline]
-fn wire_underline(u: WireUnderline) -> UnderlineStyle {
-    match u {
-        WireUnderline::None => UnderlineStyle::None,
-        WireUnderline::Single => UnderlineStyle::Single,
-        WireUnderline::Double => UnderlineStyle::Double,
-        WireUnderline::Curly => UnderlineStyle::Curly,
-        WireUnderline::Dotted => UnderlineStyle::Dotted,
-        WireUnderline::Dashed => UnderlineStyle::Dashed,
+fn wire_width(w: WireCellWidth) -> CellWidth {
+    match w {
+        WireCellWidth::Narrow => CellWidth::Narrow,
+        WireCellWidth::Wide => CellWidth::Wide,
+        WireCellWidth::SpacerTail => CellWidth::SpacerTail,
+        WireCellWidth::SpacerHead => CellWidth::SpacerHead,
     }
-}
-
-fn wire_cell(c: WireCell, default_bg: Rgb) -> Cell {
-    let has_explicit_bg = (c.flags & WIRE_FLAG_HAS_EXPLICIT_BG) != 0 || c.bg.is_some();
-    let bg = c.bg.map(wire_rgb).unwrap_or(default_bg);
-    Cell {
-        text: CellText::from(c.text),
-        fg: wire_rgb(c.fg),
-        bg,
-        has_explicit_bg,
-        bold: (c.flags & WIRE_FLAG_BOLD) != 0,
-        italic: (c.flags & WIRE_FLAG_ITALIC) != 0,
-        faint: (c.flags & WIRE_FLAG_FAINT) != 0,
-        invisible: (c.flags & WIRE_FLAG_INVISIBLE) != 0,
-        strikethrough: (c.flags & WIRE_FLAG_STRIKETHROUGH) != 0,
-        has_hyperlink: (c.flags & WIRE_FLAG_HAS_HYPERLINK) != 0,
-        underline: wire_underline(unpack_underline(c.flags)),
-        width: match c.width {
-            WireCellWidth::Narrow => CellWidth::Narrow,
-            WireCellWidth::Wide => CellWidth::Wide,
-            WireCellWidth::SpacerTail => CellWidth::SpacerTail,
-            WireCellWidth::SpacerHead => CellWidth::SpacerHead,
-        },
-    }
-}
-
-fn decode_row_runs(
-    runs: Vec<WireCellRun>,
-    cols: usize,
-    default_fg: Rgb,
-    default_bg: Rgb,
-) -> Vec<Cell> {
-    let mut row = Vec::with_capacity(cols);
-    for run in runs {
-        match run {
-            WireCellRun::Blank { count, bg } => {
-                let (has_explicit_bg, bg_rgb) = match bg {
-                    Some(c) => (true, wire_rgb(c)),
-                    None => (false, default_bg),
-                };
-                for _ in 0..count {
-                    row.push(Cell::blank(default_fg, bg_rgb, has_explicit_bg));
-                }
-            }
-            WireCellRun::Char { ch, fg, bg, flags } => {
-                let has_explicit_bg = (flags & WIRE_FLAG_HAS_EXPLICIT_BG) != 0 || bg.is_some();
-                let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
-                row.push(Cell {
-                    text: CellText::from_char(ch),
-                    fg: wire_rgb(fg),
-                    bg: bg_rgb,
-                    has_explicit_bg,
-                    bold: (flags & WIRE_FLAG_BOLD) != 0,
-                    italic: (flags & WIRE_FLAG_ITALIC) != 0,
-                    faint: (flags & WIRE_FLAG_FAINT) != 0,
-                    invisible: (flags & WIRE_FLAG_INVISIBLE) != 0,
-                    strikethrough: (flags & WIRE_FLAG_STRIKETHROUGH) != 0,
-                    has_hyperlink: (flags & WIRE_FLAG_HAS_HYPERLINK) != 0,
-                    underline: wire_underline(unpack_underline(flags)),
-                    width: CellWidth::Narrow,
-                });
-            }
-            WireCellRun::Span {
-                text,
-                fg,
-                bg,
-                flags,
-            } => {
-                let fg_rgb = wire_rgb(fg);
-                let has_explicit_bg = (flags & WIRE_FLAG_HAS_EXPLICIT_BG) != 0 || bg.is_some();
-                let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
-                let bold = (flags & WIRE_FLAG_BOLD) != 0;
-                let italic = (flags & WIRE_FLAG_ITALIC) != 0;
-                let faint = (flags & WIRE_FLAG_FAINT) != 0;
-                let invisible = (flags & WIRE_FLAG_INVISIBLE) != 0;
-                let strikethrough = (flags & WIRE_FLAG_STRIKETHROUGH) != 0;
-                let has_hyperlink = (flags & WIRE_FLAG_HAS_HYPERLINK) != 0;
-                let underline = wire_underline(unpack_underline(flags));
-                for ch in text.chars() {
-                    row.push(Cell {
-                        text: CellText::from_char(ch),
-                        fg: fg_rgb,
-                        bg: bg_rgb,
-                        has_explicit_bg,
-                        bold,
-                        italic,
-                        faint,
-                        invisible,
-                        strikethrough,
-                        has_hyperlink,
-                        underline,
-                        width: CellWidth::Narrow,
-                    });
-                }
-            }
-            WireCellRun::Cell(c) => row.push(wire_cell(c, default_bg)),
-        }
-    }
-    row
 }
 
 pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
     let default_fg = wire_rgb(upd.default_fg);
     let default_bg = wire_rgb(upd.default_bg);
     let cols = upd.cols as usize;
+    let mut dirty_rows = Vec::with_capacity(upd.dirty_row_count as usize);
+    for (y, runs) in RowBlobIter::new(&upd.rows_blob) {
+        let mut row = Vec::with_capacity(cols);
+        for run in runs {
+            match run {
+                BorrowedRun::Blank { count, bg } => {
+                    let (has_explicit_bg, bg_rgb) = match bg {
+                        Some(c) => (true, wire_rgb(c)),
+                        None => (false, default_bg),
+                    };
+                    let blank = Cell::blank(default_fg, bg_rgb, has_explicit_bg);
+                    for _ in 0..count {
+                        row.push(blank.clone());
+                    }
+                }
+                BorrowedRun::SingleAscii {
+                    byte,
+                    fg,
+                    bg,
+                    flags,
+                } => {
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    row.push(Cell::from_wire_flags(
+                        CellText::from_ascii_byte(byte),
+                        wire_rgb(fg),
+                        bg_rgb,
+                        flags,
+                        CellWidth::Narrow,
+                    ));
+                }
+                BorrowedRun::AsciiSpan {
+                    bytes,
+                    fg,
+                    bg,
+                    flags,
+                } => {
+                    let fg_rgb = wire_rgb(fg);
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    for &b in bytes {
+                        row.push(Cell::from_wire_flags(
+                            CellText::from_ascii_byte(b),
+                            fg_rgb,
+                            bg_rgb,
+                            flags,
+                            CellWidth::Narrow,
+                        ));
+                    }
+                }
+                BorrowedRun::Utf8Span {
+                    text,
+                    fg,
+                    bg,
+                    flags,
+                } => {
+                    let fg_rgb = wire_rgb(fg);
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    for ch in text.chars() {
+                        row.push(Cell::from_wire_flags(
+                            CellText::from_char(ch),
+                            fg_rgb,
+                            bg_rgb,
+                            flags,
+                            CellWidth::Narrow,
+                        ));
+                    }
+                }
+                BorrowedRun::Cell {
+                    text,
+                    fg,
+                    bg,
+                    flags,
+                    width,
+                } => {
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    row.push(Cell::from_wire_flags(
+                        CellText::from_str_slice(text),
+                        wire_rgb(fg),
+                        bg_rgb,
+                        flags,
+                        wire_width(width),
+                    ));
+                }
+            }
+        }
+        dirty_rows.push((y, row));
+    }
     DirtyFrame {
         cols: upd.cols,
         rows: upd.rows,
@@ -337,10 +322,293 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
         cursor: upd.cursor.map(wire_cursor),
         full: upd.full,
         row_copies: upd.row_copies,
-        dirty_rows: upd
-            .dirty_rows
-            .into_iter()
-            .map(|(y, runs)| (y, decode_row_runs(runs, cols, default_fg, default_bg)))
-            .collect(),
+        dirty_rows,
     }
+}
+
+/// Decode `upd.rows_blob` directly into `frame.cells` in a single zero-allocation pass —
+/// computing `row_hashes` and `row_decor_flags` inline per run with hoisted style/decor state.
+pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
+    let default_fg = wire_rgb(upd.default_fg);
+    let default_bg = wire_rgb(upd.default_bg);
+    let resized = frame.cols != upd.cols || frame.rows != upd.rows;
+    frame.cols = upd.cols;
+    frame.rows = upd.rows;
+    frame.default_fg = default_fg;
+    frame.default_bg = default_bg;
+    frame.cursor = upd.cursor.map(wire_cursor);
+
+    let cols = frame.cols as usize;
+    let rows = frame.rows as usize;
+    let total = cols * rows;
+    let need_blank_omitted = if resized || frame.cells.len() != total {
+        let blank = Cell::blank(default_fg, default_bg, false);
+        frame.cells.clear();
+        frame.cells.resize(total, blank);
+        let blank_hash = if cols > 0 {
+            hash_row_cells(&frame.cells[..cols])
+        } else {
+            0
+        };
+        frame.row_hashes.clear();
+        frame.row_hashes.resize(rows, blank_hash);
+        frame.row_decor_flags.clear();
+        frame.row_decor_flags.resize(rows, 0);
+        false
+    } else if upd.full {
+        if frame.row_hashes.len() != rows || frame.row_decor_flags.len() != rows {
+            frame.row_hashes.resize(rows, 0);
+            frame.row_decor_flags.resize(rows, 0);
+        }
+        true
+    } else {
+        if frame.row_hashes.len() != rows || frame.row_decor_flags.len() != rows {
+            frame.refresh_row_metadata();
+        }
+        for &(dst, src) in &upd.row_copies {
+            frame.copy_row(dst as usize, src as usize);
+        }
+        false
+    };
+
+    let mut written_bits = [0u64; 8];
+    let mut written_overflow: Vec<bool> = if need_blank_omitted && rows > 512 {
+        vec![false; rows]
+    } else {
+        Vec::new()
+    };
+
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    const HASH_STYLE_MASK: u16 = iskra_vt::CELL_FLAG_BOLD
+        | iskra_vt::CELL_FLAG_ITALIC
+        | iskra_vt::CELL_FLAG_FAINT
+        | iskra_vt::CELL_FLAG_INVISIBLE;
+
+    let default_fg_bits =
+        u64::from(default_fg.r) | (u64::from(default_fg.g) << 8) | (u64::from(default_fg.b) << 16);
+
+    for (row_idx, runs) in RowBlobIter::new(&upd.rows_blob) {
+        let r = row_idx as usize;
+        if r >= rows {
+            continue;
+        }
+
+        let start = r * cols;
+        let row_slice = &mut frame.cells[start..start + cols];
+        let mut col = 0usize;
+        let mut h = (cols as u64).wrapping_mul(K);
+        let mut decor_acc: u16 = 0;
+
+        for run in runs {
+            match run {
+                BorrowedRun::Blank { count, bg } => {
+                    let n = (count as usize).min(cols - col);
+                    let (has_explicit_bg, bg_rgb) = match bg {
+                        Some(c) => {
+                            decor_acc |= CELL_FLAG_HAS_EXPLICIT_BG;
+                            (true, wire_rgb(c))
+                        }
+                        None => (false, default_bg),
+                    };
+                    let blank = Cell::blank(default_fg, bg_rgb, has_explicit_bg);
+                    let end = col + n;
+                    for dst in &mut row_slice[col..end] {
+                        *dst = blank.clone();
+                        h = (h.rotate_left(5) ^ default_fg_bits).wrapping_mul(K);
+                    }
+                    col = end;
+                }
+                BorrowedRun::SingleAscii {
+                    byte,
+                    fg,
+                    bg,
+                    flags,
+                } => {
+                    if col >= cols {
+                        break;
+                    }
+                    let wf = flags & CELL_FLAG_WIRE_MASK;
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    decor_acc |= wf;
+                    let fg_rgb = wire_rgb(fg);
+                    let word = u64::from(fg_rgb.r)
+                        | (u64::from(fg_rgb.g) << 8)
+                        | (u64::from(fg_rgb.b) << 16)
+                        | (u64::from(wf & HASH_STYLE_MASK) << 23)
+                        | (1u64 << 30)
+                        | (u64::from(byte) << 32);
+                    h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                    row_slice[col] = Cell::from_wire_flags(
+                        CellText::from_ascii_byte(byte),
+                        fg_rgb,
+                        bg_rgb,
+                        wf,
+                        CellWidth::Narrow,
+                    );
+                    col += 1;
+                }
+                BorrowedRun::AsciiSpan {
+                    bytes,
+                    fg,
+                    bg,
+                    flags,
+                } => {
+                    let n = bytes.len().min(cols - col);
+                    let fg_rgb = wire_rgb(fg);
+                    let wf = flags & CELL_FLAG_WIRE_MASK;
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    decor_acc |= wf;
+                    let fg_and_flags = u64::from(fg_rgb.r)
+                        | (u64::from(fg_rgb.g) << 8)
+                        | (u64::from(fg_rgb.b) << 16)
+                        | (u64::from(wf & HASH_STYLE_MASK) << 23)
+                        | (1u64 << 30);
+                    let end = col + n;
+                    for (dst, &b) in row_slice[col..end].iter_mut().zip(&bytes[..n]) {
+                        *dst = Cell::from_wire_flags(
+                            CellText::from_ascii_byte(b),
+                            fg_rgb,
+                            bg_rgb,
+                            wf,
+                            CellWidth::Narrow,
+                        );
+                        let word = fg_and_flags | (u64::from(b) << 32);
+                        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                    }
+                    col = end;
+                }
+                BorrowedRun::Utf8Span {
+                    text,
+                    fg,
+                    bg,
+                    flags,
+                } => {
+                    let fg_rgb = wire_rgb(fg);
+                    let wf = flags & CELL_FLAG_WIRE_MASK;
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    decor_acc |= wf;
+                    let fg_and_flags = u64::from(fg_rgb.r)
+                        | (u64::from(fg_rgb.g) << 8)
+                        | (u64::from(fg_rgb.b) << 16)
+                        | (u64::from(wf & HASH_STYLE_MASK) << 23)
+                        | (1u64 << 30);
+                    for ch in text.chars() {
+                        if col >= cols {
+                            break;
+                        }
+                        let t = CellText::from_char(ch);
+                        if let CellText::Inline { buf, .. } = &t {
+                            let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                            let word = fg_and_flags | (u64::from(w) << 32);
+                            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                        }
+                        row_slice[col] =
+                            Cell::from_wire_flags(t, fg_rgb, bg_rgb, wf, CellWidth::Narrow);
+                        col += 1;
+                    }
+                }
+                BorrowedRun::Cell {
+                    text,
+                    fg,
+                    bg,
+                    flags,
+                    width,
+                } => {
+                    if col >= cols {
+                        break;
+                    }
+                    let wf = flags & CELL_FLAG_WIRE_MASK;
+                    let bg_rgb = bg.map(wire_rgb).unwrap_or(default_bg);
+                    let cell = Cell::from_wire_flags(
+                        CellText::from_str_slice(text),
+                        wire_rgb(fg),
+                        bg_rgb,
+                        wf,
+                        wire_width(width),
+                    );
+                    decor_acc |= cell.flags;
+                    let fg_and_flags = u64::from(cell.fg.r)
+                        | (u64::from(cell.fg.g) << 8)
+                        | (u64::from(cell.fg.b) << 16)
+                        | (u64::from(cell.flags & HASH_STYLE_MASK) << 23)
+                        | (u64::from(cell.flags & iskra_vt::CELL_FLAG_WIDTH_MASK) << 18);
+                    match &cell.text {
+                        CellText::Inline { len, buf } if *len <= 4 => {
+                            let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                            let word =
+                                fg_and_flags | (u64::from(*len != 0) << 30) | (u64::from(w) << 32);
+                            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                        }
+                        _ => {
+                            let bytes = cell.text.as_bytes();
+                            let mut acc = (bytes.len() as u64).wrapping_mul(K);
+                            for &b in bytes {
+                                acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+                            }
+                            h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
+                            h = (h.rotate_left(5) ^ acc).wrapping_mul(K);
+                        }
+                    }
+                    row_slice[col] = cell;
+                    col += 1;
+                }
+            }
+        }
+
+        if col < cols {
+            let blank = Cell::blank(default_fg, default_bg, false);
+            for dst in &mut row_slice[col..cols] {
+                *dst = blank.clone();
+                h = (h.rotate_left(5) ^ default_fg_bits).wrapping_mul(K);
+            }
+        }
+
+        let decor = (if (decor_acc & CELL_FLAG_HAS_EXPLICIT_BG) != 0 {
+            ROW_DECOR_BG
+        } else {
+            0
+        }) | (if (decor_acc & CELL_FLAG_LINE_DECOR_MASK) != 0 {
+            ROW_DECOR_LINE
+        } else {
+            0
+        });
+        debug_assert_eq!((h, decor), hash_and_decor_row_cells(row_slice));
+        frame.row_hashes[r] = h;
+        frame.row_decor_flags[r] = decor;
+        if need_blank_omitted {
+            if r < 512 {
+                written_bits[r >> 6] |= 1u64 << (r & 63);
+            } else {
+                written_overflow[r] = true;
+            }
+        }
+    }
+
+    if need_blank_omitted {
+        let mut blank_hash: Option<u64> = None;
+        for r in 0..rows {
+            let was_written = if r < 512 {
+                (written_bits[r >> 6] & (1u64 << (r & 63))) != 0
+            } else {
+                written_overflow[r]
+            };
+            if !was_written {
+                let start = r * cols;
+                let blank = Cell::blank(default_fg, default_bg, false);
+                for c in &mut frame.cells[start..start + cols] {
+                    *c = blank.clone();
+                }
+                let bh = *blank_hash.get_or_insert_with(|| {
+                    if cols > 0 {
+                        hash_row_cells(&frame.cells[start..start + cols])
+                    } else {
+                        0
+                    }
+                });
+                frame.row_hashes[r] = bh;
+                frame.row_decor_flags[r] = 0;
+            }
+        }
+    }
+    frame.generation = frame.generation.wrapping_add(1);
 }

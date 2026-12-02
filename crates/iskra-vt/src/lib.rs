@@ -71,6 +71,13 @@ impl CellText {
     }
 
     #[inline]
+    pub const fn from_ascii_byte(b: u8) -> Self {
+        let mut buf = [0u8; 15];
+        buf[0] = b;
+        Self::Inline { len: 1, buf }
+    }
+
+    #[inline]
     pub fn from_char(ch: char) -> Self {
         let mut buf = [0u8; 15];
         let len = ch.encode_utf8(&mut buf).len() as u8;
@@ -112,8 +119,8 @@ impl CellText {
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub const fn is_empty(&self) -> bool {
+        matches!(self, Self::Inline { len: 0, .. })
     }
 
     #[inline]
@@ -150,7 +157,15 @@ impl AsRef<str> for CellText {
 impl PartialEq for CellText {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        // `Inline` is canonical (<= 15 bytes) and always zero-padded, so two `Inline` values
+        // compare equal iff their length and fixed 15-byte buffer match (single 16B SIMD compare).
+        match (self, other) {
+            (Self::Inline { len: l1, buf: b1 }, Self::Inline { len: l2, buf: b2 }) => {
+                l1 == l2 && b1 == b2
+            }
+            (Self::Heap(a), Self::Heap(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -256,22 +271,50 @@ impl From<Rgb> for ffi::GhosttyColorRgb {
     }
 }
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnderlineStyle {
-    None,
-    Single,
-    Double,
-    Curly,
-    Dotted,
-    Dashed,
+    None = 0,
+    Single = 1,
+    Double = 2,
+    Curly = 3,
+    Dotted = 4,
+    Dashed = 5,
 }
 
+impl UnderlineStyle {
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        match bits {
+            1 => Self::Single,
+            2 => Self::Double,
+            3 => Self::Curly,
+            4 => Self::Dotted,
+            5 => Self::Dashed,
+            _ => Self::None,
+        }
+    }
+}
+
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellWidth {
-    Narrow,
-    Wide,
-    SpacerTail,
-    SpacerHead,
+    Narrow = 0,
+    Wide = 1,
+    SpacerTail = 2,
+    SpacerHead = 3,
+}
+
+impl CellWidth {
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        match bits {
+            1 => Self::Wide,
+            2 => Self::SpacerTail,
+            3 => Self::SpacerHead,
+            _ => Self::Narrow,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,21 +334,38 @@ pub struct CursorState {
     pub color: Rgb,
 }
 
+/// Bitfield constants for [`Cell::flags`]. Bits `0..=9` match `iskra_proto::WIRE_FLAG_*`
+/// 1:1 so wire flag conversion is a single bitmask (`flags & CELL_FLAG_WIRE_MASK`).
+pub const CELL_FLAG_HAS_EXPLICIT_BG: u16 = 1 << 0;
+pub const CELL_FLAG_BOLD: u16 = 1 << 1;
+pub const CELL_FLAG_ITALIC: u16 = 1 << 2;
+pub const CELL_FLAG_FAINT: u16 = 1 << 3;
+pub const CELL_FLAG_INVISIBLE: u16 = 1 << 4;
+pub const CELL_FLAG_STRIKETHROUGH: u16 = 1 << 5;
+pub const CELL_FLAG_HAS_HYPERLINK: u16 = 1 << 6;
+pub const CELL_FLAG_UNDERLINE_SHIFT: u16 = 7;
+pub const CELL_FLAG_UNDERLINE_MASK: u16 = 0b111 << CELL_FLAG_UNDERLINE_SHIFT;
+pub const CELL_FLAG_WIDTH_SHIFT: u16 = 10;
+pub const CELL_FLAG_WIDTH_MASK: u16 = 0b11 << CELL_FLAG_WIDTH_SHIFT;
+pub const CELL_FLAG_WIRE_MASK: u16 = 0x03FF;
+pub const CELL_FLAG_LINE_DECOR_MASK: u16 =
+    CELL_FLAG_STRIKETHROUGH | CELL_FLAG_HAS_HYPERLINK | CELL_FLAG_UNDERLINE_MASK;
+const CELL_FLAG_HASH_STYLE_MASK: u16 =
+    CELL_FLAG_BOLD | CELL_FLAG_ITALIC | CELL_FLAG_FAINT | CELL_FLAG_INVISIBLE;
+
+/// Per-row decoration flags stored in [`Frame::row_decor_flags`].
+pub const ROW_DECOR_BG: u8 = 1 << 0;
+pub const ROW_DECOR_LINE: u8 = 1 << 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub text: CellText,
     pub fg: Rgb,
     pub bg: Rgb,
-    pub has_explicit_bg: bool,
-    pub bold: bool,
-    pub italic: bool,
-    pub faint: bool,
-    pub invisible: bool,
-    pub strikethrough: bool,
-    pub has_hyperlink: bool,
-    pub underline: UnderlineStyle,
-    pub width: CellWidth,
+    pub flags: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<Cell>() == 32);
 
 impl Cell {
     #[inline]
@@ -314,16 +374,194 @@ impl Cell {
             text: CellText::empty(),
             fg,
             bg,
-            has_explicit_bg,
-            bold: false,
-            italic: false,
-            faint: false,
-            invisible: false,
-            strikethrough: false,
-            has_hyperlink: false,
-            underline: UnderlineStyle::None,
-            width: CellWidth::Narrow,
+            flags: if has_explicit_bg {
+                CELL_FLAG_HAS_EXPLICIT_BG
+            } else {
+                0
+            },
         }
+    }
+
+    #[inline]
+    pub const fn from_wire_flags(
+        text: CellText,
+        fg: Rgb,
+        bg: Rgb,
+        wire_flags: u16,
+        width: CellWidth,
+    ) -> Self {
+        Self {
+            text,
+            fg,
+            bg,
+            flags: (wire_flags & CELL_FLAG_WIRE_MASK) | ((width as u16) << CELL_FLAG_WIDTH_SHIFT),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn pack_flags(
+        has_explicit_bg: bool,
+        bold: bool,
+        italic: bool,
+        faint: bool,
+        invisible: bool,
+        strikethrough: bool,
+        has_hyperlink: bool,
+        underline: UnderlineStyle,
+        width: CellWidth,
+    ) -> u16 {
+        (if has_explicit_bg {
+            CELL_FLAG_HAS_EXPLICIT_BG
+        } else {
+            0
+        }) | (if bold { CELL_FLAG_BOLD } else { 0 })
+            | (if italic { CELL_FLAG_ITALIC } else { 0 })
+            | (if faint { CELL_FLAG_FAINT } else { 0 })
+            | (if invisible { CELL_FLAG_INVISIBLE } else { 0 })
+            | (if strikethrough {
+                CELL_FLAG_STRIKETHROUGH
+            } else {
+                0
+            })
+            | (if has_hyperlink {
+                CELL_FLAG_HAS_HYPERLINK
+            } else {
+                0
+            })
+            | ((underline as u16) << CELL_FLAG_UNDERLINE_SHIFT)
+            | ((width as u16) << CELL_FLAG_WIDTH_SHIFT)
+    }
+
+    #[inline]
+    pub const fn has_explicit_bg(&self) -> bool {
+        (self.flags & CELL_FLAG_HAS_EXPLICIT_BG) != 0
+    }
+
+    #[inline]
+    pub const fn bold(&self) -> bool {
+        (self.flags & CELL_FLAG_BOLD) != 0
+    }
+
+    #[inline]
+    pub const fn italic(&self) -> bool {
+        (self.flags & CELL_FLAG_ITALIC) != 0
+    }
+
+    #[inline]
+    pub const fn faint(&self) -> bool {
+        (self.flags & CELL_FLAG_FAINT) != 0
+    }
+
+    #[inline]
+    pub const fn invisible(&self) -> bool {
+        (self.flags & CELL_FLAG_INVISIBLE) != 0
+    }
+
+    #[inline]
+    pub const fn strikethrough(&self) -> bool {
+        (self.flags & CELL_FLAG_STRIKETHROUGH) != 0
+    }
+
+    #[inline]
+    pub const fn has_hyperlink(&self) -> bool {
+        (self.flags & CELL_FLAG_HAS_HYPERLINK) != 0
+    }
+
+    #[inline]
+    pub const fn underline(&self) -> UnderlineStyle {
+        UnderlineStyle::from_bits(
+            (self.flags & CELL_FLAG_UNDERLINE_MASK) >> CELL_FLAG_UNDERLINE_SHIFT,
+        )
+    }
+
+    #[inline]
+    pub const fn width(&self) -> CellWidth {
+        CellWidth::from_bits((self.flags & CELL_FLAG_WIDTH_MASK) >> CELL_FLAG_WIDTH_SHIFT)
+    }
+
+    #[inline]
+    pub const fn wire_flags(&self) -> u16 {
+        self.flags & CELL_FLAG_WIRE_MASK
+    }
+
+    #[inline]
+    pub const fn is_plain_blank(&self) -> bool {
+        self.text.is_empty() && (self.flags & !CELL_FLAG_HAS_EXPLICIT_BG) == 0
+    }
+
+    #[inline]
+    pub fn set_has_explicit_bg(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_HAS_EXPLICIT_BG;
+        } else {
+            self.flags &= !CELL_FLAG_HAS_EXPLICIT_BG;
+        }
+    }
+
+    #[inline]
+    pub fn set_has_hyperlink(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_HAS_HYPERLINK;
+        } else {
+            self.flags &= !CELL_FLAG_HAS_HYPERLINK;
+        }
+    }
+
+    #[inline]
+    pub fn set_bold(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_BOLD;
+        } else {
+            self.flags &= !CELL_FLAG_BOLD;
+        }
+    }
+
+    #[inline]
+    pub fn set_italic(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_ITALIC;
+        } else {
+            self.flags &= !CELL_FLAG_ITALIC;
+        }
+    }
+
+    #[inline]
+    pub fn set_faint(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_FAINT;
+        } else {
+            self.flags &= !CELL_FLAG_FAINT;
+        }
+    }
+
+    #[inline]
+    pub fn set_invisible(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_INVISIBLE;
+        } else {
+            self.flags &= !CELL_FLAG_INVISIBLE;
+        }
+    }
+
+    #[inline]
+    pub fn set_strikethrough(&mut self, v: bool) {
+        if v {
+            self.flags |= CELL_FLAG_STRIKETHROUGH;
+        } else {
+            self.flags &= !CELL_FLAG_STRIKETHROUGH;
+        }
+    }
+
+    #[inline]
+    pub fn set_underline(&mut self, u: UnderlineStyle) {
+        self.flags =
+            (self.flags & !CELL_FLAG_UNDERLINE_MASK) | ((u as u16) << CELL_FLAG_UNDERLINE_SHIFT);
+    }
+
+    #[inline]
+    pub fn set_width(&mut self, w: CellWidth) {
+        self.flags = (self.flags & !CELL_FLAG_WIDTH_MASK) | ((w as u16) << CELL_FLAG_WIDTH_SHIFT);
     }
 }
 
@@ -389,63 +627,64 @@ pub struct Frame {
     /// Precomputed 64-bit visual content hashes per row, updated incrementally only for dirty rows
     /// so unchanged rows skip hashing during GUI text shaping.
     pub row_hashes: Vec<u64>,
-    /// Per-row fast-skip flag: `true` if any cell in the row has an explicit background, underline,
-    /// hyperlink, or strikethrough decoration.
-    pub row_has_decor: Vec<bool>,
+    /// Per-row fast-skip decoration bitmask (`ROW_DECOR_BG` / `ROW_DECOR_LINE`), allowing the
+    /// renderer to skip rows with no decorations and skip line-decor checks on bg-only rows.
+    pub row_decor_flags: Vec<u8>,
+    /// Monotonic counter bumped whenever the frame changes (enables per-pane instance caching).
+    pub generation: u64,
+}
+
+/// Fast non-cryptographic 64-bit visual hash and decoration bitmask for a single terminal row
+/// in one pass (covering glyph text, foreground color, bold/italic/faint/invisible flags, width,
+/// and `ROW_DECOR_BG` / `ROW_DECOR_LINE`).
+#[inline]
+pub fn hash_and_decor_row_cells(row_cells: &[Cell]) -> (u64, u8) {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (row_cells.len() as u64).wrapping_mul(K);
+    let mut decor_acc: u16 = 0;
+    for c in row_cells {
+        decor_acc |= c.flags;
+        let fg_and_flags = u64::from(c.fg.r)
+            | (u64::from(c.fg.g) << 8)
+            | (u64::from(c.fg.b) << 16)
+            | (u64::from(c.flags & CELL_FLAG_HASH_STYLE_MASK) << 23)
+            | (u64::from(c.flags & CELL_FLAG_WIDTH_MASK) << 18);
+        match &c.text {
+            CellText::Inline { len, buf } if *len <= 4 => {
+                // `buf` is always zero-padded, so a single 32-bit LE load captures any 0..=4 byte
+                // UTF-8 sequence branchlessly; pack with `fg_and_flags` into one 64-bit multiply.
+                let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                let word = fg_and_flags | (u64::from(*len != 0) << 30) | (u64::from(w) << 32);
+                h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            }
+            _ => {
+                let bytes = c.text.as_bytes();
+                let mut acc = (bytes.len() as u64).wrapping_mul(K);
+                for &b in bytes {
+                    acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+                }
+                h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
+                h = (h.rotate_left(5) ^ acc).wrapping_mul(K);
+            }
+        }
+    }
+    let decor = (if (decor_acc & CELL_FLAG_HAS_EXPLICIT_BG) != 0 {
+        ROW_DECOR_BG
+    } else {
+        0
+    }) | (if (decor_acc & CELL_FLAG_LINE_DECOR_MASK) != 0 {
+        ROW_DECOR_LINE
+    } else {
+        0
+    });
+    (h, decor)
 }
 
 /// Fast non-cryptographic 64-bit visual hash for a single terminal row (covering glyph text,
 /// foreground color, bold/italic/faint/invisible flags, and cell width).
 #[inline]
 pub fn hash_row_cells(row_cells: &[Cell]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = (row_cells.len() as u64).wrapping_mul(K);
-    for c in row_cells {
-        let fg_and_flags = u64::from(c.fg.r)
-            | (u64::from(c.fg.g) << 8)
-            | (u64::from(c.fg.b) << 16)
-            | (u64::from(c.bold) << 24)
-            | (u64::from(c.italic) << 25)
-            | (u64::from(c.faint) << 26)
-            | (u64::from(c.invisible) << 27)
-            | ((c.width as u64) << 28);
-        let bytes = c.text.as_bytes();
-        let word = match bytes.len() {
-            0 => 0u64,
-            1 => u64::from(bytes[0]) | (1u64 << 56),
-            2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])) | (2u64 << 56),
-            3 => {
-                u64::from(bytes[0])
-                    | (u64::from(bytes[1]) << 8)
-                    | (u64::from(bytes[2]) << 16)
-                    | (3u64 << 56)
-            }
-            4 => {
-                u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                    | (4u64 << 56)
-            }
-            _ => {
-                let mut acc = (bytes.len() as u64).wrapping_mul(K);
-                for &b in bytes {
-                    acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-                }
-                acc
-            }
-        };
-        h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
-        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
-    }
-    h
-}
-
-#[inline]
-fn compute_row_has_decor(row_cells: &[Cell]) -> bool {
-    row_cells.iter().any(|c| {
-        c.has_explicit_bg
-            || c.has_hyperlink
-            || c.strikethrough
-            || c.underline != UnderlineStyle::None
-    })
+    hash_and_decor_row_cells(row_cells).0
 }
 
 impl Frame {
@@ -465,7 +704,8 @@ impl Frame {
             cursor: None,
             cells,
             row_hashes: vec![blank_hash; rows as usize],
-            row_has_decor: vec![false; rows as usize],
+            row_decor_flags: vec![0; rows as usize],
+            generation: 0,
         }
     }
 
@@ -480,8 +720,16 @@ impl Frame {
     }
 
     #[inline]
+    pub fn row_decor_flags(&self, row: usize) -> u8 {
+        self.row_decor_flags
+            .get(row)
+            .copied()
+            .unwrap_or(ROW_DECOR_BG | ROW_DECOR_LINE)
+    }
+
+    #[inline]
     pub fn row_has_decor(&self, row: usize) -> bool {
-        self.row_has_decor.get(row).copied().unwrap_or(true)
+        self.row_decor_flags(row) != 0
     }
 
     /// Recompute cached row hashes and decoration flags (useful after direct cell mutations in tests).
@@ -489,17 +737,19 @@ impl Frame {
         let cols = self.cols as usize;
         let rows = self.rows as usize;
         self.row_hashes.resize(rows, 0);
-        self.row_has_decor.resize(rows, false);
+        self.row_decor_flags.resize(rows, 0);
         for r in 0..rows {
             let slice = &self.cells[r * cols..(r + 1) * cols];
-            self.row_hashes[r] = hash_row_cells(slice);
-            self.row_has_decor[r] = compute_row_has_decor(slice);
+            let (hash, decor) = hash_and_decor_row_cells(slice);
+            self.row_hashes[r] = hash;
+            self.row_decor_flags[r] = decor;
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Copy row `src` over row `dst` (cells plus cached hash/decor metadata, so the copied row
     /// still hits the GUI's content-addressed shaping cache without rehashing).
-    fn copy_row(&mut self, dst: usize, src: usize) {
+    pub fn copy_row(&mut self, dst: usize, src: usize) {
         let cols = self.cols as usize;
         let rows = self.rows as usize;
         if dst == src || dst >= rows || src >= rows {
@@ -514,7 +764,7 @@ impl Frame {
             tail[..cols].clone_from_slice(&head[s..s + cols]);
         }
         self.row_hashes[dst] = self.row_hashes[src];
-        self.row_has_decor[dst] = self.row_has_decor[src];
+        self.row_decor_flags[dst] = self.row_decor_flags[src];
     }
 
     pub fn apply_dirty_rows(&mut self, dirty: DirtyFrame) {
@@ -528,7 +778,7 @@ impl Frame {
         let cols = self.cols as usize;
         let rows = self.rows as usize;
         let total = cols * rows;
-        if resized || dirty.full || self.cells.len() != total {
+        let need_blank_omitted = if resized || self.cells.len() != total {
             let blank = Cell::blank(self.default_fg, self.default_bg, false);
             self.cells.clear();
             self.cells.resize(total, blank);
@@ -539,16 +789,33 @@ impl Frame {
             };
             self.row_hashes.clear();
             self.row_hashes.resize(rows, blank_hash);
-            self.row_has_decor.clear();
-            self.row_has_decor.resize(rows, false);
+            self.row_decor_flags.clear();
+            self.row_decor_flags.resize(rows, 0);
+            false
+        } else if dirty.full {
+            if self.row_hashes.len() != rows || self.row_decor_flags.len() != rows {
+                self.row_hashes.resize(rows, 0);
+                self.row_decor_flags.resize(rows, 0);
+            }
+            true
         } else {
-            if self.row_hashes.len() != rows || self.row_has_decor.len() != rows {
+            if self.row_hashes.len() != rows || self.row_decor_flags.len() != rows {
                 self.refresh_row_metadata();
             }
             for &(dst, src) in &dirty.row_copies {
                 self.copy_row(dst as usize, src as usize);
             }
-        }
+            false
+        };
+
+        // Stack bitset covering up to 512 rows (`MAX_TERM_ROWS`) so full frames skip the
+        // redundant 600 KB clear+resize pass and only blank rows actually omitted from `dirty_rows`.
+        let mut written_bits = [0u64; 8];
+        let mut written_overflow: Vec<bool> = if need_blank_omitted && rows > 512 {
+            vec![false; rows]
+        } else {
+            Vec::new()
+        };
 
         for (row_idx, row_cells) in dirty.dirty_rows {
             let r = row_idx as usize;
@@ -557,11 +824,46 @@ impl Frame {
                 for (dst, src) in self.cells[start..start + cols].iter_mut().zip(row_cells) {
                     *dst = src;
                 }
-                let slice = &self.cells[start..start + cols];
-                self.row_hashes[r] = hash_row_cells(slice);
-                self.row_has_decor[r] = compute_row_has_decor(slice);
+                let (hash, decor) = hash_and_decor_row_cells(&self.cells[start..start + cols]);
+                self.row_hashes[r] = hash;
+                self.row_decor_flags[r] = decor;
+                if need_blank_omitted {
+                    if r < 512 {
+                        written_bits[r >> 6] |= 1u64 << (r & 63);
+                    } else {
+                        written_overflow[r] = true;
+                    }
+                }
             }
         }
+
+        if need_blank_omitted {
+            let mut blank_hash: Option<u64> = None;
+            for r in 0..rows {
+                let was_written = if r < 512 {
+                    (written_bits[r >> 6] & (1u64 << (r & 63))) != 0
+                } else {
+                    written_overflow[r]
+                };
+                if !was_written {
+                    let start = r * cols;
+                    let blank = Cell::blank(self.default_fg, self.default_bg, false);
+                    for c in &mut self.cells[start..start + cols] {
+                        *c = blank.clone();
+                    }
+                    let bh = *blank_hash.get_or_insert_with(|| {
+                        if cols > 0 {
+                            hash_row_cells(&self.cells[start..start + cols])
+                        } else {
+                            0
+                        }
+                    });
+                    self.row_hashes[r] = bh;
+                    self.row_decor_flags[r] = 0;
+                }
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -1136,8 +1438,12 @@ pub struct Terminal {
     /// Lazily created on first `kitty_placements` call; null until then.
     kitty_iter: ffi::GhosttyKittyGraphicsPlacementIterator,
     callbacks: Box<CallbackState>,
-    osc133: osc133::Osc133Scanner,
     osc7501: osc7501::Osc7501Scanner,
+    /// `true` if `CSI ? 2026 l` (synchronized output end) was seen since the last
+    /// [`Terminal::take_saw_dec2026_end`] call.
+    saw_dec2026_end: bool,
+    /// Reusable `GhosttyRenderStateColors` buffer (784 B) avoiding per-snapshot zero-init.
+    cached_colors: ffi::GhosttyRenderStateColors,
     /// `OSC 7502` begins and ends found by the scanner in the chunk being written (reused buffer).
     turn_marks: Vec<osc7501::TurnMarkAt>,
     /// Tracked rows handed out by [`Terminal::mark_cursor_row`], keyed by id.
@@ -1364,8 +1670,9 @@ impl Terminal {
             mouse_event,
             kitty_iter: ptr::null_mut(),
             callbacks,
-            osc133: osc133::Osc133Scanner::default(),
             osc7501: osc7501::Osc7501Scanner::default(),
+            saw_dec2026_end: false,
+            cached_colors: ffi::GhosttyRenderStateColors::default(),
             turn_marks: Vec::new(),
             marks: HashMap::new(),
             next_mark: 0,
@@ -1427,20 +1734,28 @@ impl Terminal {
         }
     }
 
+    /// Returns whether `CSI ? 2026 l` (synchronized output end) was seen during recent `vt_write`
+    /// calls, clearing the latch.
+    #[inline]
+    pub fn take_saw_dec2026_end(&mut self) -> bool {
+        std::mem::take(&mut self.saw_dec2026_end)
+    }
+
     pub fn vt_write(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        // Scan OSC 7501/7502 BEFORE `ghostty_terminal_vt_write` so a capability probe
-        // (`OSC 7501;? ST`) followed by a DA1 query (`CSI c`) in the same write emits the OSC
-        // 7501 reply first.
-        self.osc7501.feed(
+        // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c, and CSI ? 2026 l
+        // BEFORE `ghostty_terminal_vt_write` so a capability probe (`OSC 7501;? ST`) followed by
+        // a DA1 query (`CSI c`) in the same write emits the OSC 7501 reply first.
+        if self.osc7501.feed(
             bytes,
             &mut self.callbacks.events,
             &mut self.callbacks.pty_writes,
             &mut self.turn_marks,
-        );
-        self.osc133.feed(bytes, &mut self.callbacks.events);
+        ) {
+            self.saw_dec2026_end = true;
+        }
         if self.turn_marks.is_empty() {
             unsafe {
                 ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
@@ -2534,6 +2849,58 @@ impl Terminal {
         }
     }
 
+    /// Zero-allocation variant of [`Self::encode_key`] writing into a caller-supplied buffer.
+    /// Falls back to `out.resize(...)` only if the encoded sequence exceeds `out.capacity()`.
+    pub fn encode_key_into(&mut self, input: &KeyInput<'_>, out: &mut Vec<u8>) {
+        out.clear();
+        unsafe {
+            ffi::ghostty_key_encoder_setopt_from_terminal(self.key_encoder, self.raw);
+            ffi::ghostty_key_event_set_action(self.key_event, input.action as c_int);
+            ffi::ghostty_key_event_set_key(self.key_event, input.key as c_int);
+            ffi::ghostty_key_event_set_mods(self.key_event, input.mods.0);
+            ffi::ghostty_key_event_set_consumed_mods(self.key_event, input.consumed_mods.0);
+            ffi::ghostty_key_event_set_unshifted_codepoint(
+                self.key_event,
+                input.unshifted_codepoint,
+            );
+            match input.utf8 {
+                Some(s) if !s.is_empty() => ffi::ghostty_key_event_set_utf8(
+                    self.key_event,
+                    s.as_ptr() as *const c_char,
+                    s.len(),
+                ),
+                _ => ffi::ghostty_key_event_set_utf8(self.key_event, ptr::null(), 0),
+            }
+
+            let mut buf = [0u8; 128];
+            let mut written: usize = 0;
+            let res = ffi::ghostty_key_encoder_encode(
+                self.key_encoder,
+                self.key_event,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                &mut written,
+            );
+            if res == ffi::GHOSTTY_SUCCESS {
+                out.extend_from_slice(&buf[..written]);
+            } else if res == ffi::GHOSTTY_OUT_OF_SPACE && written > 0 {
+                out.resize(written, 0);
+                let res2 = ffi::ghostty_key_encoder_encode(
+                    self.key_encoder,
+                    self.key_event,
+                    out.as_mut_ptr() as *mut c_char,
+                    out.len(),
+                    &mut written,
+                );
+                if res2 == ffi::GHOSTTY_SUCCESS {
+                    out.truncate(written);
+                } else {
+                    out.clear();
+                }
+            }
+        }
+    }
+
     pub fn encode_focus(&self, focused: bool) -> Option<Vec<u8>> {
         if !self.focus_reporting_enabled() {
             return None;
@@ -2630,6 +2997,14 @@ impl Terminal {
     /// Encode a pane-local mouse event using `libghostty-vt`'s live mouse tracking
     /// mode & format (X10 / UTF-8 / SGR / URxvt / SGR-Pixels).
     pub fn encode_mouse(&mut self, input: &MouseInput) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_mouse_into(input, &mut out);
+        out
+    }
+
+    /// Zero-allocation variant of [`Self::encode_mouse`] writing into a caller-supplied buffer.
+    pub fn encode_mouse_into(&mut self, input: &MouseInput, out: &mut Vec<u8>) {
+        out.clear();
         unsafe {
             ffi::ghostty_mouse_encoder_setopt_from_terminal(self.mouse_encoder, self.raw);
 
@@ -2689,20 +3064,17 @@ impl Terminal {
                 },
             );
 
-            let mut out = vec![0u8; 64];
+            let mut buf = [0u8; 64];
             let mut written: usize = 0;
             let res = ffi::ghostty_mouse_encoder_encode(
                 self.mouse_encoder,
                 self.mouse_event,
-                out.as_mut_ptr() as *mut c_char,
-                out.len(),
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
                 &mut written,
             );
-            if res == ffi::GHOSTTY_SUCCESS {
-                out.truncate(written);
-                out
-            } else {
-                Vec::new()
+            if res == ffi::GHOSTTY_SUCCESS && written > 0 {
+                out.extend_from_slice(&buf[..written]);
             }
         }
     }
@@ -2792,7 +3164,7 @@ impl Terminal {
             .map(|(_, row)| {
                 let mut line = String::new();
                 for cell in row {
-                    if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                    if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
                         continue;
                     }
                     if cell.text.is_empty() {
@@ -2825,8 +3197,8 @@ impl Terminal {
                 (&mut rows as *mut u16).cast(),
             );
 
-            let mut colors = ffi::GhosttyRenderStateColors::default();
-            ffi::ghostty_render_state_colors_get(self.render_state, &mut colors);
+            ffi::ghostty_render_state_colors_get(self.render_state, &mut self.cached_colors);
+            let colors = &self.cached_colors;
             let default_fg: Rgb = colors.foreground.into();
             let default_bg: Rgb = colors.background.into();
 
@@ -2905,14 +3277,15 @@ impl Terminal {
             struct ResolvedStyle {
                 fg: Rgb,
                 bg: Rgb,
-                has_explicit_bg: bool,
-                bold: bool,
-                italic: bool,
-                faint: bool,
-                invisible: bool,
-                strikethrough: bool,
-                underline: UnderlineStyle,
+                /// Pre-packed wire/style flags (`bits 0..=9`, excluding `HAS_HYPERLINK` and `WIDTH`).
+                flags: u16,
             }
+
+            let default_resolved = ResolvedStyle {
+                fg: default_fg,
+                bg: default_bg,
+                flags: 0,
+            };
 
             let resolve_style_color = |sc: ffi::GhosttyStyleColor, fallback: Rgb| -> (Rgb, bool) {
                 match sc.tag {
@@ -2925,7 +3298,8 @@ impl Terminal {
                 }
             };
 
-            let mut dirty_rows: Vec<(u16, Vec<Cell>)> = Vec::new();
+            let mut dirty_rows: Vec<(u16, Vec<Cell>)> =
+                Vec::with_capacity(if full { rows as usize } else { 8 });
             ffi::ghostty_render_state_get(
                 self.render_state,
                 ffi::GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
@@ -2935,6 +3309,11 @@ impl Terminal {
             let row_meta_keys: [c_int; 2] = [
                 ffi::GHOSTTY_ROW_DATA_HYPERLINK,
                 ffi::GHOSTTY_ROW_DATA_STYLED,
+            ];
+            let cell_keys_unstyled: [c_int; 3] = [
+                ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
+                ffi::GHOSTTY_CELL_DATA_CODEPOINT,
+                ffi::GHOSTTY_CELL_DATA_WIDE,
             ];
             let cell_keys_basic: [c_int; 4] = [
                 ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
@@ -2949,6 +3328,16 @@ impl Terminal {
                 ffi::GHOSTTY_CELL_DATA_STYLE_ID,
                 ffi::GHOSTTY_CELL_DATA_HAS_HYPERLINK,
             ];
+
+            // Hoisted direct-mapped 64-slot style cache tagged with a monotonic per-row generation
+            // counter (0 bytes zeroed per dirty row instead of 1 KB/row).
+            let mut style_cache_gen = [0u32; 64];
+            let mut style_cache_id = [0u16; 64];
+            let mut style_cache_val = [default_resolved; 64];
+            let mut row_gen: u32 = 0;
+
+            let plain_blank_cell = Cell::blank(default_fg, default_bg, false);
+            let mut plain_blank_raw: Option<ffi::GhosttyCell> = None;
 
             let mut utf8_buf = [0u8; 64];
             let clean_bool = false;
@@ -2986,16 +3375,24 @@ impl Terminal {
                         );
                     }
 
-                    // Page-local style IDs are guaranteed consistent within a single row;
-                    // direct-mapped 64-slot cache avoids redundant STYLE FFI calls across runs.
-                    let mut style_cache: [Option<(u16, ResolvedStyle)>; 64] = [None; 64];
+                    row_gen = row_gen.wrapping_add(1);
+                    if row_gen == 0 {
+                        style_cache_gen = [0u32; 64];
+                        row_gen = 1;
+                    }
 
-                    let mut row_cells_vec = Vec::with_capacity(cols as usize);
+                    let mut row_cells_vec: Vec<Cell> = Vec::with_capacity(cols as usize);
                     ffi::ghostty_render_state_row_get(
                         self.row_iter,
                         ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
                         (&mut self.row_cells as *mut ffi::GhosttyRenderStateRowCells).cast(),
                     );
+
+                    // Within a single row/page, identical non-grapheme `raw_cell: u64` values
+                    // decode to the exact same `Cell`. Short-circuiting skips `ghostty_cell_get_multi`,
+                    // color FFI, UTF-8 encoding, and style lookups for repeated spaces/blanks/borders.
+                    let mut prev_raw: ffi::GhosttyCell = 0;
+                    let mut has_prev = false;
 
                     while ffi::ghostty_render_state_row_cells_next(self.row_cells) {
                         let mut raw_cell: ffi::GhosttyCell = 0;
@@ -3004,6 +3401,20 @@ impl Terminal {
                             ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
                             (&mut raw_cell as *mut ffi::GhosttyCell).cast(),
                         );
+
+                        if has_prev
+                            && raw_cell == prev_raw
+                            && let Some(last) = row_cells_vec.last()
+                        {
+                            row_cells_vec.push(last.clone());
+                            continue;
+                        }
+                        if plain_blank_raw == Some(raw_cell) {
+                            row_cells_vec.push(plain_blank_cell.clone());
+                            prev_raw = raw_cell;
+                            has_prev = true;
+                            continue;
+                        }
 
                         let mut content_tag: c_int = ffi::GHOSTTY_CELL_CONTENT_CODEPOINT;
                         let mut codepoint: u32 = 0;
@@ -3026,7 +3437,7 @@ impl Terminal {
                                 vals.as_mut_ptr(),
                                 ptr::null_mut(),
                             );
-                        } else {
+                        } else if row_has_styled {
                             let mut vals: [*mut c_void; 4] = [
                                 (&mut content_tag as *mut c_int).cast(),
                                 (&mut codepoint as *mut u32).cast(),
@@ -3037,6 +3448,19 @@ impl Terminal {
                                 raw_cell,
                                 4,
                                 cell_keys_basic.as_ptr(),
+                                vals.as_mut_ptr(),
+                                ptr::null_mut(),
+                            );
+                        } else {
+                            let mut vals: [*mut c_void; 3] = [
+                                (&mut content_tag as *mut c_int).cast(),
+                                (&mut codepoint as *mut u32).cast(),
+                                (&mut wide_raw as *mut c_int).cast(),
+                            ];
+                            ffi::ghostty_cell_get_multi(
+                                raw_cell,
+                                3,
+                                cell_keys_unstyled.as_ptr(),
                                 vals.as_mut_ptr(),
                                 ptr::null_mut(),
                             );
@@ -3055,8 +3479,10 @@ impl Terminal {
                                 colors.palette[palette_idx as usize].into(),
                                 true,
                             );
-                            cell.has_hyperlink = has_hyperlink;
+                            cell.set_has_hyperlink(has_hyperlink);
                             row_cells_vec.push(cell);
+                            prev_raw = raw_cell;
+                            has_prev = true;
                             continue;
                         }
                         if content_tag == ffi::GHOSTTY_CELL_CONTENT_BG_COLOR_RGB {
@@ -3067,8 +3493,10 @@ impl Terminal {
                                 (&mut bg_raw as *mut ffi::GhosttyColorRgb).cast(),
                             );
                             let mut cell = Cell::blank(default_fg, bg_raw.into(), true);
-                            cell.has_hyperlink = has_hyperlink;
+                            cell.set_has_hyperlink(has_hyperlink);
                             row_cells_vec.push(cell);
+                            prev_raw = raw_cell;
+                            has_prev = true;
                             continue;
                         }
 
@@ -3079,7 +3507,10 @@ impl Terminal {
                             && !has_hyperlink
                             && wide_raw == ffi::GHOSTTY_CELL_WIDE_NARROW
                         {
-                            row_cells_vec.push(Cell::blank(default_fg, default_bg, false));
+                            plain_blank_raw = Some(raw_cell);
+                            row_cells_vec.push(plain_blank_cell.clone());
+                            prev_raw = raw_cell;
+                            has_prev = true;
                             continue;
                         }
 
@@ -3089,10 +3520,19 @@ impl Terminal {
                             ffi::GHOSTTY_CELL_WIDE_SPACER_HEAD => CellWidth::SpacerHead,
                             _ => CellWidth::Narrow,
                         };
+                        let width_and_link = ((width as u16) << CELL_FLAG_WIDTH_SHIFT)
+                            | if has_hyperlink {
+                                CELL_FLAG_HAS_HYPERLINK
+                            } else {
+                                0
+                            };
 
-                        let text = if content_tag == ffi::GHOSTTY_CELL_CONTENT_CODEPOINT {
+                        let is_grapheme = content_tag != ffi::GHOSTTY_CELL_CONTENT_CODEPOINT;
+                        let text = if !is_grapheme {
                             if codepoint == 0 {
                                 CellText::empty()
+                            } else if codepoint < 0x80 {
+                                CellText::from_ascii_byte(codepoint as u8)
                             } else if let Some(ch) = char::from_u32(codepoint) {
                                 CellText::from_char(ch)
                             } else {
@@ -3138,89 +3578,81 @@ impl Terminal {
                                 text,
                                 fg: default_fg,
                                 bg: default_bg,
-                                has_explicit_bg: false,
-                                bold: false,
-                                italic: false,
-                                faint: false,
-                                invisible: false,
-                                strikethrough: false,
-                                has_hyperlink,
-                                underline: UnderlineStyle::None,
-                                width,
+                                flags: width_and_link,
                             });
+                            if !is_grapheme {
+                                prev_raw = raw_cell;
+                                has_prev = true;
+                            } else {
+                                has_prev = false;
+                            }
                             continue;
                         }
 
                         let slot = (style_id as usize) & 63;
-                        let rs = match style_cache[slot] {
-                            Some((cached_id, rs)) if cached_id == style_id => rs,
-                            _ => {
-                                let mut style = ffi::GhosttyStyle::default();
-                                let resolved = if ffi::ghostty_render_state_row_cells_get(
-                                    self.row_cells,
-                                    ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                                    (&mut style as *mut ffi::GhosttyStyle).cast(),
-                                ) == ffi::GHOSTTY_SUCCESS
-                                {
-                                    let (mut fg, _) =
-                                        resolve_style_color(style.fg_color, default_fg);
-                                    let (mut bg, mut has_explicit_bg) =
-                                        resolve_style_color(style.bg_color, default_bg);
-                                    if style.inverse {
-                                        std::mem::swap(&mut fg, &mut bg);
-                                        has_explicit_bg = true;
-                                    }
-                                    let underline = match style.underline {
-                                        ffi::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
-                                        ffi::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
-                                        ffi::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
-                                        ffi::GHOSTTY_SGR_UNDERLINE_DOTTED => UnderlineStyle::Dotted,
-                                        ffi::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
-                                        _ => UnderlineStyle::None,
-                                    };
-                                    ResolvedStyle {
-                                        fg,
-                                        bg,
-                                        has_explicit_bg,
-                                        bold: style.bold,
-                                        italic: style.italic,
-                                        faint: style.faint,
-                                        invisible: style.invisible,
-                                        strikethrough: style.strikethrough,
-                                        underline,
-                                    }
-                                } else {
-                                    ResolvedStyle {
-                                        fg: default_fg,
-                                        bg: default_bg,
-                                        has_explicit_bg: false,
-                                        bold: false,
-                                        italic: false,
-                                        faint: false,
-                                        invisible: false,
-                                        strikethrough: false,
-                                        underline: UnderlineStyle::None,
-                                    }
+                        let rs = if style_cache_gen[slot] == row_gen
+                            && style_cache_id[slot] == style_id
+                        {
+                            style_cache_val[slot]
+                        } else {
+                            let mut style = ffi::GhosttyStyle::default();
+                            let resolved = if ffi::ghostty_render_state_row_cells_get(
+                                self.row_cells,
+                                ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                                (&mut style as *mut ffi::GhosttyStyle).cast(),
+                            ) == ffi::GHOSTTY_SUCCESS
+                            {
+                                let (mut fg, _) = resolve_style_color(style.fg_color, default_fg);
+                                let (mut bg, mut has_explicit_bg) =
+                                    resolve_style_color(style.bg_color, default_bg);
+                                if style.inverse {
+                                    std::mem::swap(&mut fg, &mut bg);
+                                    has_explicit_bg = true;
+                                }
+                                let underline = match style.underline {
+                                    ffi::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_DOTTED => UnderlineStyle::Dotted,
+                                    ffi::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
+                                    _ => UnderlineStyle::None,
                                 };
-                                style_cache[slot] = Some((style_id, resolved));
-                                resolved
-                            }
+                                ResolvedStyle {
+                                    fg,
+                                    bg,
+                                    flags: Cell::pack_flags(
+                                        has_explicit_bg,
+                                        style.bold,
+                                        style.italic,
+                                        style.faint,
+                                        style.invisible,
+                                        style.strikethrough,
+                                        false,
+                                        underline,
+                                        CellWidth::Narrow,
+                                    ),
+                                }
+                            } else {
+                                default_resolved
+                            };
+                            style_cache_gen[slot] = row_gen;
+                            style_cache_id[slot] = style_id;
+                            style_cache_val[slot] = resolved;
+                            resolved
                         };
 
                         row_cells_vec.push(Cell {
                             text,
                             fg: rs.fg,
                             bg: rs.bg,
-                            has_explicit_bg: rs.has_explicit_bg,
-                            bold: rs.bold,
-                            italic: rs.italic,
-                            faint: rs.faint,
-                            invisible: rs.invisible,
-                            strikethrough: rs.strikethrough,
-                            has_hyperlink,
-                            underline: rs.underline,
-                            width,
+                            flags: rs.flags | width_and_link,
                         });
+                        if !is_grapheme {
+                            prev_raw = raw_cell;
+                            has_prev = true;
+                        } else {
+                            has_prev = false;
+                        }
                     }
 
                     dirty_rows.push((row_idx, row_cells_vec));
@@ -3515,9 +3947,9 @@ mod tests {
         // OSC 8 hyperlink: cell metadata + grid_ref URI lookup.
         term.vt_write(b"\x1b]8;;https://example.org/docs\x07click\x1b]8;;\x07 plain");
         let frame = term.snapshot_frame();
-        assert!(frame.cell(0, 0).unwrap().has_hyperlink);
-        assert!(frame.cell(0, 4).unwrap().has_hyperlink);
-        assert!(!frame.cell(0, 6).unwrap().has_hyperlink);
+        assert!(frame.cell(0, 0).unwrap().has_hyperlink());
+        assert!(frame.cell(0, 4).unwrap().has_hyperlink());
+        assert!(!frame.cell(0, 6).unwrap().has_hyperlink());
         assert_eq!(
             term.hyperlink_at_viewport(2, 0).as_deref(),
             Some("https://example.org/docs")
@@ -3563,28 +3995,28 @@ mod tests {
         assert_eq!(a.text.as_str(), "A");
         assert_eq!(a.fg, Rgb::new(10, 20, 30));
         assert_eq!(a.bg, Rgb::new(40, 50, 60));
-        assert!(a.has_explicit_bg && a.bold && a.underline == UnderlineStyle::Curly);
+        assert!(a.has_explicit_bg() && a.bold() && a.underline() == UnderlineStyle::Curly);
 
         let b = frame.cell(0, 1).unwrap();
         assert_eq!(b.text.as_str(), "B");
         assert_eq!(b.fg, a.fg);
         assert_eq!(b.bg, a.bg);
-        assert!(b.bold && b.underline == UnderlineStyle::Curly);
+        assert!(b.bold() && b.underline() == UnderlineStyle::Curly);
 
         let x = frame.cell(0, 2).unwrap();
         assert_eq!(x.text.as_str(), "X");
-        assert!(x.has_explicit_bg);
+        assert!(x.has_explicit_bg());
         assert_eq!(x.fg, frame.default_bg);
         assert_eq!(x.bg, frame.default_fg);
 
         let bg_only = frame.cell(0, 3).unwrap();
-        assert!(bg_only.has_explicit_bg);
+        assert!(bg_only.has_explicit_bg());
         assert_ne!(bg_only.bg, frame.default_bg);
 
         let cjk = frame.cell(0, 5).unwrap();
         assert_eq!(cjk.text.as_str(), "中");
-        assert_eq!(cjk.width, CellWidth::Wide);
-        assert_eq!(frame.cell(0, 6).unwrap().width, CellWidth::SpacerTail);
+        assert_eq!(cjk.width(), CellWidth::Wide);
+        assert_eq!(frame.cell(0, 6).unwrap().width(), CellWidth::SpacerTail);
 
         let comb = frame.cell(0, 7).unwrap();
         assert_eq!(comb.text.as_str(), "e\u{0301}");

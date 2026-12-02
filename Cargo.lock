@@ -907,6 +907,7 @@ dependencies = [
 name = "iskra-vt"
 version = "0.0.0"
 dependencies = [
+ "memchr",
  "pkg-config",
  "png",
 ]

@@ -8,10 +8,33 @@ use serde::de::DeserializeOwned;
 /// Maximum single wire message size (32 MiB — generous for large viewports / future image chunks).
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 
+struct VecExtend<'a>(&'a mut Vec<u8>);
+
+impl postcard::ser_flavors::Flavor for VecExtend<'_> {
+    type Output = ();
+
+    #[inline]
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        self.0.push(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        self.0.extend_from_slice(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn finalize(self) -> postcard::Result<Self::Output> {
+        Ok(())
+    }
+}
+
 pub fn encode_frame<T: Serialize>(msg: &T, out: &mut Vec<u8>) -> io::Result<()> {
     let start = out.len();
     out.extend_from_slice(&[0u8; 4]);
-    if let Err(e) = postcard::to_io(msg, &mut *out) {
+    if let Err(e) = postcard::serialize_with_flavor(msg, VecExtend(out)) {
         out.truncate(start);
         return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
     }
@@ -70,18 +93,38 @@ pub enum ReadStatus {
     Eof,
 }
 
-/// Incremental non-blocking frame reader backed by a reusable byte buffer.
+const READER_INIT_BUF: usize = 64 * 1024;
+const READER_MIN_TAIL: usize = 16 * 1024;
+const BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
+
+/// Incremental non-blocking frame reader backed by a reusable initialized byte buffer.
+/// Reads directly from the socket into `buf[write_pos..]` with zero per-call stack zeroing
+/// and zero extra `extend_from_slice` copies.
 #[derive(Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
-    offset: usize,
+    read_pos: usize,
+    write_pos: usize,
 }
 
 impl FrameReader {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(16 * 1024),
-            offset: 0,
+            buf: vec![0u8; READER_INIT_BUF],
+            read_pos: 0,
+            write_pos: 0,
+        }
+    }
+
+    #[inline]
+    fn compact(&mut self) {
+        if self.read_pos > 0 {
+            let unread = self.write_pos - self.read_pos;
+            if unread > 0 {
+                self.buf.copy_within(self.read_pos..self.write_pos, 0);
+            }
+            self.read_pos = 0;
+            self.write_pos = unread;
         }
     }
 
@@ -90,28 +133,46 @@ impl FrameReader {
     /// `MAX_FRAME_LEN` bytes, while allowing valid pipelined bursts larger than `MAX_FRAME_LEN`
     /// by returning [`ReadStatus::BufferFull`] once the buffer cap is reached.
     pub fn read_step<R: Read>(&mut self, reader: &mut R) -> io::Result<ReadStatus> {
-        let mut tmp = [0u8; 16 * 1024];
+        if self.buf.len() < READER_INIT_BUF {
+            self.buf.resize(READER_INIT_BUF, 0);
+        }
         loop {
-            if self.offset > 0 && (self.buf.len() - self.offset) + tmp.len() > MAX_FRAME_LEN + 4 {
-                self.buf.drain(..self.offset);
-                self.offset = 0;
-            }
-            let unread = self.buf.len() - self.offset;
+            let unread = self.write_pos - self.read_pos;
             let room = (MAX_FRAME_LEN + 4).saturating_sub(unread);
             if room == 0 {
                 return Ok(ReadStatus::BufferFull);
             }
-            let to_read = tmp.len().min(room);
-            match reader.read(&mut tmp[..to_read]) {
+
+            if self.read_pos > 0
+                && (self.buf.len() - self.write_pos < READER_MIN_TAIL
+                    || self.read_pos >= READER_INIT_BUF)
+            {
+                self.compact();
+            }
+
+            if self.buf.len() - self.write_pos < READER_MIN_TAIL.min(room) {
+                self.compact();
+                let max_len = MAX_FRAME_LEN + 4;
+                let grown = (self.buf.len() * 2)
+                    .max(self.write_pos + READER_MIN_TAIL)
+                    .min(max_len);
+                if grown > self.buf.len() {
+                    self.buf.resize(grown, 0);
+                }
+            }
+
+            let avail_tail = self.buf.len() - self.write_pos;
+            let to_read = avail_tail.min(room);
+            match reader.read(&mut self.buf[self.write_pos..self.write_pos + to_read]) {
                 Ok(0) => return Ok(ReadStatus::Eof),
                 Ok(n) => {
-                    self.buf.extend_from_slice(&tmp[..n]);
-                    if self.buf.len() - self.offset >= 4 {
+                    self.write_pos += n;
+                    if self.write_pos - self.read_pos >= 4 {
                         let len = u32::from_le_bytes([
-                            self.buf[self.offset],
-                            self.buf[self.offset + 1],
-                            self.buf[self.offset + 2],
-                            self.buf[self.offset + 3],
+                            self.buf[self.read_pos],
+                            self.buf[self.read_pos + 1],
+                            self.buf[self.read_pos + 2],
+                            self.buf[self.read_pos + 3],
                         ]) as usize;
                         if len > MAX_FRAME_LEN {
                             return Err(io::Error::new(
@@ -143,15 +204,15 @@ impl FrameReader {
 
     /// Like [`Self::next_message`], also returning the payload length in bytes.
     pub fn next_message_sized<T: DeserializeOwned>(&mut self) -> io::Result<Option<(T, usize)>> {
-        let avail = self.buf.len() - self.offset;
+        let avail = self.write_pos - self.read_pos;
         if avail < 4 {
             return Ok(None);
         }
         let len = u32::from_le_bytes([
-            self.buf[self.offset],
-            self.buf[self.offset + 1],
-            self.buf[self.offset + 2],
-            self.buf[self.offset + 3],
+            self.buf[self.read_pos],
+            self.buf[self.read_pos + 1],
+            self.buf[self.read_pos + 2],
+            self.buf[self.read_pos + 3],
         ]) as usize;
         if len > MAX_FRAME_LEN {
             return Err(io::Error::new(
@@ -163,18 +224,21 @@ impl FrameReader {
             return Ok(None);
         }
 
-        let start = self.offset + 4;
+        let start = self.read_pos + 4;
         let end = start + len;
         let msg = postcard::from_bytes(&self.buf[start..end])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        self.offset = end;
+        self.read_pos = end;
 
-        if self.offset == self.buf.len() {
-            self.buf.clear();
-            self.offset = 0;
-        } else if self.offset > 64 * 1024 {
-            self.buf.drain(..self.offset);
-            self.offset = 0;
+        if self.read_pos == self.write_pos {
+            self.read_pos = 0;
+            self.write_pos = 0;
+            if self.buf.len() > BUF_SHRINK_THRESHOLD {
+                self.buf.truncate(READER_INIT_BUF);
+                self.buf.shrink_to(READER_INIT_BUF);
+            }
+        } else if self.read_pos > READER_INIT_BUF {
+            self.compact();
         }
         Ok(Some((msg, len)))
     }
@@ -193,6 +257,12 @@ impl FrameWriter {
             buf: Vec::with_capacity(16 * 1024),
             offset: 0,
         }
+    }
+
+    /// Pre-reserve additional output bytes (e.g. before streaming a large `ImageData` chunk).
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
     }
 
     /// Queue one framed message. Returns its payload length in bytes.
@@ -229,6 +299,9 @@ impl FrameWriter {
         if self.offset >= self.buf.len() {
             self.buf.clear();
             self.offset = 0;
+            if self.buf.capacity() > BUF_SHRINK_THRESHOLD {
+                self.buf.shrink_to(READER_INIT_BUF);
+            }
         } else if self.offset > 64 * 1024 {
             self.buf.drain(..self.offset);
             self.offset = 0;

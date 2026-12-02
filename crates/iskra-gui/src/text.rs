@@ -2,6 +2,7 @@
 //! O(1) ASCII non-ligature fast path, and RGBA8 glyph atlas.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
@@ -13,9 +14,112 @@ use crate::{block_elements, box_drawing};
 
 pub const ATLAS_SIZE: u32 = 2048;
 const MAX_CACHED_ROWS: usize = 1024;
+const MAX_CACHED_LABELS: usize = 256;
 const ASCII_MIN: u8 = 0x21;
 const ASCII_MAX: u8 = 0x7E;
 const ASCII_COUNT: usize = (ASCII_MAX - ASCII_MIN + 1) as usize;
+const BUILTIN_MIN: u32 = 0x2500;
+const BUILTIN_MAX: u32 = 0x259F;
+const BUILTIN_COUNT: usize = (BUILTIN_MAX - BUILTIN_MIN + 1) as usize;
+
+/// Identity hasher for `row_cache` whose `u64` keys are already 64-bit hashes (`Frame::row_hash`).
+#[derive(Default, Clone, Copy)]
+struct IdentityHashBuilder;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+impl BuildHasher for IdentityHashBuilder {
+    type Hasher = IdentityHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
+/// Fast non-cryptographic FxHash for internal trusted glyph/run/label caches.
+#[derive(Default, Clone, Copy)]
+struct FxHashBuilder;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (chunk, rest) = bytes.split_at(8);
+            self.add(u64::from_ne_bytes(chunk.try_into().unwrap()));
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (chunk, rest) = bytes.split_at(4);
+            self.add(u64::from(u32::from_ne_bytes(chunk.try_into().unwrap())));
+            bytes = rest;
+        }
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+impl BuildHasher for FxHashBuilder {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CellMetrics {
@@ -76,7 +180,12 @@ struct RelativeGlyph {
 
 struct CachedRow {
     last_used: u64,
-    glyphs: Vec<RelativeGlyph>,
+    glyphs: Box<[RelativeGlyph]>,
+}
+
+struct CachedLabel {
+    advance_w: f32,
+    glyphs: Box<[CachedAsciiGlyph]>,
 }
 
 pub struct TextEngine {
@@ -93,21 +202,24 @@ pub struct TextEngine {
     shelf_y: u32,
     shelf_h: u32,
     atlas_generation: u64,
-    entries: HashMap<CacheKey, Option<AtlasEntry>>,
+    entries: HashMap<CacheKey, Option<AtlasEntry>, FxHashBuilder>,
     /// Flat O(1) cache for single printable ASCII glyphs (`0x21..=0x7E` x 4 bold/italic variants).
     ascii_cache: Vec<Option<Option<CachedAsciiGlyph>>>,
     /// O(1) cache for single-char or repeated-char non-ASCII glyphs (Nerd Font icons, `ą`, etc.).
-    char_cache: HashMap<(char, u8), Option<CachedAsciiGlyph>>,
-    /// O(1) cache for contiguous narrow HarfBuzz runs (ASCII operator ligatures like `->`, `::`, `//`, `==`).
-    run_cache: HashMap<(String, u8), Vec<CachedAsciiGlyph>>,
-    /// Procedurally rasterized, exactly cell-sized Block Elements (`█▀▄▌▐▖…`) and Box Drawing
-    /// (`─│┌╭═╬…`); see `block_elements` and `box_drawing`.
-    builtin_cache: HashMap<char, Option<AtlasEntry>>,
-    /// Content-addressed row cache keyed by row hash so vertical scrolling (`Ctrl+d`/`Ctrl+u`)
-    /// reuses already-shaped rows at any screen Y without re-shaping.
-    row_cache: HashMap<u64, CachedRow>,
+    char_cache: HashMap<(char, u8), Option<CachedAsciiGlyph>, FxHashBuilder>,
+    /// O(1) cache for contiguous narrow HarfBuzz runs (ASCII operator ligatures like `->`, `::`, `//`, `==`),
+    /// partitioned by `style_idx` (`0..4`) so lookups borrow `&str` with zero heap allocation.
+    run_cache: [HashMap<String, Vec<CachedAsciiGlyph>, FxHashBuilder>; 4],
+    /// Flat O(1) cache for procedurally rasterized Block Elements and Box Drawing (`U+2500..=U+259F`).
+    builtin_cache: Box<[Option<Option<AtlasEntry>>; BUILTIN_COUNT]>,
+    /// Bounded cache for UI chrome labels (`shape_label` / `measure_label`), partitioned by `bold`.
+    label_cache: [HashMap<String, CachedLabel, FxHashBuilder>; 2],
+    /// Content-addressed row cache keyed by precomputed `Frame::row_hash` (identity hasher).
+    row_cache: HashMap<u64, CachedRow, IdentityHashBuilder>,
     scratch_run_text: String,
     scratch_byte_to_col: Vec<usize>,
+    scratch_pending: Vec<(CacheKey, i32, i32)>,
+    scratch_rel_glyphs: Vec<RelativeGlyph>,
     cache_tick: u64,
     stats: ShapeStats,
 }
@@ -146,20 +258,28 @@ impl TextEngine {
             line_height_mult,
             metrics,
             atlas_pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
-            dirty_y_min: 0,
-            dirty_y_max: ATLAS_SIZE,
+            // Newly created wgpu textures are zero-initialized; upload only the rasterized band.
+            dirty_y_min: ATLAS_SIZE,
+            dirty_y_max: 0,
             shelf_x: 1,
             shelf_y: 1,
             shelf_h: 0,
             atlas_generation: 0,
-            entries: HashMap::new(),
+            entries: HashMap::with_capacity_and_hasher(256, FxHashBuilder),
             ascii_cache: vec![None; ASCII_COUNT * 4],
-            char_cache: HashMap::with_capacity(128),
-            run_cache: HashMap::with_capacity(256),
-            builtin_cache: HashMap::with_capacity(32),
-            row_cache: HashMap::with_capacity(256),
+            char_cache: HashMap::with_capacity_and_hasher(128, FxHashBuilder),
+            run_cache: std::array::from_fn(|_| {
+                HashMap::with_capacity_and_hasher(64, FxHashBuilder)
+            }),
+            builtin_cache: Box::new([None; BUILTIN_COUNT]),
+            label_cache: std::array::from_fn(|_| {
+                HashMap::with_capacity_and_hasher(64, FxHashBuilder)
+            }),
+            row_cache: HashMap::with_capacity_and_hasher(256, IdentityHashBuilder),
             scratch_run_text: String::with_capacity(256),
             scratch_byte_to_col: Vec::with_capacity(256),
+            scratch_pending: Vec::with_capacity(64),
+            scratch_rel_glyphs: Vec::with_capacity(256),
             cache_tick: 0,
             stats: ShapeStats::default(),
         }
@@ -236,8 +356,13 @@ impl TextEngine {
         self.entries.clear();
         self.ascii_cache.fill(None);
         self.char_cache.clear();
-        self.run_cache.clear();
-        self.builtin_cache.clear();
+        for m in &mut self.run_cache {
+            m.clear();
+        }
+        self.builtin_cache.fill(None);
+        for m in &mut self.label_cache {
+            m.clear();
+        }
         self.row_cache.clear();
         self.dirty_y_min = 0;
         self.dirty_y_max = ATLAS_SIZE;
@@ -294,37 +419,44 @@ impl TextEngine {
         origin_y: f32,
         out: &mut Vec<PositionedGlyph>,
     ) {
+        self.emit_row_with_hash(row_cells, hash, origin_x, origin_y, |x, y, entry, color| {
+            out.push(PositionedGlyph { x, y, entry, color });
+        });
+    }
+
+    /// Direct-emission variant of [`Self::shape_row_with_hash`] that invokes `emit` for each
+    /// shaped glyph without requiring an intermediate `Vec<PositionedGlyph>` buffer.
+    #[inline]
+    pub fn emit_row_with_hash<F>(
+        &mut self,
+        row_cells: &[Cell],
+        hash: u64,
+        origin_x: f32,
+        origin_y: f32,
+        mut emit: F,
+    ) where
+        F: FnMut(f32, f32, AtlasEntry, [f32; 4]),
+    {
         self.cache_tick = self.cache_tick.wrapping_add(1);
         let tick = self.cache_tick;
 
         if let Some(cached) = self.row_cache.get_mut(&hash) {
             cached.last_used = tick;
             self.stats.row_hits += 1;
-            out.reserve(cached.glyphs.len());
-            for g in &cached.glyphs {
-                out.push(PositionedGlyph {
-                    x: origin_x + g.dx,
-                    y: origin_y + g.dy,
-                    entry: g.entry,
-                    color: g.color,
-                });
+            for g in cached.glyphs.iter() {
+                emit(origin_x + g.dx, origin_y + g.dy, g.entry, g.color);
             }
             return;
         }
 
         self.stats.row_misses += 1;
         let gen_before = self.atlas_generation;
-        let mut rel_glyphs = Vec::with_capacity(row_cells.len());
+        let mut rel_glyphs = std::mem::take(&mut self.scratch_rel_glyphs);
+        rel_glyphs.clear();
         self.shape_row_relative(row_cells, &mut rel_glyphs);
 
-        out.reserve(rel_glyphs.len());
         for g in &rel_glyphs {
-            out.push(PositionedGlyph {
-                x: origin_x + g.dx,
-                y: origin_y + g.dy,
-                entry: g.entry,
-                color: g.color,
-            });
+            emit(origin_x + g.dx, origin_y + g.dy, g.entry, g.color);
         }
 
         if self.atlas_generation == gen_before {
@@ -333,10 +465,12 @@ impl TextEngine {
                 hash,
                 CachedRow {
                     last_used: tick,
-                    glyphs: rel_glyphs,
+                    glyphs: rel_glyphs.as_slice().into(),
                 },
             );
         }
+        rel_glyphs.clear();
+        self.scratch_rel_glyphs = rel_glyphs;
     }
 
     fn evict_row_cache_if_needed(&mut self) {
@@ -356,13 +490,15 @@ impl TextEngine {
         let mut col = 0;
         let mut run_text = std::mem::take(&mut self.scratch_run_text);
         let mut byte_to_col = std::mem::take(&mut self.scratch_byte_to_col);
+        let cell_w = self.metrics.width;
 
         while col < cols {
             let cell = &row_cells[col];
-            if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead)
-                || cell.invisible
+            let width = cell.width();
+            if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead)
+                || cell.invisible()
                 || cell.text.is_empty()
-                || cell.text == " "
+                || cell.text.as_bytes() == b" "
             {
                 col += 1;
                 continue;
@@ -370,9 +506,9 @@ impl TextEngine {
 
             if let Some(ch) = builtin_glyph_char(cell) {
                 if let Some(entry) = self.get_or_rasterize_builtin(ch) {
-                    let alpha = if cell.faint { 0.65 } else { 1.0 };
+                    let alpha = if cell.faint() { 0.65 } else { 1.0 };
                     out.push(RelativeGlyph {
-                        dx: col as f32 * self.metrics.width,
+                        dx: col as f32 * cell_w,
                         dy: 0.0,
                         entry,
                         color: cell.fg.to_f32_rgba(alpha),
@@ -383,61 +519,90 @@ impl TextEngine {
             }
 
             let start_col = col;
-            let bold = cell.bold;
-            let italic = cell.italic;
-            let faint = cell.faint;
+            let bold = cell.bold();
+            let italic = cell.italic();
+            let faint = cell.faint();
             let fg = cell.fg;
 
-            run_text.clear();
-            byte_to_col.clear();
+            // Single-pass scan for the dominant case: contiguous printable ASCII without adjacent
+            // ligature operators or spacer cells. Avoids populating `run_text` and `byte_to_col`.
+            let mut ascii_fast = true;
+            let mut prev_lig = false;
             while col < cols {
                 let c = &row_cells[col];
-                if matches!(c.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                let cw = c.width();
+                if matches!(cw, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                    ascii_fast = false;
                     col += 1;
                     continue;
                 }
-                if c.invisible
+                if c.invisible()
                     || c.text.is_empty()
-                    || c.bold != bold
-                    || c.italic != italic
-                    || c.faint != faint
+                    || c.bold() != bold
+                    || c.italic() != italic
+                    || c.faint() != faint
                     || c.fg != fg
                 {
                     break;
                 }
-                if c.text == " " || builtin_glyph_char(c).is_some() {
+                let bytes = c.text.as_bytes();
+                if bytes == b" " || builtin_glyph_char(c).is_some() {
                     break;
                 }
-                let cell_col = col;
-                run_text.push_str(&c.text);
-                byte_to_col.resize(run_text.len(), cell_col);
+                if ascii_fast {
+                    if bytes.len() == 1 && (ASCII_MIN..=ASCII_MAX).contains(&bytes[0]) {
+                        let is_lig = is_ligature_punct(bytes[0]);
+                        if is_lig && prev_lig {
+                            ascii_fast = false;
+                        }
+                        prev_lig = is_lig;
+                    } else {
+                        ascii_fast = false;
+                    }
+                }
                 col += 1;
             }
 
-            if run_text.is_empty() {
+            let end_col = col;
+            if start_col == end_col {
                 continue;
             }
 
             let alpha = if faint { 0.65 } else { 1.0 };
             let color = fg.to_f32_rgba(alpha);
 
-            if is_ascii_fast_run(&run_text) {
+            if ascii_fast {
                 self.stats.ascii_fast_runs += 1;
-                let cell_w = self.metrics.width;
-                for (offset, &b) in run_text.as_bytes().iter().enumerate() {
+                for (offset, c) in row_cells[start_col..end_col].iter().enumerate() {
+                    let b = c.text.as_bytes()[0];
                     if let Some(g) = self.get_or_shape_ascii(b, bold, italic) {
-                        let cell_col = start_col + offset;
                         out.push(RelativeGlyph {
-                            dx: cell_col as f32 * cell_w + g.dx,
+                            dx: (start_col + offset) as f32 * cell_w + g.dx,
                             dy: g.dy,
                             entry: g.entry,
                             color,
                         });
                     }
                 }
-            } else if let Some(ch) = single_or_repeated_non_ligature_char(&run_text) {
+                continue;
+            }
+
+            run_text.clear();
+            byte_to_col.clear();
+            for (c_idx, c) in row_cells[start_col..end_col].iter().enumerate() {
+                if matches!(c.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                    continue;
+                }
+                run_text.push_str(&c.text);
+                byte_to_col.resize(run_text.len(), start_col + c_idx);
+            }
+
+            if run_text.is_empty() {
+                continue;
+            }
+
+            if let Some(ch) = single_or_repeated_non_ligature_char(&run_text) {
                 self.stats.ascii_fast_runs += 1;
-                let cell_w = self.metrics.width;
                 if let Some(g) = self.get_or_shape_unicode_char(ch, bold, italic) {
                     let mut byte_idx = 0;
                     for c in run_text.chars() {
@@ -567,7 +732,7 @@ impl TextEngine {
         out: &mut Vec<RelativeGlyph>,
     ) {
         let (bold, italic) = style;
-        let style_idx = ((u8::from(bold)) << 1) | u8::from(italic);
+        let style_idx = ((usize::from(bold)) << 1) | usize::from(italic);
         let cell_w = self.metrics.width;
         let base_col = byte_to_col.first().copied().unwrap_or(0);
         let cacheable = text.is_ascii()
@@ -578,7 +743,7 @@ impl TextEngine {
                 .enumerate()
                 .all(|(i, &c)| c == base_col + i);
 
-        if cacheable && let Some(cached) = self.run_cache.get(&(text.to_string(), style_idx)) {
+        if cacheable && let Some(cached) = self.run_cache[style_idx].get(text) {
             self.stats.ascii_fast_runs += 1;
             let base_x = base_col as f32 * cell_w;
             out.reserve(cached.len());
@@ -604,7 +769,8 @@ impl TextEngine {
         self.scratch_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
-        let mut pending: Vec<(CacheKey, i32, i32)> = Vec::new();
+        let mut pending = std::mem::take(&mut self.scratch_pending);
+        pending.clear();
         for run in self.scratch_buffer.layout_runs() {
             let mut prev_cluster: Option<usize> = None;
             let mut cluster_origin_x = 0.0f32;
@@ -646,7 +812,7 @@ impl TextEngine {
             0.0
         };
 
-        for (key, px, py) in pending {
+        for &(key, px, py) in &pending {
             if let Some(entry) = self.get_or_rasterize(key) {
                 let dx = (px + entry.left) as f32;
                 let dy = (py - entry.top) as f32;
@@ -661,13 +827,15 @@ impl TextEngine {
                 }
             }
         }
+        pending.clear();
+        self.scratch_pending = pending;
 
         if cacheable && self.atlas_generation == gen_before {
-            if self.run_cache.len() >= 1024 {
-                self.run_cache.clear();
+            let cache = &mut self.run_cache[style_idx];
+            if cache.len() >= 1024 {
+                cache.clear();
             }
-            self.run_cache
-                .insert((text.to_string(), style_idx), cached_glyphs);
+            cache.insert(text.to_string(), cached_glyphs);
         }
     }
 
@@ -675,6 +843,10 @@ impl TextEngine {
     pub fn measure_label(&mut self, text: &str, bold: bool) -> f32 {
         if text.is_empty() {
             return 0.0;
+        }
+        let bold_idx = usize::from(bold);
+        if let Some(cached) = self.label_cache[bold_idx].get(text) {
+            return cached.advance_w;
         }
         let attrs = Attrs::new()
             .family(Family::Name(&self.family_name))
@@ -692,6 +864,7 @@ impl TextEngine {
     }
 
     /// Shape an arbitrary UI chrome label (tab bar, floating popup title/body, status badges).
+    /// Results are cached relative to `(0, 0)` so static chrome labels skip HarfBuzz across frames.
     pub fn shape_label(
         &mut self,
         text: &str,
@@ -700,49 +873,82 @@ impl TextEngine {
         color: [f32; 4],
         out: &mut Vec<PositionedGlyph>,
     ) -> f32 {
-        self.shape_text_run(text, pos.0, pos.1, bold, false, color, out)
-    }
+        if text.is_empty() {
+            return 0.0;
+        }
+        let bold_idx = usize::from(bold);
+        let cacheable = text.len() <= 128;
+        if cacheable && let Some(cached) = self.label_cache[bold_idx].get(text) {
+            out.reserve(cached.glyphs.len());
+            for g in cached.glyphs.iter() {
+                out.push(PositionedGlyph {
+                    x: pos.0 + g.dx,
+                    y: pos.1 + g.dy,
+                    entry: g.entry,
+                    color,
+                });
+            }
+            return cached.advance_w;
+        }
 
-    #[allow(clippy::too_many_arguments)]
-    fn shape_text_run(
-        &mut self,
-        text: &str,
-        origin_x: f32,
-        origin_y: f32,
-        bold: bool,
-        italic: bool,
-        color: [f32; 4],
-        out: &mut Vec<PositionedGlyph>,
-    ) -> f32 {
         let attrs = Attrs::new()
             .family(Family::Name(&self.family_name))
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
+            .style(Style::Normal);
 
         self.scratch_buffer
             .set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         self.scratch_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
-        let mut pending: Vec<(CacheKey, i32, i32)> = Vec::new();
+        let mut pending = std::mem::take(&mut self.scratch_pending);
+        pending.clear();
         let mut advance_w = 0.0f32;
         for run in self.scratch_buffer.layout_runs() {
             advance_w = advance_w.max(run.line_w);
             for glyph in run.glyphs.iter() {
-                let physical = glyph.physical((origin_x, origin_y + run.line_y), 1.0);
+                let physical = glyph.physical((0.0, run.line_y), 1.0);
                 pending.push((physical.cache_key, physical.x, physical.y));
             }
         }
 
-        for (key, px, py) in pending {
+        let gen_before = self.atlas_generation;
+        let mut cached_glyphs = if cacheable {
+            Vec::with_capacity(pending.len())
+        } else {
+            Vec::new()
+        };
+        out.reserve(pending.len());
+        for &(key, px, py) in &pending {
             if let Some(entry) = self.get_or_rasterize(key) {
+                let dx = (px + entry.left) as f32;
+                let dy = (py - entry.top) as f32;
                 out.push(PositionedGlyph {
-                    x: (px + entry.left) as f32,
-                    y: (py - entry.top) as f32,
+                    x: pos.0 + dx,
+                    y: pos.1 + dy,
                     entry,
                     color,
                 });
+                if cacheable {
+                    cached_glyphs.push(CachedAsciiGlyph { entry, dx, dy });
+                }
             }
+        }
+        pending.clear();
+        self.scratch_pending = pending;
+
+        if cacheable && self.atlas_generation == gen_before {
+            let cache = &mut self.label_cache[bold_idx];
+            if cache.len() >= MAX_CACHED_LABELS {
+                cache.clear();
+            }
+            cache.insert(
+                text.to_string(),
+                CachedLabel {
+                    advance_w,
+                    glyphs: cached_glyphs.into_boxed_slice(),
+                },
+            );
         }
         advance_w
     }
@@ -844,7 +1050,8 @@ impl TextEngine {
     /// Exactly cell-sized alpha mask for a Block Element or Box Drawing char, placed at the cell's
     /// top-left corner.
     fn get_or_rasterize_builtin(&mut self, ch: char) -> Option<AtlasEntry> {
-        if let Some(&cached) = self.builtin_cache.get(&ch) {
+        let idx = (ch as u32).wrapping_sub(BUILTIN_MIN) as usize;
+        if let Some(Some(cached)) = self.builtin_cache.get(idx).copied() {
             return cached;
         }
         // Cell metrics are whole pixels (`measure_cell` rounds width and ceils height).
@@ -874,21 +1081,29 @@ impl TextEngine {
                     is_color: false,
                 }
             });
-        self.builtin_cache.insert(ch, entry);
+        if let Some(slot) = self.builtin_cache.get_mut(idx) {
+            *slot = Some(entry);
+        }
         entry
     }
 }
 
 /// The block element or box-drawing char a single narrow cell holds, if any (drawn procedurally,
 /// not from the font).
+#[inline]
 fn builtin_glyph_char(cell: &Cell) -> Option<char> {
-    if cell.width != CellWidth::Narrow {
+    if cell.width() != CellWidth::Narrow {
         return None;
     }
-    let mut chars = cell.text.chars();
-    let ch = chars.next()?;
+    // All Box Drawing (U+2500..=U+257F) and Block Elements (U+2580..=U+259F) are 3-byte UTF-8
+    // sequences starting with 0xE2 0x94..=0x96 — reject ASCII and almost all Unicode in 2 compares.
+    let b = cell.text.as_bytes();
+    if b.len() != 3 || b[0] != 0xE2 || !(0x94..=0x96).contains(&b[1]) {
+        return None;
+    }
+    let ch = cell.text.chars().next()?;
     let builtin = block_elements::is_block_element(ch) || box_drawing::is_box_drawing(ch);
-    (chars.next().is_none() && builtin).then_some(ch)
+    builtin.then_some(ch)
 }
 
 /// Operator characters that commonly participate in JetBrains Mono / Fira Code ligatures.
@@ -920,6 +1135,7 @@ fn is_ligature_punct(b: u8) -> bool {
 
 /// Returns `true` when every byte is printable ASCII (`0x21..=0x7E`) and there are no adjacent
 /// operator characters that could form a programming ligature (`->`, `!=`, `===`, `::`, `//`, etc.).
+#[cfg(test)]
 fn is_ascii_fast_run(s: &str) -> bool {
     let mut prev_op = false;
     for &b in s.as_bytes() {
@@ -1039,23 +1255,12 @@ fn snapped_cluster_x(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iskra_vt::{Rgb, UnderlineStyle};
+    use iskra_vt::Rgb;
 
     fn make_cell(ch: char, fg: Rgb) -> Cell {
-        Cell {
-            text: iskra_vt::CellText::from_char(ch),
-            fg,
-            bg: Rgb::default(),
-            has_explicit_bg: false,
-            bold: false,
-            italic: false,
-            faint: false,
-            invisible: false,
-            strikethrough: false,
-            has_hyperlink: false,
-            underline: UnderlineStyle::None,
-            width: CellWidth::Narrow,
-        }
+        let mut c = Cell::blank(fg, Rgb::default(), false);
+        c.text = iskra_vt::CellText::from_char(ch);
+        c
     }
 
     #[test]

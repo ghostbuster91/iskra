@@ -213,6 +213,14 @@ pub(crate) fn decode_png_rgba(input: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if info.bit_depth != png::BitDepth::Eight || info.line_size < w * channels {
         return None;
     }
+    if channels == 4 && info.line_size == w * 4 {
+        let len = w * h * 4;
+        if buf.len() >= len {
+            buf.truncate(len);
+            return Some((info.width, info.height, buf));
+        }
+        return None;
+    }
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in src.chunks_exact(info.line_size).take(h) {
         for px in row[..w * channels].chunks_exact(channels) {
@@ -318,10 +326,13 @@ impl Terminal {
 
     /// Collect all visible, non-virtual placements of the active screen into
     /// `out` (cleared first), in storage iteration order.
-    pub fn kitty_placements(&mut self, out: &mut Vec<KittyPlacement>) {
+    ///
+    /// Returns `true` if storage contains any placement at all (including scrolled-off
+    /// placements that might re-enter the viewport on scrollback).
+    pub fn kitty_placements(&mut self, out: &mut Vec<KittyPlacement>) -> bool {
         out.clear();
         let Some(storage) = self.kitty_storage() else {
-            return;
+            return false;
         };
         if self.kitty_iter.is_null() {
             let res = unsafe {
@@ -332,7 +343,7 @@ impl Terminal {
             };
             if res != ffi::GHOSTTY_SUCCESS {
                 self.kitty_iter = ptr::null_mut();
-                return;
+                return false;
             }
         }
         let res = unsafe {
@@ -343,7 +354,7 @@ impl Terminal {
             )
         };
         if res != ffi::GHOSTTY_SUCCESS {
-            return;
+            return false;
         }
         let iter = self.kitty_iter;
 
@@ -355,7 +366,9 @@ impl Terminal {
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET,
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
         ];
+        let mut any_in_storage = false;
         while unsafe { ffi::ghostty_kitty_graphics_placement_next(iter) } {
+            any_in_storage = true;
             let (mut image_id, mut placement_id, mut is_virtual) = (0u32, 0u32, false);
             let (mut x_offset, mut y_offset, mut z) = (0u32, 0u32, 0i32);
             let mut values: [*mut c_void; 6] = [
@@ -411,6 +424,7 @@ impl Terminal {
                 source_height: info.source_height,
             });
         }
+        any_in_storage
     }
 
     /// Borrow a stored image's decoded pixels. Returns `None` if the image does

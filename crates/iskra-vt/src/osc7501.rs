@@ -387,21 +387,29 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
     })
 }
 
-/// Zero-overhead streaming byte scanner for `OSC 7501` and `OSC 7502` sequences and their `?`
-/// capability probes. Both protocols share framing and limits, so PTY output is walked once.
+/// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;D`, `ESC c` (RIS),
+/// and `CSI ? 2026 l` (synchronized output end). All protocols share one SIMD `memchr2` pass over
+/// PTY output so non-escape bytes and unrelated escapes (`CSI`, `APC` / Kitty graphics) are skipped
+/// without per-byte state transitions.
 ///
 /// Supports 7-bit (`ESC ]` .. `ESC \` / `BEL`) and 8-bit (`0x9D` .. `0x9C`) framing across
-/// arbitrary `vt_write` chunk boundaries. When idle and a chunk contains neither `ESC` (`0x1b`)
-/// nor `0x9d`, scanning exits in a single slice scan with zero allocations.
+/// arbitrary `vt_write` chunk boundaries.
 #[derive(Debug, Default)]
 pub(crate) struct Osc7501Scanner {
     phase: Osc7501Phase,
+    kind: OscKind,
     payload: Vec<u8>,
     /// Byte count of the sequence currently being scanned (from initiator through payload).
     seq_bytes: usize,
     overflowed: bool,
-    /// `true` while the current sequence is `OSC 7502` (Agent Turn Protocol).
-    turn: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OscKind {
+    #[default]
+    Osc7501,
+    Osc7502,
+    Osc133D,
 }
 
 /// Where an `OSC 7502` `begin` or `end` ended inside the chunk passed to [`Osc7501Scanner::feed`],
@@ -419,119 +427,311 @@ enum Osc7501Phase {
     #[default]
     Ground,
     SawEsc,
-    /// Matched `ESC ]` or `0x9d`, matching prefix bytes `"7501;"` / `"7502;"` at index `0..5`.
-    Prefix(u8),
+    /// Matched `ESC [`, matching `"?2026l"` at index `0..6`.
+    Dec2026(u8),
+    /// Matched `ESC ]` or `0x9d`, waiting for first prefix byte (`'7'` or `'1'`).
+    OscStart,
+    /// Matched `'7'`, matching `"7501;"` / `"7502;"` at index `1..5`.
+    Prefix750x(u8),
+    /// Matched `'1'`, matching `"133;D"` at index `1..5`.
+    Prefix133D(u8),
+    /// Immediately after `"133;D"`: expects terminator (`BEL`/`ST`/`0x9c`) or `';'`.
+    Osc133AfterD,
     /// Collecting payload until BEL (`0x07`), ST (`ESC \`), or 8-bit ST (`0x9c`).
     Payload,
-    /// Saw `ESC` inside payload; waiting for `\` to finalize ST.
+    /// Saw `ESC` inside payload (or `Osc133AfterD`); waiting for `\` to finalize ST.
     PayloadEsc,
 }
 
 impl Osc7501Scanner {
-    const PREFIX: &'static [u8] = b"7501;";
+    const PREFIX_7501: &'static [u8] = b"7501;";
+    const PREFIX_133D: &'static [u8] = b"133;D";
+    const DEC2026_END: &'static [u8] = b"?2026l";
 
+    #[inline]
     fn reset(&mut self) {
         self.phase = Osc7501Phase::Ground;
+        self.kind = OscKind::Osc7501;
         self.payload.clear();
         self.seq_bytes = 0;
         self.overflowed = false;
-        self.turn = false;
     }
 
+    /// Scan `bytes` in a single pass. Returns `true` if `CSI ? 2026 l` (synchronized output end)
+    /// was observed in this chunk.
     pub(crate) fn feed(
         &mut self,
         bytes: &[u8],
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
         turn_marks: &mut Vec<TurnMarkAt>,
-    ) {
-        if self.phase == Osc7501Phase::Ground && !bytes.iter().any(|&b| b == 0x1b || b == 0x9d) {
-            return;
-        }
-        for (pos, &b) in bytes.iter().enumerate() {
+    ) -> bool {
+        let mut saw_dec2026_end = false;
+        let len = bytes.len();
+        let mut pos = 0;
+
+        while pos < len {
             match self.phase {
                 Osc7501Phase::Ground => {
-                    if b == 0x1b {
-                        self.phase = Osc7501Phase::SawEsc;
-                    } else if b == 0x9d {
-                        self.phase = Osc7501Phase::Prefix(0);
+                    let Some(rel) = memchr::memchr2(0x1b, 0x9d, &bytes[pos..]) else {
+                        break;
+                    };
+                    pos += rel;
+                    if bytes[pos] == 0x1b {
+                        if pos + 1 < len {
+                            match bytes[pos + 1] {
+                                b'[' => {
+                                    // Fast-path CSI: almost all CSIs are SGR/CUP (`ESC [ <digit>`),
+                                    // not DEC private modes (`ESC [ ? ...`).
+                                    if pos + 2 < len {
+                                        if bytes[pos + 2] == b'?' {
+                                            if pos + 8 <= len
+                                                && &bytes[pos + 2..pos + 8] == Self::DEC2026_END
+                                            {
+                                                saw_dec2026_end = true;
+                                                pos += 8;
+                                            } else if pos + 8 <= len {
+                                                pos += 3;
+                                            } else {
+                                                self.phase = Osc7501Phase::Dec2026(1);
+                                                pos += 3;
+                                            }
+                                        } else {
+                                            pos += 2;
+                                        }
+                                    } else {
+                                        self.phase = Osc7501Phase::Dec2026(0);
+                                        pos += 2;
+                                    }
+                                }
+                                b']' => {
+                                    self.phase = Osc7501Phase::OscStart;
+                                    self.seq_bytes = 2;
+                                    pos += 2;
+                                }
+                                b'c' => {
+                                    // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502 turn.
+                                    out.push(TerminalEvent::TerminalReset);
+                                    pos += 2;
+                                }
+                                0x1b => {
+                                    pos += 1;
+                                }
+                                _ => {
+                                    // Unrelated 2-byte escape (e.g. `ESC _` Kitty APC): jump straight
+                                    // back to SIMD `memchr2` for the next escape.
+                                    pos += 2;
+                                }
+                            }
+                        } else {
+                            self.phase = Osc7501Phase::SawEsc;
+                            pos += 1;
+                        }
+                    } else {
+                        // 8-bit OSC initiator `0x9d`.
+                        self.phase = Osc7501Phase::OscStart;
                         self.seq_bytes = 1;
+                        pos += 1;
                     }
                 }
                 Osc7501Phase::SawEsc => {
-                    if b == b']' {
-                        self.phase = Osc7501Phase::Prefix(0);
-                        self.seq_bytes = 2;
-                    } else if b == b'c' {
-                        // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502 turn.
-                        out.push(TerminalEvent::TerminalReset);
-                        self.phase = Osc7501Phase::Ground;
+                    let b = bytes[pos];
+                    pos += 1;
+                    match b {
+                        b'[' => self.phase = Osc7501Phase::Dec2026(0),
+                        b']' => {
+                            self.phase = Osc7501Phase::OscStart;
+                            self.seq_bytes = 2;
+                        }
+                        b'c' => {
+                            out.push(TerminalEvent::TerminalReset);
+                            self.phase = Osc7501Phase::Ground;
+                        }
+                        0x1b => self.phase = Osc7501Phase::SawEsc,
+                        0x9d => {
+                            self.phase = Osc7501Phase::OscStart;
+                            self.seq_bytes = 1;
+                        }
+                        _ => self.phase = Osc7501Phase::Ground,
+                    }
+                }
+                Osc7501Phase::Dec2026(idx) => {
+                    let b = bytes[pos];
+                    pos += 1;
+                    if b == Self::DEC2026_END[idx as usize] {
+                        let next = idx + 1;
+                        if next as usize == Self::DEC2026_END.len() {
+                            saw_dec2026_end = true;
+                            self.phase = Osc7501Phase::Ground;
+                        } else {
+                            self.phase = Osc7501Phase::Dec2026(next);
+                        }
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::SawEsc;
+                    } else if b == 0x9d {
+                        self.phase = Osc7501Phase::OscStart;
+                        self.seq_bytes = 1;
                     } else {
                         self.phase = Osc7501Phase::Ground;
                     }
                 }
-                Osc7501Phase::Prefix(idx) => {
+                Osc7501Phase::OscStart => {
+                    let b = bytes[pos];
+                    pos += 1;
+                    match b {
+                        b'7' => {
+                            self.kind = OscKind::Osc7501;
+                            self.seq_bytes += 1;
+                            self.phase = Osc7501Phase::Prefix750x(1);
+                        }
+                        b'1' => {
+                            self.kind = OscKind::Osc133D;
+                            self.seq_bytes += 1;
+                            self.phase = Osc7501Phase::Prefix133D(1);
+                        }
+                        0x1b => {
+                            self.phase = Osc7501Phase::SawEsc;
+                            self.seq_bytes = 0;
+                        }
+                        0x9d => {
+                            self.phase = Osc7501Phase::OscStart;
+                            self.seq_bytes = 1;
+                        }
+                        _ => self.reset(),
+                    }
+                }
+                Osc7501Phase::Prefix750x(idx) => {
+                    let b = bytes[pos];
+                    pos += 1;
                     let matched = if idx == 3 && b == b'2' {
-                        self.turn = true;
+                        self.kind = OscKind::Osc7502;
                         true
                     } else {
                         if idx == 3 {
-                            self.turn = false;
+                            self.kind = OscKind::Osc7501;
                         }
-                        b == Self::PREFIX[idx as usize]
+                        b == Self::PREFIX_7501[idx as usize]
                     };
                     if matched {
                         self.seq_bytes += 1;
                         let next = idx + 1;
-                        if next as usize == Self::PREFIX.len() {
+                        if next as usize == Self::PREFIX_7501.len() {
                             self.payload.clear();
                             self.overflowed = false;
                             self.phase = Osc7501Phase::Payload;
                         } else {
-                            self.phase = Osc7501Phase::Prefix(next);
+                            self.phase = Osc7501Phase::Prefix750x(next);
                         }
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::SawEsc;
                         self.seq_bytes = 0;
                     } else if b == 0x9d {
-                        self.phase = Osc7501Phase::Prefix(0);
+                        self.phase = Osc7501Phase::OscStart;
                         self.seq_bytes = 1;
                     } else {
                         self.reset();
                     }
                 }
-                Osc7501Phase::Payload => {
+                Osc7501Phase::Prefix133D(idx) => {
+                    let b = bytes[pos];
+                    pos += 1;
+                    if b == Self::PREFIX_133D[idx as usize] {
+                        let next = idx + 1;
+                        if next as usize == Self::PREFIX_133D.len() {
+                            self.payload.clear();
+                            self.overflowed = false;
+                            self.phase = Osc7501Phase::Osc133AfterD;
+                        } else {
+                            self.phase = Osc7501Phase::Prefix133D(next);
+                        }
+                    } else if b == 0x1b {
+                        self.phase = Osc7501Phase::SawEsc;
+                        self.seq_bytes = 0;
+                    } else if b == 0x9d {
+                        self.phase = Osc7501Phase::OscStart;
+                        self.seq_bytes = 1;
+                    } else {
+                        self.reset();
+                    }
+                }
+                Osc7501Phase::Osc133AfterD => {
+                    let b = bytes[pos];
+                    pos += 1;
                     if b == 0x07 || b == 0x9c {
-                        self.finish(1, pos + 1, out, pty_writes, turn_marks);
+                        self.finish(1, pos, out, pty_writes, turn_marks);
                         self.reset();
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::PayloadEsc;
-                    } else if b == 0x18 || b == 0x1a {
-                        // ECMA-48 CAN / SUB aborts an in-progress OSC sequence.
+                    } else if b == b';' {
+                        self.payload.push(b);
+                        self.phase = Osc7501Phase::Payload;
+                    } else if b == 0x9d {
                         self.reset();
+                        self.phase = Osc7501Phase::OscStart;
+                        self.seq_bytes = 1;
                     } else {
-                        self.seq_bytes = self.seq_bytes.saturating_add(1);
-                        if self.seq_bytes >= MAX_SEQUENCE_BYTES {
-                            // Even with a 1-byte terminator this exceeds 4096 bytes.
-                            self.overflowed = true;
-                            self.payload.clear();
-                        } else if !self.overflowed {
-                            self.payload.push(b);
+                        // Not a valid `133;D` command (e.g. `133;DX`).
+                        self.reset();
+                    }
+                }
+                Osc7501Phase::Payload => {
+                    let start = pos;
+                    while pos < len && !matches!(bytes[pos], 0x07 | 0x9c | 0x1b | 0x18 | 0x1a) {
+                        pos += 1;
+                    }
+                    if pos > start {
+                        let chunk = &bytes[start..pos];
+                        if self.kind == OscKind::Osc133D {
+                            if !self.overflowed {
+                                if self.payload.len() + chunk.len()
+                                    > crate::osc133::MAX_OSC133_PAYLOAD_BYTES
+                                {
+                                    self.overflowed = true;
+                                    self.payload.clear();
+                                } else {
+                                    self.payload.extend_from_slice(chunk);
+                                }
+                            }
+                        } else {
+                            self.seq_bytes = self.seq_bytes.saturating_add(chunk.len());
+                            if self.seq_bytes >= MAX_SEQUENCE_BYTES {
+                                // Even with a 1-byte terminator this exceeds 4096 bytes.
+                                self.overflowed = true;
+                                self.payload.clear();
+                            } else if !self.overflowed {
+                                self.payload.extend_from_slice(chunk);
+                            }
+                        }
+                    }
+                    if pos < len {
+                        let b = bytes[pos];
+                        pos += 1;
+                        if b == 0x07 || b == 0x9c {
+                            self.finish(1, pos, out, pty_writes, turn_marks);
+                            self.reset();
+                        } else if b == 0x1b {
+                            self.phase = Osc7501Phase::PayloadEsc;
+                        } else {
+                            // ECMA-48 CAN (0x18) / SUB (0x1a) aborts an in-progress OSC sequence.
+                            self.reset();
                         }
                     }
                 }
                 Osc7501Phase::PayloadEsc => {
+                    let b = bytes[pos];
+                    pos += 1;
                     if b == b'\\' {
-                        self.finish(2, pos + 1, out, pty_writes, turn_marks);
+                        self.finish(2, pos, out, pty_writes, turn_marks);
                         self.reset();
                     } else if b == b']' {
                         // New OSC started without terminating the previous one.
                         self.payload.clear();
                         self.overflowed = false;
                         self.seq_bytes = 2;
-                        self.phase = Osc7501Phase::Prefix(0);
+                        self.phase = Osc7501Phase::OscStart;
+                    } else if b == b'[' {
+                        self.reset();
+                        self.phase = Osc7501Phase::Dec2026(0);
                     } else if b == b'c' {
                         out.push(TerminalEvent::TerminalReset);
                         self.reset();
@@ -546,6 +746,7 @@ impl Osc7501Scanner {
                 }
             }
         }
+        saw_dec2026_end
     }
 
     fn finish(
@@ -556,10 +757,20 @@ impl Osc7501Scanner {
         pty_writes: &mut Vec<Vec<u8>>,
         turn_marks: &mut Vec<TurnMarkAt>,
     ) {
+        if self.kind == OscKind::Osc133D {
+            if self.overflowed {
+                return;
+            }
+            let exit_code = std::str::from_utf8(&self.payload)
+                .ok()
+                .and_then(crate::osc133::parse_command_finished_payload);
+            out.push(TerminalEvent::CommandFinished { exit_code });
+            return;
+        }
         if self.overflowed || self.seq_bytes.saturating_add(term_len) > MAX_SEQUENCE_BYTES {
             return;
         }
-        if self.turn {
+        if self.kind == OscKind::Osc7502 {
             if self.payload == b"?" {
                 pty_writes.push(crate::osc7502::PROBE_RESPONSE.to_vec());
             } else if let Some(msg) = crate::osc7502::parse_payload(&self.payload) {

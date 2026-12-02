@@ -389,6 +389,9 @@ struct ServerState {
     next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
     dirty_scratch: Vec<PaneId>,
+    client_msgs_scratch: Vec<(ClientMsg, usize)>,
+    key_encode_scratch: Vec<u8>,
+    targets_scratch: Vec<ClientId>,
     next_session_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
@@ -401,6 +404,7 @@ struct ServerState {
     editor_tx: Option<mpsc::SyncSender<EditorOpenJob>>,
     start_time: Instant,
     last_reap_check: Instant,
+    last_cwd_check: Instant,
 }
 
 /// `ISKRA_DEBUG_IPC` line for a message the server sent.
@@ -468,6 +472,9 @@ impl ServerState {
             next_event_seq: 1,
             dirty_panes: HashSet::new(),
             dirty_scratch: Vec::new(),
+            client_msgs_scratch: Vec::with_capacity(8),
+            key_encode_scratch: Vec::with_capacity(128),
+            targets_scratch: Vec::with_capacity(4),
             next_session_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
@@ -480,6 +487,7 @@ impl ServerState {
             editor_tx: None,
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
+            last_cwd_check: Instant::now(),
         }
     }
 
@@ -562,26 +570,35 @@ impl ServerState {
     /// Read and handle every complete message. `Err` carries the reason to drop the client.
     fn handle_client_readable(&mut self, client_id: ClientId) -> Result<(), String> {
         loop {
-            let mut msgs = Vec::new();
+            let mut msgs = std::mem::take(&mut self.client_msgs_scratch);
+            msgs.clear();
             let status = {
                 let Some(client) = self.clients.get_mut(&client_id) else {
+                    self.client_msgs_scratch = msgs;
                     return Err("unknown client".to_string());
                 };
-                let status = client
-                    .reader
-                    .read_step(&mut client.stream)
-                    .map_err(|e| format!("read failed: {e}"))?;
-                while let Some((msg, len)) = client
-                    .reader
-                    .next_message_sized::<ClientMsg>()
-                    .map_err(|e| format!("undecodable frame: {e}"))?
-                {
-                    msgs.push((msg, len));
+                let status = match client.reader.read_step(&mut client.stream) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.client_msgs_scratch = msgs;
+                        return Err(format!("read failed: {e}"));
+                    }
+                };
+                loop {
+                    match client.reader.next_message_sized::<ClientMsg>() {
+                        Ok(Some((msg, len))) => msgs.push((msg, len)),
+                        Ok(None) => break,
+                        Err(e) => {
+                            self.client_msgs_scratch = msgs;
+                            return Err(format!("undecodable frame: {e}"));
+                        }
+                    }
                 }
                 status
             };
 
-            for (msg, len) in msgs {
+            let mut disconnect_reason: Option<String> = None;
+            for (msg, len) in msgs.drain(..) {
                 let debug_ipc = self.debug_ipc;
                 if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
                     if matches!(msg, ClientMsg::RespondUiPrompt { .. }) {
@@ -595,8 +612,13 @@ impl ServerState {
                 }
                 let name = if debug_ipc.enabled() { msg.name() } else { "" };
                 if !self.handle_client_msg(client_id, msg) {
-                    return Err(format!("{name} ended the connection"));
+                    disconnect_reason = Some(format!("{name} ended the connection"));
+                    break;
                 }
+            }
+            self.client_msgs_scratch = msgs;
+            if let Some(reason) = disconnect_reason {
+                return Err(reason);
             }
             match status {
                 ReadStatus::WouldBlock => return Ok(()),
@@ -877,16 +899,16 @@ impl ServerState {
     }
 
     fn flush_all_clients(&mut self) {
-        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
-        for id in ids {
-            let failed = self.clients.get_mut(&id).and_then(|client| {
-                if client.writer.is_empty() {
-                    None
-                } else {
-                    client.writer.flush_nonblocking(&mut client.stream).err()
-                }
-            });
-            if let Some(e) = failed {
+        let mut failed: Option<Vec<(ClientId, io::Error)>> = None;
+        for (&id, client) in &mut self.clients {
+            if !client.writer.is_empty()
+                && let Err(e) = client.writer.flush_nonblocking(&mut client.stream)
+            {
+                failed.get_or_insert_with(Vec::new).push((id, e));
+            }
+        }
+        if let Some(failed) = failed {
+            for (id, e) in failed {
                 self.disconnect_client(id, &format!("write failed: {e}"));
             }
         }
@@ -1116,9 +1138,10 @@ impl ServerState {
                         need_scroll_redraw = true;
                     }
                     let input = wire_to_key_input(&event);
-                    let bytes = p.terminal.encode_key(&input);
-                    if !bytes.is_empty() {
-                        p.pty.queue_write(&bytes);
+                    p.terminal
+                        .encode_key_into(&input, &mut self.key_encode_scratch);
+                    if !self.key_encode_scratch.is_empty() {
+                        p.pty.queue_write(&self.key_encode_scratch);
                         p.immediate_flush_requested = true;
                         had_input = true;
                         if self.debug_render {
@@ -1137,9 +1160,10 @@ impl ServerState {
             ClientMsg::MouseInput { pane, event } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let input = wire_to_mouse_input(&event);
-                    let bytes = p.terminal.encode_mouse(&input);
-                    if !bytes.is_empty() {
-                        p.pty.queue_write(&bytes);
+                    p.terminal
+                        .encode_mouse_into(&input, &mut self.key_encode_scratch);
+                    if !self.key_encode_scratch.is_empty() {
+                        p.pty.queue_write(&self.key_encode_scratch);
                         p.immediate_flush_requested = true;
                     }
                 }
@@ -3333,9 +3357,6 @@ impl ServerState {
                 match pane.pty.read_chunk(&mut self.read_buf, PTY_READ_CHUNK) {
                     Ok(Some(n)) if n > 0 => {
                         total += n;
-                        if !saw_sync_end && has_dec2026_end(&self.read_buf) {
-                            saw_sync_end = true;
-                        }
                         let vt_t0 = debug_render.then(Instant::now);
                         pane.terminal.vt_write(&self.read_buf);
                         if let Some(t0) = vt_t0 {
@@ -3356,17 +3377,20 @@ impl ServerState {
                     }
                 }
             }
+            if pane.terminal.take_saw_dec2026_end() {
+                saw_sync_end = true;
+            }
             match res {
                 // Bytes already parsed take precedence; EOF/EIO is seen again on the next wakeup.
-                _ if total > 0 => Ok(Some((total, saw_sync_end))),
-                Ok(Some(_)) => Ok(Some((0, false))),
+                _ if total > 0 => Ok(Some((total, saw_sync_end, saw_sync_on))),
+                Ok(Some(_)) => Ok(Some((0, false, false))),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e),
             }
         };
 
         match read_res {
-            Ok(Some((n, saw_sync_end))) if n > 0 => {
+            Ok(Some((n, saw_sync_end, sync_now))) if n > 0 => {
                 let (session_id, tab_id, title_changed, events, defer_sync) = if let Some(pane) =
                     self.panes.get_mut(&pane_id)
                 {
@@ -3385,7 +3409,7 @@ impl ServerState {
                     };
                     pane.cwd_dirty = true;
                     let events = pane.terminal.take_events();
-                    let defer = if pane.terminal.sync_output_enabled() {
+                    let defer = if sync_now {
                         pane.sync_deferred_since.get_or_insert_with(Instant::now);
                         if debug_render {
                             pane.perf.sync_defers += 1;
@@ -4241,8 +4265,8 @@ impl ServerState {
             Some(pane.title.clone())
         };
         pane.row_shadow
-            .apply(&mut dirty, mode == FrameSnapshotMode::ForcedFull);
-        Some(dirty_frame_to_wire(
+            .plan(&mut dirty, mode == FrameSnapshotMode::ForcedFull);
+        let wire = dirty_frame_to_wire(
             pane.id,
             &dirty,
             scrollbar,
@@ -4250,7 +4274,9 @@ impl ServerState {
             mouse_tracking,
             title,
             placements,
-        ))
+        );
+        pane.row_shadow.commit_owned(dirty);
+        Some(wire)
     }
 
     /// Deliver any Kitty images `update` may reference (and drops for images no
@@ -4262,29 +4288,37 @@ impl ServerState {
         update: iskra_proto::WireFrameUpdate,
     ) -> u64 {
         let pane_id = update.pane;
-        let mut msgs = Vec::new();
-        let mut image_bytes = 0;
+        let t0 = self.debug_render.then(Instant::now);
+        let mut sync_failed: Option<String> = None;
+        let mut stats = (0usize, 0usize);
         if let (Some(pane), Some(client)) =
             (self.panes.get(&pane_id), self.clients.get_mut(&client_id))
         {
-            image_bytes = client
-                .images
-                .sync_pane(pane_id, &pane.kitty, &pane.terminal, &mut msgs);
+            match client.images.sync_pane_into_writer(
+                pane_id,
+                &pane.kitty,
+                &pane.terminal,
+                &mut client.writer,
+            ) {
+                Ok(s) => stats = s,
+                Err(e) => sync_failed = Some(format!("kitty encode failed: {e}")),
+            }
         }
-        if !msgs.is_empty() {
-            let t0 = self.debug_render.then(Instant::now);
-            for msg in &msgs {
-                self.send_to_client(client_id, msg);
-            }
-            if let Some(t0) = t0 {
-                eprintln!(
-                    "[iskra:srv] +{}ms pane={} kitty msgs={} image_bytes={image_bytes} enqueue={:.2}ms",
-                    self.start_time.elapsed().as_millis(),
-                    pane_id.0,
-                    msgs.len(),
-                    t0.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
+        if let Some(reason) = sync_failed {
+            self.disconnect_client(client_id, &reason);
+            return 0;
+        }
+        if stats.0 > 0
+            && let Some(t0) = t0
+        {
+            eprintln!(
+                "[iskra:srv] +{}ms pane={} kitty msgs={} image_bytes={} enqueue={:.2}ms",
+                self.start_time.elapsed().as_millis(),
+                pane_id.0,
+                stats.0,
+                stats.1,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
         }
         self.send_frame_to_client(client_id, update)
     }
@@ -4361,8 +4395,15 @@ impl ServerState {
                 .unwrap_or_default();
             for pid in visible {
                 if let Some(upd) = self.build_frame_update(pid, FrameSnapshotMode::ForcedFull) {
-                    for &cid in &clients {
-                        self.send_pane_frame_to_client(cid, upd.clone());
+                    let mut upd = Some(upd);
+                    let last_idx = clients.len().saturating_sub(1);
+                    for (idx, &cid) in clients.iter().enumerate() {
+                        let msg = if idx == last_idx {
+                            upd.take().unwrap()
+                        } else {
+                            upd.as_ref().unwrap().clone()
+                        };
+                        self.send_pane_frame_to_client(cid, msg);
                     }
                 }
             }
@@ -4394,16 +4435,20 @@ impl ServerState {
         if !self.is_pane_visible(sid, pane_id) {
             return;
         }
-        let targets: Vec<ClientId> = self
-            .clients
-            .iter()
-            .filter_map(|(&cid, c)| (c.attached_session == Some(sid)).then_some(cid))
-            .collect();
+        let mut targets = std::mem::take(&mut self.targets_scratch);
+        targets.clear();
+        targets.extend(
+            self.clients
+                .iter()
+                .filter_map(|(&cid, c)| (c.attached_session == Some(sid)).then_some(cid)),
+        );
         if targets.is_empty() {
+            self.targets_scratch = targets;
             return;
         }
         let snap_t0 = self.debug_render.then(Instant::now);
         let Some(update) = self.build_frame_update(pane_id, mode) else {
+            self.targets_scratch = targets;
             return;
         };
         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -4413,13 +4458,19 @@ impl ServerState {
             pane.output_pending_since = None;
         }
         let snap_ms = snap_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-        let dirty_rows = update.dirty_rows.len();
-        let total_rows = update.rows;
-        let run_count: usize = update.dirty_rows.iter().map(|(_, r)| r.len()).sum();
+        let (dirty_rows, total_rows, run_count) = if snap_ms.is_some() {
+            (
+                update.dirty_row_count as usize,
+                update.rows,
+                iskra_proto::rows_blob::count_runs(&update.rows_blob),
+            )
+        } else {
+            (0, 0, 0)
+        };
 
         let mut update = Some(update);
         let last_idx = targets.len().saturating_sub(1);
-        for (idx, cid) in targets.into_iter().enumerate() {
+        for (idx, &cid) in targets.iter().enumerate() {
             let frame_msg = if idx == last_idx {
                 update.take().unwrap()
             } else {
@@ -4447,6 +4498,8 @@ impl ServerState {
                 );
             }
         }
+        targets.clear();
+        self.targets_scratch = targets;
     }
 
     fn handle_pane_exited(&mut self, pane_id: PaneId) {
@@ -4648,13 +4701,18 @@ impl ServerState {
         self.resolve_waiters();
     }
 
-    fn flush_all_ptys_and_reap(&mut self) {
-        let now = Instant::now();
+    fn flush_all_ptys_and_reap(&mut self, now: Instant) {
         // Throttle periodic `waitpid(WNOHANG)` polling so single-keystroke turns avoid extra
         // syscalls (normal shell exits still trigger immediately via PTY EOF/EIO readability).
         let check_reap = now.duration_since(self.last_reap_check) >= Duration::from_millis(100);
         if check_reap {
             self.last_reap_check = now;
+        }
+        // Rate-limit `/proc/<pid>/cwd` fallback polling to 500 ms so active output bursts
+        // without OSC 7 don't run synchronous `readlink`/`stat` every 100 ms on the event loop.
+        let check_cwd = now.duration_since(self.last_cwd_check) >= Duration::from_millis(500);
+        if check_cwd {
+            self.last_cwd_check = now;
         }
         let mut sync_timed_out = Vec::new();
         let mut exited = Vec::new();
@@ -4670,13 +4728,11 @@ impl ServerState {
                 pane.sync_deferred_since = None;
                 sync_timed_out.push(pid);
             }
-            if check_reap {
-                if pane.pty.child_exited() {
-                    exited.push(pid);
-                } else if pane.cwd_dirty && pane.pwd.is_none() {
-                    pane.cwd_dirty = false;
-                    cwd_check_panes.push(pid);
-                }
+            if check_reap && pane.pty.child_exited() {
+                exited.push(pid);
+            } else if check_cwd && pane.cwd_dirty && pane.pwd.is_none() {
+                pane.cwd_dirty = false;
+                cwd_check_panes.push(pid);
             }
         }
         for pid in sync_timed_out {
@@ -4703,11 +4759,10 @@ impl ServerState {
     /// backpressure and a burst frame-rate cap (the attached displays' refresh rate, or ~250 fps
     /// when unknown) so sustained PTY floods never starve VT parsing while idle panes and
     /// interactive input still flush with 0 ms delay.
-    fn broadcast_dirty_panes(&mut self) {
+    fn broadcast_dirty_panes(&mut self, now: Instant) {
         if self.dirty_panes.is_empty() {
             return;
         }
-        let now = Instant::now();
         let mut pending = std::mem::take(&mut self.dirty_scratch);
         pending.clear();
         pending.extend(self.dirty_panes.drain());
@@ -4835,6 +4890,7 @@ fn validate_session_name(name: &str) -> Result<(), String> {
 
 /// Fast ESC-skipping scan for DEC Mode 2026 end (`CSI ? 2026 l`), so a self-contained synchronized
 /// redraw arriving inside a single PTY read skips the 500 µs `OUTPUT_SETTLE` delay.
+#[cfg(test)]
 #[inline]
 fn has_dec2026_end(bytes: &[u8]) -> bool {
     const SEQ: &[u8] = b"\x1b[?2026l";
@@ -5037,9 +5093,10 @@ pub fn run_server_with_config(
         event_loop
             .dispatch(timeout, &mut state)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        state.flush_all_ptys_and_reap();
+        let now = Instant::now();
+        state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();
-        state.broadcast_dirty_panes();
+        state.broadcast_dirty_panes(now);
     }
 
     Ok(())
@@ -5292,15 +5349,19 @@ mod tests {
     }
 
     fn frame_text(update: &iskra_proto::WireFrameUpdate) -> String {
+        use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
         let mut s = String::new();
-        for (_, row) in &update.dirty_rows {
-            for run in row {
+        for (_, runs) in RowBlobIter::new(&update.rows_blob) {
+            for run in runs {
                 match run {
-                    iskra_proto::WireCellRun::Char { ch, .. } => s.push(*ch),
-                    iskra_proto::WireCellRun::Span { text, .. } => s.push_str(text),
-                    iskra_proto::WireCellRun::Cell(cell) if !cell.text.is_empty() => {
-                        s.push_str(&cell.text);
+                    BorrowedRun::SingleAscii { byte, .. } => s.push(byte as char),
+                    BorrowedRun::AsciiSpan { bytes, .. } => {
+                        for &b in bytes {
+                            s.push(b as char);
+                        }
                     }
+                    BorrowedRun::Utf8Span { text, .. } => s.push_str(text),
+                    BorrowedRun::Cell { text, .. } if !text.is_empty() => s.push_str(text),
                     _ => {}
                 }
             }

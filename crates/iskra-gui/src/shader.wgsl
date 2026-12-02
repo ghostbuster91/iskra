@@ -41,15 +41,8 @@ struct VertexOutput {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let c = corners[vid];
+    // 4-vertex TriangleStrip per instance: (0,0), (1,0), (0,1), (1,1).
+    let c = vec2<f32>(f32(vid & 1u), f32(vid >> 1u));
     let px = inst.rect.xy + c * inst.rect.zw + u.origin;
     let ndc = vec2<f32>(
         (px.x / u.viewport.x) * 2.0 - 1.0,
@@ -73,15 +66,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return in.color;
     }
     if in.kind == 1u {
-        let a = textureSample(atlas_tex, atlas_sampler, in.uv).a;
+        let a = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0).a;
         return vec4<f32>(in.color.rgb, in.color.a * a);
     }
     if in.kind == 2u {
-        let tex = textureSample(atlas_tex, atlas_sampler, in.uv);
+        let tex = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0);
         return vec4<f32>(tex.rgb, tex.a * in.color.a);
     }
     if in.kind == 5u {
-        let tex = textureSample(atlas_tex, atlas_sampler, in.uv);
+        let tex = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0);
         return vec4<f32>(tex.rgb, tex.a * in.color.a);
     }
     if in.kind == 3u {
