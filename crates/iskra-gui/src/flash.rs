@@ -10,7 +10,15 @@
 
 use std::collections::HashSet;
 
-use iskra_vt::{CellWidth, Frame};
+use iskra_vt::{Cell, CellWidth, Frame, ROW_DECOR_LINE};
+
+/// URI schemes that `iskra-gui` is allowed to hand to `xdg-open`.
+pub const OPENABLE_URL_SCHEMES: &[&str] = &["https://", "http://", "file://", "mailto:"];
+
+/// Returns `true` when `uri` uses an allowed external-opener scheme.
+pub fn is_openable_url(uri: &str) -> bool {
+    OPENABLE_URL_SCHEMES.iter().any(|s| uri.starts_with(s))
+}
 
 /// Home-row prioritized single-key label alphabet (lowercase first, uppercase overflow).
 const FLASH_LABELS: &[char] = &[
@@ -46,6 +54,16 @@ impl HintAction {
         }
     }
 
+    pub fn cycle_prev(self) -> Self {
+        match self {
+            Self::Yank => Self::Select,
+            Self::Paste => Self::Yank,
+            Self::Open => Self::Paste,
+            Self::Send => Self::Open,
+            Self::Select => Self::Send,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Yank => "YANK",
@@ -59,6 +77,7 @@ impl HintAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintKind {
+    Hyperlink,
     Url,
     NixHash,
     NixPath,
@@ -161,6 +180,15 @@ impl FlashSession {
     pub fn cycle_hint_action(&mut self) -> bool {
         if let FlashMode::Hints { ref mut action } = self.mode {
             *action = action.cycle_next();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cycle_hint_action_prev(&mut self) -> bool {
+        if let FlashMode::Hints { ref mut action } = self.mode {
+            *action = action.cycle_prev();
             true
         } else {
             false
@@ -436,8 +464,139 @@ pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) ->
     out
 }
 
-/// Detect structured terminal tokens (URLs, Nix SRI hashes, Nix store paths, file paths,
-/// UUIDs, IPv4 addresses, git SHAs, emails) and assign 1- or 2-character home-row labels.
+fn is_blank_cell(cell: &Cell) -> bool {
+    cell.width() == CellWidth::Narrow && (cell.text.is_empty() || cell.text.as_str() == " ")
+}
+
+fn is_wide_hyperlink_tail(row_cells: &[Cell], col: usize) -> bool {
+    col > 0
+        && row_cells[col].width() == CellWidth::SpacerTail
+        && row_cells[col - 1].width() == CellWidth::Wide
+        && row_cells[col - 1].has_hyperlink()
+}
+
+/// Return `(query_col, start_col, end_col)` for the contiguous OSC 8 hyperlink span containing
+/// `(row, col)` on `frame`, or `None` if that cell is not part of an OSC 8 hyperlink.
+pub fn osc8_span_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, u16)> {
+    if row >= frame.rows || col >= frame.cols {
+        return None;
+    }
+    let cols = frame.cols as usize;
+    let base = row as usize * cols;
+    let row_cells = &frame.cells[base..base + cols];
+    let mut c = col as usize;
+    if !row_cells[c].has_hyperlink() {
+        if is_wide_hyperlink_tail(row_cells, c) {
+            c -= 1;
+        } else {
+            return None;
+        }
+    }
+    let query_col = c as u16;
+    let mut start = c;
+    while start > 0
+        && (row_cells[start - 1].has_hyperlink() || is_wide_hyperlink_tail(row_cells, start - 1))
+    {
+        start -= 1;
+    }
+    let mut end = c;
+    while end + 1 < cols
+        && (row_cells[end + 1].has_hyperlink() || is_wide_hyperlink_tail(row_cells, end + 1))
+    {
+        end += 1;
+    }
+    while start < c && is_blank_cell(&row_cells[start]) {
+        start += 1;
+    }
+    while end > c && is_blank_cell(&row_cells[end]) {
+        end -= 1;
+    }
+    Some((query_col, start as u16, end as u16))
+}
+
+/// Detect contiguous non-blank OSC 8 hyperlink spans `(start_col, end_col, visible_text)` on `row`.
+fn scan_row_osc8_spans(frame: &Frame, row: u16) -> Vec<(u16, u16, String)> {
+    let cols = frame.cols as usize;
+    let base = row as usize * cols;
+    let row_cells = &frame.cells[base..base + cols];
+    let mut spans = Vec::new();
+    let mut c = 0usize;
+    while c < cols {
+        if !row_cells[c].has_hyperlink()
+            || matches!(
+                row_cells[c].width(),
+                CellWidth::SpacerTail | CellWidth::SpacerHead
+            )
+        {
+            c += 1;
+            continue;
+        }
+        let run_start = c;
+        let mut run_end = c;
+        while run_end + 1 < cols
+            && (row_cells[run_end + 1].has_hyperlink()
+                || is_wide_hyperlink_tail(row_cells, run_end + 1))
+        {
+            run_end += 1;
+        }
+        c = run_end + 1;
+
+        let mut start = run_start;
+        let mut end = run_end;
+        while start <= end && is_blank_cell(&row_cells[start]) {
+            start += 1;
+        }
+        while end > start && is_blank_cell(&row_cells[end]) {
+            end -= 1;
+        }
+        if start > end || is_blank_cell(&row_cells[start]) {
+            continue;
+        }
+
+        let mut text = String::new();
+        for cell in &row_cells[start..=end] {
+            if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                continue;
+            }
+            if cell.text.is_empty() {
+                text.push(' ');
+            } else {
+                text.push_str(cell.text.as_str());
+            }
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        spans.push((start as u16, end as u16, text));
+    }
+    spans
+}
+
+/// Return `(start_col, end_col, url)` for an openable plain-text URL covering `(row, col)` on
+/// `frame`, or `None` if the cell is not inside an openable URL.
+pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, String)> {
+    if row >= frame.rows || col >= frame.cols {
+        return None;
+    }
+    let map = build_row_text_map(frame, row);
+    if map.text.is_empty() {
+        return None;
+    }
+    for (b0, b1) in scan_row_urls(&map.text, OPENABLE_URL_SCHEMES) {
+        if b0 >= map.byte_to_start_col.len() || b1 == 0 || b1 > map.byte_to_end_col.len() {
+            continue;
+        }
+        let start_col = map.byte_to_start_col[b0];
+        let end_col = map.byte_to_end_col[b1 - 1];
+        if col >= start_col && col <= end_col {
+            return Some((start_col, end_col, map.text[b0..b1].to_string()));
+        }
+    }
+    None
+}
+
+/// Detect structured terminal tokens (OSC 8 hyperlinks, URLs, Nix SRI hashes, Nix store paths,
+/// file paths, UUIDs, IPv4 addresses, git SHAs, emails) and assign 1- or 2-character home-row labels.
 pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarget> {
     if frame.cols == 0 || frame.rows == 0 {
         return Vec::new();
@@ -446,6 +605,23 @@ pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarge
     let mut targets = Vec::new();
 
     for r in 0..frame.rows {
+        let osc8_spans = if (frame.row_decor_flags(r as usize) & ROW_DECOR_LINE) != 0 {
+            scan_row_osc8_spans(frame, r)
+        } else {
+            Vec::new()
+        };
+        for &(start_col, end_col, ref text) in &osc8_spans {
+            targets.push(FlashTarget {
+                row: r,
+                start_col,
+                end_col,
+                label_col: start_col,
+                label: String::new(),
+                text: text.clone(),
+                hint_kind: Some(HintKind::Hyperlink),
+            });
+        }
+
         let map = build_row_text_map(frame, r);
         if map.text.is_empty() {
             continue;
@@ -457,6 +633,14 @@ pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarge
             }
             let start_col = map.byte_to_start_col[b0];
             let end_col = map.byte_to_end_col[b1 - 1];
+            // OSC 8 hyperlink spans supersede overlapping plain-text matches so we never draw
+            // duplicate labels and always resolve the authoritative OSC 8 URI.
+            if osc8_spans
+                .iter()
+                .any(|&(hs, he, _)| start_col <= he && hs <= end_col)
+            {
+                continue;
+            }
             targets.push(FlashTarget {
                 row: r,
                 start_col,
@@ -526,15 +710,15 @@ fn assign_hint_labels(targets: &mut [FlashTarget]) {
     }
 }
 
-/// Scan a single trimmed line for structured tokens, returning non-overlapping `(byte_start, byte_end, HintKind)`.
-fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
-    let mut candidates: Vec<(usize, usize, u8, HintKind)> = Vec::new();
-    let bytes = line.as_bytes();
+const HINT_URL_SCHEMES: &[&str] = &[
+    "https://", "http://", "ftp://", "file://", "ssh://", "mailto:",
+];
 
-    // 1. URLs (priority 10)
-    for scheme in [
-        "https://", "http://", "ftp://", "file://", "ssh://", "mailto:",
-    ] {
+/// Scan a single line for non-overlapping URLs matching `schemes`, preferring longer spans.
+fn scan_row_urls(line: &str, schemes: &[&str]) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    for scheme in schemes {
         let mut search_from = 0usize;
         while let Some(rel) = line[search_from..].find(scheme) {
             let start = search_from + rel;
@@ -544,10 +728,30 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
             }
             end = trim_url_tail(line, start, end);
             if end > start + scheme.len() {
-                candidates.push((start, end, 10, HintKind::Url));
+                raw.push((start, end));
             }
             search_from = end.max(start + 1);
         }
+    }
+    raw.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+    let mut accepted: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in raw {
+        if !accepted.iter().any(|&(as_, ae)| s < ae && as_ < e) {
+            accepted.push((s, e));
+        }
+    }
+    accepted.sort_by_key(|&(s, _)| s);
+    accepted
+}
+
+/// Scan a single trimmed line for structured tokens, returning non-overlapping `(byte_start, byte_end, HintKind)`.
+fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
+    let mut candidates: Vec<(usize, usize, u8, HintKind)> = Vec::new();
+    let bytes = line.as_bytes();
+
+    // 1. URLs (priority 10)
+    for (start, end) in scan_row_urls(line, HINT_URL_SCHEMES) {
+        candidates.push((start, end, 10, HintKind::Url));
     }
 
     // 2. Nix SRI hashes (priority 9): `sha256-...`, `sha512-...`, `sha1-...`
@@ -647,12 +851,17 @@ fn trim_url_tail(line: &str, start: usize, mut end: usize) -> usize {
     let bytes = line.as_bytes();
     while end > start {
         let last = bytes[end - 1];
-        if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?' | b']' | b'}') {
+        if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?') {
             end -= 1;
-        } else if last == b')' {
+        } else if let Some(open) = match last {
+            b')' => Some(b'('),
+            b']' => Some(b'['),
+            b'}' => Some(b'{'),
+            _ => None,
+        } {
             let slice = &bytes[start..end];
-            let opens = slice.iter().filter(|&&c| c == b'(').count();
-            let closes = slice.iter().filter(|&&c| c == b')').count();
+            let opens = slice.iter().filter(|&&c| c == open).count();
+            let closes = slice.iter().filter(|&&c| c == last).count();
             if closes > opens {
                 end -= 1;
             } else {
@@ -932,6 +1141,87 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn plain_url_at_detects_openable_urls_and_handles_punctuation_and_nesting() {
+        let frame = frame_from_lines(
+            &[
+                "see (https://example.org/a_(b)) and https://a.com/?next=http://b.com, ssh://host/x",
+                "ipv6 http://[::1]:8080/healthz and mailto:hi@example.org.",
+            ],
+            90,
+        );
+        // Inside first URL (balanced parens kept, outer closing paren trimmed).
+        let (s, e, u) = plain_url_at(&frame, 0, 10).expect("first url");
+        assert_eq!(u, "https://example.org/a_(b)");
+        assert_eq!((s, e), (5, 29));
+        // Outer closing paren is outside the URL.
+        assert_eq!(plain_url_at(&frame, 0, 30), None);
+        // Hovering over the nested `http://b.com` query value resolves the full outer URL.
+        let (_, _, nested) = plain_url_at(&frame, 0, 62).expect("outer url");
+        assert_eq!(nested, "https://a.com/?next=http://b.com");
+        // Non-openable scheme `ssh://` is not advertised for Ctrl+click.
+        assert_eq!(plain_url_at(&frame, 0, 74), None);
+        // IPv6 bracketed URL and mailto.
+        let (_, _, ipv6) = plain_url_at(&frame, 1, 10).expect("ipv6 url");
+        assert_eq!(ipv6, "http://[::1]:8080/healthz");
+        let (_, _, mail) = plain_url_at(&frame, 1, 40).expect("mailto");
+        assert_eq!(mail, "mailto:hi@example.org");
+    }
+
+    #[test]
+    fn osc8_span_at_and_hints_detect_hyperlinks_without_duplicate_labels() {
+        let mut frame = frame_from_lines(
+            &[
+                "open [PR #42] or https://short.link and crates/a/b.rs",
+                "    blank-only-below    ",
+            ],
+            60,
+        );
+        // Mark `[PR #42]` (cols 5..=12) as OSC 8 hyperlink.
+        for c in 5..=12 {
+            frame.cells[c].set_has_hyperlink(true);
+        }
+        // Mark `https://short.link` (cols 17..=34) as OSC 8 hyperlink too (must deduplicate with Url hint).
+        for c in 17..=34 {
+            frame.cells[c].set_has_hyperlink(true);
+        }
+        // Mark blank spaces on row 1 (cols 0..=3) as OSC 8 hyperlink (must be ignored by hints).
+        for c in 0..4 {
+            frame.cells[60 + c].set_has_hyperlink(true);
+        }
+        frame.refresh_row_metadata();
+
+        assert_eq!(osc8_span_at(&frame, 0, 8), Some((8, 5, 12)));
+        assert_eq!(osc8_span_at(&frame, 0, 0), None);
+
+        let targets = compute_hint_targets(&frame, (0, 0));
+        // Should have 3 targets: `[PR #42]` (Hyperlink), `https://short.link` (Hyperlink, not duplicated),
+        // and `crates/a/b.rs` (Path).
+        assert_eq!(targets.len(), 3, "got {targets:?}");
+        let pr = targets.iter().find(|t| t.text == "[PR #42]").unwrap();
+        assert_eq!(pr.hint_kind, Some(HintKind::Hyperlink));
+        assert_eq!((pr.start_col, pr.end_col), (5, 12));
+
+        let url = targets
+            .iter()
+            .find(|t| t.text == "https://short.link")
+            .unwrap();
+        assert_eq!(url.hint_kind, Some(HintKind::Hyperlink));
+
+        let path = targets.iter().find(|t| t.text == "crates/a/b.rs").unwrap();
+        assert_eq!(path.hint_kind, Some(HintKind::Path));
+    }
+
+    #[test]
+    fn hint_actions_cycle_prev_reverses_next() {
+        let mut a = HintAction::Yank;
+        for _ in 0..5 {
+            let next = a.cycle_next();
+            assert_eq!(next.cycle_prev(), a);
+            a = next;
         }
     }
 }

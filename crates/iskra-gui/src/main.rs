@@ -15,7 +15,7 @@ use iskra_gui::agent_cli::{self, AgentCliDone, AgentCliOutcome};
 use iskra_gui::agent_send;
 use iskra_gui::client::{ServerClient, apply_wire_update, find_sibling_binary};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
-use iskra_gui::flash::HintAction;
+use iskra_gui::flash::{self, HintAction};
 use iskra_gui::images::ImageAssembler;
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, is_modifier_key,
@@ -27,8 +27,8 @@ use iskra_gui::palette::{
 };
 use iskra_gui::pane_pick::{PanePick, PickUnavailable};
 use iskra_gui::renderer::{
-    GpuRenderer, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight,
-    tab_bar_height,
+    GpuRenderer, HoveredLink, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene,
+    YankHighlight, tab_bar_height,
 };
 use iskra_gui::selection::SelectionMode;
 use iskra_gui::sidebar::{
@@ -186,6 +186,15 @@ struct ThemePreview {
     shown: String,
 }
 
+/// An OSC 8 hyperlink picked in Hints mode, waiting for `ServerMsg::HyperlinkUri` before applying `action`.
+struct PendingHyperlinkHint {
+    pane: PaneId,
+    row: u16,
+    col: u16,
+    action: HintAction,
+    fallback: String,
+}
+
 enum ThemeWorkerEvent {
     Catalog(Vec<ThemeEntry>),
     Loaded {
@@ -312,8 +321,10 @@ struct App {
     pane_pick: Option<PanePick>,
     attention_tabs: HashSet<TabId>,
     pane_progress: HashMap<PaneId, (WireProgressState, Option<u8>)>,
-    hovered_link: Option<(PaneId, u16, u16, String)>,
+    hovered_link: Option<HoveredLink>,
     last_link_query: Option<(PaneId, u16, u16)>,
+    last_pointer_pos: Option<(f32, f32)>,
+    pending_hyperlink_hint: Option<PendingHyperlinkHint>,
     toast: Option<Toast>,
     /// `NextAttention` sent `QueryAttention`; the next `AttentionQueue` reply is ours to act on.
     attention_jump_pending: bool,
@@ -642,17 +653,26 @@ impl App {
         match ev.kind {
             PointerEventKind::Enter { .. } => {
                 self.cursor_icon = None;
+                self.last_pointer_pos = Some((x, y));
                 self.update_cursor(hit, x, y - deco.titlebar_h);
                 false
             }
             PointerEventKind::Leave { .. } => {
                 self.cursor_icon = None;
+                self.last_pointer_pos = None;
+                if self.hovered_link.take().is_some() {
+                    self.last_link_query = None;
+                    self.request_redraw();
+                } else {
+                    self.last_link_query = None;
+                }
                 if self.titlebar_pressed.take().is_some() {
                     self.request_redraw();
                 }
                 false
             }
             PointerEventKind::Motion { .. } => {
+                self.last_pointer_pos = Some((x, y));
                 if self.titlebar_pressed.is_some() {
                     return true;
                 }
@@ -754,13 +774,106 @@ impl App {
                     && self.pane_pick.is_none()
                     && self.pane_hit_at_physical(x, scene_y).is_some()
                 {
-                    CursorIcon::Text
+                    if self.hovered_link.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Text
+                    }
                 } else {
                     CursorIcon::Default
                 }
             }
         };
         self.set_cursor(icon);
+    }
+
+    fn update_pointer_cursor(&mut self) {
+        let Some((px, surface_y)) = self.last_pointer_pos else {
+            return;
+        };
+        let deco = self.decorations();
+        let hit = deco.hit(px, surface_y);
+        self.update_cursor(hit, px, surface_y - deco.titlebar_h);
+    }
+
+    fn clear_hovered_link(&mut self) {
+        self.last_link_query = None;
+        if self.hovered_link.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    fn refresh_hovered_link(&mut self) {
+        if !self.modifiers.ctrl
+            || self.show_overlay
+            || self.modal.is_some()
+            || self.pane_pick.is_some()
+            || self.mouse_drag.is_some()
+            || self.mouse_captured_pane.is_some()
+        {
+            self.clear_hovered_link();
+            self.update_pointer_cursor();
+            return;
+        }
+        let Some((px, surface_y)) = self.last_pointer_pos else {
+            self.clear_hovered_link();
+            return;
+        };
+        let deco = self.decorations();
+        if deco.hit(px, surface_y) != DecorationHit::Content {
+            self.clear_hovered_link();
+            self.update_pointer_cursor();
+            return;
+        }
+        let py = surface_y - deco.titlebar_h;
+        if let Some((pane, _, _, row, col)) = self.pane_hit_at_physical(px, py) {
+            if let Some((query_col, start_col, end_col)) = self
+                .frames
+                .get(&pane)
+                .and_then(|f| flash::osc8_span_at(f, row, col))
+            {
+                let covers_current = self.hovered_link.as_ref().is_some_and(|l| {
+                    l.pane == pane
+                        && l.row == row
+                        && l.start_col == start_col
+                        && l.end_col == end_col
+                });
+                if !covers_current && self.hovered_link.take().is_some() {
+                    self.request_redraw();
+                }
+                if self.last_link_query != Some((pane, row, query_col)) {
+                    self.last_link_query = Some((pane, row, query_col));
+                    let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                        pane,
+                        row,
+                        col: query_col,
+                        open: false,
+                    });
+                }
+            } else if let Some((start_col, end_col, uri)) = self
+                .frames
+                .get(&pane)
+                .and_then(|f| flash::plain_url_at(f, row, col))
+            {
+                self.last_link_query = None;
+                let next = Some(HoveredLink {
+                    pane,
+                    row,
+                    start_col,
+                    end_col,
+                    uri,
+                });
+                if self.hovered_link != next {
+                    self.hovered_link = next;
+                    self.request_redraw();
+                }
+            } else {
+                self.clear_hovered_link();
+            }
+        } else {
+            self.clear_hovered_link();
+        }
+        self.update_pointer_cursor();
     }
 
     fn sync_overview_subscription(&mut self) {
@@ -1280,10 +1393,7 @@ impl App {
         let active_progress = self
             .focused_pane
             .and_then(|pid| self.pane_progress.get(&pid).copied());
-        let hovered_link = self
-            .hovered_link
-            .as_ref()
-            .map(|(p, r, c, u)| (*p, *r, *c, u.as_str()));
+        let hovered_link = self.hovered_link.as_ref();
         let now_inst = Instant::now();
         let active_toast = self
             .toast
@@ -1545,13 +1655,6 @@ impl App {
         }
     }
 
-    fn cell_has_hyperlink(&self, pane: PaneId, row: u16, col: u16) -> bool {
-        self.frames
-            .get(&pane)
-            .and_then(|f| f.cell(row, col))
-            .is_some_and(|c| c.has_hyperlink())
-    }
-
     fn handle_server_msg(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Welcome { .. }
@@ -1680,6 +1783,7 @@ impl App {
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
                 self.pending_extract_exits.clear();
+                self.pending_hyperlink_hint = None;
                 self.mouse_drag = None;
                 self.yank_highlight = None;
                 self.images.clear();
@@ -1734,6 +1838,7 @@ impl App {
                     .and_then(|pick| pick.refreshed(&layout));
                 self.text.prune_panes(&visible_ids);
                 self.layout = Some(layout);
+                self.update_pointer_cursor();
                 self.request_redraw();
             }
             ServerMsg::ClipboardSet { text, .. } => {
@@ -1786,11 +1891,40 @@ impl App {
                 open,
             } => {
                 if open {
-                    if let Some(url) = uri {
+                    if self
+                        .pending_hyperlink_hint
+                        .as_ref()
+                        .is_some_and(|p| p.pane == pane && p.row == row && p.col == col)
+                    {
+                        if let Some(pending) = self.pending_hyperlink_hint.take() {
+                            let text = uri.unwrap_or(pending.fallback);
+                            self.apply_hint_text(pane, pending.action, text);
+                        }
+                    } else if let Some(url) = uri
+                        && flash::is_openable_url(&url)
+                    {
                         spawn_open_url(&url);
+                        let preview: String = url.chars().take(48).collect();
+                        self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                     }
-                } else if self.modifiers.ctrl {
-                    self.hovered_link = uri.map(|u| (pane, row, col, u));
+                } else if self.modifiers.ctrl && self.last_link_query == Some((pane, row, col)) {
+                    if let Some(u) = uri {
+                        let (_, start_col, end_col) = self
+                            .frames
+                            .get(&pane)
+                            .and_then(|f| flash::osc8_span_at(f, row, col))
+                            .unwrap_or((col, col, col));
+                        self.hovered_link = Some(HoveredLink {
+                            pane,
+                            row,
+                            start_col,
+                            end_col,
+                            uri: u,
+                        });
+                    } else {
+                        self.hovered_link = None;
+                    }
+                    self.update_pointer_cursor();
                     self.request_redraw();
                 }
             }
@@ -1939,6 +2073,15 @@ impl App {
                 {
                     cm.on_frame_updated(frame, sb);
                 }
+                if self.modifiers.ctrl
+                    && self
+                        .hovered_link
+                        .as_ref()
+                        .is_some_and(|l| l.pane == pane_id)
+                {
+                    self.last_link_query = None;
+                    self.refresh_hovered_link();
+                }
                 self.request_redraw();
             }
             ServerMsg::SessionClosed { .. } => {
@@ -1951,6 +2094,7 @@ impl App {
                 self.pending_focus_moves.clear();
                 self.agent_send = None;
                 self.attention_jump_pending = false;
+                self.pending_hyperlink_hint = None;
                 eprintln!("iskra-server error: {message}");
             }
         }
@@ -2339,19 +2483,58 @@ impl App {
                 });
             }
             CopyCommand::HintYank(text) => {
-                self.finish_yank(text, true);
+                self.apply_hint_text(pane, HintAction::Yank, text);
             }
             CopyCommand::SendCommandOutput { at_row } => {
                 self.start_agent_send(pane, None, at_row);
             }
             CopyCommand::HintSend(text) => {
+                self.apply_hint_text(pane, HintAction::Send, text);
+            }
+            CopyCommand::HintPaste(text) => {
+                self.apply_hint_text(pane, HintAction::Paste, text);
+            }
+            CopyCommand::HintOpen(text) => {
+                self.apply_hint_text(pane, HintAction::Open, text);
+            }
+            CopyCommand::HintHyperlink {
+                row,
+                col,
+                action,
+                fallback,
+            } => {
+                self.copy_mode = None;
+                self.pending_hyperlink_hint = Some(PendingHyperlinkHint {
+                    pane,
+                    row,
+                    col,
+                    action,
+                    fallback,
+                });
+                let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                    pane,
+                    row,
+                    col,
+                    open: true,
+                });
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn apply_hint_text(&mut self, pane: PaneId, action: HintAction, text: String) {
+        match action {
+            HintAction::Yank => {
+                self.finish_yank(text, true);
+            }
+            HintAction::Send => {
                 self.copy_mode = None;
                 if !text.is_empty() {
                     self.start_agent_send(pane, Some(text), None);
                 }
                 self.request_redraw();
             }
-            CopyCommand::HintPaste(text) => {
+            HintAction::Paste => {
                 self.copy_mode = None;
                 if !text.is_empty() {
                     let _ = self.client.send(&ClientMsg::Paste {
@@ -2363,13 +2546,9 @@ impl App {
                 }
                 self.request_redraw();
             }
-            CopyCommand::HintOpen(text) => {
+            HintAction::Open => {
                 self.copy_mode = None;
-                if text.starts_with("https://")
-                    || text.starts_with("http://")
-                    || text.starts_with("file://")
-                    || text.starts_with("mailto:")
-                {
+                if flash::is_openable_url(&text) {
                     spawn_open_url(&text);
                     let preview: String = text.chars().take(48).collect();
                     self.show_toast("Opened URL", preview, Duration::from_millis(1600));
@@ -2385,6 +2564,7 @@ impl App {
                 }
                 self.request_redraw();
             }
+            HintAction::Select => {}
         }
     }
 
@@ -2435,6 +2615,7 @@ impl App {
                 | CopyCommand::HintPaste(_)
                 | CopyCommand::HintOpen(_)
                 | CopyCommand::HintSend(_)
+                | CopyCommand::HintHyperlink { .. }
         ) {
             self.keys.swallow_release(event.raw_code);
         }
@@ -3808,11 +3989,11 @@ impl KeyboardHandler for App {
                 raw_modifiers.locked,
             );
         }
-        if !modifiers.ctrl && self.hovered_link.take().is_some() {
-            self.last_link_query = None;
-            self.request_redraw();
-        }
+        let ctrl_changed = modifiers.ctrl != self.modifiers.ctrl;
         self.modifiers = modifiers;
+        if ctrl_changed {
+            self.refresh_hovered_link();
+        }
     }
 
     fn repeat_key(
@@ -3989,18 +4170,31 @@ impl PointerHandler for App {
                         let _ = self.client.send(&ClientMsg::FocusPane { pane });
                     }
 
-                    // Ctrl+Left-Click on an OSC 8 hyperlink opens the URI directly.
-                    if button == BTN_LEFT
-                        && self.modifiers.ctrl
-                        && self.cell_has_hyperlink(pane, row, col)
-                    {
-                        let _ = self.client.send(&ClientMsg::QueryHyperlink {
-                            pane,
-                            row,
-                            col,
-                            open: true,
-                        });
-                        continue;
+                    // Ctrl+Left-Click opens an OSC 8 hyperlink or plain-text URL directly.
+                    if button == BTN_LEFT && self.modifiers.ctrl {
+                        if let Some((query_col, _, _)) = self
+                            .frames
+                            .get(&pane)
+                            .and_then(|f| flash::osc8_span_at(f, row, col))
+                        {
+                            let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                                pane,
+                                row,
+                                col: query_col,
+                                open: true,
+                            });
+                            continue;
+                        }
+                        if let Some((_, _, url)) = self
+                            .frames
+                            .get(&pane)
+                            .and_then(|f| flash::plain_url_at(f, row, col))
+                        {
+                            spawn_open_url(&url);
+                            let preview: String = url.chars().take(48).collect();
+                            self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                            continue;
+                        }
                     }
 
                     let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
@@ -4094,31 +4288,14 @@ impl PointerHandler for App {
                         }
                     }
                 }
+                PointerEventKind::Enter { .. } => {
+                    self.refresh_hovered_link();
+                }
                 PointerEventKind::Motion { .. } => {
                     if self.show_overlay || self.modal.is_some() {
                         continue;
                     }
-                    if self.modifiers.ctrl
-                        && self.mouse_drag.is_none()
-                        && self.mouse_captured_pane.is_none()
-                    {
-                        if let Some((pane, _, _, row, col)) = self.pane_hit_at_physical(px, py)
-                            && self.cell_has_hyperlink(pane, row, col)
-                        {
-                            if self.last_link_query != Some((pane, row, col)) {
-                                self.last_link_query = Some((pane, row, col));
-                                let _ = self.client.send(&ClientMsg::QueryHyperlink {
-                                    pane,
-                                    row,
-                                    col,
-                                    open: false,
-                                });
-                            }
-                        } else if self.hovered_link.take().is_some() {
-                            self.last_link_query = None;
-                            self.request_redraw();
-                        }
-                    }
+                    self.refresh_hovered_link();
                     if let Some(pane) = self.mouse_captured_pane {
                         if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
                             let _ = self.client.send(&ClientMsg::MouseInput {
@@ -4570,11 +4747,7 @@ fn split_shell_words(cmd: &str) -> Vec<String> {
 }
 
 fn spawn_open_url(uri: &str) {
-    let allowed = uri.starts_with("https://")
-        || uri.starts_with("http://")
-        || uri.starts_with("file://")
-        || uri.starts_with("mailto:");
-    if !allowed {
+    if !flash::is_openable_url(uri) {
         return;
     }
     let _ = std::process::Command::new("xdg-open")
@@ -4955,6 +5128,8 @@ fn main() -> std::process::ExitCode {
         pane_progress: HashMap::new(),
         hovered_link: None,
         last_link_query: None,
+        last_pointer_pos: None,
+        pending_hyperlink_hint: None,
         toast: initial_toast,
         logical_width: init_w,
         logical_height: init_h,

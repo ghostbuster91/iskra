@@ -7,7 +7,7 @@ use iskra_proto::{PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
 use iskra_vt::{CellWidth, Frame, Key};
 use smithay_client_toolkit::seat::keyboard::Modifiers;
 
-use crate::flash::{FlashMode, FlashOutcome, FlashSession, HintAction};
+use crate::flash::{FlashMode, FlashOutcome, FlashSession, HintAction, HintKind};
 use crate::selection::{SelectionMode, word_bounds_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +86,13 @@ pub enum CopyCommand {
     },
     /// Send hinted text to an agent pane (hint action `SEND`).
     HintSend(String),
+    /// Resolve an OSC 8 hyperlink cell on the server before applying `action` (`Yank`/`Paste`/`Open`/`Send`).
+    HintHyperlink {
+        row: u16,
+        col: u16,
+        action: HintAction,
+        fallback: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -712,10 +719,15 @@ impl CopyMode {
                 return CopyCommand::Redraw;
             }
             Key::Tab => {
-                if let Some(ref mut fl) = self.flash
-                    && fl.cycle_hint_action()
-                {
-                    return CopyCommand::Redraw;
+                if let Some(ref mut fl) = self.flash {
+                    let changed = if mods.shift {
+                        fl.cycle_hint_action_prev()
+                    } else {
+                        fl.cycle_hint_action()
+                    };
+                    if changed {
+                        return CopyCommand::Redraw;
+                    }
                 }
                 return CopyCommand::None;
             }
@@ -801,29 +813,41 @@ impl CopyMode {
                         self.cursor = (abs_row, target_col);
                         CopyCommand::Redraw
                     }
-                    FlashMode::Hints { action } => match action {
-                        HintAction::Yank => CopyCommand::HintYank(target.text),
-                        HintAction::Paste => CopyCommand::HintPaste(target.text),
-                        HintAction::Open => CopyCommand::HintOpen(target.text),
-                        HintAction::Send => CopyCommand::HintSend(target.text),
-                        HintAction::Select => {
-                            if let Some(vis) = self.visual {
-                                // Extend existing visual selection inclusively over the picked token.
-                                if (abs_row, target.end_col) >= vis.anchor {
-                                    self.cursor = (abs_row, target.end_col);
-                                } else {
-                                    self.cursor = (abs_row, target.start_col);
-                                }
-                            } else {
-                                self.visual = Some(VisualSelection::new(
-                                    (abs_row, target.start_col),
-                                    SelectionMode::Char,
-                                ));
-                                self.cursor = (abs_row, target.end_col);
-                            }
-                            CopyCommand::Redraw
+                    FlashMode::Hints { action } => {
+                        if action != HintAction::Select
+                            && target.hint_kind == Some(HintKind::Hyperlink)
+                        {
+                            return CopyCommand::HintHyperlink {
+                                row: target.row,
+                                col: target.start_col,
+                                action,
+                                fallback: target.text,
+                            };
                         }
-                    },
+                        match action {
+                            HintAction::Yank => CopyCommand::HintYank(target.text),
+                            HintAction::Paste => CopyCommand::HintPaste(target.text),
+                            HintAction::Open => CopyCommand::HintOpen(target.text),
+                            HintAction::Send => CopyCommand::HintSend(target.text),
+                            HintAction::Select => {
+                                if let Some(vis) = self.visual {
+                                    // Extend existing visual selection inclusively over the picked token.
+                                    if (abs_row, target.end_col) >= vis.anchor {
+                                        self.cursor = (abs_row, target.end_col);
+                                    } else {
+                                        self.cursor = (abs_row, target.start_col);
+                                    }
+                                } else {
+                                    self.visual = Some(VisualSelection::new(
+                                        (abs_row, target.start_col),
+                                        SelectionMode::Char,
+                                    ));
+                                    self.cursor = (abs_row, target.end_col);
+                                }
+                                CopyCommand::Redraw
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1414,6 +1438,63 @@ mod tests {
             cmd,
             CopyCommand::HintYank("https://example.org/a".to_string())
         );
+    }
+
+    #[test]
+    fn osc8_hyperlink_hint_routes_through_server_resolution_and_selects_locally() {
+        let mut frame = frame_from_lines(&["see [issue #7] here"], 30);
+        for c in 4..=13 {
+            frame.cells[c].set_has_hyperlink(true);
+        }
+        frame.refresh_row_metadata();
+        let sb = WireScrollbar {
+            total: 1,
+            offset: 0,
+            len: 1,
+        };
+        let mut cm = CopyMode::enter_with_hints(PaneId(2), &frame, sb, HintAction::Yank);
+        // Tab twice: Yank -> Paste -> Open.
+        assert_eq!(
+            cm.handle_key(Key::Tab, None, &Modifiers::default(), &frame, sb),
+            CopyCommand::Redraw
+        );
+        assert_eq!(
+            cm.handle_key(Key::Tab, None, &Modifiers::default(), &frame, sb),
+            CopyCommand::Redraw
+        );
+        let lbl = cm.flash.as_ref().unwrap().targets[0].label.clone();
+        let cmd = cm.handle_key(
+            Key::Unidentified,
+            Some(&lbl),
+            &Modifiers::default(),
+            &frame,
+            sb,
+        );
+        assert_eq!(
+            cmd,
+            CopyCommand::HintHyperlink {
+                row: 0,
+                col: 4,
+                action: HintAction::Open,
+                fallback: "[issue #7]".to_string(),
+            }
+        );
+
+        // In `Select` mode, picking an OSC 8 hint selects the visible span directly.
+        let mut cm_sel = CopyMode::enter_with_hints(PaneId(2), &frame, sb, HintAction::Select);
+        let lbl = cm_sel.flash.as_ref().unwrap().targets[0].label.clone();
+        assert_eq!(
+            cm_sel.handle_key(
+                Key::Unidentified,
+                Some(&lbl),
+                &Modifiers::default(),
+                &frame,
+                sb,
+            ),
+            CopyCommand::Redraw
+        );
+        assert_eq!(cm_sel.visual.unwrap().anchor, (0, 4));
+        assert_eq!(cm_sel.cursor, (0, 13));
     }
 
     #[test]

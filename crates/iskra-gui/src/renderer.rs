@@ -145,12 +145,22 @@ pub struct SceneChrome<'a> {
     pub pane_pick: Option<&'a PanePick>,
     pub attention_tabs: &'a HashSet<TabId>,
     pub progress: Option<(WireProgressState, Option<u8>)>,
-    pub hovered_link: Option<(PaneId, u16, u16, &'a str)>,
+    pub hovered_link: Option<&'a HoveredLink>,
     pub toast: Option<(&'a str, &'a str)>,
     /// Wall-clock now (Unix ms) for "time in state" labels.
     pub now_ms: u64,
     /// Client-side title bar; the whole scene is shifted below it.
     pub titlebar: Option<TitlebarScene<'a>>,
+}
+
+/// Active `Ctrl+hover` link (OSC 8 hyperlink or plain-text URL) to underline and preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoveredLink {
+    pub pane: PaneId,
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub uri: String,
 }
 
 /// Client-side title bar state (see `crate::titlebar`).
@@ -852,7 +862,7 @@ impl GpuRenderer {
         copy_mode: Option<&CopyMode>,
         yank_highlight: Option<YankHighlight>,
         scrollbar: Option<WireScrollbar>,
-        hovered_link: Option<(PaneId, u16, u16, &str)>,
+        hovered_link: Option<&HoveredLink>,
         colors: &ChromeColors,
         theme_remap: Option<ThemeRemap>,
         images: &mut PaneImages<'_>,
@@ -872,9 +882,6 @@ impl GpuRenderer {
             offset: 0,
             len: u64::from(frame.rows),
         });
-        let link_row_hover = hovered_link
-            .filter(|(pid, _, _, _)| *pid == pane_id)
-            .map(|(_, r, c, _)| (r as usize, c as usize));
         let image_clip = QuadRect {
             x: origin_x,
             y: origin_y,
@@ -894,7 +901,6 @@ impl GpuRenderer {
             image_clip,
         );
 
-        let link_hover_col = pack_rgba(colors.link_fg);
         for r in 0..vis_rows {
             let y = origin_y + r as f32 * m.height;
             let row_slice = &frame.cells[r * cols..r * cols + vis_cols];
@@ -986,18 +992,12 @@ impl GpuRenderer {
                         match cell.underline() {
                             UnderlineStyle::None => {
                                 if cell.has_hyperlink() {
-                                    let is_hovered = link_row_hover == Some((r, c));
-                                    let (thick, col) = if is_hovered {
-                                        (1.75, link_hover_col)
-                                    } else {
-                                        (1.0, pack_rgb(cell_fg, 102))
-                                    };
                                     instances.push(Instance::solid_rgba8(
                                         x,
                                         y + m.height - 2.0,
                                         m.width,
-                                        thick,
-                                        col,
+                                        1.0,
+                                        pack_rgb(cell_fg, 102),
                                     ));
                                 }
                             }
@@ -1135,6 +1135,26 @@ impl GpuRenderer {
             cell,
             image_clip,
         );
+
+        // Full-span hover underline for Ctrl+hover on OSC 8 hyperlinks and plain-text URLs.
+        if let Some(link) = hovered_link
+            && link.pane == pane_id
+            && (link.row as usize) < vis_rows
+            && vis_cols > 0
+        {
+            let max_c = (vis_cols - 1) as u16;
+            if link.start_col <= max_c {
+                let s = link.start_col;
+                let e = link.end_col.min(max_c);
+                instances.push(Instance::solid_rgba8(
+                    origin_x + s as f32 * m.width,
+                    origin_y + link.row as f32 * m.height + m.height - 2.0,
+                    (e.saturating_sub(s) + 1) as f32 * m.width,
+                    1.75,
+                    pack_rgba(colors.link_fg),
+                ));
+            }
+        }
 
         // Render normal PTY cursor unless Copy Mode owns the cursor on this pane.
         if pane_cm.is_none()
@@ -1703,9 +1723,7 @@ impl GpuRenderer {
                         && chrome.selection.is_none_or(|s| s.pane != p.pane)
                         && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
                         && chrome.yank_highlight.is_none_or(|yh| yh.pane != p.pane)
-                        && chrome
-                            .hovered_link
-                            .is_none_or(|(pid, _, _, _)| pid != p.pane);
+                        && chrome.hovered_link.is_none_or(|l| l.pane != p.pane);
                     let cache_key = PaneCacheKey {
                         frame_gen: frame.generation,
                         ox_bits: ox.to_bits(),
@@ -2465,7 +2483,8 @@ impl GpuRenderer {
                 } else {
                     format!("{}  ", tags.join(" "))
                 };
-                let status = if let Some((_, _, _, uri)) = chrome.hovered_link {
+                let status = if let Some(link) = chrome.hovered_link {
+                    let uri = link.uri.as_str();
                     let max_chars = 64usize;
                     let truncated: String = if uri.chars().count() > max_chars {
                         format!("{}…", uri.chars().take(max_chars - 1).collect::<String>())
