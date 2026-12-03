@@ -1,6 +1,8 @@
 //! End-to-end scenarios: a user flow through PTY → server → IPC → GUI logic, asserted on what the
 //! GUI decoded and on the platform effects it asked for.
 
+use iskra_proto::TabId;
+
 use super::headless::Harness;
 use crate::flash::{FlashMode, HintAction};
 use crate::input::InputMods;
@@ -255,4 +257,187 @@ fn the_wheel_scrolls_back_and_forward() {
 
     h.scroll(row, col, 5);
     h.wait_line("300");
+}
+
+/// Make the focused pane a stand-in agent: it reports `state` over OSC 7501 as Claude Code
+/// would, turns on bracketed paste, and echoes what it is sent. Returns once the server has
+/// the status, with the agent's tab.
+fn become_agent(h: &mut Harness, state: &str) -> TabId {
+    let agent = h.core().focused_pane.expect("a focused pane");
+    h.type_text(&format!(
+        "printf '\\033]7501;state={state}:app=claude-code\\033\\\\\\033[?2004h'; cat\n"
+    ));
+    h.wait_until("the server to report the agent", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let placed = layout.panes.iter().find(|p| p.pane == agent)?;
+        placed.agent.as_ref().map(|_| layout.active_tab)
+    })
+}
+
+/// Open the command palette and pick the action whose label starts with `label`.
+fn run_from_palette(h: &mut Harness, filter: &str, label: &str) {
+    h.key("ctrl+shift+p");
+    h.type_text(filter);
+    h.wait_until(&format!("the palette on {label:?}"), |core, _| {
+        let highlighted = core.modal.as_ref()?.highlighted_label()?;
+        highlighted.starts_with(label).then_some(())
+    });
+    h.key("enter");
+}
+
+#[test]
+fn the_palette_sends_the_last_command_output_to_the_agent_next_to_it() {
+    let mut h = Harness::start("the_palette_sends_the_last_command_output_to_the_agent_next_to_it");
+    let agent = h.core().focused_pane.expect("attached");
+    become_agent(&mut h, "idle");
+
+    h.key("ctrl+b");
+    h.key("%");
+    let source = h.wait_until("a second pane with focus", |core, _| {
+        core.focused_pane.filter(|p| *p != agent)
+    });
+    // One finished command, marked with OSC 133 as shell integration would.
+    h.type_text(concat!(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007make\\r\\n",
+        "\\033]133;C\\007build-output-line\\r\\n\\033]133;D;0\\007'\n",
+    ));
+    h.wait_line("build-output-line");
+
+    run_from_palette(&mut h, "send last", "Agent: Send Last");
+
+    // The only agent in the tab gets the output as one bracketed paste, without a picker.
+    h.wait_pane(agent, "the output in the agent's pane", |screen| {
+        screen.contains("build-output-line")
+    });
+    assert!(h.core().modal.is_none(), "one candidate needs no picker");
+    assert_eq!(h.core().focused_pane, Some(source), "focus stays put");
+    let toast = h.core().toast.as_ref().map(|t| t.title.as_str());
+    assert_eq!(toast, Some("Sent to agent"));
+}
+
+#[test]
+fn the_theme_picker_previews_locally_and_commits_to_the_server() {
+    let mut h = Harness::start("the_theme_picker_previews_locally_and_commits_to_the_server");
+    let pane = h.core().focused_pane.expect("attached");
+    h.wait_until("the first frame", |core, _| {
+        core.frames.get(&pane).map(|_| ())
+    });
+    let original = h.core().config.theme.clone();
+    let server_bg = |h: &Harness| h.core().frames[&pane].default_bg;
+    let bg_before = server_bg(&h);
+    let light = iskra_config::ThemePalette::by_name("gruvbox-light").expect("built-in theme");
+    let light_bg = iskra_vt::Rgb::new(light.background.r, light.background.g, light.background.b);
+    assert_ne!(bg_before, light_bg);
+
+    let open_picker = |h: &mut Harness| {
+        run_from_palette(h, "switch theme", "Theme: Switch Theme");
+        h.wait_until("the theme picker", |core, _| {
+            core.theme_preview.as_ref().map(|_| ())
+        });
+        h.type_text("gruvbox-light");
+    };
+
+    // Moving through the picker repaints this window only.
+    open_picker(&mut h);
+    h.wait_until("gruvbox-light previewed", |core, _| {
+        (core.config.theme.name == "gruvbox-light").then_some(())
+    });
+    assert_eq!(
+        server_bg(&h),
+        bg_before,
+        "a preview does not reach the server"
+    );
+
+    // Esc puts the original back.
+    h.key("escape");
+    h.wait_until("the original theme restored", |core, _| {
+        (core.config.theme == original && core.theme_preview.is_none()).then_some(())
+    });
+
+    // Enter commits: the server repaints the pane with the new default colours.
+    open_picker(&mut h);
+    h.key("enter");
+    h.wait_until("the server's frames in gruvbox-light", |core, _| {
+        (core.frames[&pane].default_bg == light_bg).then_some(())
+    });
+    assert_eq!(h.core().config.theme.name, "gruvbox-light");
+    assert!(h.core().modal.is_none());
+}
+
+#[test]
+fn a_config_file_change_applies_theme_and_font_size_live() {
+    let mut h = Harness::start("a_config_file_change_applies_theme_and_font_size_live");
+    let pane = h.core().focused_pane.expect("attached");
+    let cols = |core: &crate::app::AppCore| {
+        let layout = core.layout.as_ref()?;
+        layout
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .map(|p| p.rect.cols)
+    };
+    let cols_before = h.wait_until("the pane's size", |core, _| cols(core));
+
+    h.edit_config("[font]\nsize = 20.0\n\n[theme]\nname = \"rose-pine\"\n");
+
+    let rose = iskra_config::ThemePalette::by_name("rose-pine").expect("built-in theme");
+    let rose_bg = iskra_vt::Rgb::new(rose.background.r, rose.background.g, rose.background.b);
+    h.wait_until("the server's frames in rose-pine", |core, _| {
+        (core.frames.get(&pane)?.default_bg == rose_bg).then_some(())
+    });
+    // A bigger font means fewer cells; the server resized the PTY to match.
+    let cols_after = h.wait_until("the pane to shrink to the bigger font", |core, _| {
+        cols(core).filter(|c| *c < cols_before)
+    });
+    h.type_text("stty size\n");
+    h.wait_screen("the shell to see the new width", |screen| {
+        screen
+            .lines()
+            .any(|l| l.trim().ends_with(&format!(" {cols_after}")))
+    });
+    let toast = h.core().toast.as_ref().map(|t| t.title.as_str());
+    assert_eq!(toast, Some("Config reloaded"));
+}
+
+#[test]
+fn a_second_gui_shares_the_session_and_detaches_without_closing_it() {
+    let mut first =
+        Harness::start("a_second_gui_shares_the_session_and_detaches_without_closing_it");
+    let pane = first.core().focused_pane.expect("attached");
+    first.type_text("echo typed-in-first\n");
+    first.wait_line("typed-in-first");
+
+    let mut second = first.attach_another("a_second_gui_shares_the_session__second_window");
+    // It starts from the session as it is: same pane, existing screen.
+    assert_eq!(second.core().focused_pane, Some(pane));
+    second.wait_line("typed-in-first");
+    second.type_text("echo typed-in-second\n");
+    first.wait_line("typed-in-second");
+
+    // Closing the second window detaches it; the pane and the first window carry on.
+    drop(second);
+    first.type_text("echo still-running\n");
+    first.wait_line("still-running");
+    assert_eq!(first.core().focused_pane, Some(pane));
+}
+
+#[test]
+fn the_attention_key_jumps_to_a_waiting_agent_in_another_tab() {
+    let mut h = Harness::start("the_attention_key_jumps_to_a_waiting_agent_in_another_tab");
+    let agent = h.core().focused_pane.expect("attached");
+    let agent_tab = become_agent(&mut h, "blocked:kind=question");
+
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("a second tab with focus", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.tabs.len() == 2 && layout.active_tab != agent_tab).then_some(())
+    });
+    assert_ne!(h.core().focused_pane, Some(agent));
+
+    h.key("ctrl+shift+a");
+    h.wait_until("focus on the waiting agent", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (core.focused_pane == Some(agent) && layout.active_tab == agent_tab).then_some(())
+    });
 }

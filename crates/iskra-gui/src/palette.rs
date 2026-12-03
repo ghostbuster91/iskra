@@ -618,6 +618,17 @@ impl UiModal {
         }
     }
 
+    /// Label of the highlighted row of a single-select picker, as the user reads it.
+    pub fn highlighted_label(&self) -> Option<&str> {
+        match &self.kind {
+            ModalKind::Pick(st) if !st.multi => st
+                .filtered
+                .get(st.selected_pos)
+                .map(|&(idx, _)| st.options[idx].label.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn paste_text(&mut self, text: &str) -> bool {
         // Take the first line for single-line modal prompts.
         let first_line = text.lines().next().unwrap_or("");

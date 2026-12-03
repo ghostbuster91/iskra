@@ -1,6 +1,8 @@
 # Slice 9 — Headless E2E and proof artifacts (plan)
 
-- **Status:** In progress — 9A and 9B done, 9C started (2026-12-03). The Wayland shell passed an automated smoke under headless sway; client-side title bar and notification actions still want a manual pass
+- **Status:** In progress — 9A, 9B and 9C done; 9G started (2026-12-03). The Wayland smoke is
+  `nix run .#e2e-wayland`; the client-side title bar and notification actions passed a manual check
+  on a real desktop the same day
 - **Date:** 2026-12-03
 - **Builds on:** 7G.2 (hidden, pinned sessions; `iskra wait --screen-contains`), `PROTOCOL_VERSION = 27`.
   No wire change expected.
@@ -241,11 +243,11 @@ Nothing here is on the frame path, so the bench gate was not rerun.
 | Pointer: wheel scrollback, click to focus a pane | pass |
 | Config file change picked up live; decoration-mode request | pass |
 | Closing the window exits 0 and leaves the session running | pass |
-| Client-side title bar: move, resize, menu, double-click, buttons | **not covered** (sway decorates server-side) |
-| Notification actions and `Raise` | **not covered** (no D-Bus in the smoke session) |
+| Client-side title bar: move, resize, menu, double-click, buttons | manual pass on a real desktop (sway decorates server-side) |
+| Notification actions and `Raise` | manual pass on a real desktop (no D-Bus in the smoke session) |
 | Cursor shape | **not observable** |
 
-## 9C — Headless harness and first scenarios (started)
+## 9C — Headless harness and first scenarios (done)
 
 **In place:** `AppCore::start(AppInit)` plus `on_focus`, `on_modifiers`, `on_configure` /
 `after_configure`, `tick(now)` and `read_server`, used by the Wayland shell and by the harness;
@@ -254,11 +256,14 @@ Nothing here is on the frame path, so the bench gate was not rerun.
 - keyboard: `key("ctrl+shift+h")`, `type_text(..)`;
 - pointer, in cells of the focused pane: `click(row, col, times, mods)`, `drag(row, from, to)`,
   `scroll(row, col, steps)`, with `locate_line(..)` to find where text landed;
-- window and desktop: `set_focus(bool)`, `notification_action(id, key)`;
-- waiting and reading: `wait_until`, `wait_screen`, `wait_line`, `screen`, `effects`;
-- a transcript written on drop to `target/e2e/<scenario>/transcript.txt`.
+- window and desktop: `set_focus(bool)`, `notification_action(id, key)`, `edit_config(toml)`
+  (writes the file and reloads, as the shell's inotify watcher does);
+- a second window: `attach_another(name)` attaches another GUI to the same server and session;
+- waiting and reading: `wait_until`, `wait_screen`, `wait_line`, `wait_pane` (any pane, focused or
+  not), `screen`, `effects`;
+- a transcript written on drop to `target/e2e/<scenario>/transcript.txt`, including each new toast.
 
-Eight scenarios in `app/scenarios.rs`, about 0.1 s together, also run by `nix flake check`:
+Thirteen scenarios in `app/scenarios.rs`, about 0.3 s together, also run by `nix flake check`:
 
 | Scenario | Proves |
 | :--- | :--- |
@@ -270,6 +275,11 @@ Eight scenarios in `app/scenarios.rs`, about 0.1 s together, also run by `nix fl
 | Copy mode yanks a line from the keyboard | copy-mode keys → yank → exit |
 | An agent asking for permission notifies, and Approve replies | OSC 7501 → event stream → `Notify` → `ReplyToWaiting` |
 | The wheel scrolls back and forward | axis input → `Scroll` → viewport frames |
+| The palette sends the last command output to the agent next to it | palette → OSC 133 block → overview → bracketed `SendText` |
+| The theme picker previews locally and commits to the server | preview without `SetTheme`, Esc restores, Enter → server frames |
+| A config file change applies theme and font size live | reload → `SetTheme` + resize → PTY size |
+| A second GUI shares the session and detaches without closing it | attach resync, shared pane, detach |
+| The attention key jumps to a waiting agent in another tab | OSC 7501 → `QueryAttention` → focus + tab switch |
 
 The harness plays the platform's part for effects that expect an answer: it keeps a clipboard for
 `SetClipboard` / `RequestPaste` and replies `NotifierEvent::Shown` to tagged notifications.
@@ -278,11 +288,10 @@ The harness plays the platform's part for effects that expect an answer: it keep
 skip there). The package's `preCheck` now sets `FONTCONFIG_FILE` to a config with only DejaVu, so
 scenarios and text tests run in the sandbox with fixed cell metrics. That settles open question 2.
 
-**Still to do:** the scenarios from the table below that are not in the one above (send to agent,
-palette and theme preview, live config reload, a second GUI on the same session, attention jump),
-checked-in transcripts for the flows where the sequence is the contract, and time
-injection where a scenario needs toasts or the agent clock to advance. `tick` takes `now`, but the
-agent clock and several timestamps inside `AppCore` still read the wall clock.
+**Left for later:** checked-in transcripts for flows where the sequence is the contract (none needs
+it yet), and time injection for when a scenario needs toasts or the agent clock to advance. `tick`
+takes `now`, but the agent clock and several timestamps inside `AppCore` still read the wall clock.
+The zoom and swap-picker leader keys from the sketch below are not covered.
 
 The original sketch follows.
 
@@ -382,9 +391,20 @@ filters; `set-status` / `status` / `wait`; `fork` (split, tab, `--wt`), `review`
 fake agent; `wt add` / `wt finish` in a temp repo; `editor reveal` against headless Neovim;
 `capture --last-turn` / `send --from-last-turn`.
 
-## 9G — Smoke under a real compositor (optional)
+## 9G — Smoke under a real compositor (started)
 
-`nix run .#e2e-wayland`: headless sway (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`,
+**In place:** `nix run .#e2e-wayland` runs `crates/iskra-wlinput/e2e-wayland.sh` against the packaged
+binaries: 16 checks, about 20 s, artifacts (transcript, PNGs, sway/server/GUI logs) in
+`target/e2e-wayland/`. From the dev shell, with `sway`, `grim` and `wl-clipboard` on `PATH`:
+`ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh`. Pointer checks fill the screen
+with one line, so they hit text whatever the font's cell size. `iskra-wlinput` is the injector
+(below); the package keeps it in `libexec/iskra`, off users' `PATH`. Not in `nix flake check`: it
+needs a Vulkan device and is timing-sensitive.
+
+Still open: a compositor without `xdg-decoration` for the client-side title bar, and a private
+session bus with a stub notification service for notification actions.
+
+The original plan: headless sway (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`,
 `WLR_LIBINPUT_NO_DEVICES=1`, `xwayland disable`), lavapipe for the client (`VK_ICD_FILENAMES`), the
 real `iskra-gui` binary, `grim` for screenshots, `wl-paste` / `wl-copy` for the clipboard, and
 `swaymsg` for the window tree and for closing the window. A handful of scenarios covering only what

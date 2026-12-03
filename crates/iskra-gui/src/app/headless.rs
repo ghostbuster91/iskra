@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
@@ -34,11 +35,13 @@ pub struct Harness {
     effects: Vec<PlatformEffect>,
     /// What a paste would deliver; set by `SetClipboard` effects.
     clipboard: String,
+    last_toast: Option<String>,
     next_notification_id: u32,
     event_loop: EventLoop<'static, State>,
     state: State,
-    // Last, so the GUI disconnects before its server stops.
-    _server: TestServer,
+    /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
+    /// before its server stops.
+    server: Rc<TestServer>,
 }
 
 impl Harness {
@@ -47,6 +50,16 @@ impl Harness {
         let server = TestServer::start();
         // Returns once the socket accepts connections.
         drop(server.connect());
+        Self::attach(name, Rc::new(server))
+    }
+
+    /// A second GUI on this one's server and session, as a second window would be. It has
+    /// its own transcript, `name`, and its own config file.
+    pub fn attach_another(&self, name: &str) -> Self {
+        Self::attach(name, Rc::clone(&self.server))
+    }
+
+    fn attach(name: &str, server: Rc<TestServer>) -> Self {
         let client = ServerClient::connect(server.socket()).expect("connect GUI client");
 
         let event_loop: EventLoop<'static, State> = EventLoop::try_new().expect("event loop");
@@ -70,7 +83,7 @@ impl Harness {
 
         let mut core = AppCore::start(AppInit {
             config: Config::default(),
-            config_path: server.dir().join("gui-config.toml"),
+            config_path: server.dir().join(format!("{name}.toml")),
             explicit_config: false,
             client,
             session_name: "main".to_string(),
@@ -113,13 +126,14 @@ impl Harness {
             transcript: format!("# {name}\n"),
             effects: Vec::new(),
             clipboard: String::new(),
+            last_toast: None,
             next_notification_id: 1,
             event_loop,
             state: State {
                 core,
                 socket: server.socket().to_path_buf(),
             },
-            _server: server,
+            server,
         };
         harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
         harness
@@ -140,6 +154,7 @@ impl Harness {
             .expect("dispatch");
         self.state.core.tick(Instant::now());
         self.run_effects();
+        self.note_toast();
         let _ = self.state.core.client.flush();
         // Without a renderer this only acknowledges the frame, which keeps the server sending.
         self.state.core.draw_if_needed();
@@ -175,6 +190,24 @@ impl Harness {
                 self.effects.push(effect);
             }
         }
+    }
+
+    /// Toasts are how the GUI reports most outcomes, so the transcript records each new one.
+    fn note_toast(&mut self) {
+        let toast = self
+            .state
+            .core
+            .toast
+            .as_ref()
+            .map(|t| format!("{}: {}", t.title, t.body));
+        if toast.is_some() && toast != self.last_toast {
+            let _ = writeln!(
+                self.transcript,
+                "  toast {}",
+                toast.as_deref().unwrap_or("")
+            );
+        }
+        self.last_toast = toast;
     }
 
     fn last_cursor(&self) -> Option<&PlatformEffect> {
@@ -217,6 +250,20 @@ impl Harness {
     /// Wait until the focused pane's screen satisfies `pred`.
     pub fn wait_screen(&mut self, what: &str, mut pred: impl FnMut(&str) -> bool) {
         self.wait_until(what, |core, _| pred(&screen_of(core)).then_some(()));
+    }
+
+    /// Wait until `pane`'s screen, read like [`Self::screen`], satisfies `pred`. The pane need
+    /// not have focus.
+    pub fn wait_pane(&mut self, pane: PaneId, what: &str, mut pred: impl FnMut(&str) -> bool) {
+        self.wait_until(what, |core, _| pred(&pane_text(core, pane)).then_some(()));
+    }
+
+    /// Rewrite the GUI's config file and reload it, as the Wayland shell's file watcher does.
+    pub fn edit_config(&mut self, toml: &str) {
+        let _ = writeln!(self.transcript, "config file <<\n{toml}");
+        std::fs::write(&self.state.core.config_path, toml).expect("write GUI config");
+        self.state.core.reload_config(true);
+        self.pump();
     }
 
     /// Wait until some row of the focused pane, trimmed, equals `line`.
@@ -382,7 +429,13 @@ impl Drop for Harness {
 }
 
 fn screen_of(core: &AppCore) -> String {
-    let Some(frame) = core.focused_pane.and_then(|p| core.frames.get(&p)) else {
+    core.focused_pane
+        .map(|pane| pane_text(core, pane))
+        .unwrap_or_default()
+}
+
+fn pane_text(core: &AppCore, pane: PaneId) -> String {
+    let Some(frame) = core.frames.get(&pane) else {
         return String::new();
     };
     let mut out = String::new();
