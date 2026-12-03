@@ -4,6 +4,7 @@
 
 pub mod agent_cli;
 pub mod agent_send;
+pub mod app;
 pub mod block_elements;
 pub mod box_drawing;
 pub mod client;
@@ -21,7 +22,6 @@ pub mod selection;
 pub mod sidebar;
 pub mod text;
 pub mod titlebar;
-pub mod watch;
 
 use iskra_proto::PROTOCOL_VERSION;
 

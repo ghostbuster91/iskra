@@ -1,6 +1,6 @@
 # Slice 9 — Headless E2E and proof artifacts (plan)
 
-- **Status:** In progress — 9A and 9B step 1 done (2026-12-03)
+- **Status:** In progress — 9A and 9B done (2026-12-03); 9B still wants a manual pass on a live compositor
 - **Date:** 2026-12-03
 - **Builds on:** 7G.2 (hidden, pinned sessions; `iskra wait --screen-contains`), `PROTOCOL_VERSION = 27`.
   No wire change expected.
@@ -112,7 +112,7 @@ pub fn frame_text(update: &WireFrameUpdate) -> String;
 - Not done here: overriding the environment of spawned panes (`PATH` for the fake agent CLI). That
   touches PTY spawn and belongs with its first user, 9E.
 
-## 9B — Extract `AppCore`
+## 9B — Extract `AppCore` (done)
 
 Target shape:
 
@@ -193,28 +193,43 @@ impl AppCore {
 `tick` takes `now` so time-dependent chrome (toast expiry, yank highlight, "time in state" labels) is
 testable without waiting.
 
-Do it in five commits, each of which builds and passes clippy on its own:
+As built, in four commits. The order changed from the first draft: effects and pointer input came
+before the struct split, so that the split itself could be purely mechanical and checked by the
+compiler.
 
-1. **Done.** Introduce `InputMods` and `KeyInput` (`input.rs`); port `keys.rs`, `copymode.rs`,
-   `sidebar.rs`, `palette.rs` and their tests to them. The SCTK handlers in `main.rs` convert at the
-   edge through `wayland/keys.rs`, a binary-only module that now also holds the evdev table.
-   `ISKRA_DEBUG_KEYS` prints two lines per key: the raw Wayland event at the edge, then the
-   platform-neutral key and what was done with it.
-2. Split the `App` struct in place into `Shell` (Wayland objects) and `AppCore` (the rest), still in
-   `main.rs`. Compile-only change.
-3. Replace the ~30 direct Wayland touches in `AppCore` methods with effects; add the executor to `Shell`.
-4. Introduce `PointerInput` and move the `pointer_frame` body (~450 lines) into `AppCore::on_pointer`.
-5. Move `AppCore` into `iskra_gui::app`, and the zbus thread from `notify.rs` and `watch.rs` out of
-   the library into the binary's `wayland/` module. The plain data types (`Notification`, `NotifierEvent`,
-   `Urgency`) stay in the library, since `AppCore` and `PlatformEffect` use them. `main.rs` should end
-   near 1,000 lines.
+1. **Input types.** `input.rs` (`KeyInput`, `InputMods`); `keys.rs`, `copymode.rs`, `sidebar.rs`,
+   `palette.rs` and their tests ported. The SCTK handlers convert at the edge through
+   `wayland/keys.rs`, a binary-only module that also holds the evdev table. `ISKRA_DEBUG_KEYS` prints
+   two lines per key: the raw Wayland event, then the platform-neutral key and what was done with it.
+2. **Effects and pointer input.** `platform.rs` (`PlatformEffect`, `WindowOp`, `PasteTarget`,
+   `WindowInfo`) and `PointerInput`. Every Wayland touch in the GUI logic became a queued effect; the
+   `pointer_frame` body became `on_pointer`. The shell runs effects once per loop iteration and after
+   each pointer event.
+3. **Struct split.** `App` (Wayland objects, SCTK handlers, effect execution) owns an `AppCore`.
+4. **Move.** `AppCore` and its helper types live in `iskra_gui::app`; the zbus notifier thread and the
+   inotify watcher moved to the binary's `wayland/` module. `main.rs` went from 5,221 to about 1,400
+   lines.
 
-Done when `rg 'smithay_client_toolkit|zbus|inotify' crates/iskra-gui/src` matches only the binary's
-files (and `renderer.rs`'s Wayland raw-handle constructor, which 9D generalises).
+The done criterion holds: `rg 'smithay_client_toolkit|zbus|inotify' crates/iskra-gui/src` matches only
+`main.rs` and `wayland/`. The one piece of window-system knowledge left in the library is
+`GpuRenderer::new`'s Wayland raw handles, which 9D generalises.
 
-Verification for this sub-slice is the bench gate plus a manual pass over clipboard, title bar
-move/resize, notifications with actions and paste — the four places where the shell/core seam is new.
-9C then pins them down.
+Where the result differs from the sketch above:
+
+- The cursor is requested on every pointer move (`SetCursor`) and the shell skips repeats, because
+  only the shell knows when the compositor has forgotten the cursor (enter, leave, cursor-surface
+  scale change). A harness should collapse consecutive identical `SetCursor`s in its log.
+- A failed `Notify` comes back as `NotifierEvent::Failed`, replacing the old `bool` return.
+- `AppCore` has no constructor or narrow entry points yet. `main()` builds it as a struct literal,
+  its fields and methods are all `pub`, and the SCTK handlers still set a few fields directly
+  (`focused`, `scale_factor`, `logical_width`, `renderer`, `configured`). Toast expiry, yank flash
+  and the agent clock still read `Instant::now()` in the loop. `AppCore::new`, `on_focus`,
+  `on_configure` and `tick(now)` are 9C's first job, since the harness is their second caller.
+
+Verification so far: clippy, the existing tests and `nix flake check`. Nothing here is on the frame
+path, so the bench gate was not rerun. **Still owed: a manual pass on a live compositor** over
+clipboard copy and paste (pane and palette), title bar move/resize/menu/double-click, notification
+actions, and the cursor shape over links and resize borders.
 
 ## 9C — Headless harness and first scenarios
 
@@ -234,6 +249,8 @@ h.expect_effect(|e| matches!(e, PlatformEffect::OpenUrl(u) if u == "https://exam
   `WaylandSource`. `pump()` dispatches until idle; `wait_until` pumps to a deadline.
 - `key("ctrl+b")`, `type_text("ls\n")`: a chord parses straight to `KeyInput` + `InputMods`. xkb and
   the evdev mapping stay out of this tier (see 9G).
+- First, give `AppCore` a constructor and the entry points 9B left out (`on_focus`, `on_configure`,
+  `tick(now)`), and use them from the Wayland shell too.
 - `click(pane, col, row)`, `drag(...)`, `scroll(...)`: pane-cell coordinates converted with the same
   metrics the core uses.
 - `ServerClient::connect(path)` (no auto-spawn) is added for the harness.

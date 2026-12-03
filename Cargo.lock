@@ -872,6 +872,7 @@ name = "iskra-gui"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "calloop",
  "cosmic-text",
  "cursor-icon",
  "iskra-config",
