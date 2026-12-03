@@ -249,11 +249,27 @@ Nothing here is on the frame path, so the bench gate was not rerun.
 
 **In place:** `AppCore::start(AppInit)` plus `on_focus`, `on_modifiers`, `on_configure` /
 `after_configure`, `tick(now)` and `read_server`, used by the Wayland shell and by the harness;
-`ServerClient::connect`; the harness in `crates/iskra-gui/src/app/headless.rs` (`start`, `key`,
-`type_text`, `wait_until`, `wait_line`, `screen`, `effects`, a transcript written on drop to
-`target/e2e/<scenario>/transcript.txt`); and three scenarios in `app/scenarios.rs`: hinting an OSC 8
-link opens its target, a hint yank reaches the clipboard and pastes back into the pane, and the leader
-key splits a pane and moves focus. They take about 60 ms together and run in `nix flake check`.
+`ServerClient::connect`; and the harness in `crates/iskra-gui/src/app/headless.rs`:
+
+- keyboard: `key("ctrl+shift+h")`, `type_text(..)`;
+- pointer, in cells of the focused pane: `click(row, col, times, mods)`, `drag(row, from, to)`,
+  `scroll(row, col, steps)`, with `locate_line(..)` to find where text landed;
+- window and desktop: `set_focus(bool)`, `notification_action(id, key)`;
+- waiting and reading: `wait_until`, `wait_screen`, `wait_line`, `screen`, `effects`;
+- a transcript written on drop to `target/e2e/<scenario>/transcript.txt`.
+
+Eight scenarios in `app/scenarios.rs`, about 0.1 s together, also run by `nix flake check`:
+
+| Scenario | Proves |
+| :--- | :--- |
+| Hinting an OSC 8 link opens its target | PTY → frame → hints → `QueryHyperlink` → `OpenUrl` |
+| A hint yank reaches the clipboard and pastes back | `SetClipboard`, `RequestPaste` → `Paste` → PTY |
+| The leader key splits the pane and moves focus back | leader dispatch → layout updates → focus |
+| Double click and drag copy what they select | pointer selection → `ExtractRange` → `SetClipboard` |
+| Ctrl+click opens a plain URL, a bare click does not | pointer + modifiers → `OpenUrl` |
+| Copy mode yanks a line from the keyboard | copy-mode keys → yank → exit |
+| An agent asking for permission notifies, and Approve replies | OSC 7501 → event stream → `Notify` → `ReplyToWaiting` |
+| The wheel scrolls back and forward | axis input → `Scroll` → viewport frames |
 
 The harness plays the platform's part for effects that expect an answer: it keeps a clipboard for
 `SetClipboard` / `RequestPaste` and replies `NotifierEvent::Shown` to tagged notifications.
@@ -262,8 +278,9 @@ The harness plays the platform's part for effects that expect an answer: it keep
 skip there). The package's `preCheck` now sets `FONTCONFIG_FILE` to a config with only DejaVu, so
 scenarios and text tests run in the sandbox with fixed cell metrics. That settles open question 2.
 
-**Still to do:** pointer input in the harness (`click`, `drag`, `scroll`), the remaining scenarios in
-the table below, checked-in transcripts for the flows where the sequence is the contract, and time
+**Still to do:** the scenarios from the table below that are not in the one above (send to agent,
+palette and theme preview, live config reload, a second GUI on the same session, attention jump),
+checked-in transcripts for the flows where the sequence is the contract, and time
 injection where a scenario needs toasts or the agent clock to advance. `tick` takes `now`, but the
 agent clock and several timestamps inside `AppCore` still read the wall clock.
 

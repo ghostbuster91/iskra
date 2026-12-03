@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use iskra_config::Config;
-use iskra_proto::WireKeyAction;
+use iskra_proto::{PaneId, WireKeyAction};
 use iskra_server::testing::{TestServer, WAIT_TIMEOUT};
 use iskra_vt::Key;
 
 use super::{AppCore, AppInit};
 use crate::client::ServerClient;
-use crate::input::{InputMods, KeyInput};
+use crate::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::notify::NotifierEvent;
 use crate::platform::{PlatformEffect, WindowInfo};
 
@@ -214,15 +214,15 @@ impl Harness {
         screen_of(&self.state.core)
     }
 
+    /// Wait until the focused pane's screen satisfies `pred`.
+    pub fn wait_screen(&mut self, what: &str, mut pred: impl FnMut(&str) -> bool) {
+        self.wait_until(what, |core, _| pred(&screen_of(core)).then_some(()));
+    }
+
     /// Wait until some row of the focused pane, trimmed, equals `line`.
     pub fn wait_line(&mut self, line: &str) {
         let what = format!("a screen line {line:?}");
-        self.wait_until(&what, |core, _| {
-            screen_of(core)
-                .lines()
-                .any(|row| row.trim() == line)
-                .then_some(())
-        });
+        self.wait_screen(&what, |screen| screen.lines().any(|row| row.trim() == line));
     }
 
     /// Press and release one chord, e.g. `"ctrl+shift+h"`, `"tab"`, `"a"`, `"?"`.
@@ -249,6 +249,111 @@ impl Harness {
             };
             self.press(mods, key, Some(ch));
         }
+        self.pump();
+    }
+
+    /// The window gains or loses keyboard focus.
+    pub fn set_focus(&mut self, focused: bool) {
+        let _ = writeln!(self.transcript, "focus {focused}");
+        self.state.core.on_focus(focused);
+        self.pump();
+    }
+
+    /// The user picked `action` on notification `id` ("default" is a click on its body).
+    pub fn notification_action(&mut self, id: u32, action: &str) {
+        let _ = writeln!(self.transcript, "notification {id} action {action}");
+        self.state
+            .core
+            .handle_notifier_event(NotifierEvent::Action {
+                id,
+                key: action.to_string(),
+            });
+        self.pump();
+    }
+
+    /// Row and first column, in the focused pane, of the last row that reads `line` once
+    /// trimmed. Fails the test if there is none; wait for the line first.
+    pub fn locate_line(&self, line: &str) -> (u16, u16) {
+        let (row, text) = self
+            .screen()
+            .lines()
+            .enumerate()
+            .filter(|(_, text)| text.trim() == line)
+            .last()
+            .map(|(row, text)| (row, text.to_string()))
+            .unwrap_or_else(|| panic!("no screen line {line:?}\n{}", self.screen()));
+        let col = text.chars().take_while(|c| *c == ' ').count();
+        (row as u16, col as u16)
+    }
+
+    /// Centre of a cell of the focused pane, in the logical pixels pointer events use.
+    fn cell_center(&self, row: u16, col: u16) -> (f64, f64) {
+        let core = &self.state.core;
+        let pane: PaneId = core.focused_pane.expect("a focused pane");
+        let (x0, y0, _, _) = core.pane_origin_and_size(pane).expect("pane geometry");
+        let m = core.text.metrics();
+        let scale = f64::from(core.scale_factor.max(1));
+        let x = f64::from(x0) + (f64::from(col) + 0.5) * f64::from(m.width);
+        // Scene space starts under the title bar; surface space includes it.
+        let y = f64::from(y0)
+            + f64::from(core.decorations().titlebar_h)
+            + (f64::from(row) + 0.5) * f64::from(m.height);
+        (x / scale, y / scale)
+    }
+
+    fn pointer(&mut self, row: u16, col: u16, kind: PointerKind) {
+        let (x, y) = self.cell_center(row, col);
+        self.state.core.on_pointer(&PointerInput { x, y, kind });
+        self.run_effects();
+    }
+
+    /// Left-click a cell of the focused pane `times` in a row, holding `mods`.
+    pub fn click(&mut self, row: u16, col: u16, times: u8, mods: InputMods) {
+        let _ = writeln!(
+            self.transcript,
+            "click x{times} row {row} col {col} {mods:?}"
+        );
+        self.state.core.on_modifiers(mods);
+        self.pointer(row, col, PointerKind::Motion);
+        for _ in 0..times {
+            self.pointer(row, col, PointerKind::Press(PointerButton::Left));
+            self.pointer(row, col, PointerKind::Release(PointerButton::Left));
+        }
+        self.state.core.on_modifiers(InputMods::default());
+        self.pump();
+    }
+
+    /// Press the left button on one cell of the focused pane, move to another on the same
+    /// row, and release.
+    pub fn drag(&mut self, row: u16, from_col: u16, to_col: u16) {
+        let _ = writeln!(self.transcript, "drag row {row} col {from_col} -> {to_col}");
+        self.pointer(row, from_col, PointerKind::Motion);
+        self.pointer(row, from_col, PointerKind::Press(PointerButton::Left));
+        let step: i32 = if to_col >= from_col { 1 } else { -1 };
+        let mut col = i32::from(from_col);
+        while col != i32::from(to_col) {
+            col += step;
+            self.pointer(row, col as u16, PointerKind::Motion);
+        }
+        self.pointer(row, to_col, PointerKind::Release(PointerButton::Left));
+        self.pump();
+    }
+
+    /// Turn the wheel over a cell of the focused pane; negative `steps` scroll back.
+    pub fn scroll(&mut self, row: u16, col: u16, steps: i32) {
+        let _ = writeln!(self.transcript, "scroll {steps} at row {row} col {col}");
+        let vertical = AxisInput {
+            absolute: f64::from(steps) * 15.0,
+            discrete: steps,
+        };
+        self.pointer(
+            row,
+            col,
+            PointerKind::Axis {
+                horizontal: AxisInput::default(),
+                vertical,
+            },
+        );
         self.pump();
     }
 
