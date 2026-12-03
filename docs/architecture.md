@@ -61,6 +61,7 @@ This document is the map: the design goals, how the processes and crates fit tog
 | **`iskra-nvim`** | Zero-dependency Neovim socket discovery (`/proc` + `$XDG_RUNTIME_DIR/nvim.<pid>.<n>`), `SO_PEERCRED` verification, and non-blocking msgpack-rpc `nvim_exec_lua` notifications shared by `iskra-server` (`OpenInEditor`) and `iskra-cli` (`editor reveal`). |
 | **`iskra-cli`** | The `iskra` binary: multiplexer verbs, `status` / `wait` / `send` / `capture`, `events --json`, `input` / `pick`, `set-status`, config and theme management, agent `fork` / `review` / `handoff`, and `iskra wt` worktree automation. Git logic lives only here, never in the daemon. |
 | **`iskra-bench`** | Headless benchmarks over the real server, VT, IPC and shaping code, with a JSON regression gate (`nix run .#bench -- --check BASELINE`). |
+| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland` ([plan](plans/slice-9-headless-e2e.md), 9G). Installed to `libexec/iskra`, not `bin`. |
 
 ## Layout model
 

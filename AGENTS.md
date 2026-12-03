@@ -31,6 +31,7 @@ Tests are inline `#[cfg(test)]` modules inside source files; there are no separa
 - Don't test private helpers, restate the implementation, or mock internal modules. A test that breaks on a refactor that changed no behaviour gets rewritten at a boundary or deleted.
 - Scenarios wait on conditions, never sleep. Fake only what lives outside the repo (agent CLIs, the desktop); use the real PTY, server, git and Neovim.
 - Finish a feature by running its scenario (`cargo test -p iskra-gui scenarios::<name>`) and pointing at the artifact, `target/e2e/<scenario>/transcript.txt`.
+- Changes to the Wayland shell (`main.rs`, `src/wayland/`: keyboard, clipboard, pointer, window, config watcher) get `nix run .#e2e-wayland`: the real `iskra-gui` under headless sway, driven by `iskra-wlinput`, with screenshots and logs in `target/e2e-wayland/`. Don't drive iskra with `wtype`/`wlrctl`; their synthetic keymaps break shortcuts.
 
 Benchmarks / perf regression gate (headless, no GPU):
 

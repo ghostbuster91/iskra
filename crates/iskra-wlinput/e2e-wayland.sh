@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Smoke of the real iskra-gui binary under headless sway (Slice 9G).
+#
+# Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
+# Wayland clipboard both ways, xdg-open, pointer input, live config reload and detach on close.
+#
+#   nix run .#e2e-wayland                          # packaged binaries and tools
+#   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
+#
+# Needs iskra-gui, iskra-server and iskra in $ISKRA_BIN_DIR, iskra-wlinput there or at $ISKRA_WLINPUT, and a Vulkan driver; set
+# VK_ICD_FILENAMES to lavapipe's ICD when there is no GPU. Screenshots and logs go to
+# $ISKRA_E2E_OUT (default target/e2e-wayland). Exits non-zero if any check fails.
+#
+# The session is isolated: private XDG_RUNTIME_DIR, socket and config, SHELL=/bin/sh, no session
+# bus, and a stub xdg-open first on PATH, so nothing reaches the developer's desktop.
+set -euo pipefail
+
+BIN="$(cd "${ISKRA_BIN_DIR:-target/debug}" && pwd)"
+OUT="${ISKRA_E2E_OUT:-target/e2e-wayland}"
+WLINPUT="${ISKRA_WLINPUT:-$BIN/iskra-wlinput}"
+for b in "$BIN/iskra-gui" "$BIN/iskra-server" "$BIN/iskra" "$WLINPUT"; do
+  [ -x "$b" ] || { echo "missing $b (cargo build --workspace?)" >&2; exit 2; }
+done
+for t in sway swaymsg grim wl-copy wl-paste; do
+  command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
+done
+rm -rf "$OUT"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+
+# Unix socket paths are capped at 108 bytes, so the runtime dir stays short.
+RUN="$(mktemp -d /tmp/iskra-e2e-XXXXXX)"
+SWAYSOCK=
+SWAY_PID= SERVER_PID= GUI_PID=
+cleanup() {
+  [ -n "$GUI_PID" ] && kill "$GUI_PID" 2>/dev/null || true
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  # nixpkgs' sway is a wrapper that forks the compositor, so ask the compositor itself to exit.
+  [ -n "${SWAYSOCK:-}" ] && swaymsg exit >/dev/null 2>&1 || true
+  [ -n "$SWAY_PID" ] && kill "$SWAY_PID" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$RUN"
+}
+trap cleanup EXIT
+
+export XDG_RUNTIME_DIR="$RUN"
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY ISKRA_SESSION ISKRA_PANE ISKRA_TAB
+export SHELL=/bin/sh PS1='$ '
+export ISKRA_SOCKET="$RUN/iskra.sock"
+export ISKRA_CONFIG="$RUN/config.toml"
+mkdir -p "$RUN/bin"
+printf '#!/bin/sh\necho "$@" >> "%s/xdg-open.log"\n' "$RUN" > "$RUN/bin/xdg-open"
+chmod +x "$RUN/bin/xdg-open"
+export PATH="$RUN/bin:$PATH"
+
+W=1200 H=800
+cat > "$RUN/sway.conf" <<EOF
+xwayland disable
+output HEADLESS-1 resolution ${W}x${H} scale 1
+default_border none
+focus_follows_mouse no
+EOF
+write_config() { # write_config <theme>
+  printf '[font]\nsize = 12.0\n\n[theme]\nname = "%s"\n\n[window]\ntitlebar = false\n' "$1" > "$ISKRA_CONFIG"
+}
+write_config nord
+
+
+PASS=0 FAIL=0
+log() { echo "$*" | tee -a "$OUT/transcript.txt"; }
+ok() { PASS=$((PASS + 1)); log "  ok   $1"; }
+bad() { FAIL=$((FAIL + 1)); log "  FAIL $1"; }
+check() { # check <name> <command...>
+  local name=$1; shift
+  if "$@"; then ok "$name"; else bad "$name"; fi
+}
+# Poll a condition for up to 5 s; the smoke waits on state, never on a fixed delay alone.
+until_true() {
+  local i
+  for i in $(seq 1 50); do "$@" && return 0; sleep 0.1; done
+  return 1
+}
+K() { "$WLINPUT" --extent "${W}x${H}" "$@"; }
+screen() { "$BIN/iskra" capture "${PANE:-1}" 2>&1; }
+on_screen() { screen | grep -qF -- "$1"; }
+clipboard_is() { [ "$(wl-paste -n 2>/dev/null)" = "$1" ]; }
+xdg_opened() { grep -qxF -- "$1" "$RUN/xdg-open.log" 2>/dev/null; }
+shot() { grim "$OUT/$1.png"; }
+differs() { ! cmp -s "$OUT/$1.png" "$OUT/$2.png"; }
+title_is() { swaymsg -t get_tree | grep -qF "\"name\": \"$1"; }
+fresh() { # clear the prompt line and the screen
+  K key:ctrl+c key:ctrl+l
+  until_true on_screen '$'
+}
+# Fill the screen with one line so pointer targets don't depend on font metrics.
+fill_screen() {
+  K key:ctrl+l "type:clear; for i in \$(seq 1 60); do echo $1; done" key:enter
+  until_true on_screen "$1"
+  sleep 0.3
+}
+
+# ---------------------------------------------------------------------------------------------
+# From here on a failed step is recorded by the check that depends on it, not fatal.
+set +e
+
+
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+  sway -c "$RUN/sway.conf" > "$OUT/sway.log" 2>&1 &
+SWAY_PID=$!
+until_true test -S "$RUN/wayland-1" || { echo "sway did not start" >&2; tail -20 "$OUT/sway.log" >&2; exit 1; }
+export WAYLAND_DISPLAY=wayland-1
+export SWAYSOCK; SWAYSOCK="$(ls "$RUN"/sway-ipc.*.sock)"
+
+# Started here rather than by the GUI, so cleanup knows its pid.
+"$BIN/iskra-server" --socket "$ISKRA_SOCKET" --config "$ISKRA_CONFIG" > "$OUT/server.log" 2>&1 &
+SERVER_PID=$!
+until_true test -S "$ISKRA_SOCKET" || { echo "iskra-server did not start" >&2; exit 1; }
+
+"$BIN/iskra-gui" --session e2e --socket "$ISKRA_SOCKET" --config "$ISKRA_CONFIG" > "$OUT/gui.log" 2>&1 &
+GUI_PID=$!
+# The server has the pane before the window maps, so wait for both: keys sent to an unmapped or
+# unfocused window are lost.
+window_focused() { swaymsg '[app_id="iskra"] focus' >/dev/null 2>&1; }
+until_true window_focused || { echo "no iskra window" >&2; tail -20 "$OUT/gui.log" >&2; exit 1; }
+until_true on_screen '$' || { echo "no prompt in the GUI's pane" >&2; tail -20 "$OUT/gui.log" >&2; exit 1; }
+: > "$OUT/transcript.txt"
+log "iskra-gui under headless sway ${W}x${H}"
+shot 00-start
+
+log "keyboard"
+K 'type:echo Hello-Smoke_42 | tr a-z A-Z' key:enter
+check "typed text reaches the shell with real key codes" until_true on_screen HELLO-SMOKE_42
+
+log "title"
+K "type:printf '\\033]2;e2e-title\\007'" key:enter
+check "OSC 2 becomes the compositor's window title" until_true title_is e2e-title
+
+log "clipboard"
+url=https://example.org/e2e/copy
+K key:ctrl+l "type:echo $url" key:enter
+until_true on_screen "$url"
+K key:ctrl+shift+h sleep:300
+shot 01-hints
+K type:a
+check "hint yank sets the Wayland clipboard" until_true clipboard_is "$url"
+K 'type:echo own=' key:ctrl+shift+v
+check "paste of our own selection" until_true on_screen "echo own=$url"
+K key:ctrl+u
+printf 'from-another-client' | wl-copy
+until_true clipboard_is from-another-client
+K 'type:echo ext=' key:ctrl+shift+v key:enter
+check "paste of another client's selection" until_true on_screen ext=from-another-client
+
+log "xdg-open"
+url=https://example.org/e2e/open
+K key:ctrl+l "type:echo $url" key:enter
+until_true on_screen "$url"
+K key:ctrl+shift+h sleep:300 key:tab key:tab sleep:200 type:a
+check "hint Open runs xdg-open" until_true xdg_opened "$url"
+
+log "pointer"
+wl-copy --clear
+word=pointerwordpointerword
+fill_screen "$word"
+K ptr:move:60,400 ptr:click ptr:click
+check "double click copies the word" until_true clipboard_is "$word"
+shot 02-double-click
+K key:escape
+wl-copy --clear
+K ptr:move:10,400 ptr:down ptr:move:40,400 ptr:move:90,400 ptr:up
+check "drag copies a prefix of the line" until_true \
+  bash -c 'c=$(wl-paste -n 2>/dev/null) && [ -n "$c" ] && [ "${#c}" -lt '"${#word}"' ] && [[ '"$word"' == "$c"* ]]'
+shot 03-drag
+K key:escape
+
+url=https://example.org/e2e/click
+fill_screen "$url"
+K ptr:move:60,400 ptr:click
+sleep 0.3
+check "a bare click opens nothing" bash -c "! grep -qF '$url' '$RUN/xdg-open.log' 2>/dev/null"
+K ptr:move:80,400 mods:ctrl sleep:150 ptr:move:100,400 sleep:150 ptr:click mods:none
+check "ctrl+click opens the URL" until_true xdg_opened "$url"
+
+K key:ctrl+l 'type:clear; seq 1 300' key:enter
+until_true on_screen 300
+sleep 0.3
+shot 04-before-scroll
+K ptr:move:400,400 ptr:scroll:-5 sleep:300
+shot 05-scrolled
+check "wheel scrolls the viewport back" differs 04-before-scroll 05-scrolled
+K ptr:scroll:20 key:ctrl+l
+
+K key:ctrl+b 'type:%'
+panes() { [ "$("$BIN/iskra" layout e2e | grep -c '^ *pane ')" -eq "$1" ]; }
+check "leader % splits the pane" until_true panes 2
+sleep 0.3
+shot 06-split
+K ptr:move:200,400 ptr:click 'type:echo left-pane-has-focus' key:enter
+check "click focuses the left pane" until_true on_screen left-pane-has-focus
+
+log "config"
+shot 07-before-reload
+write_config gruvbox-light
+sleep 1
+shot 08-reloaded
+check "theme change on disk is picked up live" differs 07-before-reload 08-reloaded
+
+log "close"
+swaymsg kill > /dev/null
+gui_status=0
+wait "$GUI_PID" || gui_status=$?
+GUI_PID=
+check "closing the window exits 0" test "$gui_status" -eq 0
+check "the session survives the window" bash -c "'$BIN/iskra' ls | grep -q e2e"
+
+log "$PASS passed, $FAIL failed; artifacts in $OUT"
+[ "$FAIL" -eq 0 ]

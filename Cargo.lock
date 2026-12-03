@@ -925,6 +925,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "iskra-wlinput"
+version = "0.0.0"
+dependencies = [
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "xkbcommon",
+]
+
+[[package]]
 name = "jni-sys"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

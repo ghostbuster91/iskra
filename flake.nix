@@ -94,6 +94,11 @@
             '';
 
             postFixup = ''
+              # Test tool for the Wayland smoke (`nix run .#e2e-wayland`), not for users' PATH.
+              if [ -x "$out/bin/iskra-wlinput" ]; then
+                mkdir -p "$out/libexec/iskra"
+                mv "$out/bin/iskra-wlinput" "$out/libexec/iskra/"
+              fi
               if [ -x "$out/bin/iskra-gui" ]; then
                 wrapProgram "$out/bin/iskra-gui" \
                   --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath libs.runtimeLibs}"
@@ -198,6 +203,28 @@
             ' "$dat"
           '';
 
+          # Headless sway, lavapipe and a pinned font, so it runs the same with or without a GPU
+          # or a desktop session. Artifacts go to $ISKRA_E2E_OUT (default target/e2e-wayland).
+          e2eWaylandRunner = pkgs.writeShellScript "iskra-e2e-wayland" ''
+            export PATH=${
+              pkgs.lib.makeBinPath [
+                pkgs.sway
+                pkgs.grim
+                pkgs.wl-clipboard
+                pkgs.coreutils
+                pkgs.diffutils
+                pkgs.gnugrep
+              ]
+            }:$PATH
+            export ISKRA_BIN_DIR=${pkg}/bin
+            export ISKRA_WLINPUT=${pkg}/libexec/iskra/iskra-wlinput
+            export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+            if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
+              export VK_ICD_FILENAMES=$(echo ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json)
+            fi
+            exec ${pkgs.bash}/bin/bash ${./crates/iskra-wlinput/e2e-wayland.sh} "$@"
+          '';
+
           notcursesRunner = pkgs.writeShellScript "iskra-notcurses-bench" ''
             set -euo pipefail
             mode="auto"
@@ -227,6 +254,11 @@
             type = "app";
             program = "${pkg}/bin/iskra-gui";
             meta.description = "iskra Wayland + GPU terminal emulator";
+          };
+          e2e-wayland = {
+            type = "app";
+            program = "${e2eWaylandRunner}";
+            meta.description = "Smoke of iskra-gui under headless sway with lavapipe (Slice 9G)";
           };
           bench = {
             type = "app";

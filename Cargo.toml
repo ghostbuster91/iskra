@@ -9,6 +9,7 @@ members = [
     "crates/iskra-gui",
     "crates/iskra-cli",
     "crates/iskra-bench",
+    "crates/iskra-wlinput",
 ]
 
 [workspace.package]
