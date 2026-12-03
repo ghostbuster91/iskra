@@ -244,30 +244,11 @@ struct MouseDrag {
     always_exit_on_release: bool,
 }
 
-struct App {
-    conn: Connection,
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
-    /// Outputs the window surface currently overlaps (from `wl_surface.enter`/`leave`).
-    surface_outputs: Vec<wl_output::WlOutput>,
+/// Everything the GUI knows and does that is not a Wayland object: session state, chrome,
+/// input handling and the server connection. It asks for platform work through `effects`.
+struct AppCore {
     /// Last refresh rate sent via `ClientMsg::DisplayRefresh` (millihertz, 0 = unknown).
     reported_refresh_mhz: u32,
-    shm: Shm,
-    data_device_manager: DataDeviceManagerState,
-    data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
-    copy_source: Option<CopyPasteSource>,
-    clipboard_text: String,
-    qh: QueueHandle<App>,
-    last_serial: u32,
-    window: Window,
-    compositor: CompositorState,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<ThemedPointer>,
-    /// Seat owning `pointer`, for `xdg_toplevel` move/resize/menu requests.
-    pointer_seat: Option<wl_seat::WlSeat>,
-    /// Cursor last set on the pointer (reset on enter, when the compositor forgets it).
-    cursor_icon: Option<CursorIcon>,
     /// Decorations, state and capabilities from the last configure.
     window_info: WindowInfo,
     /// Requests to the platform queued by the GUI logic; see `run_effects`.
@@ -277,14 +258,10 @@ struct App {
     titlebar_hover: Option<TitlebarButton>,
     titlebar_pressed: Option<TitlebarButton>,
     last_titlebar_click: Option<(Instant, f32, f32)>,
-    loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, App>,
-
     config_path: PathBuf,
     config: Config,
     chrome_colors: ChromeColors,
     font_size_offset_pt: f32,
-    config_watcher: Option<ConfigWatcher>,
-
     renderer: Option<GpuRenderer>,
     text: TextEngine,
     client: ServerClient,
@@ -309,7 +286,6 @@ struct App {
     pending_focus_moves: VecDeque<bool>,
     kitty_flags: u8,
     last_title: String,
-
     mouse_drag: Option<MouseDrag>,
     copy_mode: Option<CopyMode>,
     /// Whether each in-flight `ClientMsg::ExtractRange` reply should exit Copy Mode.
@@ -340,14 +316,8 @@ struct App {
     preview_captured: Option<(PaneId, Instant)>,
     /// Last redraw driven only by "time in state" labels ageing.
     agent_clock_tick: Instant,
-    /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
-    notifier: DesktopNotifier,
     /// `Some(actions supported)` once the notification service answered.
     notifier_actions: Option<bool>,
-    /// Socket of the server this GUI talks to, passed to `iskra` CLI children (Slice 8F).
-    socket_path: PathBuf,
-    /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
-    agent_cli_tx: loop_channel::Sender<AgentCliDone>,
     /// Off-thread context-file payload preparation for `deliver_agent_send`.
     agent_send_tx: loop_channel::Sender<AgentSendPrepared>,
     /// Off-thread theme catalog scans and external theme file loads.
@@ -362,7 +332,6 @@ struct App {
     theme_commit_pending: Option<String>,
     /// Avoids spamming `RequestResync` when multiple partial frames arrive for an absent pane.
     resync_requested: bool,
-    activation: Option<ActivationState>,
     /// Last effective `(state, state_since_ms)` per pane seen on the event stream.
     agent_seen: HashMap<PaneId, (WireAgentState, u64)>,
     /// Shown agent notifications by server id, and the one per pane.
@@ -373,7 +342,6 @@ struct App {
     next_notice_tag: u64,
     /// `ActivationToken` signals waiting for their `ActionInvoked`.
     activation_tokens: HashMap<u32, String>,
-
     logical_width: u32,
     logical_height: u32,
     scale_factor: i32,
@@ -399,7 +367,42 @@ struct App {
     incoming: Vec<ServerMsg>,
 }
 
-impl App {
+/// The Wayland window around an [`AppCore`].
+struct App {
+    core: AppCore,
+    conn: Connection,
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    /// Outputs the window surface currently overlaps (from `wl_surface.enter`/`leave`).
+    surface_outputs: Vec<wl_output::WlOutput>,
+    shm: Shm,
+    data_device_manager: DataDeviceManagerState,
+    data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
+    copy_source: Option<CopyPasteSource>,
+    clipboard_text: String,
+    qh: QueueHandle<App>,
+    last_serial: u32,
+    window: Window,
+    compositor: CompositorState,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<ThemedPointer>,
+    /// Seat owning `pointer`, for `xdg_toplevel` move/resize/menu requests.
+    pointer_seat: Option<wl_seat::WlSeat>,
+    /// Cursor last set on the pointer (reset on enter, when the compositor forgets it).
+    cursor_icon: Option<CursorIcon>,
+    loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, App>,
+    config_watcher: Option<ConfigWatcher>,
+    /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
+    notifier: DesktopNotifier,
+    /// Socket of the server this GUI talks to, passed to `iskra` CLI children (Slice 8F).
+    socket_path: PathBuf,
+    /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
+    agent_cli_tx: loop_channel::Sender<AgentCliDone>,
+    activation: Option<ActivationState>,
+}
+
+impl AppCore {
     fn physical_size(&self) -> (u32, u32) {
         let s = self.scale_factor.max(1) as u32;
         (
@@ -3960,28 +3963,28 @@ impl App {
 impl App {
     /// Entry point for Wayland key events: log the raw event, then hand it on platform-neutral.
     fn handle_wl_key(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
-        if self.debug_keys {
+        if self.core.debug_keys {
             eprintln!(
                 "[iskra:keys] +{}ms {action:?}{tag} raw={} key={:?} keysym={:#x}",
-                self.start_time.elapsed().as_millis(),
+                self.core.start_time.elapsed().as_millis(),
                 event.raw_code,
                 evdev_to_ghostty_key(event.raw_code),
                 event.keysym.raw(),
             );
         }
-        self.handle_key_tagged(key_input(event), action, tag);
+        self.core.handle_key_tagged(key_input(event), action, tag);
     }
 
     /// Carry out queued effects, including any that doing so queues in turn.
     fn run_effects(&mut self) {
-        while !self.effects.is_empty() {
-            let mut batch = std::mem::take(&mut self.effects);
+        while !self.core.effects.is_empty() {
+            let mut batch = std::mem::take(&mut self.core.effects);
             for effect in batch.drain(..) {
                 self.run_effect(effect);
             }
-            if self.effects.is_empty() {
+            if self.core.effects.is_empty() {
                 // Keep the allocation for the next round.
-                self.effects = batch;
+                self.core.effects = batch;
             }
         }
     }
@@ -3998,7 +4001,8 @@ impl App {
                 if !self.notifier.show(notification)
                     && let Some(tag) = tag
                 {
-                    self.handle_notifier_event(NotifierEvent::Failed { tag });
+                    self.core
+                        .handle_notifier_event(NotifierEvent::Failed { tag });
                 }
             }
             PlatformEffect::CloseNotification(id) => self.notifier.close(id),
@@ -4117,7 +4121,7 @@ impl App {
             })
             .max()
             .map_or(0, |r| u32::try_from(r).unwrap_or(0));
-        self.set_display_refresh(millihertz);
+        self.core.set_display_refresh(millihertz);
     }
 
     /// Take the Wayland selection with `text`.
@@ -4178,13 +4182,14 @@ impl App {
         // No offer to read: fall back to the text we put on the clipboard ourselves.
         if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
             let text = self.clipboard_text.clone();
-            self.on_paste(target, text);
+            self.core.on_paste(target, text);
         }
     }
 
     fn finish_paste(&mut self, target: PasteTarget, bytes: &[u8]) {
         if !bytes.is_empty() {
-            self.on_paste(target, String::from_utf8_lossy(bytes).into_owned());
+            self.core
+                .on_paste(target, String::from_utf8_lossy(bytes).into_owned());
         }
     }
 }
@@ -4203,22 +4208,22 @@ impl CompositorHandler for App {
             return;
         }
         let new_factor = new_factor.max(1);
-        if self.scale_factor != new_factor {
-            self.scale_factor = new_factor;
+        if self.core.scale_factor != new_factor {
+            self.core.scale_factor = new_factor;
             self.window.wl_surface().set_buffer_scale(new_factor);
-            let eff_pt = self.effective_font_size_pt();
-            self.text.reconfigure(
-                self.config.font.family.as_deref(),
+            let eff_pt = self.core.effective_font_size_pt();
+            self.core.text.reconfigure(
+                self.core.config.font.family.as_deref(),
                 eff_pt,
-                self.config.font.line_height,
+                self.core.config.font.line_height,
                 new_factor as f32,
             );
-            let (pw, ph) = self.physical_size();
-            if let Some(renderer) = self.renderer.as_mut() {
+            let (pw, ph) = self.core.physical_size();
+            if let Some(renderer) = self.core.renderer.as_mut() {
                 renderer.resize(pw, ph);
             }
-            self.send_resize();
-            self.request_redraw();
+            self.core.send_resize();
+            self.core.request_redraw();
         }
     }
 
@@ -4295,7 +4300,7 @@ impl OutputHandler for App {
 
 impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.close_window();
+        self.core.close_window();
     }
 
     fn configure(
@@ -4310,33 +4315,33 @@ impl WindowHandler for App {
             .new_size
             .0
             .map(|w| w.get())
-            .unwrap_or(self.logical_width);
+            .unwrap_or(self.core.logical_width);
         let new_h = configure
             .new_size
             .1
             .map(|h| h.get())
-            .unwrap_or(self.logical_height);
-        self.logical_width = new_w.max(64);
-        self.logical_height = new_h.max(64);
-        self.configured = true;
-        self.window_info = window_info(&configure);
+            .unwrap_or(self.core.logical_height);
+        self.core.logical_width = new_w.max(64);
+        self.core.logical_height = new_h.max(64);
+        self.core.configured = true;
+        self.core.window_info = window_info(&configure);
 
-        let (pw, ph) = self.physical_size();
-        if self.renderer.is_none() {
+        let (pw, ph) = self.core.physical_size();
+        if self.core.renderer.is_none() {
             let display_ptr = conn.backend().display_ptr().cast();
             let surface_ptr = self.window.wl_surface().id().as_ptr().cast();
             let gpu = unsafe { GpuRenderer::new(display_ptr, surface_ptr, pw, ph) };
-            if self.debug_render {
+            if self.core.debug_render {
                 eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
             }
-            self.renderer = Some(gpu);
-        } else if let Some(renderer) = self.renderer.as_mut() {
+            self.core.renderer = Some(gpu);
+        } else if let Some(renderer) = self.core.renderer.as_mut() {
             renderer.resize(pw, ph);
         }
 
-        self.send_resize();
-        self.request_redraw();
-        self.draw_if_needed();
+        self.core.send_resize();
+        self.core.request_redraw();
+        self.core.draw_if_needed();
     }
 }
 
@@ -4373,10 +4378,10 @@ impl SeatHandler for App {
                 }),
             )
         {
-            if self.debug_keys {
+            if self.core.debug_keys {
                 eprintln!(
                     "[iskra:keys] +{}ms wl_keyboard bound version={}",
-                    self.start_time.elapsed().as_millis(),
+                    self.core.start_time.elapsed().as_millis(),
                     kbd.version()
                 );
             }
@@ -4434,9 +4439,12 @@ impl KeyboardHandler for App {
         _: &[Keysym],
     ) {
         self.last_serial = serial;
-        self.focused = true;
-        let _ = self.client.send(&ClientMsg::WindowFocus { focused: true });
-        self.request_redraw();
+        self.core.focused = true;
+        let _ = self
+            .core
+            .client
+            .send(&ClientMsg::WindowFocus { focused: true });
+        self.core.request_redraw();
     }
 
     fn leave(
@@ -4447,10 +4455,13 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
-        self.focused = false;
-        self.keys.cancel_leader();
-        let _ = self.client.send(&ClientMsg::WindowFocus { focused: false });
-        self.request_redraw();
+        self.core.focused = false;
+        self.core.keys.cancel_leader();
+        let _ = self
+            .core
+            .client
+            .send(&ClientMsg::WindowFocus { focused: false });
+        self.core.request_redraw();
     }
 
     fn press_key(
@@ -4486,7 +4497,7 @@ impl KeyboardHandler for App {
         raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
         layout: u32,
     ) {
-        if self.debug_keys {
+        if self.core.debug_keys {
             eprintln!(
                 "[iskra:keys] modifiers=(c:{} a:{} s:{} l:{} caps:{} num:{}) raw=(dep:{:#x} lat:{:#x} lck:{:#x}) layout={layout}",
                 u8::from(modifiers.ctrl),
@@ -4500,10 +4511,10 @@ impl KeyboardHandler for App {
                 raw_modifiers.locked,
             );
         }
-        let ctrl_changed = modifiers.ctrl != self.modifiers.ctrl;
-        self.modifiers = input_mods(modifiers);
+        let ctrl_changed = modifiers.ctrl != self.core.modifiers.ctrl;
+        self.core.modifiers = input_mods(modifiers);
         if ctrl_changed {
-            self.refresh_hovered_link();
+            self.core.refresh_hovered_link();
         }
     }
 
@@ -4525,10 +4536,10 @@ impl KeyboardHandler for App {
         _: &wl_keyboard::WlKeyboard,
         info: RepeatInfo,
     ) {
-        if self.debug_keys {
+        if self.core.debug_keys {
             eprintln!(
                 "[iskra:keys] +{}ms repeat_info={info:?}",
-                self.start_time.elapsed().as_millis()
+                self.core.start_time.elapsed().as_millis()
             );
         }
     }
@@ -4573,7 +4584,7 @@ impl PointerHandler for App {
                 | PointerEventKind::Release { serial, .. } => self.last_serial = serial,
                 _ => {}
             }
-            self.on_pointer(&pointer_input(ev));
+            self.core.on_pointer(&pointer_input(ev));
             // Before the next event, so a cursor request can't outlive a later leave.
             self.run_effects();
         }
@@ -4897,25 +4908,25 @@ fn main() -> std::process::ExitCode {
     let notifier = DesktopNotifier::spawn(notify_tx);
     let _ = loop_handle.insert_source(notify_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(ev) = event {
-            app.handle_notifier_event(ev);
+            app.core.handle_notifier_event(ev);
         }
     });
     let (agent_cli_tx, agent_cli_rx) = loop_channel::channel::<AgentCliDone>();
     let _ = loop_handle.insert_source(agent_cli_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(done) = event {
-            app.handle_agent_cli_done(done);
+            app.core.handle_agent_cli_done(done);
         }
     });
     let (agent_send_tx, agent_send_rx) = loop_channel::channel::<AgentSendPrepared>();
     let _ = loop_handle.insert_source(agent_send_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(done) = event {
-            app.handle_agent_send_prepared(done);
+            app.core.handle_agent_send_prepared(done);
         }
     });
     let (theme_events_tx, theme_events_rx) = loop_channel::channel::<ThemeWorkerEvent>();
     let _ = loop_handle.insert_source(theme_events_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(ev) = event {
-            app.handle_theme_worker_event(ev);
+            app.core.handle_theme_worker_event(ev);
         }
     });
 
@@ -5007,7 +5018,7 @@ fn main() -> std::process::ExitCode {
                 .as_ref()
                 .is_some_and(ConfigWatcher::drain_matches);
             if changed {
-                app.reload_config(true);
+                app.core.reload_config(true);
             }
             Ok(PostAction::Continue)
         });
@@ -5022,33 +5033,33 @@ fn main() -> std::process::ExitCode {
     let socket_path_log = socket_path.clone();
     loop_handle
         .insert_source(server_source, move |_, _, app: &mut App| {
-            let ipc_t0 = if app.debug_render {
+            let ipc_t0 = if app.core.debug_render {
                 Some(Instant::now())
             } else {
                 None
             };
-            app.incoming.clear();
-            match app.client.read_messages(&mut app.incoming) {
+            app.core.incoming.clear();
+            match app.core.client.read_messages(&mut app.core.incoming) {
                 Ok(eof) => {
-                    let mut msgs = std::mem::take(&mut app.incoming);
+                    let mut msgs = std::mem::take(&mut app.core.incoming);
                     let count = msgs.len();
                     for msg in msgs.drain(..) {
-                        app.handle_server_msg(msg);
+                        app.core.handle_server_msg(msg);
                     }
-                    app.incoming = msgs;
+                    app.core.incoming = msgs;
                     if let Some(t0) = ipc_t0 {
-                        app.last_ipc_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                        app.last_ipc_msgs += count;
+                        app.core.last_ipc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        app.core.last_ipc_msgs += count;
                     }
                     if eof {
-                        if !app.detach_requested && !app.exit {
+                        if !app.core.detach_requested && !app.core.exit {
                             eprintln!(
                                 "iskra-gui: server at {} closed the connection unexpectedly",
                                 socket_path_log.display()
                             );
-                            app.exit_error = true;
+                            app.core.exit_error = true;
                         }
-                        app.exit = true;
+                        app.core.exit = true;
                         return Ok(PostAction::Remove);
                     }
                 }
@@ -5057,8 +5068,8 @@ fn main() -> std::process::ExitCode {
                         "iskra-gui: IPC error on {}: {err} (protocol mismatch with running iskra-server?)",
                         socket_path_log.display()
                     );
-                    app.exit_error = true;
-                    app.exit = true;
+                    app.core.exit_error = true;
+                    app.core.exit = true;
                     return Ok(PostAction::Remove);
                 }
             }
@@ -5103,38 +5114,18 @@ fn main() -> std::process::ExitCode {
         .next()
         .map(|seat| data_device_manager.get_data_device(&qh, &seat));
 
-    let mut app = App {
-        conn: conn.clone(),
-        registry_state: RegistryState::new(&globals),
-        seat_state,
-        output_state: OutputState::new(&globals, &qh),
-        surface_outputs: Vec::new(),
+    let core = AppCore {
         reported_refresh_mhz: 0,
-        shm,
-        data_device_manager,
-        data_device,
-        copy_source: None,
-        clipboard_text: String::new(),
-        qh,
-        last_serial: 0,
-        window,
-        compositor,
-        keyboard: None,
-        pointer: None,
-        pointer_seat: None,
-        cursor_icon: None,
         window_info: WindowInfo::INITIAL,
         effects: Vec::new(),
         window_title,
         titlebar_hover: None,
         titlebar_pressed: None,
         last_titlebar_click: None,
-        loop_handle,
         config_path,
         config,
         chrome_colors,
         font_size_offset_pt: 0.0,
-        config_watcher,
         renderer: None,
         text,
         client,
@@ -5155,10 +5146,7 @@ fn main() -> std::process::ExitCode {
         focus_seq: 0,
         preview_captured: None,
         agent_clock_tick: Instant::now(),
-        notifier,
         notifier_actions: None,
-        socket_path: socket_path.clone(),
-        agent_cli_tx,
         agent_send_tx,
         theme_events_tx,
         theme_catalog: builtin_theme_entries(),
@@ -5166,7 +5154,6 @@ fn main() -> std::process::ExitCode {
         theme_loading: HashSet::new(),
         theme_commit_pending: None,
         resync_requested: false,
-        activation,
         agent_seen: HashMap::new(),
         agent_notices: HashMap::new(),
         pane_notice: HashMap::new(),
@@ -5220,36 +5207,63 @@ fn main() -> std::process::ExitCode {
         detach_requested: false,
         incoming: Vec::with_capacity(32),
     };
-    app.spawn_theme_catalog_refresh();
+    let mut app = App {
+        core,
+        conn: conn.clone(),
+        registry_state: RegistryState::new(&globals),
+        seat_state,
+        output_state: OutputState::new(&globals, &qh),
+        surface_outputs: Vec::new(),
+        shm,
+        data_device_manager,
+        data_device,
+        copy_source: None,
+        clipboard_text: String::new(),
+        qh,
+        last_serial: 0,
+        window,
+        compositor,
+        keyboard: None,
+        pointer: None,
+        pointer_seat: None,
+        cursor_icon: None,
+        loop_handle,
+        config_watcher,
+        notifier,
+        socket_path: socket_path.clone(),
+        agent_cli_tx,
+        activation,
+    };
+    app.core.spawn_theme_catalog_refresh();
 
-    while !app.exit {
-        let timeout = app.next_idle_timeout();
+    while !app.core.exit {
+        let timeout = app.core.next_idle_timeout();
         event_loop
             .dispatch(timeout, &mut app)
             .expect("calloop dispatch");
         let now = Instant::now();
-        if let Some(ref t) = app.toast
+        if let Some(ref t) = app.core.toast
             && now >= t.expires_at
         {
-            app.toast = None;
-            app.request_redraw();
+            app.core.toast = None;
+            app.core.request_redraw();
         }
-        if let Some((_, expires_at)) = app.yank_highlight
+        if let Some((_, expires_at)) = app.core.yank_highlight
             && now >= expires_at
         {
-            app.yank_highlight = None;
-            app.request_redraw();
+            app.core.yank_highlight = None;
+            app.core.request_redraw();
         }
-        app.tick_agent_clock();
+        app.core.tick_agent_clock();
         app.run_effects();
-        let _ = app.client.flush();
-        app.draw_if_needed();
+        let _ = app.core.client.flush();
+        app.core.draw_if_needed();
         let _ = conn.flush();
     }
 
     // Drop GPU surface before wl_surface/window!
-    app.renderer.take();
-    if app.exit_error {
+    app.core.renderer.take();
+    if app.core.exit_error {
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS
