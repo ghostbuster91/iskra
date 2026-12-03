@@ -13,22 +13,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::hint::black_box;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic_text::FontSystem;
 use iskra_gui::client::apply_wire_update;
 use iskra_gui::text::TextEngine;
 use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
-use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
+use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
 use iskra_server::convert::dirty_frame_to_wire;
 use iskra_server::kitty::{ClientImages, PaneKitty};
 use iskra_server::rowcopy::RowShadow;
-use iskra_server::server::run_server;
+use iskra_server::testing::TestServer;
 use iskra_vt::{Frame, Key, Terminal};
 
 const COLS: u16 = 220;
@@ -716,43 +713,8 @@ fn bench_osc7502_scan_and_mark(iters: usize) -> BenchResult {
 /// guarding display-rate pacing and FrameAck coalescing.
 fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
     let runs = (iters / 20).clamp(3, 8);
-    let sock = std::env::temp_dir().join(format!("iskra-bench-paced-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&sock);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let srv_shutdown = shutdown.clone();
-    let srv_sock = sock.clone();
-    let srv = std::thread::spawn(move || {
-        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut stream = loop {
-        if let Ok(s) = UnixStream::connect(&sock) {
-            break s;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "paced bench server socket timeout"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("read timeout");
-
-    write_frame_blocking(
-        &mut stream,
-        &ClientMsg::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .expect("hello");
-    assert_eq!(
-        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome"),
-        Some(ServerMsg::Welcome {
-            protocol_version: PROTOCOL_VERSION
-        })
-    );
+    let srv = TestServer::start();
+    let mut stream = srv.connect();
     write_frame_blocking(
         &mut stream,
         &ClientMsg::DisplayRefresh { millihertz: 60_000 },
@@ -846,10 +808,8 @@ fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
         }
     }
 
-    shutdown.store(true, Ordering::Relaxed);
-    let _ = UnixStream::connect(&sock);
-    let _ = srv.join();
-    let _ = fs::remove_file(&sock);
+    drop(stream);
+    drop(srv);
 
     summarize(
         "server_paced_display_refresh",
@@ -967,41 +927,8 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
 
 fn bench_server_e2e(iters: usize) -> BenchResult {
     let runs = (iters / 12).clamp(5, 15);
-    let sock = std::env::temp_dir().join(format!("iskra-bench-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&sock);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let srv_shutdown = shutdown.clone();
-    let srv_sock = sock.clone();
-    let srv = std::thread::spawn(move || {
-        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
-    });
-
-    // Wait for server socket.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut stream = loop {
-        if let Ok(s) = UnixStream::connect(&sock) {
-            break s;
-        }
-        assert!(Instant::now() < deadline, "bench server socket timeout");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("read timeout");
-
-    write_frame_blocking(
-        &mut stream,
-        &ClientMsg::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .expect("hello");
-    assert_eq!(
-        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome"),
-        Some(ServerMsg::Welcome {
-            protocol_version: PROTOCOL_VERSION
-        })
-    );
+    let srv = TestServer::start();
+    let mut stream = srv.connect();
     write_frame_blocking(
         &mut stream,
         &ClientMsg::Attach {
@@ -1096,8 +1023,7 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
     }
 
     drop(stream);
-    shutdown.store(true, Ordering::Relaxed);
-    srv.join().expect("server join");
+    drop(srv);
 
     summarize(
         "server_e2e_frame_ack_burst",
@@ -1111,40 +1037,8 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
 /// Modeled on `buntec/key-to-photon` (<https://github.com/buntec/key-to-photon>).
 fn bench_server_key_to_frame(iters: usize) -> BenchResult {
     let runs = iters.clamp(20, 80);
-    let sock = std::env::temp_dir().join(format!("iskra-bench-k2f-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&sock);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let srv_shutdown = shutdown.clone();
-    let srv_sock = sock.clone();
-    let srv = std::thread::spawn(move || {
-        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut stream = loop {
-        if let Ok(s) = UnixStream::connect(&sock) {
-            break s;
-        }
-        assert!(Instant::now() < deadline, "bench server socket timeout");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("read timeout");
-
-    write_frame_blocking(
-        &mut stream,
-        &ClientMsg::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .expect("hello");
-    assert_eq!(
-        read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome"),
-        Some(ServerMsg::Welcome {
-            protocol_version: PROTOCOL_VERSION
-        })
-    );
+    let srv = TestServer::start();
+    let mut stream = srv.connect();
     write_frame_blocking(
         &mut stream,
         &ClientMsg::Attach {
@@ -1300,8 +1194,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
     }
 
     drop(stream);
-    shutdown.store(true, Ordering::Relaxed);
-    srv.join().expect("server join");
+    drop(srv);
 
     let shaped_tag = if engine.is_some() { "+shape" } else { "" };
     summarize(
@@ -1410,40 +1303,11 @@ fn run_external_in_iskra(
     dump_screen: bool,
     cmd: Vec<String>,
 ) -> ExitCode {
-    let sock = std::env::temp_dir().join(format!("iskra-bench-exec-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&sock);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let srv_shutdown = shutdown.clone();
-    let srv_sock = sock.clone();
-    let srv = std::thread::spawn(move || {
-        run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).expect("run_server");
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut stream = loop {
-        if let Ok(s) = UnixStream::connect(&sock) {
-            break s;
-        }
-        if Instant::now() >= deadline {
-            eprintln!("iskra-bench: timed out waiting for headless server socket");
-            shutdown.store(true, Ordering::Relaxed);
-            let _ = srv.join();
-            return ExitCode::FAILURE;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let srv = TestServer::start();
+    let mut stream = srv.connect();
     stream
         .set_read_timeout(Some(Duration::from_secs(180)))
         .expect("read timeout");
-
-    write_frame_blocking(
-        &mut stream,
-        &ClientMsg::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .expect("hello");
-    let _ = read_frame_blocking::<_, ServerMsg>(&mut stream).expect("welcome");
 
     write_frame_blocking(
         &mut stream,
@@ -1551,9 +1415,7 @@ fn run_external_in_iskra(
 
     let wall_s = t_start.elapsed().as_secs_f64();
     drop(stream);
-    shutdown.store(true, Ordering::Relaxed);
-    let _ = srv.join();
-    let _ = fs::remove_file(&sock);
+    drop(srv);
 
     let fps = if wall_s > 0.0 {
         total_frames as f64 / wall_s
