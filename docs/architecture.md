@@ -58,6 +58,7 @@ This document is the map: the design goals, how the processes and crates fit tog
 | **`iskra-server`** | The daemon described above: PTYs, terminals, layout ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)), agent status and the event bus ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)). |
 | **`iskra-gui`** | The Wayland client: SCTK + xkbcommon input, `wgpu` rendering (`Mailbox`, frame latency 2), content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md)) and desktop notifications. |
 | **`iskra-config`** | Hand-written, zero-dependency TOML parser; built-in themes, Ghostty and iTerm2 theme import, and chrome palette derivation; keybinding and leader specs; agent adapter and context-file settings. |
+| **`iskra-nvim`** | Zero-dependency Neovim socket discovery (`/proc` + `$XDG_RUNTIME_DIR/nvim.<pid>.<n>`), `SO_PEERCRED` verification, and non-blocking msgpack-rpc `nvim_exec_lua` notifications shared by `iskra-server` (`OpenInEditor`) and `iskra-cli` (`editor reveal`). |
 | **`iskra-cli`** | The `iskra` binary: multiplexer verbs, `status` / `wait` / `send` / `capture`, `events --json`, `input` / `pick`, `set-status`, config and theme management, agent `fork` / `review` / `handoff`, and `iskra wt` worktree automation. Git logic lives only here, never in the daemon. |
 | **`iskra-bench`** | Headless benchmarks over the real server, VT, IPC and shaping code, with a JSON regression gate (`nix run .#bench -- --check BASELINE`). |
 
@@ -119,15 +120,15 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **7A.3** (v23) | Agent turns: the Agent Turn Protocol ([`OSC 7502`](protocols/agent-turn-protocol.md)) and its `iskra set-turn` side channel (the Claude Code plugin reports turns from its hooks). Turn starts are tracked rows that prompt jumps stop at, and copy mode `y`/`o`/`a`, yank-last-output and send-to-agent pick a turn's clean reply text the way they pick OSC 133 output. Also `iskra capture --last-turn`, `iskra send --from-last-turn` and the `agent.turn_finished` event ([ADR-0010](adr/0010-agent-replies-in-band-as-content.md)). |
 | **Pane rearranging** (v22) | Swapping the focused pane with any pane in its tab through a label picker (`Ctrl+b S`, `ClientMsg::SwapPanes`, `iskra swap <pane_id>`) and equalizing a tab's split ratios (`Ctrl+b =` / `E`, `ClientMsg::EqualizePanes`, `iskra equalize`). |
 | **Title bar** | A GPU-drawn client-side title bar (move, resize edges, minimize/maximize/close, window menu) on compositors without server-side decorations such as GNOME; `window.titlebar = false` hides it ([ADR-0012](adr/0012-client-side-title-bar.md)). No wire change. |
+| **7E.1** (v27) | Neovim follow mode: shared `iskra-nvim` crate, `ClientMsg::FindEditor` / `ServerMsg::EditorCandidates` (zero blocking I/O on the daemon), `iskra editor reveal` (`--from-claude-hook` for `Edit`/`MultiEdit`/`Write`/`Read`), `contrib/claude-plugin/hooks/agent-follow.sh`, and `contrib/nvim/iskra-follow.lua`. |
 
 ## Roadmap
 
-**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A (sending output and agent replies to agents, the `iskra` skill, the Agent Turn Protocol), 7B.0 (the JSON parser) and 7G.2 are in. Still to come:
+**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A (sending output and agent replies to agents, the `iskra` skill, the Agent Turn Protocol), 7B.0 (the JSON parser), 7E.1 (Neovim follow mode), and 7G.2 are in. Still to come:
 
-- **7B**: permission prompts and questions as a request/response protocol, answered from the sidebar.
+- **7B**: permission prompts and questions as a request/response protocol, answered from the sidebar (and optionally Neovim diff review).
 - **7C**: pane annotations, a prompt queue delivered one item per `done`, a review popup and a live diffstat.
 - **7D**: stall detection, a "while you were away" digest and a cost/context meter.
-- **7E**: Neovim follow mode.
 - **7F**: per-worktree environment and ports, a sandbox per layout pane, focus-aware CPU weight and parked agents.
 - **7G.1**: turn recording and replay (exploratory).
 

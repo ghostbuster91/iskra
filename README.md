@@ -11,7 +11,7 @@ A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in
 - GPU-drawn chrome: tabs, agent sidebar, popups, command palette, fuzzy pickers, Vi copy mode, `flash.nvim`-style jump labels and regex hints (URLs, `path:line:col`, Nix store paths, git SHAs, …)
 - Agent-aware: `working` / `waiting` / `done` / `error` via the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([setup](docs/workflows.md)) or `iskra set-status`, an attention queue, and desktop notifications with **Show** / **Approve** buttons
 - Scriptable from outside the process: every operation is a CLI verb with `--json` output, and `iskra events --json` streams every state change ([ADR-0005](docs/adr/0005-event-stream-and-foundational-primitives.md))
-- `iskra wt` git worktree management, and Neovim `smart-splits.nvim` / `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
+- `iskra wt` git worktree management, and Neovim follow mode (`iskra-follow.lua`), `smart-splits.nvim`, and `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
 - TOML config with live reload, runtime font scaling, and 10 built-in themes plus any Ghostty or iTerm2 (`.itermcolors`) theme
 - Fast by design: zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md))
 
@@ -51,7 +51,7 @@ Run it straight from a checkout:
 nix run .
 ```
 
-Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server` and the `iskra` CLI.
+Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, and the integrations under `$out/share/`. (`packages.<system>.claude-plugin` also exposes the Claude Code plugin directory on its own.)
 
 ### Build from source
 
@@ -75,7 +75,47 @@ iskra attach work                         # same as iskra-gui --session work
 
 Close the window and everything keeps running; start the GUI again to reattach.
 
-To show agent status, add [`contrib/hooks/agent-status.sh`](contrib/hooks/agent-status.sh) to your agent; the Claude Code snippet is in [docs/workflows.md](docs/workflows.md).
+## Integrations
+
+All three integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/nvim/`). Full details and manual hook configs live in [docs/workflows.md](docs/workflows.md).
+
+### Shell integration (zsh)
+
+Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --last-output`, and tab names).
+
+- **Home Manager:**
+  ```nix
+  programs.zsh.plugins = [{
+    name = "iskra";
+    src = "${inputs.iskra}/contrib/shell"; # or "${iskra}/share/zsh/plugins/iskra"
+    file = "iskra.plugin.zsh";
+  }];
+  ```
+- **NixOS:** `programs.zsh.interactiveShellInit = "source ${inputs.iskra}/contrib/shell/iskra.plugin.zsh";`
+- **Non-Nix (`.zshrc`):** `source /path/to/iskra/contrib/shell/iskra.plugin.zsh`
+
+### Claude Code plugin & hooks
+
+Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / `handoff`), and Neovim follow-mode edit events, plus `/iskra:merge` and the `iskra` agent skill.
+
+- **Home Manager / Nix:** use `inputs.iskra.packages.<system>.claude-plugin` (or `${iskra}/share/iskra/claude-plugin`), which pins every hook to that build's `iskra` binary (pass via `claude --plugin-dir`, symlink via `xdg.dataFile`, or reference its `hooks/*.sh` in `~/.claude/settings.json`).
+- **Non-Nix (plugin):** `claude plugin marketplace add /path/to/iskra && claude plugin install iskra@iskra` (or `claude --plugin-dir /path/to/iskra/contrib/claude-plugin`).
+- **Manual `~/.claude/settings.json`:** see [docs/workflows.md §4.6](docs/workflows.md#46-claude-code-plugin--hooks).
+
+### Neovim shims
+
+Drop-in Lua shims in [`contrib/nvim/`](contrib/nvim): `iskra-follow.lua` (`:IskraFollow` live edit following + flash), `smart-splits-iskra.lua` (`Ctrl+h/j/k/l` navigation + `Alt+h/j/k/l` resize across Neovim and iskra panes), and `claudecode-iskra.lua`. (Hint `OPEN` works with zero Neovim config.)
+
+- **Home Manager (`programs.neovim.extraLuaConfig`):**
+  ```nix
+  programs.neovim.extraLuaConfig = ''
+    dofile("${inputs.iskra}/contrib/nvim/iskra-follow.lua").setup({ enabled = false, keymap = "<leader>if" })
+    dofile("${inputs.iskra}/contrib/nvim/smart-splits-iskra.lua").setup()
+    dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
+  '';
+  ```
+- **NixOS (`programs.neovim.configure.customRC`):** wrap the same `dofile(...)` calls in `lua << EOF ... EOF` (or use `${iskra}/share/iskra/nvim/...`).
+- **Non-Nix (`init.lua`):** `dofile("/path/to/iskra/contrib/nvim/iskra-follow.lua").setup({ enabled = false })` (and same for `smart-splits-iskra.lua` / `claudecode-iskra.lua`).
 
 ### Scripting
 

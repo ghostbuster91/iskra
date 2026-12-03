@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 iskra-config.workspace = true
+iskra-nvim.workspace = true
 iskra-proto.workspace = true
 iskra-vt.workspace = true
 calloop = "0.14"

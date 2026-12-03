@@ -416,17 +416,22 @@ statusline (or execs `$ISKRA_STATUSLINE_NEXT`), and annotates `cost` (`cost.tota
 
 ### 7E.1 Neovim follow mode
 
-- Move the hand-rolled msgpack encoding and socket discovery out of `iskra-server/src/nvim.rs` into a
-  tiny zero-dependency crate `iskra-nvim`, shared by the server (existing `OpenInEditor`) and the CLI.
-- New `ClientMsg::FindEditor { pane } → ServerMsg::EditorSocket { pane, socket }`: the server only does
-  the same-tab `/proc` lookup. **The CLI does the socket IO**, so high-frequency follow events never
-  touch the server loop.
-- `iskra editor reveal <path> [--line N] [--flash]` and `--from-claude-hook`, which reads
-  `tool_input.file_path` and locates the first line of `new_string` in the file. The Lua it sends
-  `checktime`s the buffer if loaded. If `vim.g.iskra_follow` is set, it also opens the file in a
-  non-floating window, jumps there and flashes the changed range for about 1.5 s. It never changes
-  iskra pane focus.
-- `contrib/hooks/claude-follow.sh` (PostToolUse, matcher `Edit|MultiEdit|Write`) and
+**Status: done** (`PROTOCOL_VERSION = 27`, usage in [workflows.md](../workflows.md) §5).
+
+- Shared zero-dependency crate `iskra-nvim` holds msgpack-rpc encoding, `/proc` socket discovery,
+  `SO_PEERCRED` verification, path resolution, `open_file`, and `reveal_file`, shared by
+  `iskra-server` (existing `OpenInEditor`) and `iskra-cli`.
+- `ClientMsg::FindEditor { pane } → ServerMsg::EditorCandidates { ... }`: the server only returns
+  in-memory same-tab pane PIDs and source cwd metadata. **The CLI does all `/proc`, socket discovery,
+  and socket IO**, so high-frequency follow events never touch the server loop.
+- `iskra editor reveal <path>[:line] [--line N] [--end-line M] [--flash] [--no-flash] [--force]` and
+  `--from-claude-hook`, which reads `tool_input.file_path` and locates the changed line range of
+  `new_string` (for `Edit`/`MultiEdit`), leading lines (for `Write`), or `offset` (for `Read`). The
+  Lua it sends `:checktime`s the buffer if loaded and unmodified. If `vim.g.iskra_follow` is enabled
+  (and Neovim is in Normal mode), it updates a non-floating normal window via `nvim_win_call`, jumps
+  to the changed range, and flashes it (`IskraFollowFlash`, default 1.5 s). It never changes iskra
+  pane focus.
+- `contrib/claude-plugin/hooks/agent-follow.sh` (`PostToolUse`, matcher `Edit|MultiEdit|Write`) and
   `contrib/nvim/iskra-follow.lua` (`:IskraFollow` toggle, `IskraFollowFlash` highlight).
 
 ### 7E.2 `iskra mcp` — deferred

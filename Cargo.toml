@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/iskra-proto",
     "crates/iskra-config",
+    "crates/iskra-nvim",
     "crates/iskra-vt",
     "crates/iskra-server",
     "crates/iskra-gui",
@@ -19,6 +20,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 iskra-proto = { path = "crates/iskra-proto" }
 iskra-config = { path = "crates/iskra-config" }
+iskra-nvim = { path = "crates/iskra-nvim" }
 iskra-vt = { path = "crates/iskra-vt" }
 iskra-server = { path = "crates/iskra-server" }
 iskra-gui = { path = "crates/iskra-gui" }

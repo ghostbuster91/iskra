@@ -23,8 +23,8 @@ use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
     PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
     TabInfo, TabOverview, UiPromptId, WireAgentSession, WireAgentState, WireAgentStatus,
-    WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireTurnMeta, WireTurnOp,
-    WireUiPromptKind, WireUiPromptResult,
+    WireBlockSource, WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireTurnMeta,
+    WireTurnOp, WireUiPromptKind, WireUiPromptResult,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -298,6 +298,14 @@ const MAX_EVENT_SUBSCRIBER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on queued outbound bytes for any attached/control client before disconnecting it so
 /// a wedged client cannot grow daemon memory unboundedly.
 const MAX_CLIENT_OUTBOUND_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Snapshot of same-tab candidate panes and source-pane cwd metadata (zero `/proc` or socket I/O).
+struct SameTabEditors {
+    source_osc7_cwd: Option<String>,
+    source_fg_pgid: Option<i32>,
+    source_child_pid: i32,
+    candidates: Vec<WireEditorCandidate>,
+}
+
 /// Maximum queued off-thread `OpenInEditor` requests.
 const MAX_QUEUED_EDITOR_OPENS: usize = 16;
 
@@ -2500,6 +2508,9 @@ impl ServerState {
             ClientMsg::OpenInEditor { pane, location } => {
                 self.dispatch_open_in_editor(client_id, pane, location);
             }
+            ClientMsg::FindEditor { pane } => {
+                self.handle_find_editor(client_id, pane);
+            }
             ClientMsg::QueryAttention => {
                 let queue = self.build_attention_queue();
                 self.send_to_client(client_id, &ServerMsg::AttentionQueue(queue));
@@ -3953,6 +3964,58 @@ impl ServerState {
         }
     }
 
+    /// Collect same-tab pane PID metadata on the event loop without touching `/proc` or sockets.
+    fn same_tab_editor_candidates(&self, pane: PaneId) -> Option<SameTabEditors> {
+        let src = self.panes.get(&pane)?;
+        let session = self.sessions.get(&src.session_id)?;
+        let tab = session
+            .tabs
+            .iter()
+            .find(|t| t.tree.contains(pane))
+            .unwrap_or_else(|| session.active_tab());
+        let candidates: Vec<WireEditorCandidate> = tab
+            .tree
+            .panes()
+            .into_iter()
+            .filter_map(|cand| {
+                let p = self.panes.get(&cand)?;
+                let fg_pgid = p.pty.foreground_pgid()?;
+                Some(WireEditorCandidate {
+                    pane: cand,
+                    fg_pgid,
+                    child_pid: p.pty.child_pid(),
+                })
+            })
+            .collect();
+        Some(SameTabEditors {
+            source_osc7_cwd: src.pwd.clone().or_else(|| src.terminal.pwd()),
+            source_fg_pgid: src.pty.foreground_pgid(),
+            source_child_pid: src.pty.child_pid(),
+            candidates,
+        })
+    }
+
+    fn handle_find_editor(&mut self, client_id: ClientId, pane: PaneId) {
+        let Some(found) = self.same_tab_editor_candidates(pane) else {
+            self.send_to_client(
+                client_id,
+                &ServerMsg::Error {
+                    message: format!("pane {} not found", pane.0),
+                },
+            );
+            return;
+        };
+        self.send_to_client(
+            client_id,
+            &ServerMsg::EditorCandidates {
+                source_osc7_cwd: found.source_osc7_cwd,
+                source_fg_pgid: found.source_fg_pgid,
+                source_child_pid: found.source_child_pid,
+                candidates: found.candidates,
+            },
+        );
+    }
+
     fn build_open_in_editor_request(
         &self,
         pane: PaneId,
@@ -3965,25 +4028,14 @@ impl ServerState {
             return None;
         }
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
-        let src = self.panes.get(&pane)?;
-        let session = self.sessions.get(&src.session_id)?;
-        let tab = session
-            .tabs
-            .iter()
-            .find(|t| t.tree.contains(pane))
-            .unwrap_or_else(|| session.active_tab());
-        let candidates: Vec<crate::nvim::CandidatePane> = tab
-            .tree
-            .panes()
+        let found = self.same_tab_editor_candidates(pane)?;
+        let candidates: Vec<crate::nvim::CandidatePane> = found
+            .candidates
             .into_iter()
-            .filter_map(|cand| {
-                let p = self.panes.get(&cand)?;
-                let fg_pgid = p.pty.foreground_pgid()?;
-                Some(crate::nvim::CandidatePane {
-                    pane: cand,
-                    fg_pgid,
-                    child_pid: p.pty.child_pid(),
-                })
+            .map(|c| crate::nvim::CandidatePane {
+                pane: c.pane,
+                fg_pgid: c.fg_pgid,
+                child_pid: c.child_pid,
             })
             .collect();
         if candidates.is_empty() {
@@ -3993,9 +4045,9 @@ impl ServerState {
             location: location.to_string(),
             runtime_dir,
             home: std::env::var_os("HOME").map(PathBuf::from),
-            source_osc7_cwd: src.pwd.clone().or_else(|| src.terminal.pwd()),
-            source_fg_pgid: src.pty.foreground_pgid(),
-            source_child_pid: src.pty.child_pid(),
+            source_osc7_cwd: found.source_osc7_cwd,
+            source_fg_pgid: found.source_fg_pgid,
+            source_child_pid: found.source_child_pid,
             candidates,
             debug_osc: self.debug_osc,
         })
@@ -8297,5 +8349,103 @@ mod tests {
         assert!(has_dec2026_end(b"\x1b[?2026hhello\x1b[?2026l"));
         assert!(!has_dec2026_end(b"\x1b[?2026hhello"));
         assert!(!has_dec2026_end(b"plain text without esc"));
+    }
+
+    #[test]
+    fn find_editor_returns_same_tab_candidates_only() {
+        let sock = temp_sock("find-editor");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_shutdown = shutdown.clone();
+        let srv_sock = sock.clone();
+        let srv = std::thread::spawn(move || {
+            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
+        });
+
+        let mut c = connect_ready(&sock);
+        write_frame_blocking(
+            &mut c,
+            &ClientMsg::NewSession {
+                name: "ed".into(),
+                cols: 80,
+                rows: 24,
+                pinned: true,
+                hidden: true,
+                cwd: None,
+                command: Vec::new(),
+            },
+        )
+        .unwrap();
+        let pane1 = match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        // Split tab 1 to add pane2 in the same tab.
+        write_frame_blocking(
+            &mut c,
+            &ClientMsg::SplitPane {
+                session: Some("ed".into()),
+                pane: Some(pane1),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: None,
+                focus: true,
+            },
+        )
+        .unwrap();
+        let pane2 = match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        // Create tab 2 with pane3 (different tab — must not appear in pane1's candidates).
+        write_frame_blocking(
+            &mut c,
+            &ClientMsg::NewTab {
+                session: Some("ed".into()),
+                name: Some("other".into()),
+                cwd: None,
+                command: None,
+                focus: true,
+            },
+        )
+        .unwrap();
+        let pane3 = match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        write_frame_blocking(&mut c, &ClientMsg::FindEditor { pane: pane1 }).unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+            Some(ServerMsg::EditorCandidates {
+                source_child_pid,
+                candidates,
+                ..
+            }) => {
+                assert!(source_child_pid > 0);
+                let ids: Vec<PaneId> = candidates.iter().map(|c| c.pane).collect();
+                assert!(ids.contains(&pane1), "expected pane1 in {ids:?}");
+                assert!(ids.contains(&pane2), "expected pane2 in {ids:?}");
+                assert!(!ids.contains(&pane3), "pane3 from another tab in {ids:?}");
+            }
+            other => panic!("expected EditorCandidates, got {other:?}"),
+        }
+
+        // Unknown pane returns Error.
+        write_frame_blocking(
+            &mut c,
+            &ClientMsg::FindEditor {
+                pane: PaneId(999999),
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+            Some(ServerMsg::Error { .. }) => {}
+            other => panic!("expected Error for unknown pane, got {other:?}"),
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

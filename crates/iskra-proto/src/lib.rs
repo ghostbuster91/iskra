@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -342,6 +342,14 @@ pub struct PaneOverview {
     pub statuses: Vec<WireAgentStatus>,
     /// The agent conversation running in this pane, if its hooks reported one.
     pub agent_session: Option<WireAgentSession>,
+}
+
+/// One pane in the same tab that may be running an editor (returned by `ClientMsg::FindEditor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEditorCandidate {
+    pub pane: PaneId,
+    pub fg_pgid: i32,
+    pub child_pid: i32,
 }
 
 /// One pane whose agent needs the user (`waiting`, `error`, or `done`), as listed by
@@ -1348,6 +1356,12 @@ pub enum ClientMsg {
         pane: PaneId,
         location: String,
     },
+    /// Query same-tab candidate panes and source-pane cwd metadata so the CLI can discover and
+    /// talk to a running Neovim directly without touching the server's event loop with `/proc`
+    /// scans or editor socket I/O. Replies `EditorCandidates` (or `Error` if `pane` is unknown).
+    FindEditor {
+        pane: PaneId,
+    },
     /// Encode and write a key to `pane` only while its agent is `waiting`
     /// (answering a permission prompt from the sidebar or a desktop notification).
     /// Replies `Ok`, `SendRefused`, or `Error`.
@@ -1461,6 +1475,13 @@ pub enum ServerMsg {
     EditorOpenResult {
         editor_pane: Option<PaneId>,
         location: String,
+    },
+    /// Response to `ClientMsg::FindEditor`: source pane cwd metadata and same-tab pane candidates.
+    EditorCandidates {
+        source_osc7_cwd: Option<String>,
+        source_fg_pgid: Option<i32>,
+        source_child_pid: i32,
+        candidates: Vec<WireEditorCandidate>,
     },
     /// Response to `ClientMsg::QueryAttention`.
     AttentionQueue(Vec<AttentionItem>),

@@ -35,6 +35,12 @@
         "hooks": [
           { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" working" }
         ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-follow.sh\"" }
+        ]
       }
     ],
     "Notification": [

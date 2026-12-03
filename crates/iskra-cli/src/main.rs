@@ -2,6 +2,7 @@
 //! agent statuses, declarative layouts, and git worktrees (`iskra wt`).
 
 mod agent;
+mod editor;
 mod handoff;
 mod harness;
 mod json;
@@ -527,6 +528,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear)  Report the agent conversation a pane runs\n  \
            iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
+           iskra editor reveal (<path>[:line] [--line N] [--end-line M] [--flash] [--no-flash] [--force] [--pane ID] [--json] | --from-claude-hook [--pane ID] [--no-flash])  Reveal a file/range in a same-tab Neovim (follow mode)\n  \
            iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b] [--json]  Fork a pane's agent conversation into a new pane\n  \
            iskra fork [pane] --wt [BRANCH] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab\n  \
            iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
@@ -2566,6 +2568,11 @@ fn main() {
         }
         Some("set-turn") => {
             if let Err(e) = turn::run_set_turn(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
+            }
+        }
+        Some("editor") => {
+            if let Err(e) = editor::run_editor(&socket, &args[1..]) {
                 fail_code(e.code, e.message);
             }
         }

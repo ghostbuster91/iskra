@@ -856,6 +856,7 @@ name = "iskra-cli"
 version = "0.0.0"
 dependencies = [
  "iskra-config",
+ "iskra-nvim",
  "iskra-proto",
 ]
 
@@ -885,6 +886,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iskra-nvim"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "iskra-proto"
 version = "0.0.0"
 dependencies = [
@@ -898,6 +906,7 @@ version = "0.0.0"
 dependencies = [
  "calloop",
  "iskra-config",
+ "iskra-nvim",
  "iskra-proto",
  "iskra-vt",
  "libc",

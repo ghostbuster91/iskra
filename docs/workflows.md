@@ -31,7 +31,7 @@ Two zero-polling ways to report status:
    ```
    `iskra-vt` also answers the standard `OSC 7501 ; ? ST` capability probe with `ESC ] 7501 ; ? ESC \` ahead of any trailing `CSI c` (DA1) query.
 
-**Claude Code: install the plugin** ([§4.6](#46-claude-code-plugin)). It registers these hooks, the
+**Claude Code: install the plugin** ([§4.6](#46-claude-code-plugin--hooks)). It registers these hooks, the
 session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wrapper
 [contrib/hooks/agent-status.sh](../contrib/hooks/agent-status.sh) can be wired by hand in
 `~/.claude/settings.json`:
@@ -61,19 +61,42 @@ session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wr
 [contrib/shell/iskra.plugin.zsh](../contrib/shell/iskra.plugin.zsh) emits OSC 133 prompt marks
 (`A` prompt, `B` input, `C` output, `D;<exit>` finished) and OSC 7 (cwd). They drive prompt jumps,
 "send last command output", `iskra capture --last-output`, `pane.command_finished` exit codes, and
-tab names. Source it from `.zshrc` (before or after the prompt theme), or as a plugin:
+tab names. (Currently zsh is provided; bash and fish scripts are not shipped yet.)
+
+**Home Manager:**
 
 ```nix
-# home-manager; the file needs no build, so this works on any host
+# Using the flake source needs no build, so this works on any host (Linux or macOS).
+# Alternatively, use `src = "${iskra}/share/zsh/plugins/iskra";` from the built package.
 programs.zsh.plugins = [{
   name = "iskra";
-  src = "${inputs.iskra}/contrib/shell";   # or "${iskra}/share/zsh/plugins/iskra"
+  src = "${inputs.iskra}/contrib/shell";
   file = "iskra.plugin.zsh";
 }];
 ```
 
-Its precmd hook runs first, so it reads the real exit status even when a prompt theme (starship,
-…) also hooks precmd. `ISKRA_SHELL_INTEGRATION=0` turns it off.
+**NixOS (system-wide):**
+
+```nix
+programs.zsh.interactiveShellInit = ''
+  source ${inputs.iskra}/contrib/shell/iskra.plugin.zsh
+'';
+```
+
+**Non-Nix (`.zshrc` or plugin manager):**
+
+```zsh
+# Plain .zshrc (before or after your prompt theme — order doesn't matter):
+source /path/to/iskra/contrib/shell/iskra.plugin.zsh
+
+# Or with a plugin manager:
+# zinit:    zinit light /path/to/iskra/contrib/shell
+# antidote: /path/to/iskra/contrib/shell
+# oh-my-zsh: symlink contrib/shell into $ZSH_CUSTOM/plugins/iskra and add `iskra` to plugins=(...)
+```
+
+Its `precmd` hook runs first, so it reads the real exit status even when a prompt theme (starship,
+p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading to turn it off.
 
 ---
 
@@ -325,7 +348,7 @@ iskra wt path feat-auth
 ## 4.5. Agent Session Interop: fork, review, hand off (Slice 8)
 
 iskra can act on the **conversation** running in an agent pane, not just its screen. It needs to know
-which conversation that is. The Claude Code plugin ([§4.6](#46-claude-code-plugin)) reports it from
+which conversation that is. The Claude Code plugin ([§4.6](#46-claude-code-plugin--hooks)) reports it from
 `SessionStart`/`SessionEnd`; by hand, the hook command is `iskra set-agent-session --from-claude-hook`
 on both events.
 
@@ -398,31 +421,156 @@ prompt = ["pi", "{prompt}"]
 `{id}` is the session id and `{prompt}` the first prompt. An element that is exactly `{prompt?}` is
 dropped when there is no prompt. Placeholders are substituted per argument, never through a shell.
 
-### 4.6. Claude Code plugin
+### 4.6. Claude Code plugin & hooks
 
-`contrib/claude-plugin/` is a Claude Code plugin with the status hooks (§1), the turn hook (§3.8), the session hook (§4.5),
-the `/iskra:merge` skill, and the `iskra` skill: an agent-facing guide to driving iskra from inside a
-pane (targets, `status`/`capture`, `split`/`send`/`wait`, `input`/`pick`, hidden TUI sessions,
-`wt`, exit codes). Claude Code loads it on its own when `$ISKRA_PANE` is set and the task involves
-other panes or agents. For other agents, `iskra skill print` writes the same text to stdout (e.g.
-`iskra skill print >> AGENTS.md`). A unit test in `iskra-cli/src/skill.rs` fails when the skill
-shows a verb or flag the CLI's usage text doesn't list. Install the plugin in one of these ways:
+`contrib/claude-plugin/` is a Claude Code plugin bundling all iskra hooks and skills:
+- **Status hooks** (§1, `agent-status.sh`): `UserPromptSubmit`, `PostToolUse`, `Notification` (`permission_prompt` / `elicitation_dialog`), `Stop`
+- **Turn hook** (§3.8, `agent-turn.sh`): `UserPromptSubmit` + `Stop` (`iskra set-turn --from-claude-hook`)
+- **Session hook** (§4.5, `agent-session.sh`): `SessionStart` + `SessionEnd` (`iskra set-agent-session --from-claude-hook`)
+- **Neovim follow hook** (§5, `agent-follow.sh`): `PostToolUse` on `Edit|MultiEdit|Write` (`iskra editor reveal --from-claude-hook`)
+- **Skills:** `/iskra:merge` (for forked worktrees) and the `iskra` skill (an agent-facing guide to driving iskra from inside a pane; for other agents, run `iskra skill print >> AGENTS.md`). A unit test in `iskra-cli/src/skill.rs` fails if the skill drifts from the CLI's usage text.
 
-- **Nix / home-manager:** the flake exposes `packages.<system>.claude-plugin` (also at
-  `$out/share/iskra/claude-plugin` in the main package). Add it where your Claude Code setup lists
-  plugin directories. Its hooks call that build's own `iskra` binary, so plugin and CLI never drift.
-- **Marketplace:** `claude plugin marketplace add <path or git URL of this repo>`, then
-  `claude plugin install iskra@iskra`.
-- **While developing:** `claude --plugin-dir contrib/claude-plugin`.
+Install the plugin (or wire the hooks manually) in one of these ways:
 
-Remove any hand-written iskra hooks from `~/.claude/settings.json` afterwards, or they run twice.
+**Home Manager / Nix:**
+
+The flake exposes `packages.<system>.claude-plugin` (also at `$out/share/iskra/claude-plugin` in the
+main `iskra` package). Every hook script in that derivation has `ISKRA_BIN` pinned to that build's
+`iskra` binary, so plugin and CLI never drift:
+
+```nix
+let
+  iskraPlugin = inputs.iskra.packages.${pkgs.stdenv.hostPlatform.system}.claude-plugin;
+in {
+  # Option A: pass the plugin directory to Claude Code (e.g. via wrapper or alias):
+  #   claude --plugin-dir ${iskraPlugin}
+  #
+  # Option B: symlink into a fixed path and register via `claude plugin marketplace add`:
+  xdg.dataFile."iskra/claude-plugin".source = iskraPlugin;
+
+  # Option C: wire hooks directly into ~/.claude/settings.json via home.file / programs.claude-code:
+  #   "${iskraPlugin}/hooks/agent-status.sh"
+  #   "${iskraPlugin}/hooks/agent-turn.sh"
+  #   "${iskraPlugin}/hooks/agent-session.sh"
+  #   "${iskraPlugin}/hooks/agent-follow.sh"
+}
+```
+
+**Non-Nix (Claude Code plugin marketplace — recommended):**
+
+```sh
+claude plugin marketplace add /path/to/iskra    # or git URL of this repo
+claude plugin install iskra@iskra
+```
+
+Or load directly from a checkout while developing:
+
+```sh
+claude --plugin-dir /path/to/iskra/contrib/claude-plugin
+```
+
+**Non-Nix (manual hooks in `~/.claude/settings.json` without the plugin):**
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-session.sh" }] }],
+    "SessionEnd":   [{ "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-session.sh" }] }],
+    "UserPromptSubmit": [{
+      "hooks": [
+        { "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" },
+        { "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-turn.sh" }
+      ]
+    }],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] },
+      { "matcher": "Edit|MultiEdit|Write", "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-follow.sh" }] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt",  "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs approval\" permission" }] },
+      { "matcher": "elicitation_dialog", "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs input\" question" }] }
+    ],
+    "Stop": [{
+      "hooks": [
+        { "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh done" },
+        { "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-turn.sh" }
+      ]
+    }]
+  }
+}
+```
+
+Remove any hand-written iskra hooks from `~/.claude/settings.json` if you later install the plugin,
+otherwise they will run twice.
 
 ---
 
-## 5. Neovim Integration (`smart-splits.nvim` & `claudecode.nvim`)
+## 5. Neovim Integration (`smart-splits.nvim`, `claudecode.nvim`, & Follow Mode)
 
 **Open hinted paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path opens it in a Neovim that is already running in the same tab (only that tab; a floating popup counts as the active tab) and focuses that pane. Relative paths resolve against the source pane's directory; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed. With no Neovim in the tab, the path is copied instead.
 
-Drop-in Lua shims are included under `contrib/nvim/`:
+**Neovim follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. The server only returns the same-tab pane PIDs (`FindEditor`); the CLI probes the Neovim socket and sends one non-blocking msgpack-rpc notification directly so high-frequency edits never touch the daemon loop:
+
+- If the edited file is already loaded and unmodified in Neovim, it runs `:checktime` immediately (even with follow mode off).
+- If `vim.g.iskra_follow` is enabled (and you are in Normal mode), Neovim opens or reuses a normal non-floating window, jumps to the edited line range, centers it, and flashes the changed lines (`IskraFollowFlash`, default 1.5 s) without stealing `iskra` pane focus.
+- Any script or other agent can call it directly: `iskra editor reveal src/main.rs --line 42 --end-line 50 --flash` (pass `--force` to jump even when `vim.g.iskra_follow` is off, or `--json` for structured output).
+
+Drop-in Lua shims are included under `contrib/nvim/` (and installed to `$out/share/iskra/nvim/` in the `iskra` Nix package):
+- **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, and `statusline()` helper. (Works standalone too with `:let g:iskra_follow = 1`.)
 - **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`).
 - **[contrib/nvim/claudecode-iskra.lua](../contrib/nvim/claudecode-iskra.lua):** `:IskraAgentSplit`, `:IskraAgentPopup`, `:IskraSendSelection`, and `:IskraStatus` commands wired directly to `iskra` CLI (`--json` layout lookup + `iskra send`).
+
+### Installing the Neovim shims
+
+**Home Manager (`programs.neovim`):**
+
+```nix
+# Using the flake source needs no build; alternatively use `${iskra}/share/iskra/nvim`.
+programs.neovim.extraLuaConfig = ''
+  dofile("${inputs.iskra}/contrib/nvim/iskra-follow.lua").setup({
+    enabled = false,     -- toggle live with :IskraFollow
+    keymap = "<leader>if",
+  })
+  dofile("${inputs.iskra}/contrib/nvim/smart-splits-iskra.lua").setup()
+  dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
+'';
+```
+
+Or if you manage `~/.config/nvim` as separate Lua files in Home Manager (or nixvim / lazy.nvim):
+
+```nix
+xdg.configFile."nvim/lua/iskra-nvim".source = "${inputs.iskra}/contrib/nvim";
+```
+
+Then in your Neovim config (`init.lua` or plugin spec):
+
+```lua
+require("iskra-nvim.iskra-follow").setup({ enabled = false, keymap = "<leader>if" })
+require("iskra-nvim.smart-splits-iskra").setup()
+require("iskra-nvim.claudecode-iskra").setup({ agent = "claude" })
+```
+
+**NixOS (system-wide, `programs.neovim.configure.customRC`):**
+
+```nix
+programs.neovim.configure.customRC = ''
+  lua << EOF
+  dofile("${inputs.iskra}/contrib/nvim/iskra-follow.lua").setup({ enabled = false })
+  dofile("${inputs.iskra}/contrib/nvim/smart-splits-iskra.lua").setup()
+  dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
+  EOF
+'';
+```
+
+**Non-Nix (`~/.config/nvim/init.lua`):**
+
+```lua
+local iskra_nvim = "/path/to/iskra/contrib/nvim"
+dofile(iskra_nvim .. "/iskra-follow.lua").setup({
+  enabled = false,       -- start off; toggle with :IskraFollow (or set true for always-on)
+  flash_ms = 1500,
+  keymap = "<leader>if",
+})
+dofile(iskra_nvim .. "/smart-splits-iskra.lua").setup()
+dofile(iskra_nvim .. "/claudecode-iskra.lua").setup({ agent = "claude" })
+```

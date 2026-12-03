@@ -1662,6 +1662,7 @@ impl App {
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }
             | ServerMsg::WaitResult { .. }
+            | ServerMsg::EditorCandidates { .. }
             | ServerMsg::UiPromptResponse { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
                 if let Some(prev) = self.modal.take()

@@ -71,6 +71,11 @@
               install -Dm644 contrib/shell/iskra.plugin.zsh \
                 "$out/share/zsh/plugins/iskra/iskra.plugin.zsh"
 
+              # Neovim integration shims (follow mode, smart-splits, claudecode bridge).
+              for f in contrib/nvim/*.lua; do
+                install -Dm644 "$f" "$out/share/iskra/nvim/$(basename "$f")"
+              done
+
               plugin="$out/share/iskra/claude-plugin"
               mkdir -p "$(dirname "$plugin")"
               cp -r contrib/claude-plugin "$plugin"
