@@ -1,6 +1,6 @@
 # Slice 9 — Headless E2E and proof artifacts (plan)
 
-- **Status:** In progress — 9A and 9B done, 9C started (2026-12-03); 9B still wants a manual pass on a live compositor
+- **Status:** In progress — 9A and 9B done, 9C started (2026-12-03). The Wayland shell passed an automated smoke under headless sway; client-side title bar and notification actions still want a manual pass
 - **Date:** 2026-12-03
 - **Builds on:** 7G.2 (hidden, pinned sessions; `iskra wait --screen-contains`), `PROTOCOL_VERSION = 27`.
   No wire change expected.
@@ -226,10 +226,24 @@ Where the result differs from the sketch above:
   and the agent clock still read `Instant::now()` in the loop. `AppCore::new`, `on_focus`,
   `on_configure` and `tick(now)` are 9C's first job, since the harness is their second caller.
 
-Verification so far: clippy, the existing tests and `nix flake check`. Nothing here is on the frame
-path, so the bench gate was not rerun. **Still owed: a manual pass on a live compositor** over
-clipboard copy and paste (pane and palette), title bar move/resize/menu/double-click, notification
-actions, and the cursor shape over links and resize borders.
+Verification: clippy, the existing tests, `nix flake check`, and a one-off smoke of the real
+`iskra-gui` binary under headless sway with lavapipe (2026-12-03, driven by hand; see 9G for how).
+Nothing here is on the frame path, so the bench gate was not rerun.
+
+| Shell path | Smoke result |
+| :--- | :--- |
+| Start, configure, render (prompt, tab bar, hints overlay, split, toast) | pass |
+| Keyboard through SCTK → `KeyInput` → server | pass |
+| `SetTitle` (OSC 2 seen in the compositor's window tree) | pass |
+| `SetClipboard` (hint yank, double-click word, drag selection; read back with `wl-paste`) | pass |
+| `RequestPaste` of our own selection and of another client's | pass |
+| `OpenUrl` from a hint and from Ctrl+click (a stub `xdg-open` recorded the URL) | pass |
+| Pointer: wheel scrollback, click to focus a pane | pass |
+| Config file change picked up live; decoration-mode request | pass |
+| Closing the window exits 0 and leaves the session running | pass |
+| Client-side title bar: move, resize, menu, double-click, buttons | **not covered** (sway decorates server-side) |
+| Notification actions and `Raise` | **not covered** (no D-Bus in the smoke session) |
+| Cursor shape | **not observable** |
 
 ## 9C — Headless harness and first scenarios (started)
 
@@ -353,11 +367,35 @@ fake agent; `wt add` / `wt finish` in a temp repo; `editor reveal` against headl
 
 ## 9G — Smoke under a real compositor (optional)
 
-`nix run .#e2e-wayland`: headless wlroots compositor (`WLR_BACKENDS=headless`, pixman renderer),
-lavapipe, the real `iskra-gui` binary, `wtype` for keys, `grim` for a screenshot, `wl-paste` for the
-clipboard. Two or three scenarios covering only what 9C fakes: surface creation and configure, xkb
-translation, the real clipboard, client-side decorations. Slow and timing-sensitive, so it stays out of
-`nix flake check` until it has proven stable.
+`nix run .#e2e-wayland`: headless sway (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`,
+`WLR_LIBINPUT_NO_DEVICES=1`, `xwayland disable`), lavapipe for the client (`VK_ICD_FILENAMES`), the
+real `iskra-gui` binary, `grim` for screenshots, `wl-paste` / `wl-copy` for the clipboard, and
+`swaymsg` for the window tree and for closing the window. A handful of scenarios covering only what
+9C fakes. Slow and timing-sensitive, so it stays out of `nix flake check` until it has proven stable.
+
+What the manual run on 2026-12-03 established:
+
+- **`wtype` and `wlrctl` cannot drive iskra.** Both upload a throwaway keymap that gives each
+  character an arbitrary key code. iskra reads the physical key, so shortcuts never match and
+  whichever characters land on the codes of Escape, Backspace, Tab or Enter act as those keys.
+  Input has to come from a virtual keyboard with a real US keymap (`xkbcli compile-keymap`) and
+  real evdev codes. That needs our own small injector: `zwp_virtual_keyboard_v1` plus
+  `zwlr_virtual_pointer_v1`, both in crates already in `Cargo.lock`.
+- **Keep one injector process per step sequence and warm it up.** A seat switches to a new
+  keyboard on its first key and that key can be lost, so the injector spends a bare Shift first.
+  A virtual pointer must exist long enough for the client to bind `wl_pointer` (about 250 ms)
+  before its first event; a tool that creates a pointer per command loses every event.
+- **Isolate the session.** A private `XDG_RUNTIME_DIR` (short path: Unix socket names are capped
+  at 108 bytes), `--socket` and `--config` of its own, `SHELL=/bin/sh`, no
+  `DBUS_SESSION_BUS_ADDRESS`, and a stub `xdg-open` first on `PATH`. Otherwise the smoke opens
+  the developer's browser and posts to their notification daemon.
+- **Out of reach under sway:** client-side decorations (sway always decorates server-side) and
+  notification actions (they need a session bus with a notification service). Covering the title
+  bar means a second compositor without `xdg-decoration`, and one that still accepts a virtual
+  keyboard and pointer.
+
+The same run showed lavapipe working with `wgpu` 25 on a Wayland surface outside the Nix sandbox,
+which is half of the 9D spike.
 
 ## 9H — `AGENTS.md` and docs
 
