@@ -21,5 +21,8 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wgpu = "25"
 zbus = "5.19"
 
+[dev-dependencies]
+iskra-server = { workspace = true, features = ["testing"] }
+
 [lints]
 workspace = true

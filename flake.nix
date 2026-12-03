@@ -64,6 +64,14 @@
             # `iskra-cli` tests build throwaway git repos and worktrees (fork / review).
             nativeCheckInputs = [ pkgs.git ];
 
+            # The GUI's headless scenarios and text-shaping tests need a font, and the sandbox
+            # has none. Pin one so they run here with the same cell metrics on every machine.
+            preCheck = ''
+              export FONTCONFIG_FILE=${
+                pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }
+              }
+            '';
+
             # Claude Code plugin (hooks + skills) from the same commit as the binary, with its
             # hooks pinned to this build's `iskra` (still overridable with $ISKRA_BIN).
             postInstall = ''

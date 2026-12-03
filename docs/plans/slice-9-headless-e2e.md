@@ -1,6 +1,6 @@
 # Slice 9 — Headless E2E and proof artifacts (plan)
 
-- **Status:** In progress — 9A and 9B done (2026-12-03); 9B still wants a manual pass on a live compositor
+- **Status:** In progress — 9A and 9B done, 9C started (2026-12-03); 9B still wants a manual pass on a live compositor
 - **Date:** 2026-12-03
 - **Builds on:** 7G.2 (hidden, pinned sessions; `iskra wait --screen-contains`), `PROTOCOL_VERSION = 27`.
   No wire change expected.
@@ -231,7 +231,29 @@ path, so the bench gate was not rerun. **Still owed: a manual pass on a live com
 clipboard copy and paste (pane and palette), title bar move/resize/menu/double-click, notification
 actions, and the cursor shape over links and resize borders.
 
-## 9C — Headless harness and first scenarios
+## 9C — Headless harness and first scenarios (started)
+
+**In place:** `AppCore::start(AppInit)` plus `on_focus`, `on_modifiers`, `on_configure` /
+`after_configure`, `tick(now)` and `read_server`, used by the Wayland shell and by the harness;
+`ServerClient::connect`; the harness in `crates/iskra-gui/src/app/headless.rs` (`start`, `key`,
+`type_text`, `wait_until`, `wait_line`, `screen`, `effects`, a transcript written on drop to
+`target/e2e/<scenario>/transcript.txt`); and three scenarios in `app/scenarios.rs`: hinting an OSC 8
+link opens its target, a hint yank reaches the clipboard and pastes back into the pane, and the leader
+key splits a pane and moves focus. They take about 60 ms together and run in `nix flake check`.
+
+The harness plays the platform's part for effects that expect an answer: it keeps a clipboard for
+`SetClipboard` / `RequestPaste` and replies `NotifierEvent::Shown` to tagged notifications.
+
+**Fonts:** the sandbox has none, and `TextEngine` cannot start without one (the older text tests
+skip there). The package's `preCheck` now sets `FONTCONFIG_FILE` to a config with only DejaVu, so
+scenarios and text tests run in the sandbox with fixed cell metrics. That settles open question 2.
+
+**Still to do:** pointer input in the harness (`click`, `drag`, `scroll`), the remaining scenarios in
+the table below, checked-in transcripts for the flows where the sequence is the contract, and time
+injection where a scenario needs toasts or the agent clock to advance. `tick` takes `now`, but the
+agent clock and several timestamps inside `AppCore` still read the wall clock.
+
+The original sketch follows.
 
 `iskra_gui::app::headless` (test/feature gated), using `TestServer` from 9A:
 
@@ -386,6 +408,6 @@ written from then on.
 ## Open questions
 
 1. Does lavapipe work inside the Nix sandbox with `wgpu` 25 (9D spike)?
-2. Which font do sandboxed tests resolve today, and do we vendor one for stable metrics?
+2. ~~Which font do sandboxed tests resolve today?~~ None; the check phase now pins DejaVu (see 9C).
 3. Should `Harness` also be reachable as a binary (`iskra-gui --headless --script`) so scenarios can be
    run ad hoc without writing a Rust test? Not needed for the goal; revisit after 9C.

@@ -24,6 +24,14 @@ cargo run -p iskra-cli -- <verb>             # `iskra` CLI binary
 
 Tests are inline `#[cfg(test)]` modules inside source files; there are no separate `tests/` dirs.
 
+## Testing
+
+- Prove user-visible behaviour end to end. A feature that crosses PTY → server → IPC → GUI gets a headless scenario in `crates/iskra-gui/src/app/scenarios.rs`, written with the feature. The harness (`app/headless.rs`) runs a real server and PTY against the real `AppCore` with no window: drive it with `key("ctrl+shift+h")` / `type_text(..)`, wait with `wait_until` / `wait_line`, and assert on GUI state and on the `PlatformEffect`s it asked for. Server-only behaviour uses `iskra_server::testing::TestServer`.
+- Keep boundary tests for pure input → output code: parsers and codecs (`iskra-proto`, `iskra-vt`, `iskra-config`), layout, path/symlink security checks, geometry. Test through the public boundary.
+- Don't test private helpers, restate the implementation, or mock internal modules. A test that breaks on a refactor that changed no behaviour gets rewritten at a boundary or deleted.
+- Scenarios wait on conditions, never sleep. Fake only what lives outside the repo (agent CLIs, the desktop); use the real PTY, server, git and Neovim.
+- Finish a feature by running its scenario (`cargo test -p iskra-gui scenarios::<name>`) and pointing at the artifact, `target/e2e/<scenario>/transcript.txt`.
+
 Benchmarks / perf regression gate (headless, no GPU):
 
 ```bash

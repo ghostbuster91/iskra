@@ -877,6 +877,7 @@ dependencies = [
  "cursor-icon",
  "iskra-config",
  "iskra-proto",
+ "iskra-server",
  "iskra-vt",
  "libc",
  "pollster",

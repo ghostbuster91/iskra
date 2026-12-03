@@ -1,0 +1,438 @@
+//! Headless driver for [`AppCore`]: a real `iskra-server` with real PTYs, the real GUI logic and
+//! IPC, but no window, no GPU and a scripted keyboard. Scenarios in `scenarios.rs` use it to
+//! prove a user flow end to end and leave a transcript in `target/e2e/<scenario>/`.
+
+use std::fmt::Write as _;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use calloop::generic::Generic;
+use calloop::{EventLoop, Interest, Mode, PostAction};
+use iskra_config::Config;
+use iskra_proto::WireKeyAction;
+use iskra_server::testing::{TestServer, WAIT_TIMEOUT};
+use iskra_vt::Key;
+
+use super::{AppCore, AppInit};
+use crate::client::ServerClient;
+use crate::input::{InputMods, KeyInput};
+use crate::notify::NotifierEvent;
+use crate::platform::{PlatformEffect, WindowInfo};
+
+/// The pieces the event loop's callbacks reach.
+struct State {
+    core: AppCore,
+    socket: PathBuf,
+}
+
+/// One GUI attached to one private server. Dropping it writes the transcript.
+pub struct Harness {
+    name: String,
+    transcript: String,
+    /// Every effect the GUI asked for, in order, without repeated cursor requests.
+    effects: Vec<PlatformEffect>,
+    /// What a paste would deliver; set by `SetClipboard` effects.
+    clipboard: String,
+    next_notification_id: u32,
+    event_loop: EventLoop<'static, State>,
+    state: State,
+    // Last, so the GUI disconnects before its server stops.
+    _server: TestServer,
+}
+
+impl Harness {
+    /// Start a server, attach a GUI to session `main` and wait for its first pane.
+    pub fn start(name: &str) -> Self {
+        let server = TestServer::start();
+        // Returns once the socket accepts connections.
+        drop(server.connect());
+        let client = ServerClient::connect(server.socket()).expect("connect GUI client");
+
+        let event_loop: EventLoop<'static, State> = EventLoop::try_new().expect("event loop");
+        let handle = event_loop.handle();
+        let (agent_send_tx, agent_send_rx) = calloop::channel::channel();
+        handle
+            .insert_source(agent_send_rx, |event, _, st: &mut State| {
+                if let calloop::channel::Event::Msg(done) = event {
+                    st.core.handle_agent_send_prepared(done);
+                }
+            })
+            .expect("agent-send channel");
+        let (theme_events_tx, theme_events_rx) = calloop::channel::channel();
+        handle
+            .insert_source(theme_events_rx, |event, _, st: &mut State| {
+                if let calloop::channel::Event::Msg(ev) = event {
+                    st.core.handle_theme_worker_event(ev);
+                }
+            })
+            .expect("theme channel");
+
+        let mut core = AppCore::start(AppInit {
+            config: Config::default(),
+            config_path: server.dir().join("gui-config.toml"),
+            explicit_config: false,
+            client,
+            session_name: "main".to_string(),
+            initial_toast: None,
+            agent_send_tx,
+            theme_events_tx,
+        })
+        .expect("attach");
+
+        let fd = core.client.as_fd().as_raw_fd();
+        // The fd lives in `core.client`, which outlives the loop's use of it (see field order).
+        let source = Generic::new(
+            unsafe { BorrowedFd::borrow_raw(fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+        handle
+            .insert_source(source, |_, _, st: &mut State| {
+                Ok(if st.core.read_server(&st.socket) {
+                    PostAction::Continue
+                } else {
+                    PostAction::Remove
+                })
+            })
+            .expect("server socket source");
+
+        // What a compositor's first configure does: a window with server-side decorations.
+        core.on_configure(
+            None,
+            None,
+            WindowInfo {
+                client_decorations: false,
+                ..WindowInfo::INITIAL
+            },
+        );
+        core.after_configure();
+
+        let mut harness = Self {
+            name: name.to_string(),
+            transcript: format!("# {name}\n"),
+            effects: Vec::new(),
+            clipboard: String::new(),
+            next_notification_id: 1,
+            event_loop,
+            state: State {
+                core,
+                socket: server.socket().to_path_buf(),
+            },
+            _server: server,
+        };
+        harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
+        harness
+    }
+
+    pub fn core(&self) -> &AppCore {
+        &self.state.core
+    }
+
+    pub fn effects(&self) -> &[PlatformEffect] {
+        &self.effects
+    }
+
+    /// One turn of the GUI loop: dispatch what arrived, tick, carry out effects, draw.
+    pub fn pump(&mut self) {
+        self.event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut self.state)
+            .expect("dispatch");
+        self.state.core.tick(Instant::now());
+        self.run_effects();
+        let _ = self.state.core.client.flush();
+        // Without a renderer this only acknowledges the frame, which keeps the server sending.
+        self.state.core.draw_if_needed();
+    }
+
+    /// Stand in for the platform: remember the clipboard, answer pastes and notifications.
+    fn run_effects(&mut self) {
+        while !self.state.core.effects.is_empty() {
+            for effect in std::mem::take(&mut self.state.core.effects) {
+                if matches!(effect, PlatformEffect::SetCursor(_))
+                    && self.last_cursor() == Some(&effect)
+                {
+                    continue;
+                }
+                let _ = writeln!(self.transcript, "  effect {effect:?}");
+                match &effect {
+                    PlatformEffect::SetClipboard(text) => self.clipboard = text.clone(),
+                    PlatformEffect::RequestPaste(target) => {
+                        let text = self.clipboard.clone();
+                        self.state.core.on_paste(*target, text);
+                    }
+                    PlatformEffect::Notify(notification) => {
+                        if let Some(tag) = notification.tag {
+                            let id = self.next_notification_id;
+                            self.next_notification_id += 1;
+                            self.state
+                                .core
+                                .handle_notifier_event(NotifierEvent::Shown { tag, id });
+                        }
+                    }
+                    _ => {}
+                }
+                self.effects.push(effect);
+            }
+        }
+    }
+
+    fn last_cursor(&self) -> Option<&PlatformEffect> {
+        self.effects
+            .iter()
+            .rev()
+            .find(|e| matches!(e, PlatformEffect::SetCursor(_)))
+    }
+
+    /// Pump until `probe` returns `Some`, failing the test with the screen and the effects so
+    /// far after [`WAIT_TIMEOUT`]. `what` completes "timed out waiting for …".
+    pub fn wait_until<T>(
+        &mut self,
+        what: &str,
+        mut probe: impl FnMut(&AppCore, &[PlatformEffect]) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            if let Some(found) = probe(&self.state.core, &self.effects) {
+                let _ = writeln!(self.transcript, "wait: {what}");
+                return found;
+            }
+            if Instant::now() >= deadline {
+                let _ = writeln!(self.transcript, "TIMEOUT waiting for {what}");
+                panic!(
+                    "timed out waiting for {what}\n--- screen ---\n{}\n--- effects ---\n{:#?}",
+                    self.screen(),
+                    self.effects
+                );
+            }
+            self.pump();
+        }
+    }
+
+    /// The focused pane as the GUI has decoded it, one line per row, trailing blanks trimmed.
+    pub fn screen(&self) -> String {
+        screen_of(&self.state.core)
+    }
+
+    /// Wait until some row of the focused pane, trimmed, equals `line`.
+    pub fn wait_line(&mut self, line: &str) {
+        let what = format!("a screen line {line:?}");
+        self.wait_until(&what, |core, _| {
+            screen_of(core)
+                .lines()
+                .any(|row| row.trim() == line)
+                .then_some(())
+        });
+    }
+
+    /// Press and release one chord, e.g. `"ctrl+shift+h"`, `"tab"`, `"a"`, `"?"`.
+    pub fn key(&mut self, chord: &str) {
+        let _ = writeln!(self.transcript, "key {chord}");
+        let (mods, key, utf8) = parse_chord(chord);
+        self.press(mods, key, utf8);
+        self.pump();
+    }
+
+    /// Type text on a US keyboard; `\n` is Enter.
+    pub fn type_text(&mut self, text: &str) {
+        let _ = writeln!(self.transcript, "type {text:?}");
+        for ch in text.chars() {
+            if ch == '\n' {
+                self.press(InputMods::default(), Key::Enter, None);
+                continue;
+            }
+            let (key, shift) =
+                us_key(ch).unwrap_or_else(|| panic!("no US key types {ch:?}; use `key`"));
+            let mods = InputMods {
+                shift,
+                ..InputMods::default()
+            };
+            self.press(mods, key, Some(ch));
+        }
+        self.pump();
+    }
+
+    fn press(&mut self, mods: InputMods, key: Key, ch: Option<char>) {
+        let core = &mut self.state.core;
+        core.on_modifiers(mods);
+        for action in [WireKeyAction::Press, WireKeyAction::Release] {
+            let input = KeyInput::new(key, ch, ch.map(String::from));
+            core.handle_key_tagged(input, action, "(headless)");
+        }
+        core.on_modifiers(InputMods::default());
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = writeln!(self.transcript, "--- final screen ---\n{}", self.screen());
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")));
+        let dir = target.join("e2e").join(&self.name);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join("transcript.txt"), &self.transcript);
+        }
+    }
+}
+
+fn screen_of(core: &AppCore) -> String {
+    let Some(frame) = core.focused_pane.and_then(|p| core.frames.get(&p)) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for row in 0..frame.rows {
+        let mut line = String::new();
+        for col in 0..frame.cols {
+            match frame.cell(row, col).map(|c| c.text.as_str()) {
+                Some(text) if !text.is_empty() => line.push_str(text),
+                _ => line.push(' '),
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// `"ctrl+shift+h"` → modifiers, physical key and the text it types (none with Ctrl/Alt/Logo).
+fn parse_chord(chord: &str) -> (InputMods, Key, Option<char>) {
+    let mut mods = InputMods::default();
+    let mut parts: Vec<&str> = chord.split('+').collect();
+    // A trailing `+` is the plus key itself ("ctrl++").
+    let key_tok = match parts.pop() {
+        Some("") => "+",
+        Some(tok) => tok,
+        None => panic!("empty chord"),
+    };
+    for part in parts {
+        match part {
+            "ctrl" => mods.ctrl = true,
+            "alt" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "logo" | "super" => mods.logo = true,
+            other => panic!("unknown modifier {other:?} in chord {chord:?}"),
+        }
+    }
+    let named = match key_tok {
+        "enter" => Some(Key::Enter),
+        "tab" => Some(Key::Tab),
+        "escape" | "esc" => Some(Key::Escape),
+        "backspace" => Some(Key::Backspace),
+        "delete" => Some(Key::Delete),
+        "up" => Some(Key::ArrowUp),
+        "down" => Some(Key::ArrowDown),
+        "left" => Some(Key::ArrowLeft),
+        "right" => Some(Key::ArrowRight),
+        "page_up" => Some(Key::PageUp),
+        "page_down" => Some(Key::PageDown),
+        "home" => Some(Key::Home),
+        "end" => Some(Key::End),
+        _ => None,
+    };
+    if let Some(key) = named {
+        return (mods, key, None);
+    }
+    if key_tok == "space" {
+        return (mods, Key::Space, Some(' '));
+    }
+    let mut chars = key_tok.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        panic!("unknown key {key_tok:?} in chord {chord:?}");
+    };
+    let (key, needs_shift) =
+        us_key(ch).unwrap_or_else(|| panic!("no US key for {ch:?} in chord {chord:?}"));
+    mods.shift |= needs_shift;
+    let typed = if mods.ctrl || mods.alt || mods.logo {
+        None
+    } else if mods.shift {
+        Some(ch.to_ascii_uppercase())
+    } else {
+        Some(ch)
+    };
+    (mods, key, typed)
+}
+
+/// The US-layout key that types `ch`, and whether it needs Shift.
+fn us_key(ch: char) -> Option<(Key, bool)> {
+    const LETTERS: [Key; 26] = [
+        Key::KeyA,
+        Key::KeyB,
+        Key::KeyC,
+        Key::KeyD,
+        Key::KeyE,
+        Key::KeyF,
+        Key::KeyG,
+        Key::KeyH,
+        Key::KeyI,
+        Key::KeyJ,
+        Key::KeyK,
+        Key::KeyL,
+        Key::KeyM,
+        Key::KeyN,
+        Key::KeyO,
+        Key::KeyP,
+        Key::KeyQ,
+        Key::KeyR,
+        Key::KeyS,
+        Key::KeyT,
+        Key::KeyU,
+        Key::KeyV,
+        Key::KeyW,
+        Key::KeyX,
+        Key::KeyY,
+        Key::KeyZ,
+    ];
+    const DIGITS: [Key; 10] = [
+        Key::Digit0,
+        Key::Digit1,
+        Key::Digit2,
+        Key::Digit3,
+        Key::Digit4,
+        Key::Digit5,
+        Key::Digit6,
+        Key::Digit7,
+        Key::Digit8,
+        Key::Digit9,
+    ];
+    Some(match ch {
+        'a'..='z' => (LETTERS[(ch as u8 - b'a') as usize], false),
+        'A'..='Z' => (LETTERS[(ch as u8 - b'A') as usize], true),
+        '0'..='9' => (DIGITS[(ch as u8 - b'0') as usize], false),
+        ' ' => (Key::Space, false),
+        ')' => (Key::Digit0, true),
+        '!' => (Key::Digit1, true),
+        '@' => (Key::Digit2, true),
+        '#' => (Key::Digit3, true),
+        '$' => (Key::Digit4, true),
+        '%' => (Key::Digit5, true),
+        '^' => (Key::Digit6, true),
+        '&' => (Key::Digit7, true),
+        '*' => (Key::Digit8, true),
+        '(' => (Key::Digit9, true),
+        '`' => (Key::Backquote, false),
+        '~' => (Key::Backquote, true),
+        '-' => (Key::Minus, false),
+        '_' => (Key::Minus, true),
+        '=' => (Key::Equal, false),
+        '+' => (Key::Equal, true),
+        '[' => (Key::BracketLeft, false),
+        '{' => (Key::BracketLeft, true),
+        ']' => (Key::BracketRight, false),
+        '}' => (Key::BracketRight, true),
+        '\\' => (Key::Backslash, false),
+        '|' => (Key::Backslash, true),
+        ';' => (Key::Semicolon, false),
+        ':' => (Key::Semicolon, true),
+        '\'' => (Key::Quote, false),
+        '"' => (Key::Quote, true),
+        ',' => (Key::Comma, false),
+        '<' => (Key::Comma, true),
+        '.' => (Key::Period, false),
+        '>' => (Key::Period, true),
+        '/' => (Key::Slash, false),
+        '?' => (Key::Slash, true),
+        _ => return None,
+    })
+}

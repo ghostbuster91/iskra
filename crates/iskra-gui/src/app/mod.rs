@@ -7,7 +7,8 @@
 //! binary feeds it events and carries those effects out.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
@@ -15,12 +16,17 @@ use iskra_config::{
     BUILTIN_THEME_NAMES, ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette,
 };
 use iskra_proto::{
-    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PaneId, ServerMsg, TabId, WireAgentState,
-    WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireKeyAction,
-    WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent, WirePlacement,
-    WireProgressState, WireScrollbar, WireTurnMeta, WireUiPromptResult,
+    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg,
+    TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
+    WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
+    WirePlacement, WireProgressState, WireScrollbar, WireTurnMeta, WireUiPromptResult,
 };
 use iskra_vt::{Frame, Key, Rgb};
+
+#[cfg(test)]
+mod headless;
+#[cfg(test)]
+mod scenarios;
 
 use crate::agent_cli::{AgentCliDone, AgentCliOutcome};
 use crate::agent_send;
@@ -322,7 +328,310 @@ pub struct AppCore {
     pub incoming: Vec<ServerMsg>,
 }
 
+/// What [`AppCore::start`] needs from whoever hosts it.
+pub struct AppInit {
+    pub config: Config,
+    pub config_path: PathBuf,
+    /// The config file was named explicitly, so its theme is pushed to the server.
+    pub explicit_config: bool,
+    /// A fresh connection; `start` performs the handshake on it.
+    pub client: ServerClient,
+    pub session_name: String,
+    /// Shown at startup, e.g. for a config that failed to load.
+    pub initial_toast: Option<Toast>,
+    /// Sending halves of loop channels whose receivers call
+    /// [`AppCore::handle_agent_send_prepared`] and [`AppCore::handle_theme_worker_event`].
+    pub agent_send_tx: calloop::channel::Sender<AgentSendPrepared>,
+    pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
+
+/// Title of the window before any pane has set one.
+pub fn initial_window_title(session_name: &str) -> String {
+    format!("iskra [{session_name}]")
+}
+
 impl AppCore {
+    /// Build the GUI state for `session_name` and attach to it: `Hello`, `Attach` sized from the
+    /// configured window size, and the agent-status subscription that drives notifications.
+    /// The window is not configured yet; call [`Self::on_configure`] once it is.
+    pub fn start(init: AppInit) -> io::Result<Self> {
+        let AppInit {
+            config,
+            config_path,
+            explicit_config,
+            mut client,
+            session_name,
+            initial_toast,
+            agent_send_tx,
+            theme_events_tx,
+        } = init;
+        let text = TextEngine::with_options(
+            config.font.family.as_deref(),
+            config.font.size,
+            config.font.line_height,
+            1.0,
+        );
+        let m = text.metrics();
+        let bar_h = tab_bar_height(m.height);
+        let init_w = config.window.width;
+        let init_h = config.window.height;
+        let init_pad = config.window.padding;
+        let init_cols = ((init_w as f32 - init_pad * 2.0) / m.width)
+            .floor()
+            .max(1.0) as u16;
+        // First guess assumes we draw the title bar; the first configure corrects it.
+        let init_titlebar_h = if config.window.titlebar {
+            Decorations::titlebar_height(1.0, m.height)
+        } else {
+            0.0
+        };
+        let init_rows = ((init_h as f32 - bar_h - init_titlebar_h - init_pad * 2.0) / m.height)
+            .floor()
+            .max(1.0) as u16;
+
+        client.send(&ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })?;
+        client.send(&ClientMsg::Attach {
+            session: Some(session_name.clone()),
+            cols: init_cols,
+            rows: init_rows,
+            cell_width_px: m.width.round() as u32,
+            cell_height_px: m.height.round() as u32,
+        })?;
+        // Agent status changes across every session drive desktop notifications.
+        let _ = client.send(&ClientMsg::SubscribeEvents {
+            enabled: true,
+            session: None,
+            filters: vec!["status.changed".to_string(), "pane.exited".to_string()],
+        });
+        if explicit_config {
+            let _ = client.send(&ClientMsg::SetTheme {
+                theme: config.wire_theme(),
+            });
+        }
+
+        let fallback_frame = Frame::blank(
+            init_cols,
+            init_rows,
+            Rgb::new(
+                config.theme.foreground.r,
+                config.theme.foreground.g,
+                config.theme.foreground.b,
+            ),
+            Rgb::new(
+                config.theme.background.r,
+                config.theme.background.g,
+                config.theme.background.b,
+            ),
+        );
+        let core = Self {
+            reported_refresh_mhz: 0,
+            window_info: WindowInfo::INITIAL,
+            effects: Vec::new(),
+            window_title: initial_window_title(&session_name),
+            titlebar_hover: None,
+            titlebar_pressed: None,
+            last_titlebar_click: None,
+            config_path,
+            chrome_colors: config.chrome_colors(),
+            font_size_offset_pt: 0.0,
+            renderer: None,
+            text,
+            client,
+            session_name,
+            focused_pane: None,
+            layout: None,
+            frames: HashMap::new(),
+            pane_scrollbars: HashMap::new(),
+            pane_mouse_tracking: HashMap::new(),
+            pane_placements: HashMap::new(),
+            images: ImageAssembler::default(),
+            fallback_frame,
+            tab_hitboxes: Vec::new(),
+            sidebar_hitboxes: Vec::new(),
+            attention_jump_pending: false,
+            agent_send: None,
+            focus_recency: HashMap::new(),
+            focus_seq: 0,
+            preview_captured: None,
+            agent_clock_tick: Instant::now(),
+            notifier_actions: None,
+            agent_send_tx,
+            theme_events_tx,
+            theme_catalog: builtin_theme_entries(),
+            theme_cache: HashMap::new(),
+            theme_loading: HashSet::new(),
+            theme_commit_pending: None,
+            resync_requested: false,
+            agent_seen: HashMap::new(),
+            agent_notices: HashMap::new(),
+            pane_notice: HashMap::new(),
+            pending_notices: HashMap::new(),
+            next_notice_tag: 1,
+            activation_tokens: HashMap::new(),
+            modal_rows: Vec::new(),
+            modal_bounds: ModalBounds::default(),
+            sidebar: SidebarState::new(config.sidebar.enabled, config.sidebar.width_cols),
+            modal: None,
+            overview_subscribed: false,
+            pending_focus_moves: VecDeque::new(),
+            kitty_flags: 0,
+            last_title: String::new(),
+            mouse_drag: None,
+            copy_mode: None,
+            pending_extract_exits: VecDeque::new(),
+            yank_highlight: None,
+            last_click: None,
+            pointer_buttons_down: 0,
+            mouse_captured_pane: None,
+            rename_tab: None,
+            pane_pick: None,
+            attention_tabs: HashSet::new(),
+            pane_progress: HashMap::new(),
+            hovered_link: None,
+            last_link_query: None,
+            last_pointer_pos: None,
+            pending_hyperlink_hint: None,
+            toast: initial_toast,
+            logical_width: init_w,
+            logical_height: init_h,
+            scale_factor: 1,
+            configured: false,
+            focused: true,
+            show_overlay: false,
+            debug_keys: env_flag("ISKRA_DEBUG_KEYS"),
+            debug_mouse: env_flag("ISKRA_DEBUG_MOUSE"),
+            debug_render: env_flag("ISKRA_DEBUG_RENDER"),
+            start_time: Instant::now(),
+            modifiers: InputMods::default(),
+            keys: KeyDispatcher::with_config(config.keys.clone()),
+            needs_redraw: true,
+            theme_preview: None,
+            pending_frame_ack: None,
+            last_ipc_ms: 0.0,
+            last_ipc_msgs: 0,
+            last_frame_seq: 0,
+            exit: false,
+            exit_error: false,
+            detach_requested: false,
+            incoming: Vec::with_capacity(32),
+            config,
+        };
+        core.spawn_theme_catalog_refresh();
+        Ok(core)
+    }
+
+    /// The window gained or lost keyboard focus.
+    pub fn on_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            self.keys.cancel_leader();
+        }
+        let _ = self.client.send(&ClientMsg::WindowFocus { focused });
+        self.request_redraw();
+    }
+
+    pub fn on_modifiers(&mut self, mods: InputMods) {
+        let ctrl_changed = mods.ctrl != self.modifiers.ctrl;
+        self.modifiers = mods;
+        if ctrl_changed {
+            self.refresh_hovered_link();
+        }
+    }
+
+    /// The window manager (re)configured the window. `None` keeps a dimension. Resizes the
+    /// renderer if there is one; follow with [`Self::after_configure`] once any renderer the
+    /// host creates on first configure is in place.
+    pub fn on_configure(&mut self, width: Option<u32>, height: Option<u32>, info: WindowInfo) {
+        self.logical_width = width.unwrap_or(self.logical_width).max(64);
+        self.logical_height = height.unwrap_or(self.logical_height).max(64);
+        self.configured = true;
+        self.window_info = info;
+        let (pw, ph) = self.physical_size();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.resize(pw, ph);
+        }
+    }
+
+    /// Tell the server the new grid size and draw.
+    pub fn after_configure(&mut self) {
+        self.send_resize();
+        self.request_redraw();
+        self.draw_if_needed();
+    }
+
+    /// Housekeeping once per loop iteration: expire the toast and the yank flash, and age the
+    /// agent clocks.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(ref t) = self.toast
+            && now >= t.expires_at
+        {
+            self.toast = None;
+            self.request_redraw();
+        }
+        if let Some((_, expires_at)) = self.yank_highlight
+            && now >= expires_at
+        {
+            self.yank_highlight = None;
+            self.request_redraw();
+        }
+        self.tick_agent_clock();
+    }
+
+    /// The server socket is readable: handle everything it sent. Returns `false` once the
+    /// connection is finished (closed or broken) and `exit` is set; `socket_path` is only
+    /// for the message printed then.
+    pub fn read_server(&mut self, socket_path: &Path) -> bool {
+        let ipc_t0 = if self.debug_render {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.incoming.clear();
+        match self.client.read_messages(&mut self.incoming) {
+            Ok(eof) => {
+                let mut msgs = std::mem::take(&mut self.incoming);
+                let count = msgs.len();
+                for msg in msgs.drain(..) {
+                    self.handle_server_msg(msg);
+                }
+                self.incoming = msgs;
+                if let Some(t0) = ipc_t0 {
+                    self.last_ipc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    self.last_ipc_msgs += count;
+                }
+                if eof {
+                    if !self.detach_requested && !self.exit {
+                        eprintln!(
+                            "iskra-gui: server at {} closed the connection unexpectedly",
+                            socket_path.display()
+                        );
+                        self.exit_error = true;
+                    }
+                    self.exit = true;
+                    return false;
+                }
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "iskra-gui: IPC error on {}: {err} (protocol mismatch with running iskra-server?)",
+                    socket_path.display()
+                );
+                self.exit_error = true;
+                self.exit = true;
+                false
+            }
+        }
+    }
+
     pub fn physical_size(&self) -> (u32, u32) {
         let s = self.scale_factor.max(1) as u32;
         (
