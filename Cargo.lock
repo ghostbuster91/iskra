@@ -873,6 +873,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
+ "cursor-icon",
  "iskra-config",
  "iskra-proto",
  "iskra-vt",

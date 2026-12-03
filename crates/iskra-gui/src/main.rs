@@ -17,7 +17,7 @@ use iskra_gui::client::{ServerClient, apply_wire_update, find_sibling_binary};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::{self, HintAction};
 use iskra_gui::images::ImageAssembler;
-use iskra_gui::input::{InputMods, KeyInput};
+use iskra_gui::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use iskra_gui::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, is_modifier_key, to_wire_key_event, translate_mods,
 };
@@ -26,6 +26,7 @@ use iskra_gui::palette::{
     ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
 };
 use iskra_gui::pane_pick::{PanePick, PickUnavailable};
+use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use iskra_gui::renderer::{
     GpuRenderer, HoveredLink, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene,
     YankHighlight, tab_bar_height,
@@ -125,6 +126,8 @@ use iskra_vt::{Frame, Key, Rgb};
 
 mod wayland;
 use wayland::keys::{evdev_to_ghostty_key, input_mods, key_input};
+use wayland::pointer::pointer_input;
+use wayland::window::{window_info, xdg_resize_edge};
 
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -144,15 +147,12 @@ use smithay_client_toolkit::reexports::client::protocol::{
     wl_data_device, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
 };
 use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
-use smithay_client_toolkit::reexports::csd_frame::{WindowManagerCapabilities, WindowState};
-use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keysym, Modifiers, RepeatInfo,
 };
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler,
-    ThemeSpec, ThemedPointer,
+    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -268,10 +268,10 @@ struct App {
     pointer_seat: Option<wl_seat::WlSeat>,
     /// Cursor last set on the pointer (reset on enter, when the compositor forgets it).
     cursor_icon: Option<CursorIcon>,
-    /// Who draws decorations, from the last configure (`Client` until told otherwise).
-    decoration_mode: DecorationMode,
-    window_state: WindowState,
-    wm_capabilities: WindowManagerCapabilities,
+    /// Decorations, state and capabilities from the last configure.
+    window_info: WindowInfo,
+    /// Requests to the platform queued by the GUI logic; see `run_effects`.
+    effects: Vec<PlatformEffect>,
     /// Current toplevel title, mirrored into the client-side title bar.
     window_title: String,
     titlebar_hover: Option<TitlebarButton>,
@@ -463,11 +463,9 @@ impl App {
                 let theme_changed = new_cfg.theme != self.config.theme;
                 let titlebar_changed = new_cfg.window.titlebar != self.config.window.titlebar;
                 if titlebar_changed {
-                    self.window
-                        .request_decoration_mode(Some(if new_cfg.window.titlebar {
-                            DecorationMode::Server
-                        } else {
-                            DecorationMode::Client
+                    self.effects
+                        .push(PlatformEffect::Window(WindowOp::RequestDecorations {
+                            server: new_cfg.window.titlebar,
                         }));
                     if !new_cfg.window.titlebar {
                         self.titlebar_hover = None;
@@ -565,7 +563,7 @@ impl App {
     }
 
     fn set_window_title(&mut self, title: String) {
-        self.window.set_title(title.clone());
+        self.effects.push(PlatformEffect::SetTitle(title.clone()));
         if title != self.window_title {
             self.window_title = title;
             self.request_redraw();
@@ -577,9 +575,8 @@ impl App {
     fn decorations(&self) -> Decorations {
         let (pw, ph) = self.physical_size();
         let scale = self.scale_factor.max(1) as f32;
-        if self.decoration_mode != DecorationMode::Client
-            || self.window_state.contains(WindowState::FULLSCREEN)
-        {
+        let info = self.window_info;
+        if !info.client_decorations || info.fullscreen {
             return Decorations::none(pw as f32, ph as f32, scale);
         }
         let titlebar_h = if self.config.window.titlebar {
@@ -587,14 +584,14 @@ impl App {
         } else {
             0.0
         };
-        let resizable = if self.window_state.contains(WindowState::MAXIMIZED) {
+        let resizable = if info.maximized {
             ResizableEdges::NONE
         } else {
             ResizableEdges {
-                top: !self.window_state.contains(WindowState::TILED_TOP),
-                bottom: !self.window_state.contains(WindowState::TILED_BOTTOM),
-                left: !self.window_state.contains(WindowState::TILED_LEFT),
-                right: !self.window_state.contains(WindowState::TILED_RIGHT),
+                top: !info.tiled_top,
+                bottom: !info.tiled_bottom,
+                left: !info.tiled_left,
+                right: !info.tiled_right,
             }
         };
         Decorations {
@@ -603,41 +600,28 @@ impl App {
             scale,
             titlebar_h,
             resizable,
-            minimize: self
-                .wm_capabilities
-                .contains(WindowManagerCapabilities::MINIMIZE),
-            maximize: self
-                .wm_capabilities
-                .contains(WindowManagerCapabilities::MAXIMIZE),
+            minimize: info.can_minimize,
+            maximize: info.can_maximize,
         }
     }
 
-    fn toggle_maximized(&self) {
-        if self.window_state.contains(WindowState::MAXIMIZED) {
-            self.window.unset_maximized();
-        } else {
-            self.window.set_maximized();
-        }
+    fn toggle_maximized(&mut self) {
+        let maximize = !self.window_info.maximized;
+        self.effects
+            .push(PlatformEffect::Window(WindowOp::SetMaximized(maximize)));
     }
 
     fn set_cursor(&mut self, icon: CursorIcon) {
-        if self.cursor_icon == Some(icon) {
-            return;
-        }
-        if let Some(ptr) = self.pointer.as_ref()
-            && ptr.set_cursor(&self.conn, icon).is_ok()
-        {
-            self.cursor_icon = Some(icon);
-        }
+        self.effects.push(PlatformEffect::SetCursor(icon));
     }
 
     /// Title bar / resize-border half of pointer handling. `y` is in surface pixels;
     /// returns `true` when the event was consumed and must not reach the scene.
-    fn handle_decoration_pointer(&mut self, ev: &PointerEvent, x: f32, y: f32) -> bool {
+    fn handle_decoration_pointer(&mut self, ev: &PointerInput, x: f32, y: f32) -> bool {
         let deco = self.decorations();
         let hit = deco.hit(x, y);
         let dragging = self.mouse_drag.is_some() || self.mouse_captured_pane.is_some();
-        let hover = if matches!(ev.kind, PointerEventKind::Leave { .. }) || dragging {
+        let hover = if ev.kind == PointerKind::Leave || dragging {
             None
         } else {
             match hit {
@@ -654,14 +638,12 @@ impl App {
             self.request_redraw();
         }
         match ev.kind {
-            PointerEventKind::Enter { .. } => {
-                self.cursor_icon = None;
+            PointerKind::Enter => {
                 self.last_pointer_pos = Some((x, y));
                 self.update_cursor(hit, x, y - deco.titlebar_h);
                 false
             }
-            PointerEventKind::Leave { .. } => {
-                self.cursor_icon = None;
+            PointerKind::Leave => {
                 self.last_pointer_pos = None;
                 if self.hovered_link.take().is_some() {
                     self.last_link_query = None;
@@ -674,7 +656,7 @@ impl App {
                 }
                 false
             }
-            PointerEventKind::Motion { .. } => {
+            PointerKind::Motion => {
                 self.last_pointer_pos = Some((x, y));
                 if self.titlebar_pressed.is_some() {
                     return true;
@@ -688,23 +670,20 @@ impl App {
                 }
                 !dragging && hit != DecorationHit::Content
             }
-            PointerEventKind::Press { button, serial, .. } => {
+            PointerKind::Press(button) => {
                 if hit == DecorationHit::Content {
                     return false;
                 }
-                self.last_serial = serial;
-                let Some(seat) = self.pointer_seat.clone() else {
-                    return true;
-                };
                 match (hit, button) {
-                    (DecorationHit::Resize(edge), BTN_LEFT) => {
-                        self.window.resize(&seat, serial, xdg_resize_edge(edge));
+                    (DecorationHit::Resize(edge), PointerButton::Left) => {
+                        self.effects
+                            .push(PlatformEffect::Window(WindowOp::Resize(edge)));
                     }
-                    (DecorationHit::Button(b), BTN_LEFT) => {
+                    (DecorationHit::Button(b), PointerButton::Left) => {
                         self.titlebar_pressed = Some(b);
                         self.request_redraw();
                     }
-                    (DecorationHit::Titlebar, BTN_LEFT) => {
+                    (DecorationHit::Titlebar, PointerButton::Left) => {
                         let now = Instant::now();
                         let max_dist = DOUBLE_CLICK_MAX_DIST_LOGICAL * deco.scale;
                         let double = self.last_titlebar_click.is_some_and(|(t, lx, ly)| {
@@ -712,33 +691,29 @@ impl App {
                                 && (x - lx).abs() <= max_dist
                                 && (y - ly).abs() <= max_dist
                         });
-                        if double
-                            && self
-                                .wm_capabilities
-                                .contains(WindowManagerCapabilities::MAXIMIZE)
-                        {
+                        if double && self.window_info.can_maximize {
                             self.last_titlebar_click = None;
                             self.toggle_maximized();
                         } else {
                             self.last_titlebar_click = Some((now, x, y));
-                            self.window.move_(&seat, serial);
+                            self.effects.push(PlatformEffect::Window(WindowOp::Move));
                         }
                     }
-                    (DecorationHit::Titlebar | DecorationHit::Button(_), BTN_RIGHT)
-                        if self
-                            .wm_capabilities
-                            .contains(WindowManagerCapabilities::WINDOW_MENU) =>
+                    (DecorationHit::Titlebar | DecorationHit::Button(_), PointerButton::Right)
+                        if self.window_info.can_window_menu =>
                     {
-                        let (lx, ly) = ev.position;
-                        self.window
-                            .show_window_menu(&seat, serial, (lx as i32, ly as i32));
+                        self.effects
+                            .push(PlatformEffect::Window(WindowOp::ShowMenu {
+                                x: ev.x as i32,
+                                y: ev.y as i32,
+                            }));
                     }
                     _ => {}
                 }
                 true
             }
-            PointerEventKind::Release { button, .. } => {
-                if button != BTN_LEFT {
+            PointerKind::Release(button) => {
+                if button != PointerButton::Left {
                     return false;
                 }
                 let Some(pressed) = self.titlebar_pressed.take() else {
@@ -747,14 +722,17 @@ impl App {
                 self.request_redraw();
                 if hit == DecorationHit::Button(pressed) {
                     match pressed {
-                        TitlebarButton::Minimize => self.window.set_minimized(),
+                        TitlebarButton::Minimize => {
+                            self.effects
+                                .push(PlatformEffect::Window(WindowOp::Minimize));
+                        }
                         TitlebarButton::Maximize => self.toggle_maximized(),
                         TitlebarButton::Close => self.close_window(),
                     }
                 }
                 true
             }
-            PointerEventKind::Axis { .. } => hit != DecorationHit::Content,
+            PointerKind::Axis { .. } => hit != DecorationHit::Content,
         }
     }
 
@@ -973,7 +951,7 @@ impl App {
         if let Some(id) = self.pane_notice.remove(&pane) {
             self.agent_notices.remove(&id);
             self.activation_tokens.remove(&id);
-            self.notifier.close(id);
+            self.effects.push(PlatformEffect::CloseNotification(id));
         }
         self.pending_notices.retain(|_, n| n.pane != pane);
     }
@@ -1023,7 +1001,8 @@ impl App {
         }
         let tag = self.next_notice_tag;
         self.next_notice_tag += 1;
-        let queued = self.notifier.show(Notification {
+        // If the notifier can't take it, a `NotifierEvent::Failed` retires the pending notice.
+        self.effects.push(PlatformEffect::Notify(Notification {
             summary,
             body,
             actions,
@@ -1033,19 +1012,17 @@ impl App {
                 Urgency::Normal
             },
             tag: Some(tag),
-        });
-        if queued {
-            self.pending_notices.insert(
-                tag,
-                AgentNotice {
-                    pane,
-                    session_name,
-                    state,
-                    since_ms,
-                    approve_key,
-                },
-            );
-        }
+        }));
+        self.pending_notices.insert(
+            tag,
+            AgentNotice {
+                pane,
+                session_name,
+                state,
+                since_ms,
+                approve_key,
+            },
+        );
     }
 
     fn handle_agent_cli_done(&mut self, done: AgentCliDone) {
@@ -1068,16 +1045,16 @@ impl App {
             NotifierEvent::Shown { tag, id } => {
                 let Some(notice) = self.pending_notices.remove(&tag) else {
                     // Retired before the daemon answered.
-                    self.notifier.close(id);
+                    self.effects.push(PlatformEffect::CloseNotification(id));
                     return;
                 };
                 if self.agent_seen.get(&notice.pane) != Some(&(notice.state, notice.since_ms)) {
-                    self.notifier.close(id);
+                    self.effects.push(PlatformEffect::CloseNotification(id));
                     return;
                 }
                 if let Some(old) = self.pane_notice.insert(notice.pane, id) {
                     self.agent_notices.remove(&old);
-                    self.notifier.close(old);
+                    self.effects.push(PlatformEffect::CloseNotification(old));
                 }
                 self.agent_notices.insert(id, notice);
             }
@@ -1118,24 +1095,9 @@ impl App {
         }
     }
 
-    /// Ask the compositor to focus our window: with the notification daemon's token when it
-    /// sent one (GNOME, KDE), otherwise with a token we request ourselves, which compositors
-    /// treat as "focus" or "demands attention" depending on policy.
     fn raise_window(&mut self, token: Option<String>) {
-        let Some(activation) = self.activation.as_ref() else {
-            return;
-        };
-        match token {
-            Some(token) => activation.activate::<App>(self.window.wl_surface(), token),
-            None => activation.request_token(
-                &self.qh,
-                RequestData {
-                    app_id: Some("iskra".to_string()),
-                    seat_and_serial: None,
-                    surface: Some(self.window.wl_surface().clone()),
-                },
-            ),
-        }
+        self.effects
+            .push(PlatformEffect::Window(WindowOp::Raise { token }));
     }
 
     /// Keep the waiting-agent preview in step with the sidebar selection; `force` recaptures
@@ -1353,21 +1315,9 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Tell the server the refresh rate of the fastest output the window is on, so it paces
-    /// unprompted frames to what the display can show (interactive input stays 0 ms).
-    fn report_display_refresh(&mut self) {
-        let millihertz = self
-            .surface_outputs
-            .iter()
-            .filter_map(|o| self.output_state.info(o))
-            .filter_map(|info| {
-                info.modes
-                    .iter()
-                    .find(|m| m.current)
-                    .map(|m| m.refresh_rate)
-            })
-            .max()
-            .map_or(0, |r| u32::try_from(r).unwrap_or(0));
+    /// Tell the server the refresh rate of the fastest output the window is on (0 = unknown),
+    /// so it paces unprompted frames to what the display can show (interactive input stays 0 ms).
+    fn set_display_refresh(&mut self, millihertz: u32) {
         // Keep the last known display rate while transiently off-output (e.g. moving between
         // monitors or hidden) instead of resetting the server back to its 250 fps fallback.
         if millihertz == 0 {
@@ -1461,7 +1411,7 @@ impl App {
                 decorations: self.decorations(),
                 title: &self.window_title,
                 focused: self.focused,
-                maximized: self.window_state.contains(WindowState::MAXIMIZED),
+                maximized: self.window_info.maximized,
                 hovered: self.titlebar_hover,
                 pressed: self
                     .titlebar_pressed
@@ -1609,16 +1559,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.clipboard_text = text;
-        if let Some(dd) = &self.data_device {
-            let source = self.data_device_manager.create_copy_paste_source(
-                &self.qh,
-                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
-            );
-            source.set_selection(dd, self.last_serial);
-            self.copy_source = Some(source);
-            let _ = self.conn.flush();
-        }
+        self.effects.push(PlatformEffect::SetClipboard(text));
     }
 
     fn flash_yank_highlight(&mut self, pane: PaneId, start_row: u64, end_row: u64) {
@@ -1851,7 +1792,7 @@ impl App {
             ServerMsg::DesktopNotification { pane, title, body } => {
                 self.mark_background_pane_attention(pane);
                 if !self.focused {
-                    self.notifier.show(Notification {
+                    self.effects.push(PlatformEffect::Notify(Notification {
                         summary: if title.is_empty() {
                             "iskra".to_string()
                         } else {
@@ -1861,7 +1802,7 @@ impl App {
                         actions: Vec::new(),
                         urgency: Urgency::Normal,
                         tag: None,
-                    });
+                    }));
                 }
                 self.toast = Some(Toast {
                     title,
@@ -1907,7 +1848,7 @@ impl App {
                     } else if let Some(url) = uri
                         && flash::is_openable_url(&url)
                     {
-                        spawn_open_url(&url);
+                        self.effects.push(PlatformEffect::OpenUrl(url.clone()));
                         let preview: String = url.chars().take(48).collect();
                         self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                     }
@@ -2165,20 +2106,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Entry point for Wayland key events: log the raw event, then hand it on platform-neutral.
-    fn handle_wl_key(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
-        if self.debug_keys {
-            eprintln!(
-                "[iskra:keys] +{}ms {action:?}{tag} raw={} key={:?} keysym={:#x}",
-                self.start_time.elapsed().as_millis(),
-                event.raw_code,
-                evdev_to_ghostty_key(event.raw_code),
-                event.keysym.raw(),
-            );
-        }
-        self.handle_key_tagged(key_input(event), action, tag);
     }
 
     fn pane_scrollbar(&self, pane: PaneId, frame: &Frame) -> WireScrollbar {
@@ -2563,7 +2490,7 @@ impl App {
             HintAction::Open => {
                 self.copy_mode = None;
                 if flash::is_openable_url(&text) {
-                    spawn_open_url(&text);
+                    self.effects.push(PlatformEffect::OpenUrl(text.clone()));
                     let preview: String = text.chars().take(48).collect();
                     self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                 } else if text.contains('/') {
@@ -2864,26 +2791,17 @@ impl App {
     }
 
     fn spawn_layout_from_palette(&mut self, layout_name: &str) {
-        let cli = find_sibling_binary("iskra");
         let focused_cwd = self.layout.as_ref().and_then(|l| {
             l.panes
                 .iter()
                 .find(|p| p.focused)
                 .and_then(|p| p.cwd.clone())
         });
-        let mut cmd = std::process::Command::new(&cli);
-        cmd.arg("layout-apply")
-            .arg(layout_name)
-            .arg("--session")
-            .arg(&self.session_name);
-        if let Some(ref cwd) = focused_cwd {
-            cmd.arg("--cwd").arg(cwd);
-        }
-        let _ = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        self.effects.push(PlatformEffect::ApplyLayout {
+            layout: layout_name.to_string(),
+            session: self.session_name.clone(),
+            cwd: focused_cwd,
+        });
     }
 
     fn complete_modal_outcome(&mut self, outcome: ModalOutcome) {
@@ -3265,16 +3183,8 @@ impl App {
             }
             LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    let tx = self.agent_cli_tx.clone();
-                    agent_cli::spawn(
-                        find_sibling_binary("iskra"),
-                        self.socket_path.clone(),
-                        kind,
-                        pane,
-                        move |done| {
-                            let _ = tx.send(done);
-                        },
-                    );
+                    self.effects
+                        .push(PlatformEffect::RunAgentCli { kind, pane });
                 }
             }
             LocalAction::SendLastOutputToAgent if action == WireKeyAction::Press => {
@@ -3572,99 +3482,686 @@ impl App {
     }
 
     fn paste_into_modal(&mut self) {
-        if let Some(dd) = &self.data_device
-            && let Some(offer) = dd.data().selection_offer()
-            && let Some(mime) = offer.with_mime_types(choose_text_mime)
-            && let Ok(pipe) = offer.receive(mime)
-        {
-            let _ = self.conn.flush();
-            set_fd_nonblocking(pipe.as_raw_fd());
-            let mut buf: Vec<u8> = Vec::new();
-            let _ = self
-                .loop_handle
-                .insert_source(pipe, move |(), file, app: &mut App| {
-                    const MAX_MODAL_PASTE_BYTES: usize = 64 * 1024;
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        match (&**file).read(&mut chunk) {
-                            Ok(0) => {
-                                if !buf.is_empty() {
-                                    let text = String::from_utf8_lossy(&buf).into_owned();
-                                    if app.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
-                                        app.request_redraw();
-                                    }
-                                }
-                                return PostAction::Remove;
-                            }
-                            Ok(n) => {
-                                let take = n.min(MAX_MODAL_PASTE_BYTES.saturating_sub(buf.len()));
-                                buf.extend_from_slice(&chunk[..take]);
-                                if buf.len() >= MAX_MODAL_PASTE_BYTES {
-                                    let text = String::from_utf8_lossy(&buf).into_owned();
-                                    if app.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
-                                        app.request_redraw();
-                                    }
-                                    return PostAction::Remove;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                return PostAction::Continue;
-                            }
-                            Err(_) => return PostAction::Remove,
-                        }
-                    }
-                });
+        self.effects
+            .push(PlatformEffect::RequestPaste(PasteTarget::Modal));
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        if let Some(pane) = self.focused_pane {
+            self.effects
+                .push(PlatformEffect::RequestPaste(PasteTarget::Pane(pane)));
+        }
+    }
+
+    /// Clipboard text asked for with `PlatformEffect::RequestPaste` has arrived.
+    fn on_paste(&mut self, target: PasteTarget, text: String) {
+        if text.is_empty() {
             return;
         }
-        if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
-            let text = self.clipboard_text.clone();
-            if self.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
-                self.request_redraw();
+        match target {
+            PasteTarget::Pane(pane) => {
+                let _ = self.client.send(&ClientMsg::Paste { pane, text });
+                let _ = self.client.flush();
+            }
+            PasteTarget::Modal => {
+                if self.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
+                    self.request_redraw();
+                }
             }
         }
     }
 
-    fn paste_from_clipboard(&mut self) {
-        let Some(pane) = self.focused_pane else {
+    /// One pointer event. Positions arrive in logical surface coordinates.
+    fn on_pointer(&mut self, ev: &PointerInput) {
+        let scale = self.scale_factor.max(1) as f32;
+        let mods_bits = translate_mods(&self.modifiers).0;
+        let px = ev.x as f32 * scale;
+        let surface_y = ev.y as f32 * scale;
+        if self.handle_decoration_pointer(ev, px, surface_y) {
+            return;
+        }
+        // Everything below works in scene space, which starts under the title bar.
+        let py = surface_y - self.decorations().titlebar_h;
+        match ev.kind {
+            PointerKind::Press(button) => {
+                if self.show_overlay {
+                    if matches!(
+                        button,
+                        PointerButton::Left | PointerButton::Right | PointerButton::Middle
+                    ) {
+                        self.show_overlay = false;
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                if self.modal.is_some() {
+                    if button == PointerButton::Left {
+                        if let Some(filtered_pos) = self
+                            .modal_rows
+                            .iter()
+                            .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                            .map(|h| h.filtered_pos)
+                        {
+                            if let Some(outcome) = self
+                                .modal
+                                .as_mut()
+                                .map(|m| m.handle_row_click(filtered_pos))
+                            {
+                                self.complete_modal_outcome(outcome);
+                            }
+                        } else if !self.modal_bounds.contains(px, py)
+                            && let Some(m) = self.modal.as_ref()
+                        {
+                            let origin = m.origin.clone();
+                            self.complete_modal_outcome(ModalOutcome::Cancelled {
+                                origin,
+                                reason: "closed",
+                            });
+                        }
+                    }
+                    return;
+                }
+                if let Some(pick) = self.pane_pick.as_ref() {
+                    // Left click on a labelled pane picks it; any other click cancels.
+                    let target = (button == PointerButton::Left)
+                        .then(|| self.pane_at_physical(px, py))
+                        .flatten()
+                        .filter(|p| pick.is_target(*p));
+                    self.finish_pane_pick(target);
+                    return;
+                }
+                // Check bottom tab pills first on left click.
+                if button == PointerButton::Left
+                    && let Some(hit) = self
+                        .tab_hitboxes
+                        .iter()
+                        .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                {
+                    self.mouse_drag = None;
+                    self.copy_mode = None;
+                    self.sidebar.focused = false;
+                    let _ = self.client.send(&ClientMsg::SelectTab {
+                        session: None,
+                        index: hit.index,
+                        create_if_missing: false,
+                    });
+                    return;
+                }
+
+                // Check collapsible Agent Sidebar rows on left click.
+                if button == PointerButton::Left
+                    && let Some(target) = self
+                        .sidebar_hitboxes
+                        .iter()
+                        .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                        .map(|h| h.target.clone())
+                {
+                    self.sidebar.focused = false;
+                    self.execute_sidebar_target(target);
+                    return;
+                }
+                if self.sidebar.focused {
+                    self.sidebar.focused = false;
+                    self.request_redraw();
+                }
+
+                let Some((pane, lx, ly, row, col)) = self.pane_hit_at_physical(px, py) else {
+                    return;
+                };
+                if self.focused_pane != Some(pane) {
+                    // Switching focus to another pane exits Copy Mode / Flash / Search on the
+                    // previous pane so jumping and selection never span across split panes.
+                    self.mouse_drag = None;
+                    if self.copy_mode.take().is_some() {
+                        self.request_redraw();
+                    }
+                    self.pending_focus_moves.push_back(false);
+                    let _ = self.client.send(&ClientMsg::FocusPane { pane });
+                }
+
+                // Ctrl+Left-Click opens an OSC 8 hyperlink or plain-text URL directly.
+                if button == PointerButton::Left && self.modifiers.ctrl {
+                    if let Some((query_col, _, _)) = self
+                        .frames
+                        .get(&pane)
+                        .and_then(|f| flash::osc8_span_at(f, row, col))
+                    {
+                        let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                            pane,
+                            row,
+                            col: query_col,
+                            open: true,
+                        });
+                        return;
+                    }
+                    if let Some((_, _, url)) = self
+                        .frames
+                        .get(&pane)
+                        .and_then(|f| flash::plain_url_at(f, row, col))
+                    {
+                        self.effects.push(PlatformEffect::OpenUrl(url.clone()));
+                        let preview: String = url.chars().take(48).collect();
+                        self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                        return;
+                    }
+                }
+
+                let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
+                let app_wants_mouse = !in_copy_mode
+                    && self
+                        .pane_mouse_tracking
+                        .get(&pane)
+                        .copied()
+                        .unwrap_or(false)
+                    && !self.modifiers.shift;
+                if self.debug_mouse {
+                    eprintln!(
+                        "[iskra:mouse] Press btn={button:?} pane={} pos=({lx:.1},{ly:.1}) cell=({row},{col}) in_cm={in_copy_mode} app_mouse={app_wants_mouse} shift={}",
+                        pane.0, self.modifiers.shift
+                    );
+                }
+
+                if app_wants_mouse {
+                    if let Some((wbtn, bit)) = button_to_wire(button) {
+                        self.pointer_buttons_down |= bit;
+                        self.mouse_captured_pane = Some(pane);
+                        self.mouse_drag = None;
+                        let _ = self.client.send(&ClientMsg::MouseInput {
+                            pane,
+                            event: WireMouseEvent {
+                                action: WireMouseAction::Press,
+                                button: Some(wbtn),
+                                mods: mods_bits,
+                                x_px: lx,
+                                y_px: ly,
+                                any_button_pressed: self.pointer_buttons_down != 0,
+                            },
+                        });
+                    }
+                } else if button == PointerButton::Left
+                    && let Some(frame) = self.frames.get(&pane).cloned()
+                {
+                    let sb = self.pane_scrollbar(pane, &frame);
+                    let abs_pos = (sb.offset + u64::from(row), col);
+                    let now = Instant::now();
+                    let click_count = match self.last_click {
+                        Some((prev_t, prev_p, prev_r, prev_c, prev_n))
+                            if prev_p == pane
+                                && prev_r == abs_pos.0
+                                && prev_c == abs_pos.1
+                                && now.duration_since(prev_t) <= Duration::from_millis(350) =>
+                        {
+                            (prev_n % 3) + 1
+                        }
+                        _ => 1,
+                    };
+                    self.last_click = Some((now, pane, abs_pos.0, abs_pos.1, click_count));
+
+                    if click_count == 1 {
+                        if let Some(ref mut cm) = self.copy_mode
+                            && cm.pane == pane
+                        {
+                            cm.cursor = abs_pos;
+                            cm.visual = None;
+                            cm.flash = None;
+                            cm.search.editing = false;
+                            cm.entered_for_prompt = false;
+                            self.request_redraw();
+                        }
+                        self.mouse_drag = Some(MouseDrag {
+                            pane,
+                            anchor: abs_pos,
+                            mode: SelectionMode::Char,
+                            active: false,
+                            always_exit_on_release: false,
+                        });
+                    } else {
+                        let mode = if click_count == 2 {
+                            SelectionMode::Word
+                        } else {
+                            SelectionMode::Line
+                        };
+                        let cm = match self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+                            Some(cm) => cm,
+                            None => self.copy_mode.insert(CopyMode::enter_at(pane, abs_pos)),
+                        };
+                        cm.start_mouse_selection(abs_pos, abs_pos, mode, &frame, sb);
+                        self.mouse_drag = Some(MouseDrag {
+                            pane,
+                            anchor: abs_pos,
+                            mode,
+                            active: true,
+                            always_exit_on_release: true,
+                        });
+                        self.request_redraw();
+                    }
+                }
+            }
+            PointerKind::Enter => {
+                self.refresh_hovered_link();
+            }
+            PointerKind::Motion => {
+                if self.show_overlay || self.modal.is_some() {
+                    return;
+                }
+                self.refresh_hovered_link();
+                if let Some(pane) = self.mouse_captured_pane {
+                    if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
+                        let _ = self.client.send(&ClientMsg::MouseInput {
+                            pane,
+                            event: WireMouseEvent {
+                                action: WireMouseAction::Motion,
+                                button: active_button_from_mask(self.pointer_buttons_down),
+                                mods: mods_bits,
+                                x_px: lx,
+                                y_px: ly,
+                                any_button_pressed: self.pointer_buttons_down != 0,
+                            },
+                        });
+                    }
+                } else if let Some(mut drag) = self.mouse_drag {
+                    if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
+                        && let Some(frame) = self.frames.get(&drag.pane).cloned()
+                    {
+                        let sb = self.pane_scrollbar(drag.pane, &frame);
+                        let abs_pos = (sb.offset + u64::from(row), col);
+                        if !drag.active {
+                            if abs_pos != drag.anchor {
+                                drag.active = true;
+                                self.mouse_drag = Some(drag);
+                                let cm =
+                                    match self.copy_mode.as_mut().filter(|cm| cm.pane == drag.pane)
+                                    {
+                                        Some(cm) => cm,
+                                        None => self
+                                            .copy_mode
+                                            .insert(CopyMode::enter_at(drag.pane, drag.anchor)),
+                                    };
+                                cm.start_mouse_selection(
+                                    drag.anchor,
+                                    abs_pos,
+                                    drag.mode,
+                                    &frame,
+                                    sb,
+                                );
+                                self.request_redraw();
+                            }
+                        } else if let Some(ref mut cm) = self.copy_mode
+                            && cm.pane == drag.pane
+                            && cm.cursor != abs_pos
+                        {
+                            cm.cursor = abs_pos;
+                            self.request_redraw();
+                        }
+                    }
+                } else if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py)
+                    && self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane)
+                    && self
+                        .pane_mouse_tracking
+                        .get(&pane)
+                        .copied()
+                        .unwrap_or(false)
+                    && !self.modifiers.shift
+                {
+                    // Forward hover motion when app requested any-event tracking (mode 1003).
+                    let _ = self.client.send(&ClientMsg::MouseInput {
+                        pane,
+                        event: WireMouseEvent {
+                            action: WireMouseAction::Motion,
+                            button: None,
+                            mods: mods_bits,
+                            x_px: lx,
+                            y_px: ly,
+                            any_button_pressed: false,
+                        },
+                    });
+                }
+            }
+            PointerKind::Release(button) => {
+                if let Some((wbtn, bit)) = button_to_wire(button)
+                    && (self.pointer_buttons_down & bit) != 0
+                {
+                    self.pointer_buttons_down &= !bit;
+                    let target = self
+                        .mouse_captured_pane
+                        .or_else(|| self.pane_at_physical(px, py));
+                    if self.pointer_buttons_down == 0 {
+                        self.mouse_captured_pane = None;
+                    }
+                    if let Some(pane) = target
+                        && let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py)
+                    {
+                        if self.debug_mouse {
+                            eprintln!(
+                                "[iskra:mouse] Release btn={button:?} pane={} pos=({lx:.1},{ly:.1})",
+                                pane.0
+                            );
+                        }
+                        let _ = self.client.send(&ClientMsg::MouseInput {
+                            pane,
+                            event: WireMouseEvent {
+                                action: WireMouseAction::Release,
+                                button: Some(wbtn),
+                                mods: mods_bits,
+                                x_px: lx,
+                                y_px: ly,
+                                any_button_pressed: self.pointer_buttons_down != 0,
+                            },
+                        });
+                    }
+                } else if button == PointerButton::Left
+                    && let Some(drag) = self.mouse_drag.take()
+                    && drag.active
+                {
+                    if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
+                        && let Some(frame) = self.frames.get(&drag.pane)
+                    {
+                        let sb = self.pane_scrollbar(drag.pane, frame);
+                        if let Some(ref mut cm) = self.copy_mode
+                            && cm.pane == drag.pane
+                        {
+                            cm.cursor = (sb.offset + u64::from(row), col);
+                        }
+                    }
+                    let exit_cm =
+                        drag.always_exit_on_release || self.config.copy_mode.exit_on_mouse_copy;
+                    self.finish_mouse_copy(drag.pane, exit_cm);
+                }
+            }
+            PointerKind::Axis {
+                vertical,
+                horizontal,
+            } => {
+                if self.show_overlay {
+                    return;
+                }
+                let v_steps = if vertical.discrete != 0 {
+                    vertical.discrete
+                } else if vertical.absolute.abs() > 0.5 {
+                    (vertical.absolute / 15.0).round() as i32
+                } else {
+                    0
+                };
+                if let Some(ref mut modal) = self.modal {
+                    if modal.handle_scroll(v_steps) {
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                let h_steps = if horizontal.discrete != 0 {
+                    horizontal.discrete
+                } else if horizontal.absolute.abs() > 0.5 {
+                    (horizontal.absolute / 15.0).round() as i32
+                } else {
+                    0
+                };
+                if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
+                    let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
+                    let app_wants_mouse = !in_copy_mode
+                        && self
+                            .pane_mouse_tracking
+                            .get(&pane)
+                            .copied()
+                            .unwrap_or(false)
+                        && !self.modifiers.shift;
+                    if app_wants_mouse {
+                        if v_steps != 0 {
+                            let wbtn = if v_steps < 0 {
+                                WireMouseButton::WheelUp
+                            } else {
+                                WireMouseButton::WheelDown
+                            };
+                            for _ in 0..v_steps.unsigned_abs().min(5) {
+                                let _ = self.client.send(&ClientMsg::MouseInput {
+                                    pane,
+                                    event: WireMouseEvent {
+                                        action: WireMouseAction::Press,
+                                        button: Some(wbtn),
+                                        mods: mods_bits,
+                                        x_px: lx,
+                                        y_px: ly,
+                                        any_button_pressed: self.pointer_buttons_down != 0,
+                                    },
+                                });
+                            }
+                        }
+                        if h_steps != 0 {
+                            let wbtn = if h_steps < 0 {
+                                WireMouseButton::WheelLeft
+                            } else {
+                                WireMouseButton::WheelRight
+                            };
+                            for _ in 0..h_steps.unsigned_abs().min(5) {
+                                let _ = self.client.send(&ClientMsg::MouseInput {
+                                    pane,
+                                    event: WireMouseEvent {
+                                        action: WireMouseAction::Press,
+                                        button: Some(wbtn),
+                                        mods: mods_bits,
+                                        x_px: lx,
+                                        y_px: ly,
+                                        any_button_pressed: self.pointer_buttons_down != 0,
+                                    },
+                                });
+                            }
+                        }
+                    } else if v_steps != 0 {
+                        let delta = v_steps as isize * 3;
+                        let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The Wayland side of `App`: carries out what the GUI logic queued in `effects`.
+impl App {
+    /// Entry point for Wayland key events: log the raw event, then hand it on platform-neutral.
+    fn handle_wl_key(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
+        if self.debug_keys {
+            eprintln!(
+                "[iskra:keys] +{}ms {action:?}{tag} raw={} key={:?} keysym={:#x}",
+                self.start_time.elapsed().as_millis(),
+                event.raw_code,
+                evdev_to_ghostty_key(event.raw_code),
+                event.keysym.raw(),
+            );
+        }
+        self.handle_key_tagged(key_input(event), action, tag);
+    }
+
+    /// Carry out queued effects, including any that doing so queues in turn.
+    fn run_effects(&mut self) {
+        while !self.effects.is_empty() {
+            let mut batch = std::mem::take(&mut self.effects);
+            for effect in batch.drain(..) {
+                self.run_effect(effect);
+            }
+            if self.effects.is_empty() {
+                // Keep the allocation for the next round.
+                self.effects = batch;
+            }
+        }
+    }
+
+    fn run_effect(&mut self, effect: PlatformEffect) {
+        match effect {
+            PlatformEffect::SetTitle(title) => self.window.set_title(title),
+            PlatformEffect::SetCursor(icon) => self.apply_cursor(icon),
+            PlatformEffect::SetClipboard(text) => self.set_selection(text),
+            PlatformEffect::RequestPaste(target) => self.start_paste(target),
+            PlatformEffect::OpenUrl(uri) => spawn_open_url(&uri),
+            PlatformEffect::Notify(notification) => {
+                let tag = notification.tag;
+                if !self.notifier.show(notification)
+                    && let Some(tag) = tag
+                {
+                    self.handle_notifier_event(NotifierEvent::Failed { tag });
+                }
+            }
+            PlatformEffect::CloseNotification(id) => self.notifier.close(id),
+            PlatformEffect::Window(op) => self.run_window_op(op),
+            PlatformEffect::RunAgentCli { kind, pane } => {
+                let tx = self.agent_cli_tx.clone();
+                agent_cli::spawn(
+                    find_sibling_binary("iskra"),
+                    self.socket_path.clone(),
+                    kind,
+                    pane,
+                    move |done| {
+                        let _ = tx.send(done);
+                    },
+                );
+            }
+            PlatformEffect::ApplyLayout {
+                layout,
+                session,
+                cwd,
+            } => {
+                let mut cmd = std::process::Command::new(find_sibling_binary("iskra"));
+                cmd.arg("layout-apply")
+                    .arg(layout)
+                    .arg("--session")
+                    .arg(session);
+                if let Some(cwd) = cwd {
+                    cmd.arg("--cwd").arg(cwd);
+                }
+                let _ = cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    }
+
+    fn run_window_op(&mut self, op: WindowOp) {
+        match op {
+            WindowOp::RequestDecorations { server } => {
+                self.window.request_decoration_mode(Some(if server {
+                    DecorationMode::Server
+                } else {
+                    DecorationMode::Client
+                }));
+            }
+            WindowOp::SetMaximized(true) => self.window.set_maximized(),
+            WindowOp::SetMaximized(false) => self.window.unset_maximized(),
+            WindowOp::Minimize => self.window.set_minimized(),
+            WindowOp::Raise { token } => self.activate_window(token),
+            // The rest act on the pointer press being handled.
+            WindowOp::Move | WindowOp::Resize(_) | WindowOp::ShowMenu { .. } => {
+                let Some(seat) = self.pointer_seat.as_ref() else {
+                    return;
+                };
+                let serial = self.last_serial;
+                match op {
+                    WindowOp::Move => self.window.move_(seat, serial),
+                    WindowOp::Resize(edge) => {
+                        self.window.resize(seat, serial, xdg_resize_edge(edge));
+                    }
+                    WindowOp::ShowMenu { x, y } => {
+                        self.window.show_window_menu(seat, serial, (x, y));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Set the pointer's cursor unless it already shows `icon` (`cursor_icon` is cleared
+    /// whenever the compositor forgets it).
+    fn apply_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == Some(icon) {
+            return;
+        }
+        if let Some(ptr) = self.pointer.as_ref()
+            && ptr.set_cursor(&self.conn, icon).is_ok()
+        {
+            self.cursor_icon = Some(icon);
+        }
+    }
+
+    /// Ask the compositor to focus our window: with the notification daemon's token when it
+    /// sent one (GNOME, KDE), otherwise with a token we request ourselves, which compositors
+    /// treat as "focus" or "demands attention" depending on policy.
+    fn activate_window(&mut self, token: Option<String>) {
+        let Some(activation) = self.activation.as_ref() else {
             return;
         };
+        match token {
+            Some(token) => activation.activate::<App>(self.window.wl_surface(), token),
+            None => activation.request_token(
+                &self.qh,
+                RequestData {
+                    app_id: Some("iskra".to_string()),
+                    seat_and_serial: None,
+                    surface: Some(self.window.wl_surface().clone()),
+                },
+            ),
+        }
+    }
+
+    /// Scan the outputs the window is on and report the fastest refresh rate.
+    fn report_display_refresh(&mut self) {
+        let millihertz = self
+            .surface_outputs
+            .iter()
+            .filter_map(|o| self.output_state.info(o))
+            .filter_map(|info| {
+                info.modes
+                    .iter()
+                    .find(|m| m.current)
+                    .map(|m| m.refresh_rate)
+            })
+            .max()
+            .map_or(0, |r| u32::try_from(r).unwrap_or(0));
+        self.set_display_refresh(millihertz);
+    }
+
+    /// Take the Wayland selection with `text`.
+    fn set_selection(&mut self, text: String) {
+        self.clipboard_text = text;
+        if let Some(dd) = &self.data_device {
+            let source = self.data_device_manager.create_copy_paste_source(
+                &self.qh,
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            );
+            source.set_selection(dd, self.last_serial);
+            self.copy_source = Some(source);
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Read the selection for `target`. The Wayland request is flushed at once and the pipe is
+    /// read asynchronously on the event loop, so pasting (from other apps or from our own
+    /// selection) can never deadlock.
+    fn start_paste(&mut self, target: PasteTarget) {
         if let Some(dd) = &self.data_device
             && let Some(offer) = dd.data().selection_offer()
             && let Some(mime) = offer.with_mime_types(choose_text_mime)
             && let Ok(pipe) = offer.receive(mime)
         {
-            // Flush the Wayland request immediately and read the pipe asynchronously via calloop
-            // so pasting (both from external apps and from our own selection) can never deadlock.
             let _ = self.conn.flush();
             set_fd_nonblocking(pipe.as_raw_fd());
+            let max_bytes = target.max_bytes();
             let mut buf: Vec<u8> = Vec::new();
             let _ = self
                 .loop_handle
                 .insert_source(pipe, move |(), file, app: &mut App| {
-                    const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
                     let mut chunk = [0u8; 16 * 1024];
                     loop {
                         match (&**file).read(&mut chunk) {
                             Ok(0) => {
-                                if !buf.is_empty() {
-                                    let text = String::from_utf8_lossy(&buf).into_owned();
-                                    if !text.is_empty() {
-                                        let _ = app.client.send(&ClientMsg::Paste { pane, text });
-                                        let _ = app.client.flush();
-                                    }
-                                }
+                                app.finish_paste(target, &buf);
                                 return PostAction::Remove;
                             }
                             Ok(n) => {
-                                let take = n.min(MAX_PASTE_BYTES.saturating_sub(buf.len()));
+                                let take = n.min(max_bytes.saturating_sub(buf.len()));
                                 buf.extend_from_slice(&chunk[..take]);
-                                if buf.len() >= MAX_PASTE_BYTES {
-                                    let text = String::from_utf8_lossy(&buf).into_owned();
-                                    if !text.is_empty() {
-                                        let _ = app.client.send(&ClientMsg::Paste { pane, text });
-                                        let _ = app.client.flush();
-                                    }
+                                if buf.len() >= max_bytes {
+                                    app.finish_paste(target, &buf);
                                     return PostAction::Remove;
                                 }
                             }
@@ -3678,12 +4175,16 @@ impl App {
                 });
             return;
         }
+        // No offer to read: fall back to the text we put on the clipboard ourselves.
         if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
-            let _ = self.client.send(&ClientMsg::Paste {
-                pane,
-                text: self.clipboard_text.clone(),
-            });
-            let _ = self.client.flush();
+            let text = self.clipboard_text.clone();
+            self.on_paste(target, text);
+        }
+    }
+
+    fn finish_paste(&mut self, target: PasteTarget, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.on_paste(target, String::from_utf8_lossy(bytes).into_owned());
         }
     }
 }
@@ -3818,9 +4319,7 @@ impl WindowHandler for App {
         self.logical_width = new_w.max(64);
         self.logical_height = new_h.max(64);
         self.configured = true;
-        self.decoration_mode = configure.decoration_mode;
-        self.window_state = configure.state;
-        self.wm_capabilities = configure.capabilities;
+        self.window_info = window_info(&configure);
 
         let (pw, ph) = self.physical_size();
         if self.renderer.is_none() {
@@ -4035,25 +4534,12 @@ impl KeyboardHandler for App {
     }
 }
 
-fn xdg_resize_edge(edge: ResizeEdge) -> xdg_toplevel::ResizeEdge {
-    match edge {
-        ResizeEdge::Top => xdg_toplevel::ResizeEdge::Top,
-        ResizeEdge::Bottom => xdg_toplevel::ResizeEdge::Bottom,
-        ResizeEdge::Left => xdg_toplevel::ResizeEdge::Left,
-        ResizeEdge::Right => xdg_toplevel::ResizeEdge::Right,
-        ResizeEdge::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
-        ResizeEdge::TopRight => xdg_toplevel::ResizeEdge::TopRight,
-        ResizeEdge::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft,
-        ResizeEdge::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
-    }
-}
-
-fn button_to_wire(button: u32) -> Option<(WireMouseButton, u8)> {
+fn button_to_wire(button: PointerButton) -> Option<(WireMouseButton, u8)> {
     match button {
-        BTN_LEFT => Some((WireMouseButton::Left, 1 << 0)),
-        BTN_MIDDLE => Some((WireMouseButton::Middle, 1 << 1)),
-        BTN_RIGHT => Some((WireMouseButton::Right, 1 << 2)),
-        _ => None,
+        PointerButton::Left => Some((WireMouseButton::Left, 1 << 0)),
+        PointerButton::Middle => Some((WireMouseButton::Middle, 1 << 1)),
+        PointerButton::Right => Some((WireMouseButton::Right, 1 << 2)),
+        PointerButton::Other => None,
     }
 }
 
@@ -4077,450 +4563,19 @@ impl PointerHandler for App {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let scale = self.scale_factor.max(1) as f32;
-        let mods_bits = translate_mods(&self.modifiers).0;
         for ev in events {
-            let px = ev.position.0 as f32 * scale;
-            let surface_y = ev.position.1 as f32 * scale;
-            if self.handle_decoration_pointer(ev, px, surface_y) {
-                continue;
-            }
-            // Everything below works in scene space, which starts under the title bar.
-            let py = surface_y - self.decorations().titlebar_h;
             match ev.kind {
-                PointerEventKind::Press { button, serial, .. } => {
-                    self.last_serial = serial;
-                    if self.show_overlay {
-                        if matches!(button, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
-                            self.show_overlay = false;
-                            self.request_redraw();
-                        }
-                        continue;
-                    }
-                    if self.modal.is_some() {
-                        if button == BTN_LEFT {
-                            if let Some(filtered_pos) = self
-                                .modal_rows
-                                .iter()
-                                .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
-                                .map(|h| h.filtered_pos)
-                            {
-                                if let Some(outcome) = self
-                                    .modal
-                                    .as_mut()
-                                    .map(|m| m.handle_row_click(filtered_pos))
-                                {
-                                    self.complete_modal_outcome(outcome);
-                                }
-                            } else if !self.modal_bounds.contains(px, py)
-                                && let Some(m) = self.modal.as_ref()
-                            {
-                                let origin = m.origin.clone();
-                                self.complete_modal_outcome(ModalOutcome::Cancelled {
-                                    origin,
-                                    reason: "closed",
-                                });
-                            }
-                        }
-                        continue;
-                    }
-                    if let Some(pick) = self.pane_pick.as_ref() {
-                        // Left click on a labelled pane picks it; any other click cancels.
-                        let target = (button == BTN_LEFT)
-                            .then(|| self.pane_at_physical(px, py))
-                            .flatten()
-                            .filter(|p| pick.is_target(*p));
-                        self.finish_pane_pick(target);
-                        continue;
-                    }
-                    // Check bottom tab pills first on left click.
-                    if button == BTN_LEFT
-                        && let Some(hit) = self
-                            .tab_hitboxes
-                            .iter()
-                            .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
-                    {
-                        self.mouse_drag = None;
-                        self.copy_mode = None;
-                        self.sidebar.focused = false;
-                        let _ = self.client.send(&ClientMsg::SelectTab {
-                            session: None,
-                            index: hit.index,
-                            create_if_missing: false,
-                        });
-                        continue;
-                    }
-
-                    // Check collapsible Agent Sidebar rows on left click.
-                    if button == BTN_LEFT
-                        && let Some(target) = self
-                            .sidebar_hitboxes
-                            .iter()
-                            .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
-                            .map(|h| h.target.clone())
-                    {
-                        self.sidebar.focused = false;
-                        self.execute_sidebar_target(target);
-                        continue;
-                    }
-                    if self.sidebar.focused {
-                        self.sidebar.focused = false;
-                        self.request_redraw();
-                    }
-
-                    let Some((pane, lx, ly, row, col)) = self.pane_hit_at_physical(px, py) else {
-                        continue;
-                    };
-                    if self.focused_pane != Some(pane) {
-                        // Switching focus to another pane exits Copy Mode / Flash / Search on the
-                        // previous pane so jumping and selection never span across split panes.
-                        self.mouse_drag = None;
-                        if self.copy_mode.take().is_some() {
-                            self.request_redraw();
-                        }
-                        self.pending_focus_moves.push_back(false);
-                        let _ = self.client.send(&ClientMsg::FocusPane { pane });
-                    }
-
-                    // Ctrl+Left-Click opens an OSC 8 hyperlink or plain-text URL directly.
-                    if button == BTN_LEFT && self.modifiers.ctrl {
-                        if let Some((query_col, _, _)) = self
-                            .frames
-                            .get(&pane)
-                            .and_then(|f| flash::osc8_span_at(f, row, col))
-                        {
-                            let _ = self.client.send(&ClientMsg::QueryHyperlink {
-                                pane,
-                                row,
-                                col: query_col,
-                                open: true,
-                            });
-                            continue;
-                        }
-                        if let Some((_, _, url)) = self
-                            .frames
-                            .get(&pane)
-                            .and_then(|f| flash::plain_url_at(f, row, col))
-                        {
-                            spawn_open_url(&url);
-                            let preview: String = url.chars().take(48).collect();
-                            self.show_toast("Opened URL", preview, Duration::from_millis(1600));
-                            continue;
-                        }
-                    }
-
-                    let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
-                    let app_wants_mouse = !in_copy_mode
-                        && self
-                            .pane_mouse_tracking
-                            .get(&pane)
-                            .copied()
-                            .unwrap_or(false)
-                        && !self.modifiers.shift;
-                    if self.debug_mouse {
-                        eprintln!(
-                            "[iskra:mouse] Press btn={button} pane={} pos=({lx:.1},{ly:.1}) cell=({row},{col}) in_cm={in_copy_mode} app_mouse={app_wants_mouse} shift={}",
-                            pane.0, self.modifiers.shift
-                        );
-                    }
-
-                    if app_wants_mouse {
-                        if let Some((wbtn, bit)) = button_to_wire(button) {
-                            self.pointer_buttons_down |= bit;
-                            self.mouse_captured_pane = Some(pane);
-                            self.mouse_drag = None;
-                            let _ = self.client.send(&ClientMsg::MouseInput {
-                                pane,
-                                event: WireMouseEvent {
-                                    action: WireMouseAction::Press,
-                                    button: Some(wbtn),
-                                    mods: mods_bits,
-                                    x_px: lx,
-                                    y_px: ly,
-                                    any_button_pressed: self.pointer_buttons_down != 0,
-                                },
-                            });
-                        }
-                    } else if button == BTN_LEFT
-                        && let Some(frame) = self.frames.get(&pane).cloned()
-                    {
-                        let sb = self.pane_scrollbar(pane, &frame);
-                        let abs_pos = (sb.offset + u64::from(row), col);
-                        let now = Instant::now();
-                        let click_count = match self.last_click {
-                            Some((prev_t, prev_p, prev_r, prev_c, prev_n))
-                                if prev_p == pane
-                                    && prev_r == abs_pos.0
-                                    && prev_c == abs_pos.1
-                                    && now.duration_since(prev_t) <= Duration::from_millis(350) =>
-                            {
-                                (prev_n % 3) + 1
-                            }
-                            _ => 1,
-                        };
-                        self.last_click = Some((now, pane, abs_pos.0, abs_pos.1, click_count));
-
-                        if click_count == 1 {
-                            if let Some(ref mut cm) = self.copy_mode
-                                && cm.pane == pane
-                            {
-                                cm.cursor = abs_pos;
-                                cm.visual = None;
-                                cm.flash = None;
-                                cm.search.editing = false;
-                                cm.entered_for_prompt = false;
-                                self.request_redraw();
-                            }
-                            self.mouse_drag = Some(MouseDrag {
-                                pane,
-                                anchor: abs_pos,
-                                mode: SelectionMode::Char,
-                                active: false,
-                                always_exit_on_release: false,
-                            });
-                        } else {
-                            let mode = if click_count == 2 {
-                                SelectionMode::Word
-                            } else {
-                                SelectionMode::Line
-                            };
-                            let cm = match self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
-                                Some(cm) => cm,
-                                None => self.copy_mode.insert(CopyMode::enter_at(pane, abs_pos)),
-                            };
-                            cm.start_mouse_selection(abs_pos, abs_pos, mode, &frame, sb);
-                            self.mouse_drag = Some(MouseDrag {
-                                pane,
-                                anchor: abs_pos,
-                                mode,
-                                active: true,
-                                always_exit_on_release: true,
-                            });
-                            self.request_redraw();
-                        }
-                    }
+                // The compositor forgets our cursor whenever the pointer crosses the surface edge.
+                PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. } => {
+                    self.cursor_icon = None;
                 }
-                PointerEventKind::Enter { .. } => {
-                    self.refresh_hovered_link();
-                }
-                PointerEventKind::Motion { .. } => {
-                    if self.show_overlay || self.modal.is_some() {
-                        continue;
-                    }
-                    self.refresh_hovered_link();
-                    if let Some(pane) = self.mouse_captured_pane {
-                        if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
-                            let _ = self.client.send(&ClientMsg::MouseInput {
-                                pane,
-                                event: WireMouseEvent {
-                                    action: WireMouseAction::Motion,
-                                    button: active_button_from_mask(self.pointer_buttons_down),
-                                    mods: mods_bits,
-                                    x_px: lx,
-                                    y_px: ly,
-                                    any_button_pressed: self.pointer_buttons_down != 0,
-                                },
-                            });
-                        }
-                    } else if let Some(mut drag) = self.mouse_drag {
-                        if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
-                            && let Some(frame) = self.frames.get(&drag.pane).cloned()
-                        {
-                            let sb = self.pane_scrollbar(drag.pane, &frame);
-                            let abs_pos = (sb.offset + u64::from(row), col);
-                            if !drag.active {
-                                if abs_pos != drag.anchor {
-                                    drag.active = true;
-                                    self.mouse_drag = Some(drag);
-                                    let cm = match self
-                                        .copy_mode
-                                        .as_mut()
-                                        .filter(|cm| cm.pane == drag.pane)
-                                    {
-                                        Some(cm) => cm,
-                                        None => self
-                                            .copy_mode
-                                            .insert(CopyMode::enter_at(drag.pane, drag.anchor)),
-                                    };
-                                    cm.start_mouse_selection(
-                                        drag.anchor,
-                                        abs_pos,
-                                        drag.mode,
-                                        &frame,
-                                        sb,
-                                    );
-                                    self.request_redraw();
-                                }
-                            } else if let Some(ref mut cm) = self.copy_mode
-                                && cm.pane == drag.pane
-                                && cm.cursor != abs_pos
-                            {
-                                cm.cursor = abs_pos;
-                                self.request_redraw();
-                            }
-                        }
-                    } else if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py)
-                        && self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane)
-                        && self
-                            .pane_mouse_tracking
-                            .get(&pane)
-                            .copied()
-                            .unwrap_or(false)
-                        && !self.modifiers.shift
-                    {
-                        // Forward hover motion when app requested any-event tracking (mode 1003).
-                        let _ = self.client.send(&ClientMsg::MouseInput {
-                            pane,
-                            event: WireMouseEvent {
-                                action: WireMouseAction::Motion,
-                                button: None,
-                                mods: mods_bits,
-                                x_px: lx,
-                                y_px: ly,
-                                any_button_pressed: false,
-                            },
-                        });
-                    }
-                }
-                PointerEventKind::Release { button, serial, .. } => {
-                    self.last_serial = serial;
-                    if let Some((wbtn, bit)) = button_to_wire(button)
-                        && (self.pointer_buttons_down & bit) != 0
-                    {
-                        self.pointer_buttons_down &= !bit;
-                        let target = self
-                            .mouse_captured_pane
-                            .or_else(|| self.pane_at_physical(px, py));
-                        if self.pointer_buttons_down == 0 {
-                            self.mouse_captured_pane = None;
-                        }
-                        if let Some(pane) = target
-                            && let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py)
-                        {
-                            if self.debug_mouse {
-                                eprintln!(
-                                    "[iskra:mouse] Release btn={button} pane={} pos=({lx:.1},{ly:.1})",
-                                    pane.0
-                                );
-                            }
-                            let _ = self.client.send(&ClientMsg::MouseInput {
-                                pane,
-                                event: WireMouseEvent {
-                                    action: WireMouseAction::Release,
-                                    button: Some(wbtn),
-                                    mods: mods_bits,
-                                    x_px: lx,
-                                    y_px: ly,
-                                    any_button_pressed: self.pointer_buttons_down != 0,
-                                },
-                            });
-                        }
-                    } else if button == BTN_LEFT
-                        && let Some(drag) = self.mouse_drag.take()
-                        && drag.active
-                    {
-                        if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
-                            && let Some(frame) = self.frames.get(&drag.pane)
-                        {
-                            let sb = self.pane_scrollbar(drag.pane, frame);
-                            if let Some(ref mut cm) = self.copy_mode
-                                && cm.pane == drag.pane
-                            {
-                                cm.cursor = (sb.offset + u64::from(row), col);
-                            }
-                        }
-                        let exit_cm =
-                            drag.always_exit_on_release || self.config.copy_mode.exit_on_mouse_copy;
-                        self.finish_mouse_copy(drag.pane, exit_cm);
-                    }
-                }
-                PointerEventKind::Axis {
-                    vertical,
-                    horizontal,
-                    ..
-                } => {
-                    if self.show_overlay {
-                        continue;
-                    }
-                    let v_steps = if vertical.discrete != 0 {
-                        vertical.discrete
-                    } else if vertical.absolute.abs() > 0.5 {
-                        (vertical.absolute / 15.0).round() as i32
-                    } else {
-                        0
-                    };
-                    if let Some(ref mut modal) = self.modal {
-                        if modal.handle_scroll(v_steps) {
-                            self.request_redraw();
-                        }
-                        continue;
-                    }
-                    let h_steps = if horizontal.discrete != 0 {
-                        horizontal.discrete
-                    } else if horizontal.absolute.abs() > 0.5 {
-                        (horizontal.absolute / 15.0).round() as i32
-                    } else {
-                        0
-                    };
-                    if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
-                        let in_copy_mode =
-                            self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
-                        let app_wants_mouse = !in_copy_mode
-                            && self
-                                .pane_mouse_tracking
-                                .get(&pane)
-                                .copied()
-                                .unwrap_or(false)
-                            && !self.modifiers.shift;
-                        if app_wants_mouse {
-                            if v_steps != 0 {
-                                let wbtn = if v_steps < 0 {
-                                    WireMouseButton::WheelUp
-                                } else {
-                                    WireMouseButton::WheelDown
-                                };
-                                for _ in 0..v_steps.unsigned_abs().min(5) {
-                                    let _ = self.client.send(&ClientMsg::MouseInput {
-                                        pane,
-                                        event: WireMouseEvent {
-                                            action: WireMouseAction::Press,
-                                            button: Some(wbtn),
-                                            mods: mods_bits,
-                                            x_px: lx,
-                                            y_px: ly,
-                                            any_button_pressed: self.pointer_buttons_down != 0,
-                                        },
-                                    });
-                                }
-                            }
-                            if h_steps != 0 {
-                                let wbtn = if h_steps < 0 {
-                                    WireMouseButton::WheelLeft
-                                } else {
-                                    WireMouseButton::WheelRight
-                                };
-                                for _ in 0..h_steps.unsigned_abs().min(5) {
-                                    let _ = self.client.send(&ClientMsg::MouseInput {
-                                        pane,
-                                        event: WireMouseEvent {
-                                            action: WireMouseAction::Press,
-                                            button: Some(wbtn),
-                                            mods: mods_bits,
-                                            x_px: lx,
-                                            y_px: ly,
-                                            any_button_pressed: self.pointer_buttons_down != 0,
-                                        },
-                                    });
-                                }
-                            }
-                        } else if v_steps != 0 {
-                            let delta = v_steps as isize * 3;
-                            let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
-                        }
-                    }
-                }
+                PointerEventKind::Press { serial, .. }
+                | PointerEventKind::Release { serial, .. } => self.last_serial = serial,
                 _ => {}
             }
+            self.on_pointer(&pointer_input(ev));
+            // Before the next event, so a cursor request can't outlive a later leave.
+            self.run_effects();
         }
     }
 }
@@ -5068,9 +5123,8 @@ fn main() -> std::process::ExitCode {
         pointer: None,
         pointer_seat: None,
         cursor_icon: None,
-        decoration_mode: DecorationMode::Client,
-        window_state: WindowState::empty(),
-        wm_capabilities: WindowManagerCapabilities::all(),
+        window_info: WindowInfo::INITIAL,
+        effects: Vec::new(),
         window_title,
         titlebar_hover: None,
         titlebar_pressed: None,
@@ -5187,6 +5241,7 @@ fn main() -> std::process::ExitCode {
             app.request_redraw();
         }
         app.tick_agent_clock();
+        app.run_effects();
         let _ = app.client.flush();
         app.draw_if_needed();
         let _ = conn.flush();

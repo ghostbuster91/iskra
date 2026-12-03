@@ -1,4 +1,4 @@
-//! Platform-neutral keyboard input. A windowing backend translates its own events into these
+//! Platform-neutral keyboard and pointer input. A windowing backend translates its own events into these
 //! types; nothing that consumes them knows about Wayland, XKB or evdev.
 
 use iskra_vt::Key;
@@ -40,6 +40,44 @@ impl KeyInput {
             unshifted_codepoint,
         }
     }
+}
+
+/// A pointer button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+    Other,
+}
+
+/// Scroll on one axis: `discrete` wheel clicks when the device reports them, else a smooth
+/// `absolute` distance in logical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AxisInput {
+    pub absolute: f64,
+    pub discrete: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerKind {
+    Enter,
+    Leave,
+    Motion,
+    Press(PointerButton),
+    Release(PointerButton),
+    Axis {
+        horizontal: AxisInput,
+        vertical: AxisInput,
+    },
+}
+
+/// One pointer event, positioned in logical surface coordinates (before the scale factor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerInput {
+    pub x: f64,
+    pub y: f64,
+    pub kind: PointerKind,
 }
 
 fn us_layout_codepoint(key: Key) -> u32 {

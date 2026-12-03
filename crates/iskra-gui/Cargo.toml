@@ -11,6 +11,7 @@ iskra-proto.workspace = true
 iskra-vt.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.14"
+cursor-icon = "1"
 libc = "0.2"
 pollster = "0.4"
 raw-window-handle = "0.6"
