@@ -17,9 +17,9 @@ use iskra_gui::client::{ServerClient, apply_wire_update, find_sibling_binary};
 use iskra_gui::copymode::{CopyCommand, CopyMode};
 use iskra_gui::flash::{self, HintAction};
 use iskra_gui::images::ImageAssembler;
+use iskra_gui::input::{InputMods, KeyInput};
 use iskra_gui::keys::{
-    KeyDispatcher, KeyDisposition, LocalAction, evdev_to_ghostty_key, is_modifier_key,
-    to_wire_key_event, translate_mods,
+    KeyDispatcher, KeyDisposition, LocalAction, is_modifier_key, to_wire_key_event, translate_mods,
 };
 use iskra_gui::notify::{DesktopNotifier, Notification, NotifierEvent, Urgency};
 use iskra_gui::palette::{
@@ -122,6 +122,9 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 use iskra_vt::{Frame, Key, Rgb};
+
+mod wayland;
+use wayland::keys::{evdev_to_ghostty_key, input_mods, key_input};
 
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -381,7 +384,7 @@ struct App {
     debug_mouse: bool,
     debug_render: bool,
     start_time: Instant,
-    modifiers: Modifiers,
+    modifiers: InputMods,
     keys: KeyDispatcher,
     needs_redraw: bool,
     /// Live preview while the theme picker is open (see `sync_theme_preview`).
@@ -2119,11 +2122,11 @@ impl App {
         });
     }
 
-    fn handle_rename_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+    fn handle_rename_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
             return;
         }
-        let key = evdev_to_ghostty_key(event.raw_code);
+        let key = event.key;
         match key {
             Key::Escape => {
                 self.rename_tab = None;
@@ -2164,8 +2167,18 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, event: KeyEvent, action: WireKeyAction) {
-        self.handle_key_tagged(event, action, "");
+    /// Entry point for Wayland key events: log the raw event, then hand it on platform-neutral.
+    fn handle_wl_key(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
+        if self.debug_keys {
+            eprintln!(
+                "[iskra:keys] +{}ms {action:?}{tag} raw={} key={:?} keysym={:#x}",
+                self.start_time.elapsed().as_millis(),
+                event.raw_code,
+                evdev_to_ghostty_key(event.raw_code),
+                event.keysym.raw(),
+            );
+        }
+        self.handle_key_tagged(key_input(event), action, tag);
     }
 
     fn pane_scrollbar(&self, pane: PaneId, frame: &Frame) -> WireScrollbar {
@@ -2569,11 +2582,11 @@ impl App {
         }
     }
 
-    fn handle_copy_mode_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+    fn handle_copy_mode_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
             return;
         }
-        let key = evdev_to_ghostty_key(event.raw_code);
+        let key = event.key;
         // Allow `Ctrl+Shift+C` to yank the active Copy Mode visual selection too.
         if self.modifiers.ctrl
             && self.modifiers.shift
@@ -2586,7 +2599,7 @@ impl App {
             let pane = cm.pane;
             let sb = self.pane_scrollbar(pane, frame);
             let cmd = cm.yank_or_redraw(frame, sb);
-            self.keys.swallow_release(event.raw_code);
+            self.keys.swallow_release(event.key);
             self.execute_copy_command(pane, cmd);
             return;
         }
@@ -2618,16 +2631,16 @@ impl App {
                 | CopyCommand::HintSend(_)
                 | CopyCommand::HintHyperlink { .. }
         ) {
-            self.keys.swallow_release(event.raw_code);
+            self.keys.swallow_release(event.key);
         }
         self.execute_copy_command(pane, cmd);
     }
 
-    fn handle_sidebar_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+    fn handle_sidebar_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
             return;
         }
-        let key = evdev_to_ghostty_key(event.raw_code);
+        let key = event.key;
         let cmd = self.sidebar.handle_key(
             key,
             event.utf8.as_deref(),
@@ -2653,25 +2666,25 @@ impl App {
             SidebarCommand::None => {}
             SidebarCommand::Redraw => self.request_redraw(),
             SidebarCommand::Unfocus => {
-                self.keys.swallow_release(event.raw_code);
+                self.keys.swallow_release(event.key);
                 self.request_redraw();
             }
             SidebarCommand::CloseSwitcher => {
-                self.keys.swallow_release(event.raw_code);
+                self.keys.swallow_release(event.key);
                 self.sync_overview_subscription();
                 self.request_redraw();
             }
             SidebarCommand::ToggleDock => {
-                self.keys.swallow_release(event.raw_code);
+                self.keys.swallow_release(event.key);
                 self.toggle_sidebar();
             }
             SidebarCommand::SelectTarget(target) => {
-                self.keys.swallow_release(event.raw_code);
+                self.keys.swallow_release(event.key);
                 self.sync_overview_subscription();
                 self.execute_sidebar_target(target);
             }
             SidebarCommand::CreateSession(name) => {
-                self.keys.swallow_release(event.raw_code);
+                self.keys.swallow_release(event.key);
                 self.sync_overview_subscription();
                 let (cols, rows, cw, ch) = self.grid_dimensions();
                 let _ = self.client.send(&ClientMsg::SwitchSession {
@@ -3019,12 +3032,12 @@ impl App {
         }
     }
 
-    fn handle_modal_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+    fn handle_modal_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
-            self.keys.clear_swallowed_release(event.raw_code);
+            self.keys.clear_swallowed_release(event.key);
             return;
         }
-        let key = evdev_to_ghostty_key(event.raw_code);
+        let key = event.key;
         if is_modifier_key(key) {
             return;
         }
@@ -3039,22 +3052,22 @@ impl App {
             outcome,
             ModalOutcome::Submitted { .. } | ModalOutcome::Cancelled { .. }
         ) {
-            self.keys.swallow_release(event.raw_code);
+            self.keys.swallow_release(event.key);
         }
         self.complete_modal_outcome(outcome);
     }
 
-    fn handle_overlay_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+    fn handle_overlay_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         match action {
             WireKeyAction::Release => {
-                self.keys.clear_swallowed_release(event.raw_code);
+                self.keys.clear_swallowed_release(event.key);
             }
             WireKeyAction::Repeat => {}
             WireKeyAction::Press => {
                 if self.keys.should_dismiss_overlay(event, &self.modifiers) {
                     self.show_overlay = false;
                     self.keys.cancel_leader();
-                    self.keys.swallow_release(event.raw_code);
+                    self.keys.swallow_release(event.key);
                     self.request_redraw();
                 }
             }
@@ -3106,17 +3119,17 @@ impl App {
         self.request_redraw();
     }
 
-    fn handle_pane_pick_key(&mut self, event: &KeyEvent, action: WireKeyAction) {
+    fn handle_pane_pick_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         match action {
             WireKeyAction::Release => {
-                self.keys.clear_swallowed_release(event.raw_code);
+                self.keys.clear_swallowed_release(event.key);
             }
             WireKeyAction::Repeat => {}
             WireKeyAction::Press => {
-                if is_modifier_key(evdev_to_ghostty_key(event.raw_code)) {
+                if is_modifier_key(event.key) {
                     return;
                 }
-                self.keys.swallow_release(event.raw_code);
+                self.keys.swallow_release(event.key);
                 // Ignore modified chords (Ctrl/Alt/Logo) so e.g. Alt+a cancels rather than swapping.
                 let target = if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo {
                     None
@@ -3131,7 +3144,7 @@ impl App {
         }
     }
 
-    fn handle_key_tagged(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
+    fn handle_key_tagged(&mut self, event: KeyInput, action: WireKeyAction, tag: &str) {
         if self.show_overlay {
             self.handle_overlay_key(&event, action);
             return;
@@ -3159,13 +3172,11 @@ impl App {
         let was_leader = self.keys.is_leader_active();
         let disposition = self.keys.process(&event, &self.modifiers, action);
         if self.debug_keys {
-            let key = evdev_to_ghostty_key(event.raw_code);
             let m = &self.modifiers;
             let ts = self.start_time.elapsed().as_millis();
             eprintln!(
-                "[iskra:keys] +{ts}ms {action:?}{tag} raw={} key={key:?} keysym={:#x} utf8={:?} mods=(c:{} a:{} s:{} l:{} caps:{} num:{}) leader:{}->{} => {disposition:?}",
-                event.raw_code,
-                event.keysym.raw(),
+                "[iskra:keys] +{ts}ms {action:?}{tag} key={:?} utf8={:?} mods=(c:{} a:{} s:{} l:{} caps:{} num:{}) leader:{}->{} => {disposition:?}",
+                event.key,
                 event.utf8,
                 u8::from(m.ctrl),
                 u8::from(m.alt),
@@ -3859,7 +3870,7 @@ impl SeatHandler for App {
                 None,
                 self.loop_handle.clone(),
                 Box::new(move |state, _wl_kbd, event| {
-                    state.handle_key_tagged(event, WireKeyAction::Repeat, "(timer)");
+                    state.handle_wl_key(event, WireKeyAction::Repeat, "(timer)");
                 }),
             )
         {
@@ -3952,7 +3963,7 @@ impl KeyboardHandler for App {
         event: KeyEvent,
     ) {
         self.last_serial = serial;
-        self.handle_key(event, WireKeyAction::Press);
+        self.handle_wl_key(event, WireKeyAction::Press, "");
     }
 
     fn release_key(
@@ -3963,7 +3974,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, WireKeyAction::Release);
+        self.handle_wl_key(event, WireKeyAction::Release, "");
     }
 
     fn update_modifiers(
@@ -3991,7 +4002,7 @@ impl KeyboardHandler for App {
             );
         }
         let ctrl_changed = modifiers.ctrl != self.modifiers.ctrl;
-        self.modifiers = modifiers;
+        self.modifiers = input_mods(modifiers);
         if ctrl_changed {
             self.refresh_hovered_link();
         }
@@ -4005,7 +4016,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key_tagged(event, WireKeyAction::Repeat, "(wl)");
+        self.handle_wl_key(event, WireKeyAction::Repeat, "(wl)");
     }
 
     fn update_repeat_info(
@@ -5142,7 +5153,7 @@ fn main() -> std::process::ExitCode {
         debug_mouse,
         debug_render,
         start_time: Instant::now(),
-        modifiers: Modifiers::default(),
+        modifiers: InputMods::default(),
         keys,
         needs_redraw: true,
         theme_preview: None,

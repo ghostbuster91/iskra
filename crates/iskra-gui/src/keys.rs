@@ -1,4 +1,4 @@
-//! Translation from Wayland/XKB keyboard events to `iskra-proto` `WireKeyEvent`
+//! Translation from platform-neutral key input to `iskra-proto` `WireKeyEvent`
 //! plus tmux-compatible `Ctrl+b` leader keybind dispatch.
 
 use std::collections::HashSet;
@@ -7,8 +7,8 @@ use iskra_config::{ConfigAction, KeyChord, KeysConfig, ModSpec, parse_key_chord}
 use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
 
 use crate::agent_cli::AgentCliKind;
+use crate::input::{InputMods, KeyInput};
 use iskra_vt::{Key, Mods};
-use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAction {
@@ -133,7 +133,7 @@ pub enum KeyDisposition {
 pub struct KeyDispatcher {
     config: KeysConfig,
     leader_active: bool,
-    swallow_releases: HashSet<u32>,
+    swallow_releases: HashSet<Key>,
 }
 
 impl Default for KeyDispatcher {
@@ -177,21 +177,21 @@ impl KeyDispatcher {
         std::mem::replace(&mut self.leader_active, false)
     }
 
-    /// Ignore the matching key-release event for `raw_code` (used when exiting modal overlays
+    /// Ignore the matching key-release event for `key` (used when exiting modal overlays
     /// so Kitty `REPORT_EVENTS` apps never see a stray key-up for `q`/`Esc`/`y`).
-    pub fn swallow_release(&mut self, raw_code: u32) {
-        self.swallow_releases.insert(raw_code);
+    pub fn swallow_release(&mut self, key: Key) {
+        self.swallow_releases.insert(key);
     }
 
-    /// Clear any pending swallowed key-release for `raw_code` (used when a modal consumes
+    /// Clear any pending swallowed key-release for `key` (used when a modal consumes
     /// the release of the key that opened it).
-    pub fn clear_swallowed_release(&mut self, raw_code: u32) {
-        self.swallow_releases.remove(&raw_code);
+    pub fn clear_swallowed_release(&mut self, key: Key) {
+        self.swallow_releases.remove(&key);
     }
 
     /// Returns `true` when a key press should dismiss the modal help / diagnostic overlay.
-    pub fn should_dismiss_overlay(&self, event: &KeyEvent, mods: &Modifiers) -> bool {
-        let key = evdev_to_ghostty_key(event.raw_code);
+    pub fn should_dismiss_overlay(&self, event: &KeyInput, mods: &InputMods) -> bool {
+        let key = event.key;
         if is_modifier_key(key) {
             return false;
         }
@@ -233,7 +233,7 @@ impl KeyDispatcher {
         false
     }
 
-    fn is_leader_trigger(&self, key: Key, mods: &Modifiers) -> bool {
+    fn is_leader_trigger(&self, key: Key, mods: &InputMods) -> bool {
         self.config
             .leader
             .as_ref()
@@ -243,14 +243,14 @@ impl KeyDispatcher {
     /// Classify an incoming keyboard event (`Press`, `Repeat`, or `Release`).
     pub fn process(
         &mut self,
-        event: &KeyEvent,
-        mods: &Modifiers,
+        event: &KeyInput,
+        mods: &InputMods,
         action: WireKeyAction,
     ) -> KeyDisposition {
-        let key = evdev_to_ghostty_key(event.raw_code);
+        let key = event.key;
 
         if action == WireKeyAction::Release {
-            if self.swallow_releases.remove(&event.raw_code) {
+            if self.swallow_releases.remove(&key) {
                 return KeyDisposition::Consumed { redraw: false };
             }
             if self.leader_active && is_modifier_key(key) {
@@ -277,7 +277,7 @@ impl KeyDispatcher {
             }
 
             self.leader_active = false;
-            self.swallow_releases.insert(event.raw_code);
+            self.swallow_releases.insert(key);
 
             if key == Key::Escape {
                 return KeyDisposition::Consumed { redraw: true };
@@ -307,7 +307,7 @@ impl KeyDispatcher {
         // Enter leader mode on prefix press.
         if action == WireKeyAction::Press && self.is_leader_trigger(key, mods) {
             self.leader_active = true;
-            self.swallow_releases.insert(event.raw_code);
+            self.swallow_releases.insert(key);
             return KeyDisposition::Consumed { redraw: true };
         }
 
@@ -315,7 +315,7 @@ impl KeyDispatcher {
         if let Some(cfg_act) = match_custom_direct(&self.config.direct, key, mods) {
             return match config_action_to_local(cfg_act) {
                 Some(local) => {
-                    self.swallow_releases.insert(event.raw_code);
+                    self.swallow_releases.insert(key);
                     KeyDisposition::Action(local)
                 }
                 None => KeyDisposition::Forward,
@@ -324,7 +324,7 @@ impl KeyDispatcher {
 
         // Built-in direct bindings (tab jump `Alt+1..0`, clipboard, font zoom, reload, overlay).
         if let Some(local) = check_direct_action(key, mods) {
-            self.swallow_releases.insert(event.raw_code);
+            self.swallow_releases.insert(key);
             return KeyDisposition::Action(local);
         }
 
@@ -332,21 +332,21 @@ impl KeyDispatcher {
     }
 }
 
-fn mods_match(spec: ModSpec, mods: &Modifiers) -> bool {
+fn mods_match(spec: ModSpec, mods: &InputMods) -> bool {
     spec.ctrl == mods.ctrl
         && spec.alt == mods.alt
         && spec.shift == mods.shift
         && spec.logo == mods.logo
 }
 
-fn matches_chord(chord: &KeyChord, key: Key, mods: &Modifiers) -> bool {
+fn matches_chord(chord: &KeyChord, key: Key, mods: &InputMods) -> bool {
     mods_match(chord.mods, mods) && key_to_config_token(key) == Some(chord.key.as_str())
 }
 
 fn match_custom_direct(
     bindings: &[(KeyChord, ConfigAction)],
     key: Key,
-    mods: &Modifiers,
+    mods: &InputMods,
 ) -> Option<ConfigAction> {
     bindings
         .iter()
@@ -359,7 +359,7 @@ fn match_custom_leader(
     bindings: &[(String, ConfigAction)],
     key: Key,
     utf8: Option<&str>,
-    mods: &Modifiers,
+    mods: &InputMods,
 ) -> Option<ConfigAction> {
     let key_tok = key_to_config_token(key);
     for (spec, act) in bindings.iter().rev() {
@@ -486,7 +486,7 @@ pub fn is_modifier_key(key: Key) -> bool {
     )
 }
 
-fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option<LocalAction> {
+fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option<LocalAction> {
     // Resize with `Ctrl+Arrows` or `Alt+Arrows` after `Ctrl+b`.
     if mods.ctrl || mods.alt {
         return match key {
@@ -696,7 +696,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &Modifiers) -> Option
     }
 }
 
-fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
+fn check_direct_action(key: Key, mods: &InputMods) -> Option<LocalAction> {
     // Alt+1..9 / Alt+0 (slot 10): jump to or create sparse tab slot.
     // Alt+Arrows: direct pane focus (tmux `bind -n M-Left/Right/Up/Down`).
     if mods.alt && !mods.ctrl && !mods.shift && !mods.logo {
@@ -817,7 +817,7 @@ fn check_direct_action(key: Key, mods: &Modifiers) -> Option<LocalAction> {
     None
 }
 
-pub fn translate_mods(m: &Modifiers) -> Mods {
+pub fn translate_mods(m: &InputMods) -> Mods {
     let mut out = Mods::default();
     if m.shift {
         out = out.union(Mods::SHIFT);
@@ -843,11 +843,11 @@ pub fn translate_mods(m: &Modifiers) -> Mods {
 /// Build a structured `WireKeyEvent` sent over IPC so `iskra-server` runs
 /// `libghostty-vt`'s `KeyEncoder` directly against the focused pane's live Kitty flags.
 pub fn to_wire_key_event(
-    event: &KeyEvent,
-    mods: &Modifiers,
+    event: &KeyInput,
+    mods: &InputMods,
     action: WireKeyAction,
 ) -> WireKeyEvent {
-    let key = evdev_to_ghostty_key(event.raw_code);
+    let key = event.key;
     let ghostty_mods = translate_mods(mods);
 
     let utf8 = if mods.ctrl {
@@ -865,8 +865,6 @@ pub fn to_wire_key_event(
         consumed_mods = consumed_mods.union(Mods::SHIFT);
     }
 
-    let unshifted_codepoint = keysym_to_unshifted_codepoint(event.keysym, key);
-
     WireKeyEvent {
         action,
         key: key as i32,
@@ -874,7 +872,7 @@ pub fn to_wire_key_event(
         consumed_mods: consumed_mods.0,
         composing: false,
         utf8,
-        unshifted_codepoint,
+        unshifted_codepoint: event.unshifted_codepoint,
     }
 }
 
@@ -882,200 +880,23 @@ fn is_valid_ghostty_utf8(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| !matches!(c as u32, 0x00..=0x1F | 0x7F))
 }
 
-fn keysym_to_unshifted_codepoint(keysym: Keysym, key: Key) -> u32 {
-    if let Some(ch) = keysym.key_char() {
-        let lower = ch.to_lowercase().next().unwrap_or(ch);
-        let cp = lower as u32;
-        if cp >= 0x20 && cp != 0x7F {
-            return cp;
-        }
-    }
-    match key {
-        Key::KeyA => 'a' as u32,
-        Key::KeyB => 'b' as u32,
-        Key::KeyC => 'c' as u32,
-        Key::KeyD => 'd' as u32,
-        Key::KeyE => 'e' as u32,
-        Key::KeyF => 'f' as u32,
-        Key::KeyG => 'g' as u32,
-        Key::KeyH => 'h' as u32,
-        Key::KeyI => 'i' as u32,
-        Key::KeyJ => 'j' as u32,
-        Key::KeyK => 'k' as u32,
-        Key::KeyL => 'l' as u32,
-        Key::KeyM => 'm' as u32,
-        Key::KeyN => 'n' as u32,
-        Key::KeyO => 'o' as u32,
-        Key::KeyP => 'p' as u32,
-        Key::KeyQ => 'q' as u32,
-        Key::KeyR => 'r' as u32,
-        Key::KeyS => 's' as u32,
-        Key::KeyT => 't' as u32,
-        Key::KeyU => 'u' as u32,
-        Key::KeyV => 'v' as u32,
-        Key::KeyW => 'w' as u32,
-        Key::KeyX => 'x' as u32,
-        Key::KeyY => 'y' as u32,
-        Key::KeyZ => 'z' as u32,
-        Key::Digit0 => '0' as u32,
-        Key::Digit1 => '1' as u32,
-        Key::Digit2 => '2' as u32,
-        Key::Digit3 => '3' as u32,
-        Key::Digit4 => '4' as u32,
-        Key::Digit5 => '5' as u32,
-        Key::Digit6 => '6' as u32,
-        Key::Digit7 => '7' as u32,
-        Key::Digit8 => '8' as u32,
-        Key::Digit9 => '9' as u32,
-        Key::Minus => '-' as u32,
-        Key::Equal => '=' as u32,
-        Key::BracketLeft => '[' as u32,
-        Key::BracketRight => ']' as u32,
-        Key::Backslash => '\\' as u32,
-        Key::Semicolon => ';' as u32,
-        Key::Quote => '\'' as u32,
-        Key::Backquote => '`' as u32,
-        Key::Comma => ',' as u32,
-        Key::Period => '.' as u32,
-        Key::Slash => '/' as u32,
-        Key::Space => ' ' as u32,
-        _ => 0,
-    }
-}
-
-pub fn evdev_to_ghostty_key(raw_code: u32) -> Key {
-    match raw_code {
-        1 => Key::Escape,
-        2 => Key::Digit1,
-        3 => Key::Digit2,
-        4 => Key::Digit3,
-        5 => Key::Digit4,
-        6 => Key::Digit5,
-        7 => Key::Digit6,
-        8 => Key::Digit7,
-        9 => Key::Digit8,
-        10 => Key::Digit9,
-        11 => Key::Digit0,
-        12 => Key::Minus,
-        13 => Key::Equal,
-        14 => Key::Backspace,
-        15 => Key::Tab,
-        16 => Key::KeyQ,
-        17 => Key::KeyW,
-        18 => Key::KeyE,
-        19 => Key::KeyR,
-        20 => Key::KeyT,
-        21 => Key::KeyY,
-        22 => Key::KeyU,
-        23 => Key::KeyI,
-        24 => Key::KeyO,
-        25 => Key::KeyP,
-        26 => Key::BracketLeft,
-        27 => Key::BracketRight,
-        28 => Key::Enter,
-        29 => Key::ControlLeft,
-        30 => Key::KeyA,
-        31 => Key::KeyS,
-        32 => Key::KeyD,
-        33 => Key::KeyF,
-        34 => Key::KeyG,
-        35 => Key::KeyH,
-        36 => Key::KeyJ,
-        37 => Key::KeyK,
-        38 => Key::KeyL,
-        39 => Key::Semicolon,
-        40 => Key::Quote,
-        41 => Key::Backquote,
-        42 => Key::ShiftLeft,
-        43 => Key::Backslash,
-        44 => Key::KeyZ,
-        45 => Key::KeyX,
-        46 => Key::KeyC,
-        47 => Key::KeyV,
-        48 => Key::KeyB,
-        49 => Key::KeyN,
-        50 => Key::KeyM,
-        51 => Key::Comma,
-        52 => Key::Period,
-        53 => Key::Slash,
-        54 => Key::ShiftRight,
-        55 => Key::NumpadMultiply,
-        56 => Key::AltLeft,
-        57 => Key::Space,
-        58 => Key::CapsLock,
-        59 => Key::F1,
-        60 => Key::F2,
-        61 => Key::F3,
-        62 => Key::F4,
-        63 => Key::F5,
-        64 => Key::F6,
-        65 => Key::F7,
-        66 => Key::F8,
-        67 => Key::F9,
-        68 => Key::F10,
-        69 => Key::NumLock,
-        70 => Key::ScrollLock,
-        71 => Key::Numpad7,
-        72 => Key::Numpad8,
-        73 => Key::Numpad9,
-        74 => Key::NumpadSubtract,
-        75 => Key::Numpad4,
-        76 => Key::Numpad5,
-        77 => Key::Numpad6,
-        78 => Key::NumpadAdd,
-        79 => Key::Numpad1,
-        80 => Key::Numpad2,
-        81 => Key::Numpad3,
-        82 => Key::Numpad0,
-        83 => Key::NumpadDecimal,
-        86 => Key::IntlBackslash,
-        87 => Key::F11,
-        88 => Key::F12,
-        96 => Key::NumpadEnter,
-        97 => Key::ControlRight,
-        98 => Key::NumpadDivide,
-        99 => Key::PrintScreen,
-        100 => Key::AltRight,
-        102 => Key::Home,
-        103 => Key::ArrowUp,
-        104 => Key::PageUp,
-        105 => Key::ArrowLeft,
-        106 => Key::ArrowRight,
-        107 => Key::End,
-        108 => Key::ArrowDown,
-        109 => Key::PageDown,
-        110 => Key::Insert,
-        111 => Key::Delete,
-        119 => Key::Pause,
-        125 => Key::MetaLeft,
-        126 => Key::MetaRight,
-        127 => Key::ContextMenu,
-        _ => Key::Unidentified,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mk_event(raw_code: u32, utf8: Option<&str>) -> KeyEvent {
-        KeyEvent {
-            raw_code,
-            keysym: Keysym::NoSymbol,
-            utf8: utf8.map(ToOwned::to_owned),
-            time: 0,
-        }
+    fn mk_event(key: Key, utf8: Option<&str>) -> KeyInput {
+        KeyInput::new(key, None, utf8.map(ToOwned::to_owned))
     }
 
-    fn ctrl() -> Modifiers {
-        Modifiers {
+    fn ctrl() -> InputMods {
+        InputMods {
             ctrl: true,
             ..Default::default()
         }
     }
 
-    fn shift() -> Modifiers {
-        Modifiers {
+    fn shift() -> InputMods {
+        InputMods {
             shift: true,
             ..Default::default()
         }
@@ -1086,22 +907,30 @@ mod tests {
         let mut disp = KeyDispatcher::new();
 
         // Press Ctrl+b -> enters leader mode
-        let r = disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press);
+        let r = disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press);
         assert_eq!(r, KeyDisposition::Consumed { redraw: true });
         assert!(disp.is_leader_active());
 
         // Release b -> swallowed
-        let r = disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Release);
+        let r = disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Release);
         assert_eq!(r, KeyDisposition::Consumed { redraw: false });
         assert!(disp.is_leader_active());
 
         // Press ShiftLeft -> stays in leader mode
-        let r = disp.process(&mk_event(42, None), &shift(), WireKeyAction::Press);
+        let r = disp.process(
+            &mk_event(Key::ShiftLeft, None),
+            &shift(),
+            WireKeyAction::Press,
+        );
         assert_eq!(r, KeyDisposition::Consumed { redraw: false });
         assert!(disp.is_leader_active());
 
         // Press '%' (Digit5 + Shift) -> horizontal split
-        let r = disp.process(&mk_event(6, Some("%")), &shift(), WireKeyAction::Press);
+        let r = disp.process(
+            &mk_event(Key::Digit5, Some("%")),
+            &shift(),
+            WireKeyAction::Press,
+        );
         assert_eq!(
             r,
             KeyDisposition::Action(LocalAction::Split(SplitAxis::Horizontal))
@@ -1109,7 +938,11 @@ mod tests {
         assert!(!disp.is_leader_active());
 
         // Release '%' -> swallowed
-        let r = disp.process(&mk_event(6, Some("%")), &shift(), WireKeyAction::Release);
+        let r = disp.process(
+            &mk_event(Key::Digit5, Some("%")),
+            &shift(),
+            WireKeyAction::Release,
+        );
         assert_eq!(r, KeyDisposition::Consumed { redraw: false });
     }
 
@@ -1117,15 +950,15 @@ mod tests {
     fn double_ctrl_b_forwards_literal_prefix() {
         let mut disp = KeyDispatcher::new();
         assert_eq!(
-            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Consumed { redraw: true }
         );
         assert_eq!(
-            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Release),
+            disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Release),
             KeyDisposition::Consumed { redraw: false }
         );
         assert_eq!(
-            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Forward
         );
         assert!(!disp.is_leader_active());
@@ -1134,90 +967,90 @@ mod tests {
     #[test]
     fn tmux_window_and_pane_chords_work() {
         struct Case<'a> {
-            code: u32,
+            key: Key,
             utf8: Option<&'a str>,
-            mods: Modifiers,
+            mods: InputMods,
             expected: LocalAction,
         }
 
         let mut disp = KeyDispatcher::new();
         let cases = [
             Case {
-                code: 40,
+                key: Key::Quote,
                 utf8: Some("\""),
                 mods: shift(),
                 expected: LocalAction::Split(SplitAxis::Vertical),
             },
             Case {
-                code: 46,
+                key: Key::KeyC,
                 utf8: Some("c"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::NewTab,
             },
             Case {
-                code: 49,
+                key: Key::KeyN,
                 utf8: Some("n"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::NextTab,
             },
             Case {
-                code: 25,
+                key: Key::KeyP,
                 utf8: Some("p"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::PrevTab,
             },
             Case {
-                code: 45,
+                key: Key::KeyX,
                 utf8: Some("x"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::ClosePane,
             },
             Case {
-                code: 44,
+                key: Key::KeyZ,
                 utf8: Some("z"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::ToggleZoom,
             },
             Case {
-                code: 51,
+                key: Key::Comma,
                 utf8: Some(","),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::StartRenameTab,
             },
             Case {
-                code: 32,
+                key: Key::KeyD,
                 utf8: Some("d"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::Detach,
             },
             Case {
-                code: 33,
+                key: Key::KeyF,
                 utf8: Some("f"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::TogglePopup,
             },
             Case {
-                code: 105,
+                key: Key::ArrowLeft,
                 utf8: None,
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::FocusDir(Direction::Left),
             },
             Case {
-                code: 106,
+                key: Key::ArrowRight,
                 utf8: None,
                 mods: ctrl(),
                 expected: LocalAction::ResizeDir(Direction::Right),
             },
             Case {
-                code: 35,
+                key: Key::KeyH,
                 utf8: Some("H"),
                 mods: shift(),
                 expected: LocalAction::ResizeDir(Direction::Left),
             },
             Case {
-                code: 3,
+                key: Key::Digit2,
                 utf8: Some("2"),
-                mods: Modifiers::default(),
+                mods: InputMods::default(),
                 expected: LocalAction::SelectTab {
                     index: 2,
                     create_if_missing: false,
@@ -1227,11 +1060,11 @@ mod tests {
 
         for c in &cases {
             assert_eq!(
-                disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+                disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press),
                 KeyDisposition::Consumed { redraw: true }
             );
             assert_eq!(
-                disp.process(&mk_event(c.code, c.utf8), &c.mods, WireKeyAction::Press),
+                disp.process(&mk_event(c.key, c.utf8), &c.mods, WireKeyAction::Press),
                 KeyDisposition::Action(c.expected)
             );
             assert!(!disp.is_leader_active());
@@ -1241,32 +1074,36 @@ mod tests {
     #[test]
     fn alt_numbers_select_or_create_slots_and_ctrl_alt_numbers_forward() {
         let mut disp = KeyDispatcher::new();
-        let alt = Modifiers {
+        let alt = InputMods {
             alt: true,
             ..Default::default()
         };
-        let ctrl_alt = Modifiers {
+        let ctrl_alt = InputMods {
             ctrl: true,
             alt: true,
             ..Default::default()
         };
 
         assert_eq!(
-            disp.process(&mk_event(6, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::Digit5, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::SelectTab {
                 index: 5,
                 create_if_missing: true,
             })
         );
         assert_eq!(
-            disp.process(&mk_event(11, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::Digit0, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::SelectTab {
                 index: 10,
                 create_if_missing: true,
             })
         );
         assert_eq!(
-            disp.process(&mk_event(2, None), &ctrl_alt, WireKeyAction::Press),
+            disp.process(
+                &mk_event(Key::Digit1, None),
+                &ctrl_alt,
+                WireKeyAction::Press
+            ),
             KeyDisposition::Forward
         );
     }
@@ -1274,24 +1111,24 @@ mod tests {
     #[test]
     fn alt_arrows_focus_panes_directly() {
         let mut disp = KeyDispatcher::new();
-        let alt = Modifiers {
+        let alt = InputMods {
             alt: true,
             ..Default::default()
         };
         assert_eq!(
-            disp.process(&mk_event(105, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::ArrowLeft, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FocusDir(Direction::Left))
         );
         assert_eq!(
-            disp.process(&mk_event(106, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::ArrowRight, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FocusDir(Direction::Right))
         );
         assert_eq!(
-            disp.process(&mk_event(103, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::ArrowUp, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FocusDir(Direction::Up))
         );
         assert_eq!(
-            disp.process(&mk_event(108, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::ArrowDown, None), &alt, WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FocusDir(Direction::Down))
         );
     }
@@ -1300,24 +1137,40 @@ mod tests {
     fn ctrl_arrows_resize_panes_directly_without_breaking_prompt_jump() {
         let mut disp = KeyDispatcher::new();
         assert_eq!(
-            disp.process(&mk_event(105, None), &ctrl(), WireKeyAction::Press),
+            disp.process(
+                &mk_event(Key::ArrowLeft, None),
+                &ctrl(),
+                WireKeyAction::Press
+            ),
             KeyDisposition::Action(LocalAction::ResizeDir(Direction::Left))
         );
         assert_eq!(
-            disp.process(&mk_event(106, None), &ctrl(), WireKeyAction::Repeat),
+            disp.process(
+                &mk_event(Key::ArrowRight, None),
+                &ctrl(),
+                WireKeyAction::Repeat
+            ),
             KeyDisposition::Action(LocalAction::ResizeDir(Direction::Right))
         );
         assert_eq!(
-            disp.process(&mk_event(103, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::ArrowUp, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::ResizeDir(Direction::Up))
         );
         assert_eq!(
-            disp.process(&mk_event(108, None), &ctrl(), WireKeyAction::Press),
+            disp.process(
+                &mk_event(Key::ArrowDown, None),
+                &ctrl(),
+                WireKeyAction::Press
+            ),
             KeyDisposition::Action(LocalAction::ResizeDir(Direction::Down))
         );
         // Matching release is swallowed cleanly.
         assert_eq!(
-            disp.process(&mk_event(105, None), &ctrl(), WireKeyAction::Release),
+            disp.process(
+                &mk_event(Key::ArrowLeft, None),
+                &ctrl(),
+                WireKeyAction::Release
+            ),
             KeyDisposition::Consumed { redraw: false }
         );
     }
@@ -1325,17 +1178,25 @@ mod tests {
     #[test]
     fn ctrl_shift_arrows_jump_prompts() {
         let mut disp = KeyDispatcher::new();
-        let ctrl_shift = Modifiers {
+        let ctrl_shift = InputMods {
             ctrl: true,
             shift: true,
             ..Default::default()
         };
         assert_eq!(
-            disp.process(&mk_event(103, None), &ctrl_shift, WireKeyAction::Press),
+            disp.process(
+                &mk_event(Key::ArrowUp, None),
+                &ctrl_shift,
+                WireKeyAction::Press
+            ),
             KeyDisposition::Action(LocalAction::JumpPrompt(-1))
         );
         assert_eq!(
-            disp.process(&mk_event(108, None), &ctrl_shift, WireKeyAction::Press),
+            disp.process(
+                &mk_event(Key::ArrowDown, None),
+                &ctrl_shift,
+                WireKeyAction::Press
+            ),
             KeyDisposition::Action(LocalAction::JumpPrompt(1))
         );
     }
@@ -1345,15 +1206,15 @@ mod tests {
         let mut disp = KeyDispatcher::new();
         // Built-in Ctrl+= / Ctrl+- / Ctrl+0
         assert_eq!(
-            disp.process(&mk_event(13, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::Equal, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FontIncrease)
         );
         assert_eq!(
-            disp.process(&mk_event(12, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::Minus, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FontDecrease)
         );
         assert_eq!(
-            disp.process(&mk_event(11, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::Digit0, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Action(LocalAction::FontReset)
         );
 
@@ -1376,28 +1237,28 @@ leader = "ctrl+a"
 
         // Old Ctrl+b now forwards directly to the PTY.
         assert_eq!(
-            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Forward
         );
         // Alt+1 was explicitly unbound -> forwards to the PTY.
-        let alt = Modifiers {
+        let alt = InputMods {
             alt: true,
             ..Default::default()
         };
         assert_eq!(
-            disp.process(&mk_event(2, None), &alt, WireKeyAction::Press),
+            disp.process(&mk_event(Key::Digit1, None), &alt, WireKeyAction::Press),
             KeyDisposition::Forward
         );
         // Ctrl+a enters leader mode, then `t` triggers NewTab.
         assert_eq!(
-            disp.process(&mk_event(30, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::KeyA, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Consumed { redraw: true }
         );
         assert!(disp.is_leader_active());
         assert_eq!(
             disp.process(
-                &mk_event(20, Some("t")),
-                &Modifiers::default(),
+                &mk_event(Key::KeyT, Some("t")),
+                &InputMods::default(),
                 WireKeyAction::Press
             ),
             KeyDisposition::Action(LocalAction::NewTab)
@@ -1407,31 +1268,31 @@ leader = "ctrl+a"
     #[test]
     fn overlay_dismiss_keys_and_swallow_cleanup() {
         let mut disp = KeyDispatcher::new();
-        let none = Modifiers::default();
-        let ctrl_shift = Modifiers {
+        let none = InputMods::default();
+        let ctrl_shift = InputMods {
             ctrl: true,
             shift: true,
             ..Default::default()
         };
 
         // Bare modifiers never dismiss.
-        assert!(!disp.should_dismiss_overlay(&mk_event(42, None), &shift()));
-        assert!(!disp.should_dismiss_overlay(&mk_event(29, None), &ctrl()));
+        assert!(!disp.should_dismiss_overlay(&mk_event(Key::ShiftLeft, None), &shift()));
+        assert!(!disp.should_dismiss_overlay(&mk_event(Key::ControlLeft, None), &ctrl()));
 
         // Standard dismiss keys: Esc, q, ?, Enter, Space, Ctrl+c, Ctrl+g, o, Ctrl+Shift+O.
-        assert!(disp.should_dismiss_overlay(&mk_event(1, None), &none));
-        assert!(disp.should_dismiss_overlay(&mk_event(16, Some("q")), &none));
-        assert!(disp.should_dismiss_overlay(&mk_event(53, Some("?")), &shift()));
-        assert!(disp.should_dismiss_overlay(&mk_event(28, None), &none));
-        assert!(disp.should_dismiss_overlay(&mk_event(57, Some(" ")), &none));
-        assert!(disp.should_dismiss_overlay(&mk_event(46, None), &ctrl()));
-        assert!(disp.should_dismiss_overlay(&mk_event(34, None), &ctrl()));
-        assert!(disp.should_dismiss_overlay(&mk_event(24, Some("o")), &none));
-        assert!(disp.should_dismiss_overlay(&mk_event(24, None), &ctrl_shift));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::Escape, None), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::KeyQ, Some("q")), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::Slash, Some("?")), &shift()));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::Enter, None), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::Space, Some(" ")), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::KeyC, None), &ctrl()));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::KeyG, None), &ctrl()));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::KeyO, Some("o")), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::KeyO, None), &ctrl_shift));
 
         // Unrelated keys (including prefix Ctrl+b or 'a') do not dismiss.
-        assert!(!disp.should_dismiss_overlay(&mk_event(48, None), &ctrl()));
-        assert!(!disp.should_dismiss_overlay(&mk_event(30, Some("a")), &none));
+        assert!(!disp.should_dismiss_overlay(&mk_event(Key::KeyB, None), &ctrl()));
+        assert!(!disp.should_dismiss_overlay(&mk_event(Key::KeyA, Some("a")), &none));
 
         // Custom direct ToggleOverlay binding also dismisses.
         let (cfg, warnings) = iskra_config::Config::parse_toml(
@@ -1443,21 +1304,29 @@ leader = "ctrl+a"
         .unwrap();
         assert!(warnings.is_empty());
         disp.set_config(cfg.keys);
-        assert!(disp.should_dismiss_overlay(&mk_event(59, None), &none));
+        assert!(disp.should_dismiss_overlay(&mk_event(Key::F1, None), &none));
 
         // Opening overlay via Ctrl+b ? inserts Slash (53) into swallow_releases;
         // clearing it on release prevents swallowing a future unrelated '?' release.
         assert_eq!(
-            disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+            disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press),
             KeyDisposition::Consumed { redraw: true }
         );
         assert_eq!(
-            disp.process(&mk_event(53, Some("?")), &shift(), WireKeyAction::Press),
+            disp.process(
+                &mk_event(Key::Slash, Some("?")),
+                &shift(),
+                WireKeyAction::Press
+            ),
             KeyDisposition::Action(LocalAction::ToggleOverlay)
         );
-        disp.clear_swallowed_release(53);
+        disp.clear_swallowed_release(Key::Slash);
         assert_eq!(
-            disp.process(&mk_event(53, Some("?")), &shift(), WireKeyAction::Release),
+            disp.process(
+                &mk_event(Key::Slash, Some("?")),
+                &shift(),
+                WireKeyAction::Release
+            ),
             KeyDisposition::Forward
         );
     }
@@ -1465,19 +1334,19 @@ leader = "ctrl+a"
     #[test]
     fn physical_leader_fallback_covers_agent_cli_bindings() {
         let mut disp = KeyDispatcher::new();
-        for (evdev, expected) in [
-            (33, AgentCliKind::Fork),           // KeyF + Shift
-            (17, AgentCliKind::ForkWorktree),   // KeyW + Shift
-            (47, AgentCliKind::Review),         // KeyV + Shift
-            (45, AgentCliKind::Handoff),        // KeyX + Shift
-            (50, AgentCliKind::FinishWorktree), // KeyM + Shift
+        for (key, expected) in [
+            (Key::KeyF, AgentCliKind::Fork),
+            (Key::KeyW, AgentCliKind::ForkWorktree),
+            (Key::KeyV, AgentCliKind::Review),
+            (Key::KeyX, AgentCliKind::Handoff),
+            (Key::KeyM, AgentCliKind::FinishWorktree),
         ] {
             assert_eq!(
-                disp.process(&mk_event(48, None), &ctrl(), WireKeyAction::Press),
+                disp.process(&mk_event(Key::KeyB, None), &ctrl(), WireKeyAction::Press),
                 KeyDisposition::Consumed { redraw: true }
             );
             assert_eq!(
-                disp.process(&mk_event(evdev, None), &shift(), WireKeyAction::Press),
+                disp.process(&mk_event(key, None), &shift(), WireKeyAction::Press),
                 KeyDisposition::Action(LocalAction::AgentCli(expected))
             );
         }

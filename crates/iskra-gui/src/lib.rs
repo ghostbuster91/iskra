@@ -10,6 +10,7 @@ pub mod client;
 pub mod copymode;
 pub mod flash;
 pub mod images;
+pub mod input;
 pub mod keys;
 pub mod notify;
 pub mod palette;

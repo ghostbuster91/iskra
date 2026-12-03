@@ -1,6 +1,6 @@
 # Slice 9 — Headless E2E and proof artifacts (plan)
 
-- **Status:** In progress — 9A done (2026-12-03)
+- **Status:** In progress — 9A and 9B step 1 done (2026-12-03)
 - **Date:** 2026-12-03
 - **Builds on:** 7G.2 (hidden, pinned sessions; `iskra wait --screen-contains`), `PROTOCOL_VERSION = 27`.
   No wire change expected.
@@ -138,8 +138,8 @@ pub struct InputMods { pub ctrl: bool, pub alt: bool, pub shift: bool, pub logo:
 
 pub struct KeyInput {
     pub key: iskra_vt::Key,              // physical key; the backend maps evdev / NSEvent → Key
-    pub unshifted_codepoint: u32,        // what `keysym_to_unshifted_codepoint` computes today
-    pub text: Option<String>,            // composed UTF-8, moved out of the platform event
+    pub utf8: Option<String>,            // composed text, moved out of the platform event
+    pub unshifted_codepoint: u32,        // from the layout's character, else a US fallback
 }
 
 pub struct PointerInput { pub x: f32, pub y: f32, pub kind: PointerKind }  // physical px
@@ -195,15 +195,17 @@ testable without waiting.
 
 Do it in five commits, each of which builds and passes clippy on its own:
 
-1. Introduce `InputMods` and `KeyInput`; port `keys.rs`, `copymode.rs`, `sidebar.rs`, `palette.rs` and
-   their tests to them. The SCTK handlers in `main.rs` convert at the edge. Existing key tests are the
-   safety net here, so this goes first.
+1. **Done.** Introduce `InputMods` and `KeyInput` (`input.rs`); port `keys.rs`, `copymode.rs`,
+   `sidebar.rs`, `palette.rs` and their tests to them. The SCTK handlers in `main.rs` convert at the
+   edge through `wayland/keys.rs`, a binary-only module that now also holds the evdev table.
+   `ISKRA_DEBUG_KEYS` prints two lines per key: the raw Wayland event at the edge, then the
+   platform-neutral key and what was done with it.
 2. Split the `App` struct in place into `Shell` (Wayland objects) and `AppCore` (the rest), still in
    `main.rs`. Compile-only change.
 3. Replace the ~30 direct Wayland touches in `AppCore` methods with effects; add the executor to `Shell`.
 4. Introduce `PointerInput` and move the `pointer_frame` body (~450 lines) into `AppCore::on_pointer`.
-5. Move `AppCore` into `iskra_gui::app`, and the zbus thread from `notify.rs`, `watch.rs` and the evdev
-   table out of the library into the binary. The plain data types (`Notification`, `NotifierEvent`,
+5. Move `AppCore` into `iskra_gui::app`, and the zbus thread from `notify.rs` and `watch.rs` out of
+   the library into the binary's `wayland/` module. The plain data types (`Notification`, `NotifierEvent`,
    `Urgency`) stay in the library, since `AppCore` and `PlatformEffect` use them. `main.rs` should end
    near 1,000 lines.
 

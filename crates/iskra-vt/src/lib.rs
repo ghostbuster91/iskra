@@ -952,7 +952,7 @@ impl Mods {
 
 /// Physical key codes matching `GhosttyKey` in `<ghostty/vt/key/event.h>`.
 #[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {
     Unidentified = 0,
     Backquote,

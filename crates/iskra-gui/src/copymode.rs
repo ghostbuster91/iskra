@@ -5,9 +5,9 @@
 
 use iskra_proto::{PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
 use iskra_vt::{CellWidth, Frame, Key};
-use smithay_client_toolkit::seat::keyboard::Modifiers;
 
 use crate::flash::{FlashMode, FlashOutcome, FlashSession, HintAction, HintKind};
+use crate::input::InputMods;
 use crate::selection::{SelectionMode, word_bounds_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,7 +403,7 @@ impl CopyMode {
         &mut self,
         key: Key,
         utf8: Option<&str>,
-        mods: &Modifiers,
+        mods: &InputMods,
         frame: &Frame,
         sb: WireScrollbar,
     ) -> CopyCommand {
@@ -704,7 +704,7 @@ impl CopyMode {
         &mut self,
         key: Key,
         utf8: Option<&str>,
-        mods: &Modifiers,
+        mods: &InputMods,
         frame: &Frame,
         sb: WireScrollbar,
     ) -> CopyCommand {
@@ -857,7 +857,7 @@ impl CopyMode {
         &mut self,
         key: Key,
         utf8: Option<&str>,
-        mods: &Modifiers,
+        mods: &InputMods,
         frame: &Frame,
         sb: WireScrollbar,
     ) -> CopyCommand {
@@ -1255,7 +1255,7 @@ mod tests {
             offset: 0,
             len: 1,
         };
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
 
         // Enter Copy Mode via Flash, jump to `beta`, press `v`, Flash to `delta`, press `y`!
         let mut cm = CopyMode::enter_with_flash(PaneId(1), &frame, sb);
@@ -1317,7 +1317,7 @@ mod tests {
             offset: 10,
             len: 2,
         };
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         let mut cm = CopyMode::enter(PaneId(7), &frame, sb);
         cm.cursor = (10, 2);
         cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb);
@@ -1347,7 +1347,7 @@ mod tests {
             offset: 0,
             len: 1,
         };
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         let mut cm = CopyMode::enter(PaneId(1), &frame, sb);
         cm.cursor = (0, 0);
 
@@ -1376,7 +1376,7 @@ mod tests {
             offset: 4,
             len: 1,
         };
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         let mut cm = CopyMode::enter_with_flash(PaneId(42), &wide_frame, wide_sb);
         cm.cursor = (4, 38);
         cm.visual = Some(VisualSelection::new((4, 35), SelectionMode::Char));
@@ -1430,7 +1430,7 @@ mod tests {
         let cmd = cm.handle_key(
             Key::Unidentified,
             Some(&lbl),
-            &Modifiers::default(),
+            &InputMods::default(),
             &pane_a_frame,
             sb,
         );
@@ -1455,18 +1455,18 @@ mod tests {
         let mut cm = CopyMode::enter_with_hints(PaneId(2), &frame, sb, HintAction::Yank);
         // Tab twice: Yank -> Paste -> Open.
         assert_eq!(
-            cm.handle_key(Key::Tab, None, &Modifiers::default(), &frame, sb),
+            cm.handle_key(Key::Tab, None, &InputMods::default(), &frame, sb),
             CopyCommand::Redraw
         );
         assert_eq!(
-            cm.handle_key(Key::Tab, None, &Modifiers::default(), &frame, sb),
+            cm.handle_key(Key::Tab, None, &InputMods::default(), &frame, sb),
             CopyCommand::Redraw
         );
         let lbl = cm.flash.as_ref().unwrap().targets[0].label.clone();
         let cmd = cm.handle_key(
             Key::Unidentified,
             Some(&lbl),
-            &Modifiers::default(),
+            &InputMods::default(),
             &frame,
             sb,
         );
@@ -1487,7 +1487,7 @@ mod tests {
             cm_sel.handle_key(
                 Key::Unidentified,
                 Some(&lbl),
-                &Modifiers::default(),
+                &InputMods::default(),
                 &frame,
                 sb,
             ),
@@ -1505,7 +1505,7 @@ mod tests {
             offset: 0,
             len: 4,
         };
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         let mut cm = CopyMode::enter(PaneId(7), &frame, sb);
         cm.cursor = (3, 2);
 
