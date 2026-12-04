@@ -1100,11 +1100,9 @@ impl ServerState {
                         pane: focused_pane,
                     },
                 );
-                if let Some(layout) = self.build_layout_snapshot(session_id) {
-                    self.send_to_client(client_id, &ServerMsg::LayoutUpdate(layout));
-                }
-                self.send_full_visible_frames_to_client(client_id, session_id);
-                self.broadcast_overview_if_needed();
+                // To every attached client, not only this one: its size may have resized the
+                // session under the others.
+                self.broadcast_layout_and_frames(session_id, true);
             }
             ClientMsg::Detach => {
                 self.cancel_ui_prompts_for_client(client_id, true);
@@ -2085,11 +2083,9 @@ impl ServerState {
                         pane: focused_pane,
                     },
                 );
-                if let Some(layout) = self.build_layout_snapshot(session_id) {
-                    self.send_to_client(client_id, &ServerMsg::LayoutUpdate(layout));
-                }
-                self.send_full_visible_frames_to_client(client_id, session_id);
-                self.broadcast_overview_if_needed();
+                // To every attached client, not only this one: its size may have resized the
+                // session under the others.
+                self.broadcast_layout_and_frames(session_id, true);
             }
             ClientMsg::GetOverview => {
                 let overview = self.build_overview();
@@ -8216,5 +8212,63 @@ mod tests {
             Some(ServerMsg::Error { .. }) => {}
             other => panic!("expected Error for unknown pane, got {other:?}"),
         }
+    }
+
+    fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {
+        write_frame_blocking(stream, msg).unwrap();
+        read_frame_blocking::<_, ServerMsg>(stream)
+            .unwrap()
+            .expect("server closed the connection")
+    }
+
+    fn session_size(stream: &mut UnixStream, name: &str) -> (u16, u16) {
+        match rpc(stream, &ClientMsg::ListSessions) {
+            ServerMsg::Sessions(list) => {
+                let s = list.iter().find(|s| s.name == name).expect("session");
+                (s.cols, s.rows)
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_attach_that_resizes_the_session_updates_clients_already_attached() {
+        let srv = TestServer::start();
+        let attach = |cols, rows| ClientMsg::Attach {
+            session: Some("shared".to_string()),
+            cols,
+            rows,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        };
+        let mut first = srv.connect();
+        assert!(matches!(
+            rpc(&mut first, &attach(80, 24)),
+            ServerMsg::Attached { .. }
+        ));
+        // A second window of another size attaches; the session takes its size.
+        let mut second = srv.connect();
+        assert!(matches!(
+            rpc(&mut second, &attach(100, 30)),
+            ServerMsg::Attached { .. }
+        ));
+        assert_eq!(session_size(&mut srv.connect(), "shared"), (100, 30));
+
+        // Whatever the first client was sent because of that attach precedes this reply.
+        write_frame_blocking(&mut first, &ClientMsg::ListSessions).unwrap();
+        let (mut layout, mut frame) = (None, None);
+        loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut first).unwrap() {
+                Some(ServerMsg::LayoutUpdate(l)) => layout = Some(l),
+                Some(ServerMsg::FrameUpdate(upd)) => frame = Some((upd.cols, upd.rows)),
+                Some(ServerMsg::Sessions(_)) => break,
+                Some(_) => {}
+                None => panic!("server closed the connection"),
+            }
+        }
+        // It knows the new geometry, and the frames it holds match it.
+        let layout = layout.expect("a layout");
+        assert_eq!((layout.total_cols, layout.total_rows), (100, 30));
+        assert_eq!(frame, Some((100, 30)));
     }
 }
