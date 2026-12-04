@@ -108,6 +108,12 @@
             meta.mainProgram = "iskra-gui";
           };
 
+          # The `iskra` CLI on its own, from the same build: `nix run .#cli -- config init`.
+          cli = pkgs.runCommand "iskra-cli" { meta.mainProgram = "iskra"; } ''
+            mkdir -p $out/bin
+            ln -s ${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/bin/iskra $out/bin/iskra
+          '';
+
           # The plugin directory on its own, for a Claude Code plugin/marketplace list
           # (e.g. home-manager): `inputs.iskra.packages.<system>.claude-plugin`.
           claude-plugin = pkgs.runCommand "iskra-claude-plugin" { } ''

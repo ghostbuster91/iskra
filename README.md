@@ -48,10 +48,11 @@ All native dependencies (`libghostty-vt`, Wayland, xkbcommon, Vulkan, fontconfig
 Run it straight from a checkout:
 
 ```sh
-nix run .
+nix run .                        # the GUI
+nix run .#cli -- config init     # the `iskra` CLI
 ```
 
-Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, and the integrations under `$out/share/`. (`packages.<system>.claude-plugin` also exposes the Claude Code plugin directory on its own.)
+Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, and the integrations under `$out/share/`. (`packages.<system>.cli` exposes just the `iskra` CLI from the same build, and `packages.<system>.claude-plugin` the Claude Code plugin directory.)
 
 ### Build from source
 
