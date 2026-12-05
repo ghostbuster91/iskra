@@ -21,6 +21,7 @@ Slice 1 established a 1-session = 1-pane daemon. To replace `tmux` and support `
    - `SplitAxis::Horizontal` splits **left/right** (matching `tmux split-window -h` and `workmux`'s `split: horizontal`).
    - `SplitAxis::Vertical` splits **top/bottom** (matching `tmux split-window -v` and `workmux`'s `split: vertical`).
 3. **Server-Owned Geometry (`LayoutSnapshot`):**
+   - *Amended by [ADR-0013](0013-pixel-layout-with-per-pane-padding.md): the split tree is now laid out in pixels, with per-pane padding; the server still owns all geometry.*
    - `iskra-server` computes exact non-overlapping cell `Rect { x, y, cols, rows }` for every visible tiled pane plus the centered floating popup rect (when open), resizes each pane's `libghostty-vt::Terminal` and PTY (`TIOCSWINSZ`), and broadcasts `ServerMsg::LayoutUpdate(LayoutSnapshot)` to attached clients.
    - Directional focus (`FocusDirection`) uses shared-edge geometry with maximal overlap—returning `FocusMoved { moved: false, .. }` at viewport edges so `smart-splits.nvim` knows when to wrap or hand off.
 4. **Focus Event Routing:**

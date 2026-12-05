@@ -354,6 +354,25 @@ impl Harness {
         self.run_effects();
     }
 
+    /// Left-click a point given in scene pixels (physical, below the title bar), as the
+    /// renderer and `AppCore::pane_geom` place things.
+    pub fn click_scene_px(&mut self, x: f32, y: f32) {
+        let _ = writeln!(self.transcript, "click at scene ({x}, {y}) px");
+        let core = &self.state.core;
+        let scale = f64::from(core.scale_factor.max(1));
+        let x = f64::from(x) / scale;
+        let y = (f64::from(y) + f64::from(core.decorations().titlebar_h)) / scale;
+        for kind in [
+            PointerKind::Motion,
+            PointerKind::Press(PointerButton::Left),
+            PointerKind::Release(PointerButton::Left),
+        ] {
+            self.state.core.on_pointer(&PointerInput { x, y, kind });
+            self.run_effects();
+        }
+        self.pump();
+    }
+
     /// Left-click a cell of the focused pane `times` in a row, holding `mods`.
     pub fn click(&mut self, row: u16, col: u16, times: u8, mods: InputMods) {
         let _ = writeln!(

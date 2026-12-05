@@ -23,6 +23,7 @@ use crate::copymode::CopyMode;
 use crate::flash::FlashMode;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
+use crate::pane_geom::{Area, PaneGeom};
 use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph, format_elapsed};
@@ -315,6 +316,8 @@ struct PaneCacheKey {
     frame_gen: u64,
     ox_bits: u32,
     oy_bits: u32,
+    /// The pane's area (its background covers the padding too).
+    area_bits: [u32; 4],
     cols: u16,
     rows: u16,
     focused: bool,
@@ -1692,23 +1695,21 @@ impl GpuRenderer {
         let bar_h = tab_bar_height(m.height);
         let bar_y = (vh - bar_h).max(0.0);
         let sidebar_w = chrome.sidebar.width_px(m.width, vw);
-        let content_x = sidebar_w + padding;
         let raw_clear_bg = resolve_window_clear_bg(layout, frames, fallback_frame.default_bg);
         let clear_bg = chrome
             .theme_remap
             .map_or(raw_clear_bg, |rm| rm.map_rgb(raw_clear_bg));
 
         if let Some(layout) = layout {
+            let geom = PaneGeom::new(&layout.viewport, (m.width, m.height), sidebar_w);
             let tiled: Vec<&PanePlacement> = layout.panes.iter().filter(|p| !p.floating).collect();
             let floating: Option<&PanePlacement> = layout.panes.iter().find(|p| p.floating);
             let multi_tiled = tiled.len() > 1;
 
             // 1. Render all tiled panes (offset to the right of the collapsible sidebar if open).
             for p in &tiled {
-                let ox = content_x + p.rect.x as f32 * m.width;
-                let oy = padding + p.rect.y as f32 * m.height;
-                let pw = p.rect.cols as f32 * m.width;
-                let ph = p.rect.rows as f32 * m.height;
+                let area = geom.area(p);
+                let (ox, oy) = geom.grid_origin(p);
 
                 if let Some(frame) = frames.get(&p.pane) {
                     let pane_focused =
@@ -1728,8 +1729,9 @@ impl GpuRenderer {
                         frame_gen: frame.generation,
                         ox_bits: ox.to_bits(),
                         oy_bits: oy.to_bits(),
-                        cols: p.rect.cols,
-                        rows: p.rect.rows,
+                        area_bits: [area.x, area.y, area.w, area.h].map(f32::to_bits),
+                        cols: p.cols,
+                        rows: p.rows,
                         focused: pane_focused,
                         clear_bg,
                         atlas_gen: text.atlas_generation(),
@@ -1748,10 +1750,10 @@ impl GpuRenderer {
                             .map_or(frame.default_bg, |rm| rm.map_rgb(frame.default_bg));
                         if pane_bg != clear_bg {
                             self.instances.push(Instance::solid_rgba8(
-                                ox,
-                                oy,
-                                pw,
-                                ph,
+                                area.x,
+                                area.y,
+                                area.w,
+                                area.h,
                                 pack_rgb(pane_bg, 255),
                             ));
                         }
@@ -1759,8 +1761,8 @@ impl GpuRenderer {
                             &mut self.instances,
                             p.pane,
                             frame,
-                            p.rect.cols,
-                            p.rect.rows,
+                            p.cols,
+                            p.rows,
                             text,
                             (ox, oy),
                             pane_focused,
@@ -1803,8 +1805,13 @@ impl GpuRenderer {
 
                 // Subtle dim veil on inactive tiled panes when split.
                 if multi_tiled && !p.focused && colors.inactive_dim[3] > 0.001 {
-                    self.instances
-                        .push(Instance::solid(ox, oy, pw, ph, colors.inactive_dim));
+                    self.instances.push(Instance::solid(
+                        area.x,
+                        area.y,
+                        area.w,
+                        area.h,
+                        colors.inactive_dim,
+                    ));
                 }
             }
 
@@ -1816,19 +1823,22 @@ impl GpuRenderer {
                 } else {
                     colors.unfocused_border
                 };
+                // Drawn on the pane's area edges: the padding keeps them off the text.
                 for p in tiled.iter().filter(|p| !p.focused) {
-                    let ox = content_x + p.rect.x as f32 * m.width;
-                    let oy = padding + p.rect.y as f32 * m.height;
-                    let pw = p.rect.cols as f32 * m.width;
-                    let ph = p.rect.rows as f32 * m.height;
-                    Self::emit_border(&mut self.instances, ox, oy, pw, ph, 1.0, inactive_border);
+                    let a = geom.area(p);
+                    Self::emit_border(
+                        &mut self.instances,
+                        a.x,
+                        a.y,
+                        a.w,
+                        a.h,
+                        1.0,
+                        inactive_border,
+                    );
                 }
                 for p in tiled.iter().filter(|p| p.focused) {
-                    let ox = content_x + p.rect.x as f32 * m.width;
-                    let oy = padding + p.rect.y as f32 * m.height;
-                    let pw = p.rect.cols as f32 * m.width;
-                    let ph = p.rect.rows as f32 * m.height;
-                    Self::emit_border(&mut self.instances, ox, oy, pw, ph, 2.0, active_border);
+                    let a = geom.area(p);
+                    Self::emit_border(&mut self.instances, a.x, a.y, a.w, a.h, 2.0, active_border);
                 }
             }
 
@@ -1837,10 +1847,12 @@ impl GpuRenderer {
             if let Some(pick) = chrome.pane_pick {
                 let mut pick_glyphs = Vec::new();
                 for p in &tiled {
-                    let ox = content_x + p.rect.x as f32 * m.width;
-                    let oy = padding + p.rect.y as f32 * m.height;
-                    let pw = p.rect.cols as f32 * m.width;
-                    let ph = p.rect.rows as f32 * m.height;
+                    let Area {
+                        x: ox,
+                        y: oy,
+                        w: pw,
+                        h: ph,
+                    } = geom.area(p);
                     let (text_label, bg, fg) = if p.pane == pick.source {
                         (" SWAP ".to_string(), colors.leader_bg, colors.leader_fg)
                     } else if let Some(label) = pick.label_for(p.pane) {
@@ -2520,10 +2532,9 @@ impl GpuRenderer {
 
             // 4. Floating PTY popup layer (above tiled panes and tab bar).
             if let Some(pop) = floating {
-                let ox = content_x + pop.rect.x as f32 * m.width;
-                let oy = padding + pop.rect.y as f32 * m.height;
-                let pw = pop.rect.cols as f32 * m.width;
-                let ph = pop.rect.rows as f32 * m.height;
+                let (ox, oy) = geom.grid_origin(pop);
+                let pw = pop.cols as f32 * m.width;
+                let ph = pop.rows as f32 * m.height;
                 let frame_pad = 10.0;
 
                 // Dimmed backdrop
@@ -2555,8 +2566,8 @@ impl GpuRenderer {
                         &mut self.instances,
                         pop.pane,
                         frame,
-                        pop.rect.cols,
-                        pop.rect.rows,
+                        pop.cols,
+                        pop.rows,
                         text,
                         (ox, oy),
                         window_focused,
@@ -3266,7 +3277,10 @@ impl GpuRenderer {
                 .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 
             let (cols, rows, tab_n, pane_n) = match layout {
-                Some(l) => (l.total_cols, l.total_rows, l.tabs.len(), l.panes.len()),
+                Some(l) => {
+                    let (cols, rows) = l.viewport.grid(l.viewport.bounds());
+                    (cols, rows, l.tabs.len(), l.panes.len())
+                }
                 None => (fallback_frame.cols, fallback_frame.rows, 1, 1),
             };
             let content = HelpOverlayContent::build(
@@ -4004,20 +4018,21 @@ mod tests {
         let single_layout = LayoutSnapshot {
             session: iskra_proto::SessionId(1),
             session_name: "main".to_string(),
-            total_cols: 80,
-            total_rows: 24,
+            viewport: iskra_proto::WireViewport::for_grid(80, 24, 10, 20),
             tabs: Vec::new(),
             active_tab: TabId(1),
             focused_pane: PaneId(1),
             zoomed: false,
             panes: vec![PanePlacement {
                 pane: PaneId(1),
-                rect: iskra_proto::Rect {
+                area: iskra_proto::PxRect {
                     x: 0,
                     y: 0,
-                    cols: 80,
-                    rows: 24,
+                    w: 800,
+                    h: 480,
                 },
+                cols: 80,
+                rows: 24,
                 focused: true,
                 floating: false,
                 title: String::new(),
@@ -4036,12 +4051,14 @@ mod tests {
         let mut split_layout = single_layout;
         split_layout.panes.push(PanePlacement {
             pane: PaneId(2),
-            rect: iskra_proto::Rect {
-                x: 40,
+            area: iskra_proto::PxRect {
+                x: 400,
                 y: 0,
-                cols: 40,
-                rows: 24,
+                w: 400,
+                h: 480,
             },
+            cols: 40,
+            rows: 24,
             focused: false,
             floating: false,
             title: String::new(),

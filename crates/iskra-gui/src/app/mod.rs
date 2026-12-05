@@ -20,6 +20,7 @@ use iskra_proto::{
     TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
     WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
     WirePlacement, WireProgressState, WireScrollbar, WireTurnMeta, WireUiPromptResult,
+    WireViewport,
 };
 use iskra_vt::{Frame, Key, Rgb};
 
@@ -40,6 +41,7 @@ use crate::keys::{
 };
 use crate::notify::{Notification, NotifierEvent, Urgency};
 use crate::palette::{ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal};
+use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
 use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use crate::renderer::{
@@ -381,29 +383,25 @@ impl AppCore {
         let bar_h = tab_bar_height(m.height);
         let init_w = config.window.width;
         let init_h = config.window.height;
-        let init_pad = config.window.padding;
-        let init_cols = ((init_w as f32 - init_pad * 2.0) / m.width)
-            .floor()
-            .max(1.0) as u16;
         // First guess assumes we draw the title bar; the first configure corrects it.
         let init_titlebar_h = if config.window.titlebar {
             Decorations::titlebar_height(1.0, m.height)
         } else {
             0.0
         };
-        let init_rows = ((init_h as f32 - bar_h - init_titlebar_h - init_pad * 2.0) / m.height)
-            .floor()
-            .max(1.0) as u16;
+        let init_viewport = local_viewport(
+            init_w as f32,
+            init_h as f32 - bar_h - init_titlebar_h,
+            (m.width, m.height),
+            config.window.padding,
+        );
 
         client.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
         })?;
         client.send(&ClientMsg::Attach {
             session: Some(session_name.clone()),
-            cols: init_cols,
-            rows: init_rows,
-            cell_width_px: m.width.round() as u32,
-            cell_height_px: m.height.round() as u32,
+            viewport: init_viewport,
         })?;
         // Agent status changes across every session drive desktop notifications.
         let _ = client.send(&ClientMsg::SubscribeEvents {
@@ -417,6 +415,7 @@ impl AppCore {
             });
         }
 
+        let (init_cols, init_rows) = init_viewport.grid(init_viewport.bounds());
         let fallback_frame = Frame::blank(
             init_cols,
             init_rows,
@@ -783,8 +782,15 @@ impl AppCore {
         self.sidebar.width_px(self.text.metrics().width, pw as f32)
     }
 
-    pub fn content_origin_x(&self) -> f32 {
-        self.sidebar_width_px() + self.padding_px()
+    /// Where the server's pane layout lands in this window (`None` before the first layout).
+    pub fn pane_geom(&self) -> Option<PaneGeom> {
+        let layout = self.layout.as_ref()?;
+        let m = self.text.metrics();
+        Some(PaneGeom::new(
+            &layout.viewport,
+            (m.width, m.height),
+            self.sidebar_width_px(),
+        ))
     }
 
     /// Closing the window detaches; the session keeps running in the server.
@@ -1147,14 +1153,11 @@ impl AppCore {
         // Focus first so the session arrives already showing the target pane.
         let _ = self.client.send(&ClientMsg::FocusPane { pane });
         if session != self.session_name {
-            let (cols, rows, cw, ch) = self.grid_dimensions();
+            let viewport = self.viewport();
             let _ = self.client.send(&ClientMsg::SwitchSession {
                 session: session.to_string(),
                 create_if_missing: false,
-                cols,
-                rows,
-                cell_width_px: cw,
-                cell_height_px: ch,
+                viewport,
             });
         }
         self.request_redraw();
@@ -1474,17 +1477,14 @@ impl AppCore {
     pub fn execute_sidebar_target(&mut self, target: SidebarTarget) {
         self.mouse_drag = None;
         self.copy_mode = None;
-        let (cols, rows, cw, ch) = self.grid_dimensions();
+        let viewport = self.viewport();
         match target {
             SidebarTarget::Session { name } => {
                 if name != self.session_name {
                     let _ = self.client.send(&ClientMsg::SwitchSession {
                         session: name,
                         create_if_missing: false,
-                        cols,
-                        rows,
-                        cell_width_px: cw,
-                        cell_height_px: ch,
+                        viewport,
                     });
                 }
             }
@@ -1497,10 +1497,7 @@ impl AppCore {
                     let _ = self.client.send(&ClientMsg::SwitchSession {
                         session: session_name.clone(),
                         create_if_missing: false,
-                        cols,
-                        rows,
-                        cell_width_px: cw,
-                        cell_height_px: ch,
+                        viewport,
                     });
                     let _ = self.client.send(&ClientMsg::SelectTabById {
                         session: Some(session_name),
@@ -1517,30 +1514,26 @@ impl AppCore {
         self.request_redraw();
     }
 
-    pub fn grid_dimensions(&self) -> (u16, u16, u32, u32) {
+    /// The pixel space this window asks the server to lay its session out in (ADR-0013).
+    pub fn viewport(&self) -> WireViewport {
         let (pw, ph) = self.physical_size();
-        let pad = self.padding_px();
         let m = self.text.metrics();
         let bar_h = tab_bar_height(m.height) + self.decorations().titlebar_h;
         let sidebar_w = self.sidebar.width_px(m.width, pw as f32);
-        let avail_w = (pw as f32 - sidebar_w - pad * 2.0).max(m.width);
-        let avail_h = (ph as f32 - bar_h - pad * 2.0).max(m.height);
-        let cols = (avail_w / m.width).floor().max(1.0) as u16;
-        let rows = (avail_h / m.height).floor().max(1.0) as u16;
-        (cols, rows, m.width.round() as u32, m.height.round() as u32)
+        local_viewport(
+            pw as f32 - sidebar_w,
+            ph as f32 - bar_h,
+            (m.width, m.height),
+            self.padding_px(),
+        )
     }
 
     pub fn send_resize(&mut self) {
         if self.focused_pane.is_none() {
             return;
         }
-        let (cols, rows, cw, ch) = self.grid_dimensions();
-        let _ = self.client.send(&ClientMsg::ResizeViewport {
-            cols,
-            rows,
-            cell_width_px: cw,
-            cell_height_px: ch,
-        });
+        let viewport = self.viewport();
+        let _ = self.client.send(&ClientMsg::ResizeViewport { viewport });
     }
 
     pub fn request_redraw(&mut self) {
@@ -1708,40 +1701,37 @@ impl AppCore {
         }
     }
 
+    /// Top-left of the pane's grid, and its size in cells.
     pub fn pane_origin_and_size(&self, pane: PaneId) -> Option<(f32, f32, u16, u16)> {
-        let layout = self.layout.as_ref()?;
-        let content_x = self.content_origin_x();
-        let pad = self.padding_px();
-        let m = self.text.metrics();
-        let p = layout.panes.iter().find(|p| p.pane == pane)?;
-        Some((
-            content_x + p.rect.x as f32 * m.width,
-            pad + p.rect.y as f32 * m.height,
-            p.rect.cols,
-            p.rect.rows,
-        ))
+        let geom = self.pane_geom()?;
+        let p = self
+            .layout
+            .as_ref()?
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)?;
+        let (x, y) = geom.grid_origin(p);
+        Some((x, y, p.cols, p.rows))
     }
 
+    /// The pane under `(px, py)` and the grid cell nearest to it: a point in the pane's padding
+    /// counts as the closest edge cell.
     pub fn pane_hit_at_physical(&self, px: f32, py: f32) -> Option<(PaneId, f32, f32, u16, u16)> {
+        let geom = self.pane_geom()?;
         let layout = self.layout.as_ref()?;
-        let content_x = self.content_origin_x();
-        let pad = self.padding_px();
         let m = self.text.metrics();
         // Check floating popup first, then tiled panes.
-        for p in layout.panes.iter().rev() {
-            let x0 = content_x + p.rect.x as f32 * m.width;
-            let y0 = pad + p.rect.y as f32 * m.height;
-            let x1 = x0 + p.rect.cols as f32 * m.width;
-            let y1 = y0 + p.rect.rows as f32 * m.height;
-            if px >= x0 && px < x1 && py >= y0 && py < y1 {
-                let lx = (px - x0).max(0.0);
-                let ly = (py - y0).max(0.0);
-                let col = ((lx / m.width).floor() as u16).min(p.rect.cols.saturating_sub(1));
-                let row = ((ly / m.height).floor() as u16).min(p.rect.rows.saturating_sub(1));
-                return Some((p.pane, lx, ly, row, col));
-            }
-        }
-        None
+        let p = layout
+            .panes
+            .iter()
+            .rev()
+            .find(|p| geom.area(p).contains(px, py))?;
+        let (x0, y0) = geom.grid_origin(p);
+        let lx = (px - x0).clamp(0.0, (p.cols as f32 * m.width - 1.0).max(0.0));
+        let ly = (py - y0).clamp(0.0, (p.rows as f32 * m.height - 1.0).max(0.0));
+        let col = ((lx / m.width).floor() as u16).min(p.cols.saturating_sub(1));
+        let row = ((ly / m.height).floor() as u16).min(p.rows.saturating_sub(1));
+        Some((p.pane, lx, ly, row, col))
     }
 
     pub fn cell_in_pane_clamped(
@@ -2850,14 +2840,11 @@ impl AppCore {
             SidebarCommand::CreateSession(name) => {
                 self.keys.swallow_release(event.key);
                 self.sync_overview_subscription();
-                let (cols, rows, cw, ch) = self.grid_dimensions();
+                let viewport = self.viewport();
                 let _ = self.client.send(&ClientMsg::SwitchSession {
                     session: name,
                     create_if_missing: true,
-                    cols,
-                    rows,
-                    cell_width_px: cw,
-                    cell_height_px: ch,
+                    viewport,
                 });
                 self.request_redraw();
             }
@@ -3145,14 +3132,11 @@ impl AppCore {
                         if let Some(raw) = values.first() {
                             let name = raw.trim().to_string();
                             if !name.is_empty() {
-                                let (cols, rows, cw, ch) = self.grid_dimensions();
+                                let viewport = self.viewport();
                                 let _ = self.client.send(&ClientMsg::SwitchSession {
                                     session: name,
                                     create_if_missing: true,
-                                    cols,
-                                    rows,
-                                    cell_width_px: cw,
-                                    cell_height_px: ch,
+                                    viewport,
                                 });
                             }
                         }

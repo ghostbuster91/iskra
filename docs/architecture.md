@@ -69,6 +69,7 @@ A **session** holds **tabs**, and each tab holds a binary tree of **splits** wit
 
 - Tabs live in sparse, stable slots (`1`–`9`, `0` for 10) that are never renumbered when another tab closes.
 - `SplitAxis::Horizontal` means left/right and `Vertical` means top/bottom, as in `tmux`.
+- Splits divide the window in pixels, and each pane's grid is what fits inside `window.padding` on every side, so neighbouring panes' text never touches ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). Other windows on the session scale that layout to their own cell size.
 - Sessions survive the GUI: closing the window detaches, and starting the GUI again reattaches.
 - A session can also be headless (`iskra new-session`): pinned to a fixed size and hidden from the GUI, for scripted TUI testing.
 
@@ -122,6 +123,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Pane rearranging** (v22) | Swapping the focused pane with any pane in its tab through a label picker (`Ctrl+b S`, `ClientMsg::SwapPanes`, `iskra swap <pane_id>`) and equalizing a tab's split ratios (`Ctrl+b =` / `E`, `ClientMsg::EqualizePanes`, `iskra equalize`). |
 | **Title bar** | A GPU-drawn client-side title bar (move, resize edges, minimize/maximize/close, window menu) on compositors without server-side decorations such as GNOME; `window.titlebar = false` hides it ([ADR-0012](adr/0012-client-side-title-bar.md)). No wire change. |
 | **7E.1** (v27) | Neovim follow mode: shared `iskra-nvim` crate, `ClientMsg::FindEditor` / `ServerMsg::EditorCandidates` (zero blocking I/O on the daemon), `iskra editor reveal` (`--from-claude-hook` for `Edit`/`MultiEdit`/`Write`/`Read`), `contrib/claude-plugin/hooks/agent-follow.sh`, and `contrib/nvim/iskra-follow.lua`. |
+| **Pane padding** (v28) | Pixel layout: the server splits the window in pixels and pads every pane's grid by `window.padding` (`WireViewport`, `PanePlacement::area`), instead of packing cells edge to edge ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). |
 
 ## Roadmap
 

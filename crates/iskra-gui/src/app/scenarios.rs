@@ -128,6 +128,63 @@ fn the_leader_key_splits_the_pane_and_moves_focus_back() {
 }
 
 #[test]
+fn side_by_side_panes_keep_their_padding_between_them() {
+    let mut h = Harness::start("side_by_side_panes_keep_their_padding_between_them");
+    let left = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane beside the first", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.panes.len() == 2).then_some(())?;
+        core.focused_pane.filter(|p| *p != left)
+    });
+
+    // The new pane's shell sees the grid the server fit inside the padding.
+    let grid = |core: &crate::app::AppCore, pane| {
+        let (_, _, cols, rows) = core.pane_origin_and_size(pane).expect("pane geometry");
+        (cols, rows)
+    };
+    let (cols, rows) = grid(h.core(), right);
+    h.type_text("stty size\n");
+    // Typed ahead of the first prompt, some shells print the answer after it on one line.
+    let size = format!("{rows} {cols}");
+    h.wait_screen(&format!("`stty size` printing {size}"), |screen| {
+        screen.lines().any(|l| l.trim_end().ends_with(&size))
+    });
+
+    // The panes share an edge, and a padding on each side of it keeps their text apart.
+    let core = h.core();
+    let pad = core.padding_px();
+    assert!(pad > 0.0, "the default config pads panes");
+    let m = core.text.metrics();
+    let geom = core.pane_geom().expect("a layout");
+    let layout = core.layout.as_ref().expect("a layout");
+    let area = |pane| geom.area(layout.panes.iter().find(|p| p.pane == pane).unwrap());
+    let (left_area, right_area) = (area(left), area(right));
+    assert_eq!(
+        left_area.x + left_area.w,
+        right_area.x,
+        "the panes share an edge"
+    );
+    let (left_x, left_y, left_cols, _) = core.pane_origin_and_size(left).unwrap();
+    let (right_x, _, _, _) = core.pane_origin_and_size(right).unwrap();
+    assert_eq!(left_x, left_area.x + pad);
+    assert_eq!(right_x, right_area.x + pad);
+    let left_text_end = left_x + f32::from(left_cols) * m.width;
+    assert!(
+        left_text_end <= right_area.x - pad,
+        "the left pane's last column ({left_text_end} px) runs into its padding (edge at {} px)",
+        right_area.x
+    );
+
+    // The padding is part of its pane: clicking there focuses it.
+    h.click_scene_px(left_area.x + 1.0, left_y + m.height);
+    h.wait_until("focus on the left pane", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+}
+
+#[test]
 fn double_click_and_drag_copy_what_they_select() {
     let mut h = Harness::start("double_click_and_drag_copy_what_they_select");
     h.type_text("echo alphaword betaword\n");
@@ -370,11 +427,7 @@ fn a_config_file_change_applies_theme_and_font_size_live() {
     let pane = h.core().focused_pane.expect("attached");
     let cols = |core: &crate::app::AppCore| {
         let layout = core.layout.as_ref()?;
-        layout
-            .panes
-            .iter()
-            .find(|p| p.pane == pane)
-            .map(|p| p.rect.cols)
+        layout.panes.iter().find(|p| p.pane == pane).map(|p| p.cols)
     };
     let cols_before = h.wait_until("the pane's size", |core, _| cols(core));
 

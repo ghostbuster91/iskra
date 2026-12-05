@@ -21,7 +21,7 @@ use cosmic_text::FontSystem;
 use iskra_gui::client::apply_wire_update;
 use iskra_gui::text::TextEngine;
 use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction, WireKeyEvent};
+use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction, WireKeyEvent, WireViewport};
 use iskra_server::convert::dirty_frame_to_wire;
 use iskra_server::kitty::{ClientImages, PaneKitty};
 use iskra_server::rowcopy::RowShadow;
@@ -724,10 +724,7 @@ fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
         &mut stream,
         &ClientMsg::Attach {
             session: Some("bench-paced".to_string()),
-            cols: COLS,
-            rows: ROWS,
-            cell_width_px: CELL_W_PX,
-            cell_height_px: CELL_H_PX,
+            viewport: WireViewport::for_grid(COLS, ROWS, CELL_W_PX, CELL_H_PX),
         },
     )
     .expect("attach");
@@ -933,10 +930,7 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
         &mut stream,
         &ClientMsg::Attach {
             session: Some("bench".to_string()),
-            cols: COLS,
-            rows: ROWS,
-            cell_width_px: CELL_W_PX,
-            cell_height_px: CELL_H_PX,
+            viewport: WireViewport::for_grid(COLS, ROWS, CELL_W_PX, CELL_H_PX),
         },
     )
     .expect("attach");
@@ -1043,10 +1037,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
         &mut stream,
         &ClientMsg::Attach {
             session: Some("k2f".to_string()),
-            cols: COLS,
-            rows: ROWS,
-            cell_width_px: CELL_W_PX,
-            cell_height_px: CELL_H_PX,
+            viewport: WireViewport::for_grid(COLS, ROWS, CELL_W_PX, CELL_H_PX),
         },
     )
     .expect("attach");
@@ -1313,10 +1304,7 @@ fn run_external_in_iskra(
         &mut stream,
         &ClientMsg::Attach {
             session: Some("extbench".to_string()),
-            cols,
-            rows,
-            cell_width_px: CELL_W_PX,
-            cell_height_px: CELL_H_PX,
+            viewport: WireViewport::for_grid(cols, rows, CELL_W_PX, CELL_H_PX),
         },
     )
     .expect("attach");

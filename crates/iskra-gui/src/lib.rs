@@ -15,6 +15,7 @@ pub mod input;
 pub mod keys;
 pub mod notify;
 pub mod palette;
+pub mod pane_geom;
 pub mod pane_pick;
 pub mod platform;
 pub mod renderer;

@@ -1173,13 +1173,10 @@ fn main() {
                     if as_json {
                         println!("{}", json::layout(&l));
                     } else {
+                        let (total_cols, total_rows) = l.viewport.grid(l.viewport.bounds());
                         println!(
                             "session {} ({})  {}x{}  focused_pane={}",
-                            l.session.0,
-                            l.session_name,
-                            l.total_cols,
-                            l.total_rows,
-                            l.focused_pane.0
+                            l.session.0, l.session_name, total_cols, total_rows, l.focused_pane.0
                         );
                         for t in l.tabs {
                             let mark = if t.active { "*" } else { " " };
@@ -1207,8 +1204,8 @@ fn main() {
                                 .map(|a| format!(" agent={}", a.state.as_str()))
                                 .unwrap_or_default();
                             println!(
-                                "  pane {foc} id={} {kind} ({},{} {}x{}){proc_str}{ag_str} \"{}\"",
-                                p.pane.0, p.rect.x, p.rect.y, p.rect.cols, p.rect.rows, p.title
+                                "  pane {foc} id={} {kind} {}x{} at {},{}px{proc_str}{ag_str} \"{}\"",
+                                p.pane.0, p.cols, p.rows, p.area.x, p.area.y, p.title
                             );
                         }
                     }

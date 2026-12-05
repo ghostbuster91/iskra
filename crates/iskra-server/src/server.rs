@@ -21,10 +21,10 @@ use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
-    PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
+    PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
     TabInfo, TabOverview, UiPromptId, WireAgentSession, WireAgentState, WireAgentStatus,
     WireBlockSource, WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireTurnMeta,
-    WireTurnOp, WireUiPromptKind, WireUiPromptResult,
+    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -222,12 +222,10 @@ struct Session {
     tabs: Vec<Tab>,
     active_tab_idx: usize,
     floating: Option<FloatingPane>,
-    total_cols: u16,
-    total_rows: u16,
-    cell_width_px: u32,
-    cell_height_px: u32,
+    /// Pixel space the split tree is laid out in (ADR-0013).
+    viewport: WireViewport,
     window_focused: bool,
-    /// `NewSession { pinned: true }`: attaching/resizing clients don't change `total_cols/rows`.
+    /// `NewSession { pinned: true }`: attaching/resizing clients don't change `viewport`.
     size_pinned: bool,
     /// `NewSession { hidden: true }`: GUIs leave it out of sidebar, attention and notifications.
     hidden: bool,
@@ -250,19 +248,25 @@ impl Session {
         }
     }
 
-    fn viewport_bounds(&self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            cols: self.total_cols.max(1),
-            rows: self.total_rows.max(1),
-        }
+    fn viewport_bounds(&self) -> PxRect {
+        self.viewport.bounds()
     }
 
-    fn visible_pane_rects(&self) -> Vec<(PaneId, Rect, bool)> {
+    /// Grid of a pane laid out in `area`, within the terminal size limits.
+    fn grid_in(&self, area: PxRect) -> (u16, u16) {
+        let (cols, rows) = self.viewport.grid(area);
+        clamp_term_size(cols, rows)
+    }
+
+    /// Grid of a pane that has the whole viewport (a new tab, or a lone pane).
+    fn full_grid(&self) -> (u16, u16) {
+        self.grid_in(self.viewport_bounds())
+    }
+
+    fn visible_pane_rects(&self) -> Vec<(PaneId, PxRect, bool)> {
         let bounds = self.viewport_bounds();
         let tab = self.active_tab();
-        let mut out: Vec<(PaneId, Rect, bool)> = if tab.zoomed && tab.tree.pane_count() > 1 {
+        let mut out: Vec<(PaneId, PxRect, bool)> = if tab.zoomed && tab.tree.pane_count() > 1 {
             vec![(tab.active_pane, bounds, false)]
         } else {
             tab.tree
@@ -1020,17 +1024,9 @@ impl ServerState {
                     },
                 );
             }
-            ClientMsg::Attach {
-                session,
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-            } => {
+            ClientMsg::Attach { session, viewport } => {
                 let target_name = session.unwrap_or_else(|| "main".to_string());
-                let (cols, rows) = clamp_term_size(cols, rows);
-                let cw = cell_width_px.max(1);
-                let ch = cell_height_px.max(1);
+                let viewport = viewport.sanitized();
 
                 let existing = self
                     .sessions
@@ -1045,7 +1041,7 @@ impl ServerState {
                             self.send_to_client(client_id, &ServerMsg::Error { message });
                             return true;
                         }
-                        match self.create_session(target_name, cols, rows, cw, ch) {
+                        match self.create_session(target_name, viewport) {
                             Ok(sid) => sid,
                             Err(e) => {
                                 self.send_to_client(
@@ -1085,7 +1081,7 @@ impl ServerState {
                     });
                 }
 
-                self.resize_session_viewport(session_id, cols, rows, cw, ch);
+                self.resize_session_viewport(session_id, viewport);
 
                 let (session_name, tab_id, focused_pane) = {
                     let s = &self.sessions[&session_id];
@@ -1122,21 +1118,9 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Ok);
                 return false;
             }
-            ClientMsg::ResizeViewport {
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-            } => {
+            ClientMsg::ResizeViewport { viewport } => {
                 if let Some(sid) = self.resolve_session(client_id, None) {
-                    let (cols, rows) = clamp_term_size(cols, rows);
-                    self.resize_session_viewport(
-                        sid,
-                        cols,
-                        rows,
-                        cell_width_px.max(1),
-                        cell_height_px.max(1),
-                    );
+                    self.resize_session_viewport(sid, viewport.sanitized());
                     self.broadcast_layout_and_frames(sid, true);
                 }
             }
@@ -1462,6 +1446,7 @@ impl ServerState {
                             .values()
                             .filter(|c| c.attached_session == Some(s.id))
                             .count() as u32;
+                        let (cols, rows) = s.full_grid();
                         SessionInfo {
                             id: s.id,
                             name: s.name.clone(),
@@ -1469,8 +1454,8 @@ impl ServerState {
                             focused_pane: focused,
                             tab_count: s.tabs.len() as u16,
                             pane_count: s.pane_count(),
-                            cols: s.total_cols,
-                            rows: s.total_rows,
+                            cols,
+                            rows,
                             attached_clients: attached,
                             title,
                         }
@@ -1545,7 +1530,8 @@ impl ServerState {
                 // Client-less sessions have no cell metrics; 8×16 px keeps pixel-size
                 // reports (`CSI 14 t`, kitty graphics) plausible.
                 let (cols, rows) = clamp_term_size(cols, rows);
-                match self.create_session_with(name, cols, rows, 8, 16, spawn) {
+                let viewport = WireViewport::for_grid(cols, rows, 8, 16);
+                match self.create_session_with(name, viewport, spawn) {
                     Ok(sid) => {
                         let s = &self.sessions[&sid];
                         let (tab, pane) = (s.active_tab().id, s.focused_pane());
@@ -1995,14 +1981,9 @@ impl ServerState {
             ClientMsg::SwitchSession {
                 session,
                 create_if_missing,
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
+                viewport,
             } => {
-                let (cols, rows) = clamp_term_size(cols, rows);
-                let cw = cell_width_px.max(1);
-                let ch = cell_height_px.max(1);
+                let viewport = viewport.sanitized();
 
                 let existing = self
                     .sessions
@@ -2017,7 +1998,7 @@ impl ServerState {
                             self.send_to_client(client_id, &ServerMsg::Error { message });
                             return true;
                         }
-                        match self.create_session(session, cols, rows, cw, ch) {
+                        match self.create_session(session, viewport) {
                             Ok(sid) => sid,
                             Err(e) => {
                                 self.send_to_client(
@@ -2068,7 +2049,7 @@ impl ServerState {
                     });
                 }
 
-                self.resize_session_viewport(session_id, cols, rows, cw, ch);
+                self.resize_session_viewport(session_id, viewport);
 
                 let (session_name, tab_id, focused_pane) = {
                     let s = &self.sessions[&session_id];
@@ -2940,31 +2921,14 @@ impl ServerState {
         self.sync_tab_name_for_pane(active_pane).is_some()
     }
 
-    fn create_session(
-        &mut self,
-        name: String,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) -> io::Result<SessionId> {
-        self.create_session_with(
-            name,
-            cols,
-            rows,
-            cell_width_px,
-            cell_height_px,
-            SessionSpawn::default(),
-        )
+    fn create_session(&mut self, name: String, viewport: WireViewport) -> io::Result<SessionId> {
+        self.create_session_with(name, viewport, SessionSpawn::default())
     }
 
     fn create_session_with(
         &mut self,
         name: String,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        viewport: WireViewport,
         spawn: SessionSpawn,
     ) -> io::Result<SessionId> {
         if self.sessions.len() >= MAX_SESSIONS {
@@ -2972,7 +2936,9 @@ impl ServerState {
                 "session limit ({MAX_SESSIONS}) reached"
             )));
         }
+        let (cols, rows) = viewport.grid(viewport.bounds());
         let (cols, rows) = clamp_term_size(cols, rows);
+        let (cell_width_px, cell_height_px) = viewport.cell_px();
         let session_id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let tab_id = TabId(self.next_tab_id);
@@ -3019,10 +2985,7 @@ impl ServerState {
                 tabs: vec![tab],
                 active_tab_idx: 0,
                 floating: None,
-                total_cols: cols,
-                total_rows: rows,
-                cell_width_px,
-                cell_height_px,
+                viewport,
                 window_focused: true,
                 size_pinned: spawn.pinned,
                 hidden: spawn.hidden,
@@ -3056,12 +3019,14 @@ impl ServerState {
         let (sname, cols, rows, cw, ch, target_slot, prev_focused) = {
             let s = &self.sessions[&session_id];
             let target_slot = slot.unwrap_or_else(|| s.lowest_free_slot()).max(1);
+            let (cols, rows) = s.full_grid();
+            let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
-                s.total_cols,
-                s.total_rows,
-                s.cell_width_px,
-                s.cell_height_px,
+                cols,
+                rows,
+                cw,
+                ch,
                 target_slot,
                 s.focused_pane(),
             )
@@ -3169,14 +3134,16 @@ impl ServerState {
                 .enumerate()
                 .find(|(_, t)| t.tree.contains(target_pane))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target pane not in tab"))?;
+            let (cols, rows) = s.full_grid();
+            let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
                 idx,
                 tab.id,
-                s.total_cols,
-                s.total_rows,
-                s.cell_width_px,
-                s.cell_height_px,
+                cols,
+                rows,
+                cw,
+                ch,
                 s.focused_pane(),
             )
         };
@@ -3246,16 +3213,15 @@ impl ServerState {
             self.handle_pane_exited(old_popup);
         }
 
-        let (sname, popup_rect, cw, ch, prev_focused) = {
+        let (sname, popup_grid, cw, ch, prev_focused) = {
             let s = &self.sessions[&session_id];
-            let r = centered_popup_rect(s.viewport_bounds(), width_pct, height_pct);
-            (
-                s.name.clone(),
-                r,
-                s.cell_width_px,
-                s.cell_height_px,
-                s.focused_pane(),
-            )
+            let (cols, rows) = s.grid_in(centered_popup_rect(
+                s.viewport_bounds(),
+                width_pct,
+                height_pct,
+            ));
+            let (cw, ch) = s.viewport.cell_px();
+            (s.name.clone(), (cols, rows), cw, ch, s.focused_pane())
         };
 
         let inherited_cwd = if cwd.is_none() {
@@ -3269,8 +3235,8 @@ impl ServerState {
             session_id,
             &sname,
             None,
-            popup_rect.cols,
-            popup_rect.rows,
+            popup_grid.0,
+            popup_grid.1,
             cw,
             ch,
             effective_cwd,
@@ -3295,37 +3261,28 @@ impl ServerState {
         Ok(pane_id)
     }
 
-    fn resize_session_viewport(
-        &mut self,
-        session_id: SessionId,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) {
+    fn resize_session_viewport(&mut self, session_id: SessionId, viewport: WireViewport) {
         if let Some(s) = self.sessions.get_mut(&session_id) {
             if s.size_pinned {
                 return;
             }
-            let (cols, rows) = clamp_term_size(cols, rows);
-            s.total_cols = cols;
-            s.total_rows = rows;
-            s.cell_width_px = cell_width_px.max(1);
-            s.cell_height_px = cell_height_px.max(1);
+            s.viewport = viewport;
         }
         self.apply_session_layout_sizes(session_id);
     }
 
     fn apply_session_layout_sizes(&mut self, session_id: SessionId) {
-        let Some((cw, ch, rects)) = self
-            .sessions
-            .get(&session_id)
-            .map(|s| (s.cell_width_px, s.cell_height_px, s.visible_pane_rects()))
-        else {
+        let Some(sizes) = self.sessions.get(&session_id).map(|s| {
+            let (cw, ch) = s.viewport.cell_px();
+            s.visible_pane_rects()
+                .into_iter()
+                .map(|(pid, area, _)| (pid, s.grid_in(area), cw, ch))
+                .collect::<Vec<_>>()
+        }) else {
             return;
         };
-        for (pid, rect, _) in rects {
-            self.resize_pane(pid, rect.cols, rect.rows, cw, ch);
+        for (pid, (cols, rows), cw, ch) in sizes {
+            self.resize_pane(pid, cols, rows, cw, ch);
         }
     }
 
@@ -4215,13 +4172,14 @@ impl ServerState {
                     .floating
                     .as_ref()
                     .map(|fl| self.pane_overview(fl.pane_id, fl.pane_id == focused, true));
+                let (cols, rows) = s.full_grid();
                 SessionOverview {
                     id: s.id,
                     name: s.name.clone(),
                     active_tab: s.active_tab().id,
                     focused_pane: focused,
-                    cols: s.total_cols,
-                    rows: s.total_rows,
+                    cols,
+                    rows,
                     attached_clients: attached,
                     hidden: s.hidden,
                     tabs,
@@ -4270,11 +4228,14 @@ impl ServerState {
         let panes = s
             .visible_pane_rects()
             .into_iter()
-            .map(|(pid, rect, floating)| {
+            .map(|(pid, area, floating)| {
                 let p = self.panes.get(&pid);
+                let (cols, rows) = s.grid_in(area);
                 PanePlacement {
                     pane: pid,
-                    rect,
+                    area,
+                    cols,
+                    rows,
                     focused: pid == focused,
                     floating,
                     title: p.map(|p| p.title.clone()).unwrap_or_default(),
@@ -4287,8 +4248,7 @@ impl ServerState {
         Some(LayoutSnapshot {
             session: s.id,
             session_name: s.name.clone(),
-            total_cols: s.total_cols,
-            total_rows: s.total_rows,
+            viewport: s.viewport,
             tabs,
             active_tab: s.active_tab().id,
             focused_pane: focused,
@@ -5455,10 +5415,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("harness".to_string()),
-                cols: 200,
-                rows: 50,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(200, 50, 10, 20),
             },
         )
         .unwrap();
@@ -5508,10 +5465,7 @@ mod tests {
             &mut c1,
             &ClientMsg::Attach {
                 session: Some("work".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -5555,10 +5509,7 @@ mod tests {
             &mut c2,
             &ClientMsg::Attach {
                 session: Some("work".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -5678,10 +5629,7 @@ mod tests {
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("dev".to_string()),
-                cols: 100,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(100, 40, 10, 20),
             },
         )
         .unwrap();
@@ -5726,7 +5674,7 @@ mod tests {
         };
         assert_ne!(pane1, pane2);
 
-        // Verify layout has 2 side-by-side panes (50 + 50 cols) and pane2 is focused.
+        // Verify layout has 2 side-by-side panes (50 + 50 cols of 10 px) and pane2 is focused.
         write_frame_blocking(
             &mut c2,
             &ClientMsg::GetLayout {
@@ -5740,9 +5688,9 @@ mod tests {
         };
         assert_eq!(layout.panes.len(), 2);
         assert_eq!(layout.focused_pane, pane2);
-        assert_eq!(layout.panes[0].rect.cols, 50);
-        assert_eq!(layout.panes[1].rect.x, 50);
-        assert_eq!(layout.panes[1].rect.cols, 50);
+        assert_eq!(layout.panes[0].cols, 50);
+        assert_eq!(layout.panes[1].area.x, 500);
+        assert_eq!(layout.panes[1].cols, 50);
 
         // Pane 1 must have received FocusLost (`^[[O`).
         srv.wait_capture_contains(pane1, "^[[O");
@@ -5775,10 +5723,7 @@ mod tests {
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("envtest".to_string()),
-                cols: 100,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(100, 40, 10, 20),
             },
         )
         .unwrap();
@@ -5834,8 +5779,8 @@ mod tests {
         assert_eq!(layout.focused_pane, popup_pane);
         assert_eq!(layout.panes.len(), 2);
         assert!(layout.panes[1].floating);
-        assert_eq!(layout.panes[1].rect.cols, 80);
-        assert_eq!(layout.panes[1].rect.rows, 28);
+        assert_eq!(layout.panes[1].cols, 80);
+        assert_eq!(layout.panes[1].rows, 28);
 
         // Close popup → focus returns to pane1.
         write_frame_blocking(
@@ -5875,10 +5820,7 @@ mod tests {
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("sparse".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -5999,10 +5941,7 @@ mod tests {
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("ux".to_string()),
-                cols: 100,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(100, 40, 10, 20),
             },
         )
         .unwrap();
@@ -6088,8 +6027,8 @@ mod tests {
         assert!(zoomed.zoomed);
         assert_eq!(zoomed.panes.len(), 1);
         assert_eq!(zoomed.panes[0].pane, pane2);
-        assert_eq!(zoomed.panes[0].rect.cols, 100);
-        assert_eq!(zoomed.panes[0].rect.rows, 40);
+        assert_eq!(zoomed.panes[0].cols, 100);
+        assert_eq!(zoomed.panes[0].rows, 40);
 
         // ToggleZoom again -> restores both panes at 50 cols each.
         write_frame_blocking(
@@ -6161,10 +6100,7 @@ mod tests {
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("sw".to_string()),
-                cols: 120,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(120, 40, 10, 20),
             },
         )
         .unwrap();
@@ -6194,24 +6130,22 @@ mod tests {
             ServerMsg::PaneCreated { pane, .. } => pane,
             other => panic!("expected PaneCreated, got {other:?}"),
         };
-        // `1 | 2 | 3` with widths 60 / 30 / 30.
+        // `1 | 2 | 3` with widths 60 / 30 / 30 columns of 10 px.
         let pane2 = split(&mut rpc, pane1);
         let pane3 = split(&mut rpc, pane2);
-        let layout = |rpc: &mut dyn FnMut(ClientMsg) -> ServerMsg| -> Vec<(PaneId, u16, u16)> {
+        let layout = |rpc: &mut dyn FnMut(ClientMsg) -> ServerMsg| -> Vec<(PaneId, u32, u16)> {
             match rpc(ClientMsg::GetLayout {
                 session: Some("sw".to_string()),
             }) {
-                ServerMsg::LayoutUpdate(l) => l
-                    .panes
-                    .iter()
-                    .map(|p| (p.pane, p.rect.x, p.rect.cols))
-                    .collect(),
+                ServerMsg::LayoutUpdate(l) => {
+                    l.panes.iter().map(|p| (p.pane, p.area.x, p.cols)).collect()
+                }
                 other => panic!("expected LayoutUpdate, got {other:?}"),
             }
         };
         assert_eq!(
             layout(&mut rpc),
-            vec![(pane1, 0, 60), (pane2, 60, 30), (pane3, 90, 30)]
+            vec![(pane1, 0, 60), (pane2, 600, 30), (pane3, 900, 30)]
         );
 
         // Non-adjacent swap: pane3 takes pane1's slot (and size) and vice versa.
@@ -6221,7 +6155,7 @@ mod tests {
         );
         assert_eq!(
             layout(&mut rpc),
-            vec![(pane3, 0, 60), (pane2, 60, 30), (pane1, 90, 30)]
+            vec![(pane3, 0, 60), (pane2, 600, 30), (pane1, 900, 30)]
         );
 
         assert_eq!(
@@ -6233,7 +6167,7 @@ mod tests {
         );
         assert_eq!(
             layout(&mut rpc),
-            vec![(pane3, 0, 40), (pane2, 40, 40), (pane1, 80, 40)]
+            vec![(pane3, 0, 40), (pane2, 400, 40), (pane1, 800, 40)]
         );
 
         // Unknown pane: refused, layout untouched.
@@ -6255,10 +6189,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("osc".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -6397,10 +6328,7 @@ mod tests {
                 &mut gui,
                 &ClientMsg::Attach {
                     session: Some(name.to_string()),
-                    cols: 80,
-                    rows: 24,
-                    cell_width_px: 10,
-                    cell_height_px: 20,
+                    viewport: WireViewport::for_grid(80, 24, 10, 20),
                 },
             )
             .unwrap();
@@ -6449,10 +6377,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("cfg".to_string()),
-                cols: 60,
-                rows: 16,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 16, 10, 20),
             },
         )
         .unwrap();
@@ -6512,10 +6437,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("search-test".to_string()),
-                cols: 60,
-                rows: 6,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 6, 10, 20),
             },
         )
         .unwrap();
@@ -6647,10 +6569,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("as".to_string()),
-                cols: 80,
-                rows: 20,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
         .unwrap();
@@ -6781,10 +6700,7 @@ mod tests {
                 &mut c,
                 &ClientMsg::Attach {
                     session: Some(name.to_string()),
-                    cols: 80,
-                    rows: 20,
-                    cell_width_px: 10,
-                    cell_height_px: 20,
+                    viewport: WireViewport::for_grid(80, 20, 10, 20),
                 },
             )
             .unwrap();
@@ -6906,10 +6822,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("alpha".to_string()),
-                cols: 80,
-                rows: 20,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
         .unwrap();
@@ -7019,10 +6932,7 @@ mod tests {
             &ClientMsg::SwitchSession {
                 session: "beta".to_string(),
                 create_if_missing: true,
-                cols: 80,
-                rows: 20,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
         .unwrap();
@@ -7082,10 +6992,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("cwdnames".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -7307,10 +7214,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("ev".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -7548,10 +7452,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("ui".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -7684,10 +7585,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("turns".to_string()),
-                cols: 60,
-                rows: 10,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 10, 10, 20),
             },
         )
         .unwrap();
@@ -7866,10 +7764,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("osc133".to_string()),
-                cols: 60,
-                rows: 10,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 10, 10, 20),
             },
         )
         .unwrap();
@@ -8073,10 +7968,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("resync".to_string()),
-                cols: 40,
-                rows: 10,
-                cell_width_px: 8,
-                cell_height_px: 16,
+                viewport: WireViewport::for_grid(40, 10, 8, 16),
             },
         )
         .unwrap();
@@ -8236,10 +8128,7 @@ mod tests {
         let srv = TestServer::start();
         let attach = |cols, rows| ClientMsg::Attach {
             session: Some("shared".to_string()),
-            cols,
-            rows,
-            cell_width_px: 10,
-            cell_height_px: 20,
+            viewport: WireViewport::for_grid(cols, rows, 10, 20),
         };
         let mut first = srv.connect();
         assert!(matches!(
@@ -8268,7 +8157,7 @@ mod tests {
         }
         // It knows the new geometry, and the frames it holds match it.
         let layout = layout.expect("a layout");
-        assert_eq!((layout.total_cols, layout.total_rows), (100, 30));
+        assert_eq!(layout.viewport.grid(layout.viewport.bounds()), (100, 30));
         assert_eq!(frame, Some((100, 30)));
     }
 }

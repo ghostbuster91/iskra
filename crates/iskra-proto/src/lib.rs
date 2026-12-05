@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -281,19 +281,99 @@ pub enum Direction {
     Down,
 }
 
-/// Cell-coordinate rectangle within a session's viewport.
+/// Sub-pixel steps per pixel in [`WireViewport`] cell sizes: font advances are fractional.
+pub const SUBPIXELS: u32 = 64;
+
+/// Pixel rectangle in a session's layout space (see [`WireViewport`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Rect {
-    pub x: u16,
-    pub y: u16,
-    pub cols: u16,
-    pub rows: u16,
+pub struct PxRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The pixel space the server lays a session out in: the tiled area of the client that sized it
+/// last (ADR-0013). Splits divide this area in pixels; a pane's grid is what fits in its area
+/// after `padding_px` on every side, so its text never runs up against a neighbour's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireViewport {
+    pub width_px: u32,
+    pub height_px: u32,
+    /// Cell width in 1/[`SUBPIXELS`] px.
+    pub cell_width: u32,
+    /// Cell height in 1/[`SUBPIXELS`] px.
+    pub cell_height: u32,
+    /// Space between a pane's edge and its grid, on every side.
+    pub padding_px: u32,
+}
+
+impl WireViewport {
+    const MAX_EXTENT_PX: u32 = 1 << 20;
+    const MAX_CELL_PX: u32 = 1024;
+    const MAX_PADDING_PX: u32 = 1024;
+
+    /// Exactly `cols`×`rows` cells of `cell_w`×`cell_h` px, no padding: for sessions sized by
+    /// something other than a window (CLI, tests, benchmarks).
+    pub fn for_grid(cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Self {
+        let cell_w = cell_w.clamp(1, Self::MAX_CELL_PX);
+        let cell_h = cell_h.clamp(1, Self::MAX_CELL_PX);
+        Self {
+            width_px: u32::from(cols) * cell_w,
+            height_px: u32::from(rows) * cell_h,
+            cell_width: cell_w * SUBPIXELS,
+            cell_height: cell_h * SUBPIXELS,
+            padding_px: 0,
+        }
+    }
+
+    /// Clamp values off the wire so no later arithmetic can divide by zero or overflow.
+    pub fn sanitized(self) -> Self {
+        let max_cell = Self::MAX_CELL_PX * SUBPIXELS;
+        Self {
+            width_px: self.width_px.clamp(1, Self::MAX_EXTENT_PX),
+            height_px: self.height_px.clamp(1, Self::MAX_EXTENT_PX),
+            cell_width: self.cell_width.clamp(SUBPIXELS, max_cell),
+            cell_height: self.cell_height.clamp(SUBPIXELS, max_cell),
+            padding_px: self.padding_px.min(Self::MAX_PADDING_PX),
+        }
+    }
+
+    /// The whole tiled area.
+    pub fn bounds(&self) -> PxRect {
+        PxRect {
+            x: 0,
+            y: 0,
+            w: self.width_px,
+            h: self.height_px,
+        }
+    }
+
+    /// Columns and rows that fit in `area` after padding (at least 1×1).
+    pub fn grid(&self, area: PxRect) -> (u16, u16) {
+        let fit = |extent: u32, cell: u32| {
+            let inner = u64::from(extent.saturating_sub(self.padding_px.saturating_mul(2)));
+            let n = inner * u64::from(SUBPIXELS) / u64::from(cell.max(1));
+            n.clamp(1, u64::from(u16::MAX)) as u16
+        };
+        (fit(area.w, self.cell_width), fit(area.h, self.cell_height))
+    }
+
+    /// Cell size rounded to whole pixels, for `TIOCSWINSZ` and the terminal's pixel queries.
+    pub fn cell_px(&self) -> (u32, u32) {
+        let round = |v: u32| ((v + SUBPIXELS / 2) / SUBPIXELS).max(1);
+        (round(self.cell_width), round(self.cell_height))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanePlacement {
     pub pane: PaneId,
-    pub rect: Rect,
+    /// The pane's share of the layout, padding included; split neighbours share an edge.
+    pub area: PxRect,
+    /// Grid size; the grid starts `WireViewport::padding_px` inside `area`.
+    pub cols: u16,
+    pub rows: u16,
     pub focused: bool,
     pub floating: bool,
     pub title: String,
@@ -319,8 +399,8 @@ pub struct TabInfo {
 pub struct LayoutSnapshot {
     pub session: SessionId,
     pub session_name: String,
-    pub total_cols: u16,
-    pub total_rows: u16,
+    /// The space `panes[].area` is in.
+    pub viewport: WireViewport,
     pub tabs: Vec<TabInfo>,
     pub active_tab: TabId,
     pub focused_pane: PaneId,
@@ -1099,18 +1179,12 @@ pub enum ClientMsg {
     /// Attach to an existing named session, or create it if missing.
     Attach {
         session: Option<String>,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        viewport: WireViewport,
     },
     Detach,
     /// Resize the attached session's total viewport (recomputes split tree rects).
     ResizeViewport {
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        viewport: WireViewport,
     },
     KeyInput {
         pane: PaneId,
@@ -1279,10 +1353,7 @@ pub enum ClientMsg {
     SwitchSession {
         session: String,
         create_if_missing: bool,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        viewport: WireViewport,
     },
     /// Query full overview of all sessions, tabs, panes, CWDs, processes, and agent statuses.
     GetOverview,
@@ -1643,6 +1714,45 @@ mod tests {
         reader.read_available(&mut slice2).unwrap();
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(msg));
         assert_eq!(reader.next_message::<ClientMsg>().unwrap(), None);
+    }
+
+    #[test]
+    fn viewport_grid_fits_whole_cells_inside_the_padding() {
+        // 9.6 × 19.2 px cells, 6 px padding.
+        let vp = WireViewport {
+            width_px: 1000,
+            height_px: 500,
+            cell_width: 614,
+            cell_height: 1229,
+            padding_px: 6,
+        };
+        // (1000 - 12) / 9.59375 = 102.98…; (500 - 12) / 19.203125 = 25.41…
+        assert_eq!(vp.grid(vp.bounds()), (102, 25));
+        let left = PxRect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: 500,
+        };
+        assert_eq!(vp.grid(left), (50, 25));
+        // A pane smaller than its padding still gets one cell.
+        assert_eq!(vp.grid(PxRect { w: 8, ..left }), (1, 25));
+        assert_eq!(vp.cell_px(), (10, 19));
+
+        let exact = WireViewport::for_grid(80, 24, 8, 16);
+        assert_eq!(exact.grid(exact.bounds()), (80, 24));
+        assert_eq!(exact.cell_px(), (8, 16));
+
+        let hostile = WireViewport {
+            width_px: 0,
+            height_px: u32::MAX,
+            cell_width: 0,
+            cell_height: u32::MAX,
+            padding_px: u32::MAX,
+        }
+        .sanitized();
+        // 1 px wide; 2^20 px tall minus 2 × 1024 px padding, in 1024 px cells.
+        assert_eq!(hostile.grid(hostile.bounds()), (1, 1022));
     }
 
     #[test]
