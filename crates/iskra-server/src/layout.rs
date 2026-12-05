@@ -1,8 +1,9 @@
-//! Pure binary split-tree layout engine and floating viewport geometry.
+//! Pure binary split-tree layout engine and floating viewport geometry, in layout pixels
+//! (`iskra_proto::WireViewport`); turning an area into a grid is the viewport's job.
 //!
 //! No I/O, no PTYs, no global state—every layout invariant is unit-testable directly.
 
-use iskra_proto::{Direction, PaneId, Rect, SplitAxis};
+use iskra_proto::{Direction, PaneId, PxRect, SplitAxis};
 
 const MIN_RATIO: f32 = 0.1;
 const MAX_RATIO: f32 = 0.9;
@@ -160,14 +161,14 @@ impl SplitNode {
         }
     }
 
-    /// Compute non-overlapping cell rectangles covering `bounds` for every leaf pane.
-    pub fn compute_rects(&self, bounds: Rect) -> Vec<(PaneId, Rect)> {
+    /// Compute non-overlapping pixel areas tiling `bounds` for every leaf pane.
+    pub fn compute_rects(&self, bounds: PxRect) -> Vec<(PaneId, PxRect)> {
         let mut out = Vec::new();
         self.collect_rects(bounds, &mut out);
         out
     }
 
-    fn collect_rects(&self, bounds: Rect, out: &mut Vec<(PaneId, Rect)>) {
+    fn collect_rects(&self, bounds: PxRect, out: &mut Vec<(PaneId, PxRect)>) {
         match self {
             Self::Leaf(id) => out.push((*id, bounds)),
             Self::Split {
@@ -184,32 +185,32 @@ impl SplitNode {
     }
 
     /// Find the adjacent pane in `dir` sharing an edge with `from`, maximizing edge overlap.
-    pub fn find_neighbor(&self, bounds: Rect, from: PaneId, dir: Direction) -> Option<PaneId> {
+    pub fn find_neighbor(&self, bounds: PxRect, from: PaneId, dir: Direction) -> Option<PaneId> {
         let rects = self.compute_rects(bounds);
         let (_, src) = rects.iter().find(|(id, _)| *id == from)?;
         let src = *src;
 
-        let mut best: Option<(u32, u32, PaneId)> = None;
+        let mut best: Option<(u32, u64, PaneId)> = None;
         for &(id, r) in &rects {
             if id == from {
                 continue;
             }
             let candidate = match dir {
-                Direction::Right if r.x == src.x + src.cols => {
-                    let ov = overlap(src.y, src.y + src.rows, r.y, r.y + r.rows);
-                    (ov > 0).then_some((ov, dist_center(src.y, src.rows, r.y, r.rows)))
+                Direction::Right if r.x == src.x + src.w => {
+                    let ov = overlap(src.y, src.y + src.h, r.y, r.y + r.h);
+                    (ov > 0).then_some((ov, dist_center(src.y, src.h, r.y, r.h)))
                 }
-                Direction::Left if r.x + r.cols == src.x => {
-                    let ov = overlap(src.y, src.y + src.rows, r.y, r.y + r.rows);
-                    (ov > 0).then_some((ov, dist_center(src.y, src.rows, r.y, r.rows)))
+                Direction::Left if r.x + r.w == src.x => {
+                    let ov = overlap(src.y, src.y + src.h, r.y, r.y + r.h);
+                    (ov > 0).then_some((ov, dist_center(src.y, src.h, r.y, r.h)))
                 }
-                Direction::Down if r.y == src.y + src.rows => {
-                    let ov = overlap(src.x, src.x + src.cols, r.x, r.x + r.cols);
-                    (ov > 0).then_some((ov, dist_center(src.x, src.cols, r.x, r.cols)))
+                Direction::Down if r.y == src.y + src.h => {
+                    let ov = overlap(src.x, src.x + src.w, r.x, r.x + r.w);
+                    (ov > 0).then_some((ov, dist_center(src.x, src.w, r.x, r.w)))
                 }
-                Direction::Up if r.y + r.rows == src.y => {
-                    let ov = overlap(src.x, src.x + src.cols, r.x, r.x + r.cols);
-                    (ov > 0).then_some((ov, dist_center(src.x, src.cols, r.x, r.cols)))
+                Direction::Up if r.y + r.h == src.y => {
+                    let ov = overlap(src.x, src.x + src.w, r.x, r.x + r.w);
+                    (ov > 0).then_some((ov, dist_center(src.x, src.w, r.x, r.w)))
                 }
                 _ => None,
             };
@@ -317,85 +318,80 @@ impl SplitNode {
     }
 }
 
-/// Compute a centered floating popup rectangle as a percentage of `bounds`.
-pub fn centered_popup_rect(bounds: Rect, width_pct: u8, height_pct: u8) -> Rect {
-    let wp = (width_pct.clamp(20, 98) as f32) / 100.0;
-    let hp = (height_pct.clamp(20, 98) as f32) / 100.0;
-    let cols = ((bounds.cols as f32 * wp).round() as u16)
-        .max(1)
-        .min(bounds.cols.max(1));
-    let rows = ((bounds.rows as f32 * hp).round() as u16)
-        .max(1)
-        .min(bounds.rows.max(1));
-    let x = bounds.x + bounds.cols.saturating_sub(cols) / 2;
-    let y = bounds.y + bounds.rows.saturating_sub(rows) / 2;
-    Rect { x, y, cols, rows }
+/// Compute a centered floating popup area as a percentage of `bounds`.
+pub fn centered_popup_rect(bounds: PxRect, width_pct: u8, height_pct: u8) -> PxRect {
+    let scale = |extent: u32, pct: u8| {
+        ((u64::from(extent) * u64::from(pct.clamp(20, 98)) + 50) / 100)
+            .clamp(1, u64::from(extent.max(1))) as u32
+    };
+    let w = scale(bounds.w, width_pct);
+    let h = scale(bounds.h, height_pct);
+    PxRect {
+        x: bounds.x + bounds.w.saturating_sub(w) / 2,
+        y: bounds.y + bounds.h.saturating_sub(h) / 2,
+        w,
+        h,
+    }
 }
 
-fn split_rect(bounds: Rect, axis: SplitAxis, ratio: f32) -> (Rect, Rect) {
+fn split_rect(bounds: PxRect, axis: SplitAxis, ratio: f32) -> (PxRect, PxRect) {
     match axis {
         SplitAxis::Horizontal => {
-            if bounds.cols <= 1 {
+            if bounds.w <= 1 {
                 return (bounds, bounds);
             }
-            let first_cols =
-                ((bounds.cols as f32 * ratio).round() as u16).clamp(1, bounds.cols - 1);
-            let second_cols = bounds.cols - first_cols;
+            let first_w = ((bounds.w as f32 * ratio).round() as u32).clamp(1, bounds.w - 1);
             (
-                Rect {
-                    x: bounds.x,
-                    y: bounds.y,
-                    cols: first_cols,
-                    rows: bounds.rows,
+                PxRect {
+                    w: first_w,
+                    ..bounds
                 },
-                Rect {
-                    x: bounds.x + first_cols,
-                    y: bounds.y,
-                    cols: second_cols,
-                    rows: bounds.rows,
+                PxRect {
+                    x: bounds.x + first_w,
+                    w: bounds.w - first_w,
+                    ..bounds
                 },
             )
         }
         SplitAxis::Vertical => {
-            if bounds.rows <= 1 {
+            if bounds.h <= 1 {
                 return (bounds, bounds);
             }
-            let first_rows =
-                ((bounds.rows as f32 * ratio).round() as u16).clamp(1, bounds.rows - 1);
-            let second_rows = bounds.rows - first_rows;
+            let first_h = ((bounds.h as f32 * ratio).round() as u32).clamp(1, bounds.h - 1);
             (
-                Rect {
-                    x: bounds.x,
-                    y: bounds.y,
-                    cols: bounds.cols,
-                    rows: first_rows,
+                PxRect {
+                    h: first_h,
+                    ..bounds
                 },
-                Rect {
-                    x: bounds.x,
-                    y: bounds.y + first_rows,
-                    cols: bounds.cols,
-                    rows: second_rows,
+                PxRect {
+                    y: bounds.y + first_h,
+                    h: bounds.h - first_h,
+                    ..bounds
                 },
             )
         }
     }
 }
 
-fn overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> u32 {
+fn overlap(a0: u32, a1: u32, b0: u32, b1: u32) -> u32 {
     let start = a0.max(b0);
     let end = a1.min(b1);
-    end.saturating_sub(start) as u32
+    end.saturating_sub(start)
 }
 
-fn dist_center(a0: u16, alen: u16, b0: u16, blen: u16) -> u32 {
-    let ca = a0 as i32 * 2 + alen as i32;
-    let cb = b0 as i32 * 2 + blen as i32;
+fn dist_center(a0: u32, alen: u32, b0: u32, blen: u32) -> u64 {
+    let ca = u64::from(a0) * 2 + u64::from(alen);
+    let cb = u64::from(b0) * 2 + u64::from(blen);
     ca.abs_diff(cb)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn px(x: u32, y: u32, w: u32, h: u32) -> PxRect {
+        PxRect { x, y, w, h }
+    }
 
     #[test]
     fn workmux_three_pane_layout_geometry_and_navigation() {
@@ -407,43 +403,13 @@ mod tests {
         assert!(tree.split(PaneId(1), PaneId(2), SplitAxis::Horizontal, 0.5));
         assert!(tree.split(PaneId(2), PaneId(3), SplitAxis::Vertical, 0.5));
 
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            cols: 120,
-            rows: 40,
-        };
-        let rects = tree.compute_rects(bounds);
+        let bounds = px(0, 0, 1200, 800);
         assert_eq!(
-            rects,
+            tree.compute_rects(bounds),
             vec![
-                (
-                    PaneId(1),
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        cols: 60,
-                        rows: 40
-                    }
-                ),
-                (
-                    PaneId(2),
-                    Rect {
-                        x: 60,
-                        y: 0,
-                        cols: 60,
-                        rows: 20
-                    }
-                ),
-                (
-                    PaneId(3),
-                    Rect {
-                        x: 60,
-                        y: 20,
-                        cols: 60,
-                        rows: 20
-                    }
-                ),
+                (PaneId(1), px(0, 0, 600, 800)),
+                (PaneId(2), px(600, 0, 600, 400)),
+                (PaneId(3), px(600, 400, 600, 400)),
             ]
         );
 
@@ -469,8 +435,8 @@ mod tests {
         // Resize left/right split wider
         assert!(tree.resize_pane(PaneId(1), Direction::Right, 0.1));
         let resized = tree.compute_rects(bounds);
-        assert_eq!(resized[0].1.cols, 72);
-        assert_eq!(resized[1].1.cols, 48);
+        assert_eq!(resized[0].1.w, 720);
+        assert_eq!(resized[1].1.w, 480);
 
         // Remove Pane 2 → Pane 3 takes the whole right half and becomes focus target
         assert_eq!(
@@ -482,7 +448,23 @@ mod tests {
         let after = tree.compute_rects(bounds);
         assert_eq!(after.len(), 2);
         assert_eq!(after[1].0, PaneId(3));
-        assert_eq!(after[1].1.rows, 40);
+        assert_eq!(after[1].1.h, 800);
+    }
+
+    #[test]
+    fn split_areas_tile_bounds_exactly_with_odd_sizes() {
+        let mut tree = SplitNode::leaf(PaneId(1));
+        assert!(tree.split(PaneId(1), PaneId(2), SplitAxis::Horizontal, 0.5));
+        assert!(tree.split(PaneId(2), PaneId(3), SplitAxis::Vertical, 0.3));
+        let rects = tree.compute_rects(px(10, 20, 1001, 777));
+        assert_eq!(
+            rects,
+            vec![
+                (PaneId(1), px(10, 20, 501, 777)),
+                (PaneId(2), px(511, 20, 500, 233)),
+                (PaneId(3), px(511, 253, 500, 544)),
+            ]
+        );
     }
 
     #[test]
@@ -496,19 +478,13 @@ mod tests {
         assert!(tree.resize_pane(PaneId(1), Direction::Right, 0.3));
         assert!(tree.resize_pane(PaneId(3), Direction::Down, 0.3));
 
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            cols: 90,
-            rows: 40,
-        };
         assert!(tree.equalize());
-        let rects = tree.compute_rects(bounds);
-        let cols: Vec<u16> = rects.iter().map(|(_, r)| r.cols).collect();
-        let rows: Vec<u16> = rects.iter().map(|(_, r)| r.rows).collect();
+        let rects = tree.compute_rects(px(0, 0, 900, 400));
+        let widths: Vec<u32> = rects.iter().map(|(_, r)| r.w).collect();
+        let heights: Vec<u32> = rects.iter().map(|(_, r)| r.h).collect();
         // Three equal columns; the cross-axis subtree counts as one column.
-        assert_eq!(cols, vec![30, 30, 30, 30]);
-        assert_eq!(rows, vec![40, 40, 20, 20]);
+        assert_eq!(widths, vec![300, 300, 300, 300]);
+        assert_eq!(heights, vec![400, 400, 200, 200]);
 
         // Already balanced: nothing changes.
         assert!(!tree.equalize());
@@ -517,21 +493,14 @@ mod tests {
 
     #[test]
     fn centered_popup_is_clamped_and_centered() {
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            cols: 100,
-            rows: 40,
-        };
-        let popup = centered_popup_rect(bounds, 80, 70);
         assert_eq!(
-            popup,
-            Rect {
-                x: 10,
-                y: 6,
-                cols: 80,
-                rows: 28
-            }
+            centered_popup_rect(px(0, 0, 1000, 800), 80, 70),
+            px(100, 120, 800, 560)
+        );
+        // Percentages are clamped to 20..=98.
+        assert_eq!(
+            centered_popup_rect(px(0, 0, 1000, 800), 100, 5),
+            px(10, 320, 980, 160)
         );
     }
 }

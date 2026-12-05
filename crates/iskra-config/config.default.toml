@@ -8,6 +8,8 @@ size = 12.0
 line_height = 1.25
 
 [window]
+# Space between each pane's edge and its text, on every side (logical px). Two split panes
+# end up twice this far apart.
 padding = 6.0
 width = 1000
 height = 680

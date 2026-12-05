@@ -13,5 +13,9 @@ iskra-vt.workspace = true
 calloop = "0.14"
 libc = "0.2"
 
+[features]
+# In-process `TestServer` fixture (`iskra_server::testing`) for other crates' tests and benchmarks.
+testing = []
+
 [lints]
 workspace = true

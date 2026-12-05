@@ -4,22 +4,25 @@
 
 pub mod agent_cli;
 pub mod agent_send;
+pub mod app;
 pub mod block_elements;
 pub mod box_drawing;
 pub mod client;
 pub mod copymode;
 pub mod flash;
 pub mod images;
+pub mod input;
 pub mod keys;
 pub mod notify;
 pub mod palette;
+pub mod pane_geom;
 pub mod pane_pick;
+pub mod platform;
 pub mod renderer;
 pub mod selection;
 pub mod sidebar;
 pub mod text;
 pub mod titlebar;
-pub mod watch;
 
 use iskra_proto::PROTOCOL_VERSION;
 

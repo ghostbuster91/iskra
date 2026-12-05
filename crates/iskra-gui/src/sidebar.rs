@@ -3,9 +3,9 @@
 //! Pure state machine + row projection over server-pushed `Vec<SessionOverview>` snapshots.
 //! Zero I/O, zero PTYs — every interaction emits a typed `SidebarCommand`.
 
+use crate::input::InputMods;
 use iskra_proto::{PaneId, SessionOverview, TabId, WireAgentState, WireAgentStatus};
 use iskra_vt::Key;
-use smithay_client_toolkit::seat::keyboard::Modifiers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarTarget {
@@ -446,7 +446,7 @@ impl SidebarState {
         &mut self,
         key: Key,
         utf8: Option<&str>,
-        mods: &Modifiers,
+        mods: &InputMods,
         current_session: &str,
     ) -> SidebarCommand {
         let rows = self.visible_rows(current_session);
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(sb.agent_summary_counts(), (0, 1, 1, 0));
 
         // Tab jumps to `auth-wt` (Waiting).
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         assert_eq!(
             sb.handle_key(Key::Tab, None, &mods, "iskra"),
             SidebarCommand::Redraw
@@ -836,7 +836,7 @@ mod tests {
         let mut sb = SidebarState::new(true, 28);
         sb.set_overview(sample_overview(), "iskra");
         sb.focus_dock("iskra");
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
 
         // On the idle `main` tab, digits do nothing and there is no reply target.
         assert_eq!(sb.selected_waiting_pane("iskra"), None);

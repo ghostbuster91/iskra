@@ -56,11 +56,12 @@ This document is the map: the design goals, how the processes and crates fit tog
 | **`iskra-proto`** | The wire contract shared by server, GUI and CLI: `ClientMsg` / `ServerMsg`, the `Wire*` types, length-prefixed `postcard` framing, the socket path and the event-type table. |
 | **`iskra-vt`** | Safe wrapper over the `libghostty-vt` C library, found through `pkg-config` ([ADR-0002](adr/0002-rust-and-libghostty-vt-c-abi.md)). Exposes a `!Send`/`!Sync` `Terminal` with incremental dirty-row snapshots, key/mouse/focus/paste encoders, scrollback search and extraction, Kitty graphics storage, and `iskra`'s own OSC 133 and OSC 7501 handling. |
 | **`iskra-server`** | The daemon described above: PTYs, terminals, layout ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)), agent status and the event bus ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)). |
-| **`iskra-gui`** | The Wayland client: SCTK + xkbcommon input, `wgpu` rendering (`Mailbox`, frame latency 2), content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md)) and desktop notifications. |
+| **`iskra-gui`** | The Wayland client: SCTK + xkbcommon input, `wgpu` rendering (`Mailbox`, frame latency 2), content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md)) and desktop notifications. The library half (`app::AppCore`, the renderer, shaping and all chrome logic) is free of window-system code and asks for platform work through `platform::PlatformEffect`; the binary half (`main.rs`, `wayland/`) is the Wayland shell that drives it ([plan](plans/slice-9-headless-e2e.md)). |
 | **`iskra-config`** | Hand-written, zero-dependency TOML parser; built-in themes, Ghostty and iTerm2 theme import, and chrome palette derivation; keybinding and leader specs; agent adapter and context-file settings. |
 | **`iskra-nvim`** | Zero-dependency Neovim socket discovery (`/proc` + `$XDG_RUNTIME_DIR/nvim.<pid>.<n>`), `SO_PEERCRED` verification, and non-blocking msgpack-rpc `nvim_exec_lua` notifications shared by `iskra-server` (`OpenInEditor`) and `iskra-cli` (`editor reveal`). |
 | **`iskra-cli`** | The `iskra` binary: multiplexer verbs, `status` / `wait` / `send` / `capture`, `events --json`, `input` / `pick`, `set-status`, config and theme management, agent `fork` / `review` / `handoff`, and `iskra wt` worktree automation. Git logic lives only here, never in the daemon. |
 | **`iskra-bench`** | Headless benchmarks over the real server, VT, IPC and shaping code, with a JSON regression gate (`nix run .#bench -- --check BASELINE`). |
+| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland` ([plan](plans/slice-9-headless-e2e.md), 9G). Installed to `libexec/iskra`, not `bin`. |
 
 ## Layout model
 
@@ -68,6 +69,7 @@ A **session** holds **tabs**, and each tab holds a binary tree of **splits** wit
 
 - Tabs live in sparse, stable slots (`1`–`9`, `0` for 10) that are never renumbered when another tab closes.
 - `SplitAxis::Horizontal` means left/right and `Vertical` means top/bottom, as in `tmux`.
+- Splits divide the window in pixels, and each pane's grid is what fits inside `window.padding` on every side, so neighbouring panes' text never touches ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). Other windows on the session scale that layout to their own cell size.
 - Sessions survive the GUI: closing the window detaches, and starting the GUI again reattaches.
 - A session can also be headless (`iskra new-session`): pinned to a fixed size and hidden from the GUI, for scripted TUI testing.
 
@@ -121,6 +123,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Pane rearranging** (v22) | Swapping the focused pane with any pane in its tab through a label picker (`Ctrl+b S`, `ClientMsg::SwapPanes`, `iskra swap <pane_id>`) and equalizing a tab's split ratios (`Ctrl+b =` / `E`, `ClientMsg::EqualizePanes`, `iskra equalize`). |
 | **Title bar** | A GPU-drawn client-side title bar (move, resize edges, minimize/maximize/close, window menu) on compositors without server-side decorations such as GNOME; `window.titlebar = false` hides it ([ADR-0012](adr/0012-client-side-title-bar.md)). No wire change. |
 | **7E.1** (v27) | Neovim follow mode: shared `iskra-nvim` crate, `ClientMsg::FindEditor` / `ServerMsg::EditorCandidates` (zero blocking I/O on the daemon), `iskra editor reveal` (`--from-claude-hook` for `Edit`/`MultiEdit`/`Write`/`Read`), `contrib/claude-plugin/hooks/agent-follow.sh`, and `contrib/nvim/iskra-follow.lua`. |
+| **Pane padding** (v28) | Pixel layout: the server splits the window in pixels and pads every pane's grid by `window.padding` (`WireViewport`, `PanePlacement::area`), instead of packing cells edge to edge ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). |
 
 ## Roadmap
 

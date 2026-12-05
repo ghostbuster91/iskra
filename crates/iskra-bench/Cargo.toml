@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 iskra-proto.workspace = true
 iskra-vt.workspace = true
-iskra-server.workspace = true
+iskra-server = { workspace = true, features = ["testing"] }
 iskra-gui.workspace = true
 cosmic-text = "0.14"
 

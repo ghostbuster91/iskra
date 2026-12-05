@@ -872,9 +872,12 @@ name = "iskra-gui"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "calloop",
  "cosmic-text",
+ "cursor-icon",
  "iskra-config",
  "iskra-proto",
+ "iskra-server",
  "iskra-vt",
  "libc",
  "pollster",
@@ -919,6 +922,16 @@ dependencies = [
  "memchr",
  "pkg-config",
  "png",
+]
+
+[[package]]
+name = "iskra-wlinput"
+version = "0.0.0"
+dependencies = [
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "xkbcommon",
 ]
 
 [[package]]

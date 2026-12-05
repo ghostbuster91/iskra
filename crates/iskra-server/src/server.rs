@@ -21,10 +21,10 @@ use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::{
     AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
-    PanePlacement, Rect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
+    PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
     TabInfo, TabOverview, UiPromptId, WireAgentSession, WireAgentState, WireAgentStatus,
     WireBlockSource, WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireTurnMeta,
-    WireTurnOp, WireUiPromptKind, WireUiPromptResult,
+    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -222,12 +222,10 @@ struct Session {
     tabs: Vec<Tab>,
     active_tab_idx: usize,
     floating: Option<FloatingPane>,
-    total_cols: u16,
-    total_rows: u16,
-    cell_width_px: u32,
-    cell_height_px: u32,
+    /// Pixel space the split tree is laid out in (ADR-0013).
+    viewport: WireViewport,
     window_focused: bool,
-    /// `NewSession { pinned: true }`: attaching/resizing clients don't change `total_cols/rows`.
+    /// `NewSession { pinned: true }`: attaching/resizing clients don't change `viewport`.
     size_pinned: bool,
     /// `NewSession { hidden: true }`: GUIs leave it out of sidebar, attention and notifications.
     hidden: bool,
@@ -250,19 +248,25 @@ impl Session {
         }
     }
 
-    fn viewport_bounds(&self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            cols: self.total_cols.max(1),
-            rows: self.total_rows.max(1),
-        }
+    fn viewport_bounds(&self) -> PxRect {
+        self.viewport.bounds()
     }
 
-    fn visible_pane_rects(&self) -> Vec<(PaneId, Rect, bool)> {
+    /// Grid of a pane laid out in `area`, within the terminal size limits.
+    fn grid_in(&self, area: PxRect) -> (u16, u16) {
+        let (cols, rows) = self.viewport.grid(area);
+        clamp_term_size(cols, rows)
+    }
+
+    /// Grid of a pane that has the whole viewport (a new tab, or a lone pane).
+    fn full_grid(&self) -> (u16, u16) {
+        self.grid_in(self.viewport_bounds())
+    }
+
+    fn visible_pane_rects(&self) -> Vec<(PaneId, PxRect, bool)> {
         let bounds = self.viewport_bounds();
         let tab = self.active_tab();
-        let mut out: Vec<(PaneId, Rect, bool)> = if tab.zoomed && tab.tree.pane_count() > 1 {
+        let mut out: Vec<(PaneId, PxRect, bool)> = if tab.zoomed && tab.tree.pane_count() > 1 {
             vec![(tab.active_pane, bounds, false)]
         } else {
             tab.tree
@@ -382,6 +386,10 @@ struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
+    /// Where Neovim sockets are scanned for (see [`ServerOptions::runtime_dir`]).
+    runtime_dir: Option<PathBuf>,
+    /// Home directory for `~` in editor locations (see [`ServerOptions::home`]).
+    home: Option<PathBuf>,
     theme: Theme,
     scrollback_lines: usize,
     config_shell: Option<String>,
@@ -433,9 +441,14 @@ impl ServerState {
     fn new(
         loop_handle: LoopHandle<'static, ServerState>,
         socket_path: PathBuf,
-        shell_override: Option<String>,
-        config_path: Option<PathBuf>,
+        options: ServerOptions,
     ) -> Self {
+        let ServerOptions {
+            shell_override,
+            config_path,
+            runtime_dir,
+            home,
+        } = options;
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
@@ -465,6 +478,8 @@ impl ServerState {
             loop_handle,
             socket_path,
             config_path,
+            runtime_dir,
+            home,
             theme,
             scrollback_lines,
             config_shell,
@@ -1009,17 +1024,9 @@ impl ServerState {
                     },
                 );
             }
-            ClientMsg::Attach {
-                session,
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-            } => {
+            ClientMsg::Attach { session, viewport } => {
                 let target_name = session.unwrap_or_else(|| "main".to_string());
-                let (cols, rows) = clamp_term_size(cols, rows);
-                let cw = cell_width_px.max(1);
-                let ch = cell_height_px.max(1);
+                let viewport = viewport.sanitized();
 
                 let existing = self
                     .sessions
@@ -1034,7 +1041,7 @@ impl ServerState {
                             self.send_to_client(client_id, &ServerMsg::Error { message });
                             return true;
                         }
-                        match self.create_session(target_name, cols, rows, cw, ch) {
+                        match self.create_session(target_name, viewport) {
                             Ok(sid) => sid,
                             Err(e) => {
                                 self.send_to_client(
@@ -1074,7 +1081,7 @@ impl ServerState {
                     });
                 }
 
-                self.resize_session_viewport(session_id, cols, rows, cw, ch);
+                self.resize_session_viewport(session_id, viewport);
 
                 let (session_name, tab_id, focused_pane) = {
                     let s = &self.sessions[&session_id];
@@ -1089,11 +1096,9 @@ impl ServerState {
                         pane: focused_pane,
                     },
                 );
-                if let Some(layout) = self.build_layout_snapshot(session_id) {
-                    self.send_to_client(client_id, &ServerMsg::LayoutUpdate(layout));
-                }
-                self.send_full_visible_frames_to_client(client_id, session_id);
-                self.broadcast_overview_if_needed();
+                // To every attached client, not only this one: its size may have resized the
+                // session under the others.
+                self.broadcast_layout_and_frames(session_id, true);
             }
             ClientMsg::Detach => {
                 self.cancel_ui_prompts_for_client(client_id, true);
@@ -1113,21 +1118,9 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Ok);
                 return false;
             }
-            ClientMsg::ResizeViewport {
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
-            } => {
+            ClientMsg::ResizeViewport { viewport } => {
                 if let Some(sid) = self.resolve_session(client_id, None) {
-                    let (cols, rows) = clamp_term_size(cols, rows);
-                    self.resize_session_viewport(
-                        sid,
-                        cols,
-                        rows,
-                        cell_width_px.max(1),
-                        cell_height_px.max(1),
-                    );
+                    self.resize_session_viewport(sid, viewport.sanitized());
                     self.broadcast_layout_and_frames(sid, true);
                 }
             }
@@ -1453,6 +1446,7 @@ impl ServerState {
                             .values()
                             .filter(|c| c.attached_session == Some(s.id))
                             .count() as u32;
+                        let (cols, rows) = s.full_grid();
                         SessionInfo {
                             id: s.id,
                             name: s.name.clone(),
@@ -1460,8 +1454,8 @@ impl ServerState {
                             focused_pane: focused,
                             tab_count: s.tabs.len() as u16,
                             pane_count: s.pane_count(),
-                            cols: s.total_cols,
-                            rows: s.total_rows,
+                            cols,
+                            rows,
                             attached_clients: attached,
                             title,
                         }
@@ -1536,7 +1530,8 @@ impl ServerState {
                 // Client-less sessions have no cell metrics; 8×16 px keeps pixel-size
                 // reports (`CSI 14 t`, kitty graphics) plausible.
                 let (cols, rows) = clamp_term_size(cols, rows);
-                match self.create_session_with(name, cols, rows, 8, 16, spawn) {
+                let viewport = WireViewport::for_grid(cols, rows, 8, 16);
+                match self.create_session_with(name, viewport, spawn) {
                     Ok(sid) => {
                         let s = &self.sessions[&sid];
                         let (tab, pane) = (s.active_tab().id, s.focused_pane());
@@ -1986,14 +1981,9 @@ impl ServerState {
             ClientMsg::SwitchSession {
                 session,
                 create_if_missing,
-                cols,
-                rows,
-                cell_width_px,
-                cell_height_px,
+                viewport,
             } => {
-                let (cols, rows) = clamp_term_size(cols, rows);
-                let cw = cell_width_px.max(1);
-                let ch = cell_height_px.max(1);
+                let viewport = viewport.sanitized();
 
                 let existing = self
                     .sessions
@@ -2008,7 +1998,7 @@ impl ServerState {
                             self.send_to_client(client_id, &ServerMsg::Error { message });
                             return true;
                         }
-                        match self.create_session(session, cols, rows, cw, ch) {
+                        match self.create_session(session, viewport) {
                             Ok(sid) => sid,
                             Err(e) => {
                                 self.send_to_client(
@@ -2059,7 +2049,7 @@ impl ServerState {
                     });
                 }
 
-                self.resize_session_viewport(session_id, cols, rows, cw, ch);
+                self.resize_session_viewport(session_id, viewport);
 
                 let (session_name, tab_id, focused_pane) = {
                     let s = &self.sessions[&session_id];
@@ -2074,11 +2064,9 @@ impl ServerState {
                         pane: focused_pane,
                     },
                 );
-                if let Some(layout) = self.build_layout_snapshot(session_id) {
-                    self.send_to_client(client_id, &ServerMsg::LayoutUpdate(layout));
-                }
-                self.send_full_visible_frames_to_client(client_id, session_id);
-                self.broadcast_overview_if_needed();
+                // To every attached client, not only this one: its size may have resized the
+                // session under the others.
+                self.broadcast_layout_and_frames(session_id, true);
             }
             ClientMsg::GetOverview => {
                 let overview = self.build_overview();
@@ -2933,31 +2921,14 @@ impl ServerState {
         self.sync_tab_name_for_pane(active_pane).is_some()
     }
 
-    fn create_session(
-        &mut self,
-        name: String,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) -> io::Result<SessionId> {
-        self.create_session_with(
-            name,
-            cols,
-            rows,
-            cell_width_px,
-            cell_height_px,
-            SessionSpawn::default(),
-        )
+    fn create_session(&mut self, name: String, viewport: WireViewport) -> io::Result<SessionId> {
+        self.create_session_with(name, viewport, SessionSpawn::default())
     }
 
     fn create_session_with(
         &mut self,
         name: String,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        viewport: WireViewport,
         spawn: SessionSpawn,
     ) -> io::Result<SessionId> {
         if self.sessions.len() >= MAX_SESSIONS {
@@ -2965,7 +2936,9 @@ impl ServerState {
                 "session limit ({MAX_SESSIONS}) reached"
             )));
         }
+        let (cols, rows) = viewport.grid(viewport.bounds());
         let (cols, rows) = clamp_term_size(cols, rows);
+        let (cell_width_px, cell_height_px) = viewport.cell_px();
         let session_id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let tab_id = TabId(self.next_tab_id);
@@ -3012,10 +2985,7 @@ impl ServerState {
                 tabs: vec![tab],
                 active_tab_idx: 0,
                 floating: None,
-                total_cols: cols,
-                total_rows: rows,
-                cell_width_px,
-                cell_height_px,
+                viewport,
                 window_focused: true,
                 size_pinned: spawn.pinned,
                 hidden: spawn.hidden,
@@ -3049,12 +3019,14 @@ impl ServerState {
         let (sname, cols, rows, cw, ch, target_slot, prev_focused) = {
             let s = &self.sessions[&session_id];
             let target_slot = slot.unwrap_or_else(|| s.lowest_free_slot()).max(1);
+            let (cols, rows) = s.full_grid();
+            let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
-                s.total_cols,
-                s.total_rows,
-                s.cell_width_px,
-                s.cell_height_px,
+                cols,
+                rows,
+                cw,
+                ch,
                 target_slot,
                 s.focused_pane(),
             )
@@ -3162,14 +3134,16 @@ impl ServerState {
                 .enumerate()
                 .find(|(_, t)| t.tree.contains(target_pane))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target pane not in tab"))?;
+            let (cols, rows) = s.full_grid();
+            let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
                 idx,
                 tab.id,
-                s.total_cols,
-                s.total_rows,
-                s.cell_width_px,
-                s.cell_height_px,
+                cols,
+                rows,
+                cw,
+                ch,
                 s.focused_pane(),
             )
         };
@@ -3239,16 +3213,15 @@ impl ServerState {
             self.handle_pane_exited(old_popup);
         }
 
-        let (sname, popup_rect, cw, ch, prev_focused) = {
+        let (sname, popup_grid, cw, ch, prev_focused) = {
             let s = &self.sessions[&session_id];
-            let r = centered_popup_rect(s.viewport_bounds(), width_pct, height_pct);
-            (
-                s.name.clone(),
-                r,
-                s.cell_width_px,
-                s.cell_height_px,
-                s.focused_pane(),
-            )
+            let (cols, rows) = s.grid_in(centered_popup_rect(
+                s.viewport_bounds(),
+                width_pct,
+                height_pct,
+            ));
+            let (cw, ch) = s.viewport.cell_px();
+            (s.name.clone(), (cols, rows), cw, ch, s.focused_pane())
         };
 
         let inherited_cwd = if cwd.is_none() {
@@ -3262,8 +3235,8 @@ impl ServerState {
             session_id,
             &sname,
             None,
-            popup_rect.cols,
-            popup_rect.rows,
+            popup_grid.0,
+            popup_grid.1,
             cw,
             ch,
             effective_cwd,
@@ -3288,37 +3261,28 @@ impl ServerState {
         Ok(pane_id)
     }
 
-    fn resize_session_viewport(
-        &mut self,
-        session_id: SessionId,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) {
+    fn resize_session_viewport(&mut self, session_id: SessionId, viewport: WireViewport) {
         if let Some(s) = self.sessions.get_mut(&session_id) {
             if s.size_pinned {
                 return;
             }
-            let (cols, rows) = clamp_term_size(cols, rows);
-            s.total_cols = cols;
-            s.total_rows = rows;
-            s.cell_width_px = cell_width_px.max(1);
-            s.cell_height_px = cell_height_px.max(1);
+            s.viewport = viewport;
         }
         self.apply_session_layout_sizes(session_id);
     }
 
     fn apply_session_layout_sizes(&mut self, session_id: SessionId) {
-        let Some((cw, ch, rects)) = self
-            .sessions
-            .get(&session_id)
-            .map(|s| (s.cell_width_px, s.cell_height_px, s.visible_pane_rects()))
-        else {
+        let Some(sizes) = self.sessions.get(&session_id).map(|s| {
+            let (cw, ch) = s.viewport.cell_px();
+            s.visible_pane_rects()
+                .into_iter()
+                .map(|(pid, area, _)| (pid, s.grid_in(area), cw, ch))
+                .collect::<Vec<_>>()
+        }) else {
             return;
         };
-        for (pid, rect, _) in rects {
-            self.resize_pane(pid, rect.cols, rect.rows, cw, ch);
+        for (pid, (cols, rows), cw, ch) in sizes {
+            self.resize_pane(pid, cols, rows, cw, ch);
         }
     }
 
@@ -4027,7 +3991,7 @@ impl ServerState {
         {
             return None;
         }
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+        let runtime_dir = self.runtime_dir.clone()?;
         let found = self.same_tab_editor_candidates(pane)?;
         let candidates: Vec<crate::nvim::CandidatePane> = found
             .candidates
@@ -4044,7 +4008,7 @@ impl ServerState {
         Some(crate::nvim::OpenInEditorRequest {
             location: location.to_string(),
             runtime_dir,
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home: self.home.clone(),
             source_osc7_cwd: found.source_osc7_cwd,
             source_fg_pgid: found.source_fg_pgid,
             source_child_pid: found.source_child_pid,
@@ -4208,13 +4172,14 @@ impl ServerState {
                     .floating
                     .as_ref()
                     .map(|fl| self.pane_overview(fl.pane_id, fl.pane_id == focused, true));
+                let (cols, rows) = s.full_grid();
                 SessionOverview {
                     id: s.id,
                     name: s.name.clone(),
                     active_tab: s.active_tab().id,
                     focused_pane: focused,
-                    cols: s.total_cols,
-                    rows: s.total_rows,
+                    cols,
+                    rows,
                     attached_clients: attached,
                     hidden: s.hidden,
                     tabs,
@@ -4263,11 +4228,14 @@ impl ServerState {
         let panes = s
             .visible_pane_rects()
             .into_iter()
-            .map(|(pid, rect, floating)| {
+            .map(|(pid, area, floating)| {
                 let p = self.panes.get(&pid);
+                let (cols, rows) = s.grid_in(area);
                 PanePlacement {
                     pane: pid,
-                    rect,
+                    area,
+                    cols,
+                    rows,
                     focused: pid == focused,
                     floating,
                     title: p.map(|p| p.title.clone()).unwrap_or_default(),
@@ -4280,8 +4248,7 @@ impl ServerState {
         Some(LayoutSnapshot {
             session: s.id,
             session_name: s.name.clone(),
-            total_cols: s.total_cols,
-            total_rows: s.total_rows,
+            viewport: s.viewport,
             tabs,
             active_tab: s.active_tab().id,
             focused_pane: focused,
@@ -4998,6 +4965,33 @@ fn tune_unix_socket_buffers(fd: std::os::fd::RawFd) {
     }
 }
 
+/// What the daemon would otherwise take from its process environment, so that several servers
+/// in one process (tests, benchmarks) don't share it.
+#[derive(Debug, Clone, Default)]
+pub struct ServerOptions {
+    /// Shell for new panes, ahead of the config file and `$SHELL`.
+    pub shell_override: Option<String>,
+    /// Config file for the initial theme, scrollback limit, shell and `ClientMsg::ReloadConfig`.
+    pub config_path: Option<PathBuf>,
+    /// Directory scanned for Neovim sockets when opening a location in an editor. `None`
+    /// disables that lookup.
+    pub runtime_dir: Option<PathBuf>,
+    /// Home directory used to expand `~` in editor locations.
+    pub home: Option<PathBuf>,
+}
+
+impl ServerOptions {
+    /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config override.
+    pub fn from_env() -> Self {
+        Self {
+            shell_override: None,
+            config_path: None,
+            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+}
+
 /// Bind `socket_path` (cleaning up a stale socket if no live server responds) and run the daemon
 /// until `shutdown` becomes `true`, using default configuration (deterministic for tests/benchmarks).
 pub fn run_server(
@@ -5085,6 +5079,24 @@ pub fn run_server_with_config(
     shell_override: Option<String>,
     config_path: Option<PathBuf>,
 ) -> io::Result<()> {
+    run_server_with_options(
+        socket_path,
+        shutdown,
+        ServerOptions {
+            shell_override,
+            config_path,
+            ..ServerOptions::from_env()
+        },
+    )
+}
+
+/// Bind `socket_path` and run the daemon until `shutdown` becomes `true`, with everything in
+/// [`ServerOptions`] given by the caller instead of read from the process environment.
+pub fn run_server_with_options(
+    socket_path: &Path,
+    shutdown: Arc<AtomicBool>,
+    options: ServerOptions,
+) -> io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         ensure_private_socket_parent(parent)?;
     }
@@ -5133,12 +5145,7 @@ pub fn run_server_with_config(
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let mut state = ServerState::new(
-        loop_handle,
-        socket_path.to_path_buf(),
-        shell_override,
-        config_path,
-    );
+    let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), options);
 
     while !shutdown.load(Ordering::Relaxed) {
         let timeout = state.next_dispatch_timeout(Instant::now());
@@ -5362,97 +5369,17 @@ mod tests {
         // ...and bogus slow reports never stall a pane longer than ~30 fps.
         assert_eq!(frame_interval_for_refresh(1_000), BURST_FRAME_MAX_INTERVAL);
     }
+    use crate::testing::{TestServer, frame_text};
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
     use iskra_proto::{Direction, WireKeyAction, WireKeyEvent};
     use iskra_vt::Key;
-    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_sock(label: &str) -> PathBuf {
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("iskra-{label}-{}-{n}.sock", std::process::id()))
-    }
-
-    fn connect_ready(path: &Path) -> UnixStream {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Ok(mut s) = UnixStream::connect(path) {
-                s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                write_frame_blocking(
-                    &mut s,
-                    &ClientMsg::Hello {
-                        protocol_version: PROTOCOL_VERSION,
-                    },
-                )
-                .unwrap();
-                assert_eq!(
-                    read_frame_blocking::<_, ServerMsg>(&mut s).unwrap(),
-                    Some(ServerMsg::Welcome {
-                        protocol_version: PROTOCOL_VERSION
-                    })
-                );
-                return s;
-            }
-            assert!(Instant::now() < deadline, "server socket never appeared");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn frame_text(update: &iskra_proto::WireFrameUpdate) -> String {
-        use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
-        let mut s = String::new();
-        for (_, runs) in RowBlobIter::new(&update.rows_blob) {
-            for run in runs {
-                match run {
-                    BorrowedRun::SingleAscii { byte, .. } => s.push(byte as char),
-                    BorrowedRun::AsciiSpan { bytes, .. } => {
-                        for &b in bytes {
-                            s.push(b as char);
-                        }
-                    }
-                    BorrowedRun::Utf8Span { text, .. } => s.push_str(text),
-                    BorrowedRun::Cell { text, .. } if !text.is_empty() => s.push_str(text),
-                    _ => {}
-                }
-            }
-            s.push('\n');
-        }
-        s
-    }
-
-    fn wait_capture_contains(sock: &Path, pane: PaneId, needle: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut ctl = connect_ready(sock);
-        loop {
-            write_frame_blocking(&mut ctl, &ClientMsg::CapturePane { pane, lines: None }).unwrap();
-            if let Ok(Some(ServerMsg::CapturedText { text, .. })) =
-                read_frame_blocking::<_, ServerMsg>(&mut ctl)
-                && text.contains(needle)
-            {
-                return text;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "pane {} never captured {needle:?}",
-                pane.0
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
 
     #[test]
     fn new_session_pins_size_and_hides_from_attention() {
-        let sock = temp_sock("new-session");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         let new_session = |name: &str| ClientMsg::NewSession {
             name: name.to_string(),
             cols: 100,
@@ -5473,7 +5400,7 @@ mod tests {
             other => panic!("expected PaneCreated, got {other:?}"),
         };
         // The PTY was spawned at the requested size.
-        wait_capture_contains(&sock, pane, "size=30 100");
+        srv.wait_capture_contains(pane, "size=30 100");
 
         // Same name again is refused.
         write_frame_blocking(&mut ctl, &new_session("harness")).unwrap();
@@ -5483,15 +5410,12 @@ mod tests {
         }
 
         // A GUI attaching with a different size doesn't resize a pinned session.
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("harness".to_string()),
-                cols: 200,
-                rows: 50,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(200, 50, 10, 20),
             },
         )
         .unwrap();
@@ -5530,30 +5454,18 @@ mod tests {
             }
             other => panic!("expected AttentionQueue, got {other:?}"),
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn detach_and_reattach_preserves_terminal_state() {
-        let sock = temp_sock("detach");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut c1 = connect_ready(&sock);
+        let mut c1 = srv.connect();
         write_frame_blocking(
             &mut c1,
             &ClientMsg::Attach {
                 session: Some("work".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -5587,20 +5499,17 @@ mod tests {
         )
         .unwrap();
 
-        wait_capture_contains(&sock, pane_id, "slice1_ok");
+        srv.wait_capture_contains(pane_id, "slice1_ok");
 
         write_frame_blocking(&mut c1, &ClientMsg::Detach).unwrap();
         drop(c1);
 
-        let mut c2 = connect_ready(&sock);
+        let mut c2 = srv.connect();
         write_frame_blocking(
             &mut c2,
             &ClientMsg::Attach {
                 session: Some("work".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -5626,21 +5535,12 @@ mod tests {
             }
             other => panic!("expected FrameUpdate, got {other:?}"),
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn send_text_bracketed_follows_dec_2004() {
-        let sock = temp_sock("send-bracketed");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
-        let mut ctl = connect_ready(&sock);
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
         let mut spawn = |name: &str, script: &str| -> PaneId {
             write_frame_blocking(
                 &mut ctl,
@@ -5662,10 +5562,10 @@ mod tests {
         };
         let with_2004 = spawn("on", "printf '\\033[?2004h'; echo ready; exec cat -v");
         let without = spawn("off", "echo ready; exec cat -v");
-        wait_capture_contains(&sock, with_2004, "ready");
-        wait_capture_contains(&sock, without, "ready");
+        srv.wait_capture_contains(with_2004, "ready");
+        srv.wait_capture_contains(without, "ready");
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         // `require_bracketed: true` refuses panes without DEC 2004 instead of executing raw lines.
         write_frame_blocking(
             &mut ctl,
@@ -5701,7 +5601,7 @@ mod tests {
                 Some(ServerMsg::Ok)
             );
         }
-        let on = wait_capture_contains(&sock, with_2004, "201~");
+        let on = srv.wait_capture_contains(with_2004, "201~");
         assert!(on.contains("[200~hi"), "{on}");
         // Without DEC 2004 the paste arrives as plain text, followed by an Enter we add.
         write_frame_blocking(
@@ -5716,32 +5616,20 @@ mod tests {
         )
         .unwrap();
         let _ = read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap();
-        let off = wait_capture_contains(&sock, without, "hi");
+        let off = srv.wait_capture_contains(without, "hi");
         assert!(!off.contains("200~"), "{off}");
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn split_routes_focus_events_and_broadcasts_layout() {
-        let sock = temp_sock("split-focus");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("dev".to_string()),
-                cols: 100,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(100, 40, 10, 20),
             },
         )
         .unwrap();
@@ -5766,7 +5654,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
 
         // Split horizontally → pane2 takes focus, so pane1 must receive FocusLost (`^[[O`).
-        let mut c2 = connect_ready(&sock);
+        let mut c2 = srv.connect();
         write_frame_blocking(
             &mut c2,
             &ClientMsg::SplitPane {
@@ -5786,7 +5674,7 @@ mod tests {
         };
         assert_ne!(pane1, pane2);
 
-        // Verify layout has 2 side-by-side panes (50 + 50 cols) and pane2 is focused.
+        // Verify layout has 2 side-by-side panes (50 + 50 cols of 10 px) and pane2 is focused.
         write_frame_blocking(
             &mut c2,
             &ClientMsg::GetLayout {
@@ -5800,12 +5688,12 @@ mod tests {
         };
         assert_eq!(layout.panes.len(), 2);
         assert_eq!(layout.focused_pane, pane2);
-        assert_eq!(layout.panes[0].rect.cols, 50);
-        assert_eq!(layout.panes[1].rect.x, 50);
-        assert_eq!(layout.panes[1].rect.cols, 50);
+        assert_eq!(layout.panes[0].cols, 50);
+        assert_eq!(layout.panes[1].area.x, 500);
+        assert_eq!(layout.panes[1].cols, 50);
 
         // Pane 1 must have received FocusLost (`^[[O`).
-        wait_capture_contains(&sock, pane1, "^[[O");
+        srv.wait_capture_contains(pane1, "^[[O");
 
         // Move focus Left back to pane 1 → pane 1 must receive FocusGained (`^[[I`).
         write_frame_blocking(
@@ -5823,31 +5711,19 @@ mod tests {
                 pane: pane1
             })
         );
-        wait_capture_contains(&sock, pane1, "^[[I");
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
+        srv.wait_capture_contains(pane1, "^[[I");
     }
 
     #[test]
     fn env_vars_and_floating_popup_lifecycle() {
-        let sock = temp_sock("env-popup");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("envtest".to_string()),
-                cols: 100,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(100, 40, 10, 20),
             },
         )
         .unwrap();
@@ -5869,10 +5745,10 @@ mod tests {
         )
         .unwrap();
         let expected = format!("ENV:envtest:{}:{}", tab1.0, pane1.0);
-        wait_capture_contains(&sock, pane1, &expected);
+        srv.wait_capture_contains(pane1, &expected);
 
         // Open a floating popup running a shell, verify layout & focus, then close it.
-        let mut c2 = connect_ready(&sock);
+        let mut c2 = srv.connect();
         write_frame_blocking(
             &mut c2,
             &ClientMsg::OpenPopup {
@@ -5903,8 +5779,8 @@ mod tests {
         assert_eq!(layout.focused_pane, popup_pane);
         assert_eq!(layout.panes.len(), 2);
         assert!(layout.panes[1].floating);
-        assert_eq!(layout.panes[1].rect.cols, 80);
-        assert_eq!(layout.panes[1].rect.rows, 28);
+        assert_eq!(layout.panes[1].cols, 80);
+        assert_eq!(layout.panes[1].rows, 28);
 
         // Close popup → focus returns to pane1.
         write_frame_blocking(
@@ -5933,30 +5809,18 @@ mod tests {
         assert_eq!(after.focused_pane, pane1);
         assert_eq!(after.panes.len(), 1);
         assert!(!after.panes[0].floating);
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn sparse_stable_tab_slots_preserve_order_and_numbers() {
-        let sock = temp_sock("sparse-tabs");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("sparse".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -5965,7 +5829,7 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         }
 
-        let mut c2 = connect_ready(&sock);
+        let mut c2 = srv.connect();
         let get_slots = |conn: &mut UnixStream| -> (Vec<usize>, usize) {
             write_frame_blocking(
                 conn,
@@ -6066,30 +5930,18 @@ mod tests {
             other => panic!("expected PaneCreated, got {other:?}"),
         }
         assert_eq!(get_slots(&mut c2), (vec![1, 2, 5, 10], 2));
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn zoom_cwd_inheritance_and_sgr_mouse_work() {
-        let sock = temp_sock("zoom-cwd-mouse");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("ux".to_string()),
-                cols: 100,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(100, 40, 10, 20),
             },
         )
         .unwrap();
@@ -6111,9 +5963,9 @@ mod tests {
             },
         )
         .unwrap();
-        wait_capture_contains(&sock, pane1, "CD_DONE");
+        srv.wait_capture_contains(pane1, "CD_DONE");
 
-        let mut c2 = connect_ready(&sock);
+        let mut c2 = srv.connect();
         write_frame_blocking(
             &mut c2,
             &ClientMsg::SplitPane {
@@ -6147,7 +5999,7 @@ mod tests {
             read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
             Some(ServerMsg::Ok)
         );
-        wait_capture_contains(&sock, pane2, "/tmp");
+        srv.wait_capture_contains(pane2, "/tmp");
 
         // ToggleZoom -> pane2 takes the full 100x40 viewport!
         write_frame_blocking(
@@ -6175,8 +6027,8 @@ mod tests {
         assert!(zoomed.zoomed);
         assert_eq!(zoomed.panes.len(), 1);
         assert_eq!(zoomed.panes[0].pane, pane2);
-        assert_eq!(zoomed.panes[0].rect.cols, 100);
-        assert_eq!(zoomed.panes[0].rect.rows, 40);
+        assert_eq!(zoomed.panes[0].cols, 100);
+        assert_eq!(zoomed.panes[0].rows, 40);
 
         // ToggleZoom again -> restores both panes at 50 cols each.
         write_frame_blocking(
@@ -6236,31 +6088,19 @@ mod tests {
             },
         )
         .unwrap();
-        wait_capture_contains(&sock, pane2, "^[[<0;2;3M");
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
+        srv.wait_capture_contains(pane2, "^[[<0;2;3M");
     }
 
     #[test]
     fn swap_panes_by_id_and_equalize() {
-        let sock = temp_sock("swap-equalize");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Attach {
                 session: Some("sw".to_string()),
-                cols: 120,
-                rows: 40,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(120, 40, 10, 20),
             },
         )
         .unwrap();
@@ -6269,7 +6109,7 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         };
 
-        let mut c2 = connect_ready(&sock);
+        let mut c2 = srv.connect();
         let mut rpc = |msg: ClientMsg| -> ServerMsg {
             write_frame_blocking(&mut c2, &msg).unwrap();
             read_frame_blocking::<_, ServerMsg>(&mut c2)
@@ -6290,24 +6130,22 @@ mod tests {
             ServerMsg::PaneCreated { pane, .. } => pane,
             other => panic!("expected PaneCreated, got {other:?}"),
         };
-        // `1 | 2 | 3` with widths 60 / 30 / 30.
+        // `1 | 2 | 3` with widths 60 / 30 / 30 columns of 10 px.
         let pane2 = split(&mut rpc, pane1);
         let pane3 = split(&mut rpc, pane2);
-        let layout = |rpc: &mut dyn FnMut(ClientMsg) -> ServerMsg| -> Vec<(PaneId, u16, u16)> {
+        let layout = |rpc: &mut dyn FnMut(ClientMsg) -> ServerMsg| -> Vec<(PaneId, u32, u16)> {
             match rpc(ClientMsg::GetLayout {
                 session: Some("sw".to_string()),
             }) {
-                ServerMsg::LayoutUpdate(l) => l
-                    .panes
-                    .iter()
-                    .map(|p| (p.pane, p.rect.x, p.rect.cols))
-                    .collect(),
+                ServerMsg::LayoutUpdate(l) => {
+                    l.panes.iter().map(|p| (p.pane, p.area.x, p.cols)).collect()
+                }
                 other => panic!("expected LayoutUpdate, got {other:?}"),
             }
         };
         assert_eq!(
             layout(&mut rpc),
-            vec![(pane1, 0, 60), (pane2, 60, 30), (pane3, 90, 30)]
+            vec![(pane1, 0, 60), (pane2, 600, 30), (pane3, 900, 30)]
         );
 
         // Non-adjacent swap: pane3 takes pane1's slot (and size) and vice versa.
@@ -6317,7 +6155,7 @@ mod tests {
         );
         assert_eq!(
             layout(&mut rpc),
-            vec![(pane3, 0, 60), (pane2, 60, 30), (pane1, 90, 30)]
+            vec![(pane3, 0, 60), (pane2, 600, 30), (pane1, 900, 30)]
         );
 
         assert_eq!(
@@ -6329,7 +6167,7 @@ mod tests {
         );
         assert_eq!(
             layout(&mut rpc),
-            vec![(pane3, 0, 40), (pane2, 40, 40), (pane1, 80, 40)]
+            vec![(pane3, 0, 40), (pane2, 400, 40), (pane1, 800, 40)]
         );
 
         // Unknown pane: refused, layout untouched.
@@ -6340,30 +6178,18 @@ mod tests {
             }),
             ServerMsg::Error { .. }
         ));
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn osc_events_and_hyperlink_query_flow_over_ipc() {
-        let sock = temp_sock("osc-ipc");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("osc".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -6374,7 +6200,7 @@ mod tests {
 
         // Emit OSC 52 ("iskra-osc52" = aXNrcmEtb3NjNTI=), OSC 777 notification, OSC 9;4 progress,
         // and an OSC 8 hyperlink on row 0 after clearing the screen.
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SendText {
@@ -6429,7 +6255,7 @@ mod tests {
         }
 
         // Wait until the OSC 8 hyperlink text is visible, then query row 0 col 1 via IPC.
-        wait_capture_contains(&sock, pane, "NIXOS");
+        srv.wait_capture_contains(pane, "NIXOS");
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::QueryHyperlink {
@@ -6448,9 +6274,6 @@ mod tests {
             }
             other => panic!("expected HyperlinkUri, got {other:?}"),
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     /// Read until a `FrameUpdate` for `pane` whose placements reference `image_id`,
@@ -6497,24 +6320,15 @@ mod tests {
 
     #[test]
     fn kitty_images_are_delivered_before_frames_and_to_late_clients() {
-        let sock = temp_sock("kitty-ipc");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
         let attach = |name: &str| {
-            let mut gui = connect_ready(&sock);
+            let mut gui = srv.connect();
             write_frame_blocking(
                 &mut gui,
                 &ClientMsg::Attach {
                     session: Some(name.to_string()),
-                    cols: 80,
-                    rows: 24,
-                    cell_width_px: 10,
-                    cell_height_px: 20,
+                    viewport: WireViewport::for_grid(80, 24, 10, 20),
                 },
             )
             .unwrap();
@@ -6527,7 +6341,7 @@ mod tests {
         let (mut gui_a, pane) = attach("kitty");
 
         // 2x2 RGBA image id 77, transmitted and placed by a real PTY child.
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SendText {
@@ -6551,40 +6365,19 @@ mod tests {
         let (mut gui_b, pane_b) = attach("kitty");
         assert_eq!(pane_b, pane);
         assert_eq!(wait_image_frame(&mut gui_b, pane, 77), generation_a);
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn live_set_theme_and_reload_config_update_attached_clients() {
-        let sock = temp_sock("theme-reload");
-        let cfg_path = sock.with_extension("toml");
-        std::fs::write(&cfg_path, "[theme]\nname = \"tokyo-night\"\n").unwrap();
+        let srv = TestServer::start_with_config("[theme]\nname = \"tokyo-night\"\n");
+        let cfg_path = srv.config_path();
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv_cfg = cfg_path.clone();
-        let srv = std::thread::spawn(move || {
-            run_server_with_config(
-                &srv_sock,
-                srv_shutdown,
-                Some("/bin/sh".to_string()),
-                Some(srv_cfg),
-            )
-            .unwrap();
-        });
-
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("cfg".to_string()),
-                cols: 60,
-                rows: 16,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 16, 10, 20),
             },
         )
         .unwrap();
@@ -6607,7 +6400,7 @@ mod tests {
 
         // Update config.toml to Nord (#2e3440) and trigger ReloadConfig from a control client.
         std::fs::write(&cfg_path, "[theme]\nname = \"nord\"\n").unwrap();
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(&mut ctl, &ClientMsg::ReloadConfig).unwrap();
         assert_eq!(
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
@@ -6634,30 +6427,17 @@ mod tests {
                 None => panic!("server disconnected unexpectedly"),
             }
         }
-
-        let _ = std::fs::remove_file(&cfg_path);
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn scrollback_search_scroll_to_row_and_extract_range_roundtrip() {
-        let sock = temp_sock("search-extract");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
-        let mut gui = connect_ready(&sock);
+        let srv = TestServer::start();
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("search-test".to_string()),
-                cols: 60,
-                rows: 6,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 6, 10, 20),
             },
         )
         .unwrap();
@@ -6702,7 +6482,7 @@ mod tests {
         );
 
         // Query full scrollback via SearchScrollback.
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SearchScrollback {
@@ -6778,30 +6558,18 @@ mod tests {
                 saw_scrolled = true;
             }
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn agent_session_record_is_validated_shown_and_cleared() {
-        let sock = temp_sock("agent-session");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("as".to_string()),
-                cols: 80,
-                rows: 20,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
         .unwrap();
@@ -6810,7 +6578,7 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         };
 
-        let mut sub = connect_ready(&sock);
+        let mut sub = srv.connect();
         write_frame_blocking(
             &mut sub,
             &ClientMsg::SubscribeEvents {
@@ -6825,7 +6593,7 @@ mod tests {
             Some(ServerMsg::Ok)
         );
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         let mut rpc = |msg: ClientMsg| {
             write_frame_blocking(&mut ctl, &msg).unwrap();
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
@@ -6920,31 +6688,19 @@ mod tests {
             Some(ServerMsg::OverviewUpdate(ov)) => assert_eq!(pane_session(ov), None),
             other => panic!("expected OverviewUpdate, got {other:?}"),
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn attention_queue_orders_by_urgency_and_reply_requires_waiting() {
-        let sock = temp_sock("attention");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
         let attach = |name: &str| {
-            let mut c = connect_ready(&sock);
+            let mut c = srv.connect();
             write_frame_blocking(
                 &mut c,
                 &ClientMsg::Attach {
                     session: Some(name.to_string()),
-                    cols: 80,
-                    rows: 20,
-                    cell_width_px: 10,
-                    cell_height_px: 20,
+                    viewport: WireViewport::for_grid(80, 20, 10, 20),
                 },
             )
             .unwrap();
@@ -6958,7 +6714,7 @@ mod tests {
         let (_beta, waiting_pane) = attach("beta");
         let (_gamma, working_pane) = attach("gamma");
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         let mut rpc = |msg: ClientMsg| {
             write_frame_blocking(&mut ctl, &msg).unwrap();
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
@@ -7055,30 +6811,18 @@ mod tests {
             }),
             Some(ServerMsg::Ok)
         );
-
-        shutdown.store(true, Ordering::SeqCst);
-        srv.join().unwrap();
     }
 
     #[test]
     fn agent_status_osc7501_wait_refuse_send_and_live_session_switch() {
-        let sock = temp_sock("agent-runtime");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("alpha".to_string()),
-                cols: 80,
-                rows: 20,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
         .unwrap();
@@ -7100,7 +6844,7 @@ mod tests {
         }
 
         // Start an event-driven waiter on a separate control connection waiting for `Done`.
-        let mut waiter = connect_ready(&sock);
+        let mut waiter = srv.connect();
         write_frame_blocking(
             &mut waiter,
             &ClientMsg::WaitForStatus {
@@ -7112,7 +6856,7 @@ mod tests {
         .unwrap();
 
         // Set status to `Waiting` (`blocked` / `permission`) via RPC and verify safe `SendText` refuses.
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SetAgentStatus {
@@ -7188,10 +6932,7 @@ mod tests {
             &ClientMsg::SwitchSession {
                 session: "beta".to_string(),
                 create_if_missing: true,
-                cols: 80,
-                rows: 20,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
         .unwrap();
@@ -7219,9 +6960,6 @@ mod tests {
             }
             other => panic!("expected OverviewUpdate, got {other:?}"),
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
@@ -7242,28 +6980,19 @@ mod tests {
 
     #[test]
     fn tab_names_inherit_cwd_segment_and_respect_custom_renames() {
-        let sock = temp_sock("tab-cwd-name");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
         let dir_a = std::env::temp_dir().join(format!("iskra-tab-alpha-{}", std::process::id()));
         let dir_b = std::env::temp_dir().join(format!("iskra-tab-beta-{}", std::process::id()));
         std::fs::create_dir_all(&dir_a).unwrap();
         std::fs::create_dir_all(&dir_b).unwrap();
 
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("cwdnames".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -7273,7 +7002,7 @@ mod tests {
         };
 
         // Initial tab name inherits the last segment of the current working directory.
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         let expected_init = std::env::current_dir()
             .ok()
             .and_then(|p| tab_name_from_cwd(&p.to_string_lossy()))
@@ -7312,7 +7041,7 @@ mod tests {
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
             Some(ServerMsg::Ok)
         );
-        wait_capture_contains(&sock, pane1, "OSC7_A");
+        srv.wait_capture_contains(pane1, "OSC7_A");
 
         write_frame_blocking(
             &mut ctl,
@@ -7392,7 +7121,7 @@ mod tests {
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
             Some(ServerMsg::Ok)
         );
-        wait_capture_contains(&sock, pane1, "OSC7_B");
+        srv.wait_capture_contains(pane1, "OSC7_B");
 
         write_frame_blocking(
             &mut ctl,
@@ -7417,22 +7146,14 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn event_stream_emits_lifecycle_osc_status_and_respects_filters() {
-        let sock = temp_sock("event-stream");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_sock = sock.clone();
-        let srv_shutdown = shutdown.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
         // Invalid filter is rejected synchronously with ServerMsg::Error.
-        let mut bad_sub = connect_ready(&sock);
+        let mut bad_sub = srv.connect();
         write_frame_blocking(
             &mut bad_sub,
             &ClientMsg::SubscribeEvents {
@@ -7449,7 +7170,7 @@ mod tests {
         drop(bad_sub);
 
         // Unfiltered subscriber receives all events across all sessions.
-        let mut all_sub = connect_ready(&sock);
+        let mut all_sub = srv.connect();
         write_frame_blocking(
             &mut all_sub,
             &ClientMsg::SubscribeEvents {
@@ -7465,7 +7186,7 @@ mod tests {
         );
 
         // Filtered subscriber receives only `status.changed` and `pane.exited` for session `ev`.
-        let mut filt_sub = connect_ready(&sock);
+        let mut filt_sub = srv.connect();
         write_frame_blocking(
             &mut filt_sub,
             &ClientMsg::SubscribeEvents {
@@ -7488,15 +7209,12 @@ mod tests {
         };
 
         // 1. Attach creates session `ev`, initial tab, initial pane, and attaches client.
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("ev".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -7526,7 +7244,7 @@ mod tests {
         assert!(e1.seq < e2.seq && e2.seq < e3.seq && e3.seq < e4.seq);
 
         // 2. Rename tab + split pane with a short-lived command that exits with code 42.
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::RenameTab {
@@ -7701,23 +7419,14 @@ mod tests {
                 saw_session_closed = true;
             }
         }
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn ui_prompt_routes_queues_and_cancels_cleanly() {
-        let sock = temp_sock("ui-prompt");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
         // Without an attached GUI, RequestUiPrompt fails immediately.
-        let mut early = connect_ready(&sock);
+        let mut early = srv.connect();
         write_frame_blocking(
             &mut early,
             &ClientMsg::RequestUiPrompt {
@@ -7738,15 +7447,12 @@ mod tests {
         ));
 
         // Attach a simulated GUI client to session `ui`.
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("ui".to_string()),
-                cols: 80,
-                rows: 24,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
             },
         )
         .unwrap();
@@ -7766,7 +7472,7 @@ mod tests {
         };
 
         // Queue two prompts concurrently from two callers.
-        let mut caller1 = connect_ready(&sock);
+        let mut caller1 = srv.connect();
         write_frame_blocking(
             &mut caller1,
             &ClientMsg::RequestUiPrompt {
@@ -7784,7 +7490,7 @@ mod tests {
         let (id1, p1) = read_until_prompt(&mut gui);
         assert!(matches!(p1, WireUiPromptKind::Input { ref title, .. } if title == "First"));
 
-        let mut caller2 = connect_ready(&sock);
+        let mut caller2 = srv.connect();
         write_frame_blocking(
             &mut caller2,
             &ClientMsg::RequestUiPrompt {
@@ -7842,7 +7548,7 @@ mod tests {
         }
 
         // If GUI disconnects while prompt #3 is active, caller3 gets Cancelled(client_disconnected).
-        let mut caller3 = connect_ready(&sock);
+        let mut caller3 = srv.connect();
         write_frame_blocking(
             &mut caller3,
             &ClientMsg::RequestUiPrompt {
@@ -7868,30 +7574,18 @@ mod tests {
                 },
             })
         );
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn agent_turns_in_band_and_over_ipc_are_queryable_blocks() {
-        let sock = temp_sock("turns");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("turns".to_string()),
-                cols: 60,
-                rows: 10,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 10, 10, 20),
             },
         )
         .unwrap();
@@ -7900,7 +7594,7 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         };
 
-        let mut sub = connect_ready(&sock);
+        let mut sub = srv.connect();
         write_frame_blocking(
             &mut sub,
             &ClientMsg::SubscribeEvents {
@@ -7915,7 +7609,7 @@ mod tests {
             Some(ServerMsg::Ok)
         );
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         let mut rpc = |msg: ClientMsg| {
             write_frame_blocking(&mut ctl, &msg).unwrap();
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
@@ -8059,31 +7753,18 @@ mod tests {
             }),
             Some(ServerMsg::Error { .. })
         ));
-
-        shutdown.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&sock);
-        srv.join().unwrap();
     }
 
     #[test]
     fn osc133_command_output_query_command_finished_event_and_osc11_reset_over_ipc() {
-        let sock = temp_sock("osc133-osc11");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
         write_frame_blocking(
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("osc133".to_string()),
-                cols: 60,
-                rows: 10,
-                cell_width_px: 10,
-                cell_height_px: 20,
+                viewport: WireViewport::for_grid(60, 10, 10, 20),
             },
         )
         .unwrap();
@@ -8092,7 +7773,7 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         };
 
-        let mut sub = connect_ready(&sock);
+        let mut sub = srv.connect();
         write_frame_blocking(
             &mut sub,
             &ClientMsg::SubscribeEvents {
@@ -8107,7 +7788,7 @@ mod tests {
             Some(ServerMsg::Ok)
         );
 
-        let mut ctl = connect_ready(&sock);
+        let mut ctl = srv.connect();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::SendText {
@@ -8257,30 +7938,21 @@ mod tests {
             }
         }
         assert!(saw_reset, "expected OSC 111 default_bg reset");
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
     fn rejects_messages_before_hello_and_sets_0600_socket_and_handles_resync() {
-        let sock = temp_sock("hello-resync");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
         // Wait for the server socket to come up via a normal handshaked client.
-        let mut gui = connect_ready(&sock);
+        let mut gui = srv.connect();
 
         // Socket permissions are restricted to 0600.
-        let sock_mode = std::fs::symlink_metadata(&sock).unwrap().mode() & 0o777;
+        let sock_mode = std::fs::symlink_metadata(srv.socket()).unwrap().mode() & 0o777;
         assert_eq!(sock_mode, 0o600);
 
         // Sending a command before `ClientMsg::Hello` returns an error and closes the stream.
-        let mut raw = UnixStream::connect(&sock).unwrap();
+        let mut raw = UnixStream::connect(srv.socket()).unwrap();
         raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write_frame_blocking(&mut raw, &ClientMsg::ListSessions).unwrap();
         match read_frame_blocking::<_, ServerMsg>(&mut raw).unwrap() {
@@ -8296,10 +7968,7 @@ mod tests {
             &mut gui,
             &ClientMsg::Attach {
                 session: Some("resync".to_string()),
-                cols: 40,
-                rows: 10,
-                cell_width_px: 8,
-                cell_height_px: 16,
+                viewport: WireViewport::for_grid(40, 10, 8, 16),
             },
         )
         .unwrap();
@@ -8333,9 +8002,6 @@ mod tests {
             }
         }
         assert!(got_resync, "expected full FrameUpdate after RequestResync");
-
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
     }
 
     #[test]
@@ -8353,15 +8019,9 @@ mod tests {
 
     #[test]
     fn find_editor_returns_same_tab_candidates_only() {
-        let sock = temp_sock("find-editor");
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let srv_shutdown = shutdown.clone();
-        let srv_sock = sock.clone();
-        let srv = std::thread::spawn(move || {
-            run_server(&srv_sock, srv_shutdown, Some("/bin/sh".to_string())).unwrap();
-        });
+        let srv = TestServer::start();
 
-        let mut c = connect_ready(&sock);
+        let mut c = srv.connect();
         write_frame_blocking(
             &mut c,
             &ClientMsg::NewSession {
@@ -8444,8 +8104,60 @@ mod tests {
             Some(ServerMsg::Error { .. }) => {}
             other => panic!("expected Error for unknown pane, got {other:?}"),
         }
+    }
 
-        shutdown.store(true, Ordering::Relaxed);
-        srv.join().unwrap();
+    fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {
+        write_frame_blocking(stream, msg).unwrap();
+        read_frame_blocking::<_, ServerMsg>(stream)
+            .unwrap()
+            .expect("server closed the connection")
+    }
+
+    fn session_size(stream: &mut UnixStream, name: &str) -> (u16, u16) {
+        match rpc(stream, &ClientMsg::ListSessions) {
+            ServerMsg::Sessions(list) => {
+                let s = list.iter().find(|s| s.name == name).expect("session");
+                (s.cols, s.rows)
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_attach_that_resizes_the_session_updates_clients_already_attached() {
+        let srv = TestServer::start();
+        let attach = |cols, rows| ClientMsg::Attach {
+            session: Some("shared".to_string()),
+            viewport: WireViewport::for_grid(cols, rows, 10, 20),
+        };
+        let mut first = srv.connect();
+        assert!(matches!(
+            rpc(&mut first, &attach(80, 24)),
+            ServerMsg::Attached { .. }
+        ));
+        // A second window of another size attaches; the session takes its size.
+        let mut second = srv.connect();
+        assert!(matches!(
+            rpc(&mut second, &attach(100, 30)),
+            ServerMsg::Attached { .. }
+        ));
+        assert_eq!(session_size(&mut srv.connect(), "shared"), (100, 30));
+
+        // Whatever the first client was sent because of that attach precedes this reply.
+        write_frame_blocking(&mut first, &ClientMsg::ListSessions).unwrap();
+        let (mut layout, mut frame) = (None, None);
+        loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut first).unwrap() {
+                Some(ServerMsg::LayoutUpdate(l)) => layout = Some(l),
+                Some(ServerMsg::FrameUpdate(upd)) => frame = Some((upd.cols, upd.rows)),
+                Some(ServerMsg::Sessions(_)) => break,
+                Some(_) => {}
+                None => panic!("server closed the connection"),
+            }
+        }
+        // It knows the new geometry, and the frames it holds match it.
+        let layout = layout.expect("a layout");
+        assert_eq!(layout.viewport.grid(layout.viewport.bounds()), (100, 30));
+        assert_eq!(frame, Some((100, 30)));
     }
 }

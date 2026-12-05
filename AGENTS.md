@@ -24,6 +24,15 @@ cargo run -p iskra-cli -- <verb>             # `iskra` CLI binary
 
 Tests are inline `#[cfg(test)]` modules inside source files; there are no separate `tests/` dirs.
 
+## Testing
+
+- Prove user-visible behaviour end to end. A feature that crosses PTY → server → IPC → GUI gets a headless scenario in `crates/iskra-gui/src/app/scenarios.rs`, written with the feature. The harness (`app/headless.rs`) runs a real server and PTY against the real `AppCore` with no window: drive it with `key("ctrl+shift+h")` / `type_text(..)`, wait with `wait_until` / `wait_line`, and assert on GUI state and on the `PlatformEffect`s it asked for. Server-only behaviour uses `iskra_server::testing::TestServer`.
+- Keep boundary tests for pure input → output code: parsers and codecs (`iskra-proto`, `iskra-vt`, `iskra-config`), layout, path/symlink security checks, geometry. Test through the public boundary.
+- Don't test private helpers, restate the implementation, or mock internal modules. A test that breaks on a refactor that changed no behaviour gets rewritten at a boundary or deleted.
+- Scenarios wait on conditions, never sleep. Fake only what lives outside the repo (agent CLIs, the desktop); use the real PTY, server, git and Neovim.
+- Finish a feature by running its scenario (`cargo test -p iskra-gui scenarios::<name>`) and pointing at the artifact, `target/e2e/<scenario>/transcript.txt`.
+- Changes to the Wayland shell (`main.rs`, `src/wayland/`: keyboard, clipboard, pointer, window, config watcher) get `nix run .#e2e-wayland`: the real `iskra-gui` under headless sway, driven by `iskra-wlinput`, with screenshots and logs in `target/e2e-wayland/`. Don't drive iskra with `wtype`/`wlrctl`; their synthetic keymaps break shortcuts.
+
 Benchmarks / perf regression gate (headless, no GPU):
 
 ```bash
@@ -40,7 +49,7 @@ Debug telemetry env vars (zero overhead when unset): `ISKRA_DEBUG_RENDER`, `ISKR
 Core invariant (ADR-0001): **VT is parsed exactly once, on the server.** There is no VT-in-VT re-serialization like terminal+tmux.
 
 - `iskra-server` — single-threaded `calloop` daemon owning every PTY, every `iskra_vt::Terminal`, and all session/tab/split/popup layout state. No locks, no threads, no Wayland/GPU deps. Terminal queries (DA, XTVERSION, OSC replies) are answered here with no client round-trip. Keep blocking I/O (git, filesystem scans, etc.) off this loop.
-- `iskra-gui` — thin PTY-free Wayland client (SCTK + xkbcommon + wgpu + cosmic-text). Receives dirty-row `WireFrameUpdate`s, `LayoutUpdate`s and events; sends `WireKeyEvent`s (raw key/mods/text — the **server** encodes keys with `KeyEncoder` using the pane's live Kitty keyboard flags). All chrome (tabs, sidebar, popups, palette, hints, flash labels, copy mode) is GPU-rendered by the GUI, not drawn as cells.
+- `iskra-gui` — thin PTY-free Wayland client (SCTK + xkbcommon + wgpu + cosmic-text). Receives dirty-row `WireFrameUpdate`s, `LayoutUpdate`s and events; sends `WireKeyEvent`s (raw key/mods/text — the **server** encodes keys with `KeyEncoder` using the pane's live Kitty keyboard flags). All chrome (tabs, sidebar, popups, palette, hints, flash labels, copy mode) is GPU-rendered by the GUI, not drawn as cells. GUI state and logic live in the library as `iskra_gui::app::AppCore`, which knows nothing about Wayland: it takes plain input (`iskra_gui::input`) and asks for clipboard, window, notification and process work by queueing a `PlatformEffect` (`iskra_gui::platform`). SCTK, zbus and inotify code belongs only in the binary (`main.rs`, `src/wayland/`), which feeds `AppCore` and carries the effects out.
 - `iskra-proto` — the shared wire contract: length-prefixed `postcard` `ClientMsg`/`ServerMsg`, `Wire*` types, framing, socket path. **Any wire-format change must bump `PROTOCOL_VERSION`** (`crates/iskra-proto/src/lib.rs`); the socket filename embeds the version so new clients never talk to an old daemon.
 - `iskra-vt` — safe FFI wrapper over `libghostty-vt` (`ffi.rs` raw bindings, `lib.rs` safe API). `Terminal` is `!Send`/`!Sync`. Also custom OSC handling (`osc133.rs`, `osc7501.rs` Program Status Protocol).
 - `iskra-config` — hand-written zero-dependency TOML parser, theme presets + chrome palette derivation, keybinding/leader spec parsing. Don't add a TOML crate.

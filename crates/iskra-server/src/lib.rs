@@ -8,6 +8,8 @@ pub mod pty;
 pub mod rowcopy;
 pub mod server;
 pub mod status;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod turns;
 
 use iskra_proto::PROTOCOL_VERSION;

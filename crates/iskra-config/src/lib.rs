@@ -237,6 +237,7 @@ impl Default for FontConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowConfig {
+    /// Space around every pane's grid, in logical px (ADR-0013).
     pub padding: f32,
     pub width: u32,
     pub height: u32,

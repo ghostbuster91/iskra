@@ -10,7 +10,9 @@ iskra-config.workspace = true
 iskra-proto.workspace = true
 iskra-vt.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
+calloop = "0.14"
 cosmic-text = "0.14"
+cursor-icon = "1"
 libc = "0.2"
 pollster = "0.4"
 raw-window-handle = "0.6"
@@ -18,6 +20,9 @@ smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wgpu = "25"
 zbus = "5.19"
+
+[dev-dependencies]
+iskra-server = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

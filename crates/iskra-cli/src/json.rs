@@ -151,12 +151,14 @@ fn tab_info(t: &TabInfo) -> String {
 
 fn pane_placement(p: &PanePlacement) -> String {
     format!(
-        "{{\"id\":{},\"rect\":{{\"x\":{},\"y\":{},\"cols\":{},\"rows\":{}}},\"focused\":{},\"floating\":{},\"title\":{},\"cwd\":{},\"process\":{},\"agent\":{}}}",
+        "{{\"id\":{},\"area\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"cols\":{},\"rows\":{},\"focused\":{},\"floating\":{},\"title\":{},\"cwd\":{},\"process\":{},\"agent\":{}}}",
         p.pane.0,
-        p.rect.x,
-        p.rect.y,
-        p.rect.cols,
-        p.rect.rows,
+        p.area.x,
+        p.area.y,
+        p.area.w,
+        p.area.h,
+        p.cols,
+        p.rows,
         p.focused,
         p.floating,
         escape_str(&p.title),
@@ -169,12 +171,17 @@ fn pane_placement(p: &PanePlacement) -> String {
 pub fn layout(l: &LayoutSnapshot) -> String {
     let tabs: Vec<String> = l.tabs.iter().map(tab_info).collect();
     let panes: Vec<String> = l.panes.iter().map(pane_placement).collect();
+    let vp = &l.viewport;
+    let (total_cols, total_rows) = vp.grid(vp.bounds());
     format!(
-        "{{\"session\":{},\"session_name\":{},\"total_cols\":{},\"total_rows\":{},\"active_tab\":{},\"focused_pane\":{},\"zoomed\":{},\"tabs\":[{}],\"panes\":[{}]}}",
+        "{{\"session\":{},\"session_name\":{},\"total_cols\":{},\"total_rows\":{},\"viewport\":{{\"width_px\":{},\"height_px\":{},\"padding_px\":{}}},\"active_tab\":{},\"focused_pane\":{},\"zoomed\":{},\"tabs\":[{}],\"panes\":[{}]}}",
         l.session.0,
         escape_str(&l.session_name),
-        l.total_cols,
-        l.total_rows,
+        total_cols,
+        total_rows,
+        vp.width_px,
+        vp.height_px,
+        vp.padding_px,
         l.active_tab.0,
         l.focused_pane.0,
         l.zoomed,

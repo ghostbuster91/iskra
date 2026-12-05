@@ -38,7 +38,7 @@ impl PanePick {
         if !tiled.iter().any(|p| p.pane == source) {
             return Err(PickUnavailable::NothingToSwap);
         }
-        tiled.sort_by_key(|p| (p.rect.y, p.rect.x));
+        tiled.sort_by_key(|p| (p.area.y, p.area.x));
         let targets: Vec<(PaneId, char)> = tiled
             .iter()
             .filter(|p| p.pane != source)
@@ -90,17 +90,14 @@ impl PanePick {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iskra_proto::{PanePlacement, Rect, SessionId};
+    use iskra_proto::{PanePlacement, PxRect, SessionId, WireViewport};
 
-    fn placement(id: u64, x: u16, y: u16, floating: bool) -> PanePlacement {
+    fn placement(id: u64, x: u32, y: u32, floating: bool) -> PanePlacement {
         PanePlacement {
             pane: PaneId(id),
-            rect: Rect {
-                x,
-                y,
-                cols: 10,
-                rows: 10,
-            },
+            area: PxRect { x, y, w: 10, h: 10 },
+            cols: 10,
+            rows: 10,
             focused: false,
             floating,
             title: String::new(),
@@ -114,8 +111,7 @@ mod tests {
         LayoutSnapshot {
             session: SessionId(1),
             session_name: "s".to_string(),
-            total_cols: 40,
-            total_rows: 20,
+            viewport: WireViewport::for_grid(40, 20, 1, 1),
             tabs: Vec::new(),
             active_tab: TabId(1),
             focused_pane: PaneId(1),

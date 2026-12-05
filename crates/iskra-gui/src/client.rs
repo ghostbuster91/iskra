@@ -39,6 +39,21 @@ impl ServerClient {
                 (s, true)
             }
         };
+        Self::from_stream(stream, socket_path, spawned, debug_ipc)
+    }
+
+    /// Connect to an `iskra-server` that is already listening at `socket_path`.
+    pub fn connect(socket_path: &Path) -> io::Result<Self> {
+        let stream = UnixStream::connect(socket_path)?;
+        Self::from_stream(stream, socket_path, false, IpcDebug::from_env())
+    }
+
+    fn from_stream(
+        stream: UnixStream,
+        socket_path: &Path,
+        spawned: bool,
+        debug_ipc: IpcDebug,
+    ) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         if debug_ipc.enabled() {
             eprintln!(

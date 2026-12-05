@@ -9,9 +9,9 @@ use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{LayoutSpec, ThemePalette};
 use iskra_proto::{Direction, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind};
 use iskra_vt::Key;
-use smithay_client_toolkit::seat::keyboard::Modifiers;
 
 use crate::agent_cli::AgentCliKind;
+use crate::input::InputMods;
 use crate::keys::LocalAction;
 
 /// Clickable row hitbox inside an open `UiModal` (in physical surface pixels).
@@ -618,6 +618,17 @@ impl UiModal {
         }
     }
 
+    /// Label of the highlighted row of a single-select picker, as the user reads it.
+    pub fn highlighted_label(&self) -> Option<&str> {
+        match &self.kind {
+            ModalKind::Pick(st) if !st.multi => st
+                .filtered
+                .get(st.selected_pos)
+                .map(|&(idx, _)| st.options[idx].label.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn paste_text(&mut self, text: &str) -> bool {
         // Take the first line for single-line modal prompts.
         let first_line = text.lines().next().unwrap_or("");
@@ -666,7 +677,7 @@ impl UiModal {
         }
     }
 
-    pub fn handle_key(&mut self, key: Key, utf8: Option<&str>, mods: &Modifiers) -> ModalOutcome {
+    pub fn handle_key(&mut self, key: Key, utf8: Option<&str>, mods: &InputMods) -> ModalOutcome {
         // Universal cancel shortcuts: Esc, Ctrl+C, Ctrl+G.
         if key == Key::Escape
             || (mods.ctrl && !mods.alt && !mods.logo && matches!(key, Key::KeyC | Key::KeyG))
@@ -803,7 +814,7 @@ fn handle_text_field_key(
     field: &mut TextField,
     key: Key,
     utf8: Option<&str>,
-    mods: &Modifiers,
+    mods: &InputMods,
     max_chars: usize,
 ) -> bool {
     if mods.ctrl && !mods.alt && !mods.logo {
@@ -1174,7 +1185,7 @@ mod tests {
                 false,
             )),
         };
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         assert_eq!(modal.highlighted_value(), Some("kanagawa"));
         modal.handle_key(Key::ArrowDown, None, &mods);
         assert_eq!(modal.highlighted_value(), Some("nord"));
@@ -1202,7 +1213,7 @@ mod tests {
 
     #[test]
     fn input_modal_submits_and_cancels() {
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         let mut m = UiModal::from_wire(
             UiPromptId(7),
             WireUiPromptKind::Input {
@@ -1236,7 +1247,7 @@ mod tests {
 
     #[test]
     fn pick_modal_supports_fuzzy_multi_and_custom_entries() {
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         let mut m = UiModal::from_wire(
             UiPromptId(9),
             WireUiPromptKind::Pick {
@@ -1306,7 +1317,7 @@ mod tests {
         let mut layouts = BTreeMap::new();
         layouts.insert("dev".to_string(), LayoutSpec::default());
         let mut pal = UiModal::command_palette("Ctrl+b", &layouts);
-        let mods = Modifiers::default();
+        let mods = InputMods::default();
         assert_eq!(
             pal.handle_key(Key::KeyL, Some("layout dev"), &mods),
             ModalOutcome::Redraw
