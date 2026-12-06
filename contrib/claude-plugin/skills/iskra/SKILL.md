@@ -121,6 +121,7 @@ iskra new-session tui-test --size 100x30 --hidden -- ./target/debug/my-tui
 iskra wait tui-test:1 --screen-contains "Ready" --timeout 30
 iskra send-keys tui-test:1 Down Down Enter
 iskra capture tui-test:1
+iskra resize-session tui-test 60x20      # check how it reflows, then capture again
 iskra kill-session tui-test
 ```
 

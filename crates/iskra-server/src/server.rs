@@ -377,6 +377,8 @@ struct ClientConn {
     last_focus_seq: u64,
     subscribed_overview: bool,
     event_sub: Option<EventSubscription>,
+    /// Panes whose frames this client asked for with `ClientMsg::WatchPane`.
+    watched: Vec<PaneId>,
     in_flight_frame: Option<(u64, Instant)>,
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
@@ -384,6 +386,24 @@ struct ClientConn {
     /// Unprompted-frame pacing interval derived from the client's display refresh rate.
     frame_interval: Option<Duration>,
     token: Option<RegistrationToken>,
+}
+
+impl ClientConn {
+    /// Whether this client is sent `pane`'s frames (ADR-0015): it is attached to the pane's
+    /// `session` while the layout shows the pane (`shown`), or it watches the pane.
+    #[inline]
+    fn views(&self, pane: PaneId, session: SessionId, shown: bool) -> bool {
+        (shown && self.attached_session == Some(session)) || self.watched.contains(&pane)
+    }
+}
+
+/// Pacing inputs for a pane's unprompted frames, taken over the clients that view it.
+struct ViewerPacing {
+    /// Burst interval of the fastest display among the viewers. A viewer without a display
+    /// report (CLI, headless bench) keeps the [`BURST_FRAME_MIN_INTERVAL`] cap.
+    interval: Duration,
+    /// A viewer still has queued bytes or an unacknowledged frame younger than 50 ms.
+    busy: bool,
 }
 
 struct ServerState {
@@ -571,6 +591,7 @@ impl ServerState {
                 last_focus_seq: 0,
                 subscribed_overview: false,
                 event_sub: None,
+                watched: Vec::new(),
                 in_flight_frame: None,
                 next_frame_seq: 1,
                 images: ClientImages::default(),
@@ -1427,15 +1448,23 @@ impl ServerState {
                 }
             }
             ClientMsg::RequestResync => {
-                if let Some(sid) = self
-                    .clients
-                    .get(&client_id)
-                    .and_then(|c| c.attached_session)
+                let Some(client) = self.clients.get_mut(&client_id) else {
+                    return true;
+                };
+                client.in_flight_frame = None;
+                let mut panes = client.watched.clone();
+                if let Some(s) = client
+                    .attached_session
+                    .and_then(|sid| self.sessions.get(&sid))
                 {
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.in_flight_frame = None;
+                    for (pid, _, _) in s.visible_pane_rects() {
+                        if !panes.contains(&pid) {
+                            panes.push(pid);
+                        }
                     }
-                    self.send_full_visible_frames_to_client(client_id, sid);
+                }
+                for pid in panes {
+                    self.send_full_frame_to_viewers(pid);
                 }
             }
             ClientMsg::ListSessions => {
@@ -2678,12 +2707,15 @@ impl ServerState {
                             }
                         }
                         self.apply_theme_to_all_panes(wire_theme_to_vt(&cfg.wire_theme()));
-                        let attached: Vec<ClientId> = self
+                        let viewing: Vec<ClientId> = self
                             .clients
                             .iter()
-                            .filter_map(|(&cid, c)| c.attached_session.is_some().then_some(cid))
+                            .filter_map(|(&cid, c)| {
+                                (c.attached_session.is_some() || !c.watched.is_empty())
+                                    .then_some(cid)
+                            })
                             .collect();
-                        for cid in attached {
+                        for cid in viewing {
                             self.send_to_client(cid, &ServerMsg::ConfigReloaded);
                         }
                         self.emit_event_raw(None, || WireEventKind::ConfigReloaded);
@@ -2732,6 +2764,44 @@ impl ServerState {
                     );
                     self.dispatch_next_ui_prompt_for_gui(client_id);
                 }
+            }
+            ClientMsg::WatchPane { pane, enabled } => {
+                if enabled && !self.panes.contains_key(&pane) {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pane.0),
+                        },
+                    );
+                    return true;
+                }
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.watched.retain(|p| *p != pane);
+                    if enabled {
+                        client.watched.push(pane);
+                    }
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+                if enabled {
+                    self.send_full_frame_to_viewers(pane);
+                }
+            }
+            ClientMsg::ResizeSession { session, viewport } => {
+                let Some(sid) = self.resolve_session(client_id, Some(&session)) else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!(
+                                "session not found: {}",
+                                iskra_proto::truncate_for_error(&session, 64)
+                            ),
+                        },
+                    );
+                    return true;
+                };
+                self.set_session_viewport(sid, viewport.sanitized());
+                self.send_to_client(client_id, &ServerMsg::Ok);
+                self.broadcast_layout_and_frames(sid, true);
             }
         }
         true
@@ -3274,10 +3344,19 @@ impl ServerState {
     }
 
     fn resize_session_viewport(&mut self, session_id: SessionId, viewport: WireViewport) {
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.size_pinned)
+        {
+            return;
+        }
+        self.set_session_viewport(session_id, viewport);
+    }
+
+    /// Give a session's layout a new viewport and resize its visible panes to fit, pinned or not.
+    fn set_session_viewport(&mut self, session_id: SessionId, viewport: WireViewport) {
         if let Some(s) = self.sessions.get_mut(&session_id) {
-            if s.size_pinned {
-                return;
-            }
             s.viewport = viewport;
         }
         self.apply_session_layout_sizes(session_id);
@@ -3446,7 +3525,21 @@ impl ServerState {
         }
     }
 
-    fn broadcast_to_session(&mut self, session_id: SessionId, msg: &ServerMsg) {
+    /// Send something `pane_id` raised (bell, notification, progress) to the clients attached to
+    /// its session, whatever tab they show, and to the clients watching the pane.
+    fn broadcast_pane_notice(&mut self, session_id: SessionId, pane_id: PaneId, msg: &ServerMsg) {
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| c.views(pane_id, session_id, true).then_some(cid))
+            .collect();
+        for cid in targets {
+            self.send_to_client(cid, msg);
+        }
+    }
+
+    /// Send a message only to clients attached to `session_id` (not to passive watchers).
+    fn broadcast_to_attached_session(&mut self, session_id: SessionId, msg: &ServerMsg) {
         let targets: Vec<ClientId> = self
             .clients
             .iter()
@@ -3498,7 +3591,7 @@ impl ServerState {
                         );
                     }
                     if !text.is_empty() {
-                        self.broadcast_to_session(
+                        self.broadcast_to_attached_session(
                             session_id,
                             &ServerMsg::ClipboardSet {
                                 pane: pane_id,
@@ -3520,8 +3613,9 @@ impl ServerState {
                         title: title.clone(),
                         body: body.clone(),
                     });
-                    self.broadcast_to_session(
+                    self.broadcast_pane_notice(
                         session_id,
+                        pane_id,
                         &ServerMsg::DesktopNotification {
                             pane: pane_id,
                             title,
@@ -3543,8 +3637,9 @@ impl ServerState {
                         state: wire_state,
                         progress: report.progress,
                     });
-                    self.broadcast_to_session(
+                    self.broadcast_pane_notice(
                         session_id,
+                        pane_id,
                         &ServerMsg::ProgressReport {
                             pane: pane_id,
                             state: wire_state,
@@ -3560,7 +3655,11 @@ impl ServerState {
                         tab: tab_id,
                         pane: pane_id,
                     });
-                    self.broadcast_to_session(session_id, &ServerMsg::Bell { pane: pane_id });
+                    self.broadcast_pane_notice(
+                        session_id,
+                        pane_id,
+                        &ServerMsg::Bell { pane: pane_id },
+                    );
                 }
                 TerminalEvent::CommandFinished { exit_code } => {
                     if self.debug_osc {
@@ -4441,7 +4540,78 @@ impl ServerState {
         seq
     }
 
-    fn send_full_visible_frames_to_client(&mut self, client_id: ClientId, session_id: SessionId) {
+    /// The clients that are sent `pane_id`'s frames (see [`ClientConn::views`]), appended to `out`.
+    fn collect_pane_viewers(&self, pane_id: PaneId, out: &mut Vec<ClientId>) {
+        let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
+            return;
+        };
+        let shown = self.is_pane_visible(sid, pane_id);
+        out.extend(
+            self.clients
+                .iter()
+                .filter_map(|(&cid, c)| c.views(pane_id, sid, shown).then_some(cid)),
+        );
+    }
+
+    /// Pacing for `pane_id`'s next unprompted frame; `None` when no client views the pane.
+    fn pane_viewer_pacing(
+        &self,
+        pane_id: PaneId,
+        sid: SessionId,
+        now: Instant,
+    ) -> Option<ViewerPacing> {
+        let shown = self.is_pane_visible(sid, pane_id);
+        let mut pacing: Option<ViewerPacing> = None;
+        for c in self.clients.values() {
+            if !c.views(pane_id, sid, shown) {
+                continue;
+            }
+            let interval = c.frame_interval.unwrap_or(BURST_FRAME_MIN_INTERVAL);
+            let busy = !c.writer.is_empty()
+                || c.in_flight_frame.is_some_and(|(_, sent_at)| {
+                    now.duration_since(sent_at) < Duration::from_millis(50)
+                });
+            pacing = Some(match pacing {
+                Some(p) => ViewerPacing {
+                    interval: p.interval.min(interval),
+                    busy: p.busy || busy,
+                },
+                None => ViewerPacing { interval, busy },
+            });
+        }
+        pacing
+    }
+
+    /// Build a forced full frame for `pane_id` and send it to every client that views the pane.
+    ///
+    /// A pane's dirty flags and `RowShadow` are shared by its viewers, so the full frame one
+    /// new viewer needs goes to all of them (ADR-0015). Sent to that client alone, the others
+    /// would miss the rows this snapshot marks clean and later apply `row_copies` to rows they
+    /// never received. Leaves the pane's pacing state alone.
+    fn send_full_frame_to_viewers(&mut self, pane_id: PaneId) {
+        let mut targets = std::mem::take(&mut self.targets_scratch);
+        targets.clear();
+        self.collect_pane_viewers(pane_id, &mut targets);
+        if !targets.is_empty()
+            && let Some(update) = self.build_frame_update(pane_id, FrameSnapshotMode::ForcedFull)
+        {
+            let mut update = Some(update);
+            let last_idx = targets.len() - 1;
+            for (idx, &cid) in targets.iter().enumerate() {
+                let msg = if idx == last_idx {
+                    update.take().unwrap()
+                } else {
+                    update.as_ref().unwrap().clone()
+                };
+                self.send_pane_frame_to_client(cid, msg);
+            }
+        }
+        targets.clear();
+        self.targets_scratch = targets;
+    }
+
+    /// Full frames for every pane `session_id`'s layout shows, to all of each pane's viewers.
+    fn send_full_visible_frames(&mut self, session_id: SessionId) {
         let visible: Vec<PaneId> = self
             .sessions
             .get(&session_id)
@@ -4452,17 +4622,23 @@ impl ServerState {
                     .collect()
             })
             .unwrap_or_default();
-        let multi_client = self.attached_client_count(session_id) > 1;
         for pid in visible {
-            if let Some(upd) = self.build_frame_update(pid, FrameSnapshotMode::ForcedFull) {
-                // Only this client received the full frame; if other clients are attached to the
-                // same session they may now lag the shadow, so stop reusing rows until the next
-                // full frame every client receives.
-                if multi_client && let Some(pane) = self.panes.get_mut(&pid) {
-                    pane.row_shadow.invalidate();
-                }
-                self.send_pane_frame_to_client(client_id, upd);
+            self.send_full_frame_to_viewers(pid);
+        }
+    }
+
+    /// Tell every client whose watch on `pane_id` just ended because the pane is gone.
+    fn end_watches(&mut self, pane_id: PaneId) {
+        let mut watchers: Vec<ClientId> = Vec::new();
+        for (&cid, c) in &mut self.clients {
+            let before = c.watched.len();
+            c.watched.retain(|p| *p != pane_id);
+            if c.watched.len() != before {
+                watchers.push(cid);
             }
+        }
+        for cid in watchers {
+            self.send_to_client(cid, &ServerMsg::WatchEnded { pane: pane_id });
         }
     }
 
@@ -4473,43 +4649,20 @@ impl ServerState {
             .iter()
             .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
             .collect();
-        if clients.is_empty() {
-            return;
-        }
-        if let Some(layout) = self.build_layout_snapshot(session_id) {
+        if !clients.is_empty()
+            && let Some(layout) = self.build_layout_snapshot(session_id)
+        {
             let msg = ServerMsg::LayoutUpdate(layout);
             for &cid in &clients {
                 self.send_to_client(cid, &msg);
             }
         }
         if force_full_frames {
-            let visible: Vec<PaneId> = self
-                .sessions
-                .get(&session_id)
-                .map(|s| {
-                    s.visible_pane_rects()
-                        .into_iter()
-                        .map(|(pid, _, _)| pid)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for pid in visible {
-                if let Some(upd) = self.build_frame_update(pid, FrameSnapshotMode::ForcedFull) {
-                    let mut upd = Some(upd);
-                    let last_idx = clients.len().saturating_sub(1);
-                    for (idx, &cid) in clients.iter().enumerate() {
-                        let msg = if idx == last_idx {
-                            upd.take().unwrap()
-                        } else {
-                            upd.as_ref().unwrap().clone()
-                        };
-                        self.send_pane_frame_to_client(cid, msg);
-                    }
-                }
-            }
+            self.send_full_visible_frames(session_id);
         }
     }
 
+    /// Whether `sid`'s layout currently shows `pane_id` (active tab, zoom and popup applied).
     fn is_pane_visible(&self, sid: SessionId, pane_id: PaneId) -> bool {
         self.sessions.get(&sid).is_some_and(|s| {
             s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id)
@@ -4521,27 +4674,11 @@ impl ServerState {
         })
     }
 
-    fn has_attached_clients(&self, sid: SessionId) -> bool {
-        self.clients
-            .values()
-            .any(|c| c.attached_session == Some(sid))
-    }
-
     fn broadcast_pane_frame(&mut self, pane_id: PaneId, mode: FrameSnapshotMode) {
-        let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
-            return;
-        };
-        // Only send frames for panes currently visible on the active tab or floating layer.
-        if !self.is_pane_visible(sid, pane_id) {
-            return;
-        }
+        // Only the pane's viewers get frames: clients whose layout shows it, and its watchers.
         let mut targets = std::mem::take(&mut self.targets_scratch);
         targets.clear();
-        targets.extend(
-            self.clients
-                .iter()
-                .filter_map(|(&cid, c)| (c.attached_session == Some(sid)).then_some(cid)),
-        );
+        self.collect_pane_viewers(pane_id, &mut targets);
         if targets.is_empty() {
             self.targets_scratch = targets;
             return;
@@ -4626,6 +4763,7 @@ impl ServerState {
                 );
             }
         }
+        self.end_watches(pane_id);
         let exit_status = pane.pty.try_reap();
         if let Some(token) = pane.pty_token {
             self.loop_handle.remove(token);
@@ -4748,6 +4886,7 @@ impl ServerState {
             remaining_panes.push((None, fl.pane_id, true));
         }
         for (tab_id, pid, floating) in remaining_panes {
+            self.end_watches(pid);
             let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
                 if let Some(token) = pane.pty_token {
                     self.loop_handle.remove(token);
@@ -4866,7 +5005,6 @@ impl ServerState {
         let mut pending = std::mem::take(&mut self.dirty_scratch);
         pending.clear();
         pending.extend(self.dirty_panes.drain());
-        let mut cached_interval: Option<(SessionId, Duration)> = None;
         for &pid in &pending {
             let Some((sid, immediate, last_sent, settle_at, pending_since)) =
                 self.panes.get(&pid).map(|p| {
@@ -4881,36 +5019,22 @@ impl ServerState {
             else {
                 continue;
             };
-            // Drop dirty/settle state for hidden or detached panes immediately so they never hold
+            // Drop dirty/settle state for panes nobody views immediately so they never hold
             // `dirty_panes` open or wake the event loop every 500 µs.
-            if !self.is_pane_visible(sid, pid) || !self.has_attached_clients(sid) {
+            let Some(ViewerPacing { interval, busy }) = self.pane_viewer_pacing(pid, sid, now)
+            else {
                 if let Some(p) = self.panes.get_mut(&pid) {
                     p.immediate_flush_requested = false;
                     p.output_settle_at = None;
                     p.output_pending_since = None;
                 }
                 continue;
-            }
-            let interval = match cached_interval {
-                Some((s, iv)) if s == sid => iv,
-                _ => {
-                    let iv = self.session_frame_interval(sid);
-                    cached_interval = Some((sid, iv));
-                    iv
-                }
             };
             let burst_throttled = !immediate
                 && last_sent.is_some_and(|sent_at| now.duration_since(sent_at) < interval);
             let settling =
                 !immediate && output_still_settling(now, settle_at, pending_since, interval);
-            let any_busy = self.clients.values().any(|c| {
-                c.attached_session == Some(sid)
-                    && (!c.writer.is_empty()
-                        || c.in_flight_frame.is_some_and(|(_, sent_at)| {
-                            now.duration_since(sent_at) < Duration::from_millis(50)
-                        }))
-            });
-            if burst_throttled || settling || any_busy {
+            if burst_throttled || settling || busy {
                 // Keep dirty so the latest frame is sent once the pacing window opens / client acks.
                 self.dirty_panes.insert(pid);
                 continue;
@@ -4919,18 +5043,6 @@ impl ServerState {
         }
         pending.clear();
         self.dirty_scratch = pending;
-    }
-
-    /// Unprompted-frame pacing interval for a session: the fastest display among its attached
-    /// clients. Any attached client without a display report (CLI, headless bench, older GUI)
-    /// keeps the original [`BURST_FRAME_MIN_INTERVAL`] cap.
-    fn session_frame_interval(&self, sid: SessionId) -> Duration {
-        self.clients
-            .values()
-            .filter(|c| c.attached_session == Some(sid))
-            .map(|c| c.frame_interval.unwrap_or(BURST_FRAME_MIN_INTERVAL))
-            .min()
-            .unwrap_or(BURST_FRAME_MIN_INTERVAL)
     }
 
     fn next_dispatch_timeout(&self, now: Instant) -> Duration {
@@ -4943,7 +5055,6 @@ impl ServerState {
         } else {
             Duration::from_millis(50)
         };
-        let mut cached_interval: Option<(SessionId, Duration)> = None;
         for pid in &self.dirty_panes {
             let Some(pane) = self.panes.get(pid) else {
                 continue;
@@ -4951,14 +5062,9 @@ impl ServerState {
             if pane.immediate_flush_requested {
                 continue;
             }
-            let interval = match cached_interval {
-                Some((s, iv)) if s == pane.session_id => iv,
-                _ => {
-                    let iv = self.session_frame_interval(pane.session_id);
-                    cached_interval = Some((pane.session_id, iv));
-                    iv
-                }
-            };
+            let interval = self
+                .pane_viewer_pacing(*pid, pane.session_id, now)
+                .map_or(BURST_FRAME_MIN_INTERVAL, |p| p.interval);
             if let Some(rem) = pane_wait_duration(
                 now,
                 pane.last_frame_sent_at,
@@ -5452,6 +5558,7 @@ mod tests {
     }
     use crate::testing::{TestServer, frame_text};
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+    use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
     use iskra_proto::{Direction, WireKeyAction, WireKeyEvent};
     use iskra_vt::Key;
     use std::time::Instant;
@@ -8296,11 +8403,131 @@ mod tests {
         );
     }
 
+    /// What one client has been sent for one pane, kept the way a real client keeps it: full
+    /// frames replace the rows, partial ones apply `row_copies` and then the dirty rows.
+    struct PaneMirror {
+        stream: UnixStream,
+        pane: PaneId,
+        size: (u16, u16),
+        rows: Vec<String>,
+        full_frames: usize,
+        bells: usize,
+        clipboard: Vec<String>,
+        ended: bool,
+    }
+
+    impl PaneMirror {
+        fn new(stream: UnixStream, pane: PaneId) -> Self {
+            Self {
+                stream,
+                pane,
+                size: (0, 0),
+                rows: Vec::new(),
+                full_frames: 0,
+                bells: 0,
+                clipboard: Vec::new(),
+                ended: false,
+            }
+        }
+
+        fn send(&mut self, msg: &ClientMsg) {
+            write_frame_blocking(&mut self.stream, msg).unwrap();
+        }
+
+        fn shows(&self, needle: &str) -> bool {
+            self.rows.iter().any(|r| r.contains(needle))
+        }
+
+        /// Read one message; frames, bells and the end of the watch for this pane are applied
+        /// and acknowledged, anything else is returned.
+        fn step(&mut self, what: &str) -> Option<ServerMsg> {
+            let msg = read_frame_blocking::<_, ServerMsg>(&mut self.stream)
+                .unwrap_or_else(|e| panic!("timed out waiting for {what}: {e}"))
+                .unwrap_or_else(|| panic!("server closed the connection waiting for {what}"));
+            match msg {
+                ServerMsg::FrameUpdate(upd) if upd.pane == self.pane => {
+                    let rows = upd.rows as usize;
+                    if upd.full {
+                        self.full_frames += 1;
+                        self.rows = vec![String::new(); rows];
+                    }
+                    assert_eq!(self.rows.len(), rows, "partial frame for rows never sent");
+                    self.size = (upd.cols, upd.rows);
+                    for &(dst, src) in &upd.row_copies {
+                        self.rows[dst as usize] = self.rows[src as usize].clone();
+                    }
+                    for (y, runs) in RowBlobIter::new(&upd.rows_blob) {
+                        let mut text = String::new();
+                        for run in runs {
+                            match run {
+                                BorrowedRun::Blank { count, .. } => {
+                                    text.extend(std::iter::repeat_n(' ', count as usize));
+                                }
+                                BorrowedRun::SingleAscii { byte, .. } => text.push(byte as char),
+                                BorrowedRun::AsciiSpan { bytes, .. } => {
+                                    text.extend(bytes.iter().map(|&b| b as char));
+                                }
+                                BorrowedRun::Utf8Span { text: t, .. }
+                                | BorrowedRun::Cell { text: t, .. } => text.push_str(t),
+                            }
+                        }
+                        self.rows[y as usize] = text;
+                    }
+                    self.send(&ClientMsg::FrameAck { seq: upd.seq });
+                    None
+                }
+                ServerMsg::Bell { pane } if pane == self.pane => {
+                    self.bells += 1;
+                    None
+                }
+                ServerMsg::ClipboardSet { pane, text } if pane == self.pane => {
+                    self.clipboard.push(text);
+                    None
+                }
+                ServerMsg::WatchEnded { pane } if pane == self.pane => {
+                    self.ended = true;
+                    None
+                }
+                other => Some(other),
+            }
+        }
+
+        /// Apply what arrives until `done` holds.
+        fn pump_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            while !done(self) {
+                self.step(what);
+            }
+        }
+
+        /// Apply what arrives until the reply to a request this client sent.
+        fn reply(&mut self, what: &str) -> ServerMsg {
+            loop {
+                if let Some(msg) = self.step(what) {
+                    return msg;
+                }
+            }
+        }
+    }
+
     fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {
         write_frame_blocking(stream, msg).unwrap();
         read_frame_blocking::<_, ServerMsg>(stream)
             .unwrap()
             .expect("server closed the connection")
+    }
+
+    fn type_line(stream: &mut UnixStream, pane: PaneId, line: &str) {
+        let reply = rpc(
+            stream,
+            &ClientMsg::SendText {
+                pane,
+                text: format!("{line}\n"),
+                refuse_if_waiting: false,
+                bracketed: false,
+                require_bracketed: false,
+            },
+        );
+        assert_eq!(reply, ServerMsg::Ok);
     }
 
     fn session_size(stream: &mut UnixStream, name: &str) -> (u16, u16) {
@@ -8311,6 +8538,174 @@ mod tests {
             }
             other => panic!("expected Sessions, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn watched_pane_streams_frames_and_resizes_without_an_attached_client() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "free".to_string(),
+                cols: 40,
+                rows: 10,
+                cwd: None,
+                command: Vec::new(),
+                pinned: true,
+                hidden: true,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        // Watching needs no attach: the reply is followed by a full frame at the pane's size.
+        let mut watcher = PaneMirror::new(srv.connect(), pane);
+        watcher.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(watcher.reply("watch reply"), ServerMsg::Ok);
+        watcher.pump_until("first full frame", |w| w.full_frames >= 1);
+        assert_eq!(watcher.size, (40, 10));
+
+        // Output and pane notices reach the watcher.
+        type_line(&mut ctl, pane, "echo watch_$((40+2)); printf '\\a'");
+        watcher.pump_until("output and bell", |w| w.shows("watch_42") && w.bells == 1);
+
+        // An unknown pane can't be watched.
+        watcher.send(&ClientMsg::WatchPane {
+            pane: PaneId(999_999),
+            enabled: true,
+        });
+        assert!(matches!(
+            watcher.reply("unknown pane reply"),
+            ServerMsg::Error { .. }
+        ));
+
+        // The session is sized without a window, pinned or not; the PTY follows.
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::ResizeSession {
+                    session: "free".to_string(),
+                    viewport: WireViewport::for_grid(50, 12, 8, 16),
+                },
+            ),
+            ServerMsg::Ok
+        );
+        watcher.pump_until("full frame after resize", |w| w.size == (50, 12));
+        assert_eq!(watcher.full_frames, 2);
+        type_line(&mut ctl, pane, "echo size=$(stty size)");
+        watcher.pump_until("resized pty", |w| w.shows("size=12 50"));
+        assert!(matches!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::ResizeSession {
+                    session: "nope".to_string(),
+                    viewport: WireViewport::for_grid(50, 12, 8, 16),
+                },
+            ),
+            ServerMsg::Error { .. }
+        ));
+
+        // A GUI attaching makes a second viewer. Its full frame goes to the watcher as well, so
+        // both hold the same rows, and its window doesn't resize the pinned session.
+        let mut gui = PaneMirror::new(srv.connect(), pane);
+        gui.send(&ClientMsg::Attach {
+            session: Some("free".to_string()),
+            viewport: WireViewport::for_grid(200, 50, 10, 20),
+        });
+        assert!(matches!(
+            gui.reply("attach reply"),
+            ServerMsg::Attached { .. }
+        ));
+        gui.pump_until("attach full frame", |g| g.full_frames >= 1);
+        watcher.pump_until("full frame for the new viewer", |w| w.full_frames >= 3);
+        assert_eq!(session_size(&mut ctl, "free"), (50, 12));
+
+        // OSC 52 clipboard writes reach the attached GUI, never a passive watcher.
+        type_line(&mut ctl, pane, "printf '\\033]52;c;aXNrcmEtb3NjNTI=\\007'");
+        gui.pump_until("attached clipboard write", |g| {
+            g.clipboard.iter().any(|c| c == "iskra-osc52")
+        });
+        watcher.send(&ClientMsg::ListSessions);
+        assert!(matches!(watcher.reply("sessions"), ServerMsg::Sessions(_)));
+        assert!(watcher.clipboard.is_empty());
+        for n in 0..30 {
+            type_line(&mut ctl, pane, &format!("echo scroll_$(({n}+100))"));
+        }
+        watcher.pump_until("scrolled output", |w| w.shows("scroll_129"));
+        gui.pump_until("scrolled output", |g| g.shows("scroll_129"));
+        // `read` keeps the shell from printing a prompt, so this screen is final.
+        type_line(&mut ctl, pane, "clear; echo settled_$((1+1)); read _");
+        watcher.pump_until("settled screen", |w| w.shows("settled_2"));
+        gui.pump_until("settled screen", |g| g.shows("settled_2"));
+        assert_eq!(watcher.rows, gui.rows);
+        type_line(&mut ctl, pane, "");
+
+        // A new tab takes the pane out of the layout: the GUI stops viewing it, the watcher
+        // doesn't.
+        gui.send(&ClientMsg::NewTab {
+            session: None,
+            name: None,
+            cwd: None,
+            command: None,
+            focus: true,
+        });
+        let other_pane = match gui.reply("new tab reply") {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        type_line(&mut ctl, pane, "echo hidden_$((1+1))");
+        watcher.pump_until("output of a pane on an inactive tab", |w| {
+            w.shows("hidden_2")
+        });
+        // A frame for the GUI would have been sent along with the watcher's, before this reply.
+        gui.send(&ClientMsg::ListSessions);
+        while !matches!(gui.reply("sessions"), ServerMsg::Sessions(_)) {}
+        assert!(!gui.shows("hidden_2"));
+
+        // After unwatching, nothing more arrives for the pane.
+        watcher.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: false,
+        });
+        assert_eq!(watcher.reply("unwatch reply"), ServerMsg::Ok);
+        type_line(&mut ctl, pane, "echo unwatched_$((1+1))");
+        srv.wait_capture_contains(pane, "unwatched_2");
+        watcher.send(&ClientMsg::ListSessions);
+        assert!(matches!(watcher.reply("sessions"), ServerMsg::Sessions(_)));
+        assert!(!watcher.shows("unwatched_2"));
+
+        // Watching again resyncs, and the watch ends when the pane exits...
+        watcher.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(watcher.reply("watch reply"), ServerMsg::Ok);
+        watcher.pump_until("resync", |w| w.shows("unwatched_2"));
+        type_line(&mut ctl, pane, "exit");
+        watcher.pump_until("end of watch on exit", |w| w.ended);
+
+        // ...or when its session is killed.
+        let mut other = PaneMirror::new(srv.connect(), other_pane);
+        other.send(&ClientMsg::WatchPane {
+            pane: other_pane,
+            enabled: true,
+        });
+        assert_eq!(other.reply("watch reply"), ServerMsg::Ok);
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::KillSession {
+                    target: "free".to_string(),
+                },
+            ),
+            ServerMsg::Ok
+        );
+        other.pump_until("end of watch on kill", |o| o.ended);
     }
 
     #[test]

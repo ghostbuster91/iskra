@@ -45,6 +45,8 @@ This document is the map: the design goals, how the processes and crates fit tog
 
 **Geometry belongs to the server.** It computes every pane rectangle and resizes PTYs; the GUI only draws what it is told.
 
+**What a client sees is separate from the layout** ([ADR-0015](adr/0015-pane-views-separate-from-layout.md)). A pane is a PTY, a terminal and a grid of one size; the layout arranges and sizes panes; a view is the set of panes one client is sent frames for. The GUI's view is whatever the layout of its attached session shows. Any client can also watch single panes (`ClientMsg::WatchPane`) and size a session without a window (`ClientMsg::ResizeSession`), with no attach. Every frame built for a pane goes to all of its viewers.
+
 **Backpressure** is one frame in flight: the server sends the next `FrameUpdate` only after the GUI acknowledges the previous one, flushes interactive input immediately, and paces bursts at 4 ms. See [docs/performance.md](performance.md).
 
 **The wire format** is versioned. Any change to it bumps `PROTOCOL_VERSION` in `crates/iskra-proto/src/lib.rs`, and the socket filename embeds that version, so a new client never talks to an old daemon.
@@ -71,7 +73,7 @@ A **session** holds **tabs**, and each tab holds a binary tree of **splits** wit
 - `SplitAxis::Horizontal` means left/right and `Vertical` means top/bottom, as in `tmux`.
 - Splits divide the window in pixels, and each pane's grid is what fits inside `window.padding` on every side, so neighbouring panes' text never touches ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). Other windows on the session scale that layout to their own cell size.
 - Sessions survive the GUI: closing the window detaches, and starting the GUI again reattaches.
-- A session can also be headless (`iskra new-session`): pinned to a fixed size and hidden from the GUI, for scripted TUI testing.
+- A session can also be headless (`iskra new-session`): pinned to a fixed size and hidden from the GUI, for scripted TUI testing. `iskra resize-session` changes that size later.
 
 ## Extension points
 
@@ -128,6 +130,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Remote attach** | `iskra remote <host>` attaches the GUI (or runs a command) against `iskra-server` on another machine: one OpenSSH control master, `iskra ensure-server` on the remote, and a Unix-socket forward that every connection rides as its own channel. The GUI runs its CLI children on the remote and pastes agent context inline; `--detach` / `--close` share the connection with other shells ([ADR-0014](adr/0014-remote-attach-over-ssh.md)). No wire change. |
 | **Supervisor skill** | `/iskra:supervise` in the Claude Code plugin: a supervisor/worker loop (after laiso/tj-loop) that wakes on `iskra wait --stalled`, checks a stalled worker's screen before nudging, sends at most one instruction per stop and hands judgment calls to the user. No wire change. |
 | **7D.1** (v29) | Stall detection: a `working` agent with no status report for `[agents] stall_after` (default 10 min) is stalled. One one-shot timer per working pane, `stalled_since_ms` on the effective `WireAgentStatus`, the `status.stalled` event, attention order `waiting > error > stalled > done`, `iskra wait --stalled`, and a `◌ stalled 12m` sidebar badge. |
+| **Pane views** (v30) | Frames and size without attaching: `ClientMsg::WatchPane` / `ServerMsg::WatchEnded`, `ClientMsg::ResizeSession` and `iskra resize-session`. Frame routing, pacing and backpressure follow a pane's viewers instead of the clients attached to its session, and a new viewer's full frame goes to all of them ([ADR-0015](adr/0015-pane-views-separate-from-layout.md)). |
 
 ## Roadmap
 

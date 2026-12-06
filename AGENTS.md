@@ -56,6 +56,8 @@ Core invariant (ADR-0001): **VT is parsed exactly once, on the server.** There i
 - `iskra-cli` — the `iskra` binary: mux verbs, `events --json`, `status`/`wait`/`send`/`capture`, `input`/`pick`, `set-status`, config/theme, and `iskra wt` (git worktree automation lives only here, never in the daemon). Defaults `--session`/`--pane` from injected `ISKRA_SOCKET`/`ISKRA_SESSION`/`ISKRA_PANE`/`ISKRA_TAB`.
 - `iskra-bench` — headless benchmark + JSON regression gate that drives the real server/VT/IPC/shaping code.
 
+Pane views (ADR-0015): a pane's frames go to its viewers, the clients whose attached session shows the pane plus the clients watching it (`ClientMsg::WatchPane`). A pane's dirty flags and `RowShadow` are shared, so a frame is never sent to only some viewers. Route frames and pacing by viewers (`ClientConn::views`), not by `attached_session`.
+
 Layout model (ADR-0004, `crates/iskra-server/src/layout.rs`): `Session → Tab (sparse stable slots, never renumbered) → SplitNode` binary tree, plus one floating popup layer. `SplitAxis::Horizontal` = left/right, `Vertical` = top/bottom (tmux convention). The server computes all pane rects and resizes PTYs; the GUI never decides geometry.
 
 Event stream (ADR-0005): `WireEvent`s are emitted from the server; when there are no subscribers, emission must stay a single branch with no allocation/clock read. Event-type filter names are validated against one shared table in `iskra-proto`.

@@ -17,6 +17,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0012](0012-client-side-title-bar.md) | GPU-Drawn Client-Side Title Bar | Accepted |
 | [0013](0013-pixel-layout-with-per-pane-padding.md) | Pixel Layout with Per-Pane Padding | Accepted |
 | [0014](0014-remote-attach-over-ssh.md) | Remote Attach over an OpenSSH Control Master and Unix-Socket Forward | Accepted |
+| [0015](0015-pane-views-separate-from-layout.md) | Pane Views Are Separate from Layout | Accepted |
 
 Numbers 0007–0009 are unused.
 

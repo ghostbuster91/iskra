@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1296,8 +1296,9 @@ pub enum ClientMsg {
     FrameAck {
         seq: u64,
     },
-    /// Request fresh full frames for all visible panes in the client's attached session (used when
-    /// a partial update with `row_copies` arrives for a pane not currently in the client's cache).
+    /// Request fresh full frames for every pane the client views: the visible panes of its
+    /// attached session and the panes it watches (used when a partial update with `row_copies`
+    /// arrives for a pane not currently in the client's cache).
     RequestResync,
 
     // ---- Multiplexer control plane ----
@@ -1311,7 +1312,8 @@ pub enum ClientMsg {
     /// Create a client-less session running `command` (default shell when empty). Replies
     /// `PaneCreated`, or `Error` when a session with that name exists.
     ///
-    /// - `pinned: true`: `cols`×`rows` is fixed; attaching or resizing GUIs don't change it.
+    /// - `pinned: true`: `cols`×`rows` is fixed; attaching or resizing GUIs don't change it
+    ///   (only `ResizeSession` does).
     /// - `hidden: true`: see `SessionOverview::hidden`.
     NewSession {
         name: String,
@@ -1532,6 +1534,24 @@ pub enum ClientMsg {
         pane: PaneId,
         op: WireTurnOp,
     },
+    /// Start (`enabled: true`) or stop receiving `pane`'s `FrameUpdate`s, whether or not the
+    /// client is attached and wherever the pane sits in its session's layout (ADR-0015).
+    ///
+    /// Replies `Ok`, or `Error` when starting a watch on an unknown pane. Starting is followed
+    /// by a full frame, so repeating it resyncs that one pane. The pane keeps the size its
+    /// layout gave it (`cols`/`rows` of each update). The server ends the watch with
+    /// `ServerMsg::WatchEnded` when the pane exits.
+    WatchPane {
+        pane: PaneId,
+        enabled: bool,
+    },
+    /// Set a session's viewport without attaching to it (ADR-0015). Unlike `ResizeViewport`,
+    /// this also resizes a pinned session, which stays pinned. Replies `Ok` or `Error`.
+    ResizeSession {
+        /// Session name or numeric id.
+        session: String,
+        viewport: WireViewport,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1591,24 +1611,28 @@ pub enum ServerMsg {
     },
     /// Response to `ClientMsg::QueryAttention`.
     AttentionQueue(Vec<AttentionItem>),
-    /// OSC 52 / OSC 1337 clipboard write forwarded to attached GUI clients.
+    /// OSC 52 / OSC 1337 clipboard write forwarded to the session's attached clients only (never
+    /// to passive watchers).
     ClipboardSet {
         pane: PaneId,
         text: String,
     },
-    /// OSC 9 / OSC 777 desktop notification forwarded to attached GUI clients.
+    /// OSC 9 / OSC 777 desktop notification forwarded to the session's attached clients and the
+    /// pane's watchers.
     DesktopNotification {
         pane: PaneId,
         title: String,
         body: String,
     },
-    /// OSC 9;4 progress indicator forwarded to attached GUI clients.
+    /// OSC 9;4 progress indicator forwarded to the session's attached clients and the pane's
+    /// watchers.
     ProgressReport {
         pane: PaneId,
         state: WireProgressState,
         progress: Option<u8>,
     },
-    /// Terminal BEL (`0x07`) notification forwarded to attached GUI clients.
+    /// Terminal BEL (`0x07`) notification forwarded to the session's attached clients and the
+    /// pane's watchers.
     Bell {
         pane: PaneId,
     },
@@ -1646,7 +1670,12 @@ pub enum ServerMsg {
     SessionClosed {
         session: SessionId,
     },
-    /// Broadcast to attached clients when configuration is reloaded via IPC (`ReloadConfig`).
+    /// The pane a client watched (`ClientMsg::WatchPane`) exited; the watch is over.
+    WatchEnded {
+        pane: PaneId,
+    },
+    /// Broadcast to attached and watching clients when configuration is reloaded via IPC
+    /// (`ReloadConfig`).
     ConfigReloaded,
     /// Real-time structured event pushed to clients subscribed via `ClientMsg::SubscribeEvents`.
     Event(Box<WireEvent>),

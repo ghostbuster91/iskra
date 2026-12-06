@@ -213,12 +213,6 @@ impl RowShadow {
         }
     }
 
-    /// Forget the published state (e.g. after a full frame went to only some clients), so no
-    /// copies are planned and the next library full redraw is shipped as a real full frame.
-    pub fn invalidate(&mut self) {
-        self.rows.iter_mut().for_each(Vec::clear);
-    }
-
     /// Pick the dominant scroll delta and move matching rows out of `dirty.dirty_rows` into
     /// `dirty.row_copies`.
     fn plan_copies(&mut self, dirty: &mut DirtyFrame) {
@@ -525,12 +519,6 @@ mod tests {
         shadow.apply(&mut forced, true);
         assert!(forced.full && forced.row_copies.is_empty());
         assert_eq!(forced.dirty_rows.len(), 5);
-
-        // After invalidation the next library full redraw stays full.
-        shadow.invalidate();
-        let mut next = a();
-        shadow.apply(&mut next, false);
-        assert!(next.full && next.row_copies.is_empty());
     }
 
     #[test]

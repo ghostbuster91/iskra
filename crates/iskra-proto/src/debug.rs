@@ -114,6 +114,8 @@ impl ClientMsg {
             Self::DisplayRefresh { .. } => "DisplayRefresh",
             Self::SetAgentSession { .. } => "SetAgentSession",
             Self::SetTurn { .. } => "SetTurn",
+            Self::WatchPane { .. } => "WatchPane",
+            Self::ResizeSession { .. } => "ResizeSession",
         }
     }
 
@@ -160,6 +162,7 @@ impl ServerMsg {
             Self::ExtractedText { .. } => "ExtractedText",
             Self::CommandOutputRange { .. } => "CommandOutputRange",
             Self::SessionClosed { .. } => "SessionClosed",
+            Self::WatchEnded { .. } => "WatchEnded",
             Self::ConfigReloaded { .. } => "ConfigReloaded",
             Self::Event { .. } => "Event",
             Self::UiPromptRequest { .. } => "UiPromptRequest",

@@ -1,12 +1,13 @@
 //! Headless TUI harness verbs: `iskra new-session` (sized, optionally hidden client-less
-//! sessions) and the screen-content half of `iskra wait` (`--screen-contains` / `--stable`).
+//! sessions), `iskra resize-session`, and the screen-content half of `iskra wait`
+//! (`--screen-contains` / `--stable`).
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
-use iskra_proto::{ClientMsg, PaneId, ServerMsg};
+use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireViewport};
 
 use crate::{connect_handshake, fail, fail_code, json};
 
@@ -102,6 +103,26 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
                 );
             }
         }
+        Ok(ServerMsg::Error { message }) => fail(message),
+        Ok(other) => fail(format!("unexpected reply: {other:?}")),
+        Err(e) => fail(e),
+    }
+}
+
+/// `iskra resize-session <session> <COLSxROWS>`: set a session's viewport without a window.
+pub(crate) fn run_resize_session(socket: &Path, args: &[String]) {
+    let [session, size] = args else {
+        fail("usage: iskra resize-session <session> <COLSxROWS>")
+    };
+    let (cols, rows) = parse_size(size).unwrap_or_else(|e| fail(e));
+    match crate::rpc(
+        socket,
+        ClientMsg::ResizeSession {
+            session: session.clone(),
+            viewport: WireViewport::for_grid(cols, rows, 8, 16),
+        },
+    ) {
+        Ok(ServerMsg::Ok) => {}
         Ok(ServerMsg::Error { message }) => fail(message),
         Ok(other) => fail(format!("unexpected reply: {other:?}")),
         Err(e) => fail(e),

@@ -572,6 +572,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra pick [--title T] [--placeholder P] [--query Q] [--multi] [--allow-custom] [-d DELIM] [--session S] [--timeout SEC] [--json] [ITEM...]  Fuzzy picker in GUI\n  \
            iskra ui <input|pick> ...                Alias for `iskra input` / `iskra pick`\n  \
            iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]  Create a client-less session (pinned size with --size)\n  \
+           iskra resize-session <session> <COLSxROWS>  Resize a session without a window (pinned ones too)\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename active tab\n  \
@@ -2427,6 +2428,7 @@ fn main() {
             }
         }
         Some("new-session") => harness::run_new_session(&socket, &args[1..]),
+        Some("resize-session") => harness::run_resize_session(&socket, &args[1..]),
         Some("send-keys") => {
             let target = args
                 .get(1)

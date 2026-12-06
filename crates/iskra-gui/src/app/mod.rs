@@ -1897,6 +1897,7 @@ impl AppCore {
             | ServerMsg::PaneCreated { .. }
             | ServerMsg::WaitResult { .. }
             | ServerMsg::EditorCandidates { .. }
+            | ServerMsg::WatchEnded { .. }
             | ServerMsg::UiPromptResponse { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
                 if let Some(prev) = self.modal.take()
