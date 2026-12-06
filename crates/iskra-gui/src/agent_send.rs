@@ -100,6 +100,27 @@ pub fn choose_target(
     }
 }
 
+/// Pick the receiving agent for notes taken on `source`'s text: the agent itself when `source`
+/// is an agent pane (the notes answer its own reply), otherwise as [`choose_target`].
+pub fn choose_notes_target(
+    overview: &[SessionOverview],
+    source: PaneId,
+    recency: &HashMap<PaneId, u64>,
+) -> TargetChoice {
+    let own = overview.iter().find_map(|s| {
+        s.tabs.iter().find_map(|t| {
+            t.panes
+                .iter()
+                .find(|p| p.id == source)
+                .and_then(|p| candidate(s, &t.name, p))
+        })
+    });
+    match own {
+        Some(agent) => TargetChoice::One(agent),
+        None => choose_target(overview, source, recency),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +222,27 @@ mod tests {
             choose_target(&ov, PaneId(1), &HashMap::new()),
             TargetChoice::None
         );
+    }
+
+    #[test]
+    fn notes_go_back_to_the_agent_they_quote() {
+        let ov = vec![session(
+            "main",
+            false,
+            vec![tab(
+                1,
+                vec![
+                    pane(1, Some("claude-code")),
+                    pane(2, None),
+                    pane(3, Some("codex")),
+                ],
+            )],
+        )];
+        let mut rec = HashMap::new();
+        rec.insert(PaneId(3), 7);
+        assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(1), &rec)), Some(1));
+        // Notes on a plain pane's text go to an agent the way command output does.
+        assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(2), &rec)), Some(3));
     }
 
     #[test]

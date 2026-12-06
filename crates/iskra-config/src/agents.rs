@@ -294,11 +294,13 @@ pub fn sanitize_paste_text(text: &str) -> String {
     out
 }
 
-/// What is being sent: a command's output or an agent's reply (with the agent's `app`).
+/// What is being sent: a command's output, an agent's reply (with the agent's `app`), or the
+/// user's notes on a pane's text. `own_reply` notes go back to the agent whose reply they quote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextKind<'a> {
     Output,
     Reply { app: Option<&'a str> },
+    Notes { own_reply: bool },
 }
 
 /// `Output of pane %12 (~/workspace/iskra)` or `Reply from pane %12 (claude-code, ~/wt/x)`, with
@@ -323,6 +325,11 @@ pub fn context_header(
     });
     match kind {
         ContextKind::Output => output_header(source_pane, short.as_deref()),
+        ContextKind::Notes { own_reply: true } => "Notes on your reply".to_string(),
+        ContextKind::Notes { own_reply: false } => match short {
+            Some(short) => format!("Notes on pane %{source_pane} ({short})"),
+            None => format!("Notes on pane %{source_pane}"),
+        },
         ContextKind::Reply { app } => {
             let clean_app = app.map(sanitize_header_field);
             let detail: Vec<&str> = clean_app
@@ -776,6 +783,16 @@ mod tests {
         assert_eq!(
             context_header(4, ContextKind::Reply { app: None }, None, None),
             "Reply from pane %4"
+        );
+        let own = ContextKind::Notes { own_reply: true };
+        assert_eq!(
+            context_header(5, own, Some("/home/u/x"), Some("/home/u")),
+            "Notes on your reply"
+        );
+        let other = ContextKind::Notes { own_reply: false };
+        assert_eq!(
+            context_header(5, other, Some("/home/u/x"), Some("/home/u")),
+            "Notes on pane %5 (~/x)"
         );
     }
 

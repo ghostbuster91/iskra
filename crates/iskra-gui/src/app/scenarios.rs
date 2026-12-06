@@ -1,12 +1,13 @@
 //! End-to-end scenarios: a user flow through PTY → server → IPC → GUI logic, asserted on what the
 //! GUI decoded and on the platform effects it asked for.
 
-use iskra_proto::TabId;
+use iskra_proto::{TabId, WireAgentState};
 
 use super::headless::Harness;
 use crate::flash::{FlashMode, HintAction};
 use crate::input::InputMods;
 use crate::notify::Urgency;
+use crate::palette::ModalOrigin;
 use crate::platform::{PlatformEffect, WindowOp};
 
 /// The clipboard texts the GUI has set so far.
@@ -368,6 +369,91 @@ fn the_palette_sends_the_last_command_output_to_the_agent_next_to_it() {
     });
     assert!(h.core().modal.is_none(), "one candidate needs no picker");
     assert_eq!(h.core().focused_pane, Some(source), "focus stays put");
+    let toast = h.core().toast.as_ref().map(|t| t.title.as_str());
+    assert_eq!(toast, Some("Sent to agent"));
+}
+
+#[test]
+fn notes_on_an_agent_reply_go_back_to_it_in_one_paste() {
+    let mut h = Harness::start("notes_on_an_agent_reply_go_back_to_it_in_one_paste");
+    let agent = h.core().focused_pane.expect("attached");
+    let agent_state = |core: &super::AppCore| {
+        let layout = core.layout.as_ref()?;
+        let placed = layout.panes.iter().find(|p| p.pane == agent)?;
+        placed.agent.as_ref().map(|a| a.state)
+    };
+    // A stand-in agent that replies with two claims and asks a question. Once answered (any
+    // line), it reports `done` and echoes what it is sent.
+    h.type_text(concat!(
+        "printf '\\033]7501;state=blocked:kind=question:app=claude-code\\033\\\\\\033[?2004h'; ",
+        "printf 'claim-alpha\\nclaim-beta\\n'; read x; ",
+        "printf '\\033]7501;state=done:app=claude-code\\033\\\\'; cat\n",
+    ));
+    h.wait_line("claim-beta");
+    h.wait_until("the agent waiting on its question", |core, _| {
+        (agent_state(core) == Some(WireAgentState::Waiting)).then_some(())
+    });
+
+    // Copy mode: a note on the selected line, then a verdict shorthand on the line above.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.type_text("kVc");
+    h.wait_until("the note prompt", |core, _| {
+        let modal = core.modal.as_ref()?;
+        (modal.origin == ModalOrigin::ReplyNote).then_some(())
+    });
+    h.type_text("rename it\n");
+    h.type_text("kc");
+    h.wait_until("the second note prompt", |core, _| {
+        let modal = core.modal.as_ref()?;
+        (modal.origin == ModalOrigin::ReplyNote).then_some(())
+    });
+    h.type_text("y\n");
+    let noted = |core: &super::AppCore| {
+        core.reply_notes
+            .get(&agent)
+            .map(|list| {
+                list.iter()
+                    .map(|n| (n.quote.clone(), n.note.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let expected = vec![
+        ("claim-beta".to_string(), "rename it".to_string()),
+        ("claim-alpha".to_string(), "yes".to_string()),
+    ];
+    assert_eq!(noted(h.core()), expected);
+    assert!(
+        h.core().copy_mode.is_some(),
+        "copy mode stays open for more notes"
+    );
+
+    // The agent is waiting for an answer: the server refuses the paste and the notes stay.
+    h.type_text("C");
+    h.wait_until("the paste refused", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Not sent to agent").then_some(())
+    });
+    assert_eq!(noted(h.core()), expected, "refused notes are kept");
+
+    // Answer the question; the agent is done and the notes go to it in one paste.
+    h.type_text("\n");
+    h.wait_until("the agent done", |core, _| {
+        (agent_state(core) == Some(WireAgentState::Done)).then_some(())
+    });
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.type_text("C");
+    h.wait_pane(agent, "the notes pasted into the agent", |screen| {
+        screen.contains("Notes on your reply:")
+            && screen.lines().any(|l| l.trim_end() == "1. > claim-beta")
+            && screen.lines().any(|l| l.trim_end() == "   rename it")
+            && screen.lines().any(|l| l.trim_end() == "2. > claim-alpha")
+            && screen.lines().any(|l| l.trim_end() == "   yes")
+    });
+    assert!(h.core().reply_notes.is_empty(), "sent notes leave the pane");
+    assert!(h.core().copy_mode.is_none(), "sending leaves copy mode");
     let toast = h.core().toast.as_ref().map(|t| t.title.as_str());
     assert_eq!(toast, Some("Sent to agent"));
 }

@@ -49,6 +49,10 @@ pub enum LocalAction {
     NextAttention,
     /// Send the focused pane's last OSC 133 command output to an agent pane.
     SendLastOutputToAgent,
+    /// Send, review or clear the notes taken in copy mode (`c`) on a pane's text.
+    SendReplyNotes,
+    ReviewReplyNotes,
+    ClearReplyNotes,
     /// Run an agent interop action (fork / fork into worktree / review / hand off) on the
     /// focused pane through the `iskra` CLI (Slice 8F).
     AgentCli(AgentCliKind),
@@ -103,6 +107,9 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
         ConfigAction::NextAttention => Some(LocalAction::NextAttention),
         ConfigAction::SendLastOutputToAgent => Some(LocalAction::SendLastOutputToAgent),
+        ConfigAction::SendReplyNotes => Some(LocalAction::SendReplyNotes),
+        ConfigAction::ReviewReplyNotes => Some(LocalAction::ReviewReplyNotes),
+        ConfigAction::ClearReplyNotes => Some(LocalAction::ClearReplyNotes),
         ConfigAction::ForkAgent => Some(LocalAction::AgentCli(AgentCliKind::Fork)),
         ConfigAction::ForkAgentWorktree => Some(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
         ConfigAction::ReviewAgentCross => Some(LocalAction::AgentCli(AgentCliKind::Review)),

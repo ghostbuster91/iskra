@@ -86,6 +86,18 @@ pub enum CopyCommand {
     },
     /// Send hinted text to an agent pane (hint action `SEND`).
     HintSend(String),
+    /// Take a note on this text (`c` on a selection inside the viewport).
+    NoteLocal(String),
+    /// Take a note on a selection that reaches into scrollback: the server extracts the text.
+    NoteRange {
+        start_row: u64,
+        start_col: u16,
+        end_row: u64,
+        end_col: u16,
+        mode: WireSelectionMode,
+    },
+    /// Send the pane's notes to its agent (`C`).
+    SendNotes,
     /// Resolve an OSC 8 hyperlink cell on the server before applying `action` (`Yank`/`Paste`/`Open`/`Send`).
     HintHyperlink {
         row: u16,
@@ -653,6 +665,8 @@ impl CopyMode {
             Some("a") => CopyCommand::SendCommandOutput {
                 at_row: Some(self.cursor.0),
             },
+            Some("c") => self.note_selection(frame, sb),
+            Some("C") => CopyCommand::SendNotes,
             Some("y") => {
                 if self.visual.is_none() {
                     // `y` without an active selection yanks the current line cleanly.
@@ -994,6 +1008,36 @@ impl CopyMode {
             CopyCommand::ScrollToRow(new_off)
         } else {
             CopyCommand::Redraw
+        }
+    }
+
+    /// Quote the selection (or the line under the cursor) for a note, then clear the selection so
+    /// the next note starts fresh. Copy mode stays open.
+    fn note_selection(&mut self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        if self.visual.is_none() {
+            self.visual = Some(VisualSelection::new(
+                (self.cursor.0, 0),
+                SelectionMode::Line,
+            ));
+        }
+        let cmd = self.build_yank_cmd(frame, sb);
+        self.visual = None;
+        match cmd {
+            CopyCommand::YankLocal(text) => CopyCommand::NoteLocal(text),
+            CopyCommand::YankRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => CopyCommand::NoteRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            },
+            other => other,
         }
     }
 

@@ -300,6 +300,42 @@ of each `begin`. In-band turns are accepted only while the pane reports an agent
 
 ---
 
+## 3.9. Notes on Agent Replies
+
+A long reply often asks several things at once. Answer each one where it's written, then send every
+answer back in one paste.
+
+- **Add a note:** in copy mode, select text (`v`, `V`, `Ctrl+V` or the mouse) and press `c`. With no
+  selection, `c` quotes the line under the cursor. A prompt asks for the note; `Enter` saves it, `Esc`
+  drops it. Shorthands for the usual verdicts: `y` → *yes*, `n` → *no*, `?` → *explain this to me*,
+  `~` → *not sure*. Anything else is kept as written. Copy mode stays open for the next note, and its
+  status bar shows the count (`· 2 notes (C sends)`).
+- **Send:** copy mode `C`, or palette `Agent: Send Notes` (bind with `"<keys>" = "send_notes"` in
+  `[keys]`). Notes on an agent pane's own text go back to that agent. Notes on a plain pane go to an
+  agent the way §3.7 picks one. They arrive as one bracketed paste without Enter, so you can add a line
+  before submitting:
+
+  ```text
+  Notes on your reply:
+
+  1. > Rename `foo` to `bar` everywhere?
+     yes
+
+  2. > I could also drop the legacy path.
+     explain this to me
+  ```
+
+  A paste to another agent is headed `Notes on pane %12 (~/wt/x):`. The `waiting` refusal and the
+  context-file threshold from §3.7 apply. Sent notes are cleared; refused ones are kept.
+- **Review / clear:** palette `Agent: Review Notes` (`review_notes`) lists the notes. Mark some with
+  `Tab` and press `Enter` to drop them; `Enter` alone drops the highlighted one, and `Esc` keeps them
+  all. `Agent: Clear Notes` (`clear_notes`) drops every note on the pane.
+
+Notes live in the GUI, per pane, and go away when the pane exits. Palette actions use the focused
+pane's notes, or the only pane that has any.
+
+---
+
 ## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
 
 `iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, which previews the highlighted theme live as you move through the list and restores the previous one on `Esc`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.

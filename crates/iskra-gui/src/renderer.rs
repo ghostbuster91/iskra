@@ -137,6 +137,8 @@ pub struct SceneChrome<'a> {
     pub theme_remap: Option<ThemeRemap>,
     pub selection: Option<Selection>,
     pub copy_mode: Option<&'a CopyMode>,
+    /// Notes taken on the copy-mode pane (shown in its status bar).
+    pub copy_mode_notes: usize,
     pub yank_highlight: Option<YankHighlight>,
     pub sidebar: &'a SidebarState,
     pub modal: Option<&'a UiModal>,
@@ -2343,12 +2345,17 @@ impl GpuRenderer {
                     } else {
                         String::new()
                     };
+                    let notes_tag = match chrome.copy_mode_notes {
+                        0 => String::new(),
+                        1 => "  · 1 note (C sends)".to_string(),
+                        n => format!("  · {n} notes (C sends)"),
+                    };
                     (
                         mode_tag.to_string(),
                         colors.copy_cursor_bg,
                         colors.copy_cursor_fg,
                         format!(
-                            "L {}/{} C {}{search_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · q:exit]",
+                            "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · c:note · q:exit]",
                             cm.cursor.0 + 1,
                             total,
                             cm.cursor.1 + 1

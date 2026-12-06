@@ -365,6 +365,12 @@ pub enum ConfigAction {
     NextAttention,
     /// Send the focused pane's last OSC 133 command output to an agent (Slice 7A.1).
     SendLastOutputToAgent,
+    /// Send the notes taken on a pane's text (copy mode `c`) to its agent as one paste.
+    SendReplyNotes,
+    /// Review the pending notes and drop some.
+    ReviewReplyNotes,
+    /// Drop every pending note on the pane.
+    ClearReplyNotes,
     /// Fork the focused pane's agent conversation into a split (Slice 8F).
     ForkAgent,
     /// Fork it into a new git worktree tab, asking for the branch name.
@@ -790,6 +796,9 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
         "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
         "send_last_output" | "send_last_output_to_agent" => Ok(ConfigAction::SendLastOutputToAgent),
+        "send_notes" | "send_reply_notes" => Ok(ConfigAction::SendReplyNotes),
+        "review_notes" | "review_reply_notes" => Ok(ConfigAction::ReviewReplyNotes),
+        "clear_notes" | "clear_reply_notes" => Ok(ConfigAction::ClearReplyNotes),
         "fork_agent" => Ok(ConfigAction::ForkAgent),
         "fork_agent_worktree" => Ok(ConfigAction::ForkAgentWorktree),
         "review_agent_cross" | "cross_review" => Ok(ConfigAction::ReviewAgentCross),

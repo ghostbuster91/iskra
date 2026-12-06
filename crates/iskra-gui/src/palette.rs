@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{LayoutSpec, ThemePalette};
-use iskra_proto::{Direction, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind};
+use iskra_proto::{
+    Direction, PaneId, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind,
+};
 use iskra_vt::Key;
 
 use crate::agent_cli::AgentCliKind;
@@ -66,6 +68,10 @@ pub enum ModalOrigin {
     PopupCommand,
     /// Pick the agent pane that receives a pending "send to agent" payload.
     SendToAgent,
+    /// Write the note for the quote held in `AppCore::pending_note`.
+    ReplyNote,
+    /// Mark notes on this pane to drop.
+    ReviewNotes(PaneId),
     Remote(UiPromptId),
 }
 
@@ -567,6 +573,44 @@ impl UiModal {
         }
     }
 
+    /// Prompt for a note on `quote` (copy mode `c`). Shorthands expand to verdicts.
+    pub fn reply_note_input(quote: &str) -> Self {
+        Self {
+            origin: ModalOrigin::ReplyNote,
+            kind: ModalKind::Input(InputModalState {
+                title: format!("Note on “{}”", crate::notes::preview(quote, 48)),
+                placeholder: Some(crate::notes::VERDICT_HINT.to_string()),
+                field: TextField::default(),
+                confirm_label: Some("Add note".to_string()),
+                password: false,
+            }),
+        }
+    }
+
+    /// Multi-select over `pane`'s notes; the submitted ones are dropped. Values are indices.
+    pub fn review_notes_picker(pane: PaneId, notes: &[crate::notes::ReplyNote]) -> Self {
+        let options = notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| WirePickOption {
+                value: i.to_string(),
+                label: format!("{}. {}", i + 1, crate::notes::preview(&n.quote, 60)),
+                detail: Some(crate::notes::preview(&n.note, 60)),
+            })
+            .collect();
+        Self {
+            origin: ModalOrigin::ReviewNotes(pane),
+            kind: ModalKind::Pick(PickModalState::new(
+                "Drop Notes (Tab marks, Enter drops, Esc keeps all)".to_string(),
+                Some("Filter notes…".to_string()),
+                String::new(),
+                options,
+                false,
+                true,
+            )),
+        }
+    }
+
     pub fn new_session_input() -> Self {
         Self {
             origin: ModalOrigin::NewSession,
@@ -1021,6 +1065,21 @@ fn build_command_palette_entries(
         "Agent: Send Last Command Output / Agent Reply".to_string(),
         Some("copy mode a".to_string()),
         PaletteAction::Local(LocalAction::SendLastOutputToAgent),
+    );
+    push(
+        "Agent: Send Notes".to_string(),
+        Some("copy mode C".to_string()),
+        PaletteAction::Local(LocalAction::SendReplyNotes),
+    );
+    push(
+        "Agent: Review Notes".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::ReviewReplyNotes),
+    );
+    push(
+        "Agent: Clear Notes".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::ClearReplyNotes),
     );
     push(
         "Agent: Fork Session".to_string(),

@@ -13,6 +13,7 @@ pub mod flash;
 pub mod images;
 pub mod input;
 pub mod keys;
+pub mod notes;
 pub mod notify;
 pub mod palette;
 pub mod pane_geom;
