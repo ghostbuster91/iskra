@@ -1,0 +1,92 @@
+# NixOS module: `imports = [ inputs.iskra.nixosModules.default ]; programs.iskra.enable = true;`
+#
+# Installs iskra (GUI, server, CLI and the desktop entry), turns on the graphics stack wgpu needs,
+# and sources the zsh integration. With `claudeCode.enable` it also installs a `claude` wrapper
+# that loads the iskra plugin straight from the store. Nothing is written outside the store; the
+# Neovim shims are referenced from Nix as `${config.programs.iskra.package}/share/iskra/nvim`.
+# Per-user settings stay in ~/.config/iskra/config.toml.
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.programs.iskra;
+  share = "${cfg.package}/share";
+
+  # `claude --plugin-dir <store path>` on every run: the plugin always matches the installed
+  # iskra, and nothing is registered in ~/.claude that a later rebuild would leave stale.
+  claudeWrapper = pkgs.symlinkJoin {
+    name = "claude-code-iskra";
+    paths = [ cfg.claudeCode.package ];
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    postBuild = ''
+      wrapProgram "$out/bin/claude" \
+        --add-flags "--plugin-dir ${share}/iskra/claude-plugin"
+    '';
+    meta.mainProgram = "claude";
+  };
+in
+{
+  options.programs.iskra = {
+    enable = lib.mkEnableOption "iskra, a Wayland GPU terminal with a built-in multiplexer";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
+      defaultText = lib.literalExpression "inputs.iskra.packages.\${pkgs.stdenv.hostPlatform.system}.iskra";
+      description = "The iskra package (iskra-gui, iskra-server and the iskra CLI).";
+    };
+
+    enableZshIntegration = lib.mkOption {
+      type = lib.types.bool;
+      default = config.programs.zsh.enable;
+      defaultText = lib.literalExpression "config.programs.zsh.enable";
+      description = ''
+        Source the zsh integration (OSC 133 prompt marks and OSC 7 cwd) in interactive shells.
+        It powers prompt jumps, `iskra capture --last-output`, command-finished events and tab
+        names. Other terminals that speak OSC 133 / OSC 7 benefit too.
+      '';
+    };
+
+    defaultTerminal = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Set `$TERMINAL` to iskra-gui for programs that launch a terminal.";
+    };
+
+    claudeCode = {
+      enable = lib.mkEnableOption ''
+        a system-wide `claude` that loads the iskra Claude Code plugin (agent status in the
+        sidebar, session tracking, `/iskra:merge`) from the store via `--plugin-dir`. It takes
+        precedence over another `claude` in the system profile, but a `claude` in your user
+        profile (e.g. Home Manager) comes first on PATH and shadows it
+      '';
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.claude-code;
+        defaultText = lib.literalExpression "pkgs.claude-code";
+        description = "The Claude Code package to wrap (unfree in nixpkgs).";
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    environment.systemPackages = [
+      cfg.package
+    ]
+    ++ lib.optional cfg.claudeCode.enable (lib.hiPrio claudeWrapper);
+
+    # wgpu renders through Vulkan or GL.
+    hardware.graphics.enable = lib.mkDefault true;
+
+    programs.zsh.interactiveShellInit = lib.mkIf cfg.enableZshIntegration ''
+      source ${share}/zsh/plugins/iskra/iskra.plugin.zsh
+    '';
+
+    environment.sessionVariables.TERMINAL = lib.mkIf cfg.defaultTerminal (lib.getExe cfg.package);
+  };
+}

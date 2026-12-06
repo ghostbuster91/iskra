@@ -52,7 +52,42 @@ nix run .                        # the GUI
 nix run .#cli -- config init     # the `iskra` CLI
 ```
 
-Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, and the integrations under `$out/share/`. (`packages.<system>.cli` exposes just the `iskra` CLI from the same build, and `packages.<system>.claude-plugin` the Claude Code plugin directory.)
+Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, a desktop entry, and the integrations under `$out/share/`. (`packages.<system>.cli` exposes just the `iskra` CLI from the same build, and `packages.<system>.claude-plugin` the Claude Code plugin directory.)
+
+### NixOS
+
+The flake's NixOS module installs iskra and wires up the integrations:
+
+```nix
+# flake.nix
+inputs.iskra = {
+  url = "git+ssh://forgejo@git.typesafebrew.dev:2222/kasper/iskra.git";
+  inputs.nixpkgs.follows = "nixpkgs"; # only on nixos-unstable: iskra needs `libghostty-vt`
+};
+
+# configuration.nix (with `inputs` in specialArgs)
+imports = [ inputs.iskra.nixosModules.default ];
+programs.iskra = {
+  enable = true;
+  # enableZshIntegration = true;  # default: programs.zsh.enable
+  # defaultTerminal = true;       # sets $TERMINAL to iskra-gui
+  # claudeCode.enable = true;     # `claude` loads the iskra plugin from the store
+};
+```
+
+It installs the package (with its desktop entry), enables `hardware.graphics`, and sources the zsh integration. It writes nothing outside the store: point Nix-managed configs at the package instead, e.g. with Home Manager:
+
+```nix
+programs.neovim.extraLuaConfig = let nvim = "${osConfig.programs.iskra.package}/share/iskra/nvim"; in ''
+  dofile("${nvim}/smart-splits-iskra.lua").setup()
+  dofile("${nvim}/iskra-follow.lua").setup({ keymap = "<leader>if" })
+  dofile("${nvim}/claudecode-iskra.lua").setup({ agent = "claude" })
+'';
+```
+
+`claudeCode.enable` installs a `claude` that runs `claude --plugin-dir <store path> "$@"`, so the plugin always matches the installed iskra and nothing is registered in `~/.claude`. It wraps `claudeCode.package` (default `pkgs.claude-code`, which is unfree, so it needs `nixpkgs.config.allowUnfree`) and wins over another `claude` in `environment.systemPackages`. A `claude` in your user profile (Home Manager, `nix profile`, npm) comes earlier on `PATH`, so wrap that one instead, with `${config.programs.iskra.package}/share/iskra/claude-plugin`.
+
+Your settings stay in `~/.config/iskra/config.toml`. Fonts come from fontconfig, so add the font you set as `[font] family` to `fonts.packages`.
 
 ### Build from source
 
@@ -92,7 +127,7 @@ Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --las
     file = "iskra.plugin.zsh";
   }];
   ```
-- **NixOS:** `programs.zsh.interactiveShellInit = "source ${inputs.iskra}/contrib/shell/iskra.plugin.zsh";`
+- **NixOS:** the module above sources it when `programs.zsh.enable` is on, or by hand: `programs.zsh.interactiveShellInit = "source ${inputs.iskra}/contrib/shell/iskra.plugin.zsh";`
 - **Non-Nix (`.zshrc`):** `source /path/to/iskra/contrib/shell/iskra.plugin.zsh`
 
 ### Claude Code plugin & hooks
@@ -115,7 +150,7 @@ Drop-in Lua shims in [`contrib/nvim/`](contrib/nvim): `iskra-follow.lua` (`:Iskr
     dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
   '';
   ```
-- **NixOS (`programs.neovim.configure.customRC`):** wrap the same `dofile(...)` calls in `lua << EOF ... EOF` (or use `${iskra}/share/iskra/nvim/...`).
+- **NixOS (`programs.neovim.configure.customRC`):** wrap the same `dofile(...)` calls in `lua << EOF ... EOF`, with `${config.programs.iskra.package}/share/iskra/nvim/...` as the path.
 - **Non-Nix (`init.lua`):** `dofile("/path/to/iskra/contrib/nvim/iskra-follow.lua").setup({ enabled = false })` (and same for `smart-splits-iskra.lua` / `claudecode-iskra.lua`).
 
 ### Scripting
