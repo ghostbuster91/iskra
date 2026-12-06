@@ -24,7 +24,8 @@ let
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postBuild = ''
       wrapProgram "$out/bin/claude" \
-        --add-flags "--plugin-dir ${share}/iskra/claude-plugin"
+        --add-flag "--plugin-dir" \
+        --add-flag "${share}/iskra/claude-plugin"
     '';
     meta.mainProgram = "claude";
   };
@@ -87,6 +88,8 @@ in
       source ${share}/zsh/plugins/iskra/iskra.plugin.zsh
     '';
 
-    environment.sessionVariables.TERMINAL = lib.mkIf cfg.defaultTerminal (lib.getExe cfg.package);
+    environment.sessionVariables.TERMINAL = lib.mkIf cfg.defaultTerminal (
+      cfg.package.meta.mainProgram or "iskra-gui"
+    );
   };
 }

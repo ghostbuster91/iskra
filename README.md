@@ -85,7 +85,7 @@ programs.neovim.extraLuaConfig = let nvim = "${osConfig.programs.iskra.package}/
 '';
 ```
 
-`claudeCode.enable` installs a `claude` that runs `claude --plugin-dir <store path> "$@"`, so the plugin always matches the installed iskra and nothing is registered in `~/.claude`. It wraps `claudeCode.package` (default `pkgs.claude-code`, which is unfree, so it needs `nixpkgs.config.allowUnfree`) and wins over another `claude` in `environment.systemPackages`. A `claude` in your user profile (Home Manager, `nix profile`, npm) comes earlier on `PATH`, so wrap that one instead, with `${config.programs.iskra.package}/share/iskra/claude-plugin`.
+`claudeCode.enable` installs a `claude` that runs `claude --plugin-dir <store path> "$@"`, so the plugin always matches the installed iskra and nothing is registered in `~/.claude`. It wraps `claudeCode.package` (default `pkgs.claude-code`, which is unfree, so it needs `nixpkgs.config.allowUnfree`) and wins over another `claude` in `environment.systemPackages`. A `claude` in your user profile (Home Manager, `nix profile`, npm) comes earlier on `PATH`, so wrap that one instead, with `${osConfig.programs.iskra.package}/share/iskra/claude-plugin` (or `inputs.iskra.packages.<system>.claude-plugin` in standalone Home Manager).
 
 Your settings stay in `~/.config/iskra/config.toml`. Fonts come from fontconfig, so add the font you set as `[font] family` to `fonts.packages`.
 

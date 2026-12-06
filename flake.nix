@@ -147,7 +147,12 @@
       );
 
       # `imports = [ inputs.iskra.nixosModules.default ]; programs.iskra.enable = true;`
-      nixosModules.default = import ./nix/nixos-module.nix self;
+      nixosModules.iskra = {
+        key = ./nix/nixos-module.nix;
+        _file = ./nix/nixos-module.nix;
+        imports = [ (import ./nix/nixos-module.nix self) ];
+      };
+      nixosModules.default = self.nixosModules.iskra;
 
       apps = forAllSystems (
         pkgs:
@@ -317,11 +322,13 @@
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
 
           # A minimal system with the module on, evaluated (not built) for the check below.
+          # Importing both `default` and `iskra` also verifies module deduplication (`key`).
           moduleSystem = nixpkgs.lib.nixosSystem {
             modules = [
               self.nixosModules.default
+              self.nixosModules.iskra
               {
-                nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+                nixpkgs.pkgs = pkgs;
                 boot.loader.grub.enable = false;
                 fileSystems."/" = {
                   device = "none";
@@ -358,10 +365,12 @@
           nixos-module =
             assert moduleConfig.hardware.graphics.enable;
             assert builtins.elem pkg moduleConfig.environment.systemPackages;
-            assert moduleConfig.environment.sessionVariables.TERMINAL == "${pkg}/bin/iskra-gui";
+            assert moduleConfig.environment.sessionVariables.TERMINAL == "iskra-gui";
+            assert (claudeWrapper.meta.priority or 0) < 0;
             pkgs.runCommand "iskra-nixos-module" { } ''
               set -eu
               test -f ${moduleConfig.programs.iskra.package}/share/iskra/nvim/smart-splits-iskra.lua
+              test -f ${moduleConfig.programs.iskra.package}/share/iskra/claude-plugin/.claude-plugin/plugin.json
               test -f ${moduleConfig.programs.iskra.package}/share/iskra/claude-plugin/.claude-plugin/marketplace.json
               grep -qF 'source ${pkg}/share/zsh/plugins/iskra/iskra.plugin.zsh' \
                 ${pkgs.writeText "zsh-init" moduleConfig.programs.zsh.interactiveShellInit}
