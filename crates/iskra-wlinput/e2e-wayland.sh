@@ -2,7 +2,8 @@
 # Smoke of the real iskra-gui binary under headless sway (Slice 9G).
 #
 # Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
-# Wayland clipboard both ways, xdg-open, pointer input, live config reload and detach on close.
+# Wayland clipboard both ways, xdg-open, pointer input, live config reload, detach on close, and
+# attaching through `iskra remote` over a real loopback sshd (ADR-0014).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -21,7 +22,7 @@ WLINPUT="${ISKRA_WLINPUT:-$BIN/iskra-wlinput}"
 for b in "$BIN/iskra-gui" "$BIN/iskra-server" "$BIN/iskra" "$WLINPUT"; do
   [ -x "$b" ] || { echo "missing $b (cargo build --workspace?)" >&2; exit 2; }
 done
-for t in sway swaymsg grim wl-copy wl-paste; do
+for t in sway swaymsg grim wl-copy wl-paste ssh sshd ssh-keygen; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
 rm -rf "$OUT"
@@ -31,9 +32,11 @@ OUT="$(cd "$OUT" && pwd)"
 # Unix socket paths are capped at 108 bytes, so the runtime dir stays short.
 RUN="$(mktemp -d /tmp/iskra-e2e-XXXXXX)"
 SWAYSOCK=
-SWAY_PID= SERVER_PID= GUI_PID=
+SWAY_PID= SERVER_PID= GUI_PID= REMOTE_PID=
 cleanup() {
   [ -n "$GUI_PID" ] && kill "$GUI_PID" 2>/dev/null || true
+  [ -n "$REMOTE_PID" ] && kill "$REMOTE_PID" 2>/dev/null || true
+  [ -f "$RUN/sshd.pid" ] && kill "$(cat "$RUN/sshd.pid")" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
   # nixpkgs' sway is a wrapper that forks the compositor, so ask the compositor itself to exit.
   [ -n "${SWAYSOCK:-}" ] && swaymsg exit >/dev/null 2>&1 || true
@@ -212,6 +215,55 @@ wait "$GUI_PID" || gui_status=$?
 GUI_PID=
 check "closing the window exits 0" test "$gui_status" -eq 0
 check "the session survives the window" bash -c "'$BIN/iskra' ls | grep -q e2e"
+
+log "remote"
+# A loopback sshd with throwaway keys stands in for the remote host; its iskra is this server.
+ssh-keygen -q -t ed25519 -N '' -f "$RUN/host_key"
+ssh-keygen -q -t ed25519 -N '' -f "$RUN/user_key"
+PORT=$((20000 + RANDOM % 20000))
+cat > "$RUN/sshd_config" <<EOF
+Port $PORT
+ListenAddress 127.0.0.1
+HostKey $RUN/host_key
+PidFile $RUN/sshd.pid
+AuthorizedKeysFile $RUN/user_key.pub
+UsePAM no
+StrictModes no
+PasswordAuthentication no
+AllowStreamLocalForwarding yes
+EOF
+cat > "$RUN/ssh_config" <<EOF
+Host e2ehost
+  HostName 127.0.0.1
+  Port $PORT
+  IdentityFile $RUN/user_key
+  IdentitiesOnly yes
+  UserKnownHostsFile $RUN/known_hosts
+  StrictHostKeyChecking accept-new
+  BatchMode yes
+EOF
+printf '#!/bin/sh\nexec %s -F %s "$@"\n' "$(command -v ssh)" "$RUN/ssh_config" > "$RUN/bin/ssh-e2e"
+printf '#!/bin/sh\nISKRA_SOCKET=%s exec %s "$@"\n' "$ISKRA_SOCKET" "$BIN/iskra" > "$RUN/bin/remote-iskra"
+chmod +x "$RUN/bin/ssh-e2e" "$RUN/bin/remote-iskra"
+"$(command -v sshd)" -f "$RUN/sshd_config" -E "$OUT/sshd.log"
+until_true test -f "$RUN/sshd.pid" || bad "sshd started"
+ctl_open() { ls "$RUN"/iskra/remote/*.ctl >/dev/null 2>&1; }
+ISKRA_SSH="$RUN/bin/ssh-e2e" "$BIN/iskra" remote e2ehost --session e2e --remote-bin "$RUN/bin/remote-iskra" \
+  > "$OUT/remote.log" 2>&1 &
+REMOTE_PID=$!
+check "iskra remote opens a window" until_true window_focused
+check "the title names the host" until_true bash -c "swaymsg -t get_tree | grep -qF 'iskra [e2ehost:e2e]'"
+check "an ssh control master is up" ctl_open
+fresh
+K 'type:echo through-the-tunnel-$((6*7))' key:enter
+check "typing reaches the remote shell through the tunnel" until_true on_screen through-the-tunnel-42
+shot 09-remote
+swaymsg kill > /dev/null
+remote_status=0
+wait "$REMOTE_PID" || remote_status=$?
+REMOTE_PID=
+check "closing the remote window exits 0" test "$remote_status" -eq 0
+check "iskra remote closes the master it opened" bash -c "! ls '$RUN'/iskra/remote/*.ctl >/dev/null 2>&1"
 
 log "$PASS passed, $FAIL failed; artifacts in $OUT"
 [ "$FAIL" -eq 0 ]

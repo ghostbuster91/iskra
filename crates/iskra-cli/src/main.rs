@@ -7,6 +7,7 @@ mod handoff;
 mod harness;
 mod json;
 mod json_parse;
+mod remote;
 mod skill;
 mod turn;
 mod wt;
@@ -32,7 +33,7 @@ use iskra_proto::{
     default_socket_path,
 };
 
-fn find_sibling_binary(name: &str) -> PathBuf {
+pub(crate) fn find_sibling_binary(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -61,7 +62,7 @@ fn parse_wait_states(spec: &str, flag: &str) -> (Vec<WireAgentState>, bool) {
     (states, stalled)
 }
 
-fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
+pub(crate) fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
     write_frame_blocking(
@@ -549,6 +550,9 @@ fn usage() {
 /// Top-level usage. `skill::tests` checks every `iskra` command in the agent skill against it.
 pub(crate) const USAGE: &str = "Usage:\n  \
            iskra attach [session]                   Open GUI attached to session (default: main)\n  \
+           iskra remote <host> [--session S] [--remote-bin PATH] [-- cmd...]  Attach the GUI (or run cmd) to iskra-server on <host> over ssh\n  \
+           iskra remote <host> --detach | --close  Keep the ssh connection open for other shells (prints exports) / close it\n  \
+           iskra ensure-server                      Start iskra-server if needed; print its socket (used by `iskra remote`)\n  \
            iskra ls [--json]                        List active sessions\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
@@ -767,7 +771,7 @@ fn format_event_human(ev: &WireEvent) -> String {
     }
 }
 
-fn fail(msg: impl std::fmt::Display) -> ! {
+pub(crate) fn fail(msg: impl std::fmt::Display) -> ! {
     fail_code(1, msg)
 }
 
@@ -2748,6 +2752,8 @@ fn main() {
                 .unwrap_or_else(|e| fail(format!("failed to launch {}: {e}", gui.display())));
             std::process::exit(status.code().unwrap_or(0));
         }
+        Some("remote") => remote::main(&args[1..]),
+        Some("ensure-server") => remote::ensure_server_main(),
         Some("server") => {
             let srv = find_sibling_binary("iskra-server");
             let status = Command::new(&srv)

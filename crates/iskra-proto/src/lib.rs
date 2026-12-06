@@ -5,6 +5,7 @@
 
 pub mod debug;
 pub mod framing;
+pub mod remote;
 pub mod rows_blob;
 
 use std::path::PathBuf;

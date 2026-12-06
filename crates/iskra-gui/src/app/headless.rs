@@ -87,6 +87,7 @@ impl Harness {
             explicit_config: false,
             client,
             session_name: "main".to_string(),
+            remote_host: None,
             initial_toast: None,
             agent_send_tx,
             theme_events_tx,

@@ -1,0 +1,540 @@
+//! `iskra remote <host>` and `iskra ensure-server` ([ADR-0014](../../../docs/adr/0014-remote-attach-over-ssh.md)).
+//!
+//! `remote` opens (or reuses) one OpenSSH control master to the host, runs `iskra ensure-server`
+//! there to start the remote daemon and learn its socket, and adds a Unix-socket forward from a
+//! local socket to it on the master. The GUI (or a command) then talks to the local socket; each
+//! connection becomes its own channel on the master. No wire change: the remote server sees an
+//! ordinary local client.
+
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use iskra_proto::remote::{
+    self, ENV_REMOTE, ENV_REMOTE_BIN, ENV_REMOTE_CONTROL, ENV_SSH, EnsuredServer, RemoteTarget,
+};
+use iskra_proto::{PROTOCOL_VERSION, default_socket_path};
+
+use crate::{connect_handshake, fail, find_sibling_binary};
+
+/// An open forward from `local` to the remote server, on the master at `target.control`.
+pub(crate) struct Tunnel {
+    pub(crate) target: RemoteTarget,
+    pub(crate) local: PathBuf,
+    /// This process started the master, so it closes it (and the forward) when dropped.
+    owned: bool,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if self.owned {
+            close_master(&self.target, &self.local);
+        }
+    }
+}
+
+fn ssh(target: &RemoteTarget) -> Command {
+    Command::new(&target.ssh)
+}
+
+fn master_alive(target: &RemoteTarget) -> bool {
+    ssh(target)
+        .args(target.control_args(&["-O", "check"]))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn close_master(target: &RemoteTarget, local: &Path) {
+    let _ = ssh(target)
+        .args(target.control_args(&["-O", "exit"]))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::fs::remove_file(local);
+}
+
+fn wait_until(timeout: Duration, mut ok: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+impl Tunnel {
+    /// Open the master if none is running, make sure the remote server runs, and forward `local`
+    /// to its socket. ssh prompts (passwords, host keys) use this process's terminal.
+    pub(crate) fn open(target: RemoteTarget, local: PathBuf) -> Result<Self, String> {
+        let host = target.host.clone();
+        let owned = if master_alive(&target) {
+            false
+        } else {
+            // `-f` returns once authenticated, leaving the master in the background.
+            let status = ssh(&target)
+                .args(["-f", "-N", "-M", "-S"])
+                .arg(&target.control)
+                .args(["-o", "ControlPersist=no"])
+                .args(["-o", "StreamLocalBindUnlink=yes"])
+                .args(["-o", "ExitOnForwardFailure=yes"])
+                .arg(&host)
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot run {}: {e}", target.ssh))?;
+            if !status.success() {
+                return Err(format!("ssh to {host} failed ({status})"));
+            }
+            if !wait_until(Duration::from_secs(5), || master_alive(&target)) {
+                return Err(format!(
+                    "ssh to {host} connected but its control socket {} never answered",
+                    target.control.display()
+                ));
+            }
+            true
+        };
+        // From here on, dropping `tunnel` closes a master we started.
+        let tunnel = Self {
+            target,
+            local,
+            owned,
+        };
+        let ensured = tunnel.ensure_remote_server()?;
+        tunnel.forward(&ensured.socket)?;
+        Ok(tunnel)
+    }
+
+    fn ensure_remote_server(&self) -> Result<EnsuredServer, String> {
+        let t = &self.target;
+        let out = ssh(t)
+            .args(t.iskra_args(&["ensure-server"]))
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", t.ssh))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let ensured = EnsuredServer::parse(&stdout).ok_or_else(|| {
+            format!(
+                "`{} ensure-server` on {} failed ({}): install the same iskra version there, \
+                 or point --remote-bin at it",
+                t.remote_bin, t.host, out.status
+            )
+        })?;
+        if ensured.protocol != PROTOCOL_VERSION {
+            return Err(format!(
+                "{} runs iskra protocol v{}, this machine v{PROTOCOL_VERSION}: install the same \
+                 iskra version on both",
+                t.host, ensured.protocol
+            ));
+        }
+        Ok(ensured)
+    }
+
+    fn forward(&self, remote_socket: &Path) -> Result<(), String> {
+        if connect_handshake(&self.local).is_ok() {
+            return Ok(());
+        }
+        // A stale socket left by a master that died.
+        let _ = std::fs::remove_file(&self.local);
+        let spec = format!("{}:{}", self.local.display(), remote_socket.display());
+        let status = ssh(&self.target)
+            .args(self.target.control_args(&["-O", "forward", "-L", &spec]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|e| format!("cannot run {}: {e}", self.target.ssh))?;
+        if !status.success() {
+            return Err(format!("ssh refused to forward {spec} ({status})"));
+        }
+        let mut last = String::new();
+        if wait_until(Duration::from_secs(5), || {
+            match connect_handshake(&self.local) {
+                Ok(_) => true,
+                Err(e) => {
+                    last = e;
+                    false
+                }
+            }
+        }) {
+            Ok(())
+        } else {
+            Err(format!(
+                "forwarded {} but the remote server didn't answer: {last}",
+                self.local.display()
+            ))
+        }
+    }
+
+    /// Environment for processes that use this tunnel. `ISKRA_PANE`/`ISKRA_TAB`/`ISKRA_SESSION`
+    /// name local panes, so they're dropped.
+    fn apply_env(&self, cmd: &mut Command) {
+        cmd.env("ISKRA_SOCKET", &self.local)
+            .env(ENV_REMOTE, &self.target.host)
+            .env(ENV_REMOTE_CONTROL, &self.target.control)
+            .env(ENV_SSH, &self.target.ssh)
+            .env(ENV_REMOTE_BIN, &self.target.remote_bin)
+            .env_remove("ISKRA_PANE")
+            .env_remove("ISKRA_TAB")
+            .env_remove("ISKRA_SESSION");
+    }
+}
+
+/// `iskra ensure-server`: start the daemon if it isn't running and print `socket=… protocol=…`.
+/// `iskra remote` runs this on the remote host over ssh.
+pub(crate) fn ensure_server_main() -> ! {
+    let socket = default_socket_path();
+    match ensure_server(&socket, &find_sibling_binary("iskra-server")) {
+        Ok(ensured) => {
+            println!("{}", ensured.to_line());
+            std::process::exit(0);
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn ensure_server(socket: &Path, server_bin: &Path) -> Result<EnsuredServer, String> {
+    let ensured = EnsuredServer {
+        socket: socket.to_path_buf(),
+        protocol: PROTOCOL_VERSION,
+    };
+    if connect_handshake(socket).is_ok() {
+        return Ok(ensured);
+    }
+    let log_path = socket.with_extension("log");
+    if let Some(dir) = socket.parent() {
+        let _ = DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    // Its own process group and no inherited pipes, so the daemon outlives the ssh session.
+    let mut child = Command::new(server_bin)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", server_bin.display()))?;
+    let mut exited = None;
+    let up = wait_until(Duration::from_secs(5), || {
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(status);
+            return true;
+        }
+        connect_handshake(socket).is_ok()
+    });
+    match exited {
+        Some(status) => Err(format!(
+            "iskra-server exited with {status} before listening (log: {})",
+            log_path.display()
+        )),
+        None if up => Ok(ensured),
+        None => Err(format!(
+            "iskra-server didn't start listening on {} (log: {})",
+            socket.display(),
+            log_path.display()
+        )),
+    }
+}
+
+struct Opts {
+    host: String,
+    session: String,
+    remote_bin: String,
+    detach: bool,
+    close: bool,
+    command: Vec<String>,
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut opts = Opts {
+        host: String::new(),
+        session: "main".to_string(),
+        remote_bin: remote::remote_bin(),
+        detach: false,
+        close: false,
+        command: Vec::new(),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--" => {
+                opts.command = it.by_ref().cloned().collect();
+            }
+            "--session" | "-s" => {
+                opts.session = it.next().ok_or("--session needs a name")?.clone();
+            }
+            "--remote-bin" => {
+                opts.remote_bin = it.next().ok_or("--remote-bin needs a path")?.clone();
+            }
+            "--detach" => opts.detach = true,
+            "--close" => opts.close = true,
+            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if opts.host.is_empty() => opts.host = s.to_string(),
+            s => return Err(format!("unexpected argument {s}")),
+        }
+    }
+    if opts.host.is_empty() {
+        return Err(
+            "usage: iskra remote <host> [--session S] [--remote-bin PATH] [--detach | --close] [-- cmd...]"
+                .to_string(),
+        );
+    }
+    if opts.detach && (opts.close || !opts.command.is_empty()) {
+        return Err("--detach takes no command and can't be combined with --close".to_string());
+    }
+    Ok(opts)
+}
+
+/// `iskra remote <host> …`.
+pub(crate) fn main(args: &[String]) -> ! {
+    let opts = parse(args).unwrap_or_else(|e| fail(e));
+    let dir = remote::remote_dir();
+    if let Err(e) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+        fail(format!("cannot create {}: {e}", dir.display()));
+    }
+    let (local, control) = remote::remote_paths(&dir, &opts.host);
+    let target = RemoteTarget {
+        host: opts.host.clone(),
+        control,
+        ssh: remote::ssh_program(),
+        remote_bin: opts.remote_bin.clone(),
+    };
+
+    if opts.close {
+        if !master_alive(&target) {
+            fail(format!(
+                "no iskra remote connection to {} is open",
+                opts.host
+            ));
+        }
+        close_master(&target, &local);
+        std::process::exit(0);
+    }
+
+    let mut tunnel = Tunnel::open(target, local).unwrap_or_else(|e| fail(e));
+
+    if opts.detach {
+        // Leave the master and the forward running for other shells.
+        tunnel.owned = false;
+        let t = &tunnel.target;
+        println!(
+            "export ISKRA_SOCKET={}",
+            remote::shell_quote(&tunnel.local.display().to_string())
+        );
+        println!("export {ENV_REMOTE}={}", remote::shell_quote(&t.host));
+        println!(
+            "export {ENV_REMOTE_CONTROL}={}",
+            remote::shell_quote(&t.control.display().to_string())
+        );
+        eprintln!(
+            "# connected to {}; close with: iskra remote {} --close",
+            t.host, t.host
+        );
+        std::process::exit(0);
+    }
+
+    let mut cmd = if opts.command.is_empty() {
+        let mut gui = Command::new(find_sibling_binary("iskra-gui"));
+        gui.arg("--session")
+            .arg(&opts.session)
+            .arg("--socket")
+            .arg(&tunnel.local);
+        gui
+    } else {
+        let mut c = Command::new(&opts.command[0]);
+        c.args(&opts.command[1..]);
+        c
+    };
+    tunnel.apply_env(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| fail(format!("cannot run {:?}: {e}", cmd.get_program())));
+    // Ctrl+C reaches the child (same process group); outlive it so the tunnel is closed.
+    // SAFETY: setting a signal disposition to SIG_IGN has no handler to race with.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+    }
+    let code = match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    };
+    drop(tunnel);
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_proto::{ClientMsg, ServerMsg};
+    use iskra_server::testing::TestServer;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in for OpenSSH: the "remote" is this machine, the master is a sleeping process
+    /// whose pid sits in the control path, and `-O forward -L a:b` symlinks `a` to `b` (connecting
+    /// to a symlink reaches the socket it points at).
+    const FAKE_SSH: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/ssh.log"
+ctl=""; op=""; fwd=""; master=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) ctl="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    -L) fwd="$2"; shift 2 ;;
+    -o) shift 2 ;;
+    -M) master=1; shift ;;
+    -f|-N|-T) shift ;;
+    -*) echo "fake ssh: unexpected option $1" >&2; exit 255 ;;
+    *) shift; [ "$1" = "--" ] && shift; break ;;
+  esac
+done
+case "$op" in
+  check) [ -f "$ctl" ] && kill -0 "$(cat "$ctl")" 2>/dev/null; exit $? ;;
+  forward) ln -s "${fwd#*:}" "${fwd%%:*}"; exit $? ;;
+  exit) kill "$(cat "$ctl")"; rm -f "$ctl"; exit 0 ;;
+esac
+if [ "$master" = 1 ]; then
+  nohup sleep 600 >/dev/null 2>&1 &
+  echo $! > "$ctl"
+  exit 0
+fi
+exec sh -c "$*"
+"#;
+
+    struct Fixture {
+        dir: PathBuf,
+        /// Kept alive for the test; its socket is what the fake remote reports.
+        _server: TestServer,
+    }
+
+    impl Fixture {
+        fn new(name: &str, remote_protocol: u32) -> Self {
+            let server = TestServer::start();
+            let dir =
+                std::env::temp_dir().join(format!("iskra-remote-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let write_exe = |name: &str, body: &str| {
+                let p = dir.join(name);
+                std::fs::write(&p, body).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            write_exe("ssh", FAKE_SSH);
+            // The remote `iskra`: answers `ensure-server` for the test server.
+            write_exe(
+                "remote-iskra",
+                &format!(
+                    "#!/bin/sh\n[ \"$1\" = ensure-server ] || exit 2\necho 'Welcome to box'\necho 'socket={} protocol={remote_protocol}'\n",
+                    server.socket().display()
+                ),
+            );
+            Self {
+                dir,
+                _server: server,
+            }
+        }
+
+        fn target(&self) -> RemoteTarget {
+            RemoteTarget {
+                host: "box".to_string(),
+                control: self.dir.join("box.ctl"),
+                ssh: self.dir.join("ssh").display().to_string(),
+                remote_bin: self.dir.join("remote-iskra").display().to_string(),
+            }
+        }
+
+        fn local(&self) -> PathBuf {
+            self.dir.join("box.sock")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn tunnel_reaches_the_remote_server_and_closes_its_own_master() {
+        let fx = Fixture::new("open", PROTOCOL_VERSION);
+        let tunnel = Tunnel::open(fx.target(), fx.local()).expect("open tunnel");
+        assert!(tunnel.owned);
+        match crate::rpc(&fx.local(), ClientMsg::ListSessions) {
+            Ok(ServerMsg::Sessions(_)) => {}
+            other => panic!("unexpected reply through the tunnel: {other:?}"),
+        }
+
+        // A second `iskra remote` reuses the master and the forward and leaves them open.
+        let again = Tunnel::open(fx.target(), fx.local()).expect("reuse tunnel");
+        assert!(!again.owned);
+        drop(again);
+        assert!(master_alive(&fx.target()));
+        assert!(crate::rpc(&fx.local(), ClientMsg::ListSessions).is_ok());
+
+        drop(tunnel);
+        assert!(!master_alive(&fx.target()));
+        assert!(!fx.local().exists());
+        let log = std::fs::read_to_string(fx.dir.join("ssh.log")).unwrap();
+        assert!(log.contains("-O forward -L"), "{log}");
+        assert!(
+            log.contains("-- "),
+            "remote command went through ssh: {log}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_remote_with_another_protocol_and_closes_the_master() {
+        let fx = Fixture::new("version", PROTOCOL_VERSION + 1);
+        let err = Tunnel::open(fx.target(), fx.local())
+            .err()
+            .expect("must refuse");
+        assert!(
+            err.contains(&format!("protocol v{}", PROTOCOL_VERSION + 1)),
+            "{err}"
+        );
+        assert!(!master_alive(&fx.target()));
+    }
+
+    #[test]
+    fn ensure_server_reports_a_running_server_without_starting_another() {
+        let server = TestServer::start();
+        assert!(wait_until(Duration::from_secs(5), || connect_handshake(
+            server.socket()
+        )
+        .is_ok()));
+        let ensured = ensure_server(server.socket(), Path::new("/nonexistent/iskra-server"))
+            .expect("running server is reported");
+        assert_eq!(ensured.socket, server.socket());
+        assert_eq!(ensured.protocol, PROTOCOL_VERSION);
+        assert_eq!(EnsuredServer::parse(&ensured.to_line()), Some(ensured));
+    }
+
+    #[test]
+    fn parses_remote_arguments() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse(&args(&["box", "-s", "dev", "--", "iskra", "status"])).unwrap();
+        assert_eq!((o.host.as_str(), o.session.as_str()), ("box", "dev"));
+        assert_eq!(o.command, ["iskra", "status"]);
+        assert!(parse(&args(&[])).is_err());
+        assert!(parse(&args(&["box", "--detach", "--", "x"])).is_err());
+        assert!(parse(&args(&["box", "--bogus"])).is_err());
+    }
+}

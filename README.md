@@ -11,6 +11,7 @@ A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in
 - GPU-drawn chrome: tabs, agent sidebar, popups, command palette, fuzzy pickers, Vi copy mode, `flash.nvim`-style jump labels and regex hints (URLs, `path:line:col`, Nix store paths, git SHAs, …)
 - Agent-aware: `working` / `waiting` / `done` / `error` via the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([setup](docs/workflows.md)) or `iskra set-status`, an attention queue, and desktop notifications with **Show** / **Approve** buttons
 - Scriptable from outside the process: every operation is a CLI verb with `--json` output, and `iskra events --json` streams every state change ([ADR-0005](docs/adr/0005-event-stream-and-foundational-primitives.md))
+- Remote attach: `iskra remote <host>` runs the GUI against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go ([ADR-0014](docs/adr/0014-remote-attach-over-ssh.md))
 - `iskra wt` git worktree management, and Neovim follow mode (`iskra-follow.lua`), `smart-splits.nvim`, and `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
 - TOML config with live reload, runtime font scaling, and 10 built-in themes plus any Ghostty or iTerm2 (`.itermcolors`) theme
 - Fast by design: zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md))
@@ -29,7 +30,7 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 
 | | `iskra` | Terminal + `tmux` / Zellij | Ghostty | WezTerm | kitty | foot / Alacritty |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Persistent, detachable sessions | ✅ built-in daemon | ✅ (`tmux`/Zellij server) | ❌ | ✅ mux server / domains | ❌ | ❌ (needs `tmux`) |
+| Persistent, detachable sessions | ✅ built-in daemon, attachable over ssh (`iskra remote`) | ✅ (`tmux`/Zellij server) | ❌ | ✅ mux server / domains | ❌ | ❌ (needs `tmux`) |
 | VT parsed once | ✅ | ❌ parsed twice | ✅ | ✅ | ✅ | ✅ (twice with `tmux`) |
 | Interface drawn by | GPU (native widgets) | text cells | native toolkit | GPU + cells | GPU + cells | — |
 | Kitty keyboard / graphics under mux | ✅ / ✅ | partial / passthrough | ✅ / ✅ (no mux) | ✅ / ✅ | ✅ / ✅ (no mux) | ✅ / ❌ |
@@ -110,6 +111,15 @@ iskra attach work                         # same as iskra-gui --session work
 ```
 
 Close the window and everything keeps running; start the GUI again to reattach.
+
+To use a daemon on another machine (same iskra version there, reachable over ssh):
+
+```sh
+iskra remote build-box                    # GUI attached to build-box's "main" session
+iskra remote build-box -- iskra status    # one command against it
+```
+
+See [docs/workflows.md §6](docs/workflows.md#6-remote-attach-over-ssh-iskra-remote).
 
 ## Integrations
 

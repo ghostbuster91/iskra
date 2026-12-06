@@ -11,6 +11,36 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iskra_proto::PaneId;
+use iskra_proto::remote::RemoteTarget;
+
+/// How the GUI runs the `iskra` CLI: the sibling binary against this GUI's socket, or `iskra` on
+/// the remote host through the `iskra remote` ssh master (ADR-0014), so git, worktrees and agent
+/// transcripts are handled where the panes live.
+#[derive(Debug, Clone)]
+pub enum CliRunner {
+    Local { cli: PathBuf, socket: PathBuf },
+    Remote(RemoteTarget),
+}
+
+impl CliRunner {
+    /// A ready-to-spawn `iskra <args>`.
+    pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+        match self {
+            Self::Local { cli, socket } => {
+                let mut cmd = Command::new(cli);
+                cmd.args(args.iter().map(AsRef::as_ref))
+                    .env("ISKRA_SOCKET", socket)
+                    .env_remove("ISKRA_PANE");
+                cmd
+            }
+            Self::Remote(target) => {
+                let mut cmd = Command::new(&target.ssh);
+                cmd.args(target.iskra_args(args));
+                cmd
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentCliKind {
@@ -113,11 +143,10 @@ impl Drop for ActiveSlot {
     }
 }
 
-/// Run `cli <kind args>` against `socket` in the background; `done` is called from the waiting
+/// Run `iskra <kind args>` through `runner` in the background; `done` is called from the waiting
 /// thread with the outcome. Capped at [`MAX_CONCURRENT_AGENT_CLI`] concurrent runs.
 pub fn spawn(
-    cli: PathBuf,
-    socket: PathBuf,
+    runner: &CliRunner,
     kind: AgentCliKind,
     pane: PaneId,
     done: impl FnOnce(AgentCliDone) + Send + 'static,
@@ -129,24 +158,21 @@ pub fn spawn(
         });
         return;
     };
-    let args = kind.args(pane);
+    let mut cmd = runner.command(&kind.args(pane));
     let spawned = std::thread::Builder::new()
         .name("iskra-agent-cli".to_string())
         .spawn(move || {
             let _slot = slot;
-            let outcome = match Command::new(&cli)
-                .args(&args)
-                .env("ISKRA_SOCKET", &socket)
-                .env_remove("ISKRA_PANE")
-                .stdin(Stdio::null())
-                .output()
-            {
+            let outcome = match cmd.stdin(Stdio::null()).output() {
                 Ok(out) => classify(
                     out.status.code(),
                     &String::from_utf8_lossy(&out.stdout),
                     &String::from_utf8_lossy(&out.stderr),
                 ),
-                Err(e) => AgentCliOutcome::Failed(format!("cannot run {}: {e}", cli.display())),
+                Err(e) => AgentCliOutcome::Failed(format!(
+                    "cannot run {}: {e}",
+                    cmd.get_program().to_string_lossy()
+                )),
             };
             done(AgentCliDone { kind, outcome });
         });
@@ -169,6 +195,24 @@ mod tests {
             AgentCliKind::Handoff.args(PaneId(3)),
             vec!["handoff", "%3", "--ask"]
         );
+    }
+
+    #[test]
+    fn remote_runner_runs_iskra_over_the_ssh_master() {
+        let runner = CliRunner::Remote(RemoteTarget {
+            host: "box".into(),
+            control: PathBuf::from("/run/user/1/iskra/remote/box.ctl"),
+            ssh: "ssh".into(),
+            remote_bin: "iskra".into(),
+        });
+        let cmd = runner.command(&AgentCliKind::ForkWorktree.args(PaneId(12)));
+        assert_eq!(cmd.get_program(), "ssh");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.last().unwrap(), "iskra fork %12 --wt --ask");
+        assert!(args.contains(&"box".to_string()));
     }
 
     #[test]

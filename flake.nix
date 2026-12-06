@@ -252,6 +252,7 @@
                 pkgs.coreutils
                 pkgs.diffutils
                 pkgs.gnugrep
+                pkgs.openssh
               ]
             }:$PATH
             export ISKRA_BIN_DIR=${pkg}/bin

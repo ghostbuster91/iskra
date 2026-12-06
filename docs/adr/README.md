@@ -16,6 +16,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0011](0011-agent-session-identity-and-cli-adapters.md) | Agent Session Identity Is Opaque Pane Metadata; Agent Behavior Lives in CLI Adapters | Accepted |
 | [0012](0012-client-side-title-bar.md) | GPU-Drawn Client-Side Title Bar | Accepted |
 | [0013](0013-pixel-layout-with-per-pane-padding.md) | Pixel Layout with Per-Pane Padding | Accepted |
+| [0014](0014-remote-attach-over-ssh.md) | Remote Attach over an OpenSSH Control Master and Unix-Socket Forward | Accepted |
 
 Numbers 0007–0009 are unused.
 

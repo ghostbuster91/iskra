@@ -858,6 +858,8 @@ dependencies = [
  "iskra-config",
  "iskra-nvim",
  "iskra-proto",
+ "iskra-server",
+ "libc",
 ]
 
 [[package]]

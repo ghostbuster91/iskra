@@ -637,3 +637,41 @@ dofile(iskra_nvim .. "/iskra-follow.lua").setup({
 dofile(iskra_nvim .. "/smart-splits-iskra.lua").setup()
 dofile(iskra_nvim .. "/claudecode-iskra.lua").setup({ agent = "claude" })
 ```
+
+---
+
+## 6. Remote Attach over SSH (`iskra remote`)
+
+Run the server, and the agents in it, on another machine, and attach the GUI from yours
+([ADR-0014](adr/0014-remote-attach-over-ssh.md)):
+
+```bash
+iskra remote build-box                         # GUI attached to session `main` on build-box
+iskra remote build-box --session agents        # another session
+iskra remote build-box -- iskra status         # one command against the remote server
+eval "$(iskra remote build-box --detach)"      # keep the connection; this shell's iskra now talks to build-box
+iskra attention
+iskra remote build-box --close                 # end a --detach connection
+```
+
+- **What it does:** opens one OpenSSH control master to the host (or reuses one), runs
+  `iskra ensure-server` there to start the daemon if needed, and forwards a local socket in
+  `$XDG_RUNTIME_DIR/iskra/remote/` to the remote daemon's socket. The GUI and every `iskra` call
+  ride that single connection, each as its own SSH channel, with the same wire protocol as locally.
+  Closing the window closes the master it opened. The remote sessions keep running, so
+  `iskra remote` again reattaches.
+- **Requirements:** ssh access with your normal `~/.ssh/config` (keys, ports, `ProxyJump`; ssh asks
+  for passwords and host keys in the terminal), and the **same iskra version** on both machines.
+  `iskra` must be on the remote's non-interactive `$PATH`, or pass `--remote-bin /path/to/iskra`.
+  If the remote uses systemd-logind's `KillUserProcesses`, run `loginctl enable-linger` there so
+  the daemon outlives your ssh session.
+- **What runs where:** panes, agents, their hooks, git and worktrees all live on the remote. GUI
+  actions that run the CLI (fork, review, handoff, `wt finish`, layouts) run it on the remote
+  through the master. Send-to-agent pastes stay inline instead of going to a local context file.
+  The clipboard and desktop notifications are on your machine. Opening a hinted file path or
+  `file://` link opens it locally, which is a known gap.
+- **Window title:** `iskra [build-box:main]`.
+- **Network:** a dropped connection closes the window; the work continues on the remote. Each
+  frame waits for the previous one's acknowledgement, so on a slow link the frame rate follows
+  the round-trip time. Input is sent immediately.
+- `ISKRA_SSH` overrides the `ssh` program (the e2e smoke uses it with a test config).

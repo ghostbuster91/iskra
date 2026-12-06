@@ -258,6 +258,9 @@ pub struct AppCore {
     pub text: TextEngine,
     pub client: ServerClient,
     pub session_name: String,
+    /// Set when attached through `iskra remote <host>` (ADR-0014): shown in the window title,
+    /// and send-to-agent never spills into local context files the remote agent can't read.
+    pub remote_host: Option<String>,
     pub focused_pane: Option<PaneId>,
     pub layout: Option<LayoutSnapshot>,
     pub frames: HashMap<PaneId, Frame>,
@@ -373,6 +376,8 @@ pub struct AppInit {
     /// A fresh connection; `start` performs the handshake on it.
     pub client: ServerClient,
     pub session_name: String,
+    /// The host when attached through `iskra remote` ([`AppCore::remote_host`]).
+    pub remote_host: Option<String>,
     /// Shown at startup, e.g. for a config that failed to load.
     pub initial_toast: Option<Toast>,
     /// Sending halves of loop channels whose receivers call
@@ -388,8 +393,11 @@ fn env_flag(name: &str) -> bool {
 }
 
 /// Title of the window before any pane has set one.
-pub fn initial_window_title(session_name: &str) -> String {
-    format!("iskra [{session_name}]")
+pub fn initial_window_title(session_name: &str, remote_host: Option<&str>) -> String {
+    match remote_host {
+        Some(host) => format!("iskra [{host}:{session_name}]"),
+        None => format!("iskra [{session_name}]"),
+    }
 }
 
 impl AppCore {
@@ -403,6 +411,7 @@ impl AppCore {
             explicit_config,
             mut client,
             session_name,
+            remote_host,
             initial_toast,
             agent_send_tx,
             theme_events_tx,
@@ -468,7 +477,7 @@ impl AppCore {
             reported_refresh_mhz: 0,
             window_info: WindowInfo::INITIAL,
             effects: Vec::new(),
-            window_title: initial_window_title(&session_name),
+            window_title: initial_window_title(&session_name, remote_host.as_deref()),
             titlebar_hover: None,
             titlebar_pressed: None,
             last_titlebar_click: None,
@@ -479,6 +488,7 @@ impl AppCore {
             text,
             client,
             session_name,
+            remote_host,
             focused_pane: None,
             layout: None,
             frames: HashMap::new(),
@@ -2014,7 +2024,10 @@ impl AppCore {
                 self.yank_highlight = None;
                 self.images.clear();
                 self.pane_placements.clear();
-                self.set_window_title(format!("iskra [{}]", self.session_name));
+                self.set_window_title(initial_window_title(
+                    &self.session_name,
+                    self.remote_host.as_deref(),
+                ));
                 self.sync_overview_subscription();
                 if self.configured {
                     self.send_resize();
@@ -2272,7 +2285,9 @@ impl AppCore {
                         && *title != self.last_title
                     {
                         self.last_title = title.clone();
-                        self.set_window_title(format!("{title} — iskra [{}]", self.session_name));
+                        let tag =
+                            initial_window_title(&self.session_name, self.remote_host.as_deref());
+                        self.set_window_title(format!("{title} — {tag}"));
                     }
                 }
                 let absent = !self.frames.contains_key(&pane_id);
@@ -2516,7 +2531,11 @@ impl AppCore {
         }
         // Build the context payload off the Wayland thread so large outputs that spill to disk
         // (creating/pruning/writing context files) never stall rendering or input.
-        let cfg = self.config.agents.clone();
+        let mut cfg = self.config.agents.clone();
+        if self.remote_host.is_some() {
+            // Context files would land on this machine, out of the remote agent's reach.
+            cfg.send_inline_max_bytes = usize::MAX;
+        }
         let source_id = p.source.0;
         let is_reply = p.turn.is_some();
         let turn_app = p.turn.and_then(|t| t.app);

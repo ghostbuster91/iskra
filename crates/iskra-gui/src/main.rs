@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iskra_config::{Config, default_config_path};
-use iskra_gui::agent_cli::{self, AgentCliDone};
+use iskra_gui::agent_cli::{self, AgentCliDone, CliRunner};
 use iskra_gui::app::{
     AgentSendPrepared, AppCore, AppInit, ThemeWorkerEvent, Toast, initial_window_title,
 };
@@ -15,6 +15,7 @@ use iskra_gui::flash;
 use iskra_gui::notify::NotifierEvent;
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::renderer::GpuRenderer;
+use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{WireKeyAction, default_socket_path};
 
 mod wayland;
@@ -90,8 +91,9 @@ struct App {
     config_watcher: Option<ConfigWatcher>,
     /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
     notifier: DesktopNotifier,
-    /// Socket of the server this GUI talks to, passed to `iskra` CLI children (Slice 8F).
-    socket_path: PathBuf,
+    /// Runs `iskra` CLI children (Slice 8F): locally against this GUI's socket, or on the remote
+    /// host when attached through `iskra remote` (ADR-0014).
+    cli: CliRunner,
     /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
     agent_cli_tx: loop_channel::Sender<AgentCliDone>,
     activation: Option<ActivationState>,
@@ -147,30 +149,28 @@ impl App {
             PlatformEffect::Window(op) => self.run_window_op(op),
             PlatformEffect::RunAgentCli { kind, pane } => {
                 let tx = self.agent_cli_tx.clone();
-                agent_cli::spawn(
-                    find_sibling_binary("iskra"),
-                    self.socket_path.clone(),
-                    kind,
-                    pane,
-                    move |done| {
-                        let _ = tx.send(done);
-                    },
-                );
+                agent_cli::spawn(&self.cli, kind, pane, move |done| {
+                    let _ = tx.send(done);
+                });
             }
             PlatformEffect::ApplyLayout {
                 layout,
                 session,
                 cwd,
             } => {
-                let mut cmd = std::process::Command::new(find_sibling_binary("iskra"));
-                cmd.arg("layout-apply")
-                    .arg(layout)
-                    .arg("--session")
-                    .arg(session);
+                let mut args = vec![
+                    "layout-apply".to_string(),
+                    layout,
+                    "--session".into(),
+                    session,
+                ];
                 if let Some(cwd) = cwd {
-                    cmd.arg("--cwd").arg(cwd);
+                    args.push("--cwd".into());
+                    args.push(cwd);
                 }
-                let _ = cmd
+                let _ = self
+                    .cli
+                    .command(&args)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -994,19 +994,36 @@ fn main() -> std::process::ExitCode {
         WindowDecorations::RequestClient
     };
     let window = xdg_shell.create_window(surface, decorations, &qh);
-    window.set_title(initial_window_title(&session_name));
+    let remote = RemoteTarget::from_env();
+    window.set_title(initial_window_title(
+        &session_name,
+        remote.as_ref().map(|r| r.host.as_str()),
+    ));
     window.set_app_id("iskra");
     window.set_min_size(Some((240, 160)));
     window.commit();
 
-    let client =
-        ServerClient::connect_or_spawn(&socket_path).expect("connect to or spawn iskra-server");
+    // Through `iskra remote` the server lives on another host: never start a local one there.
+    let client = match &remote {
+        Some(r) => ServerClient::connect(&socket_path).unwrap_or_else(|e| {
+            eprintln!(
+                "iskra-gui: cannot reach iskra-server on {} through {}: {e}",
+                r.host,
+                socket_path.display()
+            );
+            std::process::exit(1);
+        }),
+        None => {
+            ServerClient::connect_or_spawn(&socket_path).expect("connect to or spawn iskra-server")
+        }
+    };
     let core = AppCore::start(AppInit {
         config,
         config_path: config_path.clone(),
         explicit_config,
         client,
         session_name,
+        remote_host: remote.as_ref().map(|r| r.host.clone()),
         initial_toast,
         agent_send_tx,
         theme_events_tx,
@@ -1092,7 +1109,13 @@ fn main() -> std::process::ExitCode {
         loop_handle,
         config_watcher,
         notifier,
-        socket_path: socket_path.clone(),
+        cli: match remote {
+            Some(r) => CliRunner::Remote(r),
+            None => CliRunner::Local {
+                cli: find_sibling_binary("iskra"),
+                socket: socket_path.clone(),
+            },
+        },
         agent_cli_tx,
         activation,
     };

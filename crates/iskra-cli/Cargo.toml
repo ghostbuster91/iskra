@@ -13,6 +13,10 @@ path = "src/main.rs"
 iskra-config.workspace = true
 iskra-nvim.workspace = true
 iskra-proto.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+iskra-server = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
