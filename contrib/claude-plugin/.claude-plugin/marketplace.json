@@ -10,7 +10,7 @@
     {
       "name": "iskra",
       "source": "./",
-      "description": "Agent status, session tracking and /iskra:merge for the iskra terminal"
+      "description": "Agent status, session tracking, /iskra:supervise and /iskra:merge for the iskra terminal"
     }
   ]
 }

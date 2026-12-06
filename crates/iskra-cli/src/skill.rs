@@ -194,6 +194,21 @@ mod tests {
         );
     }
 
+    /// The `/iskra:supervise` skill drives the worker through the same CLI.
+    const SUPERVISE: &str =
+        include_str!("../../../contrib/claude-plugin/skills/supervise/SKILL.md");
+
+    #[test]
+    fn supervise_skill_commands_match_cli_usage() {
+        let problems = drift(SUPERVISE, &all_entries());
+        assert!(
+            problems.is_empty(),
+            "skills/supervise/SKILL.md is out of sync with the CLI usage:\n  {}",
+            problems.join("\n  ")
+        );
+        assert!(SUPERVISE.starts_with("---\nname: supervise\ndescription: "));
+    }
+
     #[test]
     fn skill_shows_enough_commands_to_be_checked() {
         let count: usize = code_segments(SKILL)

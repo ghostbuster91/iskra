@@ -491,7 +491,7 @@ dropped when there is no prompt. Placeholders are substituted per argument, neve
 - **Turn hook** (§3.8, `agent-turn.sh`): `UserPromptSubmit` + `Stop` (`iskra set-turn --from-claude-hook`)
 - **Session hook** (§4.5, `agent-session.sh`): `SessionStart` + `SessionEnd` (`iskra set-agent-session --from-claude-hook`)
 - **Neovim follow hook** (§5, `agent-follow.sh`): `PostToolUse` on `Edit|MultiEdit|Write` (`iskra editor reveal --from-claude-hook`)
-- **Skills:** `/iskra:merge` (for forked worktrees) and the `iskra` skill (an agent-facing guide to driving iskra from inside a pane; for other agents, run `iskra skill print >> AGENTS.md`). A unit test in `iskra-cli/src/skill.rs` fails if the skill drifts from the CLI's usage text.
+- **Skills:** `/iskra:merge` (for forked worktrees), `/iskra:supervise` (§4.7) and the `iskra` skill (an agent-facing guide to driving iskra from inside a pane; for other agents, run `iskra skill print >> AGENTS.md`). A unit test in `iskra-cli/src/skill.rs` fails if the skill drifts from the CLI's usage text.
 
 Install the plugin (or wire the hooks manually) in one of these ways:
 
@@ -565,6 +565,40 @@ claude --plugin-dir /path/to/iskra/contrib/claude-plugin
 
 Remove any hand-written iskra hooks from `~/.claude/settings.json` if you later install the plugin,
 otherwise they will run twice.
+
+### 4.7. Supervising another agent (`/iskra:supervise`)
+
+A supervisor/worker loop, after [laiso/tj-loop](https://github.com/laiso/tj-loop): one Claude Code
+session watches another agent's pane until its task is done. The worker keeps its context; the
+supervisor only judges and, when needed, sends one short instruction.
+
+```text
+/iskra:supervise 42 make the parser tests in crates/parser pass
+/iskra:supervise feat-auth                       # goal taken from the worker's first turn, confirmed with you
+/iskra:supervise --wt feat/parser Implement the parser described in docs/parser.md
+/iskra:supervise 42 --max-nudges 5 finish the migration
+```
+
+How it runs ([skill](../contrib/claude-plugin/skills/supervise/SKILL.md)):
+
+- **Wakes on events, not a timer.** `iskra wait <pane> --stalled` returns when the worker is
+  `done`, `waiting`, in `error`, or stalled (§1.1). No `/loop` heartbeat is needed.
+- **Reads before it acts:** the status, the last turn (`capture --last-turn`) and the screen.
+- **`done` but not finished:** one instruction that names the next step. A question about scope
+  or design goes to you.
+- **`waiting`:** never answered. iskra already alerts you; the supervisor waits until you've
+  answered.
+- **Stalled:** the screen is checked first. A long `cargo test` or `nix build` sends no status
+  reports and looks like a stall, so new output or a running tool call counts as busy and gets
+  more time. Only a worker idle at its prompt, or silent on the same call for a long time, is nudged.
+- **One nudge per stop**, at most `--max-nudges` in total (default 3). A second stall at the same
+  point, a declined instruction, or a used-up budget hands the task to you.
+- **Stops** when the goal is met, checked against evidence (git state, test output) rather than the
+  worker's word, or when the pane exits. It never merges, pushes, closes panes or answers
+  prompts. Inside an iskra pane, its own sidebar row shows `supervising %42: 1/3 nudges`.
+
+The supervisor can run anywhere the CLI reaches the worker's server: in a split next to it, or on
+your laptop through `iskra remote <host> --detach` (§6).
 
 ---
 

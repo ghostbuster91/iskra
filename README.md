@@ -142,7 +142,7 @@ Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --las
 
 ### Claude Code plugin & hooks
 
-Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / `handoff`), and Neovim follow-mode edit events, plus `/iskra:merge` and the `iskra` agent skill.
+Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / `handoff`), and Neovim follow-mode edit events, plus `/iskra:merge`, `/iskra:supervise` (one agent watching over another until its task is done) and the `iskra` agent skill.
 
 - **Home Manager / Nix:** use `inputs.iskra.packages.<system>.claude-plugin` (or `${iskra}/share/iskra/claude-plugin`), which pins every hook to that build's `iskra` binary (pass via `claude --plugin-dir`, symlink via `xdg.dataFile`, or reference its `hooks/*.sh` in `~/.claude/settings.json`).
 - **Non-Nix (plugin):** `claude plugin marketplace add /path/to/iskra && claude plugin install iskra@iskra` (or `claude --plugin-dir /path/to/iskra/contrib/claude-plugin`).
