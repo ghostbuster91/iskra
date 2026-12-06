@@ -57,6 +57,30 @@
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.makeWrapper
+              pkgs.copyDesktopItems
+            ];
+
+            # The window's app_id is "iskra"; StartupWMClass ties it to this entry.
+            desktopItems = [
+              (pkgs.makeDesktopItem {
+                name = "iskra";
+                desktopName = "iskra";
+                genericName = "Terminal";
+                comment = "GPU terminal with a built-in persistent multiplexer";
+                exec = "iskra-gui";
+                icon = "utilities-terminal";
+                terminal = false;
+                categories = [
+                  "System"
+                  "TerminalEmulator"
+                ];
+                keywords = [
+                  "shell"
+                  "terminal"
+                  "multiplexer"
+                ];
+                startupWMClass = "iskra";
+              })
             ];
 
             inherit (libs) buildInputs;
@@ -121,6 +145,14 @@
           '';
         }
       );
+
+      # `imports = [ inputs.iskra.nixosModules.default ]; programs.iskra.enable = true;`
+      nixosModules.iskra = {
+        key = ./nix/nixos-module.nix;
+        _file = ./nix/nixos-module.nix;
+        imports = [ (import ./nix/nixos-module.nix self) ];
+      };
+      nixosModules.default = self.nixosModules.iskra;
 
       apps = forAllSystems (
         pkgs:
@@ -288,11 +320,68 @@
         pkgs:
         let
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
+
+          # A minimal system with the module on, evaluated (not built) for the check below.
+          # Importing both `default` and `iskra` also verifies module deduplication (`key`).
+          moduleSystem = nixpkgs.lib.nixosSystem {
+            modules = [
+              self.nixosModules.default
+              self.nixosModules.iskra
+              {
+                nixpkgs.pkgs = pkgs;
+                boot.loader.grub.enable = false;
+                fileSystems."/" = {
+                  device = "none";
+                  fsType = "tmpfs";
+                };
+                system.stateVersion = "25.11";
+                programs.zsh.enable = true;
+                programs.iskra = {
+                  enable = true;
+                  defaultTerminal = true;
+                  claudeCode = {
+                    enable = true;
+                    package = fakeClaude;
+                  };
+                };
+              }
+            ];
+          };
+          moduleConfig = moduleSystem.config;
+
+          # Stands in for (unfree) claude-code: prints the arguments it was run with.
+          fakeClaude = pkgs.writeShellScriptBin "claude" ''echo "$@"'';
+          claudeWrapper = pkgs.lib.findFirst (
+            p: (p.name or "") == "claude-code-iskra"
+          ) (throw "programs.iskra.claudeCode added no claude wrapper") moduleConfig.environment.systemPackages;
         in
         {
           # `nix flake check` builds `checks` (including cargo test via buildRustPackage)
           # rather than only evaluating `packages`.
           iskra-package = pkg;
+
+          # The NixOS module wires up what it promises, and the store paths the README points
+          # configs at exist.
+          nixos-module =
+            assert moduleConfig.hardware.graphics.enable;
+            assert builtins.elem pkg moduleConfig.environment.systemPackages;
+            assert moduleConfig.environment.sessionVariables.TERMINAL == "iskra-gui";
+            assert (claudeWrapper.meta.priority or 0) < 0;
+            pkgs.runCommand "iskra-nixos-module" { } ''
+              set -eu
+              test -f ${moduleConfig.programs.iskra.package}/share/iskra/nvim/smart-splits-iskra.lua
+              test -f ${moduleConfig.programs.iskra.package}/share/iskra/claude-plugin/.claude-plugin/plugin.json
+              test -f ${moduleConfig.programs.iskra.package}/share/iskra/claude-plugin/.claude-plugin/marketplace.json
+              grep -qF 'source ${pkg}/share/zsh/plugins/iskra/iskra.plugin.zsh' \
+                ${pkgs.writeText "zsh-init" moduleConfig.programs.zsh.interactiveShellInit}
+              grep -qx 'StartupWMClass=iskra' ${pkg}/share/applications/iskra.desktop
+              grep -qx 'Exec=iskra-gui' ${pkg}/share/applications/iskra.desktop
+
+              # `claude` loads the plugin from this build and passes the user's arguments on.
+              args=$(${claudeWrapper}/bin/claude -p hello)
+              test "$args" = "--plugin-dir ${pkg}/share/iskra/claude-plugin -p hello"
+              touch $out
+            '';
 
           iskra-fmt = pkgs.runCommand "iskra-fmt" { nativeBuildInputs = [ pkgs.rustfmt ]; } ''
             cd ${./.}
