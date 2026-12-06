@@ -27,8 +27,9 @@ use iskra_config::{
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
-    WireAgentState, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WirePickOption,
-    WireTheme, WireTurnMeta, WireUiPromptKind, WireUiPromptResult, default_socket_path,
+    WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind,
+    WirePickOption, WireTheme, WireTurnMeta, WireUiPromptKind, WireUiPromptResult,
+    default_socket_path,
 };
 
 fn find_sibling_binary(name: &str) -> PathBuf {
@@ -41,6 +42,23 @@ fn find_sibling_binary(name: &str) -> PathBuf {
         }
     }
     PathBuf::from(name)
+}
+
+/// A comma-separated `--status` / `--until` list: agent states plus `stalled`.
+fn parse_wait_states(spec: &str, flag: &str) -> (Vec<WireAgentState>, bool) {
+    let mut states = Vec::new();
+    let mut stalled = false;
+    for tok in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if tok.eq_ignore_ascii_case("stalled") {
+            stalled = true;
+        } else {
+            states.push(
+                WireAgentState::parse(tok)
+                    .unwrap_or_else(|| fail(format!("invalid status `{tok}` in {flag}"))),
+            );
+        }
+    }
+    (states, stalled)
 }
 
 fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
@@ -414,6 +432,15 @@ pub(crate) fn spawn_layout_tab(
     Ok((tab_id, final_pane))
 }
 
+/// Start of the AGE column: time in state, or since the last report for a stalled agent.
+fn status_age_since(st: &WireAgentStatus) -> u64 {
+    if st.is_stalled() {
+        st.updated_at_ms
+    } else {
+        st.state_since_ms
+    }
+}
+
 fn format_age_ms(since_ms: u64) -> String {
     if since_ms == 0 {
         return "-".to_string();
@@ -534,7 +561,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
            iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [-b] [--json]  Hand the task to another agent with a brief\n  \
            iskra attention [--json]                 List agents needing you: waiting, then error, then done (longest first)\n  \
-           iskra wait <target...> [--status S] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
+           iskra wait <target...> [--status S] [--stalled] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
            iskra input [--title T] [--placeholder P] [--value V] [--confirm C] [--password] [--session S] [--timeout SEC] [--json]  Prompt for text in GUI\n  \
@@ -714,6 +741,12 @@ fn format_event_human(ev: &WireEvent) -> String {
                 format!("pane={}{id_s}", pane.0)
             }
         }
+        WireEventKind::ProgramStatusStalled { pane, status, .. } => format!(
+            "pane={} stalled app={} since={}",
+            pane.0,
+            status.app.as_deref().unwrap_or("-"),
+            status.stalled_since_ms.unwrap_or(0)
+        ),
         WireEventKind::AgentSessionChanged { pane, session, .. } => match session {
             Some(s) => format!("pane={} app={} id={}", pane.0, s.app, s.id),
             None => format!("pane={} cleared", pane.0),
@@ -1183,7 +1216,7 @@ fn main() {
                             let ag = t
                                 .agent
                                 .as_ref()
-                                .map(|a| format!("  [{}]", a.state.as_str()))
+                                .map(|a| format!("  [{}]", a.display_state()))
                                 .unwrap_or_default();
                             println!(
                                 "  tab {mark} [{}] id={} name=\"{}\" panes={}{ag}",
@@ -1201,7 +1234,7 @@ fn main() {
                             let ag_str = p
                                 .agent
                                 .as_ref()
-                                .map(|a| format!(" agent={}", a.state.as_str()))
+                                .map(|a| format!(" agent={}", a.display_state()))
                                 .unwrap_or_default();
                             println!(
                                 "  pane {foc} id={} {kind} {}x{} at {},{}px{proc_str}{ag_str} \"{}\"",
@@ -1232,7 +1265,7 @@ fn main() {
                             let st = &it.status;
                             let state = match st.kind {
                                 Some(k) => format!("{}({})", st.state.as_str(), k.as_str()),
-                                None => st.state.as_str().to_string(),
+                                None => st.display_state().to_string(),
                             };
                             let msg = match (st.title.as_deref(), st.message.as_str()) {
                                 (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
@@ -1247,7 +1280,7 @@ fn main() {
                                 format!("{}:{}", it.tab_slot, it.tab_name),
                                 it.pane.0,
                                 state,
-                                format_age_ms(st.state_since_ms),
+                                format_age_ms(status_age_since(st)),
                                 msg
                             );
                         }
@@ -1303,7 +1336,7 @@ fn main() {
                         for p in &t.panes {
                             let (st_str, age, msg) = match &p.agent {
                                 Some(a) => {
-                                    let mut st = a.state.as_str().to_string();
+                                    let mut st = a.display_state().to_string();
                                     if let Some(k) = a.kind {
                                         st.push('(');
                                         st.push_str(k.as_str());
@@ -1320,7 +1353,7 @@ fn main() {
                                         (_, m) if !m.is_empty() => m.to_string(),
                                         _ => p.cwd.as_deref().unwrap_or("").to_string(),
                                     };
-                                    (st, format_age_ms(a.state_since_ms), text)
+                                    (st, format_age_ms(status_age_since(a)), text)
                                 }
                                 None => (
                                     "idle".to_string(),
@@ -1490,6 +1523,7 @@ fn main() {
                 WireAgentState::Waiting,
                 WireAgentState::Error,
             ];
+            let mut stalled = false;
             let mut any = false;
             let mut timeout_secs: Option<u64> = None;
             let mut screen_contains: Option<String> = None;
@@ -1518,18 +1552,13 @@ fn main() {
                         let spec = args
                             .get(i)
                             .unwrap_or_else(|| fail("missing value after --status"));
-                        let parsed: Vec<WireAgentState> = spec
-                            .split(',')
-                            .map(|tok| {
-                                WireAgentState::parse(tok).unwrap_or_else(|| {
-                                    fail(format!("invalid status `{tok}` in --status"))
-                                })
-                            })
-                            .collect();
-                        if !parsed.is_empty() {
+                        let (parsed, with_stall) = parse_wait_states(spec, "--status");
+                        if !parsed.is_empty() || with_stall {
                             states = parsed;
+                            stalled |= with_stall;
                         }
                     }
+                    "--stalled" => stalled = true,
                     "--any" => any = true,
                     "--timeout" | "-t" => {
                         i += 1;
@@ -1546,7 +1575,7 @@ fn main() {
             }
             if targets_raw.is_empty() {
                 fail(
-                    "usage: iskra wait <target...> [--status done|waiting|working|error] [--any] [--timeout SEC]\n       iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]",
+                    "usage: iskra wait <target...> [--status done|waiting|working|error|stalled] [--stalled] [--any] [--timeout SEC]\n       iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]",
                 );
             }
             if screen_contains.is_some() || stable_ms.is_some() {
@@ -1583,6 +1612,7 @@ fn main() {
                 ClientMsg::WaitForStatus {
                     targets,
                     states,
+                    stalled,
                     any,
                 },
                 timeout_secs.map(Duration::from_secs),
@@ -1590,9 +1620,9 @@ fn main() {
                 Ok(ServerMsg::WaitResult { matched, gone }) => {
                     for (pid, st) in &matched {
                         if st.message.is_empty() {
-                            println!("pane={}\t{}", pid.0, st.state.as_str());
+                            println!("pane={}\t{}", pid.0, st.display_state());
                         } else {
-                            println!("pane={}\t{}\t{}", pid.0, st.state.as_str(), st.message);
+                            println!("pane={}\t{}\t{}", pid.0, st.display_state(), st.message);
                         }
                     }
                     if !gone.is_empty() && matched.is_empty() {
@@ -2258,6 +2288,7 @@ fn main() {
                 WireAgentState::Waiting,
                 WireAgentState::Error,
             ];
+            let mut until_stalled = false;
             let mut timeout_secs: Option<u64> = None;
             let mut from_last_output: Option<String> = None;
             let mut from_last_turn = false;
@@ -2294,13 +2325,7 @@ fn main() {
                         let spec = args
                             .get(i)
                             .unwrap_or_else(|| fail("missing state after --until"));
-                        until_states = spec
-                            .split(',')
-                            .map(|tok| {
-                                WireAgentState::parse(tok)
-                                    .unwrap_or_else(|| fail(format!("invalid status `{tok}`")))
-                            })
-                            .collect();
+                        (until_states, until_stalled) = parse_wait_states(spec, "--until");
                     }
                     "--timeout" | "-t" => {
                         i += 1;
@@ -2378,13 +2403,14 @@ fn main() {
                     ClientMsg::WaitForStatus {
                         targets: vec![pane],
                         states: until_states,
+                        stalled: until_stalled,
                         any: false,
                     },
                     timeout_secs.map(Duration::from_secs),
                 ) {
                     Ok(ServerMsg::WaitResult { matched, gone }) => {
                         for (pid, st) in &matched {
-                            println!("pane={}\t{}", pid.0, st.state.as_str());
+                            println!("pane={}\t{}", pid.0, st.display_state());
                         }
                         if !gone.is_empty() && matched.is_empty() {
                             fail_code(7, format!("agent_gone: pane {} exited", pane.0));

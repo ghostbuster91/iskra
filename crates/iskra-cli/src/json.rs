@@ -78,7 +78,7 @@ pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
                 None => "null".to_string(),
             };
             format!(
-                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{},\"state_since_ms\":{}}}",
+                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{},\"state_since_ms\":{},\"stalled_since_ms\":{}}}",
                 opt_str(a.id.as_deref()),
                 escape_str(a.state.as_str()),
                 opt_str(a.kind.map(|k| k.as_str())),
@@ -87,7 +87,8 @@ pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
                 opt_str(a.title.as_deref()),
                 escape_str(&a.message),
                 a.updated_at_ms,
-                a.state_since_ms
+                a.state_since_ms,
+                opt_u64(a.stalled_since_ms)
             )
         }
         None => "null".to_string(),
@@ -432,6 +433,12 @@ pub fn event(ev: &WireEvent) -> String {
             opt_str(record_id.as_deref()),
             agent_status(status.as_deref()),
             agent_status(effective.as_deref())
+        ),
+        WireEventKind::ProgramStatusStalled { tab, pane, status } => format!(
+            ",\"tab\":{},\"pane\":{},\"status\":{}",
+            opt_u64(tab.map(|t| t.0)),
+            pane.0,
+            agent_status(Some(status))
         ),
         WireEventKind::AgentSessionChanged { tab, pane, session } => format!(
             ",\"tab\":{},\"pane\":{},\"session\":{}",

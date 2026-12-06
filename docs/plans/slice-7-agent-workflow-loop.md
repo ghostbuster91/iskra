@@ -379,6 +379,11 @@ sidebar shows a live diffstat chip per worktree.
 
 ### 7D.1 Stall (and loop) detection
 
+**Status:** done (v29) without the hook-less `heuristic_apps` path and the loop hint. As built, the
+stall flag lives on the effective `WireAgentStatus` (`stalled_since_ms`, `state` stays `working`)
+rather than the pane overview, so status, attention, waits and events all carry it; `iskra wait
+--stalled` / `--status stalled` were added.
+
 - Signal = **time since the last status report**, not output silence. Claude Code redraws its spinner
   and elapsed time continuously, so output silence would never fire for it. Hooks re-report `working`
   on every tool call, so "no tool call for 10 minutes" is the real stall.

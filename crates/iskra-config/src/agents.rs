@@ -16,6 +16,8 @@ use crate::toml;
 pub const DEFAULT_SEND_INLINE_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_HANDOFF_TURNS: usize = 6;
 pub const DEFAULT_HANDOFF_MAX_BYTES: usize = 8 * 1024;
+/// Default `[agents] stall_after`.
+pub const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Context files older than this are removed the next time one is written to the same dir.
 const CONTEXT_FILE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const CONTEXT_FILE_PREFIX: &str = "iskra-ctx-";
@@ -40,6 +42,8 @@ pub struct AgentsConfig {
     pub handoff_turns: usize,
     /// Size cap of an `iskra handoff` brief.
     pub handoff_max_bytes: usize,
+    /// A `working` agent with no status report for this long is marked stalled (`None` = off).
+    pub stall_after: Option<Duration>,
 }
 
 impl Default for AgentsConfig {
@@ -52,8 +56,33 @@ impl Default for AgentsConfig {
             review_prompt: None,
             handoff_turns: DEFAULT_HANDOFF_TURNS,
             handoff_max_bytes: DEFAULT_HANDOFF_MAX_BYTES,
+            stall_after: Some(DEFAULT_STALL_AFTER),
         }
     }
+}
+
+/// `stall_after`: a string `"<n><unit>"` (`ms`, `s`, `m`, `h`; no unit = seconds) or `"off"`, or an
+/// integer number of seconds. Zero means off. `None` when the value is invalid.
+fn parse_stall_after(v: &toml::Value) -> Option<Option<Duration>> {
+    if let Some(n) = v.as_i64() {
+        let secs = u64::try_from(n).ok()?;
+        return Some((secs > 0).then(|| Duration::from_secs(secs)));
+    }
+    let raw = v.as_str()?.trim().to_ascii_lowercase();
+    if matches!(raw.as_str(), "off" | "false" | "never" | "0") {
+        return Some(None);
+    }
+    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (num, unit) = raw.split_at(split);
+    let n: u64 = num.parse().ok()?;
+    let d = match unit.trim() {
+        "ms" => Duration::from_millis(n),
+        "" | "s" => Duration::from_secs(n),
+        "m" | "min" => Duration::from_secs(n.checked_mul(60)?),
+        "h" => Duration::from_secs(n.checked_mul(3600)?),
+        _ => return None,
+    };
+    Some((!d.is_zero()).then_some(d))
 }
 
 pub(crate) fn parse_agents_section(
@@ -96,6 +125,13 @@ pub(crate) fn parse_agents_section(
                 Some(n @ 512..=262_144) => out.handoff_max_bytes = n,
                 _ => warnings
                     .push("`agents.handoff_max_bytes` must be an integer 512..=262144".to_string()),
+            },
+            "stall_after" => match parse_stall_after(v) {
+                Some(d) => out.stall_after = d,
+                None => warnings.push(
+                    "`agents.stall_after` must be a duration like \"10m\", \"90s\", \"1h\", \"500ms\", or \"off\""
+                        .to_string(),
+                ),
             },
             other => warnings.push(format!("unknown key `agents.{other}`")),
         }
@@ -653,6 +689,32 @@ mod tests {
         assert_eq!(expand_path("~user/x", &env).unwrap(), "~user/x");
         assert!(expand_path("$NOPE/x", &env).is_err());
         assert!(expand_path("${HOME", &env).is_err());
+    }
+
+    #[test]
+    fn parses_stall_after_durations_and_off() {
+        let parse = |v: &str| {
+            let (cfg, warnings) =
+                crate::Config::parse_toml(&format!("[agents]\nstall_after = {v}\n")).unwrap();
+            (cfg.agents.stall_after, warnings.len())
+        };
+        assert_eq!(
+            crate::Config::default().agents.stall_after,
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(parse("\"10m\""), (Some(Duration::from_secs(600)), 0));
+        assert_eq!(parse("\"90s\""), (Some(Duration::from_secs(90)), 0));
+        assert_eq!(parse("\"1h\""), (Some(Duration::from_secs(3600)), 0));
+        assert_eq!(parse("\"250ms\""), (Some(Duration::from_millis(250)), 0));
+        assert_eq!(parse("\"45\""), (Some(Duration::from_secs(45)), 0));
+        assert_eq!(parse("120"), (Some(Duration::from_secs(120)), 0));
+        assert_eq!(parse("\"off\""), (None, 0));
+        assert_eq!(parse("0"), (None, 0));
+        assert_eq!(parse("\"0s\""), (None, 0));
+        // Invalid values warn and keep the default.
+        for bad in ["\"10 parsecs\"", "\"m\"", "-5", "true"] {
+            assert_eq!(parse(bad), (Some(DEFAULT_STALL_AFTER), 1), "{bad}");
+        }
     }
 
     #[test]

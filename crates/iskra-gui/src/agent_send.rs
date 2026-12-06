@@ -123,6 +123,7 @@ mod tests {
                 id: None,
                 updated_at_ms: 0,
                 state_since_ms: 0,
+                stalled_since_ms: None,
             }),
             statuses: Vec::new(),
             agent_session: None,

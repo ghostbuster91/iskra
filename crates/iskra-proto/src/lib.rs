@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,16 +62,6 @@ impl WireAgentState {
         }
     }
 
-    /// Urgency in the attention queue (`0` = most urgent); `None` when the state needs no user.
-    pub const fn attention_rank(self) -> Option<u8> {
-        match self {
-            Self::Waiting => Some(0),
-            Self::Error => Some(1),
-            Self::Done => Some(2),
-            Self::Working | Self::Idle => None,
-        }
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -115,6 +105,10 @@ pub struct WireAgentStatus {
     ///
     /// Unlike `updated_at_ms`, re-reporting the same state (e.g. a new `msg=`) keeps it.
     pub state_since_ms: u64,
+    /// Unix timestamp in milliseconds when a `working` pane was declared stalled: no status
+    /// report for `[agents] stall_after`. Set only on a pane's effective status; the next report
+    /// clears it.
+    pub stalled_since_ms: Option<u64>,
 }
 
 impl WireAgentStatus {
@@ -129,6 +123,33 @@ impl WireAgentStatus {
             id: None,
             updated_at_ms,
             state_since_ms: updated_at_ms,
+            stalled_since_ms: None,
+        }
+    }
+
+    /// Whether this is a `working` status that has gone quiet for `[agents] stall_after`.
+    pub const fn is_stalled(&self) -> bool {
+        self.stalled_since_ms.is_some()
+    }
+
+    /// The state as shown to people and scripts: `stalled` for a stalled `working` status.
+    pub const fn display_state(&self) -> &'static str {
+        if self.is_stalled() {
+            "stalled"
+        } else {
+            self.state.as_str()
+        }
+    }
+
+    /// Urgency in the attention queue (`0` = most urgent): `waiting > error > stalled > done`.
+    /// `None` when the status needs no user (`idle`, or `working` that hasn't stalled).
+    pub const fn attention_rank(&self) -> Option<u8> {
+        match self.state {
+            WireAgentState::Waiting => Some(0),
+            WireAgentState::Error => Some(1),
+            WireAgentState::Working if self.is_stalled() => Some(2),
+            WireAgentState::Done => Some(3),
+            WireAgentState::Working | WireAgentState::Idle => None,
         }
     }
 }
@@ -722,6 +743,13 @@ pub enum WireEventKind {
         status: Option<Box<WireAgentStatus>>,
         effective: Option<Box<WireAgentStatus>>,
     },
+    /// A `working` pane sent no status report for `[agents] stall_after`. `status` is its
+    /// effective status with `stalled_since_ms` set; the next report clears it (`status.changed`).
+    ProgramStatusStalled {
+        tab: Option<TabId>,
+        pane: PaneId,
+        status: Box<WireAgentStatus>,
+    },
     ConfigReloaded,
     /// A pane's agent session record was set, replaced or cleared (`session: None`).
     AgentSessionChanged {
@@ -760,6 +788,7 @@ impl WireEventKind {
         "pane.progress",
         "pane.command_finished",
         "status.changed",
+        "status.stalled",
         "config.reloaded",
         "agent.session_changed",
         "agent.turn_finished",
@@ -791,6 +820,7 @@ impl WireEventKind {
             Self::PaneProgress { .. } => "pane.progress",
             Self::PaneCommandFinished { .. } => "pane.command_finished",
             Self::ProgramStatusChanged { .. } => "status.changed",
+            Self::ProgramStatusStalled { .. } => "status.stalled",
             Self::ConfigReloaded => "config.reloaded",
             Self::AgentSessionChanged { .. } => "agent.session_changed",
             Self::AgentTurnFinished { .. } => "agent.turn_finished",
@@ -1382,10 +1412,13 @@ pub enum ClientMsg {
         title: Option<String>,
         message: String,
     },
-    /// Event-driven wait until target pane(s) reach one of `states` (or vanish).
+    /// Event-driven wait until target pane(s) reach one of `states`, or stall when `stalled`
+    /// (or vanish).
     WaitForStatus {
         targets: Vec<PaneId>,
         states: Vec<WireAgentState>,
+        /// Also match a `working` pane once it is stalled (`WireAgentStatus::stalled_since_ms`).
+        stalled: bool,
         any: bool,
     },
     CloseTab {
@@ -1419,7 +1452,8 @@ pub enum ClientMsg {
         tab: Option<TabId>,
     },
     /// List panes whose agent needs attention, most urgent first
-    /// (`waiting`, then `error`, then `done`; oldest `state_since_ms` first within each).
+    /// (`waiting`, then `error`, then stalled `working`, then `done`; oldest `state_since_ms` first
+    /// within each).
     QueryAttention,
     /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd) in a Neovim already
     /// running in `pane`'s tab (only that tab). Replies `EditorOpenResult`.

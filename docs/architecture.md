@@ -124,14 +124,16 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Title bar** | A GPU-drawn client-side title bar (move, resize edges, minimize/maximize/close, window menu) on compositors without server-side decorations such as GNOME; `window.titlebar = false` hides it ([ADR-0012](adr/0012-client-side-title-bar.md)). No wire change. |
 | **7E.1** (v27) | Neovim follow mode: shared `iskra-nvim` crate, `ClientMsg::FindEditor` / `ServerMsg::EditorCandidates` (zero blocking I/O on the daemon), `iskra editor reveal` (`--from-claude-hook` for `Edit`/`MultiEdit`/`Write`/`Read`), `contrib/claude-plugin/hooks/agent-follow.sh`, and `contrib/nvim/iskra-follow.lua`. |
 | **Pane padding** (v28) | Pixel layout: the server splits the window in pixels and pads every pane's grid by `window.padding` (`WireViewport`, `PanePlacement::area`), instead of packing cells edge to edge ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). |
+| **7D.1** (v29) | Stall detection: a `working` agent with no status report for `[agents] stall_after` (default 10 min) is stalled. One one-shot timer per working pane, `stalled_since_ms` on the effective `WireAgentStatus`, the `status.stalled` event, attention order `waiting > error > stalled > done`, `iskra wait --stalled`, and a `◌ stalled 12m` sidebar badge. |
 
 ## Roadmap
 
-**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A (sending output and agent replies to agents, the `iskra` skill, the Agent Turn Protocol), 7B.0 (the JSON parser), 7E.1 (Neovim follow mode), and 7G.2 are in. Still to come:
+**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A (sending output and agent replies to agents, the `iskra` skill, the Agent Turn Protocol), 7B.0 (the JSON parser), 7D.1 (stall detection), 7E.1 (Neovim follow mode), and 7G.2 are in. Still to come:
 
 - **7B**: permission prompts and questions as a request/response protocol, answered from the sidebar (and optionally Neovim diff review).
 - **7C**: pane annotations, a prompt queue delivered one item per `done`, a review popup and a live diffstat.
-- **7D**: stall detection, a "while you were away" digest and a cost/context meter.
+- **7D**: a "while you were away" digest and a cost/context meter (7D.1 stall detection is in; its
+  hook-less heuristic and loop hint are not).
 - **7F**: per-worktree environment and ports, a sandbox per layout pane, focus-aware CPU weight and parked agents.
 - **7G.1**: turn recording and replay (exploratory).
 

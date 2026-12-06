@@ -26,7 +26,9 @@ use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
 use crate::pane_geom::{Area, PaneGeom};
 use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
-use crate::sidebar::{SidebarHitbox, SidebarRow, SidebarState, agent_state_glyph, format_elapsed};
+use crate::sidebar::{
+    SidebarHitbox, SidebarRow, SidebarState, agent_status_elapsed, agent_status_glyph,
+};
 use crate::text::{ATLAS_SIZE, AtlasEntry, PositionedGlyph, TextEngine};
 use crate::titlebar::{Decorations, TitlebarButton};
 
@@ -2060,7 +2062,7 @@ impl GpuRenderer {
                                 .as_ref()
                                 .map(|a| a.state)
                                 .unwrap_or(WireAgentState::Idle);
-                            let glyph = agent_state_glyph(state);
+                            let glyph = agent.as_ref().map_or("·", agent_status_glyph);
                             let glyph_color = Self::agent_status_color(state, colors);
                             text.shape_label(
                                 glyph,
@@ -2082,9 +2084,7 @@ impl GpuRenderer {
                             let elapsed = agent
                                 .as_ref()
                                 .filter(|a| a.state != WireAgentState::Idle)
-                                .map(|a| {
-                                    format!(" {}", format_elapsed(chrome.now_ms, a.state_since_ms))
-                                })
+                                .map(|a| format!(" {}", agent_status_elapsed(chrome.now_ms, a)))
                                 .unwrap_or_default();
                             let label = if *name == tab_index.to_string() {
                                 format!("{tab_index}{elapsed}{suffix}")
@@ -2418,8 +2418,8 @@ impl GpuRenderer {
                         .map(|a| {
                             format!(
                                 " {} {}",
-                                agent_state_glyph(a.state),
-                                format_elapsed(chrome.now_ms, a.state_since_ms)
+                                agent_status_glyph(a),
+                                agent_status_elapsed(chrome.now_ms, a)
                             )
                         })
                         .unwrap_or_default();
@@ -2800,7 +2800,7 @@ impl GpuRenderer {
                                 .as_ref()
                                 .map(|a| a.state)
                                 .unwrap_or(WireAgentState::Idle);
-                            let glyph = agent_state_glyph(state);
+                            let glyph = agent.as_ref().map_or("·", agent_status_glyph);
                             text.shape_label(
                                 glyph,
                                 (card_x + 28.0, y + 3.0),
@@ -2810,9 +2810,9 @@ impl GpuRenderer {
                             );
                             let detail = if let Some(st) = agent.as_ref() {
                                 if let Some(summary) = Self::format_agent_badge_text(st) {
-                                    format!("  [{}] {summary}", st.state.as_str())
+                                    format!("  [{}] {summary}", st.display_state())
                                 } else if st.state != WireAgentState::Idle {
-                                    format!("  [{}]", st.state.as_str())
+                                    format!("  [{}]", st.display_state())
                                 } else if let Some(proc) = process.as_deref() {
                                     format!("  {proc}")
                                 } else {

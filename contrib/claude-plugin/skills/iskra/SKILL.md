@@ -36,7 +36,7 @@ id instead.
 ```bash
 iskra status --json          # every session, tab and pane: process, cwd, agent state
 iskra status api-tests       # just one target
-iskra attention --json       # agents waiting for the user, then errored, then done
+iskra attention --json       # agents waiting for the user, then errored, stalled, then done
 iskra capture 42 -n 80       # the last 80 lines of a pane, scrollback included
 iskra capture 42 --last-output   # output of the last finished shell command (needs OSC 133 prompts)
 iskra capture 42 --last-turn     # the last reply of the agent in pane 42, as clean text (add --json for metadata)
@@ -44,7 +44,8 @@ iskra capture 42 --last-turn     # the last reply of the agent in pane 42, as cl
 
 In `iskra status --json`, each pane has `id`, `process`, `cwd`, `focused`, and an `agent` object
 with `state` (`working`, `waiting`, `done`, `error`, `idle`) and `state_since_ms` when an agent
-reports its status.
+reports its status. `stalled_since_ms` is set on a `working` agent that has sent no status report
+for `[agents] stall_after` (default 10 minutes): it is probably stuck.
 
 ## Act
 
@@ -81,6 +82,7 @@ Waiting on agent status is event-driven, not polling:
 ```bash
 iskra wait 42 --status done --timeout 1800            # until pane 42's agent is done
 iskra wait 42 43 --any --timeout 600                  # until either one changes state
+iskra wait 42 --stalled --timeout 3600                # until done, waiting, error, or stalled
 iskra send 42 "run the tests" --enter --wait --until done,error --timeout 1800
 ```
 

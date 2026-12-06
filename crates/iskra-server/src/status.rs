@@ -28,6 +28,10 @@ struct StoredRecord {
 pub struct ProgramStatusStore {
     /// Key `""` is the root record; non-empty keys are `/`-separated hierarchical IDs.
     records: BTreeMap<String, StoredRecord>,
+    /// When the latest report (any record, including a clear) arrived.
+    last_report_ms: u64,
+    /// Set by [`Self::mark_stalled`] while the pane is `working`; any report clears it.
+    stalled_since_ms: Option<u64>,
 }
 
 impl ProgramStatusStore {
@@ -50,6 +54,8 @@ impl ProgramStatusStore {
         updated_at_ms: u64,
     ) {
         let key = id.unwrap_or_default();
+        self.last_report_ms = updated_at_ms;
+        self.stalled_since_ms = None;
         let Some(state) = state else {
             if key.is_empty() {
                 self.records.clear();
@@ -127,6 +133,26 @@ impl ProgramStatusStore {
         None
     }
 
+    /// When the latest status report arrived (`0` before the first).
+    pub fn last_report_ms(&self) -> u64 {
+        self.last_report_ms
+    }
+
+    /// Whether [`Self::mark_stalled`] fired since the latest report.
+    pub fn is_stalled(&self) -> bool {
+        self.stalled_since_ms.is_some()
+    }
+
+    /// Declare the pane stalled at `now_ms` (shown on the effective status while it is `working`).
+    pub fn mark_stalled(&mut self, now_ms: u64) {
+        self.stalled_since_ms = Some(now_ms);
+    }
+
+    /// The aggregated pane state, without materializing the record.
+    pub fn effective_state(&self) -> Option<WireAgentState> {
+        self.effective_record().map(|(_, rec)| rec.state)
+    }
+
     fn materialize(&self, key: &str, rec: &StoredRecord) -> WireAgentStatus {
         WireAgentStatus {
             state: rec.state,
@@ -138,6 +164,7 @@ impl ProgramStatusStore {
             id: (!key.is_empty()).then(|| key.to_string()),
             updated_at_ms: rec.updated_at_ms,
             state_since_ms: rec.state_since_ms,
+            stalled_since_ms: None,
         }
     }
 
@@ -165,6 +192,23 @@ impl ProgramStatusStore {
     /// Priority order: `Waiting (blocked) > Error > Working > Done > Idle`,
     /// breaking ties by latest `updated_at_ms`.
     pub fn effective_status(&self) -> Option<WireAgentStatus> {
+        let (key, rec) = self.effective_record()?;
+        let mut status = self.materialize(key, rec);
+        if status.state == WireAgentState::Idle
+            && status.message.is_empty()
+            && status.title.is_none()
+            && status.app.is_none()
+            && status.id.is_none()
+        {
+            return None;
+        }
+        if status.state == WireAgentState::Working {
+            status.stalled_since_ms = self.stalled_since_ms;
+        }
+        Some(status)
+    }
+
+    fn effective_record(&self) -> Option<(&str, &StoredRecord)> {
         let mut best: Option<(&str, &StoredRecord)> = None;
         for (k, rec) in &self.records {
             let replace = match best {
@@ -179,18 +223,7 @@ impl ProgramStatusStore {
                 best = Some((k.as_str(), rec));
             }
         }
-        let (key, rec) = best?;
-        let status = self.materialize(key, rec);
-        if status.state == WireAgentState::Idle
-            && status.message.is_empty()
-            && status.title.is_none()
-            && status.app.is_none()
-            && status.id.is_none()
-        {
-            None
-        } else {
-            Some(status)
-        }
+        best
     }
 }
 

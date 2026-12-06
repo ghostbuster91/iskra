@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use calloop::channel as loop_channel;
 use calloop::generic::Generic;
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use iskra_config::Config;
 use iskra_proto::debug::IpcDebug;
@@ -185,6 +186,8 @@ struct Pane {
     /// Rows last published to clients, for scroll reuse (`row_copies`).
     row_shadow: RowShadow,
     pty_token: Option<RegistrationToken>,
+    /// One-shot stall timer, armed while the pane is `working` and not yet stalled (7D.1).
+    stall_timer: Option<RegistrationToken>,
     perf: PanePerf,
 }
 
@@ -352,6 +355,7 @@ struct StatusWaiter {
     client_id: ClientId,
     targets: Vec<PaneId>,
     states: Vec<WireAgentState>,
+    stalled: bool,
     any: bool,
 }
 
@@ -394,6 +398,8 @@ struct ServerState {
     scrollback_lines: usize,
     config_shell: Option<String>,
     graphics: KittyGraphicsOptions,
+    /// `[agents] stall_after`: a `working` pane with no status report for this long is stalled.
+    stall_after: Option<Duration>,
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, ClientConn>,
@@ -474,6 +480,7 @@ impl ServerState {
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
         let graphics = graphics_options(&cfg.graphics);
+        let stall_after = cfg.agents.stall_after;
         Self {
             loop_handle,
             socket_path,
@@ -484,6 +491,7 @@ impl ServerState {
             scrollback_lines,
             config_shell,
             graphics,
+            stall_after,
             sessions: HashMap::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
@@ -2236,9 +2244,10 @@ impl ServerState {
             ClientMsg::WaitForStatus {
                 targets,
                 states,
+                stalled,
                 any,
             } => {
-                if targets.is_empty() || states.is_empty() {
+                if targets.is_empty() || (states.is_empty() && !stalled) {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::WaitResult {
@@ -2251,6 +2260,7 @@ impl ServerState {
                         client_id,
                         targets,
                         states,
+                        stalled,
                         any,
                     });
                     self.resolve_waiters();
@@ -2657,6 +2667,7 @@ impl ServerState {
                         }
                         self.scrollback_lines = cfg.terminal.scrollback_lines;
                         self.config_shell = cfg.terminal.shell.clone();
+                        self.stall_after = cfg.agents.stall_after;
                         let graphics = graphics_options(&cfg.graphics);
                         let graphics_changed = graphics != self.graphics;
                         self.graphics = graphics;
@@ -2853,6 +2864,7 @@ impl ServerState {
                 kitty: PaneKitty::default(),
                 row_shadow: RowShadow::default(),
                 pty_token: Some(token),
+                stall_timer: None,
                 perf: PanePerf::default(),
             },
         );
@@ -3657,9 +3669,76 @@ impl ServerState {
             status: status_snapshot.map(Box::new),
             effective: effective_snapshot.map(Box::new),
         });
+        self.arm_stall_timer(pane_id);
         self.broadcast_layout_and_frames(sid, false);
         self.broadcast_overview_if_needed();
         self.resolve_waiters();
+    }
+
+    /// Arm the pane's one-shot stall timer if it is `working` and none is armed. Re-reports while
+    /// armed only move `last_report_ms`; the timer re-arms itself to the new deadline (7D.1).
+    fn arm_stall_timer(&mut self, pane_id: PaneId) {
+        let Some(after) = self.stall_after else {
+            return;
+        };
+        let Some(p) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        if p.stall_timer.is_some()
+            || p.status_store.effective_state() != Some(WireAgentState::Working)
+        {
+            return;
+        }
+        let timer = Timer::from_duration(after);
+        p.stall_timer = self
+            .loop_handle
+            .insert_source(timer, move |_, _, state: &mut ServerState| {
+                state.on_stall_timer(pane_id)
+            })
+            .ok();
+    }
+
+    fn on_stall_timer(&mut self, pane_id: PaneId) -> TimeoutAction {
+        let after = self.stall_after;
+        let want_event = self.event_subscriber_count > 0;
+        let Some(p) = self.panes.get_mut(&pane_id) else {
+            return TimeoutAction::Drop;
+        };
+        let (Some(after), Some(WireAgentState::Working), false) = (
+            after,
+            p.status_store.effective_state(),
+            p.status_store.is_stalled(),
+        ) else {
+            p.stall_timer = None;
+            return TimeoutAction::Drop;
+        };
+        let now = Self::unix_now_ms();
+        let deadline = p
+            .status_store
+            .last_report_ms()
+            .saturating_add(after.as_millis() as u64);
+        if now < deadline {
+            return TimeoutAction::ToDuration(Duration::from_millis(deadline - now));
+        }
+        p.stall_timer = None;
+        p.status_store.mark_stalled(now);
+        let (sid, tab) = (p.session_id, p.tab_id);
+        let status = if want_event {
+            p.status_store.effective_status()
+        } else {
+            None
+        };
+        if let Some(status) = status {
+            self.emit_session_event(sid, || WireEventKind::ProgramStatusStalled {
+                tab,
+                pane: pane_id,
+                status: Box::new(status),
+            });
+        }
+        self.broadcast_layout_and_frames(sid, false);
+        self.broadcast_overview_if_needed();
+        self.resolve_waiters();
+        TimeoutAction::Drop
     }
 
     /// An in-band `OSC 7502` message (independent of `OSC 7501`).
@@ -3836,7 +3915,9 @@ impl ServerState {
                         let status = pane.status_store.effective_status().unwrap_or_else(|| {
                             WireAgentStatus::simple(WireAgentState::Idle, "", 0)
                         });
-                        if waiter.states.contains(&status.state) {
+                        if waiter.states.contains(&status.state)
+                            || (waiter.stalled && status.is_stalled())
+                        {
                             matched.push((pid, status));
                         }
                     }
@@ -4064,7 +4145,7 @@ impl ServerState {
         Some(job_tx)
     }
 
-    /// Panes whose agent needs the user, most urgent first: `waiting`, `error`, `done`,
+    /// Panes whose agent needs the user, most urgent first: `waiting`, `error`, stalled, `done`,
     /// and within each state the one that has been in it longest.
     fn build_attention_queue(&self) -> Vec<AttentionItem> {
         let mut items: Vec<AttentionItem> = Vec::new();
@@ -4080,7 +4161,7 @@ impl ServerState {
                         .panes
                         .get(&pid)
                         .and_then(|p| p.status_store.effective_status())
-                        .filter(|st| st.state.attention_rank().is_some())
+                        .filter(|st| st.attention_rank().is_some())
                     else {
                         continue;
                     };
@@ -4098,7 +4179,7 @@ impl ServerState {
         }
         items.sort_by_key(|it| {
             (
-                it.status.state.attention_rank(),
+                it.status.attention_rank(),
                 it.status.state_since_ms,
                 it.session.0,
                 it.pane.0,
@@ -6850,6 +6931,7 @@ mod tests {
             &ClientMsg::WaitForStatus {
                 targets: vec![pane],
                 states: vec![WireAgentState::Done],
+                stalled: false,
                 any: false,
             },
         )
@@ -8104,6 +8186,114 @@ mod tests {
             Some(ServerMsg::Error { .. }) => {}
             other => panic!("expected Error for unknown pane, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quiet_working_agent_stalls_until_its_next_report() {
+        let srv = TestServer::start_with_config("[agents]\nstall_after = \"300ms\"\n");
+        let mut ctl = srv.connect();
+        let mut spawn = |name: &str| -> PaneId {
+            match rpc(
+                &mut ctl,
+                &ClientMsg::NewSession {
+                    name: name.to_string(),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+                    pinned: true,
+                    hidden: false,
+                },
+            ) {
+                ServerMsg::PaneCreated { pane, .. } => pane,
+                other => panic!("expected PaneCreated, got {other:?}"),
+            }
+        };
+        let worker = spawn("worker");
+        let finished = spawn("finished");
+        let mut ctl = srv.connect();
+        let report = |ctl: &mut UnixStream, pane: PaneId, state: WireAgentState| {
+            let msg = ClientMsg::SetAgentStatus {
+                pane,
+                id: None,
+                state: Some(state),
+                kind: None,
+                progress: None,
+                app: Some("claude-code".into()),
+                title: None,
+                message: "Bash".into(),
+            };
+            assert_eq!(rpc(ctl, &msg), ServerMsg::Ok);
+        };
+
+        let mut sub = srv.connect();
+        let filters = vec!["status.stalled".to_string()];
+        let subscribe = ClientMsg::SubscribeEvents {
+            enabled: true,
+            session: None,
+            filters,
+        };
+        assert_eq!(rpc(&mut sub, &subscribe), ServerMsg::Ok);
+        let next_stall = |sub: &mut UnixStream| match read_frame_blocking::<_, ServerMsg>(sub) {
+            Ok(Some(ServerMsg::Event(ev))) => match ev.kind {
+                WireEventKind::ProgramStatusStalled { pane, status, .. } => (pane, status),
+                other => panic!("expected status.stalled, got {other:?}"),
+            },
+            other => panic!("expected an event, got {other:?}"),
+        };
+        // `stalled` alone (no states) is a valid wait: it matches only a stall.
+        let mut waiter = srv.connect();
+        let wait = ClientMsg::WaitForStatus {
+            targets: vec![worker],
+            states: Vec::new(),
+            stalled: true,
+            any: false,
+        };
+        write_frame_blocking(&mut waiter, &wait).unwrap();
+
+        report(&mut ctl, finished, WireAgentState::Done);
+        report(&mut ctl, worker, WireAgentState::Working);
+
+        let (pane, status) = next_stall(&mut sub);
+        assert_eq!(pane, worker);
+        assert_eq!(status.state, WireAgentState::Working);
+        let stalled_at = status.stalled_since_ms.expect("stalled_since_ms");
+        assert!(stalled_at >= status.updated_at_ms + 300);
+        match read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap() {
+            Some(ServerMsg::WaitResult { matched, gone }) => {
+                assert!(gone.is_empty());
+                assert_eq!(matched.len(), 1);
+                assert_eq!(matched[0].0, worker);
+                assert_eq!(matched[0].1.display_state(), "stalled");
+            }
+            other => panic!("expected WaitResult, got {other:?}"),
+        }
+        // Attention order: stalled before done.
+        let attention = |ctl: &mut UnixStream| match rpc(ctl, &ClientMsg::QueryAttention) {
+            ServerMsg::AttentionQueue(items) => items
+                .iter()
+                .map(|it| (it.pane, it.status.display_state()))
+                .collect::<Vec<_>>(),
+            other => panic!("expected AttentionQueue, got {other:?}"),
+        };
+        assert_eq!(
+            attention(&mut ctl),
+            vec![(worker, "stalled"), (finished, "done")]
+        );
+
+        // The next report clears the stall and re-arms the timer.
+        report(&mut ctl, worker, WireAgentState::Working);
+        assert_eq!(attention(&mut ctl), vec![(finished, "done")]);
+        let (pane, status) = next_stall(&mut sub);
+        assert_eq!(pane, worker);
+        assert!(status.stalled_since_ms.expect("stalled again") > stalled_at);
+
+        // Leaving `working` clears it for good.
+        report(&mut ctl, worker, WireAgentState::Done);
+        assert_eq!(
+            attention(&mut ctl),
+            vec![(finished, "done"), (worker, "done")]
+        );
     }
 
     fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {

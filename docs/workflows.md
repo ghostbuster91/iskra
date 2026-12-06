@@ -54,6 +54,32 @@ session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wr
 - `AGENT_APP` sets `app=`, which picks the **Approve** key (`[notifications.approve_keys]`). The
   `permission` kind is what shows the **Approve** button.
 
+### 1.1. Stalled agents
+
+A `working` agent that sends no status report for `[agents] stall_after` (default `10m`) is marked
+**stalled**. The signal is time since the last report, not output silence: Claude Code redraws its
+spinner all the time, but its hooks re-report `working` on every tool call, so no tool call for ten
+minutes is the real stall.
+
+```toml
+[agents]
+stall_after = "10m"   # "90s", "1h", "500ms", a number of seconds, or "off"
+```
+
+- The sidebar and tab pills show `◌ stalled 12m` (time since the last report), and `iskra status` /
+  `iskra attention` show `stalled` in the STATUS column.
+- `iskra attention` and `Ctrl+b a` order agents `waiting > error > stalled > done`.
+- The effective status gains `stalled_since_ms` (when the stall was declared) in `iskra status --json`,
+  `iskra attention --json`, `iskra wait` results and events. `state` stays `working`.
+- The `status.stalled` event fires once per stall: `{"type":"status.stalled",…,"tab":3,"pane":12,
+  "status":{"state":"working",…,"stalled_since_ms":1764400000000}}`.
+- `iskra wait <targets> --stalled` also wakes on a stall (on top of `done`, `waiting` and `error`);
+  `--status stalled` waits for a stall only. `iskra send … --wait --until done,stalled` works the same.
+- The next report of any kind clears the stall (`status.changed`), and a new stall can follow.
+
+The server arms one one-shot timer per `working` pane. Re-reports only move the deadline, and the
+timer re-arms itself when it fires early. There is no global tick and nothing on the PTY read path.
+
 ---
 
 ## 1.5. Shell Integration (zsh)
@@ -127,6 +153,7 @@ iskra attention --json
 # Zero-polling event-driven wait (exits 0 on match, 124 on timeout, 7 if pane exits)
 iskra wait feat-auth api-tests --any --timeout 1800
 iskra wait feat-auth --status working --timeout 60
+iskra wait feat-auth --stalled --timeout 3600     # done / waiting / error, or stalled (§1.1)
 
 # Safe send (refuses panes in `waiting` state with exit 3 unless --force)
 iskra send feat-auth "run cargo test" --enter --wait --timeout 600
@@ -163,7 +190,7 @@ iskra events --json --filter status.changed | while IFS= read -r ev; do
 done
 ```
 
-Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`), `layout` (`layout.changed`), `status` (`status.changed`), and `config` (`config.reloaded`).
+Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), and `config` (`config.reloaded`).
 
 ---
 

@@ -19,6 +19,9 @@ pub enum SidebarTarget {
     },
 }
 
+// Rows are rebuilt per overview into one short-lived `Vec`; boxing the tab row would only add
+// an allocation per tab.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
     Session {
@@ -147,6 +150,25 @@ pub fn preview_lines(captured: &str) -> Vec<String> {
         .collect();
     kept.reverse();
     kept
+}
+
+/// Glyph for a status: `◌` for a stalled `working` agent, else [`agent_state_glyph`].
+pub fn agent_status_glyph(st: &WireAgentStatus) -> &'static str {
+    if st.is_stalled() {
+        "◌"
+    } else {
+        agent_state_glyph(st.state)
+    }
+}
+
+/// Time label next to the glyph: time in state, or `stalled 12m` (since the last status report)
+/// for a stalled agent.
+pub fn agent_status_elapsed(now_ms: u64, st: &WireAgentStatus) -> String {
+    if st.is_stalled() {
+        format!("stalled {}", format_elapsed(now_ms, st.updated_at_ms))
+    } else {
+        format_elapsed(now_ms, st.state_since_ms)
+    }
 }
 
 pub fn agent_state_glyph(state: WireAgentState) -> &'static str {
@@ -902,6 +924,22 @@ mod tests {
         assert_eq!(format_elapsed(2 * 3_600_000 + 5 * 60_000, 0), "2h05m");
         assert_eq!(format_elapsed(3 * 86_400_000, 0), "3d");
         assert_eq!(format_elapsed(0, 5_000), "0s");
+        let mut st = WireAgentStatus::simple(WireAgentState::Working, "", 60_000);
+        assert_eq!(
+            (
+                agent_status_glyph(&st),
+                agent_status_elapsed(120_000, &st).as_str()
+            ),
+            ("●", "1m")
+        );
+        st.stalled_since_ms = Some(660_000);
+        assert_eq!(
+            (
+                agent_status_glyph(&st),
+                agent_status_elapsed(780_000, &st).as_str()
+            ),
+            ("◌", "stalled 12m")
+        );
 
         let screen = "old\n╭────╮\n│ Allow edit? │\n│ ❯ 1. Yes    │\n│   2. No     │\n╰────╯\n\n\n";
         assert_eq!(

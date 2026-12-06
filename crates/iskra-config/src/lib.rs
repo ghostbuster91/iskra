@@ -1183,7 +1183,11 @@ fn parse_notifications_section(
                     let mut states = Vec::new();
                     for item in items {
                         match item.as_str().and_then(WireAgentState::parse) {
-                            Some(st) if st.attention_rank().is_some() => {
+                            Some(
+                                st @ (WireAgentState::Waiting
+                                | WireAgentState::Error
+                                | WireAgentState::Done),
+                            ) => {
                                 if !states.contains(&st) {
                                     states.push(st);
                                 }

@@ -112,6 +112,10 @@ send_inline_max_bytes = 16384
 # Recent transcript turns and byte budget included in `iskra handoff` briefs.
 handoff_turns = 6
 handoff_max_bytes = 12288
+# A `working` agent that sends no status report (OSC 7501 / `iskra set-status`; Claude Code hooks
+# report on every tool call) for this long is marked stalled: `◌ stalled` in the sidebar, the
+# `status.stalled` event, `iskra wait --stalled`. "90s", "10m", "1h", or "off".
+stall_after = "10m"
 
 # Per-agent CLI argv templates for `iskra fork`, `iskra review`, and `iskra handoff`.
 # Placeholders (`{id}`, `{prompt}`, `{prompt?}`) are expanded per element without a shell.
