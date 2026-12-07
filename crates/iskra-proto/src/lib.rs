@@ -3,6 +3,18 @@
 //! Core invariant: PTY bytes are parsed ONCE inside `iskra-server` by `libghostty-vt`.
 //! Clients exchange structured input/control messages and dirty `RenderState` row diffs.
 
+// A panic in the daemon ends every session at once, so code it links never unwraps or panics
+// (ADR-0017). Tests may; `clippy.toml` allows it there.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+
+pub mod daemons;
 pub mod debug;
 pub mod framing;
 pub mod remote;
@@ -12,7 +24,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 30;
+/// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
+/// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1046,8 +1060,8 @@ pub struct ServerMsgImageDataRef<'a>(pub WireImageChunkRef<'a>);
 
 impl Serialize for ServerMsgImageDataRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Variant index 5 == `ServerMsg::ImageData` (verified by unit test).
-        serializer.serialize_newtype_variant("ServerMsg", 5, "ImageData", &self.0)
+        // Variant index 7 == `ServerMsg::ImageData` (verified by unit test).
+        serializer.serialize_newtype_variant("ServerMsg", 7, "ImageData", &self.0)
     }
 }
 
@@ -1202,11 +1216,24 @@ pub enum WireUiPromptResult {
     },
 }
 
+/// Requests from a client.
+///
+/// **Frozen prefix.** `postcard` encodes a variant as its index, so the first variants here and in
+/// [`ServerMsg`] keep their position and fields forever: they are how a client of any version
+/// talks to a daemon of any other version (`daemons`, ADR-0016). `Hello` has been variant 0 with a
+/// single `u32` since v1; `Inventory` is frozen from v31 ([`daemons::INVENTORY_SINCE`]). Add new
+/// variants after them; `stable_wire_prefix_never_changes` pins the bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
+    // --- frozen: index 0 ---
     Hello {
         protocol_version: u32,
     },
+    // --- frozen: index 1 ---
+    /// What a daemon holds, answered with `ServerMsg::Inventory` by any v31+ daemon whatever the
+    /// client's version, with or without `Hello` first.
+    Inventory,
+    // --- end of frozen prefix ---
     /// Attach to an existing named session, or create it if missing.
     Attach {
         session: Option<String>,
@@ -1554,11 +1581,22 @@ pub enum ClientMsg {
     },
 }
 
+/// Messages from the server. The first three variants are frozen; see [`ClientMsg`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMsg {
+    // --- frozen: index 0 ---
     Welcome {
         protocol_version: u32,
     },
+    // --- frozen: index 1 ---
+    Inventory(Inventory),
+    // --- frozen: index 2 ---
+    /// Also the reply to a `Hello` with another protocol version, so from v31 a mismatched client
+    /// reads a readable reason instead of a misdecoded frame.
+    Error {
+        message: String,
+    },
+    // --- end of frozen prefix ---
     Attached {
         session: SessionId,
         session_name: String,
@@ -1694,9 +1732,25 @@ pub enum ServerMsg {
         result: WireUiPromptResult,
     },
     Ok,
-    Error {
-        message: String,
-    },
+}
+
+/// Answer to `ClientMsg::Inventory`: enough to tell what an old daemon holds before stopping it.
+///
+/// Frozen like the variants that carry it: never add, remove or reorder fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inventory {
+    pub protocol_version: u32,
+    pub sessions: Vec<InventorySession>,
+}
+
+/// One session in an [`Inventory`]. Frozen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventorySession {
+    pub name: String,
+    pub tabs: u32,
+    /// Live panes, the floating popup included.
+    pub panes: u32,
+    pub attached_clients: u32,
 }
 
 /// Resolve the default Unix socket path for `iskra-server`.
@@ -1709,14 +1763,17 @@ pub fn default_socket_path() -> PathBuf {
     {
         return PathBuf::from(path);
     }
+    default_socket_dir().join(daemons::socket_file_name(PROTOCOL_VERSION))
+}
+
+/// Directory holding every version's `server-v{N}.sock`; ignores `ISKRA_SOCKET`.
+pub fn default_socket_dir() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
-        return PathBuf::from(runtime_dir)
-            .join("iskra")
-            .join(format!("server-v{PROTOCOL_VERSION}.sock"));
+        return PathBuf::from(runtime_dir).join("iskra");
     }
-    fallback_tmp_socket_dir().join(format!("server-v{PROTOCOL_VERSION}.sock"))
+    fallback_tmp_socket_dir()
 }
 
 fn fallback_tmp_socket_dir() -> PathBuf {
@@ -1743,6 +1800,47 @@ fn fallback_tmp_socket_dir() -> PathBuf {
 mod tests {
     use super::*;
     use crate::framing::{FrameReader, encode_frame};
+
+    /// The frozen prefix of `ClientMsg`/`ServerMsg` is how clients and daemons of different
+    /// versions still talk (ADR-0016). These bytes must never change; a failure here means a
+    /// frozen variant moved or changed shape.
+    #[test]
+    fn stable_wire_prefix_never_changes() {
+        fn bytes<T: serde::Serialize>(msg: &T) -> Vec<u8> {
+            postcard::to_stdvec(msg).unwrap()
+        }
+        assert_eq!(
+            bytes(&ClientMsg::Hello {
+                protocol_version: 300
+            }),
+            [0, 0xac, 0x02]
+        );
+        assert_eq!(bytes(&ClientMsg::Inventory), [1]);
+        assert_eq!(
+            bytes(&ServerMsg::Welcome {
+                protocol_version: 300
+            }),
+            [0, 0xac, 0x02]
+        );
+        assert_eq!(
+            bytes(&ServerMsg::Inventory(Inventory {
+                protocol_version: 29,
+                sessions: vec![InventorySession {
+                    name: "ab".to_string(),
+                    tabs: 2,
+                    panes: 3,
+                    attached_clients: 1,
+                }],
+            })),
+            [1, 29, 1, 2, b'a', b'b', 2, 3, 1]
+        );
+        assert_eq!(
+            bytes(&ServerMsg::Error {
+                message: "x".to_string()
+            }),
+            [2, 1, b'x']
+        );
+    }
 
     #[test]
     fn ids_are_comparable() {

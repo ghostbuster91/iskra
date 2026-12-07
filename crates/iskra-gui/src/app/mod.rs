@@ -1892,6 +1892,7 @@ impl AppCore {
     pub fn handle_server_msg(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Welcome { .. }
+            | ServerMsg::Inventory(_)
             | ServerMsg::Ok
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }

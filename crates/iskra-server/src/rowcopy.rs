@@ -305,20 +305,19 @@ impl RowShadow {
             if yu < rows && old_hashes[yu] == h && old_rows[yu] == *cells {
                 return false;
             }
-            let copy = winning_delta.is_some_and(|delta| {
-                let src = i32::from(*y) + delta;
-                yu < rows && (0..rows as i32).contains(&src) && {
-                    let src = src as usize;
-                    old_hashes[src] == h && old_rows[src] == *cells
-                }
-            });
-            if copy {
-                let src = (i32::from(*y) + winning_delta.unwrap()) as u16;
-                copies.push((*y, src));
-            } else {
-                kept_hashes.push(h);
+            let copy_from = winning_delta
+                .map(|delta| i32::from(*y) + delta)
+                .filter(|&src| {
+                    yu < rows && (0..rows as i32).contains(&src) && {
+                        let src = src as usize;
+                        old_hashes[src] == h && old_rows[src] == *cells
+                    }
+                });
+            match copy_from {
+                Some(src) => copies.push((*y, src as u16)),
+                None => kept_hashes.push(h),
             }
-            !copy
+            copy_from.is_none()
         });
         std::mem::swap(&mut self.new_hashes, &mut self.kept_hashes);
         if let Some(delta) = winning_delta {

@@ -189,7 +189,8 @@ pub fn decode_b64_text(encoded: &str, max_encoded: usize, max_decoded: usize) ->
             0 => 0,
             2 => 1,
             3 => 2,
-            _ => unreachable!(),
+            // `rem == 1` was rejected above.
+            _ => return None,
         };
     if decoded_len > max_decoded {
         return None;
@@ -251,14 +252,14 @@ pub fn encode_b64(input: &[u8]) -> String {
             out.push('=');
             out.push('=');
         }
-        [a, b] => {
+        // `as_chunks::<3>` leaves at most two; `..` only makes the match exhaustive.
+        [a, b, ..] => {
             let n = ((*a as u32) << 16) | ((*b as u32) << 8);
             out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
             out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
             out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
             out.push('=');
         }
-        _ => unreachable!(),
     }
     out
 }

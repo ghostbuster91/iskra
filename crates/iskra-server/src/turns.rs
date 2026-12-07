@@ -159,7 +159,7 @@ impl PaneTurns {
                 return None;
             }
         };
-        Some(self.commit(
+        self.commit(
             text,
             open.truncated,
             open.app,
@@ -168,7 +168,7 @@ impl PaneTurns {
             end_mark,
             now_ms,
             released,
-        ))
+        )
     }
 
     /// Discard the open turn `id`.
@@ -204,7 +204,7 @@ impl PaneTurns {
         end_mark: Option<MarkId>,
         now_ms: u64,
         released: &mut Vec<MarkId>,
-    ) -> &DoneTurn {
+    ) -> Option<&DoneTurn> {
         let (begin, prompt, open_app) = match self.open.take() {
             Some(o) if o.id == IPC_TURN_ID => (o.begin, o.prompt, o.app),
             other => {
@@ -241,7 +241,7 @@ impl PaneTurns {
         end: Option<MarkId>,
         now_ms: u64,
         released: &mut Vec<MarkId>,
-    ) -> &DoneTurn {
+    ) -> Option<&DoneTurn> {
         let lines = if text.is_empty() {
             0
         } else {
@@ -271,7 +271,8 @@ impl PaneTurns {
                 released.extend(old.end);
             }
         }
-        self.done.back().expect("just pushed")
+        // The loop above always keeps the turn just pushed.
+        self.done.back()
     }
 
     pub fn last_done(&self) -> Option<&DoneTurn> {
@@ -435,7 +436,9 @@ mod tests {
         assert!(t.end("3", None, None, 0, &mut rel).is_none());
         assert_eq!(t.last_done().unwrap().text.len(), MAX_TURN_BYTES - 1);
 
-        let ipc = t.end_ipc(None, "x".repeat(MAX_TURN_BYTES + 3), None, 0, &mut rel);
+        let ipc = t
+            .end_ipc(None, "x".repeat(MAX_TURN_BYTES + 3), None, 0, &mut rel)
+            .unwrap();
         assert!(ipc.meta.truncated);
         assert_eq!(ipc.text.len(), MAX_TURN_BYTES);
     }
@@ -450,13 +453,13 @@ mod tests {
             m(1),
             &mut rel,
         );
-        let d = t.end_ipc(None, "done".into(), m(2), 1, &mut rel);
+        let d = t.end_ipc(None, "done".into(), m(2), 1, &mut rel).unwrap();
         assert_eq!(d.meta.app.as_deref(), Some("claude-code"));
         assert_eq!(d.meta.prompt.as_deref(), Some("do it"));
         assert_eq!((d.begin, d.end), (m(1), m(2)));
 
         // End without a begin: no start mark.
-        let d = t.end_ipc(None, "again".into(), None, 2, &mut rel);
+        let d = t.end_ipc(None, "again".into(), None, 2, &mut rel).unwrap();
         assert_eq!(d.begin, None);
 
         for i in 0..MAX_HISTORY_TURNS as u64 {

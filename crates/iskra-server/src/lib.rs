@@ -1,5 +1,16 @@
 //! Headless multiplexer daemon owning PTYs, `libghostty-vt` terminals, and layout state.
 
+// A panic in the daemon ends every session at once, so code it links never unwraps or panics
+// (ADR-0017). Tests may; `clippy.toml` allows it there.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+
 pub mod convert;
 pub mod kitty;
 pub mod layout;
@@ -8,7 +19,9 @@ pub mod pty;
 pub mod rowcopy;
 pub mod server;
 pub mod status;
+// A test fixture for other crates' tests; failing loudly is its job.
 #[cfg(any(test, feature = "testing"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub mod testing;
 pub mod turns;
 

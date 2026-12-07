@@ -21,11 +21,12 @@ use iskra_config::Config;
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::{
-    AttentionItem, ClientMsg, LayoutSnapshot, PROTOCOL_VERSION, PaneId, PaneOverview,
-    PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis, TabId,
-    TabInfo, TabOverview, UiPromptId, WireAgentSession, WireAgentState, WireAgentStatus,
-    WireBlockSource, WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireTurnMeta,
-    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
+    AttentionItem, ClientMsg, Inventory, InventorySession, LayoutSnapshot, PROTOCOL_VERSION,
+    PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
+    SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
+    WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
+    WireEvent, WireEventKind, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult,
+    WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -801,6 +802,13 @@ impl ServerState {
         }
     }
 
+    /// For methods that return `io::Result`: a session that vanished is an error, not a panic.
+    fn session_mut(&mut self, id: SessionId) -> io::Result<&mut Session> {
+        self.sessions
+            .get_mut(&id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session no longer exists"))
+    }
+
     fn attached_client_count(&self, session_id: SessionId) -> u32 {
         self.clients
             .values()
@@ -1018,7 +1026,7 @@ impl ServerState {
     }
 
     fn handle_client_msg(&mut self, client_id: ClientId, msg: ClientMsg) -> bool {
-        if !matches!(msg, ClientMsg::Hello { .. })
+        if !matches!(msg, ClientMsg::Hello { .. } | ClientMsg::Inventory)
             && !self.clients.get(&client_id).is_some_and(|c| c.handshaked)
         {
             self.send_to_client(
@@ -1051,6 +1059,27 @@ impl ServerState {
                     &ServerMsg::Welcome {
                         protocol_version: PROTOCOL_VERSION,
                     },
+                );
+            }
+            // Frozen and version-independent (ADR-0016): any client may ask, handshake or not.
+            ClientMsg::Inventory => {
+                let mut sessions: Vec<&Session> = self.sessions.values().collect();
+                sessions.sort_by_key(|s| s.id.0);
+                let sessions = sessions
+                    .into_iter()
+                    .map(|s| InventorySession {
+                        name: s.name.clone(),
+                        tabs: s.tabs.len() as u32,
+                        panes: u32::from(s.pane_count()),
+                        attached_clients: self.attached_client_count(s.id),
+                    })
+                    .collect();
+                self.send_to_client(
+                    client_id,
+                    &ServerMsg::Inventory(Inventory {
+                        protocol_version: PROTOCOL_VERSION,
+                        sessions,
+                    }),
                 );
             }
             ClientMsg::Attach { session, viewport } => {
@@ -1660,7 +1689,9 @@ impl ServerState {
                 if let Some(pos) = existing_pos {
                     let prev_tab = self.sessions[&sid].active_tab().id;
                     let prev = self.sessions[&sid].focused_pane();
-                    self.sessions.get_mut(&sid).unwrap().active_tab_idx = pos;
+                    if let Some(s) = self.sessions.get_mut(&sid) {
+                        s.active_tab_idx = pos;
+                    }
                     let (new_tab_id, new_slot, new_name, next) = {
                         let s = &self.sessions[&sid];
                         let t = s.active_tab();
@@ -1844,7 +1875,9 @@ impl ServerState {
                     return true;
                 };
                 let (prev, next, moved, unzoomed) = {
-                    let s = &mut self.sessions.get_mut(&sid).unwrap();
+                    let Some(s) = self.sessions.get_mut(&sid) else {
+                        return true;
+                    };
                     let cur = s.focused_pane();
                     if s.floating.is_some() {
                         (cur, cur, false, false)
@@ -1949,10 +1982,7 @@ impl ServerState {
                 let changed = self
                     .sessions
                     .get_mut(&sid)
-                    .unwrap()
-                    .active_tab_mut()
-                    .tree
-                    .resize_pane(target, dir, delta);
+                    .is_some_and(|s| s.active_tab_mut().tree.resize_pane(target, dir, delta));
                 if changed {
                     let tab_id = self.sessions[&sid].active_tab().id;
                     self.apply_session_layout_sizes(sid);
@@ -2340,7 +2370,9 @@ impl ServerState {
                 if let Some((sid, pos)) = target {
                     let prev_tab = self.sessions[&sid].active_tab().id;
                     let prev = self.sessions[&sid].focused_pane();
-                    self.sessions.get_mut(&sid).unwrap().active_tab_idx = pos;
+                    if let Some(s) = self.sessions.get_mut(&sid) {
+                        s.active_tab_idx = pos;
+                    }
                     let (new_tab_id, new_slot, new_name, next) = {
                         let s = &self.sessions[&sid];
                         let t = s.active_tab();
@@ -2444,7 +2476,9 @@ impl ServerState {
                     return true;
                 };
                 let swapped = {
-                    let s = self.sessions.get_mut(&sid).unwrap();
+                    let Some(s) = self.sessions.get_mut(&sid) else {
+                        return true;
+                    };
                     let bounds = s.viewport_bounds();
                     let tab = s.active_tab_mut();
                     let src = pane.unwrap_or(tab.active_pane);
@@ -2481,7 +2515,13 @@ impl ServerState {
                     return true;
                 };
                 let is_active_tab = self.sessions[&sid].active_tab_idx == tab_idx;
-                let tab = &mut self.sessions.get_mut(&sid).unwrap().tabs[tab_idx];
+                let Some(tab) = self
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(|s| s.tabs.get_mut(tab_idx))
+                else {
+                    return true;
+                };
                 let tab_id = tab.id;
                 if tab.tree.swap(a, b) {
                     self.emit_layout_changed(sid, tab_id);
@@ -2504,7 +2544,9 @@ impl ServerState {
                     );
                     return true;
                 };
-                let s = self.sessions.get_mut(&sid).unwrap();
+                let Some(s) = self.sessions.get_mut(&sid) else {
+                    return true;
+                };
                 let tab_idx = match tab {
                     None => Some(s.active_tab_idx),
                     Some(id) => s.tabs.iter().position(|t| t.id == id),
@@ -3165,7 +3207,7 @@ impl ServerState {
             active_pane: pane_id,
             zoomed: false,
         };
-        let s = self.sessions.get_mut(&session_id).unwrap();
+        let s = self.session_mut(session_id)?;
         let insert_pos = s.tabs.partition_point(|t| t.slot < target_slot);
         s.tabs.insert(insert_pos, tab);
         if focus {
@@ -3250,7 +3292,7 @@ impl ServerState {
         )?;
 
         {
-            let s = self.sessions.get_mut(&session_id).unwrap();
+            let s = self.session_mut(session_id)?;
             let tab = &mut s.tabs[tab_idx];
             tab.zoomed = false;
             tab.tree.split(target_pane, new_pane, axis, ratio);
@@ -3328,7 +3370,7 @@ impl ServerState {
         let popup_cwd_owned = effective_cwd
             .map(str::to_string)
             .or_else(|| self.pane_cwd(pane_id));
-        self.sessions.get_mut(&session_id).unwrap().floating = Some(FloatingPane {
+        self.session_mut(session_id)?.floating = Some(FloatingPane {
             pane_id,
             width_pct,
             height_pct,
@@ -3927,7 +3969,7 @@ impl ServerState {
                     now,
                     &mut released,
                 );
-                Some(finished_info(turn, want_meta))
+                turn.map(|t| finished_info(t, want_meta))
             }
             WireTurnOp::Abort => {
                 if let Some(t) = p.turns.as_mut() {
@@ -4598,11 +4640,13 @@ impl ServerState {
             let mut update = Some(update);
             let last_idx = targets.len() - 1;
             for (idx, &cid) in targets.iter().enumerate() {
+                // Clone for all but the last client, which takes the original.
                 let msg = if idx == last_idx {
-                    update.take().unwrap()
+                    update.take()
                 } else {
-                    update.as_ref().unwrap().clone()
+                    update.clone()
                 };
+                let Some(msg) = msg else { break };
                 self.send_pane_frame_to_client(cid, msg);
             }
         }
@@ -4708,11 +4752,13 @@ impl ServerState {
         let mut update = Some(update);
         let last_idx = targets.len().saturating_sub(1);
         for (idx, &cid) in targets.iter().enumerate() {
+            // Clone for all but the last client, which takes the original.
             let frame_msg = if idx == last_idx {
-                update.take().unwrap()
+                update.take()
             } else {
-                update.as_ref().unwrap().clone()
+                update.clone()
             };
+            let Some(frame_msg) = frame_msg else { break };
             let seq = self.send_pane_frame_to_client(cid, frame_msg);
             if let Some(sms) = snap_ms
                 && let Some(pane) = self.panes.get_mut(&pane_id)
@@ -8127,6 +8173,60 @@ mod tests {
             }
         }
         assert!(saw_reset, "expected OSC 111 default_bg reset");
+    }
+
+    #[test]
+    fn other_versions_get_a_readable_mismatch_and_an_inventory() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "work".into(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                pinned: true,
+                hidden: true,
+            },
+        )
+        .unwrap();
+        read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap();
+
+        // A client of another version reads the frozen `Error`, not a misdecoded frame.
+        let mut old = UnixStream::connect(srv.socket()).unwrap();
+        old.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write_frame_blocking(
+            &mut old,
+            &ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION - 1,
+            },
+        )
+        .unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut old).unwrap() {
+            Some(ServerMsg::Error { message }) => {
+                assert!(message.contains("protocol mismatch"), "{message}");
+            }
+            other => panic!("expected mismatch Error, got {other:?}"),
+        }
+
+        // `iskra daemons` / the GUI see the session without a handshake.
+        let probes = iskra_proto::daemons::probe_dir(srv.dir(), crate::testing::WAIT_TIMEOUT);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].socket, srv.socket());
+        assert_eq!(
+            probes[0].state,
+            iskra_proto::daemons::DaemonState::Live {
+                pid: Some(std::process::id()),
+                sessions: Some(vec![InventorySession {
+                    name: "work".into(),
+                    tabs: 1,
+                    panes: 1,
+                    attached_clients: 0,
+                }]),
+            }
+        );
     }
 
     #[test]

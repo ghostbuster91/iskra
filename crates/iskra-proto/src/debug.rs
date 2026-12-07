@@ -56,6 +56,7 @@ impl ClientMsg {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Hello { .. } => "Hello",
+            Self::Inventory => "Inventory",
             Self::Attach { .. } => "Attach",
             Self::Detach { .. } => "Detach",
             Self::ResizeViewport { .. } => "ResizeViewport",
@@ -138,6 +139,7 @@ impl ServerMsg {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Welcome { .. } => "Welcome",
+            Self::Inventory { .. } => "Inventory",
             Self::Attached { .. } => "Attached",
             Self::LayoutUpdate { .. } => "LayoutUpdate",
             Self::OverviewUpdate { .. } => "OverviewUpdate",

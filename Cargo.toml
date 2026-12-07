@@ -26,6 +26,59 @@ iskra-vt = { path = "crates/iskra-vt" }
 iskra-server = { path = "crates/iskra-server" }
 iskra-gui = { path = "crates/iskra-gui" }
 
+# Architecture policy, checked by `cargo test -p iskra-config architecture` (ADR-0017).
+#
+# Every direct normal or build dependency of each workspace crate, internal or external. A new
+# dependency is added here first, where review sees it.
+[workspace.metadata.architecture.allowed-dependencies]
+iskra-proto = ["libc", "postcard", "serde"]
+iskra-config = ["iskra-proto"]
+iskra-nvim = ["libc"]
+iskra-vt = ["memchr", "pkg-config", "png"]
+iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc"]
+iskra-gui = [
+    "bytemuck",
+    "calloop",
+    "cosmic-text",
+    "cursor-icon",
+    "iskra-config",
+    "iskra-proto",
+    "iskra-vt",
+    "libc",
+    "pollster",
+    "raw-window-handle",
+    "smithay-client-toolkit",
+    "wayland-backend",
+    "wgpu",
+    "zbus",
+]
+# Git worktree automation lives here and nowhere else; the CLI never links the daemon or VT.
+iskra-cli = ["iskra-config", "iskra-nvim", "iskra-proto", "libc"]
+iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt"]
+iskra-wlinput = ["wayland-client", "wayland-protocols-misc", "wayland-protocols-wlr", "xkbcommon"]
+
+# Test-only dependencies beyond the ones above.
+[workspace.metadata.architecture.allowed-dev-dependencies]
+iskra-cli = ["iskra-server"]
+iskra-gui = ["iskra-server"]
+
+# Crates that may never appear anywhere in a crate's dependency tree (resolved through
+# Cargo.lock; a trailing `*` matches a prefix). The daemon stays headless: no Wayland, GPU, text
+# shaping or D-Bus, so a panic or a heavy dependency in GUI code can never reach it.
+[workspace.metadata.architecture.forbidden-transitive]
+iskra-server = [
+    "iskra-cli",
+    "iskra-gui",
+    "cosmic-text",
+    "smithay-*",
+    "wayland-*",
+    "wgpu*",
+    "xkbcommon*",
+    "zbus*",
+]
+iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "wayland-*", "wgpu*"]
+iskra-proto = ["iskra-*"]
+
 [workspace.lints.clippy]
 all = "warn"
 

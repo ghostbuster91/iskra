@@ -165,6 +165,22 @@ iskra capture feat-auth -n 80
 
 Targets accept numeric pane IDs (`42` or `%42`), `tab_name`, or `session:tab_name`.
 
+### Sessions left on an older daemon (`iskra daemons`)
+
+Each protocol version runs its own daemon on `server-v{N}.sock`. After an upgrade that bumps the
+version, the old daemon keeps its sessions; `iskra status`, `iskra ls` and a GUI startup toast say
+so (`note: 1 session on an older iskra-server (v30)`).
+
+```bash
+iskra daemons                 # every daemon: version, pid, sessions, and how to attach with its own iskra-gui
+iskra daemons --json
+iskra daemons stop v30        # lists what ends, asks, then SIGTERM (--yes in scripts); `old` = every older one
+iskra daemons prune           # remove socket files of daemons that are gone
+```
+
+The attach line runs the old build's `iskra-gui` (found next to the daemon's `/proc/<pid>/exe`), which
+still speaks its protocol. See [ADR-0016](adr/0016-version-independent-daemon-discovery.md).
+
 ---
 
 ## 3.5. General Real-Time Event Stream (`iskra events`)

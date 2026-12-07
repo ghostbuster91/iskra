@@ -55,7 +55,8 @@ impl TestServer {
             .mode(0o700)
             .create(&dir)
             .unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
-        let socket = dir.join("server.sock");
+        // Named like a real daemon's socket so `iskra_proto::daemons` finds it in `dir`.
+        let socket = dir.join(iskra_proto::daemons::socket_file_name(PROTOCOL_VERSION));
         let config_path = dir.join("config.toml");
         if let Some(toml) = config {
             std::fs::write(&config_path, toml).expect("write test config");

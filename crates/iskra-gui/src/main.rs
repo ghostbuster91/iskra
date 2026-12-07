@@ -16,7 +16,7 @@ use iskra_gui::notify::NotifierEvent;
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_proto::remote::RemoteTarget;
-use iskra_proto::{WireKeyAction, default_socket_path};
+use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path};
 
 mod wayland;
 use wayland::keys::{evdev_to_ghostty_key, input_mods, key_input};
@@ -1017,6 +1017,19 @@ fn main() -> std::process::ExitCode {
             ServerClient::connect_or_spawn(&socket_path).expect("connect to or spawn iskra-server")
         }
     };
+    // After an upgrade the previous daemon keeps its sessions on its own socket (ADR-0016).
+    let initial_toast = initial_toast.or_else(|| {
+        if remote.is_some() {
+            return None;
+        }
+        let probes =
+            daemons::probe_others(&default_socket_dir(), &socket_path, daemons::PROBE_TIMEOUT);
+        daemons::others_summary(&probes, &socket_path).map(|summary| Toast {
+            title: "Sessions on another iskra-server".to_string(),
+            body: format!("{summary}. `iskra daemons` lists them, with how to attach or stop."),
+            expires_at: Instant::now() + Duration::from_secs(12),
+        })
+    });
     let core = AppCore::start(AppInit {
         config,
         config_path: config_path.clone(),

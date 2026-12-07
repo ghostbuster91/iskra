@@ -3,6 +3,17 @@
 //! All `Terminal` and `RenderState` handles are intentionally `!Send` and `!Sync`,
 //! matching `libghostty-vt`'s single-threaded ownership model.
 
+// A panic in the daemon ends every session at once, so code it links never unwraps or panics
+// (ADR-0017). Tests may; `clippy.toml` allows it there.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+
 mod ffi;
 pub mod kitty_graphics;
 pub mod osc133;

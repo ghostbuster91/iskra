@@ -1,0 +1,4 @@
+# The daemon-linked crates deny unwrap/expect/panic (ADR-0017); tests may still use them.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

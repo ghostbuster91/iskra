@@ -6,6 +6,17 @@
 //! single msgpack-rpc *notification* (no reply to wait for), verifying socket type and
 //! `SO_PEERCRED` so a wedged or spoofed socket can never stall or hijack the caller.
 
+// A panic in the daemon ends every session at once, so code it links never unwraps or panics
+// (ADR-0017). Tests may; `clippy.toml` allows it there.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;

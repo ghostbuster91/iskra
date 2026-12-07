@@ -18,6 +18,8 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0013](0013-pixel-layout-with-per-pane-padding.md) | Pixel Layout with Per-Pane Padding | Accepted |
 | [0014](0014-remote-attach-over-ssh.md) | Remote Attach over an OpenSSH Control Master and Unix-Socket Forward | Accepted |
 | [0015](0015-pane-views-separate-from-layout.md) | Pane Views Are Separate from Layout | Accepted |
+| [0016](0016-version-independent-daemon-discovery.md) | Version-Independent Daemon Discovery | Accepted |
+| [0017](0017-enforced-crate-boundaries-and-panic-free-daemon.md) | Enforced Crate Boundaries and a Panic-Free Daemon | Accepted |
 
 Numbers 0007–0009 are unused.
 

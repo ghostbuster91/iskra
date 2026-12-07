@@ -901,6 +901,7 @@ dependencies = [
 name = "iskra-proto"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "postcard",
  "serde",
 ]

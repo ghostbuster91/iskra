@@ -2,6 +2,7 @@
 //! agent statuses, declarative layouts, and git worktrees (`iskra wt`).
 
 mod agent;
+mod daemons;
 mod editor;
 mod handoff;
 mod harness;
@@ -600,6 +601,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra trust [path]                       Trust a project-local .iskra.toml (by SHA-256 digest)\n  \
            iskra untrust [path]                     Revoke trust for a project-local .iskra.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
+           iskra daemons [--json]                   List every iskra-server, including ones an upgrade left on an older protocol\n  \
+           iskra daemons stop <vN|old> [--yes]      Stop an older daemon and end its sessions (asks first)\n  \
+           iskra daemons prune                      Remove socket files of daemons that are gone\n  \
            iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground";
 
 fn format_event_human(ev: &WireEvent) -> String {
@@ -1164,6 +1168,9 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("ls") | Some("list-sessions") => {
             let as_json = args.iter().skip(1).any(|a| a == "--json");
+            if !as_json {
+                daemons::print_others_note(&socket);
+            }
             match rpc(&socket, ClientMsg::ListSessions) {
                 Ok(ServerMsg::Sessions(sessions)) => {
                     if as_json {
@@ -1305,6 +1312,9 @@ fn main() {
                 } else if !a.starts_with('-') {
                     filters.push(a.clone());
                 }
+            }
+            if !as_json {
+                daemons::print_others_note(&socket);
             }
             let overview = get_overview_or_fail(&socket);
             let filtered: Vec<SessionOverview> = if filters.is_empty() {
@@ -2733,6 +2743,7 @@ fn main() {
                 fail("usage: iskra config <path|init [--force]|validate [path]|themes>");
             }
         },
+        Some("daemons") => daemons::run(&args[1..], &socket),
         Some("kill-session") => {
             let target = args
                 .get(1)

@@ -65,8 +65,7 @@ impl Pty {
 
         let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let program = cfg.program.unwrap_or(&default_shell);
-        let prog_c =
-            CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").expect("valid cstr"));
+        let prog_c = CString::new(program).unwrap_or_else(|_| c"/bin/sh".to_owned());
         let mut argv_c: Vec<CString> = Vec::with_capacity(1 + cfg.args.len());
         argv_c.push(prog_c.clone());
         for a in cfg.args {
