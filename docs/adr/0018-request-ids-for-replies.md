@@ -40,7 +40,7 @@ message or a self-recursive `Box<ClientMsg>` / `Box<ServerMsg>`:
   for, and finishes it when its reply arrives. A pane exiting or a session switch drops pending
   text requests; pastes always finish.
 
-`PROTOCOL_VERSION` 31 → 32. Both variants sit after the frozen prefix (ADR-0016).
+`PROTOCOL_VERSION` 32 → 33. Both variants sit after the frozen prefix (ADR-0016).
 
 ## Consequences
 
@@ -50,5 +50,5 @@ message or a self-recursive `Box<ClientMsg>` / `Box<ServerMsg>`:
 - New request types opt in by adding a variant to `WireRequest` (and `WireReply` if needed) and
   answering it in `answer_request`; their replies need no new correlation code.
 - No heap indirection (`Box`) and no recursion risk on the wire.
-- A wire change: after upgrading, sessions on the v31 daemon are reached through `iskra daemons`
+- A wire change: after upgrading, sessions on the v32 daemon are reached through `iskra daemons`
   (ADR-0016) until they end.
