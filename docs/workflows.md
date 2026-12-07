@@ -728,3 +728,4 @@ iskra remote build-box --close                 # end a --detach connection
   frame waits for the previous one's acknowledgement, so on a slow link the frame rate follows
   the round-trip time. Input is sent immediately.
 - `ISKRA_SSH` overrides the `ssh` program (the e2e smoke uses it with a test config).
+- **Direct stdio bridge (`iskra stdio`):** `iskra stdio [--socket PATH] [--no-spawn]` bridges raw `stdin`/`stdout` bytes directly to the local `iskra-server` Unix socket (auto-spawning a detached daemon unless `--no-spawn` is passed), for tools or custom transports speaking `iskra-proto` directly over `ssh -T <host> iskra stdio`.

@@ -10,6 +10,7 @@ mod json;
 mod json_parse;
 mod remote;
 mod skill;
+mod stdio;
 mod turn;
 mod wt;
 
@@ -604,6 +605,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra daemons [--json]                   List every iskra-server, including ones an upgrade left on an older protocol\n  \
            iskra daemons stop <vN|old> [--yes]      Stop an older daemon and end its sessions (asks first)\n  \
            iskra daemons prune                      Remove socket files of daemons that are gone\n  \
+           iskra stdio [--socket PATH] [--no-spawn] Bridge stdin/stdout to the local iskra-server socket\n  \
            iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground";
 
 fn format_event_human(ev: &WireEvent) -> String {
@@ -2767,6 +2769,11 @@ fn main() {
         }
         Some("remote") => remote::main(&args[1..]),
         Some("ensure-server") => remote::ensure_server_main(),
+        Some("stdio") => {
+            if let Err(e) = stdio::run_stdio(&socket, &args[1..]) {
+                fail(e);
+            }
+        }
         Some("server") => {
             let srv = find_sibling_binary("iskra-server");
             let status = Command::new(&srv)
