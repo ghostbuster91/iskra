@@ -1467,6 +1467,15 @@ impl GpuRenderer {
         }
     }
 
+    /// Colour of a status glyph or underline: stalled agents get their own colour.
+    fn agent_color(st: Option<&iskra_proto::WireAgentStatus>, colors: &ChromeColors) -> [f32; 4] {
+        match st {
+            Some(st) if st.is_stalled() => colors.status_stalled,
+            Some(st) => Self::agent_status_color(st.state, colors),
+            None => colors.status_idle,
+        }
+    }
+
     fn agent_status_color(state: WireAgentState, colors: &ChromeColors) -> [f32; 4] {
         match state {
             WireAgentState::Working => colors.status_working,
@@ -2114,12 +2123,8 @@ impl GpuRenderer {
                                         colors.active_border,
                                     ));
                                 }
-                                let state = agent
-                                    .as_ref()
-                                    .map(|a| a.state)
-                                    .unwrap_or(WireAgentState::Idle);
                                 let glyph = agent.as_ref().map_or("·", agent_status_glyph);
-                                let glyph_color = Self::agent_status_color(state, colors);
+                                let glyph_color = Self::agent_color(agent.as_ref(), colors);
                                 text.shape_label(
                                     glyph,
                                     (14.0, y + 2.0),
@@ -2510,13 +2515,13 @@ impl GpuRenderer {
                             bar_h - 6.0,
                             pill_bg,
                         ));
-                        if let Some(st) = agent_state {
+                        if agent_state.is_some() {
                             self.instances.push(Instance::solid(
                                 cursor_x,
                                 bar_y + bar_h - 5.0,
                                 pill_w,
                                 2.0,
-                                Self::agent_status_color(st, colors),
+                                Self::agent_color(t.agent.as_ref(), colors),
                             ));
                         }
                         text.shape_label(
@@ -2863,16 +2868,12 @@ impl GpuRenderer {
                                 process,
                                 ..
                             } => {
-                                let state = agent
-                                    .as_ref()
-                                    .map(|a| a.state)
-                                    .unwrap_or(WireAgentState::Idle);
                                 let glyph = agent.as_ref().map_or("·", agent_status_glyph);
                                 text.shape_label(
                                     glyph,
                                     (card_x + 28.0, y + 3.0),
                                     true,
-                                    Self::agent_status_color(state, colors),
+                                    Self::agent_color(agent.as_ref(), colors),
                                     &mut sw_glyphs,
                                 );
                                 let detail = if let Some(st) = agent.as_ref() {

@@ -31,7 +31,7 @@ pub struct ProgramStatusStore {
     /// When the latest report (any record, including a clear) arrived.
     last_report_ms: u64,
     /// Set by [`Self::mark_stalled`] while the pane is `working`; any report clears it.
-    stalled_since_ms: Option<u64>,
+    quiet_since_ms: Option<u64>,
 }
 
 impl ProgramStatusStore {
@@ -55,7 +55,7 @@ impl ProgramStatusStore {
     ) {
         let key = id.unwrap_or_default();
         self.last_report_ms = updated_at_ms;
-        self.stalled_since_ms = None;
+        self.quiet_since_ms = None;
         let Some(state) = state else {
             if key.is_empty() {
                 self.records.clear();
@@ -137,19 +137,20 @@ impl ProgramStatusStore {
         None
     }
 
-    /// When the latest status report arrived (`0` before the first).
-    pub fn last_report_ms(&self) -> u64 {
-        self.last_report_ms
-    }
-
     /// Whether [`Self::mark_stalled`] fired since the latest report.
     pub fn is_stalled(&self) -> bool {
-        self.stalled_since_ms.is_some()
+        self.quiet_since_ms.is_some()
     }
 
-    /// Declare the pane stalled at `now_ms` (shown on the effective status while it is `working`).
-    pub fn mark_stalled(&mut self, now_ms: u64) {
-        self.stalled_since_ms = Some(now_ms);
+    /// Declare the pane stalled (shown on the effective status while it is `working`). The stall
+    /// counts from the latest report, the moment the pane went quiet.
+    pub fn mark_stalled(&mut self) {
+        self.quiet_since_ms = Some(self.last_report_ms);
+    }
+
+    /// Undo [`Self::mark_stalled`] without a report (the stall threshold changed).
+    pub fn clear_stall(&mut self) {
+        self.quiet_since_ms = None;
     }
 
     /// The aggregated pane state, without materializing the record.
@@ -168,7 +169,7 @@ impl ProgramStatusStore {
             id: (!key.is_empty()).then(|| key.to_string()),
             updated_at_ms: rec.updated_at_ms,
             state_since_ms: rec.state_since_ms,
-            stalled_since_ms: None,
+            quiet_since_ms: None,
         }
     }
 
@@ -207,7 +208,7 @@ impl ProgramStatusStore {
             return None;
         }
         if status.state == WireAgentState::Working {
-            status.stalled_since_ms = self.stalled_since_ms;
+            status.quiet_since_ms = self.quiet_since_ms;
         }
         Some(status)
     }

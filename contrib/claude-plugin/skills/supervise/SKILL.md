@@ -65,7 +65,7 @@ exited: tell the user and stop.
 claims; the screen says what it is doing now.
 
 ```bash
-iskra status 42 --json        # agent.state, agent.message, state_since_ms, stalled_since_ms
+iskra status 42 --json        # agent.state, agent.message, state_since_ms, quiet_since_ms
 iskra capture 42 --last-turn  # its last reply, as clean text
 iskra capture 42 -n 60        # the screen and recent scrollback
 ```
@@ -78,7 +78,7 @@ iskra capture 42 -n 60        # the screen and recent scrollback
 | `done`, goal not met | It stopped short (asked "should I continue?", listed remaining steps, or ended a sub-task). Send one instruction that names the next step. If it asked a real question about scope, design, or anything destructive, **hand off**. | `--status working --timeout 120`, then step 1 |
 | `waiting` | A permission prompt or a question for the user. **Never answer it**: `iskra send` refuses anyway, and iskra already alerts the user. Note it and wait. | `--status working,done,error --timeout 540` |
 | `error` | Read the screen. One retry instruction is allowed if the cause is clearly transient (a network blip, a flaky test it can rerun). Otherwise **hand off**. | `--status working --timeout 120`, then step 1 |
-| `stalled` | Check the screen first (below). Busy: don't nudge. Stuck: one nudge. Note its `stalled_since_ms` either way. | `--status done,waiting,error --timeout 540` |
+| `stalled` | Check the screen first (below). Busy: don't nudge. Stuck: one nudge. Note its `quiet_since_ms` either way. | `--status done,waiting,error --timeout 540` |
 
 ### A stalled worker: check the screen before nudging
 
@@ -124,8 +124,8 @@ iskra send 42 "Continue with the remaining step: wire the parser into src/main.r
   still be sitting in its input box.
 - A stalled worker is still `working`, so `--status working` returns at once and proves nothing.
   After a stall nudge, wait as the table says. When that wait times out, read `iskra status --json`:
-  the same `stalled_since_ms` as before the nudge means the worker hasn't reported since, so the
-  nudge didn't land: **hand off**. A different `stalled_since_ms` is a new stall: check the screen
+  the same `quiet_since_ms` as before the nudge means the worker hasn't reported since, so the
+  nudge didn't land: **hand off**. A different `quiet_since_ms` is a new stall: check the screen
   again.
 
 ## Handing off and stopping

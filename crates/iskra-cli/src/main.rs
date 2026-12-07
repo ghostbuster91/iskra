@@ -61,6 +61,9 @@ fn parse_wait_states(spec: &str, flag: &str) -> (Vec<WireAgentState>, bool) {
             );
         }
     }
+    if states.is_empty() && !stalled {
+        fail(format!("{flag} needs at least one status"));
+    }
     (states, stalled)
 }
 
@@ -437,11 +440,7 @@ pub(crate) fn spawn_layout_tab(
 
 /// Start of the AGE column: time in state, or since the last report for a stalled agent.
 fn status_age_since(st: &WireAgentStatus) -> u64 {
-    if st.is_stalled() {
-        st.updated_at_ms
-    } else {
-        st.state_since_ms
-    }
+    st.quiet_since_ms.unwrap_or(st.state_since_ms)
 }
 
 fn format_age_ms(since_ms: u64) -> String {
@@ -566,7 +565,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra fork [pane] --wt [BRANCH] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab\n  \
            iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
            iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [-b] [--json]  Hand the task to another agent with a brief\n  \
-           iskra attention [--json]                 List agents needing you: waiting, then error, then done (longest first)\n  \
+           iskra attention [--json]                 List agents needing you: waiting, then error, stalled, then done (longest first)\n  \
            iskra wait <target...> [--status S] [--stalled] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
@@ -753,10 +752,10 @@ fn format_event_human(ev: &WireEvent) -> String {
             }
         }
         WireEventKind::ProgramStatusStalled { pane, status, .. } => format!(
-            "pane={} stalled app={} since={}",
+            "pane={} stalled app={} quiet_since={}",
             pane.0,
             status.app.as_deref().unwrap_or("-"),
-            status.stalled_since_ms.unwrap_or(0)
+            status.quiet_since_ms.unwrap_or(0)
         ),
         WireEventKind::AgentSessionChanged { pane, session, .. } => match session {
             Some(s) => format!("pane={} app={} id={}", pane.0, s.app, s.id),
@@ -1579,10 +1578,8 @@ fn main() {
                             .get(i)
                             .unwrap_or_else(|| fail("missing value after --status"));
                         let (parsed, with_stall) = parse_wait_states(spec, "--status");
-                        if !parsed.is_empty() || with_stall {
-                            states = parsed;
-                            stalled |= with_stall;
-                        }
+                        states = parsed;
+                        stalled |= with_stall;
                     }
                     "--stalled" => stalled = true,
                     "--any" => any = true,

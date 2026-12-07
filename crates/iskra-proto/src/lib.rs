@@ -120,10 +120,10 @@ pub struct WireAgentStatus {
     ///
     /// Unlike `updated_at_ms`, re-reporting the same state (e.g. a new `msg=`) keeps it.
     pub state_since_ms: u64,
-    /// Unix timestamp in milliseconds when a `working` pane was declared stalled: no status
-    /// report for `[agents] stall_after`. Set only on a pane's effective status; the next report
-    /// clears it.
-    pub stalled_since_ms: Option<u64>,
+    /// Set on a `working` pane that sent no status report for `[agents] stall_after`: the Unix
+    /// timestamp in milliseconds of its last report, the moment it went quiet. Set only on a
+    /// pane's effective status; the next report clears it.
+    pub quiet_since_ms: Option<u64>,
 }
 
 impl WireAgentStatus {
@@ -138,13 +138,13 @@ impl WireAgentStatus {
             id: None,
             updated_at_ms,
             state_since_ms: updated_at_ms,
-            stalled_since_ms: None,
+            quiet_since_ms: None,
         }
     }
 
     /// Whether this is a `working` status that has gone quiet for `[agents] stall_after`.
     pub const fn is_stalled(&self) -> bool {
-        self.stalled_since_ms.is_some()
+        self.quiet_since_ms.is_some()
     }
 
     /// The state as shown to people and scripts: `stalled` for a stalled `working` status.
@@ -765,7 +765,7 @@ pub enum WireEventKind {
         effective: Option<Box<WireAgentStatus>>,
     },
     /// A `working` pane sent no status report for `[agents] stall_after`. `status` is its
-    /// effective status with `stalled_since_ms` set; the next report clears it (`status.changed`).
+    /// effective status with `quiet_since_ms` set; the next report clears it (`status.changed`).
     ProgramStatusStalled {
         tab: Option<TabId>,
         pane: PaneId,
@@ -1453,7 +1453,7 @@ pub enum ClientMsg {
     WaitForStatus {
         targets: Vec<PaneId>,
         states: Vec<WireAgentState>,
-        /// Also match a `working` pane once it is stalled (`WireAgentStatus::stalled_since_ms`).
+        /// Also match a `working` pane once it is stalled (`WireAgentStatus::quiet_since_ms`).
         stalled: bool,
         any: bool,
     },

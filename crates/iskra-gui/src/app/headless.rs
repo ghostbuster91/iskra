@@ -47,7 +47,15 @@ pub struct Harness {
 impl Harness {
     /// Start a server, attach a GUI to session `main` and wait for its first pane.
     pub fn start(name: &str) -> Self {
-        let server = TestServer::start();
+        Self::start_with_server(name, TestServer::start())
+    }
+
+    /// [`Self::start`] with a server whose config file holds `toml`.
+    pub fn start_with_server_config(name: &str, toml: &str) -> Self {
+        Self::start_with_server(name, TestServer::start_with_config(toml))
+    }
+
+    fn start_with_server(name: &str, server: TestServer) -> Self {
         // Returns once the socket accepts connections.
         drop(server.connect());
         Self::attach(name, Rc::new(server))

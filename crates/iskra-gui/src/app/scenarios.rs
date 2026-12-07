@@ -585,3 +585,48 @@ fn the_attention_key_jumps_to_a_waiting_agent_in_another_tab() {
         (core.focused_pane == Some(agent) && layout.active_tab == agent_tab).then_some(())
     });
 }
+
+#[test]
+fn a_quiet_working_agent_shows_as_stalled_until_it_reports_again() {
+    let mut h = Harness::start_with_server_config(
+        "a_quiet_working_agent_shows_as_stalled_until_it_reports_again",
+        "[agents]\nstall_after = \"1s\"\n",
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    let report = "printf '\\033]7501;state=working:app=claude-code\\033\\\\'\n";
+    // The pane's effective status: whether it is stalled, and the glyph and label the tab pill
+    // and sidebar draw for it.
+    let pane_status = |core: &crate::app::AppCore| {
+        let layout = core.layout.as_ref()?;
+        let st = layout
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)?
+            .agent
+            .clone()?;
+        Some((
+            st.is_stalled(),
+            crate::sidebar::agent_status_glyph(&st),
+            // Five minutes after the last report.
+            crate::sidebar::agent_status_elapsed(st.updated_at_ms + 5 * 60_000, &st),
+        ))
+    };
+
+    h.type_text(report);
+    h.wait_until("the agent working", |core, _| {
+        pane_status(core).filter(|(stalled, ..)| !stalled)
+    });
+    let (_, glyph, label) = h.wait_until("the quiet agent marked stalled", |core, _| {
+        pane_status(core).filter(|(stalled, ..)| *stalled)
+    });
+    assert_eq!((glyph, label.as_str()), ("◌", "stalled 5m"));
+
+    // Any report clears the stall, and a new one follows once the agent goes quiet again.
+    h.type_text(report);
+    h.wait_until("the stall cleared by the report", |core, _| {
+        pane_status(core).filter(|(stalled, ..)| !stalled)
+    });
+    h.wait_until("the agent stalled again", |core, _| {
+        pane_status(core).filter(|(stalled, ..)| *stalled)
+    });
+}

@@ -161,13 +161,19 @@ pub fn agent_status_glyph(st: &WireAgentStatus) -> &'static str {
     }
 }
 
+/// Start of the time label: time in state, or since the last status report for a stalled agent.
+pub fn agent_status_since(st: &WireAgentStatus) -> u64 {
+    st.quiet_since_ms.unwrap_or(st.state_since_ms)
+}
+
 /// Time label next to the glyph: time in state, or `stalled 12m` (since the last status report)
 /// for a stalled agent.
 pub fn agent_status_elapsed(now_ms: u64, st: &WireAgentStatus) -> String {
+    let elapsed = format_elapsed(now_ms, agent_status_since(st));
     if st.is_stalled() {
-        format!("stalled {}", format_elapsed(now_ms, st.updated_at_ms))
+        format!("stalled {elapsed}")
     } else {
-        format_elapsed(now_ms, st.state_since_ms)
+        elapsed
     }
 }
 
@@ -221,6 +227,7 @@ fn tab_matches_filter(t: &iskra_proto::TabOverview, sess_matches: bool, needle: 
         || tab_process(t).is_some_and(|p| contains_ascii_icase(p, needle))
         || t.agent.as_ref().is_some_and(|a| {
             a.state.as_str().contains(needle)
+                || a.display_state().contains(needle)
                 || contains_ascii_icase(&a.message, needle)
                 || a.title
                     .as_deref()
@@ -937,7 +944,7 @@ mod tests {
             ),
             ("●", "1m")
         );
-        st.stalled_since_ms = Some(660_000);
+        st.quiet_since_ms = Some(60_000);
         assert_eq!(
             (
                 agent_status_glyph(&st),

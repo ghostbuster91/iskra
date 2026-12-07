@@ -44,8 +44,9 @@ iskra capture 42 --last-turn     # the last reply of the agent in pane 42, as cl
 
 In `iskra status --json`, each pane has `id`, `process`, `cwd`, `focused`, and an `agent` object
 with `state` (`working`, `waiting`, `done`, `error`, `idle`) and `state_since_ms` when an agent
-reports its status. `stalled_since_ms` is set on a `working` agent that has sent no status report
-for `[agents] stall_after` (default 10 minutes): it is probably stuck.
+reports its status. A `working` agent that has sent no status report for `[agents] stall_after`
+(default 10 minutes) is stalled, probably stuck: it gains `quiet_since_ms`, the time of its last
+report.
 
 ## Act
 

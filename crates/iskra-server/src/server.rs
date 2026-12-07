@@ -190,6 +190,9 @@ struct Pane {
     pty_token: Option<RegistrationToken>,
     /// One-shot stall timer, armed while the pane is `working` and not yet stalled (7D.1).
     stall_timer: Option<RegistrationToken>,
+    /// Monotonic time of the latest status report: the stall deadline is measured from it, so a
+    /// wall-clock step neither delays nor hastens a stall.
+    last_status_report: Option<Instant>,
     perf: PanePerf,
 }
 
@@ -2406,7 +2409,16 @@ impl ServerState {
                 stalled,
                 any,
             } => {
-                if targets.is_empty() || (states.is_empty() && !stalled) {
+                if states.is_empty() && stalled && self.stall_after.is_none() {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "stall detection is off: set `[agents] stall_after` to wait \
+                                      for a stall"
+                                .to_string(),
+                        },
+                    );
+                } else if targets.is_empty() || (states.is_empty() && !stalled) {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::WaitResult {
@@ -2844,7 +2856,7 @@ impl ServerState {
                         }
                         self.scrollback_lines = cfg.terminal.scrollback_lines;
                         self.config_shell = cfg.terminal.shell.clone();
-                        self.stall_after = cfg.agents.stall_after;
+                        self.set_stall_after(cfg.agents.stall_after);
                         let graphics = graphics_options(&cfg.graphics);
                         let graphics_changed = graphics != self.graphics;
                         self.graphics = graphics;
@@ -3078,6 +3090,7 @@ impl ServerState {
                 row_shadow: RowShadow::default(),
                 pty_token: Some(token),
                 stall_timer: None,
+                last_status_report: None,
                 perf: PanePerf::default(),
             },
         );
@@ -3937,6 +3950,7 @@ impl ServerState {
             self.panes.get_mut(&pane_id).map(|p| {
                 p.status_store
                     .apply(id, state, kind, progress, app, title, message, now);
+                p.last_status_report = Some(Instant::now());
                 let (st, eff) = if self.event_subscriber_count > 0 {
                     (
                         p.status_store.status_for(record_id_for_event.as_deref()),
@@ -3964,8 +3978,10 @@ impl ServerState {
         self.resolve_waiters();
     }
 
-    /// Arm the pane's one-shot stall timer if it is `working` and none is armed. Re-reports while
-    /// armed only move `last_report_ms`; the timer re-arms itself to the new deadline (7D.1).
+    /// Arm the pane's one-shot stall timer if it is `working`, not stalled, and none is armed.
+    /// It fires at the stall deadline (`last_status_report + stall_after`, at once if that has
+    /// passed). Re-reports while armed only move `last_status_report`; the timer re-arms itself to
+    /// the new deadline (7D.1).
     fn arm_stall_timer(&mut self, pane_id: PaneId) {
         let Some(after) = self.stall_after else {
             return;
@@ -3973,12 +3989,16 @@ impl ServerState {
         let Some(p) = self.panes.get_mut(&pane_id) else {
             return;
         };
+        let Some(last) = p.last_status_report else {
+            return;
+        };
         if p.stall_timer.is_some()
+            || p.status_store.is_stalled()
             || p.status_store.effective_state() != Some(WireAgentState::Working)
         {
             return;
         }
-        let timer = Timer::from_duration(after);
+        let timer = Timer::from_duration(after.saturating_sub(last.elapsed()));
         p.stall_timer = self
             .loop_handle
             .insert_source(timer, move |_, _, state: &mut ServerState| {
@@ -3993,24 +4013,21 @@ impl ServerState {
         let Some(p) = self.panes.get_mut(&pane_id) else {
             return TimeoutAction::Drop;
         };
-        let (Some(after), Some(WireAgentState::Working), false) = (
+        let (Some(after), Some(last), Some(WireAgentState::Working), false) = (
             after,
+            p.last_status_report,
             p.status_store.effective_state(),
             p.status_store.is_stalled(),
         ) else {
             p.stall_timer = None;
             return TimeoutAction::Drop;
         };
-        let now = Self::unix_now_ms();
-        let deadline = p
-            .status_store
-            .last_report_ms()
-            .saturating_add(after.as_millis() as u64);
-        if now < deadline {
-            return TimeoutAction::ToDuration(Duration::from_millis(deadline - now));
+        let quiet = last.elapsed();
+        if quiet < after {
+            return TimeoutAction::ToDuration(after - quiet);
         }
         p.stall_timer = None;
-        p.status_store.mark_stalled(now);
+        p.status_store.mark_stalled();
         let (sid, tab) = (p.session_id, p.tab_id);
         let status = if want_event {
             p.status_store.effective_status()
@@ -4028,6 +4045,55 @@ impl ServerState {
         self.broadcast_overview_if_needed();
         self.resolve_waiters();
         TimeoutAction::Drop
+    }
+
+    /// Apply a new `[agents] stall_after` to every pane: re-arm the timers to the new deadline,
+    /// and clear stalls the new value no longer supports (off, or a longer threshold).
+    fn set_stall_after(&mut self, after: Option<Duration>) {
+        if after == self.stall_after {
+            return;
+        }
+        self.stall_after = after;
+        let want_event = self.event_subscriber_count > 0;
+        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let mut sessions: Vec<SessionId> = Vec::new();
+        for pane_id in pane_ids {
+            let Some(p) = self.panes.get_mut(&pane_id) else {
+                continue;
+            };
+            if let Some(token) = p.stall_timer.take() {
+                self.loop_handle.remove(token);
+            }
+            let still_stalled = matches!(
+                (after, p.last_status_report),
+                (Some(a), Some(last)) if last.elapsed() >= a
+            );
+            if p.status_store.is_stalled() && !still_stalled {
+                p.status_store.clear_stall();
+                let (sid, tab) = (p.session_id, p.tab_id);
+                let effective = if want_event {
+                    p.status_store.effective_status()
+                } else {
+                    None
+                };
+                self.emit_session_event(sid, || WireEventKind::ProgramStatusChanged {
+                    tab,
+                    pane: pane_id,
+                    record_id: None,
+                    cleared: false,
+                    status: None,
+                    effective: effective.map(Box::new),
+                });
+                if !sessions.contains(&sid) {
+                    sessions.push(sid);
+                }
+            }
+            self.arm_stall_timer(pane_id);
+        }
+        for sid in sessions {
+            self.broadcast_layout_and_frames(sid, false);
+        }
+        self.broadcast_overview_if_needed();
     }
 
     /// An in-band `OSC 7502` message (independent of `OSC 7501`).
@@ -8705,8 +8771,9 @@ mod tests {
         let (pane, status) = next_stall(&mut sub);
         assert_eq!(pane, worker);
         assert_eq!(status.state, WireAgentState::Working);
-        let stalled_at = status.stalled_since_ms.expect("stalled_since_ms");
-        assert!(stalled_at >= status.updated_at_ms + 300);
+        // The stall counts from the last report.
+        let stalled_at = status.quiet_since_ms.expect("quiet_since_ms");
+        assert_eq!(stalled_at, status.updated_at_ms);
         match read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap() {
             Some(ServerMsg::WaitResult { matched, gone }) => {
                 assert!(gone.is_empty());
@@ -8734,7 +8801,7 @@ mod tests {
         assert_eq!(attention(&mut ctl), vec![(finished, "done")]);
         let (pane, status) = next_stall(&mut sub);
         assert_eq!(pane, worker);
-        assert!(status.stalled_since_ms.expect("stalled again") > stalled_at);
+        assert!(status.quiet_since_ms.expect("stalled again") > stalled_at);
 
         // Leaving `working` clears it for good.
         report(&mut ctl, worker, WireAgentState::Done);
@@ -8848,6 +8915,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reloaded_stall_after_applies_to_agents_already_working() {
+        let srv = TestServer::start_with_config("[agents]\nstall_after = \"off\"\n");
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "worker".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+                pinned: true,
+                hidden: false,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let mut ctl = srv.connect();
+        let wait_stall = ClientMsg::WaitForStatus {
+            targets: vec![pane],
+            states: Vec::new(),
+            stalled: true,
+            any: false,
+        };
+        // With stall detection off, a stall-only wait could never finish.
+        assert!(matches!(
+            rpc(&mut ctl, &wait_stall),
+            ServerMsg::Error { .. }
+        ));
+
+        let report = ClientMsg::SetAgentStatus {
+            pane,
+            id: None,
+            state: Some(WireAgentState::Working),
+            kind: None,
+            progress: None,
+            app: Some("claude-code".into()),
+            title: None,
+            message: "Bash".into(),
+        };
+        assert_eq!(rpc(&mut ctl, &report), ServerMsg::Ok);
+        let reload = |ctl: &mut UnixStream, stall_after: &str| {
+            std::fs::write(
+                srv.config_path(),
+                format!("[agents]\nstall_after = \"{stall_after}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(rpc(ctl, &ClientMsg::ReloadConfig), ServerMsg::Ok);
+        };
+        let attention = |ctl: &mut UnixStream| match rpc(ctl, &ClientMsg::QueryAttention) {
+            ServerMsg::AttentionQueue(items) => items
+                .iter()
+                .map(|it| (it.pane, it.status.display_state()))
+                .collect::<Vec<_>>(),
+            other => panic!("expected AttentionQueue, got {other:?}"),
+        };
+
+        // Turning it on stalls the agent that went quiet before the reload; no new report needed.
+        reload(&mut ctl, "200ms");
+        let mut waiter = srv.connect();
+        write_frame_blocking(&mut waiter, &wait_stall).unwrap();
+        match read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap() {
+            Some(ServerMsg::WaitResult { matched, .. }) => {
+                assert_eq!(matched.len(), 1);
+                assert_eq!(matched[0].1.display_state(), "stalled");
+            }
+            other => panic!("expected WaitResult, got {other:?}"),
+        }
+        assert_eq!(attention(&mut ctl), vec![(pane, "stalled")]);
+
+        // A threshold the quiet time hasn't reached clears the stall; so does turning it off.
+        reload(&mut ctl, "1h");
+        assert_eq!(attention(&mut ctl), Vec::new());
+        reload(&mut ctl, "200ms");
+        crate::testing::wait_until("stalled again after re-enabling", || {
+            (attention(&mut ctl) == vec![(pane, "stalled")]).then_some(())
+        });
+        reload(&mut ctl, "off");
+        assert_eq!(attention(&mut ctl), Vec::new());
     }
 
     fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {

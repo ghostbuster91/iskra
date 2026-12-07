@@ -69,16 +69,21 @@ stall_after = "10m"   # "90s", "1h", "500ms", a number of seconds, or "off"
 - The sidebar and tab pills show `◌ stalled 12m` (time since the last report), and `iskra status` /
   `iskra attention` show `stalled` in the STATUS column.
 - `iskra attention` and `Ctrl+b a` order agents `waiting > error > stalled > done`.
-- The effective status gains `stalled_since_ms` (when the stall was declared) in `iskra status --json`,
+- The effective status gains `quiet_since_ms` (the time of the last report) in `iskra status --json`,
   `iskra attention --json`, `iskra wait` results and events. `state` stays `working`.
 - The `status.stalled` event fires once per stall: `{"type":"status.stalled",…,"tab":3,"pane":12,
-  "status":{"state":"working",…,"stalled_since_ms":1764400000000}}`.
+  "status":{"state":"working",…,"quiet_since_ms":1764400000000}}`.
 - `iskra wait <targets> --stalled` also wakes on a stall (on top of `done`, `waiting` and `error`);
   `--status stalled` waits for a stall only. `iskra send … --wait --until done,stalled` works the same.
 - The next report of any kind clears the stall (`status.changed`), and a new stall can follow.
+- A config reload applies a new `stall_after` to agents that are already working: turning it on (or
+  shortening it) stalls agents that have been quiet long enough, and turning it off (or lengthening
+  it) clears stalls the new value doesn't support. With `stall_after = "off"`, `--status stalled`
+  alone is an error, since no stall could end the wait.
 
 The server arms one one-shot timer per `working` pane. Re-reports only move the deadline, and the
-timer re-arms itself when it fires early. There is no global tick and nothing on the PTY read path.
+timer re-arms itself when it fires early. The deadline is measured on the monotonic clock, so a
+wall-clock step doesn't move it. There is no global tick and nothing on the PTY read path.
 
 ---
 

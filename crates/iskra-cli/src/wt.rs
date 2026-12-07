@@ -482,7 +482,7 @@ fn find_tab_for_handle(
                     let hit = (
                         s.name.clone(),
                         t.id,
-                        t.agent.as_ref().map(|a| a.state.as_str().to_string()),
+                        t.agent.as_ref().map(|a| a.display_state().to_string()),
                     );
                     if is_cur {
                         return Some(hit);
@@ -507,7 +507,7 @@ fn find_tab_for_handle(
                 let hit = (
                     s.name.clone(),
                     t.id,
-                    t.agent.as_ref().map(|a| a.state.as_str().to_string()),
+                    t.agent.as_ref().map(|a| a.display_state().to_string()),
                 );
                 if is_cur {
                     return Some(hit);

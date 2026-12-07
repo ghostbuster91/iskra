@@ -78,7 +78,7 @@ pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
                 None => "null".to_string(),
             };
             format!(
-                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{},\"state_since_ms\":{},\"stalled_since_ms\":{}}}",
+                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{},\"state_since_ms\":{},\"quiet_since_ms\":{}}}",
                 opt_str(a.id.as_deref()),
                 escape_str(a.state.as_str()),
                 opt_str(a.kind.map(|k| k.as_str())),
@@ -88,7 +88,7 @@ pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
                 escape_str(&a.message),
                 a.updated_at_ms,
                 a.state_since_ms,
-                opt_u64(a.stalled_since_ms)
+                opt_u64(a.quiet_since_ms)
             )
         }
         None => "null".to_string(),

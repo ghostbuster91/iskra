@@ -84,6 +84,8 @@ pub struct ChromeColors {
     pub status_waiting: [f32; 4],
     pub status_done: [f32; 4],
     pub status_error: [f32; 4],
+    /// A `working` agent with no status report for `[agents] stall_after`.
+    pub status_stalled: [f32; 4],
     pub status_idle: [f32; 4],
 }
 
@@ -594,6 +596,7 @@ impl ThemePalette {
             status_waiting: to_rgba(leader, 1.0),
             status_done: to_rgba(green, 1.0),
             status_error: to_rgba(red, 1.0),
+            status_stalled: to_rgba(magenta, 1.0),
             status_idle: to_rgba(tab_inactive_fg_rgb, 0.65),
         }
     }

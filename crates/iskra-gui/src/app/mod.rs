@@ -1519,7 +1519,7 @@ impl AppCore {
         let mut youngest: Option<u64> = None;
         let mut note = |st: &iskra_proto::WireAgentStatus| {
             if st.state != WireAgentState::Idle {
-                let age = now_ms.saturating_sub(st.state_since_ms);
+                let age = now_ms.saturating_sub(crate::sidebar::agent_status_since(st));
                 youngest = Some(youngest.map_or(age, |y| y.min(age)));
             }
         };
