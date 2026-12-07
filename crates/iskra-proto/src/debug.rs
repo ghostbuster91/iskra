@@ -117,6 +117,7 @@ impl ClientMsg {
             Self::SetTurn { .. } => "SetTurn",
             Self::WatchPane { .. } => "WatchPane",
             Self::ResizeSession { .. } => "ResizeSession",
+            Self::Request { .. } => "Request",
         }
     }
 
@@ -172,6 +173,7 @@ impl ServerMsg {
             Self::UiPromptResponse { .. } => "UiPromptResponse",
             Self::Ok { .. } => "Ok",
             Self::Error { .. } => "Error",
+            Self::Reply { .. } => "Reply",
         }
     }
 
@@ -187,6 +189,10 @@ impl ServerMsg {
             Self::Error { message } => Some(format!("message={message:?}")),
             Self::SendRefused { reason, .. } => Some(format!("reason={reason:?}")),
             Self::Event(ev) => Some(format!("event={}", ev.kind.event_name())),
+            Self::Reply { id, msg } => Some(match msg.debug_detail() {
+                Some(detail) => format!("id={} {} {detail}", id.0, msg.name()),
+                None => format!("id={} {}", id.0, msg.name()),
+            }),
             _ => None,
         }
     }

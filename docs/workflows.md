@@ -350,7 +350,8 @@ answer back in one paste.
   ```
 
   A paste to another agent is headed `Notes on pane %12 (~/wt/x):`. The `waiting` refusal and the
-  context-file threshold from §3.7 apply. Sent notes are cleared; refused ones are kept.
+  context-file threshold from §3.7 apply. Notes leave the pane only once the server takes the
+  paste; refused or failed ones are kept, and notes added while a send is under way stay.
 - **Review / clear:** palette `Agent: Review Notes` (`review_notes`) lists the notes. Mark some with
   `Tab` and press `Enter` to drop them; `Enter` alone drops the highlighted one, and `Esc` keeps them
   all. `Agent: Clear Notes` (`clear_notes`) drops every note on the pane.

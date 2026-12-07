@@ -4,6 +4,9 @@
 /// One note: the quoted text and what the user wrote about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyNote {
+    /// Stable for the note's life, so a send or a review drops exactly the notes it showed, even
+    /// when the list changed in between.
+    pub id: u64,
     pub quote: String,
     pub note: String,
 }
@@ -78,6 +81,7 @@ mod tests {
 
     fn note(quote: &str, note: &str) -> ReplyNote {
         ReplyNote {
+            id: 0,
             quote: quote.to_string(),
             note: note.to_string(),
         }

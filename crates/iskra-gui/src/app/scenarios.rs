@@ -464,6 +464,73 @@ fn notes_on_an_agent_reply_go_back_to_it_in_one_paste() {
 }
 
 #[test]
+fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
+    let mut h = Harness::start("a_mouse_selection_is_noted_and_review_drops_only_the_marked_note");
+    let pane = h.core().focused_pane.expect("attached");
+    h.type_text("printf 'alpha-one beta-two\\ngamma-three\\n'\n");
+    h.wait_line("gamma-three");
+    let (row, col) = h.locate_line("alpha-one beta-two");
+    let note_prompt = |core: &super::AppCore| {
+        let modal = core.modal.as_ref()?;
+        (modal.origin == ModalOrigin::ReplyNote).then_some(())
+    };
+    let noted = |core: &super::AppCore| {
+        core.reply_notes
+            .get(&pane)
+            .map(|list| {
+                list.iter()
+                    .map(|n| (n.quote.clone(), n.note.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    // In copy mode a drag copies part of a line; `c` right after notes what was dragged, not
+    // the whole line under the cursor.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.drag(row, col, col + 8);
+    h.wait_until("the dragged text on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&"alpha-one").then_some(())
+    });
+    assert!(h.core().copy_mode.is_some(), "a mouse copy keeps copy mode");
+    h.type_text("c");
+    h.wait_until("the note prompt", |core, _| note_prompt(core));
+    h.type_text("first\n");
+    // Any other key forgets the mouse selection: `j` then `c` notes the next line.
+    h.type_text("jc");
+    h.wait_until("the second note prompt", |core, _| note_prompt(core));
+    h.type_text("second\n");
+    assert_eq!(
+        noted(h.core()),
+        vec![
+            ("alpha-one".to_string(), "first".to_string()),
+            ("gamma-three".to_string(), "second".to_string()),
+        ]
+    );
+
+    // Review: filter down to the second note and drop it; the first stays.
+    h.type_text("q");
+    h.wait_until("copy mode closed", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+    run_from_palette(&mut h, "review notes", "Agent: Review Notes");
+    h.wait_until("the review picker", |core, _| {
+        let modal = core.modal.as_ref()?;
+        matches!(modal.origin, ModalOrigin::ReviewNotes(_)).then_some(())
+    });
+    h.type_text("gamma");
+    h.key("enter");
+    h.wait_until("the picker closed", |core, _| {
+        core.modal.is_none().then_some(())
+    });
+    assert_eq!(
+        noted(h.core()),
+        vec![("alpha-one".to_string(), "first".to_string())]
+    );
+}
+
+#[test]
 fn the_theme_picker_previews_locally_and_commits_to_the_server() {
     let mut h = Harness::start("the_theme_picker_previews_locally_and_commits_to_the_server");
     let pane = h.core().focused_pane.expect("attached");

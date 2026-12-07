@@ -107,13 +107,26 @@ pub fn choose_notes_target(
     source: PaneId,
     recency: &HashMap<PaneId, u64>,
 ) -> TargetChoice {
+    // The source pane in a tab, or the session's floating popup (shown over the active tab).
     let own = overview.iter().find_map(|s| {
-        s.tabs.iter().find_map(|t| {
+        let in_tab = s.tabs.iter().find_map(|t| {
             t.panes
                 .iter()
                 .find(|p| p.id == source)
-                .and_then(|p| candidate(s, &t.name, p))
-        })
+                .map(|p| (t.name.as_str(), p))
+        });
+        let floating = || {
+            let f = s.floating.as_ref().filter(|f| f.id == source)?;
+            let tab = s
+                .tabs
+                .iter()
+                .find(|t| t.active)
+                .map_or("popup", |t| &t.name);
+            Some((tab, f))
+        };
+        in_tab
+            .or_else(floating)
+            .and_then(|(tab, p)| candidate(s, tab, p))
     });
     match own {
         Some(agent) => TargetChoice::One(agent),
@@ -243,6 +256,23 @@ mod tests {
         assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(1), &rec)), Some(1));
         // Notes on a plain pane's text go to an agent the way command output does.
         assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(2), &rec)), Some(3));
+    }
+
+    #[test]
+    fn notes_on_a_popup_agent_go_back_to_it() {
+        let mut s = session(
+            "main",
+            false,
+            vec![tab(1, vec![pane(1, Some("codex")), pane(2, None)])],
+        );
+        let mut popup = pane(9, Some("claude-code"));
+        popup.floating = true;
+        s.floating = Some(popup);
+        let ov = vec![s];
+        assert_eq!(
+            pane_of(&choose_notes_target(&ov, PaneId(9), &HashMap::new())),
+            Some(9)
+        );
     }
 
     #[test]

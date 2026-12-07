@@ -587,13 +587,13 @@ impl UiModal {
         }
     }
 
-    /// Multi-select over `pane`'s notes; the submitted ones are dropped. Values are indices.
+    /// Multi-select over `pane`'s notes; the submitted ones are dropped. Values are note ids.
     pub fn review_notes_picker(pane: PaneId, notes: &[crate::notes::ReplyNote]) -> Self {
         let options = notes
             .iter()
             .enumerate()
             .map(|(i, n)| WirePickOption {
-                value: i.to_string(),
+                value: n.id.to_string(),
                 label: format!("{}. {}", i + 1, crate::notes::preview(&n.quote, 60)),
                 detail: Some(crate::notes::preview(&n.note, 60)),
             })

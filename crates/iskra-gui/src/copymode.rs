@@ -120,6 +120,9 @@ pub struct CopyMode {
     pub flash: Option<FlashSession>,
     /// If `true`, cancelling the initial Flash/Search prompt exits Copy Mode immediately.
     pub entered_for_prompt: bool,
+    /// The selection a mouse copy just yanked and cleared; only the very next key (`c`) can
+    /// still note it.
+    pub last_mouse_selection: Option<VisualSelection>,
 }
 
 impl CopyMode {
@@ -145,6 +148,7 @@ impl CopyMode {
             search: SearchState::default(),
             flash: None,
             entered_for_prompt: false,
+            last_mouse_selection: None,
         }
     }
 
@@ -419,6 +423,7 @@ impl CopyMode {
         frame: &Frame,
         sb: WireScrollbar,
     ) -> CopyCommand {
+        let mouse_selection = self.last_mouse_selection.take();
         // 1. Active Flash or Hints overlay consumes all keys first.
         if self.flash.is_some() {
             return self.handle_flash_key(key, utf8, mods, frame, sb);
@@ -675,7 +680,7 @@ impl CopyMode {
             Some("a") => CopyCommand::SendCommandOutput {
                 at_row: Some(self.cursor.0),
             },
-            Some("c") => self.note_selection(frame, sb),
+            Some("c") => self.note_selection(mouse_selection, frame, sb),
             Some("C") => CopyCommand::SendNotes,
             Some("y") => {
                 if self.visual.is_none() {
@@ -1021,9 +1026,17 @@ impl CopyMode {
         }
     }
 
-    /// Quote the selection (or the line under the cursor) for a note, then clear the selection so
-    /// the next note starts fresh. Copy mode stays open.
-    fn note_selection(&mut self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+    /// Quote the selection (the one a mouse copy just made, or the line under the cursor) for a
+    /// note, then clear the selection so the next note starts fresh. Copy mode stays open.
+    fn note_selection(
+        &mut self,
+        mouse_selection: Option<VisualSelection>,
+        frame: &Frame,
+        sb: WireScrollbar,
+    ) -> CopyCommand {
+        if self.visual.is_none() {
+            self.visual = mouse_selection;
+        }
         if self.visual.is_none() {
             self.visual = Some(VisualSelection::new(
                 (self.cursor.0, 0),

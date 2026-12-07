@@ -1378,31 +1378,25 @@ impl ServerState {
                     );
                 }
             }
-            ClientMsg::ExtractRange {
-                pane,
-                start_row,
-                start_col,
-                end_row,
-                end_col,
-                mode,
-            } => {
-                if let Some(p) = self.panes.get(&pane) {
-                    let text = p.terminal.extract_screen_range(
-                        start_row,
-                        start_col,
-                        end_row,
-                        end_col,
-                        wire_selection_mode_to_extract(mode),
-                    );
-                    self.send_to_client(client_id, &ServerMsg::ExtractedText { pane, text });
-                } else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: format!("pane {} not found", pane.0),
-                        },
-                    );
+            msg @ (ClientMsg::ExtractRange { .. } | ClientMsg::SendText { .. }) => {
+                if let Some(reply) = self.answer_request(msg) {
+                    self.send_to_client(client_id, &reply);
                 }
+            }
+            ClientMsg::Request { id, msg } => {
+                let name = msg.name();
+                let reply = self
+                    .answer_request(*msg)
+                    .unwrap_or_else(|| ServerMsg::Error {
+                        message: format!("{name} cannot be sent as a request"),
+                    });
+                self.send_to_client(
+                    client_id,
+                    &ServerMsg::Reply {
+                        id,
+                        msg: Box::new(reply),
+                    },
+                );
             }
             ClientMsg::JumpPrompt { pane, delta } => {
                 let moved = if let Some(p) = self.panes.get_mut(&pane) {
@@ -2767,65 +2761,6 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
-            ClientMsg::SendText {
-                pane,
-                text,
-                refuse_if_waiting,
-                bracketed,
-                require_bracketed,
-            } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    if refuse_if_waiting
-                        && p.status_store
-                            .effective_status()
-                            .is_some_and(|st| st.state == WireAgentState::Waiting)
-                    {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::SendRefused {
-                                pane,
-                                reason: "agent_waiting".to_string(),
-                            },
-                        );
-                        return true;
-                    }
-                    if require_bracketed && !p.terminal.bracketed_paste_enabled() {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::SendRefused {
-                                pane,
-                                reason: "bracketed_paste_disabled".to_string(),
-                            },
-                        );
-                        return true;
-                    }
-                    let queued = if bracketed || require_bracketed {
-                        // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
-                        let encoded = p.terminal.encode_paste(&text);
-                        p.pty.queue_write(&encoded)
-                    } else {
-                        p.pty.queue_write(text.as_bytes())
-                    };
-                    if !queued {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::Error {
-                                message: format!("pane {} input buffer is full", pane.0),
-                            },
-                        );
-                        return true;
-                    }
-                    p.immediate_flush_requested = true;
-                    self.send_to_client(client_id, &ServerMsg::Ok);
-                } else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: format!("pane {} not found", pane.0),
-                        },
-                    );
-                }
-            }
             ClientMsg::CapturePane { pane, lines } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let text = p.terminal.capture_plain_lines(lines);
@@ -2965,6 +2900,78 @@ impl ServerState {
             }
         }
         true
+    }
+
+    /// The answer to a request that can also arrive wrapped in `ClientMsg::Request`; `None` for
+    /// any other message.
+    fn answer_request(&mut self, msg: ClientMsg) -> Option<ServerMsg> {
+        let not_found = |pane: PaneId| ServerMsg::Error {
+            message: format!("pane {} not found", pane.0),
+        };
+        match msg {
+            ClientMsg::ExtractRange {
+                pane,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => Some(match self.panes.get(&pane) {
+                Some(p) => {
+                    let text = p.terminal.extract_screen_range(
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        wire_selection_mode_to_extract(mode),
+                    );
+                    ServerMsg::ExtractedText { pane, text }
+                }
+                None => not_found(pane),
+            }),
+            ClientMsg::SendText {
+                pane,
+                text,
+                refuse_if_waiting,
+                bracketed,
+                require_bracketed,
+            } => {
+                let Some(p) = self.panes.get_mut(&pane) else {
+                    return Some(not_found(pane));
+                };
+                if refuse_if_waiting
+                    && p.status_store
+                        .effective_status()
+                        .is_some_and(|st| st.state == WireAgentState::Waiting)
+                {
+                    return Some(ServerMsg::SendRefused {
+                        pane,
+                        reason: "agent_waiting".to_string(),
+                    });
+                }
+                if require_bracketed && !p.terminal.bracketed_paste_enabled() {
+                    return Some(ServerMsg::SendRefused {
+                        pane,
+                        reason: "bracketed_paste_disabled".to_string(),
+                    });
+                }
+                let queued = if bracketed || require_bracketed {
+                    // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
+                    let encoded = p.terminal.encode_paste(&text);
+                    p.pty.queue_write(&encoded)
+                } else {
+                    p.pty.queue_write(text.as_bytes())
+                };
+                if !queued {
+                    return Some(ServerMsg::Error {
+                        message: format!("pane {} input buffer is full", pane.0),
+                    });
+                }
+                p.immediate_flush_requested = true;
+                Some(ServerMsg::Ok)
+            }
+            _ => None,
+        }
     }
 
     fn apply_theme_to_all_panes(&mut self, theme: Theme) {
@@ -5936,7 +5943,7 @@ mod tests {
     use crate::testing::{TestServer, frame_text};
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
     use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
-    use iskra_proto::{Direction, WireKeyAction, WireKeyEvent};
+    use iskra_proto::{Direction, RequestId, WireKeyAction, WireKeyEvent};
     use iskra_vt::Key;
     use std::time::Instant;
 
@@ -7456,6 +7463,41 @@ mod tests {
         assert!(matches!(
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
             Some(ServerMsg::SendRefused { pane: p, reason }) if p == pane && reason == "agent_waiting"
+        ));
+
+        // The same paste as a request: the refusal comes back wrapped with the request's id. A
+        // message that can't be a request is still answered, with a wrapped error.
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Request {
+                id: RequestId(7),
+                msg: Box::new(ClientMsg::SendText {
+                    pane,
+                    text: "blocked\n".to_string(),
+                    refuse_if_waiting: true,
+                    bracketed: false,
+                    require_bracketed: false,
+                }),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Reply { id: RequestId(7), msg })
+                if matches!(*msg, ServerMsg::SendRefused { ref reason, .. } if reason == "agent_waiting")
+        ));
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Request {
+                id: RequestId(8),
+                msg: Box::new(ClientMsg::QueryAttention),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Reply { id: RequestId(8), msg })
+                if matches!(*msg, ServerMsg::Error { .. })
         ));
 
         // Emit standard OSC 7501 `state=done:app=claude-code:msg=<base64("all green")>` through the PTY

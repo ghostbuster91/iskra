@@ -309,6 +309,11 @@ pub struct TabId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
 
+/// Chosen by the client for a [`ClientMsg::Request`]; the server echoes it on the
+/// [`ServerMsg::Reply`] carrying the answer (ADR-0018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RequestId(pub u64);
+
 /// Split axis matching `workmux` / `tmux` conventions:
 /// - `Horizontal` splits left/right (`tmux split-window -h`)
 /// - `Vertical` splits top/bottom (`tmux split-window -v`)
@@ -1594,6 +1599,13 @@ pub enum ClientMsg {
         session: String,
         viewport: WireViewport,
     },
+    /// `msg`, whose answer comes back as one `ServerMsg::Reply { id, .. }`, so a client with many
+    /// requests in flight on one connection knows which one it answers. Only `SendText` and
+    /// `ExtractRange` can be wrapped; anything else is answered with a wrapped `Error`.
+    Request {
+        id: RequestId,
+        msg: Box<ClientMsg>,
+    },
 }
 
 /// Messages from the server. The first three variants are frozen; see [`ClientMsg`].
@@ -1747,6 +1759,12 @@ pub enum ServerMsg {
         result: WireUiPromptResult,
     },
     Ok,
+    /// The answer to `ClientMsg::Request { id, .. }`: whatever the unwrapped request would have
+    /// been answered with (`Ok`, `Error`, `SendRefused`, `ExtractedText`).
+    Reply {
+        id: RequestId,
+        msg: Box<ServerMsg>,
+    },
 }
 
 /// Answer to `ClientMsg::Inventory`: enough to tell what an old daemon holds before stopping it.
@@ -2171,6 +2189,40 @@ mod tests {
             }
         }
         assert_eq!(decoded, 2);
+    }
+
+    #[test]
+    fn roundtrips_requests_and_their_replies() {
+        let request = ClientMsg::Request {
+            id: RequestId(41),
+            msg: Box::new(ClientMsg::ExtractRange {
+                pane: PaneId(3),
+                start_row: 10,
+                start_col: 0,
+                end_row: 12,
+                end_col: 4,
+                mode: WireSelectionMode::Line,
+            }),
+        };
+        let reply = ServerMsg::Reply {
+            id: RequestId(41),
+            msg: Box::new(ServerMsg::SendRefused {
+                pane: PaneId(3),
+                reason: "agent_waiting".to_string(),
+            }),
+        };
+        let mut wire = Vec::new();
+        encode_frame(&request, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(request));
+        let mut wire = Vec::new();
+        encode_frame(&reply, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(reply));
     }
 
     #[test]

@@ -16,8 +16,8 @@ use iskra_config::{
     BUILTIN_THEME_NAMES, ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette,
 };
 use iskra_proto::{
-    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg,
-    TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
+    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
+    ServerMsg, TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
     WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
     WirePlacement, WireProgressState, WireScrollbar, WireTurnMeta, WireUiPromptResult,
     WireViewport,
@@ -69,33 +69,36 @@ pub struct PendingAgentSend {
     pub source_cwd: Option<String>,
     /// Agents offered in the picker; non-empty while it's open.
     pub candidates: Vec<agent_send::AgentCandidate>,
-    /// Set when sending the first `n` notes taken on `source` (copy mode `C`).
-    pub notes: Option<usize>,
+    /// Set when sending notes taken on `source` (copy mode `C`): the ids of the notes in `text`.
+    pub notes: Option<Vec<u64>>,
 }
 
-/// Notes leaving with a send: they are taken off the pane once the paste is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Notes riding on an agent paste: they leave `source` only when the server accepts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotesSend {
     pub source: PaneId,
-    pub count: usize,
+    pub ids: Vec<u64>,
 }
 
-/// Notes pasted into `target`, kept until the server could refuse the paste so they can be put
-/// back (`SendRefused`).
-#[derive(Debug, Clone)]
-pub struct NotesInFlight {
-    pub source: PaneId,
-    pub target: PaneId,
-    pub notes: Vec<ReplyNote>,
-}
-
-/// What an in-flight `ClientMsg::ExtractRange` reply is for.
+/// What a `ClientMsg::ExtractRange` request is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractFor {
     /// A yank; `true` exits copy mode afterwards.
     Yank(bool),
-    /// The quote of a note on this pane.
-    Note(PaneId),
+    /// The quote of a note.
+    Note,
+}
+
+/// What a `ClientMsg::Request` in flight is for; its `ServerMsg::Reply` finishes it (ADR-0018).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingRequest {
+    /// Text selected on `pane`.
+    Extract { pane: PaneId, purpose: ExtractFor },
+    /// A paste into an agent pane.
+    AgentSend {
+        target: agent_send::AgentCandidate,
+        notes: Option<NotesSend>,
+    },
 }
 
 /// Summary and body for an agent notification, e.g. "claude-code wants permission" /
@@ -283,13 +286,16 @@ pub struct AppCore {
     pub last_title: String,
     pub mouse_drag: Option<MouseDrag>,
     pub copy_mode: Option<CopyMode>,
-    /// What each in-flight `ClientMsg::ExtractRange` reply is for.
-    pub pending_extract: VecDeque<ExtractFor>,
+    /// Requests sent as `ClientMsg::Request`, by id, until their `ServerMsg::Reply` arrives.
+    pub pending_requests: HashMap<RequestId, PendingRequest>,
+    pub next_request_id: u64,
     /// Notes taken in copy mode, per pane whose text they quote (sent with copy mode `C`).
     pub reply_notes: HashMap<PaneId, Vec<ReplyNote>>,
+    pub next_note_id: u64,
     /// The quote waiting for its note while the note prompt is open.
     pub pending_note: Option<(PaneId, String)>,
-    pub notes_in_flight: Option<NotesInFlight>,
+    /// Panes whose notes are on their way to an agent (payload being built or paste unanswered).
+    pub notes_sending: HashSet<PaneId>,
     /// Brief visual flash over yanked command output rows.
     pub yank_highlight: Option<(YankHighlight, Instant)>,
     pub last_click: Option<(Instant, PaneId, u64, u16, u8)>,
@@ -533,10 +539,12 @@ impl AppCore {
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
-            pending_extract: VecDeque::new(),
+            pending_requests: HashMap::new(),
+            next_request_id: 0,
             reply_notes: HashMap::new(),
+            next_note_id: 0,
             pending_note: None,
-            notes_in_flight: None,
+            notes_sending: HashSet::new(),
             yank_highlight: None,
             last_click: None,
             pointer_buttons_down: 0,
@@ -1256,6 +1264,10 @@ impl AppCore {
             }
             WireEventKind::PaneExited { pane, .. } => {
                 self.reply_notes.remove(&pane);
+                self.notes_sending.remove(&pane);
+                self.pending_requests.retain(
+                    |_, r| !matches!(r, PendingRequest::Extract { pane: p, .. } if *p == pane),
+                );
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
                     if self
@@ -1964,6 +1976,7 @@ impl AppCore {
             ServerMsg::Welcome { .. }
             | ServerMsg::Inventory(_)
             | ServerMsg::Ok
+            | ServerMsg::ExtractedText { .. }
             | ServerMsg::Sessions(_)
             | ServerMsg::PaneCreated { .. }
             | ServerMsg::WaitResult { .. }
@@ -2056,43 +2069,16 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
-            ServerMsg::SendRefused { pane, reason } => {
-                self.restore_notes_in_flight(pane);
-                if reason == "agent_not_waiting" {
-                    self.sidebar.replying = None;
-                    self.show_toast(
-                        "Reply not sent",
-                        "agent is no longer waiting",
-                        Duration::from_millis(1600),
-                    );
-                } else if reason == "agent_prompt_changed" {
-                    self.sidebar.replying = None;
-                    self.show_toast(
-                        "Reply not sent",
-                        "agent prompt changed",
-                        Duration::from_millis(1800),
-                    );
-                } else if reason == "agent_waiting" {
-                    self.show_toast(
-                        "Not sent to agent",
-                        "it is waiting for your answer",
-                        Duration::from_millis(2000),
-                    );
-                } else if reason == "bracketed_paste_disabled" {
-                    self.show_toast(
-                        "Not sent to agent",
-                        "target pane does not support bracketed paste",
-                        Duration::from_millis(2400),
-                    );
-                }
-            }
+            ServerMsg::SendRefused { reason, .. } => self.show_send_refused(&reason),
             ServerMsg::Attached {
                 session_name, pane, ..
             } => {
                 self.session_name = session_name;
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
-                self.pending_extract.clear();
+                // Text asked for in the old session is no longer wanted; pastes still finish.
+                self.pending_requests
+                    .retain(|_, r| matches!(r, PendingRequest::AgentSend { .. }));
                 self.pending_hyperlink_hint = None;
                 self.mouse_drag = None;
                 self.mouse_captured_pane = None;
@@ -2295,16 +2281,7 @@ impl AppCore {
                 };
                 self.execute_copy_command(pane, cmd);
             }
-            ServerMsg::ExtractedText { text, .. } => {
-                match self
-                    .pending_extract
-                    .pop_front()
-                    .unwrap_or(ExtractFor::Yank(true))
-                {
-                    ExtractFor::Yank(exit_cm) => self.finish_yank(text, exit_cm),
-                    ExtractFor::Note(pane) => self.begin_note(pane, &text),
-                }
-            }
+            ServerMsg::Reply { id, msg } => self.handle_reply(id, *msg),
             ServerMsg::CommandOutputRange {
                 pane, text, turn, ..
             } if self
@@ -2451,8 +2428,8 @@ impl AppCore {
                 self.reload_config(false);
             }
             ServerMsg::Error { message } => {
+                // Errors to `ClientMsg::Request`s arrive wrapped in their `Reply`, never here.
                 self.pending_focus_moves.clear();
-                self.pending_extract.clear();
                 self.agent_send = None;
                 self.attention_jump_pending = false;
                 self.pending_hyperlink_hint = None;
@@ -2658,10 +2635,8 @@ impl AppCore {
             return;
         };
         let text = p.text.unwrap_or_default();
-        let notes = p.notes.map(|count| NotesSend {
-            source: p.source,
-            count,
-        });
+        let source = p.source;
+        let notes = p.notes;
         if !p.is_output && notes.is_none() {
             self.finish_agent_send(target, Ok(format!("{text} ")), None);
             return;
@@ -2678,6 +2653,8 @@ impl AppCore {
         let turn_app = p.turn.and_then(|t| t.app);
         let source_cwd = p.source_cwd;
         let tx = self.agent_send_tx.clone();
+        let notes = notes.map(|ids| NotesSend { source, ids });
+        let sending_notes = notes.is_some();
         let spawned = std::thread::Builder::new()
             .name("iskra-agent-send".to_string())
             .spawn(move || {
@@ -2706,6 +2683,9 @@ impl AppCore {
                     notes,
                 });
             });
+        if spawned.is_ok() && sending_notes {
+            self.notes_sending.insert(source);
+        }
         if let Err(e) = spawned {
             self.show_toast(
                 "Not sent to agent",
@@ -2728,32 +2708,139 @@ impl AppCore {
         let payload = match payload {
             Ok(payload) => payload,
             Err(e) => {
+                if let Some(n) = &notes {
+                    self.notes_sending.remove(&n.source);
+                }
                 self.show_toast("Not sent to agent", e, Duration::from_millis(2600));
                 return;
             }
         };
-        // Sent notes leave the pane; they come back if the server refuses the paste.
-        self.notes_in_flight = notes.map(|n| NotesInFlight {
-            source: n.source,
-            target: target.pane,
-            notes: self.take_notes(n.source, n.count),
-        });
-        let _ = self.client.send(&ClientMsg::SendText {
-            pane: target.pane,
-            text: payload,
-            refuse_if_waiting: true,
-            bracketed: true,
-            require_bracketed: true,
-        });
-        self.show_toast(
-            "Sent to agent",
-            format!("{} ({})", target.location, target.app),
-            Duration::from_millis(1400),
+        let pane = target.pane;
+        self.request(
+            ClientMsg::SendText {
+                pane,
+                text: payload,
+                refuse_if_waiting: true,
+                bracketed: true,
+                require_bracketed: true,
+            },
+            PendingRequest::AgentSend { target, notes },
         );
     }
 
-    /// Open the note prompt for `text` selected on `pane` (copy mode `c`).
+    /// Send `msg` as a `ClientMsg::Request`; [`Self::handle_reply`] finishes `pending` when the
+    /// server answers it.
+    pub fn request(&mut self, msg: ClientMsg, pending: PendingRequest) {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id += 1;
+        self.pending_requests.insert(id, pending);
+        let _ = self.client.send(&ClientMsg::Request {
+            id,
+            msg: Box::new(msg),
+        });
+    }
+
+    /// The server answered request `id`.
+    pub fn handle_reply(&mut self, id: RequestId, reply: ServerMsg) {
+        let Some(pending) = self.pending_requests.remove(&id) else {
+            return; // given up on (its pane exited, or the session changed)
+        };
+        match pending {
+            PendingRequest::Extract { pane, purpose } => {
+                // Anything but the text means the pane is gone: nothing to yank or quote.
+                if let ServerMsg::ExtractedText { text, .. } = reply {
+                    match purpose {
+                        ExtractFor::Yank(exit_cm) => self.finish_yank(text, exit_cm),
+                        ExtractFor::Note => self.begin_note(pane, &text),
+                    }
+                }
+            }
+            PendingRequest::AgentSend { target, notes } => {
+                self.finish_agent_paste(&target, notes, reply)
+            }
+        }
+    }
+
+    /// The server's answer to a paste into an agent. On `Ok` the notes it carried leave their
+    /// pane (notes added or dropped meanwhile are untouched); otherwise they all stay.
+    fn finish_agent_paste(
+        &mut self,
+        target: &agent_send::AgentCandidate,
+        notes: Option<NotesSend>,
+        reply: ServerMsg,
+    ) {
+        if let Some(n) = &notes {
+            self.notes_sending.remove(&n.source);
+        }
+        match reply {
+            ServerMsg::Ok => {
+                if let Some(n) = notes
+                    && let Some(list) = self.reply_notes.get_mut(&n.source)
+                {
+                    list.retain(|note| !n.ids.contains(&note.id));
+                    if list.is_empty() {
+                        self.reply_notes.remove(&n.source);
+                    }
+                }
+                self.show_toast(
+                    "Sent to agent",
+                    format!("{} ({})", target.location, target.app),
+                    Duration::from_millis(1400),
+                );
+            }
+            ServerMsg::SendRefused { reason, .. } => self.show_send_refused(&reason),
+            ServerMsg::Error { message } => {
+                self.show_toast("Not sent to agent", message, Duration::from_millis(2600))
+            }
+            _ => {}
+        }
+        self.request_redraw();
+    }
+
+    /// Tell the user why the server refused a paste or a reply.
+    fn show_send_refused(&mut self, reason: &str) {
+        match reason {
+            "agent_not_waiting" => {
+                self.sidebar.replying = None;
+                self.show_toast(
+                    "Reply not sent",
+                    "agent is no longer waiting",
+                    Duration::from_millis(1600),
+                );
+            }
+            "agent_prompt_changed" => {
+                self.sidebar.replying = None;
+                self.show_toast(
+                    "Reply not sent",
+                    "agent prompt changed",
+                    Duration::from_millis(1800),
+                );
+            }
+            "agent_waiting" => self.show_toast(
+                "Not sent to agent",
+                "it is waiting for your answer",
+                Duration::from_millis(2000),
+            ),
+            "bracketed_paste_disabled" => self.show_toast(
+                "Not sent to agent",
+                "target pane does not support bracketed paste",
+                Duration::from_millis(2400),
+            ),
+            _ => {}
+        }
+    }
+
+    /// Open the note prompt for `text` selected on `pane` (copy mode `c`). A quote that arrives
+    /// from the server while another dialog is open doesn't replace it.
     pub fn begin_note(&mut self, pane: PaneId, text: &str) {
+        if self.modal.is_some() {
+            self.show_toast(
+                "Note not added",
+                "another dialog is open",
+                Duration::from_millis(1800),
+            );
+            return;
+        }
         let quote = notes::clean_quote(text);
         if quote.is_empty() {
             self.show_toast(
@@ -2776,8 +2863,10 @@ impl AppCore {
         let Some(note) = notes::expand_verdict(typed) else {
             return;
         };
+        let id = self.next_note_id;
+        self.next_note_id += 1;
         let list = self.reply_notes.entry(pane).or_default();
-        list.push(ReplyNote { quote, note });
+        list.push(ReplyNote { id, quote, note });
         let what = match list.len() {
             1 => "1 note".to_string(),
             n => format!("{n} notes"),
@@ -2787,18 +2876,6 @@ impl AppCore {
             format!("{what} on this pane · C sends them to the agent"),
             Duration::from_millis(1600),
         );
-    }
-
-    /// Take the first `count` notes off `source`.
-    pub fn take_notes(&mut self, source: PaneId, count: usize) -> Vec<ReplyNote> {
-        let Some(list) = self.reply_notes.get_mut(&source) else {
-            return Vec::new();
-        };
-        let taken: Vec<ReplyNote> = list.drain(..count.min(list.len())).collect();
-        if list.is_empty() {
-            self.reply_notes.remove(&source);
-        }
-        taken
     }
 
     /// The pane whose notes an action on `hint` means: `hint` itself when it has notes, otherwise
@@ -2824,12 +2901,21 @@ impl AppCore {
             );
             return;
         };
+        if self.notes_sending.contains(&source) {
+            self.show_toast(
+                "Send notes",
+                "already sending these notes",
+                Duration::from_millis(1600),
+            );
+            return;
+        }
         let list = self
             .reply_notes
             .get(&source)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (text, count) = (notes::format_notes(list), list.len());
+        let text = notes::format_notes(list);
+        let ids: Vec<u64> = list.iter().map(|n| n.id).collect();
         if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == source) {
             self.copy_mode = None;
             self.mouse_drag = None;
@@ -2842,7 +2928,7 @@ impl AppCore {
             turn: None,
             source_cwd: None,
             candidates: Vec::new(),
-            notes: Some(count),
+            notes: Some(ids),
         });
         let _ = self.client.send(&ClientMsg::GetOverview);
     }
@@ -2875,14 +2961,6 @@ impl AppCore {
         }
     }
 
-    /// The server refused the paste carrying notes: put them back in front of any newer ones.
-    pub fn restore_notes_in_flight(&mut self, refused: PaneId) {
-        if let Some(f) = self.notes_in_flight.take_if(|f| f.target == refused) {
-            let list = self.reply_notes.entry(f.source).or_default();
-            list.splice(0..0, f.notes);
-        }
-    }
-
     pub fn finish_yank(&mut self, text: String, exit_copy_mode: bool) {
         if !text.is_empty() {
             self.show_copied_toast(&text);
@@ -2912,7 +2990,8 @@ impl AppCore {
             }
             let cmd = cm.yank_or_redraw(frame, sb);
             if !exit_copy_mode {
-                cm.visual = None;
+                // Cleared from view, but the next key may be `c`, which notes this selection.
+                cm.last_mouse_selection = cm.visual.take();
             }
             Some(cmd)
         });
@@ -2935,16 +3014,20 @@ impl AppCore {
                 end_col,
                 mode,
             } => {
-                self.pending_extract
-                    .push_back(ExtractFor::Yank(exit_copy_mode));
-                let _ = self.client.send(&ClientMsg::ExtractRange {
-                    pane,
-                    start_row,
-                    start_col,
-                    end_row,
-                    end_col,
-                    mode,
-                });
+                self.request(
+                    ClientMsg::ExtractRange {
+                        pane,
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        mode,
+                    },
+                    PendingRequest::Extract {
+                        pane,
+                        purpose: ExtractFor::Yank(exit_copy_mode),
+                    },
+                );
                 self.request_redraw();
             }
             other => self.execute_copy_command(pane, other),
@@ -3013,15 +3096,20 @@ impl AppCore {
                 end_col,
                 mode,
             } => {
-                self.pending_extract.push_back(ExtractFor::Yank(true));
-                let _ = self.client.send(&ClientMsg::ExtractRange {
-                    pane,
-                    start_row,
-                    start_col,
-                    end_row,
-                    end_col,
-                    mode,
-                });
+                self.request(
+                    ClientMsg::ExtractRange {
+                        pane,
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        mode,
+                    },
+                    PendingRequest::Extract {
+                        pane,
+                        purpose: ExtractFor::Yank(true),
+                    },
+                );
             }
             CopyCommand::HintYank(text) => {
                 self.apply_hint_text(pane, HintAction::Yank, text);
@@ -3042,15 +3130,20 @@ impl AppCore {
                 end_col,
                 mode,
             } => {
-                self.pending_extract.push_back(ExtractFor::Note(pane));
-                let _ = self.client.send(&ClientMsg::ExtractRange {
-                    pane,
-                    start_row,
-                    start_col,
-                    end_row,
-                    end_col,
-                    mode,
-                });
+                self.request(
+                    ClientMsg::ExtractRange {
+                        pane,
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        mode,
+                    },
+                    PendingRequest::Extract {
+                        pane,
+                        purpose: ExtractFor::Note,
+                    },
+                );
                 self.request_redraw();
             }
             CopyCommand::SendNotes => {
@@ -3552,14 +3645,10 @@ impl AppCore {
                         self.add_note(typed);
                     }
                     ModalOrigin::ReviewNotes(pane) => {
-                        let drop: HashSet<usize> =
+                        let drop: HashSet<u64> =
                             values.iter().filter_map(|v| v.parse().ok()).collect();
                         if let Some(list) = self.reply_notes.get_mut(&pane) {
-                            let mut idx = 0;
-                            list.retain(|_| {
-                                idx += 1;
-                                !drop.contains(&(idx - 1))
-                            });
+                            list.retain(|n| !drop.contains(&n.id));
                             if list.is_empty() {
                                 self.reply_notes.remove(&pane);
                             }
