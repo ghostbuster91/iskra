@@ -75,6 +75,7 @@ struct App {
     shm: Shm,
     data_device_manager: DataDeviceManagerState,
     data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
+    data_device_seat: Option<wl_seat::WlSeat>,
     copy_source: Option<CopyPasteSource>,
     clipboard_text: String,
     qh: QueueHandle<App>,
@@ -82,6 +83,7 @@ struct App {
     window: Window,
     compositor: CompositorState,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_seat: Option<wl_seat::WlSeat>,
     pointer: Option<ThemedPointer>,
     /// Seat owning `pointer`, for `xdg_toplevel` move/resize/menu requests.
     pointer_seat: Option<wl_seat::WlSeat>,
@@ -112,7 +114,8 @@ impl App {
                 event.keysym.raw(),
             );
         }
-        self.core.handle_key_tagged(key_input(event), action, tag);
+        self.core
+            .handle_key_tagged(key_input(event, self.core.modifiers.shift), action, tag);
     }
 
     /// Carry out queued effects, including any that doing so queues in turn.
@@ -158,23 +161,18 @@ impl App {
                 session,
                 cwd,
             } => {
-                let mut args = vec![
-                    "layout-apply".to_string(),
-                    layout,
-                    "--session".into(),
-                    session,
-                ];
+                let mut args = vec!["layout-apply".to_string(), "--session".into(), session];
                 if let Some(cwd) = cwd {
                     args.push("--cwd".into());
                     args.push(cwd);
                 }
-                let _ = self
-                    .cli
-                    .command(&args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+                args.push("--".into());
+                args.push(layout);
+                let mut cmd = self.cli.command(&args);
+                if matches!(self.cli, CliRunner::Local { .. }) {
+                    cmd.env("ISKRA_CONFIG", &self.core.config_path);
+                }
+                spawn_and_reap(cmd);
             }
         }
     }
@@ -476,6 +474,7 @@ impl SeatHandler for App {
     fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         if self.data_device.is_none() {
             self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
+            self.data_device_seat = Some(seat);
         }
     }
 
@@ -488,6 +487,7 @@ impl SeatHandler for App {
     ) {
         if self.data_device.is_none() {
             self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
+            self.data_device_seat = Some(seat.clone());
         }
         if capability == Capability::Keyboard
             && self.keyboard.is_none()
@@ -509,6 +509,7 @@ impl SeatHandler for App {
                 );
             }
             self.keyboard = Some(kbd);
+            self.keyboard_seat = Some(seat.clone());
         }
         if capability == Capability::Pointer
             && self.pointer.is_none()
@@ -530,15 +531,18 @@ impl SeatHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _seat: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
         if capability == Capability::Keyboard
+            && self.keyboard_seat.as_ref() == Some(&seat)
             && let Some(kbd) = self.keyboard.take()
         {
+            self.keyboard_seat = None;
             kbd.release();
         }
         if capability == Capability::Pointer
+            && self.pointer_seat.as_ref() == Some(&seat)
             && let Some(ptr) = self.pointer.take()
         {
             ptr.pointer().release();
@@ -547,7 +551,25 @@ impl SeatHandler for App {
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.keyboard_seat.as_ref() == Some(&seat)
+            && let Some(kbd) = self.keyboard.take()
+        {
+            self.keyboard_seat = None;
+            kbd.release();
+        }
+        if self.pointer_seat.as_ref() == Some(&seat)
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.pointer().release();
+            self.pointer_seat = None;
+            self.cursor_icon = None;
+        }
+        if self.data_device_seat.as_ref() == Some(&seat) {
+            self.data_device = None;
+            self.data_device_seat = None;
+        }
+    }
 }
 
 impl KeyboardHandler for App {
@@ -573,6 +595,9 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        // Wayland sends no key-release or modifier-clear after `wl_keyboard.leave` (e.g. Alt+Tab).
+        self.core
+            .on_modifiers(iskra_gui::input::InputMods::default());
         self.core.on_focus(false);
     }
 
@@ -882,16 +907,26 @@ fn choose_text_mime(mimes: &[String]) -> Option<String> {
         .cloned()
 }
 
+fn spawn_and_reap(mut cmd: std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("iskra-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
 fn spawn_open_url(uri: &str) {
     if !flash::is_openable_url(uri) {
         return;
     }
-    let _ = std::process::Command::new("xdg-open")
-        .arg(uri)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(uri);
+    spawn_and_reap(cmd);
 }
 
 fn parse_args() -> (String, PathBuf, PathBuf, bool) {
@@ -1075,17 +1110,28 @@ fn main() -> std::process::ExitCode {
     let server_raw_fd = core.client.as_fd().as_raw_fd();
     let server_source = Generic::new(
         unsafe { std::os::fd::BorrowedFd::borrow_raw(server_raw_fd) },
-        Interest::READ,
-        Mode::Level,
+        Interest::BOTH,
+        Mode::Edge,
     );
     let socket_path_log = socket_path.clone();
     loop_handle
-        .insert_source(server_source, move |_, _, app: &mut App| {
-            Ok(if app.core.read_server(&socket_path_log) {
-                PostAction::Continue
-            } else {
-                PostAction::Remove
-            })
+        .insert_source(server_source, move |readiness, _, app: &mut App| {
+            if readiness.writable
+                && app.core.client.has_pending_writes()
+                && let Err(err) = app.core.client.flush()
+            {
+                eprintln!(
+                    "iskra-gui: IPC write error on {}: {err}",
+                    socket_path_log.display()
+                );
+                app.core.exit_error = true;
+                app.core.exit = true;
+                return Ok(PostAction::Remove);
+            }
+            if readiness.readable && !app.core.read_server(&socket_path_log) {
+                return Ok(PostAction::Remove);
+            }
+            Ok(PostAction::Continue)
         })
         .expect("register server socket source");
 
@@ -1094,10 +1140,13 @@ fn main() -> std::process::ExitCode {
         .expect("register Wayland source");
 
     let seat_state = SeatState::new(&globals, &qh);
-    let data_device = seat_state
-        .seats()
-        .next()
-        .map(|seat| data_device_manager.get_data_device(&qh, &seat));
+    let (data_device, data_device_seat) = match seat_state.seats().next() {
+        Some(seat) => (
+            Some(data_device_manager.get_data_device(&qh, &seat)),
+            Some(seat),
+        ),
+        None => (None, None),
+    };
 
     let mut app = App {
         core,
@@ -1109,6 +1158,7 @@ fn main() -> std::process::ExitCode {
         shm,
         data_device_manager,
         data_device,
+        data_device_seat,
         copy_source: None,
         clipboard_text: String::new(),
         qh,
@@ -1116,6 +1166,7 @@ fn main() -> std::process::ExitCode {
         window,
         compositor,
         keyboard: None,
+        keyboard_seat: None,
         pointer: None,
         pointer_seat: None,
         cursor_icon: None,
@@ -1139,11 +1190,24 @@ fn main() -> std::process::ExitCode {
             .expect("calloop dispatch");
         app.core.tick(Instant::now());
         app.run_effects();
-        let _ = app.core.client.flush();
+        if let Err(err) = app.core.client.flush() {
+            eprintln!(
+                "iskra-gui: IPC write error on {}: {err}",
+                socket_path.display()
+            );
+            app.core.exit_error = true;
+            app.core.exit = true;
+            break;
+        }
         app.core.draw_if_needed();
         let _ = conn.flush();
     }
 
+    // Best-effort flush (e.g. `Detach`) before tearing down.
+    let _ = app.core.client.flush();
+    // Unregister `BorrowedFd` sources (`server_source`, `watch_source`) before `app` drops and
+    // closes their underlying fds!
+    drop(event_loop);
     // Drop GPU surface before wl_surface/window!
     app.core.renderer.take();
     if app.core.exit_error {

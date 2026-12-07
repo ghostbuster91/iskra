@@ -363,6 +363,8 @@ impl SidebarState {
     pub fn open_switcher(&mut self, current_session: &str) {
         self.switcher_open = true;
         self.focused = false;
+        self.replying = None;
+        self.preview = None;
         self.filter.clear();
         self.filtering = true;
         self.select_current(current_session);
@@ -378,6 +380,8 @@ impl SidebarState {
         self.open = true;
         self.focused = true;
         self.switcher_open = false;
+        self.replying = None;
+        self.preview = None;
         self.filter.clear();
         self.filtering = false;
         self.select_current(current_session);
@@ -387,6 +391,7 @@ impl SidebarState {
         self.focused = false;
         self.filtering = false;
         self.replying = None;
+        self.preview = None;
         self.filter.clear();
     }
 
@@ -621,11 +626,11 @@ impl SidebarState {
 
         match key {
             Key::Escape | Key::KeyQ | Key::KeyH | Key::ArrowLeft => {
-                self.focused = false;
+                self.unfocus_dock();
                 SidebarCommand::Unfocus
             }
             Key::KeyB if !mods.ctrl && !mods.alt => {
-                self.focused = false;
+                self.unfocus_dock();
                 SidebarCommand::ToggleDock
             }
             Key::KeyJ | Key::ArrowDown => {
@@ -668,10 +673,10 @@ impl SidebarState {
             Key::Enter | Key::NumpadEnter | Key::Space | Key::KeyL | Key::ArrowRight => {
                 if let Some(row) = rows.get(self.selected_idx) {
                     let target = row.target();
-                    self.focused = false;
+                    self.unfocus_dock();
                     SidebarCommand::SelectTarget(target)
                 } else {
-                    self.focused = false;
+                    self.unfocus_dock();
                     SidebarCommand::Unfocus
                 }
             }

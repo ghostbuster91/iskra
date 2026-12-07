@@ -716,6 +716,9 @@ impl TextEngine {
             })
         });
         if self.atlas_generation == gen_before {
+            if self.char_cache.len() >= 4096 {
+                self.char_cache.clear();
+            }
             self.char_cache.insert(key, result);
         }
         result
@@ -968,7 +971,10 @@ impl TextEngine {
             return None;
         }
 
-        let (ax, ay) = self.alloc_atlas_slot(w, h);
+        let Some((ax, ay)) = self.alloc_atlas_slot(w, h) else {
+            self.entries.insert(key, None);
+            return None;
+        };
 
         let is_color = matches!(image.content, SwashContent::Color);
         match image.content {
@@ -1027,10 +1033,14 @@ impl TextEngine {
         Some(entry)
     }
 
-    /// Reserve a `w * h` shelf slot in the atlas (clearing it when full). Callers must write the
-    /// pixels and extend the dirty band themselves.
-    fn alloc_atlas_slot(&mut self, w: u32, h: u32) -> (u32, u32) {
+    /// Reserve a `w * h` shelf slot in the atlas (clearing it when full). Returns `None` if the
+    /// glyph itself cannot fit inside `ATLAS_SIZE` with its 1 px border padding. Callers must
+    /// write the pixels and extend the dirty band themselves.
+    fn alloc_atlas_slot(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         let pad = 1;
+        if w.saturating_add(pad * 2) > ATLAS_SIZE || h.saturating_add(pad * 2) > ATLAS_SIZE {
+            return None;
+        }
         if self.shelf_x + w + pad >= ATLAS_SIZE {
             self.shelf_x = 1;
             self.shelf_y += self.shelf_h + pad;
@@ -1044,7 +1054,7 @@ impl TextEngine {
         let ay = self.shelf_y;
         self.shelf_x += w + pad;
         self.shelf_h = self.shelf_h.max(h);
-        (ax, ay)
+        Some((ax, ay))
     }
 
     /// Exactly cell-sized alpha mask for a Block Element or Box Drawing char, placed at the cell's
@@ -1060,8 +1070,8 @@ impl TextEngine {
         let entry = block_elements::rasterize(ch, w, h)
             .or_else(|| box_drawing::rasterize(ch, w, h))
             .filter(|_| w > 0 && h > 0)
-            .map(|mask| {
-                let (ax, ay) = self.alloc_atlas_slot(w, h);
+            .and_then(|mask| {
+                let (ax, ay) = self.alloc_atlas_slot(w, h)?;
                 for (row, src) in mask.chunks_exact(w as usize).enumerate() {
                     let start = (((ay + row as u32) * ATLAS_SIZE + ax) * 4) as usize;
                     let dst = &mut self.atlas_pixels[start..start + (w * 4) as usize];
@@ -1071,7 +1081,7 @@ impl TextEngine {
                 }
                 self.dirty_y_min = self.dirty_y_min.min(ay);
                 self.dirty_y_max = self.dirty_y_max.max(ay + h);
-                AtlasEntry {
+                Some(AtlasEntry {
                     x: ax,
                     y: ay,
                     width: w,
@@ -1079,7 +1089,7 @@ impl TextEngine {
                     left: 0,
                     top: 0,
                     is_color: false,
-                }
+                })
             });
         if let Some(slot) = self.builtin_cache.get_mut(idx) {
             *slot = Some(entry);

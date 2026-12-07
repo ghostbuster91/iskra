@@ -352,11 +352,17 @@ impl WireViewport {
     /// Exactly `cols`×`rows` cells of `cell_w`×`cell_h` px, no padding: for sessions sized by
     /// something other than a window (CLI, tests, benchmarks).
     pub fn for_grid(cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         let cell_w = cell_w.clamp(1, Self::MAX_CELL_PX);
         let cell_h = cell_h.clamp(1, Self::MAX_CELL_PX);
         Self {
-            width_px: u32::from(cols) * cell_w,
-            height_px: u32::from(rows) * cell_h,
+            width_px: u32::from(cols)
+                .saturating_mul(cell_w)
+                .min(Self::MAX_EXTENT_PX),
+            height_px: u32::from(rows)
+                .saturating_mul(cell_h)
+                .min(Self::MAX_EXTENT_PX),
             cell_width: cell_w * SUBPIXELS,
             cell_height: cell_h * SUBPIXELS,
             padding_px: 0,
@@ -397,7 +403,7 @@ impl WireViewport {
 
     /// Cell size rounded to whole pixels, for `TIOCSWINSZ` and the terminal's pixel queries.
     pub fn cell_px(&self) -> (u32, u32) {
-        let round = |v: u32| ((v + SUBPIXELS / 2) / SUBPIXELS).max(1);
+        let round = |v: u32| (v.saturating_add(SUBPIXELS / 2) / SUBPIXELS).max(1);
         (round(self.cell_width), round(self.cell_height))
     }
 }

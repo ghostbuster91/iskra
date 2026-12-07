@@ -206,15 +206,20 @@ impl ClientImages {
     }
 
     /// Zero-copy variant of [`Self::sync_pane`] that encodes `ImageDrop` and borrowed `ImageData`
-    /// chunks directly into `writer`, avoiding per-chunk pixel `Vec<u8>` allocations and copies.
+    /// chunks directly into `writer`, flushing via `flush_fn` between chunks so large image sets
+    /// (>64 MiB) do not trip the outbound buffer cap on healthy clients.
     /// Returns `(msg_count, pixel_bytes)`.
-    pub fn sync_pane_into_writer(
+    pub fn sync_pane_into_writer<F>(
         &mut self,
         pane: PaneId,
         kitty: &PaneKitty,
         term: &Terminal,
         writer: &mut FrameWriter,
-    ) -> std::io::Result<(usize, usize)> {
+        mut flush_fn: F,
+    ) -> std::io::Result<(usize, usize)>
+    where
+        F: FnMut(&mut FrameWriter) -> std::io::Result<()>,
+    {
         let wanted = kitty.images();
         if wanted.is_empty() && self.sent.get(&pane).is_none_or(|m| m.is_empty()) {
             return Ok((0, 0));
@@ -265,6 +270,7 @@ impl ClientImages {
                     offset: offset as u32,
                     bytes: chunk,
                 }))?;
+                flush_fn(writer)?;
                 offset += chunk.len();
                 msg_count += 1;
             }

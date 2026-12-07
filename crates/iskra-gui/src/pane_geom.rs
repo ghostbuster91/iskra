@@ -89,6 +89,11 @@ impl PaneGeom {
         let a = self.area(p);
         (a.x + self.pad_x, a.y + self.pad_y)
     }
+
+    /// Layout-pixel to local-window-pixel scale factors (1.0 on the sizing window).
+    pub fn scale(&self) -> (f32, f32) {
+        (self.scale_x, self.scale_y)
+    }
 }
 
 #[cfg(test)]

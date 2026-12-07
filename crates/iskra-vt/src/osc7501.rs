@@ -403,6 +403,11 @@ pub(crate) struct Osc7501Scanner {
     /// Byte count of the sequence currently being scanned (from initiator through payload).
     seq_bytes: usize,
     overflowed: bool,
+    /// Last up to 3 bytes from the previous `feed` chunk so `0x9D`/`0x9C` UTF-8 continuation bytes
+    /// (e.g. `”` = `E2 80 9D`, `“` = `E2 80 9C`) are never mistaken for 8-bit C1 controls across
+    /// chunk boundaries.
+    tail: [u8; 3],
+    tail_len: u8,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +461,66 @@ impl Osc7501Scanner {
         self.payload.clear();
         self.seq_bytes = 0;
         self.overflowed = false;
+    }
+
+    /// Return the byte `back` positions before `pos` (`back` in `1..=3`), consulting `self.tail`
+    /// when `pos < back`.
+    #[inline]
+    fn prev_byte(&self, bytes: &[u8], pos: usize, back: usize) -> Option<u8> {
+        if pos >= back {
+            Some(bytes[pos - back])
+        } else {
+            let from_tail = back - pos;
+            let tlen = usize::from(self.tail_len);
+            if from_tail <= tlen {
+                Some(self.tail[tlen - from_tail])
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Returns `true` when `bytes[pos]` (`0x9D` or `0x9C`) is a continuation byte inside a valid
+    /// multi-byte UTF-8 sequence (e.g. `”` = `E2 80 9D`, `“` = `E2 80 9C`) rather than a standalone
+    /// 8-bit C1 control character.
+    #[inline]
+    fn is_utf8_continuation(&self, bytes: &[u8], pos: usize) -> bool {
+        let Some(b1) = self.prev_byte(bytes, pos, 1) else {
+            return false;
+        };
+        if matches!(b1, 0xC2..=0xDF) {
+            return true;
+        }
+        if !matches!(b1, 0x80..=0xBF) {
+            return false;
+        }
+        let Some(b2) = self.prev_byte(bytes, pos, 2) else {
+            return false;
+        };
+        if matches!(b2, 0xE0..=0xEF) {
+            return true;
+        }
+        if !matches!(b2, 0x80..=0xBF) {
+            return false;
+        }
+        matches!(self.prev_byte(bytes, pos, 3), Some(0xF0..=0xF4))
+    }
+
+    #[inline]
+    fn remember_tail(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if len >= 3 {
+            self.tail.copy_from_slice(&bytes[len - 3..]);
+            self.tail_len = 3;
+        } else if len > 0 {
+            let existing = usize::from(self.tail_len);
+            let keep = existing.min(3 - len);
+            let mut next = [0u8; 3];
+            next[..keep].copy_from_slice(&self.tail[existing - keep..existing]);
+            next[keep..keep + len].copy_from_slice(bytes);
+            self.tail = next;
+            self.tail_len = (keep + len) as u8;
+        }
     }
 
     /// Scan `bytes` in a single pass. Returns `true` if `CSI ? 2026 l` (synchronized output end)
@@ -518,6 +583,11 @@ impl Osc7501Scanner {
                                 0x1b => {
                                     pos += 1;
                                 }
+                                0x9d => {
+                                    self.phase = Osc7501Phase::OscStart;
+                                    self.seq_bytes = 1;
+                                    pos += 2;
+                                }
                                 _ => {
                                     // Unrelated 2-byte escape (e.g. `ESC _` Kitty APC): jump straight
                                     // back to SIMD `memchr2` for the next escape.
@@ -528,8 +598,11 @@ impl Osc7501Scanner {
                             self.phase = Osc7501Phase::SawEsc;
                             pos += 1;
                         }
+                    } else if self.is_utf8_continuation(bytes, pos) {
+                        // UTF-8 continuation byte (e.g. `”` = E2 80 9D), not an 8-bit OSC.
+                        pos += 1;
                     } else {
-                        // 8-bit OSC initiator `0x9d`.
+                        // Standalone 8-bit OSC initiator `0x9d`.
                         self.phase = Osc7501Phase::OscStart;
                         self.seq_bytes = 1;
                         pos += 1;
@@ -657,41 +730,49 @@ impl Osc7501Scanner {
                 }
                 Osc7501Phase::Osc133AfterD => {
                     let b = bytes[pos];
-                    pos += 1;
-                    if b == 0x07 || b == 0x9c {
+                    if b == 0x07 || (b == 0x9c && !self.is_utf8_continuation(bytes, pos)) {
+                        pos += 1;
                         self.finish(1, pos, out, pty_writes, turn_marks);
                         self.reset();
                     } else if b == 0x1b {
+                        pos += 1;
                         self.phase = Osc7501Phase::PayloadEsc;
                     } else if b == b';' {
+                        pos += 1;
                         self.payload.push(b);
                         self.phase = Osc7501Phase::Payload;
-                    } else if b == 0x9d {
+                    } else if b == 0x9d && !self.is_utf8_continuation(bytes, pos) {
+                        pos += 1;
                         self.reset();
                         self.phase = Osc7501Phase::OscStart;
                         self.seq_bytes = 1;
                     } else {
+                        pos += 1;
                         // Not a valid `133;D` command (e.g. `133;DX`).
                         self.reset();
                     }
                 }
                 Osc7501Phase::Payload => {
                     let start = pos;
-                    while pos < len && !matches!(bytes[pos], 0x07 | 0x9c | 0x1b | 0x18 | 0x1a) {
+                    while pos < len {
+                        let b = bytes[pos];
+                        if matches!(b, 0x07 | 0x1b | 0x18 | 0x1a)
+                            || (b == 0x9c && !self.is_utf8_continuation(bytes, pos))
+                        {
+                            break;
+                        }
                         pos += 1;
                     }
                     if pos > start {
                         let chunk = &bytes[start..pos];
                         if self.kind == OscKind::Osc133D {
-                            if !self.overflowed {
-                                if self.payload.len() + chunk.len()
-                                    > crate::osc133::MAX_OSC133_PAYLOAD_BYTES
-                                {
-                                    self.overflowed = true;
-                                    self.payload.clear();
-                                } else {
-                                    self.payload.extend_from_slice(chunk);
-                                }
+                            // Keep the leading prefix (which carries the exit code) even when
+                            // extra OSC 133;D key=value metadata exceeds `MAX_OSC133_PAYLOAD_BYTES`.
+                            let remaining = crate::osc133::MAX_OSC133_PAYLOAD_BYTES
+                                .saturating_sub(self.payload.len());
+                            if remaining > 0 {
+                                let take = chunk.len().min(remaining);
+                                self.payload.extend_from_slice(&chunk[..take]);
                             }
                         } else {
                             self.seq_bytes = self.seq_bytes.saturating_add(chunk.len());
@@ -747,6 +828,7 @@ impl Osc7501Scanner {
                 }
             }
         }
+        self.remember_tail(bytes);
         saw_dec2026_end
     }
 
@@ -759,12 +841,15 @@ impl Osc7501Scanner {
         turn_marks: &mut Vec<TurnMarkAt>,
     ) {
         if self.kind == OscKind::Osc133D {
-            if self.overflowed {
-                return;
-            }
-            let exit_code = std::str::from_utf8(&self.payload)
-                .ok()
-                .and_then(crate::osc133::parse_command_finished_payload);
+            // `self.payload` may have been truncated at `MAX_OSC133_PAYLOAD_BYTES`, potentially
+            // mid-UTF-8 on trailing metadata; decode lossily or up to the valid UTF-8 prefix so
+            // the leading exit code is still extracted.
+            let valid_len = match std::str::from_utf8(&self.payload) {
+                Ok(_) => self.payload.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            let prefix = std::str::from_utf8(&self.payload[..valid_len]).unwrap_or("");
+            let exit_code = crate::osc133::parse_command_finished_payload(prefix);
             out.push(TerminalEvent::CommandFinished { exit_code });
             return;
         }

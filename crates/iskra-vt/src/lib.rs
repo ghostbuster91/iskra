@@ -26,13 +26,14 @@ pub use kitty_graphics::{
 pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
 pub use osc7502::{MarkId, TurnFormat, TurnMessage};
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 /// Scrollbar geometry for the active terminal screen (all units in physical rows).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -68,31 +69,38 @@ pub enum ExtractMode {
 /// unusually long ZWJ/combining grapheme clusters). Same size as `String` (24 bytes) while
 /// eliminating per-cell heap allocations across VT snapshots, wire decoding, and `Frame` storage.
 #[derive(Clone)]
-pub enum CellText {
+pub struct CellText(CellTextInner);
+
+#[derive(Clone)]
+enum CellTextInner {
     Inline { len: u8, buf: [u8; 15] },
     Heap(Box<str>),
 }
 
 impl CellText {
     pub const fn empty() -> Self {
-        Self::Inline {
+        Self(CellTextInner::Inline {
             len: 0,
             buf: [0; 15],
-        }
+        })
     }
 
     #[inline]
     pub const fn from_ascii_byte(b: u8) -> Self {
+        debug_assert!(b < 0x80);
+        if b >= 0x80 {
+            return Self::empty();
+        }
         let mut buf = [0u8; 15];
         buf[0] = b;
-        Self::Inline { len: 1, buf }
+        Self(CellTextInner::Inline { len: 1, buf })
     }
 
     #[inline]
     pub fn from_char(ch: char) -> Self {
         let mut buf = [0u8; 15];
         let len = ch.encode_utf8(&mut buf).len() as u8;
-        Self::Inline { len, buf }
+        Self(CellTextInner::Inline { len, buf })
     }
 
     #[inline]
@@ -101,12 +109,12 @@ impl CellText {
         if bytes.len() <= 15 {
             let mut buf = [0u8; 15];
             buf[..bytes.len()].copy_from_slice(bytes);
-            Self::Inline {
+            Self(CellTextInner::Inline {
                 len: bytes.len() as u8,
                 buf,
-            }
+            })
         } else {
-            Self::Heap(s.into())
+            Self(CellTextInner::Heap(s.into()))
         }
     }
 
@@ -120,25 +128,38 @@ impl CellText {
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        match self {
-            Self::Inline { len, buf } => {
-                // SAFETY: `Inline` is only ever constructed from valid UTF-8.
+        match &self.0 {
+            CellTextInner::Inline { len, buf } => {
+                // SAFETY: `CellTextInner::Inline` is private and only ever constructed from valid
+                // UTF-8 with `len <= 15`.
                 unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) }
             }
-            Self::Heap(s) => s,
+            CellTextInner::Heap(s) => s,
+        }
+    }
+
+    /// Fast-path accessor for row hashing: returns `(len, first_4_bytes_le)` when `len <= 4`
+    /// (covering all empty cells and single UTF-8 scalar codepoints).
+    #[inline]
+    pub fn small_utf8_le(&self) -> Option<(u8, u32)> {
+        match &self.0 {
+            CellTextInner::Inline { len, buf } if *len <= 4 => {
+                Some((*len, u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])))
+            }
+            _ => None,
         }
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        matches!(self, Self::Inline { len: 0, .. })
+        matches!(self.0, CellTextInner::Inline { len: 0, .. })
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => *len as usize,
-            Self::Heap(s) => s.len(),
+        match &self.0 {
+            CellTextInner::Inline { len, .. } => *len as usize,
+            CellTextInner::Heap(s) => s.len(),
         }
     }
 }
@@ -170,11 +191,12 @@ impl PartialEq for CellText {
     fn eq(&self, other: &Self) -> bool {
         // `Inline` is canonical (<= 15 bytes) and always zero-padded, so two `Inline` values
         // compare equal iff their length and fixed 15-byte buffer match (single 16B SIMD compare).
-        match (self, other) {
-            (Self::Inline { len: l1, buf: b1 }, Self::Inline { len: l2, buf: b2 }) => {
-                l1 == l2 && b1 == b2
-            }
-            (Self::Heap(a), Self::Heap(b)) => a == b,
+        match (&self.0, &other.0) {
+            (
+                CellTextInner::Inline { len: l1, buf: b1 },
+                CellTextInner::Inline { len: l2, buf: b2 },
+            ) => l1 == l2 && b1 == b2,
+            (CellTextInner::Heap(a), CellTextInner::Heap(b)) => a == b,
             _ => false,
         }
     }
@@ -228,7 +250,7 @@ impl From<String> for CellText {
         if s.len() <= 15 {
             Self::from_str_slice(&s)
         } else {
-            Self::Heap(s.into_boxed_str())
+            Self(CellTextInner::Heap(s.into_boxed_str()))
         }
     }
 }
@@ -660,23 +682,19 @@ pub fn hash_and_decor_row_cells(row_cells: &[Cell]) -> (u64, u8) {
             | (u64::from(c.fg.b) << 16)
             | (u64::from(c.flags & CELL_FLAG_HASH_STYLE_MASK) << 23)
             | (u64::from(c.flags & CELL_FLAG_WIDTH_MASK) << 18);
-        match &c.text {
-            CellText::Inline { len, buf } if *len <= 4 => {
-                // `buf` is always zero-padded, so a single 32-bit LE load captures any 0..=4 byte
-                // UTF-8 sequence branchlessly; pack with `fg_and_flags` into one 64-bit multiply.
-                let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                let word = fg_and_flags | (u64::from(*len != 0) << 30) | (u64::from(w) << 32);
-                h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        if let Some((len, w)) = c.text.small_utf8_le() {
+            // `buf` is always zero-padded, so a single 32-bit LE load captures any 0..=4 byte
+            // UTF-8 sequence branchlessly; pack with `fg_and_flags` into one 64-bit multiply.
+            let word = fg_and_flags | (u64::from(len != 0) << 30) | (u64::from(w) << 32);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        } else {
+            let bytes = c.text.as_bytes();
+            let mut acc = (bytes.len() as u64).wrapping_mul(K);
+            for &b in bytes {
+                acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
             }
-            _ => {
-                let bytes = c.text.as_bytes();
-                let mut acc = (bytes.len() as u64).wrapping_mul(K);
-                for &b in bytes {
-                    acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-                }
-                h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
-                h = (h.rotate_left(5) ^ acc).wrapping_mul(K);
-            }
+            h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
+            h = (h.rotate_left(5) ^ acc).wrapping_mul(K);
         }
     }
     let decor = (if (decor_acc & CELL_FLAG_HAS_EXPLICIT_BG) != 0 {
@@ -721,6 +739,9 @@ impl Frame {
     }
 
     pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
         let idx = row as usize * self.cols as usize + col as usize;
         self.cells.get(idx)
     }
@@ -1226,7 +1247,7 @@ extern "C" fn on_write_pty(
     if userdata.is_null() || data.is_null() || len == 0 {
         return;
     }
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     let slice = unsafe { std::slice::from_raw_parts(data, len) };
     state.pty_writes.push(slice.to_vec());
 }
@@ -1235,7 +1256,7 @@ extern "C" fn on_bell(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     state.events.push(TerminalEvent::Bell);
 }
 
@@ -1243,7 +1264,7 @@ extern "C" fn on_title_changed(_terminal: ffi::GhosttyTerminal, userdata: *mut c
     if userdata.is_null() {
         return;
     }
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     state.title_dirty = true;
 }
 
@@ -1251,7 +1272,7 @@ extern "C" fn on_pwd_changed(terminal: ffi::GhosttyTerminal, userdata: *mut c_vo
     if userdata.is_null() {
         return;
     }
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     let pwd = parse_terminal_pwd(terminal);
     state.events.push(TerminalEvent::PwdChanged(pwd));
 }
@@ -1267,7 +1288,7 @@ extern "C" fn on_color_scheme(
     let scheme = if userdata.is_null() {
         ffi::GHOSTTY_COLOR_SCHEME_DARK
     } else {
-        let state = unsafe { &*(userdata as *const CallbackState) };
+        let state = unsafe { &*(*(userdata as *const UnsafeCell<CallbackState>)).get() };
         state.color_scheme
     };
     unsafe {
@@ -1310,7 +1331,7 @@ extern "C" fn on_clipboard_write(
             .map(|c| unsafe { ghostty_str_to_lossy(c.data) })
             .unwrap_or_default()
     };
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     state
         .events
         .push(TerminalEvent::ClipboardWrite { location, text });
@@ -1331,7 +1352,7 @@ extern "C" fn on_desktop_notification(
     }
     let title = unsafe { ghostty_str_to_lossy(n.title) };
     let body = unsafe { ghostty_str_to_lossy(n.body) };
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     state
         .events
         .push(TerminalEvent::DesktopNotification { title, body });
@@ -1361,7 +1382,7 @@ extern "C" fn on_progress_report(
     } else {
         None
     };
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
+    let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     state
         .events
         .push(TerminalEvent::ProgressReport(ProgressReport {
@@ -1389,7 +1410,7 @@ extern "C" fn on_size(
     if userdata.is_null() || out_size.is_null() {
         return false;
     }
-    let state = unsafe { &*(userdata as *const CallbackState) };
+    let state = unsafe { &*(*(userdata as *const UnsafeCell<CallbackState>)).get() };
     unsafe {
         *out_size = ffi::GhosttySizeReportSize {
             rows: state.rows,
@@ -1448,7 +1469,10 @@ pub struct Terminal {
     mouse_event: ffi::GhosttyMouseEvent,
     /// Lazily created on first `kitty_placements` call; null until then.
     kitty_iter: ffi::GhosttyKittyGraphicsPlacementIterator,
-    callbacks: Box<CallbackState>,
+    /// Stable heap pointer registered as `GHOSTTY_TERMINAL_OPT_USERDATA`. Stored behind
+    /// `NonNull<UnsafeCell<_>>` (never moved as a `Box` after registration, and never borrowed
+    /// across FFI calls) so `libghostty-vt` callbacks do not violate Rust's `noalias` rules.
+    callbacks: NonNull<UnsafeCell<CallbackState>>,
     osc7501: osc7501::Osc7501Scanner,
     /// `true` if `CSI ? 2026 l` (synchronized output end) was seen since the last
     /// [`Terminal::take_saw_dec2026_end`] call.
@@ -1583,7 +1607,7 @@ impl Terminal {
             );
         }
 
-        let mut callbacks = Box::new(CallbackState {
+        let callbacks = NonNull::from(Box::leak(Box::new(UnsafeCell::new(CallbackState {
             pty_writes: Vec::new(),
             events: Vec::new(),
             title_dirty: false,
@@ -1596,15 +1620,10 @@ impl Terminal {
             } else {
                 ffi::GHOSTTY_COLOR_SCHEME_DARK
             },
-        });
-
-        let userdata_ptr: *mut CallbackState = &mut *callbacks;
+        }))));
+        let userdata_ptr: *const c_void = callbacks.as_ptr().cast();
         unsafe {
-            ffi::ghostty_terminal_set(
-                raw,
-                ffi::GHOSTTY_TERMINAL_OPT_USERDATA,
-                userdata_ptr as *const c_void,
-            );
+            ffi::ghostty_terminal_set(raw, ffi::GHOSTTY_TERMINAL_OPT_USERDATA, userdata_ptr);
             ffi::ghostty_terminal_set(
                 raw,
                 ffi::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
@@ -1695,6 +1714,20 @@ impl Terminal {
         Ok(term)
     }
 
+    #[inline]
+    fn callbacks_ref(&self) -> &CallbackState {
+        // SAFETY: `Terminal` is `!Send`/`!Sync` and callers never hold this reference across a
+        // `libghostty-vt` FFI call that can invoke callbacks.
+        unsafe { &*self.callbacks.as_ref().get() }
+    }
+
+    #[inline]
+    fn callbacks_mut(&mut self) -> &mut CallbackState {
+        // SAFETY: `Terminal` is `!Send`/`!Sync` and callers never hold this reference across a
+        // `libghostty-vt` FFI call that can invoke callbacks.
+        unsafe { &mut *self.callbacks.as_ref().get() }
+    }
+
     pub fn set_scrollback_lines(&mut self, max_lines: usize) {
         unsafe {
             ffi::ghostty_terminal_set(
@@ -1706,7 +1739,7 @@ impl Terminal {
     }
 
     pub fn set_theme(&mut self, theme: &Theme) {
-        self.callbacks.color_scheme = if theme.is_light() {
+        self.callbacks_mut().color_scheme = if theme.is_light() {
             ffi::GHOSTTY_COLOR_SCHEME_LIGHT
         } else {
             ffi::GHOSTTY_COLOR_SCHEME_DARK
@@ -1759,13 +1792,16 @@ impl Terminal {
         // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c, and CSI ? 2026 l
         // BEFORE `ghostty_terminal_vt_write` so a capability probe (`OSC 7501;? ST`) followed by
         // a DA1 query (`CSI c`) in the same write emits the OSC 7501 reply first.
-        if self.osc7501.feed(
-            bytes,
-            &mut self.callbacks.events,
-            &mut self.callbacks.pty_writes,
-            &mut self.turn_marks,
-        ) {
-            self.saw_dec2026_end = true;
+        {
+            let cb = unsafe { &mut *self.callbacks.as_ref().get() };
+            if self.osc7501.feed(
+                bytes,
+                &mut cb.events,
+                &mut cb.pty_writes,
+                &mut self.turn_marks,
+            ) {
+                self.saw_dec2026_end = true;
+            }
         }
         if self.turn_marks.is_empty() {
             unsafe {
@@ -1788,19 +1824,24 @@ impl Terminal {
                 }
                 done = upto;
             }
-            let mark = self.mark_cursor_row();
-            match self.callbacks.events.get_mut(at.event_index) {
+            // Per `agent-turn-protocol.md`, do not record marks while the alternate screen is active.
+            let mark = if self.active_screen() == ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY {
+                self.mark_cursor_row()
+            } else {
+                None
+            };
+            let matched_slot = match self.callbacks_mut().events.get_mut(at.event_index) {
                 Some(
                     TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })
                     | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. }),
                 ) => {
                     *slot = mark;
+                    true
                 }
-                _ => {
-                    if let Some(m) = mark {
-                        self.release_mark(m);
-                    }
-                }
+                _ => false,
+            };
+            if !matched_slot && let Some(m) = mark {
+                self.release_mark(m);
             }
         }
         if done < bytes.len() {
@@ -1906,11 +1947,11 @@ impl Terminal {
     }
 
     pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.callbacks.pty_writes)
+        std::mem::take(&mut self.callbacks_mut().pty_writes)
     }
 
     pub fn take_events(&mut self) -> Vec<TerminalEvent> {
-        std::mem::take(&mut self.callbacks.events)
+        std::mem::take(&mut self.callbacks_mut().events)
     }
 
     pub fn viewport_active(&self) -> bool {
@@ -2127,7 +2168,7 @@ impl Terminal {
         let Ok(y32) = u32::try_from(row) else {
             return (false, false);
         };
-        let cols = self.callbacks.cols;
+        let cols = self.callbacks_ref().cols;
         let keys = [
             ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
             ffi::GHOSTTY_CELL_DATA_CODEPOINT,
@@ -2309,16 +2350,16 @@ impl Terminal {
     /// of an OSC 133 command output block (see [`Self::command_output_range`]).
     pub fn extract_command_output(&self, at_row: Option<u64>) -> Option<(u64, u64, String)> {
         let (sr, er) = self.command_output_range(at_row)?;
-        let max_col = self.callbacks.cols.saturating_sub(1);
+        let max_col = self.callbacks_ref().cols.saturating_sub(1);
         let text = self.extract_screen_range(sr, 0, er, max_col, ExtractMode::Line);
         Some((sr, er, text))
     }
 
     pub fn take_title_if_changed(&mut self) -> Option<String> {
-        if !self.callbacks.title_dirty {
+        if !self.callbacks_ref().title_dirty {
             return None;
         }
-        self.callbacks.title_dirty = false;
+        self.callbacks_mut().title_dirty = false;
         let mut title = ffi::GhosttyString::default();
         let res = unsafe {
             ffi::ghostty_terminal_get(
@@ -2338,10 +2379,13 @@ impl Terminal {
     pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        self.callbacks.cols = cols;
-        self.callbacks.rows = rows;
-        self.callbacks.cell_width_px = cell_width_px;
-        self.callbacks.cell_height_px = cell_height_px;
+        {
+            let cb = self.callbacks_mut();
+            cb.cols = cols;
+            cb.rows = rows;
+            cb.cell_width_px = cell_width_px;
+            cb.cell_height_px = cell_height_px;
+        }
         unsafe {
             ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px);
         }
@@ -2404,7 +2448,7 @@ impl Terminal {
                 len: sb.len,
             }
         } else {
-            let rows = u64::from(self.callbacks.rows);
+            let rows = u64::from(self.callbacks_ref().rows);
             Scrollbar {
                 total: rows,
                 offset: 0,
@@ -2461,7 +2505,7 @@ impl Terminal {
     /// Read plain-text cell contents and widths for a single absolute screen row `y`.
     fn read_screen_row_cells(&self, row: u64) -> Option<Vec<(CellText, CellWidth)>> {
         let y32 = u32::try_from(row).ok()?;
-        let cols = self.callbacks.cols;
+        let cols = self.callbacks_ref().cols;
         let mut out = Vec::with_capacity(cols as usize);
         let mut cp_buf = [0u32; 16];
 
@@ -2725,11 +2769,12 @@ impl Terminal {
         mode: ExtractMode,
     ) -> String {
         let sb = self.scrollbar();
-        if sb.total == 0 || self.callbacks.cols == 0 {
+        let cols = self.callbacks_ref().cols;
+        if sb.total == 0 || cols == 0 {
             return String::new();
         }
         let max_row = sb.total - 1;
-        let max_col = self.callbacks.cols - 1;
+        let max_col = cols - 1;
 
         let a = (start_row.min(max_row), start_col.min(max_col));
         let b = (end_row.min(max_row), end_col.min(max_col));
@@ -2802,7 +2847,7 @@ impl Terminal {
         res == ffi::GHOSTTY_SUCCESS && cfg.value
     }
 
-    pub fn encode_key(&mut self, input: &KeyInput<'_>) -> Vec<u8> {
+    fn populate_key_event(&mut self, input: &KeyInput<'_>) {
         let action = match input.action {
             KeyAction::Release => ffi::GHOSTTY_KEY_ACTION_RELEASE,
             KeyAction::Press => ffi::GHOSTTY_KEY_ACTION_PRESS,
@@ -2827,62 +2872,21 @@ impl Terminal {
                 ),
                 _ => ffi::ghostty_key_event_set_utf8(self.key_event, ptr::null(), 0),
             }
-
-            let mut buf = [0u8; 128];
-            let mut written: usize = 0;
-            let res = ffi::ghostty_key_encoder_encode(
-                self.key_encoder,
-                self.key_event,
-                buf.as_mut_ptr() as *mut c_char,
-                buf.len(),
-                &mut written,
-            );
-            if res == ffi::GHOSTTY_SUCCESS {
-                buf[..written].to_vec()
-            } else if res == ffi::GHOSTTY_OUT_OF_SPACE && written > 0 {
-                let mut big = vec![0u8; written];
-                let res2 = ffi::ghostty_key_encoder_encode(
-                    self.key_encoder,
-                    self.key_event,
-                    big.as_mut_ptr() as *mut c_char,
-                    big.len(),
-                    &mut written,
-                );
-                if res2 == ffi::GHOSTTY_SUCCESS {
-                    big.truncate(written);
-                    big
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
         }
+    }
+
+    pub fn encode_key(&mut self, input: &KeyInput<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_key_into(input, &mut out);
+        out
     }
 
     /// Zero-allocation variant of [`Self::encode_key`] writing into a caller-supplied buffer.
     /// Falls back to `out.resize(...)` only if the encoded sequence exceeds `out.capacity()`.
     pub fn encode_key_into(&mut self, input: &KeyInput<'_>, out: &mut Vec<u8>) {
         out.clear();
+        self.populate_key_event(input);
         unsafe {
-            ffi::ghostty_key_encoder_setopt_from_terminal(self.key_encoder, self.raw);
-            ffi::ghostty_key_event_set_action(self.key_event, input.action as c_int);
-            ffi::ghostty_key_event_set_key(self.key_event, input.key as c_int);
-            ffi::ghostty_key_event_set_mods(self.key_event, input.mods.0);
-            ffi::ghostty_key_event_set_consumed_mods(self.key_event, input.consumed_mods.0);
-            ffi::ghostty_key_event_set_unshifted_codepoint(
-                self.key_event,
-                input.unshifted_codepoint,
-            );
-            match input.utf8 {
-                Some(s) if !s.is_empty() => ffi::ghostty_key_event_set_utf8(
-                    self.key_event,
-                    s.as_ptr() as *const c_char,
-                    s.len(),
-                ),
-                _ => ffi::ghostty_key_event_set_utf8(self.key_event, ptr::null(), 0),
-            }
-
             let mut buf = [0u8; 128];
             let mut written: usize = 0;
             let res = ffi::ghostty_key_encoder_encode(
@@ -3019,12 +3023,19 @@ impl Terminal {
         unsafe {
             ffi::ghostty_mouse_encoder_setopt_from_terminal(self.mouse_encoder, self.raw);
 
-            let cw = self.callbacks.cell_width_px.max(1);
-            let ch = self.callbacks.cell_height_px.max(1);
+            let (cw, ch, cols, rows) = {
+                let cb = self.callbacks_ref();
+                (
+                    cb.cell_width_px.max(1),
+                    cb.cell_height_px.max(1),
+                    cb.cols.max(1),
+                    cb.rows.max(1),
+                )
+            };
             let size = ffi::GhosttyMouseEncoderSize {
                 size: std::mem::size_of::<ffi::GhosttyMouseEncoderSize>(),
-                screen_width: u32::from(self.callbacks.cols.max(1)) * cw,
-                screen_height: u32::from(self.callbacks.rows.max(1)) * ch,
+                screen_width: u32::from(cols).saturating_mul(cw),
+                screen_height: u32::from(rows).saturating_mul(ch),
                 cell_width: cw,
                 cell_height: ch,
                 padding_top: 0,
@@ -3153,6 +3164,9 @@ impl Terminal {
 
     /// Capture either the current viewport (`max_lines: None`) or the trailing `n` lines
     /// of full scrollback + active screen (`max_lines: Some(n)`) as trimmed plain UTF-8 text.
+    ///
+    /// Reads directly from the terminal grid/formatter without touching `render_state` dirty flags,
+    /// so captures never swallow pending incremental updates for attached GUIs.
     pub fn capture_plain_lines(&mut self, max_lines: Option<usize>) -> String {
         if let Some(limit) = max_lines {
             if limit == 0 {
@@ -3167,26 +3181,25 @@ impl Terminal {
                 return lines[start..].join("\n");
             }
         }
-        let _ = self.update_render_state();
-        let dirty = self.extract_dirty_frame(true, true);
-        let mut lines: Vec<String> = dirty
-            .dirty_rows
-            .into_iter()
-            .map(|(_, row)| {
-                let mut line = String::new();
-                for cell in row {
-                    if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
+        let sb = self.scrollbar();
+        let end = sb.offset.saturating_add(sb.len).min(sb.total);
+        let mut lines: Vec<String> = Vec::with_capacity(end.saturating_sub(sb.offset) as usize);
+        for row in sb.offset..end {
+            let mut line = String::new();
+            if let Some(cells) = self.read_screen_row_cells(row) {
+                for (text, width) in cells {
+                    if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
                         continue;
                     }
-                    if cell.text.is_empty() {
+                    if text.is_empty() {
                         line.push(' ');
                     } else {
-                        line.push_str(&cell.text);
+                        line.push_str(&text);
                     }
                 }
-                line.trim_end().to_string()
-            })
-            .collect();
+            }
+            lines.push(line.trim_end().to_string());
+        }
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }
@@ -3716,6 +3729,9 @@ impl Drop for Terminal {
             ffi::ghostty_render_state_row_iterator_free(self.row_iter);
             ffi::ghostty_render_state_free(self.render_state);
             ffi::ghostty_terminal_free(self.raw);
+            // Free `CallbackState` only after `ghostty_terminal_free` so no C callback can fire
+            // after it is dropped.
+            drop(Box::from_raw(self.callbacks.as_ptr()));
         }
     }
 }
@@ -4475,5 +4491,40 @@ mod tests {
                 term.release_mark(m);
             }
         }
+    }
+
+    #[test]
+    fn capture_plain_lines_preserves_dirty_state_and_alt_screen_skips_7502_marks() {
+        let mut term = Terminal::new(20, 4, 10, 20).expect("terminal init");
+        term.vt_write(b"hello world");
+        assert_eq!(term.capture_plain_lines(None), "hello world");
+        // Capturing viewport must not clear render_state dirty flags.
+        let snap = term
+            .snapshot_dirty(false)
+            .expect("dirty frame must survive capture_plain_lines");
+        assert!(!snap.dirty_rows.is_empty());
+
+        // Frame::cell rejects out-of-bounds col rather than wrapping into the next row.
+        let frame = term.snapshot_frame();
+        assert!(frame.cell(0, 20).is_none());
+
+        // Alternate screen must not allocate OSC 7502 marks.
+        term.vt_write(b"\x1b[?1049h\x1b]7502;t=begin:id=alt\x07\x1b]7502;t=end:id=alt\x07");
+        assert_eq!(term.mark_count(), 0);
+    }
+
+    #[test]
+    fn utf8_curly_quotes_do_not_trigger_8bit_osc_controls() {
+        let mut term = Terminal::new(40, 4, 10, 20).expect("terminal init");
+        // `”` is E2 80 9D and `“` is E2 80 9C: neither may be parsed as 8-bit OSC/ST.
+        term.vt_write("say ”133;D;0“ ok".as_bytes());
+        assert!(term.take_events().is_empty());
+
+        // Real OSC 133;D containing a curly quote preserves its exit code.
+        term.vt_write("\x1b]133;D;7;note=“quoted”\x07".as_bytes());
+        assert_eq!(
+            term.take_events(),
+            vec![TerminalEvent::CommandFinished { exit_code: Some(7) }]
+        );
     }
 }

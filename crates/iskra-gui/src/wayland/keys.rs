@@ -4,10 +4,17 @@ use iskra_gui::input::{InputMods, KeyInput};
 use iskra_vt::Key;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Modifiers};
 
-pub fn key_input(event: KeyEvent) -> KeyInput {
+pub fn key_input(event: KeyEvent, shift: bool) -> KeyInput {
+    // SCTK's `KeyEvent.keysym` is post-modifier (`Shift+1` -> `'!'`, `Shift+/` -> `'?'`).
+    // For shifted non-letter symbols, let `KeyInput::new` fall back to the unshifted physical key
+    // codepoint rather than sending `'!'` as `unshifted_codepoint` under Kitty keyboard protocol.
+    let layout_char = event
+        .keysym
+        .key_char()
+        .filter(|&ch| !shift || ch.is_alphabetic());
     KeyInput::new(
         evdev_to_ghostty_key(event.raw_code),
-        event.keysym.key_char(),
+        layout_char,
         event.utf8,
     )
 }
@@ -151,18 +158,24 @@ mod tests {
     #[test]
     fn key_input_keeps_the_physical_key_and_takes_the_codepoint_from_the_keysym() {
         // Shift+b on a US layout.
-        let k = key_input(event(48, Keysym::from_char('B'), Some("B")));
+        let k = key_input(event(48, Keysym::from_char('B'), Some("B")), true);
         assert_eq!(k.key, Key::KeyB);
         assert_eq!(k.utf8.as_deref(), Some("B"));
         assert_eq!(k.unshifted_codepoint, 'b' as u32);
 
+        // Shift+1 -> '!' must keep the unshifted base codepoint ('1'), not '!'.
+        let k = key_input(event(2, Keysym::from_char('!'), Some("!")), true);
+        assert_eq!(k.key, Key::Digit1);
+        assert_eq!(k.utf8.as_deref(), Some("!"));
+        assert_eq!(k.unshifted_codepoint, '1' as u32);
+
         // The same physical key on a layout that puts another letter there.
-        let k = key_input(event(48, Keysym::from_char('x'), Some("x")));
+        let k = key_input(event(48, Keysym::from_char('x'), Some("x")), false);
         assert_eq!(k.key, Key::KeyB);
         assert_eq!(k.unshifted_codepoint, 'x' as u32);
 
         // No keysym character: the US fallback for the physical key.
-        let k = key_input(event(53, Keysym::NoSymbol, None));
+        let k = key_input(event(53, Keysym::NoSymbol, None), false);
         assert_eq!((k.key, k.unshifted_codepoint), (Key::Slash, '/' as u32));
         assert_eq!(evdev_to_ghostty_key(9999), Key::Unidentified);
     }

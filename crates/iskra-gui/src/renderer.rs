@@ -61,6 +61,9 @@ pub struct SceneHitboxes {
     pub sidebar: Vec<SidebarHitbox>,
     pub modal_rows: Vec<ModalHitbox>,
     pub modal_bounds: ModalBounds,
+    /// `false` if surface acquisition failed (`Lost`/`Outdated`/`Timeout`) and the frame was not
+    /// presented, so the caller should keep `needs_redraw` armed.
+    pub presented: bool,
 }
 
 /// Local color remapping used only while live-previewing a theme in the picker, so the GUI
@@ -326,6 +329,8 @@ struct PaneCacheKey {
     rows: u16,
     focused: bool,
     clear_bg: Rgb,
+    scrollbar: Option<(u64, u64, u64)>,
+    scrollbar_colors: [[u8; 4]; 2],
     atlas_gen: u64,
 }
 
@@ -784,6 +789,7 @@ impl GpuRenderer {
     }
 
     /// Push image quads for one z-layer of a pane (stable-sorted by `z`), clipped to the pane.
+    #[allow(clippy::too_many_arguments)]
     fn emit_image_layer(
         instances: &mut Vec<Instance>,
         images: &mut PaneImages<'_>,
@@ -791,6 +797,7 @@ impl GpuRenderer {
         layer: WireImageLayer,
         origin: (f32, f32),
         cell: (f32, f32),
+        pixel_scale: (f32, f32),
         clip: QuadRect,
     ) {
         if images.placements.is_empty() {
@@ -809,10 +816,10 @@ impl GpuRenderer {
             };
             let (tw, th) = (tex.width as f32, tex.height as f32);
             let dest = QuadRect {
-                x: origin.0 + p.col as f32 * cell.0 + p.x_offset as f32,
-                y: origin.1 + p.row as f32 * cell.1 + p.y_offset as f32,
-                w: p.pixel_width as f32,
-                h: p.pixel_height as f32,
+                x: origin.0 + p.col as f32 * cell.0 + p.x_offset as f32 * pixel_scale.0,
+                y: origin.1 + p.row as f32 * cell.1 + p.y_offset as f32 * pixel_scale.1,
+                w: p.pixel_width as f32 * pixel_scale.0,
+                h: p.pixel_height as f32 * pixel_scale.1,
             };
             let uv = [
                 p.source_x as f32 / tw,
@@ -864,6 +871,7 @@ impl GpuRenderer {
         max_rows: u16,
         text: &mut TextEngine,
         origin: (f32, f32),
+        pixel_scale: (f32, f32),
         pane_focused: bool,
         selection: Option<Selection>,
         copy_mode: Option<&CopyMode>,
@@ -905,6 +913,7 @@ impl GpuRenderer {
             WireImageLayer::BelowBg,
             origin,
             cell,
+            pixel_scale,
             image_clip,
         );
 
@@ -1140,6 +1149,7 @@ impl GpuRenderer {
             WireImageLayer::BelowText,
             origin,
             cell,
+            pixel_scale,
             image_clip,
         );
 
@@ -1166,6 +1176,8 @@ impl GpuRenderer {
         // Render normal PTY cursor unless Copy Mode owns the cursor on this pane.
         if pane_cm.is_none()
             && let Some(cur) = frame.cursor
+            && (cur.x as usize) < vis_cols
+            && (cur.y as usize) < vis_rows
         {
             let cx = origin_x + cur.x as f32 * m.width;
             let cy = origin_y + cur.y as f32 * m.height;
@@ -1215,15 +1227,14 @@ impl GpuRenderer {
         for r in 0..vis_rows {
             let y = origin_y + r as f32 * m.height;
             let row_slice = &frame.cells[r * cols..r * cols + vis_cols];
-            text.emit_row_with_hash(
-                row_slice,
-                frame.row_hash(r),
-                origin_x,
-                y,
-                |x, gy, entry, color| {
-                    instances.push(Instance::glyph_parts(x, gy, entry, pack_rgba(color)));
-                },
-            );
+            let row_hash = if vis_cols == cols {
+                frame.row_hash(r)
+            } else {
+                iskra_vt::hash_row_cells(row_slice)
+            };
+            text.emit_row_with_hash(row_slice, row_hash, origin_x, y, |x, gy, entry, color| {
+                instances.push(Instance::glyph_parts(x, gy, entry, pack_rgba(color)));
+            });
         }
         let glyph_inst_end = instances.len();
 
@@ -1244,6 +1255,7 @@ impl GpuRenderer {
             WireImageLayer::AboveText,
             origin,
             cell,
+            pixel_scale,
             image_clip,
         );
 
@@ -1607,20 +1619,33 @@ impl GpuRenderer {
                 .clamp(avail_x0, (avail_x1 - label_w).max(avail_x0))
                 .round();
             let y = (y0 + (h - m.height) * 0.5).floor();
+            let gen_before = text.atlas_generation();
             let mut glyphs = Vec::new();
             text.shape_label(&label, (x, y), tb.focused, fg, &mut glyphs);
             glyphs
                 .retain(|g| g.x >= avail_x0 - 1.0 && g.x + g.entry.width as f32 <= avail_x1 + 1.0);
-            self.titlebar_title_cache = Some(TitlebarTitleCache {
-                title: tb.title.to_owned(),
-                bold: tb.focused,
-                width_bits: d.width.to_bits(),
-                titlebar_h_bits: h.to_bits(),
-                avail_x0_bits: avail_x0.to_bits(),
-                avail_x1_bits: avail_x1.to_bits(),
-                atlas_gen: text.atlas_generation(),
-                glyphs,
-            });
+            if text.atlas_generation() == gen_before {
+                self.titlebar_title_cache = Some(TitlebarTitleCache {
+                    title: tb.title.to_owned(),
+                    bold: tb.focused,
+                    width_bits: d.width.to_bits(),
+                    titlebar_h_bits: h.to_bits(),
+                    avail_x0_bits: avail_x0.to_bits(),
+                    avail_x1_bits: avail_x1.to_bits(),
+                    atlas_gen: gen_before,
+                    glyphs,
+                });
+            } else {
+                // Atlas cleared mid-label; render fresh glyphs on the scene retry without caching
+                // mixed-generation UVs.
+                self.titlebar_title_cache = None;
+                let fg_packed = pack_rgba(fg);
+                for g in &glyphs {
+                    let mut inst = Instance::glyph(g);
+                    inst.color = fg_packed;
+                    self.instances.push(inst);
+                }
+            }
         }
         if let Some(cached) = self.titlebar_title_cache.as_ref() {
             let fg_packed = pack_rgba(fg);
@@ -1677,12 +1702,9 @@ impl GpuRenderer {
         let session_name = chrome.session_name;
         let colors = chrome.chrome_colors;
 
-        self.instances.clear();
-        self.image_marks.clear();
         if self.pane_cache.len() > frames.len() {
             self.pane_cache.retain(|pid, _| frames.contains_key(pid));
         }
-        let mut hitboxes = SceneHitboxes::default();
 
         let m = text.metrics();
         let titlebar_h = chrome
@@ -1704,1689 +1726,1743 @@ impl GpuRenderer {
             .theme_remap
             .map_or(raw_clear_bg, |rm| rm.map_rgb(raw_clear_bg));
 
-        if let Some(layout) = layout {
-            let geom = PaneGeom::new(&layout.viewport, (m.width, m.height), sidebar_w);
-            let tiled: Vec<&PanePlacement> = layout.panes.iter().filter(|p| !p.floating).collect();
-            let floating: Option<&PanePlacement> = layout.panes.iter().find(|p| p.floating);
-            let multi_tiled = tiled.len() > 1;
+        let mut hitboxes = SceneHitboxes::default();
+        // If the 2048x2048 glyph atlas fills up and clears mid-frame, earlier instances in
+        // `self.instances` would hold stale pre-clear UVs; detect that via `atlas_generation` and
+        // re-emit the scene once against the freshly cleared atlas.
+        for attempt in 0..2 {
+            let atlas_gen_start = text.atlas_generation();
+            self.instances.clear();
+            self.image_marks.clear();
+            hitboxes = SceneHitboxes::default();
 
-            // 1. Render all tiled panes (offset to the right of the collapsible sidebar if open).
-            for p in &tiled {
-                let area = geom.area(p);
-                let (ox, oy) = geom.grid_origin(p);
+            if let Some(layout) = layout {
+                let geom = PaneGeom::new(&layout.viewport, (m.width, m.height), sidebar_w);
+                let tiled: Vec<&PanePlacement> =
+                    layout.panes.iter().filter(|p| !p.floating).collect();
+                let floating: Option<&PanePlacement> = layout.panes.iter().find(|p| p.floating);
+                let multi_tiled = tiled.len() > 1;
 
-                if let Some(frame) = frames.get(&p.pane) {
-                    let pane_focused =
-                        window_focused && p.focused && !chrome.sidebar.captures_keys();
-                    let pane_placements: &[WirePlacement] = chrome
-                        .pane_placements
-                        .get(&p.pane)
-                        .map_or(&[], Vec::as_slice);
-                    let cacheable = multi_tiled
-                        && pane_placements.is_empty()
-                        && chrome.theme_remap.is_none()
-                        && chrome.selection.is_none_or(|s| s.pane != p.pane)
-                        && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
-                        && chrome.yank_highlight.is_none_or(|yh| yh.pane != p.pane)
-                        && chrome.hovered_link.is_none_or(|l| l.pane != p.pane);
-                    let cache_key = PaneCacheKey {
-                        frame_gen: frame.generation,
-                        ox_bits: ox.to_bits(),
-                        oy_bits: oy.to_bits(),
-                        area_bits: [area.x, area.y, area.w, area.h].map(f32::to_bits),
-                        cols: p.cols,
-                        rows: p.rows,
-                        focused: pane_focused,
-                        clear_bg,
-                        atlas_gen: text.atlas_generation(),
-                    };
-                    if cacheable
-                        && let Some(cached) = self.pane_cache.get(&p.pane)
-                        && cached.key == cache_key
-                    {
-                        self.instances.extend_from_slice(&cached.instances);
-                    } else {
-                        let pane_inst_start = self.instances.len();
-                        let atlas_before = text.atlas_generation();
-                        // Isolate per-pane OSC 11 / OSC 111 default_bg overrides in split layouts.
-                        let pane_bg = chrome
-                            .theme_remap
-                            .map_or(frame.default_bg, |rm| rm.map_rgb(frame.default_bg));
-                        if pane_bg != clear_bg {
-                            self.instances.push(Instance::solid_rgba8(
-                                area.x,
-                                area.y,
-                                area.w,
-                                area.h,
-                                pack_rgb(pane_bg, 255),
-                            ));
-                        }
-                        Self::emit_pane_contents(
-                            &mut self.instances,
-                            p.pane,
-                            frame,
-                            p.cols,
-                            p.rows,
-                            text,
-                            (ox, oy),
-                            pane_focused,
-                            chrome.selection,
-                            chrome.copy_mode,
-                            chrome.yank_highlight,
-                            chrome.pane_scrollbars.get(&p.pane).copied(),
-                            chrome.hovered_link,
-                            colors,
-                            chrome.theme_remap,
-                            &mut PaneImages {
-                                placements: pane_placements,
-                                textures: &self.gpu_images,
-                                marks: &mut self.image_marks,
-                            },
-                        );
-                        if cacheable && text.atlas_generation() == atlas_before {
-                            let slice = &self.instances[pane_inst_start..];
-                            match self.pane_cache.get_mut(&p.pane) {
-                                Some(entry) => {
-                                    entry.key = cache_key;
-                                    entry.instances.clear();
-                                    entry.instances.extend_from_slice(slice);
-                                }
-                                None => {
-                                    self.pane_cache.insert(
-                                        p.pane,
-                                        CachedPane {
-                                            key: cache_key,
-                                            instances: slice.to_vec(),
-                                        },
-                                    );
-                                }
-                            }
+                // 1. Render all tiled panes (offset to the right of the collapsible sidebar if open).
+                for p in &tiled {
+                    let area = geom.area(p);
+                    let (ox, oy) = geom.grid_origin(p);
+
+                    if let Some(frame) = frames.get(&p.pane) {
+                        let pane_focused =
+                            window_focused && p.focused && !chrome.sidebar.captures_keys();
+                        let pane_placements: &[WirePlacement] = chrome
+                            .pane_placements
+                            .get(&p.pane)
+                            .map_or(&[], Vec::as_slice);
+                        let pane_sb = chrome.pane_scrollbars.get(&p.pane).copied();
+                        let cacheable = multi_tiled
+                            && pane_placements.is_empty()
+                            && chrome.theme_remap.is_none()
+                            && chrome.selection.is_none_or(|s| s.pane != p.pane)
+                            && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
+                            && chrome.yank_highlight.is_none_or(|yh| yh.pane != p.pane)
+                            && chrome.hovered_link.is_none_or(|l| l.pane != p.pane);
+                        let cache_key = PaneCacheKey {
+                            frame_gen: frame.generation,
+                            ox_bits: ox.to_bits(),
+                            oy_bits: oy.to_bits(),
+                            area_bits: [area.x, area.y, area.w, area.h].map(f32::to_bits),
+                            cols: p.cols,
+                            rows: p.rows,
+                            focused: pane_focused,
+                            clear_bg,
+                            scrollbar: pane_sb.map(|sb| (sb.total, sb.offset, sb.len)),
+                            scrollbar_colors: [
+                                pack_rgba(colors.scrollbar_track),
+                                pack_rgba(colors.scrollbar_thumb),
+                            ],
+                            atlas_gen: text.atlas_generation(),
+                        };
+                        if cacheable
+                            && let Some(cached) = self.pane_cache.get(&p.pane)
+                            && cached.key == cache_key
+                        {
+                            self.instances.extend_from_slice(&cached.instances);
                         } else {
-                            self.pane_cache.remove(&p.pane);
+                            let pane_inst_start = self.instances.len();
+                            let atlas_before = text.atlas_generation();
+                            // Isolate per-pane OSC 11 / OSC 111 default_bg overrides in split layouts.
+                            let pane_bg = chrome
+                                .theme_remap
+                                .map_or(frame.default_bg, |rm| rm.map_rgb(frame.default_bg));
+                            if pane_bg != clear_bg {
+                                self.instances.push(Instance::solid_rgba8(
+                                    area.x,
+                                    area.y,
+                                    area.w,
+                                    area.h,
+                                    pack_rgb(pane_bg, 255),
+                                ));
+                            }
+                            Self::emit_pane_contents(
+                                &mut self.instances,
+                                p.pane,
+                                frame,
+                                p.cols,
+                                p.rows,
+                                text,
+                                (ox, oy),
+                                geom.scale(),
+                                pane_focused,
+                                chrome.selection,
+                                chrome.copy_mode,
+                                chrome.yank_highlight,
+                                pane_sb,
+                                chrome.hovered_link,
+                                colors,
+                                chrome.theme_remap,
+                                &mut PaneImages {
+                                    placements: pane_placements,
+                                    textures: &self.gpu_images,
+                                    marks: &mut self.image_marks,
+                                },
+                            );
+                            if cacheable && text.atlas_generation() == atlas_before {
+                                let slice = &self.instances[pane_inst_start..];
+                                match self.pane_cache.get_mut(&p.pane) {
+                                    Some(entry) => {
+                                        entry.key = cache_key;
+                                        entry.instances.clear();
+                                        entry.instances.extend_from_slice(slice);
+                                    }
+                                    None => {
+                                        self.pane_cache.insert(
+                                            p.pane,
+                                            CachedPane {
+                                                key: cache_key,
+                                                instances: slice.to_vec(),
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.pane_cache.remove(&p.pane);
+                            }
+                        }
+                    }
+
+                    // Subtle dim veil on inactive tiled panes when split.
+                    if multi_tiled && !p.focused && colors.inactive_dim[3] > 0.001 {
+                        self.instances.push(Instance::solid(
+                            area.x,
+                            area.y,
+                            area.w,
+                            area.h,
+                            colors.inactive_dim,
+                        ));
+                    }
+                }
+
+                // 2. Crisp 1.5px split borders (inactive first, active pane on top).
+                if multi_tiled {
+                    let inactive_border = colors.inactive_border;
+                    let active_border = if window_focused && !chrome.sidebar.captures_keys() {
+                        colors.active_border
+                    } else {
+                        colors.unfocused_border
+                    };
+                    // Drawn on the pane's area edges: the padding keeps them off the text.
+                    for p in tiled.iter().filter(|p| !p.focused) {
+                        let a = geom.area(p);
+                        Self::emit_border(
+                            &mut self.instances,
+                            a.x,
+                            a.y,
+                            a.w,
+                            a.h,
+                            1.0,
+                            inactive_border,
+                        );
+                    }
+                    for p in tiled.iter().filter(|p| p.focused) {
+                        let a = geom.area(p);
+                        Self::emit_border(
+                            &mut self.instances,
+                            a.x,
+                            a.y,
+                            a.w,
+                            a.h,
+                            2.0,
+                            active_border,
+                        );
+                    }
+                }
+
+                // 2a. "Swap with…" picker: veil each target pane and badge it with its label;
+                // the source pane gets a `SWAP` badge instead.
+                if let Some(pick) = chrome.pane_pick {
+                    let mut pick_glyphs = Vec::new();
+                    for p in &tiled {
+                        let Area {
+                            x: ox,
+                            y: oy,
+                            w: pw,
+                            h: ph,
+                        } = geom.area(p);
+                        let (text_label, bg, fg) = if p.pane == pick.source {
+                            (" SWAP ".to_string(), colors.leader_bg, colors.leader_fg)
+                        } else if let Some(label) = pick.label_for(p.pane) {
+                            self.instances.push(Instance::solid(
+                                ox,
+                                oy,
+                                pw,
+                                ph,
+                                colors.flash_dim_veil,
+                            ));
+                            (
+                                format!("  {label}  "),
+                                colors.flash_label_bg,
+                                colors.flash_label_fg,
+                            )
+                        } else {
+                            continue;
+                        };
+                        let tw = text_label.chars().count() as f32 * m.width;
+                        let bw = tw.min(pw);
+                        let bh = (m.height * 3.0).min(ph);
+                        let bx = ox + ((pw - bw) * 0.5).floor();
+                        let by = oy + ((ph - bh) * 0.5).floor();
+                        self.instances.push(Instance::rounded(bx, by, bw, bh, bg));
+                        let start = pick_glyphs.len();
+                        text.shape_label(
+                            &text_label,
+                            (bx, by + ((bh - m.height) * 0.5).floor()),
+                            true,
+                            fg,
+                            &mut pick_glyphs,
+                        );
+                        for g in &pick_glyphs[start..] {
+                            if g.x >= ox - 2.0 && g.x + g.entry.width as f32 <= ox + pw + 2.0 {
+                                self.instances.push(Instance::glyph(g));
+                            }
                         }
                     }
                 }
 
-                // Subtle dim veil on inactive tiled panes when split.
-                if multi_tiled && !p.focused && colors.inactive_dim[3] > 0.001 {
+                // 2b. Native GPU collapsible left-docked Agent Sidebar (`PinnedDock`).
+                if sidebar_w > 0.0 {
                     self.instances.push(Instance::solid(
-                        area.x,
-                        area.y,
-                        area.w,
-                        area.h,
-                        colors.inactive_dim,
+                        0.0,
+                        0.0,
+                        sidebar_w,
+                        bar_y,
+                        colors.sidebar_bg,
                     ));
-                }
-            }
-
-            // 2. Crisp 1.5px split borders (inactive first, active pane on top).
-            if multi_tiled {
-                let inactive_border = colors.inactive_border;
-                let active_border = if window_focused && !chrome.sidebar.captures_keys() {
-                    colors.active_border
-                } else {
-                    colors.unfocused_border
-                };
-                // Drawn on the pane's area edges: the padding keeps them off the text.
-                for p in tiled.iter().filter(|p| !p.focused) {
-                    let a = geom.area(p);
-                    Self::emit_border(
-                        &mut self.instances,
-                        a.x,
-                        a.y,
-                        a.w,
-                        a.h,
-                        1.0,
-                        inactive_border,
-                    );
-                }
-                for p in tiled.iter().filter(|p| p.focused) {
-                    let a = geom.area(p);
-                    Self::emit_border(&mut self.instances, a.x, a.y, a.w, a.h, 2.0, active_border);
-                }
-            }
-
-            // 2a. "Swap with…" picker: veil each target pane and badge it with its label;
-            // the source pane gets a `SWAP` badge instead.
-            if let Some(pick) = chrome.pane_pick {
-                let mut pick_glyphs = Vec::new();
-                for p in &tiled {
-                    let Area {
-                        x: ox,
-                        y: oy,
-                        w: pw,
-                        h: ph,
-                    } = geom.area(p);
-                    let (text_label, bg, fg) = if p.pane == pick.source {
-                        (" SWAP ".to_string(), colors.leader_bg, colors.leader_fg)
-                    } else if let Some(label) = pick.label_for(p.pane) {
-                        self.instances
-                            .push(Instance::solid(ox, oy, pw, ph, colors.flash_dim_veil));
-                        (
-                            format!("  {label}  "),
-                            colors.flash_label_bg,
-                            colors.flash_label_fg,
-                        )
+                    let border_color = if chrome.sidebar.focused {
+                        colors.active_border
                     } else {
-                        continue;
+                        colors.sidebar_border
                     };
-                    let tw = text_label.chars().count() as f32 * m.width;
-                    let bw = tw.min(pw);
-                    let bh = (m.height * 3.0).min(ph);
-                    let bx = ox + ((pw - bw) * 0.5).floor();
-                    let by = oy + ((ph - bh) * 0.5).floor();
-                    self.instances.push(Instance::rounded(bx, by, bw, bh, bg));
-                    let start = pick_glyphs.len();
+                    self.instances.push(Instance::solid(
+                        (sidebar_w - 1.5).max(0.0),
+                        0.0,
+                        if chrome.sidebar.focused { 2.0 } else { 1.0 },
+                        bar_y,
+                        border_color,
+                    ));
+
+                    let max_cols = ((sidebar_w - 18.0) / m.width).floor().max(4.0) as usize;
+                    let mut sb_glyphs = Vec::new();
+                    let mut y = padding;
+
+                    // Header line: WORKSPACES + live agent counts.
+                    let (working, waiting, done, error) = chrome.sidebar.agent_summary_counts();
+                    let mut header = if chrome.sidebar.focused {
+                        "WORKSPACES *".to_string()
+                    } else {
+                        "WORKSPACES".to_string()
+                    };
+                    if waiting > 0 {
+                        header.push_str(&format!(" ◆{waiting}"));
+                    }
+                    if working > 0 {
+                        header.push_str(&format!(" ●{working}"));
+                    }
+                    if error > 0 {
+                        header.push_str(&format!(" !{error}"));
+                    }
+                    if done > 0 {
+                        header.push_str(&format!(" ✓{done}"));
+                    }
                     text.shape_label(
-                        &text_label,
-                        (bx, by + ((bh - m.height) * 0.5).floor()),
+                        &Self::truncate_chars(&header, max_cols),
+                        (10.0, y),
                         true,
-                        fg,
-                        &mut pick_glyphs,
+                        colors.sidebar_header_fg,
+                        &mut sb_glyphs,
                     );
-                    for g in &pick_glyphs[start..] {
-                        if g.x >= ox - 2.0 && g.x + g.entry.width as f32 <= ox + pw + 2.0 {
+                    y += m.height + 6.0;
+                    self.instances.push(Instance::solid(
+                        8.0,
+                        y - 3.0,
+                        (sidebar_w - 16.0).max(0.0),
+                        1.0,
+                        colors.sidebar_border,
+                    ));
+
+                    if chrome.sidebar.filtering || !chrome.sidebar.filter.is_empty() {
+                        let fline = if chrome.sidebar.filtering {
+                            format!("/{}_", chrome.sidebar.filter)
+                        } else {
+                            format!("/{}", chrome.sidebar.filter)
+                        };
+                        text.shape_label(
+                            &Self::truncate_chars(&fline, max_cols),
+                            (10.0, y),
+                            false,
+                            colors.leader_bg,
+                            &mut sb_glyphs,
+                        );
+                        y += m.height + 4.0;
+                    }
+
+                    let rows = chrome.sidebar.visible_rows(session_name);
+                    let row_h = (m.height + 5.0).round();
+                    let footer_h = m.height + 8.0;
+                    // Tail of the selected waiting agent's screen, docked above the footer.
+                    let preview = chrome
+                        .sidebar
+                        .preview
+                        .as_ref()
+                        .map(|(_, lines)| lines)
+                        .filter(|_| chrome.sidebar.focused);
+                    let preview_h =
+                        preview.map_or(0.0, |lines| (lines.len() as f32 + 1.0) * m.height + 14.0);
+                    let preview_y = (bar_y - footer_h - preview_h).max(y);
+                    let max_y = preview_y.max(y);
+
+                    for (idx, row) in rows.iter().enumerate() {
+                        if y + row_h > max_y {
+                            break;
+                        }
+                        let is_selected =
+                            chrome.sidebar.focused && idx == chrome.sidebar.selected_idx;
+                        match row {
+                            SidebarRow::Session {
+                                name,
+                                active,
+                                tab_count,
+                                ..
+                            } => {
+                                if is_selected {
+                                    self.instances.push(Instance::solid(
+                                        4.0,
+                                        y,
+                                        (sidebar_w - 10.0).max(0.0),
+                                        row_h,
+                                        colors.sidebar_item_selected_bg,
+                                    ));
+                                } else if *active {
+                                    self.instances.push(Instance::solid(
+                                        4.0,
+                                        y,
+                                        (sidebar_w - 10.0).max(0.0),
+                                        row_h,
+                                        colors.sidebar_item_active_bg,
+                                    ));
+                                }
+                                let label = format!("▾ {name} ({tab_count})");
+                                text.shape_label(
+                                    &Self::truncate_chars(&label, max_cols),
+                                    (8.0, y + 2.0),
+                                    true,
+                                    if *active {
+                                        colors.tab_active_fg
+                                    } else {
+                                        colors.sidebar_header_fg
+                                    },
+                                    &mut sb_glyphs,
+                                );
+                            }
+                            SidebarRow::Tab {
+                                tab_index,
+                                name,
+                                is_current,
+                                agent,
+                                process,
+                                ..
+                            } => {
+                                if is_selected {
+                                    self.instances.push(Instance::solid(
+                                        4.0,
+                                        y,
+                                        (sidebar_w - 10.0).max(0.0),
+                                        row_h,
+                                        colors.sidebar_item_selected_bg,
+                                    ));
+                                } else if *is_current {
+                                    self.instances.push(Instance::solid(
+                                        4.0,
+                                        y,
+                                        (sidebar_w - 10.0).max(0.0),
+                                        row_h,
+                                        colors.sidebar_item_active_bg,
+                                    ));
+                                }
+                                if *is_current {
+                                    self.instances.push(Instance::solid(
+                                        4.0,
+                                        y + 2.0,
+                                        2.5,
+                                        (row_h - 4.0).max(4.0),
+                                        colors.active_border,
+                                    ));
+                                }
+                                let state = agent
+                                    .as_ref()
+                                    .map(|a| a.state)
+                                    .unwrap_or(WireAgentState::Idle);
+                                let glyph = agent.as_ref().map_or("·", agent_status_glyph);
+                                let glyph_color = Self::agent_status_color(state, colors);
+                                text.shape_label(
+                                    glyph,
+                                    (14.0, y + 2.0),
+                                    true,
+                                    glyph_color,
+                                    &mut sb_glyphs,
+                                );
+
+                                let suffix = if let Some(summary) =
+                                    agent.as_ref().and_then(Self::format_agent_badge_text)
+                                {
+                                    format!(" · {summary}")
+                                } else if let Some(proc) = process.as_deref() {
+                                    format!(" · {proc}")
+                                } else {
+                                    String::new()
+                                };
+                                let elapsed = agent
+                                    .as_ref()
+                                    .filter(|a| a.state != WireAgentState::Idle)
+                                    .map(|a| format!(" {}", agent_status_elapsed(chrome.now_ms, a)))
+                                    .unwrap_or_default();
+                                let label = if *name == tab_index.to_string() {
+                                    format!("{tab_index}{elapsed}{suffix}")
+                                } else {
+                                    format!("{tab_index}:{name}{elapsed}{suffix}")
+                                };
+                                text.shape_label(
+                                    &Self::truncate_chars(&label, max_cols.saturating_sub(2)),
+                                    (14.0 + m.width * 1.8, y + 2.0),
+                                    *is_current,
+                                    if *is_current {
+                                        colors.tab_active_fg
+                                    } else {
+                                        colors.tab_inactive_fg
+                                    },
+                                    &mut sb_glyphs,
+                                );
+                            }
+                        }
+
+                        hitboxes.sidebar.push(SidebarHitbox {
+                            target: row.target(),
+                            x0: 0.0,
+                            x1: sidebar_w,
+                            y0: y,
+                            y1: y + row_h,
+                        });
+                        y += row_h + 2.0;
+                    }
+
+                    if let Some(lines) = preview {
+                        let box_w = (sidebar_w - 10.0).max(0.0);
+                        self.instances.push(Instance::solid(
+                            4.0,
+                            preview_y,
+                            box_w,
+                            preview_h - 4.0,
+                            colors.sidebar_item_active_bg,
+                        ));
+                        self.instances.push(Instance::solid(
+                            4.0,
+                            preview_y,
+                            2.5,
+                            preview_h - 4.0,
+                            colors.status_waiting,
+                        ));
+                        let header = if chrome.sidebar.replying.is_some() {
+                            "REPLY: keys go to agent · Esc"
+                        } else {
+                            "1-9/y: answer · r: type"
+                        };
+                        let mut ly = preview_y + 5.0;
+                        text.shape_label(
+                            &Self::truncate_chars(header, max_cols),
+                            (12.0, ly),
+                            true,
+                            colors.status_waiting,
+                            &mut sb_glyphs,
+                        );
+                        for line in lines {
+                            ly += m.height;
+                            text.shape_label(
+                                &Self::truncate_chars(line, max_cols.saturating_sub(1)),
+                                (12.0, ly),
+                                false,
+                                colors.tab_active_fg,
+                                &mut sb_glyphs,
+                            );
+                        }
+                    }
+
+                    // Subtle footer legend.
+                    let hint = if chrome.sidebar.focused {
+                        "j/k · Enter · Tab:agent · /:find · Esc"
+                    } else {
+                        "b:toggle · B:focus · w:switch"
+                    };
+                    text.shape_label(
+                        &Self::truncate_chars(hint, max_cols),
+                        (8.0, (bar_y - m.height - 4.0).max(padding)),
+                        false,
+                        colors.status_fg,
+                        &mut sb_glyphs,
+                    );
+
+                    for g in &sb_glyphs {
+                        if g.x + g.entry.width as f32 <= sidebar_w {
                             self.instances.push(Instance::glyph(g));
                         }
                     }
                 }
-            }
 
-            // 2b. Native GPU collapsible left-docked Agent Sidebar (`PinnedDock`).
-            if sidebar_w > 0.0 {
-                self.instances.push(Instance::solid(
-                    0.0,
-                    0.0,
-                    sidebar_w,
-                    bar_y,
-                    colors.sidebar_bg,
-                ));
-                let border_color = if chrome.sidebar.focused {
-                    colors.active_border
-                } else {
-                    colors.sidebar_border
-                };
-                self.instances.push(Instance::solid(
-                    (sidebar_w - 1.5).max(0.0),
-                    0.0,
-                    if chrome.sidebar.focused { 2.0 } else { 1.0 },
-                    bar_y,
-                    border_color,
-                ));
+                // 3. Native GPU bottom tab bar.
+                self.instances
+                    .push(Instance::solid(0.0, bar_y, vw, bar_h, colors.tab_bar_bg));
+                self.instances
+                    .push(Instance::solid(0.0, bar_y, vw, 1.0, colors.tab_bar_border));
 
-                let max_cols = ((sidebar_w - 18.0) / m.width).floor().max(4.0) as usize;
-                let mut sb_glyphs = Vec::new();
-                let mut y = padding;
-
-                // Header line: WORKSPACES + live agent counts.
-                let (working, waiting, done, error) = chrome.sidebar.agent_summary_counts();
-                let mut header = if chrome.sidebar.focused {
-                    "WORKSPACES *".to_string()
-                } else {
-                    "WORKSPACES".to_string()
-                };
-                if waiting > 0 {
-                    header.push_str(&format!(" ◆{waiting}"));
-                }
-                if working > 0 {
-                    header.push_str(&format!(" ●{working}"));
-                }
-                if error > 0 {
-                    header.push_str(&format!(" !{error}"));
-                }
-                if done > 0 {
-                    header.push_str(&format!(" ✓{done}"));
-                }
-                text.shape_label(
-                    &Self::truncate_chars(&header, max_cols),
-                    (10.0, y),
-                    true,
-                    colors.sidebar_header_fg,
-                    &mut sb_glyphs,
-                );
-                y += m.height + 6.0;
-                self.instances.push(Instance::solid(
-                    8.0,
-                    y - 3.0,
-                    (sidebar_w - 16.0).max(0.0),
-                    1.0,
-                    colors.sidebar_border,
-                ));
-
-                if chrome.sidebar.filtering || !chrome.sidebar.filter.is_empty() {
-                    let fline = if chrome.sidebar.filtering {
-                        format!("/{}_", chrome.sidebar.filter)
-                    } else {
-                        format!("/{}", chrome.sidebar.filter)
+                // OSC 9;4 progress bar along the top edge of the tab bar.
+                if let Some((prog_state, pct)) = chrome.progress
+                    && prog_state != WireProgressState::Remove
+                {
+                    let (frac, color) = match prog_state {
+                        WireProgressState::Set => (
+                            (pct.unwrap_or(0) as f32 / 100.0).clamp(0.02, 1.0),
+                            colors.progress_set,
+                        ),
+                        WireProgressState::Error => (
+                            (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
+                            colors.progress_error,
+                        ),
+                        WireProgressState::Pause => (
+                            (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
+                            colors.progress_pause,
+                        ),
+                        WireProgressState::Indeterminate => (0.35, colors.progress_indeterminate),
+                        WireProgressState::Remove => (0.0, [0.0; 4]),
                     };
-                    text.shape_label(
-                        &Self::truncate_chars(&fline, max_cols),
-                        (10.0, y),
-                        false,
+                    if frac > 0.0 {
+                        self.instances
+                            .push(Instance::solid(0.0, bar_y, vw * frac, 2.5, color));
+                    }
+                }
+
+                let mut bar_glyphs = Vec::new();
+                let text_y = bar_y + ((bar_h - m.height) * 0.5).floor();
+                let mut cursor_x = 10.0f32;
+
+                if let Some(rename_buf) = chrome.rename_prompt {
+                    let badge = " RENAME TAB ";
+                    let badge_w = badge.chars().count() as f32 * m.width;
+                    self.instances.push(Instance::solid(
+                        cursor_x,
+                        bar_y + 3.0,
+                        badge_w,
+                        bar_h - 6.0,
                         colors.leader_bg,
-                        &mut sb_glyphs,
-                    );
-                    y += m.height + 4.0;
-                }
-
-                let rows = chrome.sidebar.visible_rows(session_name);
-                let row_h = (m.height + 5.0).round();
-                let footer_h = m.height + 8.0;
-                // Tail of the selected waiting agent's screen, docked above the footer.
-                let preview = chrome
-                    .sidebar
-                    .preview
-                    .as_ref()
-                    .map(|(_, lines)| lines)
-                    .filter(|_| chrome.sidebar.focused);
-                let preview_h =
-                    preview.map_or(0.0, |lines| (lines.len() as f32 + 1.0) * m.height + 14.0);
-                let preview_y = (bar_y - footer_h - preview_h).max(y);
-                let max_y = preview_y.max(y);
-
-                for (idx, row) in rows.iter().enumerate() {
-                    if y + row_h > max_y {
-                        break;
-                    }
-                    let is_selected = chrome.sidebar.focused && idx == chrome.sidebar.selected_idx;
-                    match row {
-                        SidebarRow::Session {
-                            name,
-                            active,
-                            tab_count,
-                            ..
-                        } => {
-                            if is_selected {
-                                self.instances.push(Instance::solid(
-                                    4.0,
-                                    y,
-                                    (sidebar_w - 10.0).max(0.0),
-                                    row_h,
-                                    colors.sidebar_item_selected_bg,
-                                ));
-                            } else if *active {
-                                self.instances.push(Instance::solid(
-                                    4.0,
-                                    y,
-                                    (sidebar_w - 10.0).max(0.0),
-                                    row_h,
-                                    colors.sidebar_item_active_bg,
-                                ));
-                            }
-                            let label = format!("▾ {name} ({tab_count})");
-                            text.shape_label(
-                                &Self::truncate_chars(&label, max_cols),
-                                (8.0, y + 2.0),
-                                true,
-                                if *active {
-                                    colors.tab_active_fg
-                                } else {
-                                    colors.sidebar_header_fg
-                                },
-                                &mut sb_glyphs,
-                            );
-                        }
-                        SidebarRow::Tab {
-                            tab_index,
-                            name,
-                            is_current,
-                            agent,
-                            process,
-                            ..
-                        } => {
-                            if is_selected {
-                                self.instances.push(Instance::solid(
-                                    4.0,
-                                    y,
-                                    (sidebar_w - 10.0).max(0.0),
-                                    row_h,
-                                    colors.sidebar_item_selected_bg,
-                                ));
-                            } else if *is_current {
-                                self.instances.push(Instance::solid(
-                                    4.0,
-                                    y,
-                                    (sidebar_w - 10.0).max(0.0),
-                                    row_h,
-                                    colors.sidebar_item_active_bg,
-                                ));
-                            }
-                            if *is_current {
-                                self.instances.push(Instance::solid(
-                                    4.0,
-                                    y + 2.0,
-                                    2.5,
-                                    (row_h - 4.0).max(4.0),
-                                    colors.active_border,
-                                ));
-                            }
-                            let state = agent
-                                .as_ref()
-                                .map(|a| a.state)
-                                .unwrap_or(WireAgentState::Idle);
-                            let glyph = agent.as_ref().map_or("·", agent_status_glyph);
-                            let glyph_color = Self::agent_status_color(state, colors);
-                            text.shape_label(
-                                glyph,
-                                (14.0, y + 2.0),
-                                true,
-                                glyph_color,
-                                &mut sb_glyphs,
-                            );
-
-                            let suffix = if let Some(summary) =
-                                agent.as_ref().and_then(Self::format_agent_badge_text)
-                            {
-                                format!(" · {summary}")
-                            } else if let Some(proc) = process.as_deref() {
-                                format!(" · {proc}")
-                            } else {
-                                String::new()
-                            };
-                            let elapsed = agent
-                                .as_ref()
-                                .filter(|a| a.state != WireAgentState::Idle)
-                                .map(|a| format!(" {}", agent_status_elapsed(chrome.now_ms, a)))
-                                .unwrap_or_default();
-                            let label = if *name == tab_index.to_string() {
-                                format!("{tab_index}{elapsed}{suffix}")
-                            } else {
-                                format!("{tab_index}:{name}{elapsed}{suffix}")
-                            };
-                            text.shape_label(
-                                &Self::truncate_chars(&label, max_cols.saturating_sub(2)),
-                                (14.0 + m.width * 1.8, y + 2.0),
-                                *is_current,
-                                if *is_current {
-                                    colors.tab_active_fg
-                                } else {
-                                    colors.tab_inactive_fg
-                                },
-                                &mut sb_glyphs,
-                            );
-                        }
-                    }
-
-                    hitboxes.sidebar.push(SidebarHitbox {
-                        target: row.target(),
-                        x0: 0.0,
-                        x1: sidebar_w,
-                        y0: y,
-                        y1: y + row_h,
-                    });
-                    y += row_h + 2.0;
-                }
-
-                if let Some(lines) = preview {
-                    let box_w = (sidebar_w - 10.0).max(0.0);
-                    self.instances.push(Instance::solid(
-                        4.0,
-                        preview_y,
-                        box_w,
-                        preview_h - 4.0,
-                        colors.sidebar_item_active_bg,
                     ));
-                    self.instances.push(Instance::solid(
-                        4.0,
-                        preview_y,
-                        2.5,
-                        preview_h - 4.0,
-                        colors.status_waiting,
-                    ));
-                    let header = if chrome.sidebar.replying.is_some() {
-                        "REPLY: keys go to agent · Esc"
-                    } else {
-                        "1-9/y: answer · r: type"
-                    };
-                    let mut ly = preview_y + 5.0;
                     text.shape_label(
-                        &Self::truncate_chars(header, max_cols),
-                        (12.0, ly),
+                        badge,
+                        (cursor_x, text_y),
                         true,
-                        colors.status_waiting,
-                        &mut sb_glyphs,
+                        colors.leader_fg,
+                        &mut bar_glyphs,
                     );
-                    for line in lines {
-                        ly += m.height;
+                    cursor_x += badge_w + 10.0;
+
+                    let prompt = format!("{rename_buf}_   [Enter save · Esc cancel]");
+                    text.shape_label(
+                        &prompt,
+                        (cursor_x, text_y),
+                        false,
+                        colors.tab_active_fg,
+                        &mut bar_glyphs,
+                    );
+                } else if let Some(pick) = chrome.pane_pick {
+                    let badge = " SWAP PANE ";
+                    let badge_w = badge.chars().count() as f32 * m.width;
+                    self.instances.push(Instance::solid(
+                        cursor_x,
+                        bar_y + 3.0,
+                        badge_w,
+                        bar_h - 6.0,
+                        colors.flash_label_bg,
+                    ));
+                    text.shape_label(
+                        badge,
+                        (cursor_x, text_y),
+                        true,
+                        colors.flash_label_fg,
+                        &mut bar_glyphs,
+                    );
+                    cursor_x += badge_w + 10.0;
+                    let prompt = format!(
+                        "pane {} with…  [label / click: swap · Esc: cancel]",
+                        pick.source.0
+                    );
+                    text.shape_label(
+                        &prompt,
+                        (cursor_x, text_y),
+                        false,
+                        colors.tab_active_fg,
+                        &mut bar_glyphs,
+                    );
+                } else if let Some(cm) = chrome.copy_mode {
+                    let (badge, badge_bg, badge_fg, prompt) = if let Some(ref fl) = cm.flash {
+                        match fl.mode {
+                            FlashMode::Search => {
+                                let match_info = if fl.query.is_empty() {
+                                    "type text to jump".to_string()
+                                } else {
+                                    format!("{} match(es)", fl.targets.len())
+                                };
+                                (
+                                    " FLASH ".to_string(),
+                                    colors.flash_label_bg,
+                                    colors.flash_label_fg,
+                                    format!(
+                                        "{}_   ({match_info})  [label: jump · Enter: first · Esc: cancel]",
+                                        fl.query
+                                    ),
+                                )
+                            }
+                            FlashMode::Hints { action } => {
+                                let pfx_info = fl
+                                    .label_prefix
+                                    .map(|c| format!("prefix `{c}` · "))
+                                    .unwrap_or_default();
+                                (
+                                    format!(" HINTS · {} ", action.label()),
+                                    colors.flash_label_bg,
+                                    colors.flash_label_fg,
+                                    format!(
+                                        "{pfx_info}{} target(s)  [label: pick · Tab: YANK/PASTE/OPEN/SEND/SELECT · Esc: cancel]",
+                                        fl.targets.len()
+                                    ),
+                                )
+                            }
+                        }
+                    } else if cm.search.editing {
+                        let dir_ch = if cm.search.backward { '?' } else { '/' };
+                        let count_str = if cm.search.query.is_empty() {
+                            String::new()
+                        } else if cm.search.matches.is_empty() {
+                            "  (0 matches)".to_string()
+                        } else {
+                            let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
+                            let plus = if cm.search.truncated { "+" } else { "" };
+                            format!("  ({cur}/{}{plus})", cm.search.matches.len())
+                        };
+                        (
+                            format!(" SEARCH {dir_ch} "),
+                            colors.leader_bg,
+                            colors.leader_fg,
+                            format!(
+                                "{}_{count_str}  [Enter confirm · ↑/↓ next/prev · Ctrl+S flash · Esc cancel]",
+                                cm.search.query
+                            ),
+                        )
+                    } else {
+                        let mode_tag = match cm.visual.map(|v| v.mode) {
+                            Some(SelectionMode::Char | SelectionMode::Word) => " COPY · VISUAL ",
+                            Some(SelectionMode::Line) => " COPY · V-LINE ",
+                            Some(SelectionMode::Block) => " COPY · V-BLOCK ",
+                            None => " COPY ",
+                        };
+                        let total = chrome
+                            .pane_scrollbars
+                            .get(&cm.pane)
+                            .map(|s| s.total)
+                            .unwrap_or(1)
+                            .max(1);
+                        let search_tag = if !cm.search.matches.is_empty() {
+                            let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
+                            format!("  /{} ({cur}/{})", cm.search.query, cm.search.matches.len())
+                        } else {
+                            String::new()
+                        };
+                        let notes_tag = match chrome.copy_mode_notes {
+                            0 => String::new(),
+                            1 => "  · 1 note (C sends)".to_string(),
+                            n => format!("  · {n} notes (C sends)"),
+                        };
+                        (
+                            mode_tag.to_string(),
+                            colors.copy_cursor_bg,
+                            colors.copy_cursor_fg,
+                            format!(
+                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · c:note · q:exit]",
+                                cm.cursor.0 + 1,
+                                total,
+                                cm.cursor.1 + 1
+                            ),
+                        )
+                    };
+
+                    let badge_w = badge.chars().count() as f32 * m.width;
+                    self.instances.push(Instance::solid(
+                        cursor_x,
+                        bar_y + 3.0,
+                        badge_w,
+                        bar_h - 6.0,
+                        badge_bg,
+                    ));
+                    text.shape_label(&badge, (cursor_x, text_y), true, badge_fg, &mut bar_glyphs);
+                    cursor_x += badge_w + 10.0;
+                    text.shape_label(
+                        &prompt,
+                        (cursor_x, text_y),
+                        false,
+                        colors.tab_active_fg,
+                        &mut bar_glyphs,
+                    );
+                } else {
+                    // Session badge (highlights when leader prefix is active)
+                    let sess_label = if leader_active {
+                        format!(" PREFIX | {} ", layout.session_name)
+                    } else {
+                        format!(" {} ", layout.session_name)
+                    };
+                    let sess_w = (sess_label.chars().count() as f32 * m.width).max(m.width * 3.0);
+                    let (sess_bg, sess_fg) = if leader_active {
+                        (colors.leader_bg, colors.leader_fg)
+                    } else {
+                        (colors.session_bg, colors.session_fg)
+                    };
+                    self.instances.push(Instance::solid(
+                        cursor_x,
+                        bar_y + 3.0,
+                        sess_w,
+                        bar_h - 6.0,
+                        sess_bg,
+                    ));
+                    text.shape_label(
+                        &sess_label,
+                        (cursor_x, text_y),
+                        true,
+                        sess_fg,
+                        &mut bar_glyphs,
+                    );
+                    cursor_x += sess_w + 10.0;
+
+                    // Tab pills (with live agent status glyph when active/waiting/done/error)
+                    for t in &layout.tabs {
+                        let is_default_name = t.name == t.index.to_string();
+                        let has_attention = !t.active && chrome.attention_tabs.contains(&t.id);
+                        let agent_state = t
+                            .agent
+                            .as_ref()
+                            .map(|a| a.state)
+                            .filter(|&st| st != WireAgentState::Idle);
+                        let agent_mark = t
+                            .agent
+                            .as_ref()
+                            .filter(|a| a.state != WireAgentState::Idle)
+                            .map(|a| {
+                                format!(
+                                    " {} {}",
+                                    agent_status_glyph(a),
+                                    agent_status_elapsed(chrome.now_ms, a)
+                                )
+                            })
+                            .unwrap_or_default();
+                        let attn_mark = if has_attention && agent_state.is_none() {
+                            " •"
+                        } else {
+                            ""
+                        };
+                        let suffix = if t.zoomed { " [Z]" } else { "" };
+                        let label = if is_default_name {
+                            format!(" {}{suffix}{agent_mark}{attn_mark} ", t.index)
+                        } else {
+                            format!(" {}:{}{suffix}{agent_mark}{attn_mark} ", t.index, t.name)
+                        };
+                        let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
+                        let (pill_bg, pill_fg) = if t.active {
+                            (colors.tab_active_bg, colors.tab_active_fg)
+                        } else if has_attention || agent_state == Some(WireAgentState::Waiting) {
+                            (colors.tab_attention_bg, colors.tab_attention_fg)
+                        } else {
+                            (colors.tab_inactive_bg, colors.tab_inactive_fg)
+                        };
+                        self.instances.push(Instance::solid(
+                            cursor_x,
+                            bar_y + 3.0,
+                            pill_w,
+                            bar_h - 6.0,
+                            pill_bg,
+                        ));
+                        if let Some(st) = agent_state {
+                            self.instances.push(Instance::solid(
+                                cursor_x,
+                                bar_y + bar_h - 5.0,
+                                pill_w,
+                                2.0,
+                                Self::agent_status_color(st, colors),
+                            ));
+                        }
                         text.shape_label(
-                            &Self::truncate_chars(line, max_cols.saturating_sub(1)),
-                            (12.0, ly),
+                            &label,
+                            (cursor_x, text_y),
+                            t.active,
+                            pill_fg,
+                            &mut bar_glyphs,
+                        );
+                        hitboxes.tabs.push(TabHitbox {
+                            index: t.index,
+                            x0: cursor_x,
+                            x1: cursor_x + pill_w,
+                            y0: bar_y,
+                            y1: vh,
+                        });
+                        cursor_x += pill_w + 6.0;
+                    }
+
+                    // Right-side status hints
+                    let mut tags: Vec<String> = Vec::new();
+                    if let Some(sb) = chrome.pane_scrollbars.get(&layout.focused_pane)
+                        && sb.total > sb.len
+                        && sb.offset + sb.len < sb.total
+                    {
+                        let up = sb.total - (sb.offset + sb.len);
+                        tags.push(format!("[-{up}L]"));
+                    }
+                    if floating.is_some() {
+                        tags.push("POPUP".to_string());
+                    }
+                    if layout.zoomed {
+                        tags.push("ZOOM".to_string());
+                    }
+                    let prefix = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}  ", tags.join(" "))
+                    };
+                    let status = if let Some(link) = chrome.hovered_link {
+                        let uri = link.uri.as_str();
+                        let max_chars = 64usize;
+                        let truncated: String = if uri.chars().count() > max_chars {
+                            format!("{}…", uri.chars().take(max_chars - 1).collect::<String>())
+                        } else {
+                            uri.to_string()
+                        };
+                        format!("Ctrl+click: {truncated}")
+                    } else {
+                        format!(
+                            "{prefix}pane:{}  kitty:0b{:05b}",
+                            layout.focused_pane.0, kitty_flags
+                        )
+                    };
+                    let status_fg = if chrome.hovered_link.is_some() {
+                        colors.link_fg
+                    } else {
+                        colors.status_fg
+                    };
+                    let status_w = status.chars().count() as f32 * m.width;
+                    if vw - status_w - 12.0 > cursor_x {
+                        text.shape_label(
+                            &status,
+                            (vw - status_w - 12.0, text_y),
                             false,
-                            colors.tab_active_fg,
-                            &mut sb_glyphs,
+                            status_fg,
+                            &mut bar_glyphs,
                         );
                     }
                 }
+                for g in &bar_glyphs {
+                    self.instances.push(Instance::glyph(g));
+                }
 
-                // Subtle footer legend.
-                let hint = if chrome.sidebar.focused {
-                    "j/k · Enter · Tab:agent · /:find · Esc"
-                } else {
-                    "b:toggle · B:focus · w:switch"
-                };
-                text.shape_label(
-                    &Self::truncate_chars(hint, max_cols),
-                    (8.0, (bar_y - m.height - 4.0).max(padding)),
-                    false,
-                    colors.status_fg,
-                    &mut sb_glyphs,
+                // 4. Floating PTY popup layer (above tiled panes and tab bar).
+                if let Some(pop) = floating {
+                    let (ox, oy) = geom.grid_origin(pop);
+                    let pw = pop.cols as f32 * m.width;
+                    let ph = pop.rows as f32 * m.height;
+                    let frame_pad = 10.0;
+
+                    // Dimmed backdrop
+                    self.instances
+                        .push(Instance::solid(0.0, 0.0, vw, vh, colors.popup_backdrop));
+                    // Rounded GPU popup container (honoring popup pane's own OSC 11 default_bg).
+                    let pop_bg = frames
+                        .get(&pop.pane)
+                        .map(|f| {
+                            chrome
+                                .theme_remap
+                                .map_or(f.default_bg, |rm| rm.map_rgb(f.default_bg))
+                        })
+                        .unwrap_or(clear_bg);
+                    self.instances.push(Instance::rounded(
+                        (ox - frame_pad).max(0.0),
+                        (oy - frame_pad).max(0.0),
+                        pw + frame_pad * 2.0,
+                        ph + frame_pad * 2.0,
+                        [
+                            pop_bg.r as f32 / 255.0,
+                            pop_bg.g as f32 / 255.0,
+                            pop_bg.b as f32 / 255.0,
+                            0.98,
+                        ],
+                    ));
+                    if let Some(frame) = frames.get(&pop.pane) {
+                        Self::emit_pane_contents(
+                            &mut self.instances,
+                            pop.pane,
+                            frame,
+                            pop.cols,
+                            pop.rows,
+                            text,
+                            (ox, oy),
+                            geom.scale(),
+                            window_focused,
+                            chrome.selection,
+                            chrome.copy_mode,
+                            chrome.yank_highlight,
+                            chrome.pane_scrollbars.get(&pop.pane).copied(),
+                            chrome.hovered_link,
+                            colors,
+                            chrome.theme_remap,
+                            &mut PaneImages {
+                                placements: chrome
+                                    .pane_placements
+                                    .get(&pop.pane)
+                                    .map_or(&[], Vec::as_slice),
+                                textures: &self.gpu_images,
+                                marks: &mut self.image_marks,
+                            },
+                        );
+                    }
+                }
+            } else {
+                Self::emit_pane_contents(
+                    &mut self.instances,
+                    PaneId(0),
+                    fallback_frame,
+                    fallback_frame.cols,
+                    fallback_frame.rows,
+                    text,
+                    (padding, padding),
+                    (1.0, 1.0),
+                    window_focused,
+                    chrome.selection,
+                    chrome.copy_mode,
+                    chrome.yank_highlight,
+                    None,
+                    chrome.hovered_link,
+                    colors,
+                    chrome.theme_remap,
+                    &mut PaneImages {
+                        placements: &[],
+                        textures: &self.gpu_images,
+                        marks: &mut self.image_marks,
+                    },
                 );
+            }
 
-                for g in &sb_glyphs {
-                    if g.x + g.entry.width as f32 <= sidebar_w {
+            // 4b. Native GPU notification toast (OSC 9 / OSC 777 / font zoom / config reload), top-right.
+            if let Some((title, body)) = chrome.toast {
+                let title_trim: String = title.chars().take(48).collect();
+                let body_trim: String = body.chars().take(64).collect();
+                let has_title = !title_trim.is_empty();
+                let text_cols = title_trim
+                    .chars()
+                    .count()
+                    .max(body_trim.chars().count())
+                    .max(12);
+                let toast_w =
+                    (text_cols as f32 * m.width + 28.0).clamp(200.0, (vw * 0.45).max(200.0));
+                let toast_h = if has_title {
+                    m.height * 2.7 + 12.0
+                } else {
+                    m.height * 1.6 + 12.0
+                };
+                let toast_x = (vw - toast_w - 16.0).max(8.0);
+                let toast_y = 14.0;
+                self.instances.push(Instance::rounded(
+                    toast_x,
+                    toast_y,
+                    toast_w,
+                    toast_h,
+                    colors.toast_bg,
+                ));
+                self.instances.push(Instance::solid(
+                    toast_x + 4.0,
+                    toast_y + 8.0,
+                    3.0,
+                    (toast_h - 16.0).max(4.0),
+                    colors.toast_accent,
+                ));
+                let mut toast_glyphs = Vec::new();
+                let mut ty = toast_y + 8.0;
+                if has_title {
+                    text.shape_label(
+                        &title_trim,
+                        (toast_x + 14.0, ty),
+                        true,
+                        colors.toast_title_fg,
+                        &mut toast_glyphs,
+                    );
+                    ty += m.height * 1.15;
+                }
+                if !body_trim.is_empty() {
+                    text.shape_label(
+                        &body_trim,
+                        (toast_x + 14.0, ty),
+                        false,
+                        colors.toast_body_fg,
+                        &mut toast_glyphs,
+                    );
+                }
+                for g in &toast_glyphs {
+                    if g.x >= toast_x + 4.0 && g.x + g.entry.width as f32 <= toast_x + toast_w - 6.0
+                    {
                         self.instances.push(Instance::glyph(g));
                     }
                 }
             }
 
-            // 3. Native GPU bottom tab bar.
-            self.instances
-                .push(Instance::solid(0.0, bar_y, vw, bar_h, colors.tab_bar_bg));
-            self.instances
-                .push(Instance::solid(0.0, bar_y, vw, 1.0, colors.tab_bar_border));
-
-            // OSC 9;4 progress bar along the top edge of the tab bar.
-            if let Some((prog_state, pct)) = chrome.progress
-                && prog_state != WireProgressState::Remove
-            {
-                let (frac, color) = match prog_state {
-                    WireProgressState::Set => (
-                        (pct.unwrap_or(0) as f32 / 100.0).clamp(0.02, 1.0),
-                        colors.progress_set,
-                    ),
-                    WireProgressState::Error => (
-                        (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
-                        colors.progress_error,
-                    ),
-                    WireProgressState::Pause => (
-                        (pct.unwrap_or(100) as f32 / 100.0).clamp(0.05, 1.0),
-                        colors.progress_pause,
-                    ),
-                    WireProgressState::Indeterminate => (0.35, colors.progress_indeterminate),
-                    WireProgressState::Remove => (0.0, [0.0; 4]),
-                };
-                if frac > 0.0 {
-                    self.instances
-                        .push(Instance::solid(0.0, bar_y, vw * frac, 2.5, color));
-                }
-            }
-
-            let mut bar_glyphs = Vec::new();
-            let text_y = bar_y + ((bar_h - m.height) * 0.5).floor();
-            let mut cursor_x = 10.0f32;
-
-            if let Some(rename_buf) = chrome.rename_prompt {
-                let badge = " RENAME TAB ";
-                let badge_w = badge.chars().count() as f32 * m.width;
-                self.instances.push(Instance::solid(
-                    cursor_x,
-                    bar_y + 3.0,
-                    badge_w,
-                    bar_h - 6.0,
-                    colors.leader_bg,
-                ));
-                text.shape_label(
-                    badge,
-                    (cursor_x, text_y),
-                    true,
-                    colors.leader_fg,
-                    &mut bar_glyphs,
-                );
-                cursor_x += badge_w + 10.0;
-
-                let prompt = format!("{rename_buf}_   [Enter save · Esc cancel]");
-                text.shape_label(
-                    &prompt,
-                    (cursor_x, text_y),
-                    false,
-                    colors.tab_active_fg,
-                    &mut bar_glyphs,
-                );
-            } else if let Some(pick) = chrome.pane_pick {
-                let badge = " SWAP PANE ";
-                let badge_w = badge.chars().count() as f32 * m.width;
-                self.instances.push(Instance::solid(
-                    cursor_x,
-                    bar_y + 3.0,
-                    badge_w,
-                    bar_h - 6.0,
-                    colors.flash_label_bg,
-                ));
-                text.shape_label(
-                    badge,
-                    (cursor_x, text_y),
-                    true,
-                    colors.flash_label_fg,
-                    &mut bar_glyphs,
-                );
-                cursor_x += badge_w + 10.0;
-                let prompt = format!(
-                    "pane {} with…  [label / click: swap · Esc: cancel]",
-                    pick.source.0
-                );
-                text.shape_label(
-                    &prompt,
-                    (cursor_x, text_y),
-                    false,
-                    colors.tab_active_fg,
-                    &mut bar_glyphs,
-                );
-            } else if let Some(cm) = chrome.copy_mode {
-                let (badge, badge_bg, badge_fg, prompt) = if let Some(ref fl) = cm.flash {
-                    match fl.mode {
-                        FlashMode::Search => {
-                            let match_info = if fl.query.is_empty() {
-                                "type text to jump".to_string()
-                            } else {
-                                format!("{} match(es)", fl.targets.len())
-                            };
-                            (
-                                " FLASH ".to_string(),
-                                colors.flash_label_bg,
-                                colors.flash_label_fg,
-                                format!(
-                                    "{}_   ({match_info})  [label: jump · Enter: first · Esc: cancel]",
-                                    fl.query
-                                ),
-                            )
-                        }
-                        FlashMode::Hints { action } => {
-                            let pfx_info = fl
-                                .label_prefix
-                                .map(|c| format!("prefix `{c}` · "))
-                                .unwrap_or_default();
-                            (
-                                format!(" HINTS · {} ", action.label()),
-                                colors.flash_label_bg,
-                                colors.flash_label_fg,
-                                format!(
-                                    "{pfx_info}{} target(s)  [label: pick · Tab: YANK/PASTE/OPEN/SEND/SELECT · Esc: cancel]",
-                                    fl.targets.len()
-                                ),
-                            )
-                        }
-                    }
-                } else if cm.search.editing {
-                    let dir_ch = if cm.search.backward { '?' } else { '/' };
-                    let count_str = if cm.search.query.is_empty() {
-                        String::new()
-                    } else if cm.search.matches.is_empty() {
-                        "  (0 matches)".to_string()
-                    } else {
-                        let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
-                        let plus = if cm.search.truncated { "+" } else { "" };
-                        format!("  ({cur}/{}{plus})", cm.search.matches.len())
-                    };
-                    (
-                        format!(" SEARCH {dir_ch} "),
-                        colors.leader_bg,
-                        colors.leader_fg,
-                        format!(
-                            "{}_{count_str}  [Enter confirm · ↑/↓ next/prev · Ctrl+S flash · Esc cancel]",
-                            cm.search.query
-                        ),
-                    )
-                } else {
-                    let mode_tag = match cm.visual.map(|v| v.mode) {
-                        Some(SelectionMode::Char | SelectionMode::Word) => " COPY · VISUAL ",
-                        Some(SelectionMode::Line) => " COPY · V-LINE ",
-                        Some(SelectionMode::Block) => " COPY · V-BLOCK ",
-                        None => " COPY ",
-                    };
-                    let total = chrome
-                        .pane_scrollbars
-                        .get(&cm.pane)
-                        .map(|s| s.total)
-                        .unwrap_or(1)
-                        .max(1);
-                    let search_tag = if !cm.search.matches.is_empty() {
-                        let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
-                        format!("  /{} ({cur}/{})", cm.search.query, cm.search.matches.len())
-                    } else {
-                        String::new()
-                    };
-                    let notes_tag = match chrome.copy_mode_notes {
-                        0 => String::new(),
-                        1 => "  · 1 note (C sends)".to_string(),
-                        n => format!("  · {n} notes (C sends)"),
-                    };
-                    (
-                        mode_tag.to_string(),
-                        colors.copy_cursor_bg,
-                        colors.copy_cursor_fg,
-                        format!(
-                            "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · c:note · q:exit]",
-                            cm.cursor.0 + 1,
-                            total,
-                            cm.cursor.1 + 1
-                        ),
-                    )
-                };
-
-                let badge_w = badge.chars().count() as f32 * m.width;
-                self.instances.push(Instance::solid(
-                    cursor_x,
-                    bar_y + 3.0,
-                    badge_w,
-                    bar_h - 6.0,
-                    badge_bg,
-                ));
-                text.shape_label(&badge, (cursor_x, text_y), true, badge_fg, &mut bar_glyphs);
-                cursor_x += badge_w + 10.0;
-                text.shape_label(
-                    &prompt,
-                    (cursor_x, text_y),
-                    false,
-                    colors.tab_active_fg,
-                    &mut bar_glyphs,
-                );
-            } else {
-                // Session badge (highlights when leader prefix is active)
-                let sess_label = if leader_active {
-                    format!(" PREFIX | {} ", layout.session_name)
-                } else {
-                    format!(" {} ", layout.session_name)
-                };
-                let sess_w = (sess_label.chars().count() as f32 * m.width).max(m.width * 3.0);
-                let (sess_bg, sess_fg) = if leader_active {
-                    (colors.leader_bg, colors.leader_fg)
-                } else {
-                    (colors.session_bg, colors.session_fg)
-                };
-                self.instances.push(Instance::solid(
-                    cursor_x,
-                    bar_y + 3.0,
-                    sess_w,
-                    bar_h - 6.0,
-                    sess_bg,
-                ));
-                text.shape_label(
-                    &sess_label,
-                    (cursor_x, text_y),
-                    true,
-                    sess_fg,
-                    &mut bar_glyphs,
-                );
-                cursor_x += sess_w + 10.0;
-
-                // Tab pills (with live agent status glyph when active/waiting/done/error)
-                for t in &layout.tabs {
-                    let is_default_name = t.name == t.index.to_string();
-                    let has_attention = !t.active && chrome.attention_tabs.contains(&t.id);
-                    let agent_state = t
-                        .agent
-                        .as_ref()
-                        .map(|a| a.state)
-                        .filter(|&st| st != WireAgentState::Idle);
-                    let agent_mark = t
-                        .agent
-                        .as_ref()
-                        .filter(|a| a.state != WireAgentState::Idle)
-                        .map(|a| {
-                            format!(
-                                " {} {}",
-                                agent_status_glyph(a),
-                                agent_status_elapsed(chrome.now_ms, a)
-                            )
-                        })
-                        .unwrap_or_default();
-                    let attn_mark = if has_attention && agent_state.is_none() {
-                        " •"
-                    } else {
-                        ""
-                    };
-                    let suffix = if t.zoomed { " [Z]" } else { "" };
-                    let label = if is_default_name {
-                        format!(" {}{suffix}{agent_mark}{attn_mark} ", t.index)
-                    } else {
-                        format!(" {}:{}{suffix}{agent_mark}{attn_mark} ", t.index, t.name)
-                    };
-                    let pill_w = (label.chars().count() as f32 * m.width).max(m.width * 3.0);
-                    let (pill_bg, pill_fg) = if t.active {
-                        (colors.tab_active_bg, colors.tab_active_fg)
-                    } else if has_attention || agent_state == Some(WireAgentState::Waiting) {
-                        (colors.tab_attention_bg, colors.tab_attention_fg)
-                    } else {
-                        (colors.tab_inactive_bg, colors.tab_inactive_fg)
-                    };
-                    self.instances.push(Instance::solid(
-                        cursor_x,
-                        bar_y + 3.0,
-                        pill_w,
-                        bar_h - 6.0,
-                        pill_bg,
-                    ));
-                    if let Some(st) = agent_state {
-                        self.instances.push(Instance::solid(
-                            cursor_x,
-                            bar_y + bar_h - 5.0,
-                            pill_w,
-                            2.0,
-                            Self::agent_status_color(st, colors),
-                        ));
-                    }
-                    text.shape_label(
-                        &label,
-                        (cursor_x, text_y),
-                        t.active,
-                        pill_fg,
-                        &mut bar_glyphs,
-                    );
-                    hitboxes.tabs.push(TabHitbox {
-                        index: t.index,
-                        x0: cursor_x,
-                        x1: cursor_x + pill_w,
-                        y0: bar_y,
-                        y1: vh,
-                    });
-                    cursor_x += pill_w + 6.0;
-                }
-
-                // Right-side status hints
-                let mut tags: Vec<String> = Vec::new();
-                if let Some(sb) = chrome.pane_scrollbars.get(&layout.focused_pane)
-                    && sb.total > sb.len
-                    && sb.offset + sb.len < sb.total
-                {
-                    let up = sb.total - (sb.offset + sb.len);
-                    tags.push(format!("[-{up}L]"));
-                }
-                if floating.is_some() {
-                    tags.push("POPUP".to_string());
-                }
-                if layout.zoomed {
-                    tags.push("ZOOM".to_string());
-                }
-                let prefix = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}  ", tags.join(" "))
-                };
-                let status = if let Some(link) = chrome.hovered_link {
-                    let uri = link.uri.as_str();
-                    let max_chars = 64usize;
-                    let truncated: String = if uri.chars().count() > max_chars {
-                        format!("{}…", uri.chars().take(max_chars - 1).collect::<String>())
-                    } else {
-                        uri.to_string()
-                    };
-                    format!("Ctrl+click: {truncated}")
-                } else {
-                    format!(
-                        "{prefix}pane:{}  kitty:0b{:05b}",
-                        layout.focused_pane.0, kitty_flags
-                    )
-                };
-                let status_fg = if chrome.hovered_link.is_some() {
-                    colors.link_fg
-                } else {
-                    colors.status_fg
-                };
-                let status_w = status.chars().count() as f32 * m.width;
-                if vw - status_w - 12.0 > cursor_x {
-                    text.shape_label(
-                        &status,
-                        (vw - status_w - 12.0, text_y),
-                        false,
-                        status_fg,
-                        &mut bar_glyphs,
-                    );
-                }
-            }
-            for g in &bar_glyphs {
-                self.instances.push(Instance::glyph(g));
-            }
-
-            // 4. Floating PTY popup layer (above tiled panes and tab bar).
-            if let Some(pop) = floating {
-                let (ox, oy) = geom.grid_origin(pop);
-                let pw = pop.cols as f32 * m.width;
-                let ph = pop.rows as f32 * m.height;
-                let frame_pad = 10.0;
-
-                // Dimmed backdrop
+            // 4c. Modal fuzzy Session / Workspace Switcher (`Ctrl+b w` / `Ctrl+Shift+S`).
+            if chrome.sidebar.switcher_open {
                 self.instances
-                    .push(Instance::solid(0.0, 0.0, vw, vh, colors.popup_backdrop));
-                // Rounded GPU popup container (honoring popup pane's own OSC 11 default_bg).
-                let pop_bg = frames
-                    .get(&pop.pane)
-                    .map(|f| {
-                        chrome
-                            .theme_remap
-                            .map_or(f.default_bg, |rm| rm.map_rgb(f.default_bg))
-                    })
-                    .unwrap_or(clear_bg);
+                    .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
+
+                let rows = chrome.sidebar.visible_rows(session_name);
+                let visible_count = rows.len().clamp(1, 14);
+                let card_w = (vw * 0.56).clamp(380.0, 680.0).min((vw - 24.0).max(240.0));
+                let row_h = (m.height + 6.0).round();
+                let card_h = (m.height * 3.6 + visible_count as f32 * (row_h + 2.0) + 18.0)
+                    .min((vh - 48.0).max(160.0));
+                let card_x = ((vw - card_w) * 0.5).round();
+                let card_y = ((vh - card_h) * 0.28).round().max(16.0);
+
                 self.instances.push(Instance::rounded(
-                    (ox - frame_pad).max(0.0),
-                    (oy - frame_pad).max(0.0),
-                    pw + frame_pad * 2.0,
-                    ph + frame_pad * 2.0,
-                    [
-                        pop_bg.r as f32 / 255.0,
-                        pop_bg.g as f32 / 255.0,
-                        pop_bg.b as f32 / 255.0,
-                        0.98,
-                    ],
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    colors.overlay_bg,
                 ));
-                if let Some(frame) = frames.get(&pop.pane) {
-                    Self::emit_pane_contents(
-                        &mut self.instances,
-                        pop.pane,
-                        frame,
-                        pop.cols,
-                        pop.rows,
-                        text,
-                        (ox, oy),
-                        window_focused,
-                        chrome.selection,
-                        chrome.copy_mode,
-                        chrome.yank_highlight,
-                        chrome.pane_scrollbars.get(&pop.pane).copied(),
-                        chrome.hovered_link,
-                        colors,
-                        chrome.theme_remap,
-                        &mut PaneImages {
-                            placements: chrome
-                                .pane_placements
-                                .get(&pop.pane)
-                                .map_or(&[], Vec::as_slice),
-                            textures: &self.gpu_images,
-                            marks: &mut self.image_marks,
-                        },
-                    );
-                }
-            }
-        } else {
-            Self::emit_pane_contents(
-                &mut self.instances,
-                PaneId(0),
-                fallback_frame,
-                fallback_frame.cols,
-                fallback_frame.rows,
-                text,
-                (padding, padding),
-                window_focused,
-                chrome.selection,
-                chrome.copy_mode,
-                chrome.yank_highlight,
-                None,
-                chrome.hovered_link,
-                colors,
-                chrome.theme_remap,
-                &mut PaneImages {
-                    placements: &[],
-                    textures: &self.gpu_images,
-                    marks: &mut self.image_marks,
-                },
-            );
-        }
+                Self::emit_border(
+                    &mut self.instances,
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    1.5,
+                    colors.active_border,
+                );
 
-        // 4b. Native GPU notification toast (OSC 9 / OSC 777 / font zoom / config reload), top-right.
-        if let Some((title, body)) = chrome.toast {
-            let title_trim: String = title.chars().take(48).collect();
-            let body_trim: String = body.chars().take(64).collect();
-            let has_title = !title_trim.is_empty();
-            let text_cols = title_trim
-                .chars()
-                .count()
-                .max(body_trim.chars().count())
-                .max(12);
-            let toast_w = (text_cols as f32 * m.width + 28.0).clamp(200.0, (vw * 0.45).max(200.0));
-            let toast_h = if has_title {
-                m.height * 2.7 + 12.0
-            } else {
-                m.height * 1.6 + 12.0
-            };
-            let toast_x = (vw - toast_w - 16.0).max(8.0);
-            let toast_y = 14.0;
-            self.instances.push(Instance::rounded(
-                toast_x,
-                toast_y,
-                toast_w,
-                toast_h,
-                colors.toast_bg,
-            ));
-            self.instances.push(Instance::solid(
-                toast_x + 4.0,
-                toast_y + 8.0,
-                3.0,
-                (toast_h - 16.0).max(4.0),
-                colors.toast_accent,
-            ));
-            let mut toast_glyphs = Vec::new();
-            let mut ty = toast_y + 8.0;
-            if has_title {
+                let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
+                let mut sw_glyphs = Vec::new();
+                let mut y = card_y + 12.0;
+
                 text.shape_label(
-                    &title_trim,
-                    (toast_x + 14.0, ty),
+                    "SWITCH WORKSPACE / SESSION",
+                    (card_x + 16.0, y),
                     true,
-                    colors.toast_title_fg,
-                    &mut toast_glyphs,
-                );
-                ty += m.height * 1.15;
-            }
-            if !body_trim.is_empty() {
-                text.shape_label(
-                    &body_trim,
-                    (toast_x + 14.0, ty),
-                    false,
-                    colors.toast_body_fg,
-                    &mut toast_glyphs,
-                );
-            }
-            for g in &toast_glyphs {
-                self.instances.push(Instance::glyph(g));
-            }
-        }
-
-        // 4c. Modal fuzzy Session / Workspace Switcher (`Ctrl+b w` / `Ctrl+Shift+S`).
-        if chrome.sidebar.switcher_open {
-            self.instances
-                .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
-
-            let rows = chrome.sidebar.visible_rows(session_name);
-            let visible_count = rows.len().clamp(1, 14);
-            let card_w = (vw * 0.56).clamp(380.0, 680.0).min((vw - 24.0).max(240.0));
-            let row_h = (m.height + 6.0).round();
-            let card_h = (m.height * 3.6 + visible_count as f32 * (row_h + 2.0) + 18.0)
-                .min((vh - 48.0).max(160.0));
-            let card_x = ((vw - card_w) * 0.5).round();
-            let card_y = ((vh - card_h) * 0.28).round().max(16.0);
-
-            self.instances.push(Instance::rounded(
-                card_x,
-                card_y,
-                card_w,
-                card_h,
-                colors.overlay_bg,
-            ));
-            Self::emit_border(
-                &mut self.instances,
-                card_x,
-                card_y,
-                card_w,
-                card_h,
-                1.5,
-                colors.active_border,
-            );
-
-            let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
-            let mut sw_glyphs = Vec::new();
-            let mut y = card_y + 12.0;
-
-            text.shape_label(
-                "SWITCH WORKSPACE / SESSION",
-                (card_x + 16.0, y),
-                true,
-                colors.overlay_title_fg,
-                &mut sw_glyphs,
-            );
-            y += m.height + 6.0;
-
-            let filter_prompt = format!("> {}_", chrome.sidebar.filter);
-            self.instances.push(Instance::solid(
-                card_x + 14.0,
-                y - 2.0,
-                (card_w - 28.0).max(0.0),
-                m.height + 6.0,
-                colors.tab_bar_bg,
-            ));
-            text.shape_label(
-                &Self::truncate_chars(&filter_prompt, max_cols),
-                (card_x + 20.0, y + 1.0),
-                false,
-                colors.overlay_body_fg,
-                &mut sw_glyphs,
-            );
-            y += m.height + 12.0;
-
-            if rows.is_empty() {
-                let create_hint = if chrome.sidebar.filter.trim().is_empty() {
-                    "No matching workspaces".to_string()
-                } else {
-                    format!(
-                        "+ Press Enter to create session `{}`",
-                        chrome.sidebar.filter.trim()
-                    )
-                };
-                text.shape_label(
-                    &Self::truncate_chars(&create_hint, max_cols),
-                    (card_x + 18.0, y + 2.0),
-                    false,
-                    colors.leader_bg,
+                    colors.overlay_title_fg,
                     &mut sw_glyphs,
                 );
-            } else {
-                let start_idx = if chrome.sidebar.selected_idx >= visible_count {
-                    chrome.sidebar.selected_idx + 1 - visible_count
+                y += m.height + 6.0;
+
+                let filter_prompt = format!("> {}_", chrome.sidebar.filter);
+                self.instances.push(Instance::solid(
+                    card_x + 14.0,
+                    y - 2.0,
+                    (card_w - 28.0).max(0.0),
+                    m.height + 6.0,
+                    colors.tab_bar_bg,
+                ));
+                text.shape_label(
+                    &Self::truncate_chars(&filter_prompt, max_cols),
+                    (card_x + 20.0, y + 1.0),
+                    false,
+                    colors.overlay_body_fg,
+                    &mut sw_glyphs,
+                );
+                y += m.height + 12.0;
+
+                if rows.is_empty() {
+                    let create_hint = if chrome.sidebar.filter.trim().is_empty() {
+                        "No matching workspaces".to_string()
+                    } else {
+                        format!(
+                            "+ Press Enter to create session `{}`",
+                            chrome.sidebar.filter.trim()
+                        )
+                    };
+                    text.shape_label(
+                        &Self::truncate_chars(&create_hint, max_cols),
+                        (card_x + 18.0, y + 2.0),
+                        false,
+                        colors.leader_bg,
+                        &mut sw_glyphs,
+                    );
                 } else {
-                    0
-                };
-                for (idx, row) in rows.iter().enumerate().skip(start_idx).take(visible_count) {
-                    if y + row_h > card_y + card_h - m.height - 10.0 {
-                        break;
-                    }
-                    let selected = idx == chrome.sidebar.selected_idx;
-                    if selected {
-                        self.instances.push(Instance::solid(
-                            card_x + 12.0,
-                            y,
-                            (card_w - 24.0).max(0.0),
-                            row_h,
-                            colors.sidebar_item_selected_bg,
-                        ));
-                    }
-                    match row {
-                        SidebarRow::Session {
-                            name,
-                            active,
-                            tab_count,
-                            attached_clients,
-                        } => {
-                            let tag = if *active { " (current)" } else { "" };
-                            let line = format!(
-                                "▾ {name}{tag}  [{tab_count} tab(s) · {attached_clients} client(s)]"
-                            );
-                            text.shape_label(
-                                &Self::truncate_chars(&line, max_cols),
-                                (card_x + 18.0, y + 3.0),
-                                true,
-                                colors.sidebar_header_fg,
-                                &mut sw_glyphs,
-                            );
+                    let start_idx = if chrome.sidebar.selected_idx >= visible_count {
+                        chrome.sidebar.selected_idx + 1 - visible_count
+                    } else {
+                        0
+                    };
+                    for (idx, row) in rows.iter().enumerate().skip(start_idx).take(visible_count) {
+                        if y + row_h > card_y + card_h - m.height - 10.0 {
+                            break;
                         }
-                        SidebarRow::Tab {
-                            tab_index,
-                            name,
-                            is_current,
-                            agent,
-                            process,
-                            ..
-                        } => {
-                            let state = agent
-                                .as_ref()
-                                .map(|a| a.state)
-                                .unwrap_or(WireAgentState::Idle);
-                            let glyph = agent.as_ref().map_or("·", agent_status_glyph);
-                            text.shape_label(
-                                glyph,
-                                (card_x + 28.0, y + 3.0),
-                                true,
-                                Self::agent_status_color(state, colors),
-                                &mut sw_glyphs,
-                            );
-                            let detail = if let Some(st) = agent.as_ref() {
-                                if let Some(summary) = Self::format_agent_badge_text(st) {
-                                    format!("  [{}] {summary}", st.display_state())
-                                } else if st.state != WireAgentState::Idle {
-                                    format!("  [{}]", st.display_state())
+                        let selected = idx == chrome.sidebar.selected_idx;
+                        if selected {
+                            self.instances.push(Instance::solid(
+                                card_x + 12.0,
+                                y,
+                                (card_w - 24.0).max(0.0),
+                                row_h,
+                                colors.sidebar_item_selected_bg,
+                            ));
+                        }
+                        match row {
+                            SidebarRow::Session {
+                                name,
+                                active,
+                                tab_count,
+                                attached_clients,
+                            } => {
+                                let tag = if *active { " (current)" } else { "" };
+                                let line = format!(
+                                    "▾ {name}{tag}  [{tab_count} tab(s) · {attached_clients} client(s)]"
+                                );
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols),
+                                    (card_x + 18.0, y + 3.0),
+                                    true,
+                                    colors.sidebar_header_fg,
+                                    &mut sw_glyphs,
+                                );
+                            }
+                            SidebarRow::Tab {
+                                tab_index,
+                                name,
+                                is_current,
+                                agent,
+                                process,
+                                ..
+                            } => {
+                                let state = agent
+                                    .as_ref()
+                                    .map(|a| a.state)
+                                    .unwrap_or(WireAgentState::Idle);
+                                let glyph = agent.as_ref().map_or("·", agent_status_glyph);
+                                text.shape_label(
+                                    glyph,
+                                    (card_x + 28.0, y + 3.0),
+                                    true,
+                                    Self::agent_status_color(state, colors),
+                                    &mut sw_glyphs,
+                                );
+                                let detail = if let Some(st) = agent.as_ref() {
+                                    if let Some(summary) = Self::format_agent_badge_text(st) {
+                                        format!("  [{}] {summary}", st.display_state())
+                                    } else if st.state != WireAgentState::Idle {
+                                        format!("  [{}]", st.display_state())
+                                    } else if let Some(proc) = process.as_deref() {
+                                        format!("  {proc}")
+                                    } else {
+                                        String::new()
+                                    }
                                 } else if let Some(proc) = process.as_deref() {
                                     format!("  {proc}")
                                 } else {
                                     String::new()
-                                }
-                            } else if let Some(proc) = process.as_deref() {
-                                format!("  {proc}")
-                            } else {
-                                String::new()
-                            };
-                            let line = format!("{tab_index}:{name}{detail}");
-                            text.shape_label(
-                                &Self::truncate_chars(&line, max_cols.saturating_sub(3)),
-                                (card_x + 28.0 + m.width * 2.0, y + 3.0),
-                                *is_current || selected,
-                                if *is_current || selected {
-                                    colors.overlay_body_fg
-                                } else {
-                                    colors.overlay_muted_fg
-                                },
-                                &mut sw_glyphs,
-                            );
+                                };
+                                let line = format!("{tab_index}:{name}{detail}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols.saturating_sub(3)),
+                                    (card_x + 28.0 + m.width * 2.0, y + 3.0),
+                                    *is_current || selected,
+                                    if *is_current || selected {
+                                        colors.overlay_body_fg
+                                    } else {
+                                        colors.overlay_muted_fg
+                                    },
+                                    &mut sw_glyphs,
+                                );
+                            }
                         }
+                        y += row_h + 2.0;
                     }
-                    y += row_h + 2.0;
+                }
+
+                text.shape_label(
+                    &Self::truncate_chars(
+                        "Type to filter · ↑/↓ select · Enter switch/create · Esc close",
+                        max_cols,
+                    ),
+                    (card_x + 16.0, card_y + card_h - m.height - 6.0),
+                    false,
+                    colors.overlay_muted_fg,
+                    &mut sw_glyphs,
+                );
+                for g in &sw_glyphs {
+                    if g.x >= card_x + 4.0 && g.x + g.entry.width as f32 <= card_x + card_w - 6.0 {
+                        self.instances.push(Instance::glyph(g));
+                    }
                 }
             }
 
-            text.shape_label(
-                "Type to filter · ↑/↓ select · Enter switch/create · Esc close",
-                (card_x + 16.0, card_y + card_h - m.height - 6.0),
-                false,
-                colors.overlay_muted_fg,
-                &mut sw_glyphs,
-            );
-            for g in &sw_glyphs {
-                self.instances.push(Instance::glyph(g));
-            }
-        }
+            // 4d. Unified native GPU Modal (Command Palette, `iskra input`, `iskra pick`).
+            if let Some(modal) = chrome.modal {
+                self.instances
+                    .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 
-        // 4d. Unified native GPU Modal (Command Palette, `iskra input`, `iskra pick`).
-        if let Some(modal) = chrome.modal {
-            self.instances
-                .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
+                let mut modal_glyphs = Vec::new();
+                match &modal.kind {
+                    ModalKind::Input(st) => {
+                        let card_w = (vw * 0.50).clamp(360.0, 620.0).min((vw - 24.0).max(240.0));
+                        let card_h = (m.height * 4.4 + 36.0).min((vh - 48.0).max(120.0));
+                        let card_x = ((vw - card_w) * 0.5).round();
+                        let card_y = ((vh - card_h) * 0.30).round().max(16.0);
 
-            let mut modal_glyphs = Vec::new();
-            match &modal.kind {
-                ModalKind::Input(st) => {
-                    let card_w = (vw * 0.50).clamp(360.0, 620.0).min((vw - 24.0).max(240.0));
-                    let card_h = (m.height * 4.4 + 36.0).min((vh - 48.0).max(120.0));
-                    let card_x = ((vw - card_w) * 0.5).round();
-                    let card_y = ((vh - card_h) * 0.30).round().max(16.0);
+                        hitboxes.modal_bounds = ModalBounds {
+                            card_x0: card_x,
+                            card_y0: card_y,
+                            card_x1: card_x + card_w,
+                            card_y1: card_y + card_h,
+                            active: true,
+                        };
 
-                    hitboxes.modal_bounds = ModalBounds {
-                        card_x0: card_x,
-                        card_y0: card_y,
-                        card_x1: card_x + card_w,
-                        card_y1: card_y + card_h,
-                        active: true,
-                    };
+                        self.instances.push(Instance::rounded(
+                            card_x,
+                            card_y,
+                            card_w,
+                            card_h,
+                            colors.overlay_bg,
+                        ));
+                        Self::emit_border(
+                            &mut self.instances,
+                            card_x,
+                            card_y,
+                            card_w,
+                            card_h,
+                            1.5,
+                            colors.active_border,
+                        );
 
-                    self.instances.push(Instance::rounded(
-                        card_x,
-                        card_y,
-                        card_w,
-                        card_h,
-                        colors.overlay_bg,
-                    ));
-                    Self::emit_border(
-                        &mut self.instances,
-                        card_x,
-                        card_y,
-                        card_w,
-                        card_h,
-                        1.5,
-                        colors.active_border,
-                    );
+                        let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
+                        let mut y = card_y + 12.0;
+                        text.shape_label(
+                            &Self::truncate_chars(&st.title, max_cols),
+                            (card_x + 16.0, y),
+                            true,
+                            colors.overlay_title_fg,
+                            &mut modal_glyphs,
+                        );
+                        y += m.height + 10.0;
 
-                    let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
-                    let mut y = card_y + 12.0;
-                    text.shape_label(
-                        &Self::truncate_chars(&st.title, max_cols),
-                        (card_x + 16.0, y),
-                        true,
-                        colors.overlay_title_fg,
-                        &mut modal_glyphs,
-                    );
-                    y += m.height + 10.0;
+                        let box_x = card_x + 14.0;
+                        let box_w = (card_w - 28.0).max(0.0);
+                        let box_h = m.height + 8.0;
+                        self.instances.push(Instance::solid(
+                            box_x,
+                            y - 2.0,
+                            box_w,
+                            box_h,
+                            colors.tab_bar_bg,
+                        ));
+                        Self::emit_border(
+                            &mut self.instances,
+                            box_x,
+                            y - 2.0,
+                            box_w,
+                            box_h,
+                            1.0,
+                            colors.tab_bar_border,
+                        );
 
-                    let box_x = card_x + 14.0;
-                    let box_w = (card_w - 28.0).max(0.0);
-                    let box_h = m.height + 8.0;
-                    self.instances.push(Instance::solid(
-                        box_x,
-                        y - 2.0,
-                        box_w,
-                        box_h,
-                        colors.tab_bar_bg,
-                    ));
-                    Self::emit_border(
-                        &mut self.instances,
-                        box_x,
-                        y - 2.0,
-                        box_w,
-                        box_h,
-                        1.0,
-                        colors.tab_bar_border,
-                    );
-
-                    let input_cols = ((box_w - 16.0) / m.width).floor().max(4.0) as usize;
-                    let text_x = box_x + 8.0;
-                    let text_y = y + 2.0;
-                    if st.field.value.is_empty() {
-                        if let Some(ref ph) = st.placeholder {
+                        let input_cols = ((box_w - 16.0) / m.width).floor().max(4.0) as usize;
+                        let text_x = box_x + 8.0;
+                        let text_y = y + 2.0;
+                        if st.field.value.is_empty() {
+                            if let Some(ref ph) = st.placeholder {
+                                text.shape_label(
+                                    &Self::truncate_chars(ph, input_cols),
+                                    (text_x, text_y),
+                                    false,
+                                    colors.overlay_muted_fg,
+                                    &mut modal_glyphs,
+                                );
+                            }
+                            self.instances.push(Instance::solid(
+                                text_x,
+                                text_y,
+                                2.0,
+                                m.height,
+                                colors.active_border,
+                            ));
+                        } else {
+                            let shown = st.field.display_value(st.password);
+                            let chars: Vec<char> = shown.chars().collect();
+                            let win_start =
+                                st.field.cursor.saturating_sub(input_cols.saturating_sub(1));
+                            let visible: String =
+                                chars.iter().skip(win_start).take(input_cols).collect();
+                            let cursor_col =
+                                st.field.cursor.saturating_sub(win_start).min(input_cols);
+                            let prefix: String =
+                                chars.iter().skip(win_start).take(cursor_col).collect();
+                            let cursor_x = text_x + text.measure_label(&prefix, false);
                             text.shape_label(
-                                &Self::truncate_chars(ph, input_cols),
+                                &visible,
                                 (text_x, text_y),
                                 false,
-                                colors.overlay_muted_fg,
+                                colors.overlay_body_fg,
                                 &mut modal_glyphs,
                             );
+                            self.instances.push(Instance::solid(
+                                cursor_x.min(box_x + box_w - 6.0),
+                                text_y,
+                                2.0,
+                                m.height,
+                                colors.active_border,
+                            ));
                         }
-                        self.instances.push(Instance::solid(
-                            text_x,
-                            text_y,
-                            2.0,
-                            m.height,
-                            colors.active_border,
-                        ));
-                    } else {
-                        let shown = st.field.display_value(st.password);
-                        let chars: Vec<char> = shown.chars().collect();
-                        let win_start =
-                            st.field.cursor.saturating_sub(input_cols.saturating_sub(1));
-                        let visible: String =
-                            chars.iter().skip(win_start).take(input_cols).collect();
-                        let cursor_col = st.field.cursor.saturating_sub(win_start).min(input_cols);
-                        let prefix: String =
-                            chars.iter().skip(win_start).take(cursor_col).collect();
-                        let cursor_x = text_x + text.measure_label(&prefix, false);
+
+                        let confirm = st
+                            .confirm_label
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("confirm");
+                        let footer = format!("Enter {confirm} · Ctrl+V paste · Esc cancel");
                         text.shape_label(
-                            &visible,
-                            (text_x, text_y),
+                            &Self::truncate_chars(&footer, max_cols),
+                            (card_x + 16.0, card_y + card_h - m.height - 8.0),
                             false,
-                            colors.overlay_body_fg,
+                            colors.overlay_muted_fg,
                             &mut modal_glyphs,
                         );
-                        self.instances.push(Instance::solid(
-                            cursor_x.min(box_x + box_w - 6.0),
-                            text_y,
-                            2.0,
-                            m.height,
-                            colors.active_border,
-                        ));
                     }
+                    ModalKind::Pick(st) => {
+                        let row_h = (m.height + 6.0).round();
+                        let chrome_overhead = m.height * 3.8 + 26.0;
+                        let max_rows_by_vh = (((vh - 48.0).max(160.0) - chrome_overhead)
+                            / (row_h + 2.0))
+                            .floor()
+                            .max(1.0) as usize;
+                        let visible_count = st.filtered.len().clamp(1, 12.min(max_rows_by_vh));
+                        let card_w = (vw * 0.58).clamp(400.0, 740.0).min((vw - 24.0).max(240.0));
+                        let card_h = (chrome_overhead + visible_count as f32 * (row_h + 2.0))
+                            .min((vh - 48.0).max(160.0));
+                        let card_x = ((vw - card_w) * 0.5).round();
+                        let card_y = ((vh - card_h) * 0.24).round().max(16.0);
 
-                    let confirm = st
-                        .confirm_label
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("confirm");
-                    let footer = format!("Enter {confirm} · Ctrl+V paste · Esc cancel");
-                    text.shape_label(
-                        &Self::truncate_chars(&footer, max_cols),
-                        (card_x + 16.0, card_y + card_h - m.height - 8.0),
-                        false,
-                        colors.overlay_muted_fg,
-                        &mut modal_glyphs,
-                    );
-                }
-                ModalKind::Pick(st) => {
-                    let row_h = (m.height + 6.0).round();
-                    let chrome_overhead = m.height * 3.8 + 26.0;
-                    let max_rows_by_vh = (((vh - 48.0).max(160.0) - chrome_overhead)
-                        / (row_h + 2.0))
-                        .floor()
-                        .max(1.0) as usize;
-                    let visible_count = st.filtered.len().clamp(1, 12.min(max_rows_by_vh));
-                    let card_w = (vw * 0.58).clamp(400.0, 740.0).min((vw - 24.0).max(240.0));
-                    let card_h = (chrome_overhead + visible_count as f32 * (row_h + 2.0))
-                        .min((vh - 48.0).max(160.0));
-                    let card_x = ((vw - card_w) * 0.5).round();
-                    let card_y = ((vh - card_h) * 0.24).round().max(16.0);
+                        hitboxes.modal_bounds = ModalBounds {
+                            card_x0: card_x,
+                            card_y0: card_y,
+                            card_x1: card_x + card_w,
+                            card_y1: card_y + card_h,
+                            active: true,
+                        };
 
-                    hitboxes.modal_bounds = ModalBounds {
-                        card_x0: card_x,
-                        card_y0: card_y,
-                        card_x1: card_x + card_w,
-                        card_y1: card_y + card_h,
-                        active: true,
-                    };
+                        self.instances.push(Instance::rounded(
+                            card_x,
+                            card_y,
+                            card_w,
+                            card_h,
+                            colors.overlay_bg,
+                        ));
+                        Self::emit_border(
+                            &mut self.instances,
+                            card_x,
+                            card_y,
+                            card_w,
+                            card_h,
+                            1.5,
+                            colors.active_border,
+                        );
 
-                    self.instances.push(Instance::rounded(
-                        card_x,
-                        card_y,
-                        card_w,
-                        card_h,
-                        colors.overlay_bg,
-                    ));
-                    Self::emit_border(
-                        &mut self.instances,
-                        card_x,
-                        card_y,
-                        card_w,
-                        card_h,
-                        1.5,
-                        colors.active_border,
-                    );
+                        let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
+                        let mut y = card_y + 12.0;
 
-                    let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
-                    let mut y = card_y + 12.0;
+                        // Header: title on left, match/multi count on right.
+                        let count_badge = if st.multi && !st.checked.is_empty() {
+                            format!(
+                                "{} selected · {}/{}",
+                                st.checked.len(),
+                                st.filtered.len(),
+                                st.options.len()
+                            )
+                        } else {
+                            format!("{}/{}", st.filtered.len(), st.options.len())
+                        };
+                        let badge_w = text.measure_label(&count_badge, false);
+                        let title_max_cols =
+                            ((card_w - 40.0 - badge_w) / m.width).floor().max(6.0) as usize;
+                        text.shape_label(
+                            &Self::truncate_chars(&st.title, title_max_cols),
+                            (card_x + 16.0, y),
+                            true,
+                            colors.overlay_title_fg,
+                            &mut modal_glyphs,
+                        );
+                        text.shape_label(
+                            &count_badge,
+                            ((card_x + card_w - 16.0 - badge_w).max(card_x + 16.0), y),
+                            false,
+                            colors.overlay_muted_fg,
+                            &mut modal_glyphs,
+                        );
+                        y += m.height + 8.0;
 
-                    // Header: title on left, match/multi count on right.
-                    let count_badge = if st.multi && !st.checked.is_empty() {
-                        format!(
-                            "{} selected · {}/{}",
-                            st.checked.len(),
-                            st.filtered.len(),
-                            st.options.len()
-                        )
-                    } else {
-                        format!("{}/{}", st.filtered.len(), st.options.len())
-                    };
-                    let badge_w = text.measure_label(&count_badge, false);
-                    let title_max_cols =
-                        ((card_w - 40.0 - badge_w) / m.width).floor().max(6.0) as usize;
-                    text.shape_label(
-                        &Self::truncate_chars(&st.title, title_max_cols),
-                        (card_x + 16.0, y),
-                        true,
-                        colors.overlay_title_fg,
-                        &mut modal_glyphs,
-                    );
-                    text.shape_label(
-                        &count_badge,
-                        ((card_x + card_w - 16.0 - badge_w).max(card_x + 16.0), y),
-                        false,
-                        colors.overlay_muted_fg,
-                        &mut modal_glyphs,
-                    );
-                    y += m.height + 8.0;
-
-                    // Filter input box.
-                    let box_x = card_x + 14.0;
-                    let box_w = (card_w - 28.0).max(0.0);
-                    let box_h = m.height + 6.0;
-                    self.instances.push(Instance::solid(
-                        box_x,
-                        y - 2.0,
-                        box_w,
-                        box_h,
-                        colors.tab_bar_bg,
-                    ));
-                    let prompt_prefix = "> ";
-                    let prefix_w = text.measure_label(prompt_prefix, true);
-                    text.shape_label(
-                        prompt_prefix,
-                        (box_x + 8.0, y + 1.0),
-                        true,
-                        colors.active_border,
-                        &mut modal_glyphs,
-                    );
-                    let query_x = box_x + 8.0 + prefix_w;
-                    let query_cols =
-                        ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
-                    if st.field.value.is_empty() {
-                        if let Some(ref ph) = st.placeholder {
+                        // Filter input box.
+                        let box_x = card_x + 14.0;
+                        let box_w = (card_w - 28.0).max(0.0);
+                        let box_h = m.height + 6.0;
+                        self.instances.push(Instance::solid(
+                            box_x,
+                            y - 2.0,
+                            box_w,
+                            box_h,
+                            colors.tab_bar_bg,
+                        ));
+                        let prompt_prefix = "> ";
+                        let prefix_w = text.measure_label(prompt_prefix, true);
+                        text.shape_label(
+                            prompt_prefix,
+                            (box_x + 8.0, y + 1.0),
+                            true,
+                            colors.active_border,
+                            &mut modal_glyphs,
+                        );
+                        let query_x = box_x + 8.0 + prefix_w;
+                        let query_cols =
+                            ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
+                        if st.field.value.is_empty() {
+                            if let Some(ref ph) = st.placeholder {
+                                text.shape_label(
+                                    &Self::truncate_chars(ph, query_cols),
+                                    (query_x, y + 1.0),
+                                    false,
+                                    colors.overlay_muted_fg,
+                                    &mut modal_glyphs,
+                                );
+                            }
+                            self.instances.push(Instance::solid(
+                                query_x,
+                                y + 1.0,
+                                2.0,
+                                m.height,
+                                colors.active_border,
+                            ));
+                        } else {
+                            let chars: Vec<char> = st.field.value.chars().collect();
+                            let win_start =
+                                st.field.cursor.saturating_sub(query_cols.saturating_sub(1));
+                            let visible: String =
+                                chars.iter().skip(win_start).take(query_cols).collect();
+                            let cursor_col =
+                                st.field.cursor.saturating_sub(win_start).min(query_cols);
+                            let before: String =
+                                chars.iter().skip(win_start).take(cursor_col).collect();
+                            let cursor_x = query_x + text.measure_label(&before, false);
                             text.shape_label(
-                                &Self::truncate_chars(ph, query_cols),
+                                &visible,
                                 (query_x, y + 1.0),
                                 false,
-                                colors.overlay_muted_fg,
+                                colors.overlay_body_fg,
                                 &mut modal_glyphs,
                             );
+                            self.instances.push(Instance::solid(
+                                cursor_x.min(box_x + box_w - 6.0),
+                                y + 1.0,
+                                2.0,
+                                m.height,
+                                colors.active_border,
+                            ));
                         }
-                        self.instances.push(Instance::solid(
-                            query_x,
-                            y + 1.0,
-                            2.0,
-                            m.height,
-                            colors.active_border,
-                        ));
-                    } else {
-                        let chars: Vec<char> = st.field.value.chars().collect();
-                        let win_start =
-                            st.field.cursor.saturating_sub(query_cols.saturating_sub(1));
-                        let visible: String =
-                            chars.iter().skip(win_start).take(query_cols).collect();
-                        let cursor_col = st.field.cursor.saturating_sub(win_start).min(query_cols);
-                        let before: String =
-                            chars.iter().skip(win_start).take(cursor_col).collect();
-                        let cursor_x = query_x + text.measure_label(&before, false);
-                        text.shape_label(
-                            &visible,
-                            (query_x, y + 1.0),
-                            false,
-                            colors.overlay_body_fg,
-                            &mut modal_glyphs,
-                        );
-                        self.instances.push(Instance::solid(
-                            cursor_x.min(box_x + box_w - 6.0),
-                            y + 1.0,
-                            2.0,
-                            m.height,
-                            colors.active_border,
-                        ));
-                    }
-                    y += m.height + 12.0;
+                        y += m.height + 12.0;
 
-                    let list_bottom = card_y + card_h - m.height - 12.0;
-                    if st.filtered.is_empty() {
-                        let empty_msg = if st.allow_custom && !st.field.value.trim().is_empty() {
-                            format!("+ Press Enter to use `{}`", st.field.value.trim())
+                        let list_bottom = card_y + card_h - m.height - 12.0;
+                        if st.filtered.is_empty() {
+                            let empty_msg = if st.allow_custom && !st.field.value.trim().is_empty()
+                            {
+                                format!("+ Press Enter to use `{}`", st.field.value.trim())
+                            } else {
+                                "No matching items".to_string()
+                            };
+                            let empty_color =
+                                if st.allow_custom && !st.field.value.trim().is_empty() {
+                                    colors.leader_bg
+                                } else {
+                                    colors.overlay_muted_fg
+                                };
+                            text.shape_label(
+                                &Self::truncate_chars(&empty_msg, max_cols),
+                                (card_x + 18.0, y + 2.0),
+                                false,
+                                empty_color,
+                                &mut modal_glyphs,
+                            );
                         } else {
-                            "No matching items".to_string()
-                        };
-                        let empty_color = if st.allow_custom && !st.field.value.trim().is_empty() {
-                            colors.leader_bg
-                        } else {
-                            colors.overlay_muted_fg
-                        };
-                        text.shape_label(
-                            &Self::truncate_chars(&empty_msg, max_cols),
-                            (card_x + 18.0, y + 2.0),
-                            false,
-                            empty_color,
-                            &mut modal_glyphs,
-                        );
-                    } else {
-                        let start_idx = if st.selected_pos >= visible_count {
-                            st.selected_pos + 1 - visible_count
-                        } else {
-                            0
-                        };
-                        for (filtered_pos, &(opt_idx, _)) in st
-                            .filtered
-                            .iter()
-                            .enumerate()
-                            .skip(start_idx)
-                            .take(visible_count)
-                        {
-                            if y + row_h > list_bottom {
-                                break;
-                            }
-                            let selected = filtered_pos == st.selected_pos;
-                            let row_x = card_x + 12.0;
-                            let row_w = (card_w - 24.0).max(0.0);
-                            hitboxes.modal_rows.push(ModalHitbox {
-                                filtered_pos,
-                                x0: row_x,
-                                x1: row_x + row_w,
-                                y0: y,
-                                y1: y + row_h,
-                            });
-                            if selected {
-                                self.instances.push(Instance::solid(
-                                    row_x,
-                                    y,
-                                    row_w,
-                                    row_h,
-                                    colors.sidebar_item_selected_bg,
-                                ));
-                                self.instances.push(Instance::solid(
-                                    row_x,
-                                    y + 2.0,
-                                    2.5,
-                                    (row_h - 4.0).max(2.0),
-                                    colors.active_border,
-                                ));
-                            }
+                            let start_idx = if st.selected_pos >= visible_count {
+                                st.selected_pos + 1 - visible_count
+                            } else {
+                                0
+                            };
+                            for (filtered_pos, &(opt_idx, _)) in st
+                                .filtered
+                                .iter()
+                                .enumerate()
+                                .skip(start_idx)
+                                .take(visible_count)
+                            {
+                                if y + row_h > list_bottom {
+                                    break;
+                                }
+                                let selected = filtered_pos == st.selected_pos;
+                                let row_x = card_x + 12.0;
+                                let row_w = (card_w - 24.0).max(0.0);
+                                hitboxes.modal_rows.push(ModalHitbox {
+                                    filtered_pos,
+                                    x0: row_x,
+                                    x1: row_x + row_w,
+                                    y0: y,
+                                    y1: y + row_h,
+                                });
+                                if selected {
+                                    self.instances.push(Instance::solid(
+                                        row_x,
+                                        y,
+                                        row_w,
+                                        row_h,
+                                        colors.sidebar_item_selected_bg,
+                                    ));
+                                    self.instances.push(Instance::solid(
+                                        row_x,
+                                        y + 2.0,
+                                        2.5,
+                                        (row_h - 4.0).max(2.0),
+                                        colors.active_border,
+                                    ));
+                                }
 
-                            let opt = &st.options[opt_idx];
-                            let mut label_x = row_x + 8.0;
-                            if st.multi {
-                                let is_checked = st.checked.contains(&opt_idx);
-                                let mark = if is_checked { "[✓] " } else { "[ ] " };
+                                let opt = &st.options[opt_idx];
+                                let mut label_x = row_x + 8.0;
+                                if st.multi {
+                                    let is_checked = st.checked.contains(&opt_idx);
+                                    let mark = if is_checked { "[✓] " } else { "[ ] " };
+                                    text.shape_label(
+                                        mark,
+                                        (label_x, y + 3.0),
+                                        is_checked,
+                                        if is_checked {
+                                            colors.leader_bg
+                                        } else {
+                                            colors.overlay_muted_fg
+                                        },
+                                        &mut modal_glyphs,
+                                    );
+                                    label_x += text.measure_label(mark, is_checked);
+                                }
+
+                                let mut detail_reserve = 8.0f32;
+                                if let Some(ref detail) = opt.detail
+                                    && !detail.is_empty()
+                                {
+                                    let max_detail_cols = (max_cols / 3).max(8);
+                                    let detail_trunc =
+                                        Self::truncate_chars(detail, max_detail_cols);
+                                    let detail_w = text.measure_label(&detail_trunc, false);
+                                    if detail_w + m.width * 10.0 < (row_x + row_w - label_x) {
+                                        let dx = row_x + row_w - 8.0 - detail_w;
+                                        text.shape_label(
+                                            &detail_trunc,
+                                            (dx, y + 3.0),
+                                            false,
+                                            colors.overlay_muted_fg,
+                                            &mut modal_glyphs,
+                                        );
+                                        detail_reserve = detail_w + 20.0;
+                                    }
+                                }
+
+                                let avail_label_w =
+                                    (row_x + row_w - label_x - detail_reserve).max(m.width * 4.0);
+                                let label_cols =
+                                    (avail_label_w / m.width).floor().max(4.0) as usize;
                                 text.shape_label(
-                                    mark,
+                                    &Self::truncate_chars(&opt.label, label_cols),
                                     (label_x, y + 3.0),
-                                    is_checked,
-                                    if is_checked {
-                                        colors.leader_bg
+                                    selected,
+                                    if selected {
+                                        colors.overlay_body_fg
                                     } else {
                                         colors.overlay_muted_fg
                                     },
                                     &mut modal_glyphs,
                                 );
-                                label_x += text.measure_label(mark, is_checked);
+                                y += row_h + 2.0;
                             }
+                        }
 
-                            let mut detail_reserve = 8.0f32;
-                            if let Some(ref detail) = opt.detail
-                                && !detail.is_empty()
-                            {
-                                let max_detail_cols = (max_cols / 3).max(8);
-                                let detail_trunc = Self::truncate_chars(detail, max_detail_cols);
-                                let detail_w = text.measure_label(&detail_trunc, false);
-                                if detail_w + m.width * 10.0 < (row_x + row_w - label_x) {
-                                    let dx = row_x + row_w - 8.0 - detail_w;
-                                    text.shape_label(
-                                        &detail_trunc,
-                                        (dx, y + 3.0),
-                                        false,
-                                        colors.overlay_muted_fg,
-                                        &mut modal_glyphs,
-                                    );
-                                    detail_reserve = detail_w + 20.0;
-                                }
-                            }
+                        let footer = if st.multi {
+                            "Type to filter · ↑/↓ move · Tab toggle · Enter confirm · Esc cancel"
+                        } else {
+                            "Type to filter · ↑/↓ select · Enter confirm · Esc cancel"
+                        };
+                        text.shape_label(
+                            &Self::truncate_chars(footer, max_cols),
+                            (card_x + 16.0, card_y + card_h - m.height - 8.0),
+                            false,
+                            colors.overlay_muted_fg,
+                            &mut modal_glyphs,
+                        );
+                    }
+                }
 
-                            let avail_label_w =
-                                (row_x + row_w - label_x - detail_reserve).max(m.width * 4.0);
-                            let label_cols = (avail_label_w / m.width).floor().max(4.0) as usize;
-                            text.shape_label(
-                                &Self::truncate_chars(&opt.label, label_cols),
-                                (label_x, y + 3.0),
-                                selected,
-                                if selected {
-                                    colors.overlay_body_fg
-                                } else {
-                                    colors.overlay_muted_fg
-                                },
-                                &mut modal_glyphs,
-                            );
-                            y += row_h + 2.0;
+                let clip_x0 = hitboxes.modal_bounds.card_x0 + 4.0;
+                let clip_x1 = hitboxes.modal_bounds.card_x1 - 4.0;
+                let clip_y0 = hitboxes.modal_bounds.card_y0 + 4.0;
+                let clip_y1 = hitboxes.modal_bounds.card_y1 - 4.0;
+                for g in &modal_glyphs {
+                    if g.x >= clip_x0
+                        && g.x + g.entry.width as f32 <= clip_x1
+                        && g.y >= clip_y0
+                        && g.y + g.entry.height as f32 <= clip_y1
+                    {
+                        self.instances.push(Instance::glyph(g));
+                    }
+                }
+            }
+
+            // 5. Optional help & diagnostic overlay card (`Ctrl+b ?` / `Ctrl+b o` / `Ctrl+Shift+O`).
+            if show_overlay {
+                self.instances
+                    .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
+
+                let (cols, rows, tab_n, pane_n) = match layout {
+                    Some(l) => {
+                        let (cols, rows) = l.viewport.grid(l.viewport.bounds());
+                        (cols, rows, l.tabs.len(), l.panes.len())
+                    }
+                    None => (fallback_frame.cols, fallback_frame.rows, 1, 1),
+                };
+                let content = HelpOverlayContent::build(
+                    session_name,
+                    (cols, rows, tab_n, pane_n),
+                    kitty_flags,
+                    chrome.theme_name,
+                    chrome.font_info,
+                    chrome.leader_label,
+                );
+
+                // Measure actual shaped widths (falling back to cell estimates via `.max`) so
+                // wide/fallback glyphs or bold text never overflow the card horizontally.
+                let title_w = text.measure_label(&content.title, true);
+                let info1_w = text.measure_label(&content.info_line, false);
+                let info2_w = text.measure_label(&content.config_line, false);
+                let footer_w = text.measure_label(content.footer, false);
+                let mut max_key_w = 0.0f32;
+                let mut max_desc_w = 0.0f32;
+                for (k, d) in &content.shortcuts {
+                    max_key_w = max_key_w.max(text.measure_label(k, true));
+                    max_desc_w = max_desc_w.max(text.measure_label(d, false));
+                }
+
+                let ov = compute_help_overlay_layout(
+                    &content,
+                    vw,
+                    vh,
+                    m.width,
+                    m.height,
+                    HelpMeasuredWidths {
+                        header_max_w: title_w.max(info1_w).max(info2_w).max(footer_w),
+                        key_col_w: max_key_w,
+                        desc_col_w: max_desc_w,
+                    },
+                );
+
+                self.instances.push(Instance::rounded(
+                    ov.card_x,
+                    ov.card_y,
+                    ov.card_w,
+                    ov.card_h,
+                    colors.overlay_bg,
+                ));
+
+                let mut overlay_glyphs = Vec::new();
+                let title_fg = colors.overlay_title_fg;
+                let body_fg = colors.overlay_body_fg;
+                let muted_fg = colors.overlay_muted_fg;
+
+                for item in &ov.items {
+                    match item {
+                        HelpOverlayItem::Divider { x, y, w } => {
+                            self.instances.push(Instance::solid(
+                                *x,
+                                *y,
+                                *w,
+                                1.0,
+                                colors.tab_bar_border,
+                            ));
+                        }
+                        HelpOverlayItem::Text {
+                            x,
+                            y,
+                            text: label,
+                            bold,
+                            tone,
+                        } => {
+                            let fg = match tone {
+                                HelpTextTone::Title => title_fg,
+                                HelpTextTone::Body => body_fg,
+                                HelpTextTone::Muted => muted_fg,
+                            };
+                            text.shape_label(label, (*x, *y), *bold, fg, &mut overlay_glyphs);
                         }
                     }
-
-                    let footer = if st.multi {
-                        "Type to filter · ↑/↓ move · Tab toggle · Enter confirm · Esc cancel"
-                    } else {
-                        "Type to filter · ↑/↓ select · Enter confirm · Esc cancel"
-                    };
-                    text.shape_label(
-                        &Self::truncate_chars(footer, max_cols),
-                        (card_x + 16.0, card_y + card_h - m.height - 8.0),
-                        false,
-                        colors.overlay_muted_fg,
-                        &mut modal_glyphs,
-                    );
                 }
-            }
 
-            let clip_x0 = hitboxes.modal_bounds.card_x0 + 4.0;
-            let clip_x1 = hitboxes.modal_bounds.card_x1 - 4.0;
-            let clip_y0 = hitboxes.modal_bounds.card_y0 + 4.0;
-            let clip_y1 = hitboxes.modal_bounds.card_y1 - 4.0;
-            for g in &modal_glyphs {
-                if g.x >= clip_x0
-                    && g.x + g.entry.width as f32 <= clip_x1
-                    && g.y >= clip_y0
-                    && g.y + g.entry.height as f32 <= clip_y1
-                {
-                    self.instances.push(Instance::glyph(g));
-                }
-            }
-        }
-
-        // 5. Optional help & diagnostic overlay card (`Ctrl+b ?` / `Ctrl+b o` / `Ctrl+Shift+O`).
-        if show_overlay {
-            self.instances
-                .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
-
-            let (cols, rows, tab_n, pane_n) = match layout {
-                Some(l) => {
-                    let (cols, rows) = l.viewport.grid(l.viewport.bounds());
-                    (cols, rows, l.tabs.len(), l.panes.len())
-                }
-                None => (fallback_frame.cols, fallback_frame.rows, 1, 1),
-            };
-            let content = HelpOverlayContent::build(
-                session_name,
-                (cols, rows, tab_n, pane_n),
-                kitty_flags,
-                chrome.theme_name,
-                chrome.font_info,
-                chrome.leader_label,
-            );
-
-            // Measure actual shaped widths (falling back to cell estimates via `.max`) so
-            // wide/fallback glyphs or bold text never overflow the card horizontally.
-            let title_w = text.measure_label(&content.title, true);
-            let info1_w = text.measure_label(&content.info_line, false);
-            let info2_w = text.measure_label(&content.config_line, false);
-            let footer_w = text.measure_label(content.footer, false);
-            let mut max_key_w = 0.0f32;
-            let mut max_desc_w = 0.0f32;
-            for (k, d) in &content.shortcuts {
-                max_key_w = max_key_w.max(text.measure_label(k, true));
-                max_desc_w = max_desc_w.max(text.measure_label(d, false));
-            }
-
-            let ov = compute_help_overlay_layout(
-                &content,
-                vw,
-                vh,
-                m.width,
-                m.height,
-                HelpMeasuredWidths {
-                    header_max_w: title_w.max(info1_w).max(info2_w).max(footer_w),
-                    key_col_w: max_key_w,
-                    desc_col_w: max_desc_w,
-                },
-            );
-
-            self.instances.push(Instance::rounded(
-                ov.card_x,
-                ov.card_y,
-                ov.card_w,
-                ov.card_h,
-                colors.overlay_bg,
-            ));
-
-            let mut overlay_glyphs = Vec::new();
-            let title_fg = colors.overlay_title_fg;
-            let body_fg = colors.overlay_body_fg;
-            let muted_fg = colors.overlay_muted_fg;
-
-            for item in &ov.items {
-                match item {
-                    HelpOverlayItem::Divider { x, y, w } => {
-                        self.instances.push(Instance::solid(
-                            *x,
-                            *y,
-                            *w,
-                            1.0,
-                            colors.tab_bar_border,
-                        ));
-                    }
-                    HelpOverlayItem::Text {
-                        x,
-                        y,
-                        text: label,
-                        bold,
-                        tone,
-                    } => {
-                        let fg = match tone {
-                            HelpTextTone::Title => title_fg,
-                            HelpTextTone::Body => body_fg,
-                            HelpTextTone::Muted => muted_fg,
-                        };
-                        text.shape_label(label, (*x, *y), *bold, fg, &mut overlay_glyphs);
+                let clip_x0 = ov.card_x + 4.0;
+                let clip_x1 = ov.card_x + ov.card_w - 4.0;
+                let clip_y0 = ov.card_y + 4.0;
+                let clip_y1 = ov.card_y + ov.card_h - 4.0;
+                for g in &overlay_glyphs {
+                    if g.x >= clip_x0
+                        && g.x + g.entry.width as f32 <= clip_x1
+                        && g.y >= clip_y0
+                        && g.y + g.entry.height as f32 <= clip_y1
+                    {
+                        self.instances.push(Instance::glyph(g));
                     }
                 }
             }
 
-            let clip_x0 = ov.card_x + 4.0;
-            let clip_x1 = ov.card_x + ov.card_w - 4.0;
-            let clip_y0 = ov.card_y + 4.0;
-            let clip_y1 = ov.card_y + ov.card_h - 4.0;
-            for g in &overlay_glyphs {
-                if g.x >= clip_x0
-                    && g.x + g.entry.width as f32 <= clip_x1
-                    && g.y >= clip_y0
-                    && g.y + g.entry.height as f32 <= clip_y1
-                {
-                    self.instances.push(Instance::glyph(g));
-                }
+            if let Some(tb) = chrome
+                .titlebar
+                .as_ref()
+                .filter(|t| t.decorations.titlebar_h > 0.0)
+            {
+                self.emit_titlebar(tb, text, colors);
             }
-        }
 
-        if let Some(tb) = chrome
-            .titlebar
-            .as_ref()
-            .filter(|t| t.decorations.titlebar_h > 0.0)
-        {
-            self.emit_titlebar(tb, text, colors);
+            if text.atlas_generation() == atlas_gen_start || attempt == 1 {
+                break;
+            }
         }
 
         // Upload only the newly rasterized horizontal band of the glyph atlas.
@@ -3498,6 +3574,7 @@ impl GpuRenderer {
         let t_submitted = Instant::now();
         output.present();
         let t_presented = Instant::now();
+        hitboxes.presented = true;
         self.last_timings = RenderTimings {
             scene_ms: t_scene_done.duration_since(t_start).as_secs_f64() * 1000.0,
             acquire_ms: t_acquired.duration_since(t_scene_done).as_secs_f64() * 1000.0,

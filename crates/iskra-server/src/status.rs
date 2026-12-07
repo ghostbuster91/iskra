@@ -99,7 +99,11 @@ impl ProgramStatusStore {
         let state_since_ms = self
             .records
             .get(&key)
-            .filter(|prev| prev.state == state)
+            .filter(|prev| {
+                prev.state == state
+                    && (state != WireAgentState::Waiting
+                        || (prev.kind == kind && prev.message == message))
+            })
             .map_or(updated_at_ms, |prev| prev.state_since_ms);
         self.records.insert(
             key,

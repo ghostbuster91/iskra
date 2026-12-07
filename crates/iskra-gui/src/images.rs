@@ -58,8 +58,10 @@ impl ImageAssembler {
     pub fn push_chunk(&mut self, chunk: WireImageChunk) -> bool {
         let key = (chunk.pane, chunk.image_id);
         let total_len = chunk.total_len as usize;
-        let expected =
-            chunk.width as usize * chunk.height as usize * chunk.format.bytes_per_pixel();
+        let expected = (chunk.width as usize)
+            .checked_mul(chunk.height as usize)
+            .and_then(|px| px.checked_mul(chunk.format.bytes_per_pixel()))
+            .unwrap_or(0);
         if expected == 0 || total_len != expected {
             self.pending.remove(&key);
             return false;

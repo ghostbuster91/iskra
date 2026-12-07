@@ -263,6 +263,11 @@ fn an_agent_asking_for_permission_notifies_and_can_be_approved_from_the_notifica
     let mut h = Harness::start(
         "an_agent_asking_for_permission_notifies_and_can_be_approved_from_the_notification",
     );
+    // Pin the prompt so the test does not depend on the developer's ambient PS1.
+    h.type_text("PS1='ISKRA_P> '\n");
+    h.wait_screen("pinned shell prompt", |screen| {
+        screen.lines().any(|line| line.trim_end() == "ISKRA_P>")
+    });
     // Notifications are for when nobody is looking at the window.
     h.set_focus(false);
     h.type_text("printf '\\033]7501;state=blocked:kind=permission:app=claude-code\\033\\\\'\n");
@@ -283,7 +288,7 @@ fn an_agent_asking_for_permission_notifies_and_can_be_approved_from_the_notifica
     // agent's approve key ("1" for claude-code) to the pane, which here is still the shell.
     h.notification_action(1, "approve");
     h.wait_screen("the approve key typed into the pane", |screen| {
-        screen.lines().any(|line| line.ends_with("$ 1"))
+        screen.lines().any(|line| line.ends_with("ISKRA_P> 1"))
     });
     assert!(
         !h.effects()

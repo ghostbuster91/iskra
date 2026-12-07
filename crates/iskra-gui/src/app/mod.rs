@@ -328,8 +328,9 @@ pub struct AppCore {
     pub theme_cache: HashMap<String, ThemePalette>,
     /// Lowercase names of external themes currently being loaded off-thread.
     pub theme_loading: HashSet<String>,
-    /// Theme name committed by the user while its external file was still loading.
-    pub theme_commit_pending: Option<String>,
+    /// Theme name committed by the user while its external file was still loading, alongside
+    /// the original theme to roll back to if loading fails.
+    pub theme_commit_pending: Option<(String, ThemePalette)>,
     /// Avoids spamming `RequestResync` when multiple partial frames arrive for an absent pane.
     pub resync_requested: bool,
     /// Last effective `(state, state_since_ms)` per pane seen on the event stream.
@@ -344,6 +345,9 @@ pub struct AppCore {
     pub activation_tokens: HashMap<u32, String>,
     pub logical_width: u32,
     pub logical_height: u32,
+    /// Last non-maximized/non-fullscreen logical size, restored if the compositor configures
+    /// `(None, None)` when unmaximizing.
+    pub floating_size: Option<(u32, u32)>,
     pub scale_factor: i32,
     pub configured: bool,
     pub focused: bool,
@@ -548,6 +552,7 @@ impl AppCore {
             toast: initial_toast,
             logical_width: init_w,
             logical_height: init_h,
+            floating_size: Some((init_w, init_h)),
             scale_factor: 1,
             configured: false,
             focused: true,
@@ -579,6 +584,7 @@ impl AppCore {
         self.focused = focused;
         if !focused {
             self.keys.cancel_leader();
+            self.on_modifiers(InputMods::default());
         }
         let _ = self.client.send(&ClientMsg::WindowFocus { focused });
         self.request_redraw();
@@ -596,8 +602,22 @@ impl AppCore {
     /// renderer if there is one; follow with [`Self::after_configure`] once any renderer the
     /// host creates on first configure is in place.
     pub fn on_configure(&mut self, width: Option<u32>, height: Option<u32>, info: WindowInfo) {
-        self.logical_width = width.unwrap_or(self.logical_width).max(64);
-        self.logical_height = height.unwrap_or(self.logical_height).max(64);
+        let was_floating = !self.window_info.maximized && !self.window_info.fullscreen;
+        let is_floating = !info.maximized && !info.fullscreen;
+        if was_floating && !is_floating {
+            self.floating_size = Some((self.logical_width, self.logical_height));
+        }
+        let fallback = if !was_floating && is_floating {
+            self.floating_size
+                .unwrap_or((self.logical_width, self.logical_height))
+        } else {
+            (self.logical_width, self.logical_height)
+        };
+        self.logical_width = width.unwrap_or(fallback.0).max(64);
+        self.logical_height = height.unwrap_or(fallback.1).max(64);
+        if is_floating {
+            self.floating_size = Some((self.logical_width, self.logical_height));
+        }
         self.configured = true;
         self.window_info = info;
         let (pw, ph) = self.physical_size();
@@ -738,7 +758,11 @@ impl AppCore {
                     (new_cfg.window.padding - self.config.window.padding).abs() >= 0.01;
                 let sidebar_width_changed =
                     new_cfg.sidebar.width_cols != self.config.sidebar.width_cols;
-                let theme_changed = new_cfg.theme != self.config.theme;
+                let base_theme = self
+                    .theme_preview
+                    .as_ref()
+                    .map_or(&self.config.theme, |p| &p.original);
+                let theme_changed = new_cfg.theme != *base_theme;
                 let titlebar_changed = new_cfg.window.titlebar != self.config.window.titlebar;
                 if titlebar_changed {
                     self.effects
@@ -754,8 +778,11 @@ impl AppCore {
                 self.config = new_cfg;
                 self.theme_cache.clear();
                 self.theme_loading.clear();
-                self.theme_preview = None;
                 self.theme_commit_pending = None;
+                if let Some(preview) = self.theme_preview.as_mut() {
+                    preview.original = self.config.theme.clone();
+                    preview.shown = self.config.theme.name.clone();
+                }
                 self.spawn_theme_catalog_refresh();
                 self.sidebar.width_cols = self.config.sidebar.width_cols;
                 self.chrome_colors = self.config.chrome_colors();
@@ -1038,6 +1065,7 @@ impl AppCore {
                 if self.modal.is_none()
                     && !self.show_overlay
                     && self.pane_pick.is_none()
+                    && !self.sidebar.switcher_open
                     && self.pane_hit_at_physical(x, scene_y).is_some()
                 {
                     if self.hovered_link.is_some() {
@@ -1074,6 +1102,7 @@ impl AppCore {
             || self.show_overlay
             || self.modal.is_some()
             || self.pane_pick.is_some()
+            || self.sidebar.switcher_open
             || self.mouse_drag.is_some()
             || self.mouse_captured_pane.is_some()
         {
@@ -1155,9 +1184,7 @@ impl AppCore {
     pub fn toggle_sidebar(&mut self) {
         self.sidebar.open = !self.sidebar.open;
         if !self.sidebar.open {
-            self.sidebar.focused = false;
-            self.sidebar.filtering = false;
-            self.sidebar.filter.clear();
+            self.sidebar.unfocus_dock();
         }
         self.sync_overview_subscription();
         self.mouse_drag = None;
@@ -1193,12 +1220,19 @@ impl AppCore {
         self.focus_agent_pane(&session, pane);
     }
 
+    /// Send `ClientMsg::FocusPane` while keeping `pending_focus_moves` aligned with the server's
+    /// `ServerMsg::FocusMoved` reply.
+    fn send_focus_pane(&mut self, pane: PaneId) {
+        self.pending_focus_moves.push_back(false);
+        let _ = self.client.send(&ClientMsg::FocusPane { pane });
+    }
+
     /// Show `pane` (in `session`) in this window, switching session when needed.
     pub fn focus_agent_pane(&mut self, session: &str, pane: PaneId) {
         self.mouse_drag = None;
         self.copy_mode = None;
         // Focus first so the session arrives already showing the target pane.
-        let _ = self.client.send(&ClientMsg::FocusPane { pane });
+        self.send_focus_pane(pane);
         if session != self.session_name {
             let viewport = self.viewport();
             let _ = self.client.send(&ClientMsg::SwitchSession {
@@ -1234,6 +1268,7 @@ impl AppCore {
                 }
                 self.agent_seen.remove(&pane);
                 self.focus_recency.remove(&pane);
+                self.pane_progress.remove(&pane);
                 self.close_agent_notice(pane);
             }
             _ => {}
@@ -1706,6 +1741,7 @@ impl AppCore {
                     .filter(|p| self.titlebar_hover == Some(*p)),
             }),
         };
+        let mut presented = true;
         if let Some(renderer) = self.renderer.as_mut() {
             if self.images.has_ops() {
                 renderer.apply_image_ops(self.images.take_ops(), self.debug_render);
@@ -1715,6 +1751,7 @@ impl AppCore {
                 sidebar,
                 modal_rows,
                 modal_bounds,
+                presented: did_present,
             } = renderer.render_scene(
                 self.layout.as_ref(),
                 &self.frames,
@@ -1726,6 +1763,12 @@ impl AppCore {
             self.sidebar_hitboxes = sidebar;
             self.modal_rows = modal_rows;
             self.modal_bounds = modal_bounds;
+            presented = did_present;
+        }
+
+        if !presented {
+            self.needs_redraw = true;
+            return;
         }
 
         if let Some(seq) = self.pending_frame_ack.take() {
@@ -1778,23 +1821,50 @@ impl AppCore {
     }
 
     /// The pane under `(px, py)` and the grid cell nearest to it: a point in the pane's padding
-    /// counts as the closest edge cell.
+    /// counts as the closest edge cell. When a floating popup is open, clicks outside the popup do
+    /// not fall through to dimmed tiled panes underneath.
     pub fn pane_hit_at_physical(&self, px: f32, py: f32) -> Option<(PaneId, f32, f32, u16, u16)> {
         let geom = self.pane_geom()?;
         let layout = self.layout.as_ref()?;
         let m = self.text.metrics();
-        // Check floating popup first, then tiled panes.
-        let p = layout
-            .panes
-            .iter()
-            .rev()
-            .find(|p| geom.area(p).contains(px, py))?;
+        let p = if let Some(pop) = layout.panes.iter().find(|p| p.floating) {
+            if geom.area(pop).contains(px, py) {
+                pop
+            } else {
+                return None;
+            }
+        } else {
+            layout
+                .panes
+                .iter()
+                .rev()
+                .find(|p| geom.area(p).contains(px, py))?
+        };
         let (x0, y0) = geom.grid_origin(p);
         let lx = (px - x0).clamp(0.0, (p.cols as f32 * m.width - 1.0).max(0.0));
         let ly = (py - y0).clamp(0.0, (p.rows as f32 * m.height - 1.0).max(0.0));
         let col = ((lx / m.width).floor() as u16).min(p.cols.saturating_sub(1));
         let row = ((ly / m.height).floor() as u16).min(p.rows.saturating_sub(1));
         Some((p.pane, lx, ly, row, col))
+    }
+
+    /// Map pane-local physical pixels `(lx, ly)` (in this window's cell metrics) into the server's
+    /// `layout.viewport.cell_px()` space so fractional advances and secondary-window scaling
+    /// (ADR-0013) never drift mouse cell coordinates in `libghostty-vt`'s mouse encoder.
+    fn mouse_px_in_layout_space(&self, pane: PaneId, lx: f32, ly: f32) -> (f32, f32) {
+        let Some(layout) = self.layout.as_ref() else {
+            return (lx, ly);
+        };
+        let Some(p) = layout.panes.iter().find(|p| p.pane == pane) else {
+            return (lx, ly);
+        };
+        let m = self.text.metrics();
+        let (scw, sch) = layout.viewport.cell_px();
+        let sx = ((lx / m.width.max(1.0)) * scw as f32)
+            .clamp(0.0, (p.cols as f32 * scw as f32 - 1.0).max(0.0));
+        let sy = ((ly / m.height.max(1.0)) * sch as f32)
+            .clamp(0.0, (p.rows as f32 * sch as f32 - 1.0).max(0.0));
+        (sx, sy)
     }
 
     pub fn cell_in_pane_clamped(
@@ -1924,6 +1994,8 @@ impl AppCore {
                     self.sync_overview_subscription();
                 }
                 self.mouse_drag = None;
+                self.mouse_captured_pane = None;
+                self.pointer_buttons_down = 0;
                 self.modal = Some(UiModal::from_wire(id, prompt));
                 self.request_redraw();
             }
@@ -1960,7 +2032,7 @@ impl AppCore {
                 let preview: String = location.chars().take(48).collect();
                 match editor_pane {
                     Some(editor) => {
-                        let _ = self.client.send(&ClientMsg::FocusPane { pane: editor });
+                        self.send_focus_pane(editor);
                         self.show_toast("Opened in Neovim", preview, Duration::from_millis(1400));
                     }
                     None => {
@@ -2023,7 +2095,18 @@ impl AppCore {
                 self.pending_extract.clear();
                 self.pending_hyperlink_hint = None;
                 self.mouse_drag = None;
+                self.mouse_captured_pane = None;
+                self.pointer_buttons_down = 0;
+                self.rename_tab = None;
+                if matches!(
+                    self.modal.as_ref().map(|m| &m.origin),
+                    Some(ModalOrigin::RenameTab(_))
+                ) {
+                    self.modal = None;
+                }
                 self.yank_highlight = None;
+                self.pane_progress.clear();
+                self.last_title.clear();
                 self.images.clear();
                 self.pane_placements.clear();
                 self.set_window_title(initial_window_title(
@@ -2046,6 +2129,16 @@ impl AppCore {
                 self.attention_tabs.remove(&layout.active_tab);
                 let live_tabs: HashSet<TabId> = layout.tabs.iter().map(|t| t.id).collect();
                 self.attention_tabs.retain(|tid| live_tabs.contains(tid));
+                if let Some((tab, _)) = self.rename_tab.as_ref()
+                    && (*tab != layout.active_tab || !live_tabs.contains(tab))
+                {
+                    self.rename_tab = None;
+                }
+                if let Some(ModalOrigin::RenameTab(tab)) = self.modal.as_ref().map(|m| &m.origin)
+                    && !live_tabs.contains(tab)
+                {
+                    self.modal = None;
+                }
                 let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
                 self.frames.retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_scrollbars
@@ -2054,10 +2147,18 @@ impl AppCore {
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_placements
                     .retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_progress
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
                 if let Some(drag) = self.mouse_drag
                     && !visible_ids.contains(&drag.pane.0)
                 {
                     self.mouse_drag = None;
+                }
+                if let Some(captured) = self.mouse_captured_pane
+                    && !visible_ids.contains(&captured.0)
+                {
+                    self.mouse_captured_pane = None;
+                    self.pointer_buttons_down = 0;
                 }
                 if let Some((yh, _)) = self.yank_highlight
                     && !visible_ids.contains(&yh.pane.0)
@@ -2237,6 +2338,16 @@ impl AppCore {
                                 });
                         let need_new = self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane);
                         if need_new {
+                            self.show_overlay = false;
+                            self.rename_tab = None;
+                            self.pane_pick = None;
+                            if self.sidebar.focused {
+                                self.sidebar.unfocus_dock();
+                            }
+                            if self.sidebar.switcher_open {
+                                self.sidebar.close_switcher();
+                                self.sync_overview_subscription();
+                            }
                             self.mouse_drag = None;
                             self.copy_mode = Some(CopyMode::enter(pane, &frame, sb));
                         }
@@ -2341,6 +2452,7 @@ impl AppCore {
             }
             ServerMsg::Error { message } => {
                 self.pending_focus_moves.clear();
+                self.pending_extract.clear();
                 self.agent_send = None;
                 self.attention_jump_pending = false;
                 self.pending_hyperlink_hint = None;
@@ -2369,12 +2481,14 @@ impl AppCore {
 
     pub fn handle_rename_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
+            self.keys.clear_swallowed_release(event.key);
             return;
         }
         let key = event.key;
         match key {
             Key::Escape => {
                 self.rename_tab = None;
+                self.keys.swallow_release(event.key);
                 self.request_redraw();
             }
             Key::Enter | Key::NumpadEnter => {
@@ -2386,6 +2500,7 @@ impl AppCore {
                             .send(&ClientMsg::RenameTab { tab, name: trimmed });
                     }
                 }
+                self.keys.swallow_release(event.key);
                 self.request_redraw();
             }
             Key::Backspace => {
@@ -2503,8 +2618,28 @@ impl AppCore {
         match choice {
             agent_send::TargetChoice::One(target) => self.deliver_agent_send(target),
             agent_send::TargetChoice::Pick(candidates) => {
+                p.candidates = candidates.clone();
+                if let Some(prev) = self.modal.take()
+                    && let Some(prev_id) = prev.remote_id()
+                {
+                    let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                        id: prev_id,
+                        result: WireUiPromptResult::Cancelled {
+                            reason: "replaced".to_string(),
+                        },
+                    });
+                }
+                self.show_overlay = false;
+                self.rename_tab = None;
+                self.pane_pick = None;
+                if self.sidebar.focused {
+                    self.sidebar.unfocus_dock();
+                }
+                if self.sidebar.switcher_open {
+                    self.sidebar.close_switcher();
+                    self.sync_overview_subscription();
+                }
                 self.modal = Some(UiModal::agent_target_picker(&candidates));
-                p.candidates = candidates;
                 self.request_redraw();
             }
             agent_send::TargetChoice::None => {
@@ -3000,6 +3135,7 @@ impl AppCore {
 
     pub fn handle_copy_mode_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
+            self.keys.clear_swallowed_release(event.key);
             return;
         }
         let key = event.key;
@@ -3057,6 +3193,7 @@ impl AppCore {
 
     pub fn handle_sidebar_key(&mut self, event: &KeyInput, action: WireKeyAction) {
         if action == WireKeyAction::Release {
+            self.keys.clear_swallowed_release(event.key);
             return;
         }
         let key = event.key;
@@ -3179,11 +3316,25 @@ impl AppCore {
                         self.theme_cache.insert(key, palette.clone());
                         if self
                             .theme_commit_pending
-                            .as_deref()
-                            .is_some_and(|pending| pending.eq_ignore_ascii_case(&name))
+                            .as_ref()
+                            .is_some_and(|(pending, _)| pending.eq_ignore_ascii_case(&name))
                         {
                             self.theme_commit_pending = None;
-                            self.commit_theme(palette);
+                            if let Some(preview) = self.theme_preview.as_mut() {
+                                // A new picker opened while the commit was loading: update its
+                                // rollback base so cancelling returns to the committed theme.
+                                preview.original = palette.clone();
+                                let _ = self.client.send(&ClientMsg::SetTheme {
+                                    theme: iskra_proto::WireTheme {
+                                        foreground: palette.foreground,
+                                        background: palette.background,
+                                        cursor: palette.cursor,
+                                        ansi_16: palette.ansi_16,
+                                    },
+                                });
+                            } else {
+                                self.commit_theme(palette);
+                            }
                         } else if self
                             .theme_preview
                             .as_ref()
@@ -3196,10 +3347,13 @@ impl AppCore {
                     Err(e) => {
                         if self
                             .theme_commit_pending
-                            .as_deref()
-                            .is_some_and(|pending| pending.eq_ignore_ascii_case(&name))
+                            .as_ref()
+                            .is_some_and(|(pending, _)| pending.eq_ignore_ascii_case(&name))
+                            && let Some((_, rollback)) = self.theme_commit_pending.take()
                         {
-                            self.theme_commit_pending = None;
+                            if self.theme_preview.is_none() {
+                                self.apply_local_theme(rollback);
+                            }
                             self.show_toast("Theme", e, Duration::from_millis(4000));
                         }
                     }
@@ -3209,11 +3363,15 @@ impl AppCore {
     }
 
     pub fn apply_live_theme(&mut self, name: &str) {
+        self.apply_live_theme_with_rollback(name, self.config.theme.clone());
+    }
+
+    fn apply_live_theme_with_rollback(&mut self, name: &str, rollback: ThemePalette) {
         if let Some(palette) = self.resolve_cached_theme(name) {
             self.theme_commit_pending = None;
             self.commit_theme(palette);
         } else {
-            self.theme_commit_pending = Some(name.to_string());
+            self.theme_commit_pending = Some((name.to_string(), rollback));
             self.request_theme_load(name);
         }
     }
@@ -3408,10 +3566,14 @@ impl AppCore {
                         }
                     }
                     ModalOrigin::SwitchTheme => {
-                        // Committed: the preview becomes the theme, nothing to restore.
-                        self.theme_preview = None;
+                        // Keep the original palette as rollback in case an uncached external theme
+                        // fails to load asynchronously.
+                        let rollback = self
+                            .theme_preview
+                            .take()
+                            .map_or_else(|| self.config.theme.clone(), |p| p.original);
                         if let Some(name) = values.first() {
-                            self.apply_live_theme(name);
+                            self.apply_live_theme_with_rollback(name, rollback);
                         }
                     }
                     ModalOrigin::NewSession => {
@@ -3590,6 +3752,10 @@ impl AppCore {
             self.handle_sidebar_key(&event, action);
             return;
         }
+        if self.sidebar.focused && (self.sidebar.replying.is_some() || self.sidebar.filtering) {
+            self.handle_sidebar_key(&event, action);
+            return;
+        }
         if self.copy_mode.is_some() {
             self.handle_copy_mode_key(&event, action);
             return;
@@ -3730,7 +3896,7 @@ impl AppCore {
             }
             LocalAction::NewTab if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 let _ = self.client.send(&ClientMsg::NewTab {
@@ -3743,14 +3909,14 @@ impl AppCore {
             }
             LocalAction::NextTab if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 self.select_relative_tab(1);
             }
             LocalAction::PrevTab if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 self.select_relative_tab(-1);
@@ -3760,7 +3926,7 @@ impl AppCore {
                 create_if_missing,
             } if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 let _ = self.client.send(&ClientMsg::SelectTab {
@@ -3771,7 +3937,7 @@ impl AppCore {
             }
             LocalAction::Split(axis) if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 let _ = self.client.send(&ClientMsg::SplitPane {
@@ -3796,14 +3962,14 @@ impl AppCore {
             }
             LocalAction::ToggleZoom if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
             }
             LocalAction::StartRenameTab if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                 }
                 if let Some(layout) = self.layout.as_ref() {
                     let cur_name = layout
@@ -3819,7 +3985,7 @@ impl AppCore {
             LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
                 if sidebar_focused {
                     if dir == Direction::Right {
-                        self.sidebar.focused = false;
+                        self.sidebar.unfocus_dock();
                         self.request_redraw();
                     }
                 } else {
@@ -3843,7 +4009,7 @@ impl AppCore {
             }
             LocalAction::TogglePopup if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 if self.has_floating_popup() {
@@ -3872,7 +4038,7 @@ impl AppCore {
             }
             LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                 }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
@@ -3885,7 +4051,7 @@ impl AppCore {
             }
             LocalAction::StartFlash if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                 }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
@@ -3898,7 +4064,7 @@ impl AppCore {
             }
             LocalAction::StartSearch if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                 }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
@@ -3911,7 +4077,7 @@ impl AppCore {
             }
             LocalAction::StartHints if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                 }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
@@ -3936,21 +4102,22 @@ impl AppCore {
             }
             LocalAction::NextAttention if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
-                    self.sidebar.sync_reply_target(&self.session_name);
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 self.attention_jump_pending = true;
                 let _ = self.client.send(&ClientMsg::QueryAttention);
             }
             LocalAction::FocusSidebar if action == WireKeyAction::Press => {
-                let was_open = self.sidebar.open;
-                self.sidebar.focus_dock(&self.session_name);
-                self.sync_overview_subscription();
-                if !was_open {
-                    self.send_resize();
+                if !self.has_floating_popup() {
+                    let was_open = self.sidebar.open;
+                    self.sidebar.focus_dock(&self.session_name);
+                    self.sync_overview_subscription();
+                    if !was_open {
+                        self.send_resize();
+                    }
+                    self.request_redraw();
                 }
-                self.request_redraw();
             }
             LocalAction::SessionSwitcher if action == WireKeyAction::Press => {
                 self.sidebar.open_switcher(&self.session_name);
@@ -3960,7 +4127,7 @@ impl AppCore {
             }
             LocalAction::CommandPalette if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                 }
                 self.mouse_drag = None;
                 let leader = self.keys.leader_label();
@@ -3969,7 +4136,7 @@ impl AppCore {
             }
             LocalAction::CloseTab if action == WireKeyAction::Press => {
                 if sidebar_focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
                 let _ = self.client.send(&ClientMsg::CloseTab {
@@ -4077,6 +4244,21 @@ impl AppCore {
                     }
                     return;
                 }
+                if self.sidebar.switcher_open {
+                    if matches!(
+                        button,
+                        PointerButton::Left | PointerButton::Right | PointerButton::Middle
+                    ) {
+                        self.sidebar.close_switcher();
+                        self.sync_overview_subscription();
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                if self.rename_tab.is_some() {
+                    self.rename_tab = None;
+                    self.request_redraw();
+                }
                 if let Some(pick) = self.pane_pick.as_ref() {
                     // Left click on a labelled pane picks it; any other click cancels.
                     let target = (button == PointerButton::Left)
@@ -4086,8 +4268,10 @@ impl AppCore {
                     self.finish_pane_pick(target);
                     return;
                 }
-                // Check bottom tab pills first on left click.
-                if button == PointerButton::Left
+                let popup_open = self.has_floating_popup();
+                // Check bottom tab pills first on left click (blocked while a floating popup is open).
+                if !popup_open
+                    && button == PointerButton::Left
                     && let Some(hit) = self
                         .tab_hitboxes
                         .iter()
@@ -4095,7 +4279,7 @@ impl AppCore {
                 {
                     self.mouse_drag = None;
                     self.copy_mode = None;
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     let _ = self.client.send(&ClientMsg::SelectTab {
                         session: None,
                         index: hit.index,
@@ -4104,20 +4288,21 @@ impl AppCore {
                     return;
                 }
 
-                // Check collapsible Agent Sidebar rows on left click.
-                if button == PointerButton::Left
+                // Check collapsible Agent Sidebar rows on left click (blocked while a floating popup is open).
+                if !popup_open
+                    && button == PointerButton::Left
                     && let Some(target) = self
                         .sidebar_hitboxes
                         .iter()
                         .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
                         .map(|h| h.target.clone())
                 {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.execute_sidebar_target(target);
                     return;
                 }
                 if self.sidebar.focused {
-                    self.sidebar.focused = false;
+                    self.sidebar.unfocus_dock();
                     self.request_redraw();
                 }
 
@@ -4131,8 +4316,7 @@ impl AppCore {
                     if self.copy_mode.take().is_some() {
                         self.request_redraw();
                     }
-                    self.pending_focus_moves.push_back(false);
-                    let _ = self.client.send(&ClientMsg::FocusPane { pane });
+                    self.send_focus_pane(pane);
                 }
 
                 // Ctrl+Left-Click opens an OSC 8 hyperlink or plain-text URL directly.
@@ -4182,14 +4366,15 @@ impl AppCore {
                         self.pointer_buttons_down |= bit;
                         self.mouse_captured_pane = Some(pane);
                         self.mouse_drag = None;
+                        let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                         let _ = self.client.send(&ClientMsg::MouseInput {
                             pane,
                             event: WireMouseEvent {
                                 action: WireMouseAction::Press,
                                 button: Some(wbtn),
                                 mods: mods_bits,
-                                x_px: lx,
-                                y_px: ly,
+                                x_px: mx,
+                                y_px: my,
                                 any_button_pressed: self.pointer_buttons_down != 0,
                             },
                         });
@@ -4257,20 +4442,21 @@ impl AppCore {
                 self.refresh_hovered_link();
             }
             PointerKind::Motion => {
-                if self.show_overlay || self.modal.is_some() {
+                if self.show_overlay || self.modal.is_some() || self.sidebar.switcher_open {
                     return;
                 }
                 self.refresh_hovered_link();
                 if let Some(pane) = self.mouse_captured_pane {
                     if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
+                        let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                         let _ = self.client.send(&ClientMsg::MouseInput {
                             pane,
                             event: WireMouseEvent {
                                 action: WireMouseAction::Motion,
                                 button: active_button_from_mask(self.pointer_buttons_down),
                                 mods: mods_bits,
-                                x_px: lx,
-                                y_px: ly,
+                                x_px: mx,
+                                y_px: my,
                                 any_button_pressed: self.pointer_buttons_down != 0,
                             },
                         });
@@ -4320,14 +4506,15 @@ impl AppCore {
                     && !self.modifiers.shift
                 {
                     // Forward hover motion when app requested any-event tracking (mode 1003).
+                    let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                     let _ = self.client.send(&ClientMsg::MouseInput {
                         pane,
                         event: WireMouseEvent {
                             action: WireMouseAction::Motion,
                             button: None,
                             mods: mods_bits,
-                            x_px: lx,
-                            y_px: ly,
+                            x_px: mx,
+                            y_px: my,
                             any_button_pressed: false,
                         },
                     });
@@ -4353,14 +4540,15 @@ impl AppCore {
                                 pane.0
                             );
                         }
+                        let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                         let _ = self.client.send(&ClientMsg::MouseInput {
                             pane,
                             event: WireMouseEvent {
                                 action: WireMouseAction::Release,
                                 button: Some(wbtn),
                                 mods: mods_bits,
-                                x_px: lx,
-                                y_px: ly,
+                                x_px: mx,
+                                y_px: my,
                                 any_button_pressed: self.pointer_buttons_down != 0,
                             },
                         });
@@ -4404,6 +4592,19 @@ impl AppCore {
                     }
                     return;
                 }
+                if self.sidebar.switcher_open {
+                    if v_steps != 0 {
+                        let len = self.sidebar.visible_rows(&self.session_name).len();
+                        if len > 0 {
+                            let next = (self.sidebar.selected_idx as isize + v_steps as isize)
+                                .rem_euclid(len as isize)
+                                as usize;
+                            self.sidebar.selected_idx = next;
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 let h_steps = if horizontal.discrete != 0 {
                     horizontal.discrete
                 } else if horizontal.absolute.abs() > 0.5 {
@@ -4421,6 +4622,7 @@ impl AppCore {
                             .unwrap_or(false)
                         && !self.modifiers.shift;
                     if app_wants_mouse {
+                        let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                         if v_steps != 0 {
                             let wbtn = if v_steps < 0 {
                                 WireMouseButton::WheelUp
@@ -4434,8 +4636,8 @@ impl AppCore {
                                         action: WireMouseAction::Press,
                                         button: Some(wbtn),
                                         mods: mods_bits,
-                                        x_px: lx,
-                                        y_px: ly,
+                                        x_px: mx,
+                                        y_px: my,
                                         any_button_pressed: self.pointer_buttons_down != 0,
                                     },
                                 });
@@ -4454,8 +4656,8 @@ impl AppCore {
                                         action: WireMouseAction::Press,
                                         button: Some(wbtn),
                                         mods: mods_bits,
-                                        x_px: lx,
-                                        y_px: ly,
+                                        x_px: mx,
+                                        y_px: my,
                                         any_button_pressed: self.pointer_buttons_down != 0,
                                     },
                                 });

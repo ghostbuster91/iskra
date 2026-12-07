@@ -107,7 +107,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> WireRgb {
 /// Parse a `#RRGGBB` or `RRGGBB` hex color string.
 pub fn parse_hex_rgb(s: &str) -> Result<WireRgb, String> {
     let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid hex color `{s}` (expected `#RRGGBB`)"));
     }
     let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("invalid hex color `{s}`"))?;

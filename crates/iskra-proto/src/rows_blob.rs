@@ -126,7 +126,7 @@ impl<'a> RowBlobWriter<'a> {
     #[inline]
     pub fn write_single_ascii(&mut self, byte: u8, fg: WireRgb, bg: Option<WireRgb>, flags: u16) {
         debug_assert!(byte < 0x80);
-        let flags = (flags & WIRE_FLAGS_MASK)
+        let flags = (flags & (WIRE_FLAGS_MASK & !WIRE_FLAG_HAS_EXPLICIT_BG))
             | if bg.is_some() {
                 WIRE_FLAG_HAS_EXPLICIT_BG
             } else {
@@ -173,18 +173,33 @@ impl<'a> RowBlobWriter<'a> {
         if text.is_empty() {
             return;
         }
-        let flags = (flags & WIRE_FLAGS_MASK)
+        let flags = (flags & (WIRE_FLAGS_MASK & !WIRE_FLAG_HAS_EXPLICIT_BG))
             | if bg.is_some() {
                 WIRE_FLAG_HAS_EXPLICIT_BG
             } else {
                 0
             };
         let style = StyleKey { fg, bg, flags };
-        let same_style = self.prev_style == Some(style);
         let has_attrs = (flags & !WIRE_FLAG_HAS_EXPLICIT_BG) != 0;
 
-        // Split spans > u16::MAX (impossible for normal terminals, guarded for completeness).
-        for chunk in text.chunks(u16::MAX as usize) {
+        // Split spans > u16::MAX on UTF-8 char boundaries (impossible for normal terminals,
+        // guarded so decoders never see truncated multi-byte sequences).
+        let mut rest = text;
+        while !rest.is_empty() {
+            let split = if rest.len() <= u16::MAX as usize {
+                rest.len()
+            } else if is_ascii {
+                u16::MAX as usize
+            } else {
+                let mut cut = u16::MAX as usize;
+                while cut > 0 && (rest[cut] & 0xC0) == 0x80 {
+                    cut -= 1;
+                }
+                if cut == 0 { u16::MAX as usize } else { cut }
+            };
+            let (chunk, next_rest) = rest.split_at(split);
+            rest = next_rest;
+            let same_style = self.prev_style == Some(style);
             let mut op = OP_SPAN_BASE;
             if is_ascii {
                 op |= OP_SPAN_ASCII;
@@ -230,7 +245,7 @@ impl<'a> RowBlobWriter<'a> {
         flags: u16,
         width: WireCellWidth,
     ) {
-        let flags = (flags & WIRE_FLAGS_MASK)
+        let flags = (flags & (WIRE_FLAGS_MASK & !WIRE_FLAG_HAS_EXPLICIT_BG))
             | if bg.is_some() {
                 WIRE_FLAG_HAS_EXPLICIT_BG
             } else {
@@ -249,7 +264,11 @@ impl<'a> RowBlobWriter<'a> {
             self.out.extend_from_slice(&[bg_rgb.r, bg_rgb.g, bg_rgb.b]);
         }
         let bytes = text.as_bytes();
-        let len = bytes.len().min(u16::MAX as usize);
+        let len = if bytes.len() <= u16::MAX as usize {
+            bytes.len()
+        } else {
+            text.floor_char_boundary(u16::MAX as usize)
+        };
         self.out.extend_from_slice(&(len as u16).to_le_bytes());
         self.out.extend_from_slice(&bytes[..len]);
     }
@@ -426,7 +445,7 @@ impl<'a> Iterator for RowRunsIter<'a> {
                         None
                     };
                     let mut flags = if (op & OP_SPAN_HAS_ATTRS) != 0 {
-                        self.take_u16()? & WIRE_FLAGS_MASK
+                        self.take_u16()? & (WIRE_FLAGS_MASK & !WIRE_FLAG_HAS_EXPLICIT_BG)
                     } else {
                         0
                     };
@@ -480,7 +499,7 @@ impl<'a> Iterator for RowRunsIter<'a> {
                     None
                 };
                 let mut flags = if (op & OP_ASCII1_HAS_ATTRS) != 0 {
-                    self.take_u16()? & WIRE_FLAGS_MASK
+                    self.take_u16()? & (WIRE_FLAGS_MASK & !WIRE_FLAG_HAS_EXPLICIT_BG)
                 } else {
                     0
                 };

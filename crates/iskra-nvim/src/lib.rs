@@ -145,7 +145,10 @@ end
 
 vim.api.nvim_win_call(target_win, function()
   if vim.api.nvim_win_get_buf(target_win) ~= bufnr then
-    if not pcall(vim.cmd, "silent! edit " .. vim.fn.fnameescape(abs)) then
+    if not pcall(vim.cmd, { cmd = "edit", args = { vim.fn.fnameescape(abs) }, mods = { silent = true } }) then
+      return
+    end
+    if norm(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(target_win))) ~= abs then
       return
     end
   end
@@ -203,12 +206,13 @@ pub struct CandidateSockets {
 /// Neovim server sockets owned by the process group leader `pgid` or its direct children.
 /// Rejects symlinks, non-sockets, non-numeric suffixes, and sockets not owned by the current UID.
 pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
-    let Ok(pgid_u32) = u32::try_from(pgid) else {
+    if pgid <= 0 {
         return CandidateSockets {
             sockets: Vec::new(),
             allowed_pids: Vec::new(),
         };
-    };
+    }
+    let pgid_u32 = pgid as u32;
     let euid = unsafe { libc::geteuid() };
     let Ok(dir_meta) = std::fs::symlink_metadata(runtime_dir) else {
         return CandidateSockets {
@@ -216,7 +220,7 @@ pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
             allowed_pids: Vec::new(),
         };
     };
-    if !dir_meta.is_dir() || dir_meta.uid() != euid {
+    if !dir_meta.is_dir() || dir_meta.uid() != euid || (dir_meta.mode() & 0o022) != 0 {
         return CandidateSockets {
             sockets: Vec::new(),
             allowed_pids: Vec::new(),
@@ -316,15 +320,22 @@ fn connect_nonblocking(socket: &Path) -> io::Result<UnixStream> {
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
         as libc::socklen_t;
-    let rc = unsafe {
-        libc::connect(
-            owned.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-            addr_len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
     Ok(UnixStream::from(owned))
 }
@@ -355,11 +366,28 @@ fn verify_peer_cred(stream: &UnixStream, allowed_pids: &[u32]) -> io::Result<()>
             "neovim socket peer uid mismatch",
         ));
     }
-    let peer_pid = u32::try_from(cred.pid).ok();
+    let peer_pid = if cred.pid > 0 {
+        Some(cred.pid as u32)
+    } else {
+        None
+    };
     if allowed_pids.is_empty() || !peer_pid.is_some_and(|p| allowed_pids.contains(&p)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "neovim socket peer pid mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_editor_path_arg(path: &str) -> io::Result<()> {
+    if path.is_empty()
+        || path.len() > MAX_LOCATION_BYTES
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid editor path",
         ));
     }
     Ok(())
@@ -376,7 +404,13 @@ pub fn exec_lua(
     let mut stream = connect_nonblocking(socket)?;
     verify_peer_cred(&stream, allowed_pids)?;
     let msg = exec_lua_notification(lua, args);
-    let written = stream.write(&msg)?;
+    let written = loop {
+        match stream.write(&msg) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
     if written != msg.len() {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -394,6 +428,7 @@ pub fn open_file(
     line: u32,
     col: u32,
 ) -> io::Result<()> {
+    validate_editor_path_arg(path)?;
     exec_lua(
         socket,
         allowed_pids,
@@ -417,6 +452,7 @@ pub fn reveal_file(
     flash: bool,
     force: bool,
 ) -> io::Result<()> {
+    validate_editor_path_arg(path)?;
     exec_lua(
         socket,
         allowed_pids,
@@ -524,7 +560,7 @@ pub fn resolve_source_cwd(
 ) -> Option<PathBuf> {
     if let Some(cwd) = osc7_cwd {
         let p = PathBuf::from(cwd);
-        if p.is_dir() {
+        if p.is_absolute() && p.is_dir() {
             return Some(p);
         }
     }
@@ -670,6 +706,7 @@ mod tests {
 
     #[test]
     fn finds_sockets_of_group_leader_and_rejects_regular_files_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!(
@@ -681,6 +718,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let me = std::process::id();
         let real_sock = dir.join(format!("nvim.{me}.0"));
         let _listener = UnixListener::bind(&real_sock).unwrap();

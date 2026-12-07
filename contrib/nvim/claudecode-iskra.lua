@@ -46,8 +46,9 @@ local function find_live_agent_pane()
   end
   for _, p in ipairs(layout.panes) do
     if p.id ~= my_pane then
-      local proc = (p.process or ""):lower()
-      if proc:find(M.agent:lower(), 1, true) or p.agent ~= vim.NIL then
+      local proc = (type(p.process) == "string" and p.process or ""):lower()
+      local has_agent = p.agent ~= nil and p.agent ~= vim.NIL
+      if proc:find(M.agent:lower(), 1, true) or has_agent then
         M.agent_pane = p.id
         return p.id
       end
@@ -97,8 +98,15 @@ function M.send_context(line1, line2)
   local rel = vim.fn.expand("%:.")
   local lines = vim.api.nvim_buf_get_lines(0, line1 - 1, line2, false)
   local snippet = table.concat(lines, "\n")
-  local payload = string.format("@%s:%d-%d\n```\n%s\n```\n", rel, line1, line2, snippet)
-  local ok, out = iskra_exec({ "send", tostring(pane), payload })
+  local max_ticks = 2
+  for run in snippet:gmatch("`+") do
+    if #run > max_ticks then
+      max_ticks = #run
+    end
+  end
+  local fence = string.rep("`", max_ticks + 1)
+  local payload = string.format("@%s:%d-%d\n%s\n%s\n%s\n", rel, line1, line2, fence, snippet, fence)
+  local ok, out = iskra_exec({ "send", "--bracketed", tostring(pane), "--", payload })
   if not ok then
     vim.notify("iskra send failed: " .. out, vim.log.levels.WARN)
   else

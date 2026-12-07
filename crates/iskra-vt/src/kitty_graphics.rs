@@ -199,9 +199,18 @@ pub(crate) fn decode_png_rgba(input: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let (info_w, info_h) = (reader.info().width as usize, reader.info().height as usize);
+    let rgba_cap = info_w.checked_mul(info_h)?.checked_mul(4)?;
+    if rgba_cap == 0 || rgba_cap > PNG_DECODE_LIMIT_BYTES {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
+    let rgba_len = w.checked_mul(h)?.checked_mul(4)?;
+    if rgba_len == 0 || rgba_len > PNG_DECODE_LIMIT_BYTES {
+        return None;
+    }
     let src = buf.get(..info.buffer_size())?;
     let channels = match info.color_type {
         png::ColorType::Grayscale => 1,
@@ -210,20 +219,20 @@ pub(crate) fn decode_png_rgba(input: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         png::ColorType::Rgba => 4,
         png::ColorType::Indexed => return None,
     };
-    if info.bit_depth != png::BitDepth::Eight || info.line_size < w * channels {
+    let row_bytes = w.checked_mul(channels)?;
+    if info.bit_depth != png::BitDepth::Eight || info.line_size < row_bytes {
         return None;
     }
-    if channels == 4 && info.line_size == w * 4 {
-        let len = w * h * 4;
-        if buf.len() >= len {
-            buf.truncate(len);
+    if channels == 4 && info.line_size == row_bytes {
+        if buf.len() >= rgba_len {
+            buf.truncate(rgba_len);
             return Some((info.width, info.height, buf));
         }
         return None;
     }
-    let mut rgba = Vec::with_capacity(w * h * 4);
+    let mut rgba = Vec::with_capacity(rgba_len);
     for row in src.chunks_exact(info.line_size).take(h) {
-        for px in row[..w * channels].chunks_exact(channels) {
+        for px in row[..row_bytes].chunks_exact(channels) {
             match *px {
                 [g] => rgba.extend_from_slice(&[g, g, g, 255]),
                 [g, a] => rgba.extend_from_slice(&[g, g, g, a]),
@@ -233,7 +242,7 @@ pub(crate) fn decode_png_rgba(input: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
     }
-    (rgba.len() == w * h * 4).then_some((info.width, info.height, rgba))
+    (rgba.len() == rgba_len).then_some((info.width, info.height, rgba))
 }
 
 impl Terminal {
@@ -468,7 +477,10 @@ impl Terminal {
             return None;
         }
         let format = KittyImageFormat::from_raw(format)?;
-        if len != width as usize * height as usize * format.bytes_per_pixel() {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(format.bytes_per_pixel())?;
+        if len != expected_len {
             return None;
         }
         let data = unsafe { std::slice::from_raw_parts(data_ptr, len) };

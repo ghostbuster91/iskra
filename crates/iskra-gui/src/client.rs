@@ -73,6 +73,10 @@ impl ServerClient {
         self.stream.as_fd()
     }
 
+    pub fn has_pending_writes(&self) -> bool {
+        !self.writer.is_empty()
+    }
+
     pub fn send(&mut self, msg: &ClientMsg) -> io::Result<()> {
         let len = self.writer.enqueue(msg)?;
         if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency()) {
@@ -199,6 +203,11 @@ fn wait_for_server(
             }
             Err(_) => {
                 if let Ok(Some(status)) = child.try_wait() {
+                    // Another concurrently launched GUI may have won the startup race and bound
+                    // `socket_path` just before our spawned daemon exited with `AddrInUse`.
+                    if let Ok(s) = UnixStream::connect(socket_path) {
+                        return Ok(s);
+                    }
                     return Err(io::Error::other(format!(
                         "iskra-server exited prematurely with {status} before binding {}",
                         socket_path.display()
@@ -512,8 +521,7 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
                             break;
                         }
                         let t = CellText::from_char(ch);
-                        if let CellText::Inline { buf, .. } = &t {
-                            let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                        if let Some((_, w)) = t.small_utf8_le() {
                             let word = fg_and_flags | (u64::from(w) << 32);
                             h = (h.rotate_left(5) ^ word).wrapping_mul(K);
                         }
@@ -547,22 +555,18 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
                         | (u64::from(cell.fg.b) << 16)
                         | (u64::from(cell.flags & HASH_STYLE_MASK) << 23)
                         | (u64::from(cell.flags & iskra_vt::CELL_FLAG_WIDTH_MASK) << 18);
-                    match &cell.text {
-                        CellText::Inline { len, buf } if *len <= 4 => {
-                            let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                            let word =
-                                fg_and_flags | (u64::from(*len != 0) << 30) | (u64::from(w) << 32);
-                            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                    if let Some((len, w)) = cell.text.small_utf8_le() {
+                        let word =
+                            fg_and_flags | (u64::from(len != 0) << 30) | (u64::from(w) << 32);
+                        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                    } else {
+                        let bytes = cell.text.as_bytes();
+                        let mut acc = (bytes.len() as u64).wrapping_mul(K);
+                        for &b in bytes {
+                            acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
                         }
-                        _ => {
-                            let bytes = cell.text.as_bytes();
-                            let mut acc = (bytes.len() as u64).wrapping_mul(K);
-                            for &b in bytes {
-                                acc = (acc.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-                            }
-                            h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
-                            h = (h.rotate_left(5) ^ acc).wrapping_mul(K);
-                        }
+                        h = (h.rotate_left(5) ^ fg_and_flags).wrapping_mul(K);
+                        h = (h.rotate_left(5) ^ acc).wrapping_mul(K);
                     }
                     row_slice[col] = cell;
                     col += 1;

@@ -241,9 +241,9 @@ fn build_telescope_ansi(step: usize) -> Vec<u8> {
         let file_idx = r + step;
         let selected = r == 10;
         if selected {
-            out.push_str("\x1b[48;2;45;79;103m\x1b[38;2;230;195;132m│ > ");
+            out.push_str("\x1b[48;2;45;79;103m\x1b[38;2;230;195;132m│ › ");
         } else {
-            out.push_str("\x1b[48;2;31;31;40m\x1b[38;2;220;215;186m│   ");
+            out.push_str("\x1b[48;2;31;31;40m\x1b[38;2;220;215;186m│ • ");
         }
         let path = format!("crates/iskra-gui/src/module_{file_idx:04}.rs");
         out.push_str(&path);
@@ -742,6 +742,12 @@ fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
 
     let mut samples = Vec::with_capacity(runs);
     let mut total_frames = 0usize;
+    let mut frame = Frame::blank(
+        COLS,
+        ROWS,
+        iskra_vt::Rgb::new(220, 220, 220),
+        iskra_vt::Rgb::new(20, 20, 20),
+    );
     for run in 0..(1 + runs) {
         let marker = format!("PACED_DONE_{run}");
         // Unprompted burst without DEC 2026 so DisplayRefresh + OUTPUT_SETTLE both engage.
@@ -764,12 +770,6 @@ fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
         )
         .expect("send");
 
-        let mut frame = Frame::blank(
-            COLS,
-            ROWS,
-            iskra_vt::Rgb::new(220, 220, 220),
-            iskra_vt::Rgb::new(20, 20, 20),
-        );
         let mut frames = 0usize;
         let mut saw_marker = false;
         let run_deadline = Instant::now() + Duration::from_secs(3);
@@ -836,19 +836,28 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
 
     let mut engine = TextEngine::new(12.0, 1.0);
     let m = engine.metrics();
-    let mut glyphs = Vec::with_capacity(16_384);
 
-    let shape_all = |eng: &mut TextEngine, f: &Frame, out: &mut Vec<_>| {
-        out.clear();
+    let shape_all = |eng: &mut TextEngine, f: &Frame| -> usize {
+        let mut count = 0usize;
         let cols = f.cols as usize;
         for r in 0..f.rows as usize {
             let row = &f.cells[r * cols..(r + 1) * cols];
-            eng.shape_row_with_hash(1, r, row, f.row_hash(r), 0.0, r as f32 * m.height, out);
+            eng.emit_row_with_hash(
+                row,
+                f.row_hash(r),
+                0.0,
+                r as f32 * m.height,
+                |x, y, e, c| {
+                    count += 1;
+                    black_box((x, y, e.x, c[0]));
+                },
+            );
         }
+        count
     };
 
     // Prime caches once.
-    shape_all(&mut engine, &frames[0], &mut glyphs);
+    black_box(shape_all(&mut engine, &frames[0]));
     let _ = engine.take_stats();
 
     // 1. All 68 rows hit row_cache.
@@ -858,8 +867,7 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
         iters,
         format!("{ROWS}/{ROWS} cached"),
         |_| {
-            shape_all(&mut engine, &frames[0], &mut glyphs);
-            black_box(glyphs.len());
+            black_box(shape_all(&mut engine, &frames[0]));
         },
     );
     let _ = engine.take_stats();
@@ -881,8 +889,7 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
             } else {
                 &shifted
             };
-            shape_all(&mut engine, f, &mut glyphs);
-            black_box(glyphs.len());
+            black_box(shape_all(&mut engine, f));
         },
     );
     let _ = engine.take_stats();
@@ -903,7 +910,7 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
     let mut samples = Vec::with_capacity(split_iters);
     for (idx, f) in split_frames.iter().enumerate() {
         let t0 = Instant::now();
-        shape_all(&mut engine, f, &mut glyphs);
+        let count = shape_all(&mut engine, f);
         let elapsed = t0.elapsed().as_secs_f64() * 1_000_000.0;
         let st = engine.take_stats();
         if idx >= 10 {
@@ -911,7 +918,7 @@ fn bench_text_shaping(iters: usize) -> Vec<BenchResult> {
             last_hb = st.harfbuzz_runs;
             last_fast = st.ascii_fast_runs;
         }
-        black_box(glyphs.len());
+        black_box(count);
     }
     let split = summarize(
         "text_shape_telescope_split_scroll",
@@ -949,6 +956,12 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
 
     let mut samples = Vec::with_capacity(runs);
     let mut total_frames = 0usize;
+    let mut frame_buf = Frame::blank(
+        COLS,
+        ROWS,
+        iskra_vt::Rgb::new(220, 215, 186),
+        iskra_vt::Rgb::new(31, 31, 40),
+    );
     for run in 0..(2 + runs) {
         let marker = format!("BENCH_DONE_{run}");
         // Split the marker in printf args so shell echo never triggers a false match before execution.
@@ -975,12 +988,6 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
             },
         )
         .expect("send");
-        let mut frame_buf = Frame::blank(
-            COLS,
-            ROWS,
-            iskra_vt::Rgb::new(220, 215, 186),
-            iskra_vt::Rgb::new(31, 31, 40),
-        );
         let mut run_frames = 0usize;
         loop {
             match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("read msg") {
@@ -1508,7 +1515,12 @@ fn main() -> ExitCode {
     if want("osc7502_scan_and_mark") {
         results.push(bench_osc7502_scan_and_mark(cfg.iters));
     }
-    if want("text_shape_") {
+    const TEXT_SHAPE_NAMES: &[&str] = &[
+        "text_shape_row_cache_hit",
+        "text_shape_vertical_scroll",
+        "text_shape_telescope_split_scroll",
+    ];
+    if TEXT_SHAPE_NAMES.iter().any(|n| want(n)) {
         for r in bench_text_shaping(cfg.iters) {
             if want(&r.name) {
                 results.push(r);
@@ -1575,16 +1587,25 @@ fn main() -> ExitCode {
             base_path.display(),
             cfg.max_regression_pct
         );
+        let mut compared = 0usize;
         for r in &results {
             if let Some(&base_p50) = baseline.get(&r.name)
                 && base_p50 > 0.0
             {
+                compared += 1;
                 let delta_pct = ((r.p50_us - base_p50) / base_p50) * 100.0;
                 println!(
                     "  {:<35} {:>8.1}us -> {:>8.1}us ({:+.1}%)",
                     r.name, base_p50, r.p50_us, delta_pct
                 );
             }
+        }
+        if compared == 0 {
+            eprintln!(
+                "iskra-bench: 0 benchmarks matched baseline {} (check --filter or baseline names)",
+                base_path.display()
+            );
+            return ExitCode::FAILURE;
         }
         let failures = check_regressions(&results, &baseline, cfg.max_regression_pct);
         if !failures.is_empty() {

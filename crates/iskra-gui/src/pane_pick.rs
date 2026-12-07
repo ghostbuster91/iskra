@@ -56,9 +56,10 @@ impl PanePick {
     }
 
     /// Re-derive labels after a `LayoutUpdate`; `None` means the pick no longer applies
-    /// (tab switched, source closed, zoomed, or only one pane left) and should be cancelled.
+    /// (tab switched, floating popup opened, source closed, zoomed, or only one pane left)
+    /// and should be cancelled.
     pub fn refreshed(&self, layout: &LayoutSnapshot) -> Option<Self> {
-        if layout.active_tab != self.tab {
+        if layout.active_tab != self.tab || layout.panes.iter().any(|p| p.floating) {
             return None;
         }
         Self::new(layout, self.source).ok()

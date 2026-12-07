@@ -1,9 +1,12 @@
 //! Linux pseudo-terminal (PTY) lifecycle management owned by `iskra-server`.
 
-use std::ffi::CString;
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::ptr;
+use std::rc::Rc;
 
 /// Upper bound on buffered writes queued for a single PTY whose foreground process is not
 /// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
@@ -27,11 +30,12 @@ pub struct PtyExitStatus {
 }
 
 pub struct Pty {
-    master: OwnedFd,
+    master: Rc<OwnedFd>,
     child_pid: libc::pid_t,
     pending_write: Vec<u8>,
     pending_write_offset: usize,
     exit_status: Option<PtyExitStatus>,
+    reap_handed_off: bool,
 }
 
 impl Pty {
@@ -77,11 +81,33 @@ impl Pty {
         argv_ptrs.push(ptr::null());
 
         let cwd_c = cfg.cwd.and_then(|d| CString::new(d).ok());
-        let env_c: Vec<(CString, CString)> = cfg
-            .extra_env
-            .iter()
-            .filter_map(|(k, v)| Some((CString::new(*k).ok()?, CString::new(v.as_str()).ok()?)))
-            .collect();
+        // Build the complete child environment in the parent BEFORE `fork()` so the post-fork
+        // child never allocates or acquires glibc env/malloc locks (which would deadlock when
+        // background threads such as `iskra-editor-open` or `TestServer` exist).
+        let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        env_map.insert(OsString::from("TERM"), OsString::from("xterm-256color"));
+        env_map.insert(OsString::from("COLORTERM"), OsString::from("truecolor"));
+        env_map.insert(OsString::from("TERM_PROGRAM"), OsString::from("iskra"));
+        env_map.insert(
+            OsString::from("TERM_PROGRAM_VERSION"),
+            OsString::from(env!("CARGO_PKG_VERSION")),
+        );
+        env_map.remove(OsStr::new("ZSH_TMUX_AUTOSTART"));
+        for (k, v) in cfg.extra_env {
+            env_map.insert(OsString::from(*k), OsString::from(v.as_str()));
+        }
+        let mut env_c: Vec<CString> = Vec::with_capacity(env_map.len());
+        for (k, v) in env_map {
+            let mut entry = Vec::with_capacity(k.len() + 1 + v.len());
+            entry.extend_from_slice(k.as_bytes());
+            entry.push(b'=');
+            entry.extend_from_slice(v.as_bytes());
+            if let Ok(c) = CString::new(entry) {
+                env_c.push(c);
+            }
+        }
+        let mut envp_ptrs: Vec<*const libc::c_char> = env_c.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(ptr::null());
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -115,23 +141,7 @@ impl Pty {
                     libc::chdir(dir.as_ptr());
                 }
 
-                let set_env = |k: &str, v: &str| {
-                    if let (Ok(kc), Ok(vc)) = (CString::new(k), CString::new(v)) {
-                        libc::setenv(kc.as_ptr(), vc.as_ptr(), 1);
-                    }
-                };
-                set_env("TERM", "xterm-256color");
-                set_env("COLORTERM", "truecolor");
-                set_env("TERM_PROGRAM", "iskra");
-                set_env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-                if let Ok(kc) = CString::new("ZSH_TMUX_AUTOSTART") {
-                    libc::unsetenv(kc.as_ptr());
-                }
-                for (k, v) in &env_c {
-                    libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-                }
-
-                libc::execvp(prog_c.as_ptr(), argv_ptrs.as_ptr());
+                libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -148,18 +158,42 @@ impl Pty {
             }
         }
 
-        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        let master = Rc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
         Ok(Self {
             master,
             child_pid: pid,
             pending_write: Vec::new(),
             pending_write_offset: 0,
             exit_status: None,
+            reap_handed_off: false,
         })
     }
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.master.as_fd()
+    }
+
+    pub fn master_fd(&self) -> Rc<OwnedFd> {
+        Rc::clone(&self.master)
+    }
+
+    /// Send `SIGHUP` to an unreaped child and attempt one immediate `WNOHANG` reap.
+    /// Returns `Some(pid)` if the child has not yet been reaped so the caller can track and reap
+    /// it asynchronously without leaking a zombie.
+    pub fn terminate_and_take_unreaped_pid(&mut self) -> Option<libc::pid_t> {
+        if self.exit_status.is_some() || self.reap_handed_off {
+            return None;
+        }
+        self.reap_handed_off = true;
+        unsafe {
+            libc::kill(self.child_pid, libc::SIGHUP);
+            let mut status: libc::c_int = 0;
+            let r = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            if r == 0 {
+                return Some(self.child_pid);
+            }
+        }
+        None
     }
 
     pub fn resize(&self, cols: u16, rows: u16, pixel_w: u16, pixel_h: u16) {
@@ -345,17 +379,18 @@ impl Pty {
 
     /// Best-effort current working directory of the foreground process group (or shell child)
     /// via Linux `/proc/<pid>/cwd`, used to inherit CWD on split/new-tab when OSC 7 is absent.
+    /// Does not call `stat(2)`/`is_dir()` so stale NFS/FUSE mounts can never stall the event loop.
     pub fn current_cwd(&self) -> Option<String> {
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if fg_pgrp > 0
             && let Ok(path) = std::fs::read_link(format!("/proc/{fg_pgrp}/cwd"))
-            && path.is_dir()
+            && path.is_absolute()
         {
             return Some(path.to_string_lossy().into_owned());
         }
         if self.child_pid > 0
             && let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", self.child_pid))
-            && path.is_dir()
+            && path.is_absolute()
         {
             return Some(path.to_string_lossy().into_owned());
         }
@@ -388,7 +423,7 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if self.exit_status.is_none() {
+        if self.exit_status.is_none() && !self.reap_handed_off {
             unsafe {
                 libc::kill(self.child_pid, libc::SIGHUP);
                 let mut status: libc::c_int = 0;

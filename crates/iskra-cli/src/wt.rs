@@ -305,13 +305,68 @@ fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Verify that no existing component along `wt_root/<clean>` is a symlink and that any existing
+/// ancestor resolves inside `wt_canon`. Prevents a tracked symlink in the worktree from directing
+/// `copy_files`/`symlink_files` outside `wt_root`.
+fn ensure_safe_worktree_dst(
+    wt_root: &Path,
+    wt_canon: &Path,
+    clean: &Path,
+    rel: &str,
+    key: &str,
+) -> Result<(), String> {
+    let mut cur = wt_root.to_path_buf();
+    for comp in clean.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(format!("invalid relative path `{rel}` in {key}"));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to write `{rel}` ({key}): destination traverses symlink `{}`",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect destination `{}` ({key}): {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    if let Some(parent) = wt_root.join(clean).parent()
+        && parent.exists()
+    {
+        let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "failed to canonicalize destination parent `{}` ({key}): {e}",
+                parent.display()
+            )
+        })?;
+        if !parent_canon.starts_with(wt_canon) {
+            return Err(format!(
+                "refusing to write `{rel}` ({key}): destination resolves outside worktree root"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), String> {
     let main_canon = std::fs::canonicalize(main_root)
         .map_err(|e| format!("failed to canonicalize {}: {e}", main_root.display()))?;
+    let wt_canon = std::fs::canonicalize(wt_root)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", wt_root.display()))?;
     for rel in &cfg.worktree.copy_files {
         let clean = validate_relative_subpath(rel, "worktree.copy_files")?;
         let src = main_root.join(&clean);
         let dst = wt_root.join(&clean);
+        ensure_safe_worktree_dst(wt_root, &wt_canon, &clean, rel, "worktree.copy_files")?;
         if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
             match std::fs::canonicalize(&src) {
                 Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
@@ -326,6 +381,17 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
                     ));
                 }
             }
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create parent for copy `{rel}`: {e}"))?;
+                let parent_canon = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("failed to canonicalize parent for copy `{rel}`: {e}"))?;
+                if !parent_canon.starts_with(&wt_canon) {
+                    return Err(format!(
+                        "refusing to copy `{rel}`: destination resolves outside worktree root"
+                    ));
+                }
+            }
             copy_path_recursive(&src, &dst)
                 .map_err(|e| format!("failed to copy `{rel}` into worktree: {e}"))?;
         }
@@ -334,6 +400,7 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
         let clean = validate_relative_subpath(rel, "worktree.symlink_files")?;
         let src = main_root.join(&clean);
         let dst = wt_root.join(&clean);
+        ensure_safe_worktree_dst(wt_root, &wt_canon, &clean, rel, "worktree.symlink_files")?;
         if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
             match std::fs::canonicalize(&src) {
                 Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
@@ -351,6 +418,14 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create parent for symlink `{rel}`: {e}"))?;
+                let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+                    format!("failed to canonicalize parent for symlink `{rel}`: {e}")
+                })?;
+                if !parent_canon.starts_with(&wt_canon) {
+                    return Err(format!(
+                        "refusing to symlink `{rel}`: destination resolves outside worktree root"
+                    ));
+                }
             }
             std::os::unix::fs::symlink(&src, &dst)
                 .map_err(|e| format!("failed to symlink `{rel}` into worktree: {e}"))?;
@@ -388,30 +463,71 @@ fn find_tab_for_handle(
     handle: &str,
     wt_path: Option<&Path>,
 ) -> Option<(String, TabId, Option<String>)> {
-    for s in overview {
-        for t in &s.tabs {
-            let path_matches = wt_path.is_some_and(|p| {
-                t.panes.iter().any(|pane| {
+    let cur_session = std::env::var("ISKRA_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    // 1. Prefer an exact CWD match under `wt_path` over a tab-name collision in another repo/session.
+    if let Some(p) = wt_path {
+        let mut fallback = None;
+        for s in overview {
+            let is_cur = cur_session.as_deref() == Some(s.name.as_str());
+            for t in &s.tabs {
+                let path_matches = t.panes.iter().any(|pane| {
                     pane.cwd
                         .as_deref()
                         .is_some_and(|c| Path::new(c).starts_with(p))
-                })
-            });
-            if t.name == handle || path_matches {
-                let st = t.agent.as_ref().map(|a| a.state.as_str().to_string());
-                return Some((s.name.clone(), t.id, st));
+                });
+                if path_matches {
+                    let hit = (
+                        s.name.clone(),
+                        t.id,
+                        t.agent.as_ref().map(|a| a.state.as_str().to_string()),
+                    );
+                    if is_cur {
+                        return Some(hit);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(hit);
+                    }
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+
+    // 2. Fallback to matching tab name, preferring the current session when known.
+    let mut name_fallback = None;
+    for s in overview {
+        let is_cur = cur_session.as_deref() == Some(s.name.as_str());
+        for t in &s.tabs {
+            if t.name == handle {
+                let hit = (
+                    s.name.clone(),
+                    t.id,
+                    t.agent.as_ref().map(|a| a.state.as_str().to_string()),
+                );
+                if is_cur {
+                    return Some(hit);
+                }
+                if name_fallback.is_none() {
+                    name_fallback = Some(hit);
+                }
             }
         }
     }
-    None
+    name_fallback
 }
 
 fn find_worktree<'a>(wts: &'a [GitWorktree], handle_or_branch: &str) -> Option<&'a GitWorktree> {
-    wts.iter().find(|w| {
-        w.handle() == handle_or_branch
-            || w.branch.as_deref() == Some(handle_or_branch)
-            || w.handle() == slugify_branch(handle_or_branch)
-    })
+    wts.iter()
+        .find(|w| w.handle() == handle_or_branch || w.branch.as_deref() == Some(handle_or_branch))
+        .or_else(|| {
+            let slug = slugify_branch(handle_or_branch);
+            wts.iter().find(|w| w.handle() == slug)
+        })
 }
 
 pub fn wt_usage() {
@@ -471,28 +587,52 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
         match args[i].as_str() {
             "--base" => {
                 i += 1;
-                base = args.get(i).cloned();
+                base = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --base".to_string())?
+                        .clone(),
+                );
             }
             "--name" => {
                 i += 1;
-                handle_override = args.get(i).cloned();
+                handle_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --name".to_string())?
+                        .clone(),
+                );
             }
             "--layout" | "-l" => {
                 i += 1;
-                layout_name = args.get(i).cloned();
+                layout_name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after -l/--layout".to_string())?
+                        .clone(),
+                );
             }
             "--agent" | "-a" => {
                 i += 1;
-                agent_override = args.get(i).cloned();
+                agent_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after -a/--agent".to_string())?
+                        .clone(),
+                );
             }
             "--session" | "-s" => {
                 i += 1;
-                session_override = args.get(i).cloned();
+                session_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after -s/--session".to_string())?
+                        .clone(),
+                );
             }
             "-b" | "--background" => background = true,
             "-p" | "--prompt" => {
                 i += 1;
-                prompt = args.get(i).cloned();
+                prompt = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing text after -p/--prompt".to_string())?
+                        .clone(),
+                );
             }
             "-P" | "--prompt-file" => {
                 i += 1;
@@ -682,7 +822,19 @@ pub(crate) fn create_worktree(
         }
     }
 
-    if !wt_path.exists() {
+    if wt_path.exists() {
+        let existing_branch = current_branch(&wt_path);
+        if existing_branch.as_deref() != Some(branch) {
+            return Err(format!(
+                "{} already exists on {} (expected branch `{branch}`); pass --name to choose a different worktree handle",
+                wt_path.display(),
+                existing_branch
+                    .as_deref()
+                    .map(|b| format!("branch `{b}`"))
+                    .unwrap_or_else(|| "a non-matching checkout".to_string()),
+            ));
+        }
+    } else {
         std::fs::create_dir_all(&wt_parent)
             .map_err(|e| format!("failed to create {}: {e}", wt_parent.display()))?;
         let wt_path_str = wt_path.to_string_lossy().into_owned();
@@ -828,15 +980,27 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
         match args[i].as_str() {
             "--layout" | "-l" => {
                 i += 1;
-                layout_name = args.get(i).cloned();
+                layout_name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after -l/--layout".to_string())?
+                        .clone(),
+                );
             }
             "--agent" | "-a" => {
                 i += 1;
-                agent_override = args.get(i).cloned();
+                agent_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after -a/--agent".to_string())?
+                        .clone(),
+                );
             }
             "--session" | "-s" => {
                 i += 1;
-                session_override = args.get(i).cloned();
+                session_override = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after -s/--session".to_string())?
+                        .clone(),
+                );
             }
             "-b" | "--background" => background = true,
             other if !other.starts_with('-') && target.is_none() => {
@@ -963,17 +1127,6 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
     }
 
     let handle = wt.handle();
-    let overview = fetch_overview_best_effort(socket);
-    if let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
-        let _ = rpc(
-            socket,
-            ClientMsg::CloseTab {
-                session: Some(sess),
-                tab: Some(tab_id),
-            },
-        );
-    }
-
     let wt_str = wt.path.to_string_lossy().into_owned();
     if force {
         git_output(
@@ -987,9 +1140,25 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
     if !keep_branch && let Some(ref br) = wt.branch {
         validate_git_ref(br, "branch")?;
         let del_flag = if force { "-D" } else { "-d" };
-        let _ = git_output(&main_root, &["branch", del_flag, "--", br]);
+        if git_output(&main_root, &["branch", del_flag, "--", br]).is_ok() {
+            let _ = git_output(
+                &main_root,
+                &["update-ref", "-d", &crate::agent::carried_ref(br)],
+            );
+        }
     }
+
     println!("removed worktree `{handle}`");
+    let overview = fetch_overview_best_effort(socket);
+    if let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
+        let _ = rpc(
+            socket,
+            ClientMsg::CloseTab {
+                session: Some(sess),
+                tab: Some(tab_id),
+            },
+        );
+    }
     Ok(())
 }
 
@@ -1006,7 +1175,11 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
             "--merge" => strategy_override = Some(MergeStrategy::Merge),
             "--into" => {
                 i += 1;
-                into = args.get(i).cloned();
+                into = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing branch after --into".to_string())?
+                        .clone(),
+                );
             }
             "--keep" => keep = true,
             other if !other.starts_with('-') && target.is_none() => {
@@ -1693,6 +1866,23 @@ branch refs/heads/feat/auth
         cfg.worktree.copy_files.clear();
         cfg.worktree.symlink_files = vec!["dangling".to_string()];
         assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
+
+        // Destination symlink component inside worktree must be refused before writing outside.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(main_root.join("sub")).unwrap();
+        std::fs::write(main_root.join("sub/secret.txt"), "topsecret").unwrap();
+        std::os::unix::fs::symlink(&outside, wt_root.join("sub")).unwrap();
+
+        cfg.worktree.symlink_files.clear();
+        cfg.worktree.copy_files = vec!["sub/secret.txt".to_string()];
+        assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
+        assert!(!outside.join("secret.txt").exists());
+
+        cfg.worktree.copy_files.clear();
+        cfg.worktree.symlink_files = vec!["sub/secret.txt".to_string()];
+        assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
+        assert!(!outside.join("secret.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -5,10 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -369,7 +370,7 @@ struct PendingUiPrompt {
 }
 
 struct ClientConn {
-    stream: UnixStream,
+    stream: Rc<UnixStream>,
     reader: FrameReader,
     writer: FrameWriter,
     handshaked: bool,
@@ -445,6 +446,8 @@ struct ServerState {
     debug_osc: bool,
     debug_ipc: IpcDebug,
     editor_tx: Option<mpsc::SyncSender<EditorOpenJob>>,
+    /// Child PIDs of closed/killed panes still waiting for asynchronous `waitpid(WNOHANG)` reaping.
+    reap_pids: Vec<libc::pid_t>,
     start_time: Instant,
     last_reap_check: Instant,
     last_cwd_check: Instant,
@@ -537,6 +540,7 @@ impl ServerState {
             debug_osc,
             debug_ipc: IpcDebug::from_env(),
             editor_tx: None,
+            reap_pids: Vec::new(),
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
             last_cwd_check: Instant::now(),
@@ -550,12 +554,8 @@ impl ServerState {
         let client_id = self.next_client_id;
         self.next_client_id += 1;
 
-        let raw_fd = stream.as_raw_fd();
-        let source = Generic::new(
-            unsafe { BorrowedFd::borrow_raw(raw_fd) },
-            Interest::BOTH,
-            Mode::Edge,
-        );
+        let stream = Rc::new(stream);
+        let source = Generic::new(Rc::clone(&stream), Interest::BOTH, Mode::Edge);
 
         let token = self
             .loop_handle
@@ -616,7 +616,7 @@ impl ServerState {
         }
         client
             .writer
-            .flush_nonblocking(&mut client.stream)
+            .flush_nonblocking(&mut &*client.stream)
             .map_err(|e| format!("write failed: {e}"))
     }
 
@@ -630,7 +630,7 @@ impl ServerState {
                     self.client_msgs_scratch = msgs;
                     return Err("unknown client".to_string());
                 };
-                let status = match client.reader.read_step(&mut client.stream) {
+                let status = match client.reader.read_step(&mut &*client.stream) {
                     Ok(s) => s,
                     Err(e) => {
                         self.client_msgs_scratch = msgs;
@@ -701,9 +701,30 @@ impl ServerState {
         if let Some(sid) = detached_session
             && self.sessions.contains_key(&sid)
         {
+            self.sync_session_window_focus(sid);
             let attached_clients = self.attached_client_count(sid);
             self.emit_session_event(sid, || WireEventKind::ClientDetached { attached_clients });
             self.broadcast_overview_if_needed();
+        }
+    }
+
+    /// Keep `session.window_focused` equal to `any(client.window_focused)` across all clients
+    /// attached to `sid`, sending a focus event to the focused pane on transitions.
+    fn sync_session_window_focus(&mut self, sid: SessionId) {
+        let any_focused = self
+            .clients
+            .values()
+            .any(|c| c.attached_session == Some(sid) && c.window_focused);
+        let changed_pane = self.sessions.get_mut(&sid).and_then(|s| {
+            if s.window_focused == any_focused {
+                None
+            } else {
+                s.window_focused = any_focused;
+                Some(s.focused_pane())
+            }
+        });
+        if let Some(pid) = changed_pane {
+            self.send_focus_event(pid, any_focused);
         }
     }
 
@@ -926,6 +947,12 @@ impl ServerState {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
+        if !client.writer.is_empty()
+            && let Err(e) = client.writer.flush_nonblocking(&mut &*client.stream)
+        {
+            self.disconnect_client(client_id, &format!("write failed: {e}"));
+            return;
+        }
         if client.writer.pending_bytes() > MAX_CLIENT_OUTBOUND_BUFFER_BYTES {
             self.disconnect_client(client_id, "client outbound buffer exceeded limit");
             return;
@@ -937,7 +964,7 @@ impl ServerState {
             .and_then(|len| {
                 client
                     .writer
-                    .flush_nonblocking(&mut client.stream)
+                    .flush_nonblocking(&mut &*client.stream)
                     .map(|()| len)
                     .map_err(|e| format!("write failed: {e}"))
             });
@@ -962,7 +989,7 @@ impl ServerState {
         let mut failed: Option<Vec<(ClientId, io::Error)>> = None;
         for (&id, client) in &mut self.clients {
             if !client.writer.is_empty()
-                && let Err(e) = client.writer.flush_nonblocking(&mut client.stream)
+                && let Err(e) = client.writer.flush_nonblocking(&mut &*client.stream)
             {
                 failed.get_or_insert_with(Vec::new).push((id, e));
             }
@@ -1128,6 +1155,7 @@ impl ServerState {
                     if let Some(old_sid) = prev_session
                         && self.sessions.contains_key(&old_sid)
                     {
+                        self.sync_session_window_focus(old_sid);
                         let attached_clients = self.attached_client_count(old_sid);
                         self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
                             attached_clients,
@@ -1138,6 +1166,7 @@ impl ServerState {
                         attached_clients,
                     });
                 }
+                self.sync_session_window_focus(session_id);
 
                 self.resize_session_viewport(session_id, viewport);
 
@@ -1167,6 +1196,7 @@ impl ServerState {
                 if let Some(sid) = prev_session
                     && self.sessions.contains_key(&sid)
                 {
+                    self.sync_session_window_focus(sid);
                     let attached_clients = self.attached_client_count(sid);
                     self.emit_session_event(sid, || WireEventKind::ClientDetached {
                         attached_clients,
@@ -1177,7 +1207,11 @@ impl ServerState {
                 return false;
             }
             ClientMsg::ResizeViewport { viewport } => {
-                if let Some(sid) = self.resolve_session(client_id, None) {
+                if let Some(sid) = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.attached_session)
+                {
                     self.resize_session_viewport(sid, viewport.sanitized());
                     self.broadcast_layout_and_frames(sid, true);
                 }
@@ -1242,20 +1276,12 @@ impl ServerState {
             }
             ClientMsg::WindowFocus { focused } => {
                 self.bump_client_focus_seq(client_id, focused);
-                if let Some(sid) = self.resolve_session(client_id, None) {
-                    let focused_pane = if let Some(s) = self.sessions.get_mut(&sid) {
-                        if s.window_focused == focused {
-                            None
-                        } else {
-                            s.window_focused = focused;
-                            Some(s.focused_pane())
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(pid) = focused_pane {
-                        self.send_focus_event(pid, focused);
-                    }
+                if let Some(sid) = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.attached_session)
+                {
+                    self.sync_session_window_focus(sid);
                 }
             }
             ClientMsg::Paste { pane, text } => {
@@ -1628,6 +1654,18 @@ impl ServerState {
                 command,
                 focus,
             } => {
+                if let Some(ref tab_name) = name
+                    && !is_valid_tab_name(tab_name)
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "invalid tab name (max 256 bytes, no control characters)"
+                                .to_string(),
+                        },
+                    );
+                    return true;
+                }
                 let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
                     self.send_to_client(
                         client_id,
@@ -1740,6 +1778,16 @@ impl ServerState {
                 }
             }
             ClientMsg::RenameTab { tab, name } => {
+                if !is_valid_tab_name(&name) {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "invalid tab name (max 256 bytes, no control characters)"
+                                .to_string(),
+                        },
+                    );
+                    return true;
+                }
                 let mut found = None;
                 for s in self.sessions.values_mut() {
                     if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
@@ -1776,6 +1824,15 @@ impl ServerState {
                 command,
                 focus,
             } => {
+                if !ratio.is_finite() {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "invalid split ratio: must be finite".to_string(),
+                        },
+                    );
+                    return true;
+                }
                 let target_sid = pane
                     .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
                     .or_else(|| self.resolve_session(client_id, session.as_deref()));
@@ -1966,6 +2023,15 @@ impl ServerState {
                 dir,
                 delta,
             } => {
+                if !delta.is_finite() {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: "invalid resize delta: must be finite".to_string(),
+                        },
+                    );
+                    return true;
+                }
                 let target_sid = pane
                     .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
                     .or_else(|| self.resolve_session(client_id, session.as_deref()));
@@ -1979,15 +2045,24 @@ impl ServerState {
                     return true;
                 };
                 let target = pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
-                let changed = self
-                    .sessions
-                    .get_mut(&sid)
-                    .is_some_and(|s| s.active_tab_mut().tree.resize_pane(target, dir, delta));
-                if changed {
-                    let tab_id = self.sessions[&sid].active_tab().id;
-                    self.apply_session_layout_sizes(sid);
+                let resized_tab = self.sessions.get_mut(&sid).and_then(|s| {
+                    let tab_idx = s
+                        .tabs
+                        .iter()
+                        .position(|t| t.tree.contains(target))
+                        .unwrap_or(s.active_tab_idx);
+                    if s.tabs[tab_idx].tree.resize_pane(target, dir, delta) {
+                        Some((tab_idx, s.tabs[tab_idx].id, tab_idx == s.active_tab_idx))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((tab_idx, tab_id, is_active)) = resized_tab {
+                    self.apply_tab_layout_sizes(sid, tab_idx);
                     self.emit_layout_changed(sid, tab_id);
-                    self.broadcast_layout_and_frames(sid, true);
+                    if is_active {
+                        self.broadcast_layout_and_frames(sid, true);
+                    }
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
@@ -2252,6 +2327,31 @@ impl ServerState {
                             message: format!("invalid progress `{pct}` (expected 0..=100)"),
                         },
                     );
+                } else if let Some(ref t) = title
+                    && (t.len() > iskra_vt::osc7501::MAX_TITLE_DECODED_BYTES
+                        || has_disallowed_control_chars(t))
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!(
+                                "invalid status title (max {} bytes, no control characters)",
+                                iskra_vt::osc7501::MAX_TITLE_DECODED_BYTES
+                            ),
+                        },
+                    );
+                } else if message.len() > iskra_vt::osc7501::MAX_MSG_DECODED_BYTES
+                    || has_disallowed_control_chars(&message)
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!(
+                                "invalid status message (max {} bytes, no control characters)",
+                                iskra_vt::osc7501::MAX_MSG_DECODED_BYTES
+                            ),
+                        },
+                    );
                 } else {
                     self.set_pane_agent_status(
                         pane, id, state, kind, progress, app, title, message,
@@ -2475,24 +2575,30 @@ impl ServerState {
                     );
                     return true;
                 };
-                let swapped = {
+                let swapped_tab = {
                     let Some(s) = self.sessions.get_mut(&sid) else {
                         return true;
                     };
                     let bounds = s.viewport_bounds();
-                    let tab = s.active_tab_mut();
+                    let tab_idx = pane
+                        .and_then(|pid| s.tabs.iter().position(|t| t.tree.contains(pid)))
+                        .unwrap_or(s.active_tab_idx);
+                    let tab = &mut s.tabs[tab_idx];
                     let src = pane.unwrap_or(tab.active_pane);
-                    if let Some(neighbor) = tab.tree.find_neighbor(bounds, src, dir) {
-                        tab.tree.swap(src, neighbor)
+                    if let Some(neighbor) = tab.tree.find_neighbor(bounds, src, dir)
+                        && tab.tree.swap(src, neighbor)
+                    {
+                        Some((tab_idx, tab.id, tab_idx == s.active_tab_idx))
                     } else {
-                        false
+                        None
                     }
                 };
-                if swapped {
-                    let tab_id = self.sessions[&sid].active_tab().id;
-                    self.apply_session_layout_sizes(sid);
+                if let Some((tab_idx, tab_id, is_active)) = swapped_tab {
+                    self.apply_tab_layout_sizes(sid, tab_idx);
                     self.emit_layout_changed(sid, tab_id);
-                    self.broadcast_layout_and_frames(sid, true);
+                    if is_active {
+                        self.broadcast_layout_and_frames(sid, true);
+                    }
                     self.broadcast_overview_if_needed();
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
@@ -2931,12 +3037,7 @@ impl ServerState {
             extra_env: &env,
         })?;
 
-        let pty_raw_fd = pty.as_fd().as_raw_fd();
-        let source = Generic::new(
-            unsafe { BorrowedFd::borrow_raw(pty_raw_fd) },
-            Interest::READ,
-            Mode::Level,
-        );
+        let source = Generic::new(pty.master_fd(), Interest::READ, Mode::Level);
         let token = self
             .loop_handle
             .insert_source(source, move |_, _, state: &mut ServerState| {
@@ -2984,15 +3085,16 @@ impl ServerState {
     }
 
     /// Resolve the best-known working directory for a pane (preferring OSC 7, falling back to `/proc/<pid>/cwd`).
+    /// Does not call `stat(2)`/`is_dir()` so hung NFS/FUSE mounts can never stall the event loop.
     fn pane_cwd(&self, pane_id: PaneId) -> Option<String> {
         let pane = self.panes.get(&pane_id)?;
         if let Some(ref pwd) = pane.pwd
-            && std::path::Path::new(pwd).is_dir()
+            && std::path::Path::new(pwd).is_absolute()
         {
             return Some(pwd.clone());
         }
         if let Some(pwd) = pane.terminal.pwd()
-            && std::path::Path::new(&pwd).is_dir()
+            && std::path::Path::new(&pwd).is_absolute()
         {
             return Some(pwd);
         }
@@ -3250,7 +3352,7 @@ impl ServerState {
         command: Option<&[String]>,
         focus: bool,
     ) -> io::Result<(TabId, PaneId)> {
-        let (sname, tab_idx, tab_id, cols, rows, cw, ch, prev_focused) = {
+        let (sname, tab_idx, tab_id, cols, rows, cw, ch, prev_focused, prev_active_tab_id) = {
             let s = &self.sessions[&session_id];
             let (idx, tab) = s
                 .tabs
@@ -3258,7 +3360,16 @@ impl ServerState {
                 .enumerate()
                 .find(|(_, t)| t.tree.contains(target_pane))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target pane not in tab"))?;
-            let (cols, rows) = s.full_grid();
+            // Predict the new pane's split area so it spawns at its real PTY size immediately.
+            let mut preview_tree = tab.tree.clone();
+            let sentinel = PaneId(u64::MAX);
+            preview_tree.split(target_pane, sentinel, axis, ratio);
+            let split_area = preview_tree
+                .compute_rects(s.viewport_bounds())
+                .into_iter()
+                .find_map(|(id, area)| (id == sentinel).then_some(area))
+                .unwrap_or_else(|| s.viewport_bounds());
+            let (cols, rows) = s.grid_in(split_area);
             let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
@@ -3269,6 +3380,7 @@ impl ServerState {
                 cw,
                 ch,
                 s.focused_pane(),
+                s.active_tab().id,
             )
         };
 
@@ -3291,7 +3403,7 @@ impl ServerState {
             command,
         )?;
 
-        {
+        let tab_switched = {
             let s = self.session_mut(session_id)?;
             let tab = &mut s.tabs[tab_idx];
             tab.zoomed = false;
@@ -3300,11 +3412,12 @@ impl ServerState {
                 tab.active_pane = new_pane;
                 s.active_tab_idx = tab_idx;
             }
-        }
+            focus && tab.id != prev_active_tab_id
+        };
         if focus {
             self.sync_tab_name_for_pane(new_pane);
         }
-        self.apply_session_layout_sizes(session_id);
+        self.apply_tab_layout_sizes(session_id, tab_idx);
         let pane_cwd_owned = effective_cwd
             .map(str::to_string)
             .or_else(|| self.pane_cwd(new_pane));
@@ -3314,6 +3427,17 @@ impl ServerState {
             floating: false,
             cwd: pane_cwd_owned,
         });
+        if tab_switched {
+            let (slot, name) = {
+                let t = &self.sessions[&session_id].tabs[tab_idx];
+                (t.slot, t.name.clone())
+            };
+            self.emit_session_event(session_id, || WireEventKind::TabSelected {
+                tab: tab_id,
+                slot,
+                name,
+            });
+        }
         self.emit_layout_changed(session_id, tab_id);
         let next_focused = self.sessions[&session_id].focused_pane();
         self.transition_focus(session_id, Some(prev_focused), next_focused);
@@ -3411,6 +3535,30 @@ impl ServerState {
                 .into_iter()
                 .map(|(pid, area, _)| (pid, s.grid_in(area), cw, ch))
                 .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        for (pid, (cols, rows), cw, ch) in sizes {
+            self.resize_pane(pid, cols, rows, cw, ch);
+        }
+    }
+
+    fn apply_tab_layout_sizes(&mut self, session_id: SessionId, tab_idx: usize) {
+        let Some(sizes) = self.sessions.get(&session_id).and_then(|s| {
+            let tab = s.tabs.get(tab_idx)?;
+            let bounds = s.viewport_bounds();
+            let (cw, ch) = s.viewport.cell_px();
+            let rects: Vec<(PaneId, PxRect)> = if tab.zoomed && tab.tree.pane_count() > 1 {
+                vec![(tab.active_pane, bounds)]
+            } else {
+                tab.tree.compute_rects(bounds)
+            };
+            Some(
+                rects
+                    .into_iter()
+                    .map(|(pid, area)| (pid, s.grid_in(area), cw, ch))
+                    .collect::<Vec<_>>(),
+            )
         }) else {
             return;
         };
@@ -4535,14 +4683,16 @@ impl ServerState {
         if let (Some(pane), Some(client)) =
             (self.panes.get(&pane_id), self.clients.get_mut(&client_id))
         {
+            let stream = Rc::clone(&client.stream);
             match client.images.sync_pane_into_writer(
                 pane_id,
                 &pane.kitty,
                 &pane.terminal,
                 &mut client.writer,
+                |writer| writer.flush_nonblocking(&mut &*stream),
             ) {
                 Ok(s) => stats = s,
-                Err(e) => sync_failed = Some(format!("kitty encode failed: {e}")),
+                Err(e) => sync_failed = Some(format!("kitty sync failed: {e}")),
             }
         }
         if let Some(reason) = sync_failed {
@@ -4811,11 +4961,18 @@ impl ServerState {
         }
         self.end_watches(pane_id);
         let exit_status = pane.pty.try_reap();
+        if let Some(unreaped) = pane.pty.terminate_and_take_unreaped_pid() {
+            self.reap_pids.push(unreaped);
+        }
         if let Some(token) = pane.pty_token {
             self.loop_handle.remove(token);
         }
         let sid = pane.session_id;
-        let Some(prev_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) else {
+        let Some((prev_focused, prev_active_tab_id)) = self
+            .sessions
+            .get(&sid)
+            .map(|s| (s.focused_pane(), s.active_tab().id))
+        else {
             return;
         };
 
@@ -4876,9 +5033,13 @@ impl ServerState {
         if session_empty {
             self.remove_session(sid);
         } else if let Some(next_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) {
+            let active_tab_changed = self.sessions[&sid].active_tab().id != prev_active_tab_id;
+            let visible_layout_changed = was_floating
+                || active_tab_changed
+                || layout_changed_tab == Some(prev_active_tab_id);
             if let Some(tid) = layout_changed_tab {
                 self.emit_layout_changed(sid, tid);
-            } else if !was_floating {
+            } else if !was_floating && active_tab_changed {
                 let (new_tab_id, new_slot, new_name) = {
                     let t = self.sessions[&sid].active_tab();
                     (t.id, t.slot, t.name.clone())
@@ -4905,8 +5066,15 @@ impl ServerState {
             {
                 self.sync_tab_name_for_pane(active_pane);
             }
-            self.apply_session_layout_sizes(sid);
-            self.broadcast_layout_and_frames(sid, true);
+            if let Some(tid) = layout_changed_tab
+                && let Some(tidx) = self.sessions[&sid].tabs.iter().position(|t| t.id == tid)
+            {
+                self.apply_tab_layout_sizes(sid, tidx);
+            }
+            if visible_layout_changed {
+                self.apply_session_layout_sizes(sid);
+            }
+            self.broadcast_layout_and_frames(sid, visible_layout_changed);
             self.broadcast_overview_if_needed();
         }
         self.resolve_waiters();
@@ -4933,11 +5101,19 @@ impl ServerState {
         }
         for (tab_id, pid, floating) in remaining_panes {
             self.end_watches(pid);
+            self.dirty_panes.remove(&pid);
+            for client in self.clients.values_mut() {
+                let _ = client.images.forget_pane(pid);
+            }
             let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
                 if let Some(token) = pane.pty_token {
                     self.loop_handle.remove(token);
                 }
-                pane.pty.try_reap()
+                let st = pane.pty.try_reap();
+                if let Some(unreaped) = pane.pty.terminate_and_take_unreaped_pid() {
+                    self.reap_pids.push(unreaped);
+                }
+                st
             } else {
                 None
             };
@@ -4992,6 +5168,13 @@ impl ServerState {
         let check_reap = now.duration_since(self.last_reap_check) >= Duration::from_millis(100);
         if check_reap {
             self.last_reap_check = now;
+            if !self.reap_pids.is_empty() {
+                self.reap_pids.retain(|&pid| {
+                    let mut status: libc::c_int = 0;
+                    let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                    r == 0
+                });
+            }
         }
         // Rate-limit `/proc/<pid>/cwd` fallback polling to 500 ms so active output bursts
         // without OSC 7 don't run synchronous `readlink`/`stat` every 100 ms on the event loop.
@@ -5024,7 +5207,11 @@ impl ServerState {
             self.dirty_panes.insert(pid);
         }
         for pid in exited {
-            self.dirty_panes.remove(&pid);
+            // Drain any remaining bytes buffered in the PTY master before tearing down the pane,
+            // and keep `dirty_panes` intact so `handle_pane_exited` flushes the final frame.
+            if self.panes.contains_key(&pid) {
+                let _ = self.handle_pty_readable(pid);
+            }
             self.handle_pane_exited(pid);
         }
         if !cwd_check_panes.is_empty() {
@@ -5105,6 +5292,18 @@ impl ServerState {
             let Some(pane) = self.panes.get(pid) else {
                 continue;
             };
+            // Account for the 50 ms `in_flight_frame` watchdog on attached clients so a deferred
+            // dirty pane (including `immediate_flush_requested`) never oversleeps past it.
+            for c in self.clients.values() {
+                if c.attached_session == Some(pane.session_id)
+                    && let Some((_, sent_at)) = c.in_flight_frame
+                {
+                    let watchdog_rem = Duration::from_millis(50)
+                        .saturating_sub(now.duration_since(sent_at))
+                        .max(Duration::from_millis(1));
+                    timeout = timeout.min(watchdog_rem);
+                }
+            }
             if pane.immediate_flush_requested {
                 continue;
             }
@@ -5123,6 +5322,14 @@ impl ServerState {
         }
         timeout
     }
+}
+
+fn has_disallowed_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn is_valid_tab_name(name: &str) -> bool {
+    name.len() <= 256 && !has_disallowed_control_chars(name)
 }
 
 /// Validate a session name before creating a new session.
@@ -5334,7 +5541,43 @@ pub fn run_server_with_options(
         ensure_private_socket_parent(parent)?;
     }
 
-    if socket_path.exists() {
+    // Serialize daemon startup for `socket_path` via an exclusive non-blocking `flock` so two
+    // concurrently auto-spawned servers never unlink each other's newly bound socket.
+    let lock_path = PathBuf::from(format!("{}.lock", socket_path.display()));
+    let lock_file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let f = opts.open(&lock_path)?;
+        let euid = unsafe { libc::geteuid() };
+        let meta = f.metadata()?;
+        if !meta.file_type().is_file() || meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket lock {} is not a private regular file",
+                    lock_path.display()
+                ),
+            ));
+        }
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("iskra-server already running at {}", socket_path.display()),
+                ));
+            }
+            return Err(err);
+        }
+        f
+    };
+
+    if std::fs::symlink_metadata(socket_path).is_ok() {
         if UnixStream::connect(socket_path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -5352,15 +5595,12 @@ pub fn run_server_with_options(
         EventLoop::try_new().map_err(|e| io::Error::other(e.to_string()))?;
     let loop_handle = event_loop.handle();
 
-    let listener_fd = listener.as_raw_fd();
-    let listener_source = Generic::new(
-        unsafe { BorrowedFd::borrow_raw(listener_fd) },
-        Interest::READ,
-        Mode::Level,
-    );
+    let listener = Rc::new(listener);
+    let listener_source = Generic::new(Rc::clone(&listener), Interest::READ, Mode::Level);
 
     let _socket_guard = SocketGuard {
         path: socket_path.to_path_buf(),
+        _lock_file: lock_file,
     };
 
     loop_handle
@@ -5396,6 +5636,7 @@ pub fn run_server_with_options(
 
 struct SocketGuard {
     path: PathBuf,
+    _lock_file: std::fs::File,
 }
 
 impl Drop for SocketGuard {

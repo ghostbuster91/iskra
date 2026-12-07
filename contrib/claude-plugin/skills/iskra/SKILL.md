@@ -24,8 +24,8 @@ settings (or to allow Unix sockets), or to run the command themselves.
 Verbs that act on another pane take a target:
 
 - a pane id: `42` or `%42` (ids come from `iskra status`)
-- a tab name or 1-based slot in your session: `api-tests`, `3`
-- a tab in another session: `work:api-tests`
+- a tab name: `api-tests`
+- a tab name or 1-based slot in a specific session: `work:api-tests`, `work:3`
 
 A tab target resolves to the tab's agent panes if it has any, otherwise to its active pane.
 Verbs that need exactly one pane fail with exit code 4 when a target matches several; pass a pane

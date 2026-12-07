@@ -56,7 +56,7 @@
 
             nativeBuildInputs = [
               pkgs.pkg-config
-              pkgs.makeWrapper
+              pkgs.patchelf
               pkgs.copyDesktopItems
             ];
 
@@ -124,8 +124,7 @@
                 mv "$out/bin/iskra-wlinput" "$out/libexec/iskra/"
               fi
               if [ -x "$out/bin/iskra-gui" ]; then
-                wrapProgram "$out/bin/iskra-gui" \
-                  --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath libs.runtimeLibs}"
+                patchelf --add-rpath "${pkgs.lib.makeLibraryPath libs.runtimeLibs}" "$out/bin/iskra-gui"
               fi
             '';
 
@@ -184,8 +183,8 @@
               exec ${pkgs.vtebench}/bin/vtebench "''${pass[@]}"
             fi
 
-            dat=$(mktemp /tmp/iskra-vtebench-XXXXXX.dat)
-            trap 'rm -f "$dat"' EXIT
+            dat=$(${pkgs.coreutils}/bin/mktemp /tmp/iskra-vtebench-XXXXXX.dat)
+            trap '${pkgs.coreutils}/bin/rm -f "$dat"' EXIT
             extra=()
             if [ "$has_limit" -eq 0 ]; then
               extra+=(--max-secs 3)
@@ -246,6 +245,7 @@
           e2eWaylandRunner = pkgs.writeShellScript "iskra-e2e-wayland" ''
             export PATH=${
               pkgs.lib.makeBinPath [
+                pkgs.bash
                 pkgs.sway
                 pkgs.grim
                 pkgs.wl-clipboard
@@ -259,7 +259,12 @@
             export ISKRA_WLINPUT=${pkg}/libexec/iskra/iskra-wlinput
             export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
             if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
-              export VK_ICD_FILENAMES=$(echo ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json)
+              for icd in ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json; do
+                if [ -f "$icd" ]; then
+                  export VK_ICD_FILENAMES="$icd"
+                  break
+                fi
+              done
             fi
             exec ${pkgs.bash}/bin/bash ${./crates/iskra-wlinput/e2e-wayland.sh} "$@"
           '';

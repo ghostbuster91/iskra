@@ -84,7 +84,11 @@ impl SplitNode {
     pub fn split(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis, ratio: f32) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
-                let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+                let ratio = if ratio.is_finite() {
+                    ratio.clamp(MIN_RATIO, MAX_RATIO)
+                } else {
+                    0.5
+                };
                 *self = Self::Split {
                     axis,
                     ratio,
@@ -233,6 +237,9 @@ impl SplitNode {
     /// Resize `target` along `dir` by `delta` fraction (adjusting the nearest ancestor split
     /// on the matching axis).
     pub fn resize_pane(&mut self, target: PaneId, dir: Direction, delta: f32) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
         let wanted_axis = match dir {
             Direction::Left | Direction::Right => SplitAxis::Horizontal,
             Direction::Up | Direction::Down => SplitAxis::Vertical,
@@ -262,7 +269,7 @@ impl SplitNode {
                 let a = first.span(*axis) as f32;
                 let b = second.span(*axis) as f32;
                 let next = (a / (a + b)).clamp(MIN_RATIO, MAX_RATIO);
-                let changed = (*ratio - next).abs() > f32::EPSILON;
+                let changed = !ratio.is_finite() || (*ratio - next).abs() > f32::EPSILON;
                 *ratio = next;
                 let first_changed = first.equalize();
                 let second_changed = second.equalize();
@@ -308,7 +315,8 @@ impl SplitNode {
                     return true;
                 }
                 if *node_axis == axis {
-                    let next = (*ratio + signed_delta).clamp(MIN_RATIO, MAX_RATIO);
+                    let base = if ratio.is_finite() { *ratio } else { 0.5 };
+                    let next = (base + signed_delta).clamp(MIN_RATIO, MAX_RATIO);
                     *ratio = next;
                     return true;
                 }

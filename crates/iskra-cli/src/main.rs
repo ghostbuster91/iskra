@@ -589,7 +589,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra close-pane [pane_id]               Close pane\n  \
            iskra popup [--width W] [--height H] [--cwd D] [-- cmd...] Open floating PTY popup\n  \
            iskra close-popup                        Close active floating popup\n  \
-           iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
+           iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
            iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
@@ -1335,7 +1335,16 @@ fn main() {
                             t.panes.retain(|p| target_panes.contains(&p.id));
                             !t.panes.is_empty()
                         });
-                        if s.tabs.is_empty() { None } else { Some(s) }
+                        if let Some(ref fp) = s.floating
+                            && !target_panes.contains(&fp.id)
+                        {
+                            s.floating = None;
+                        }
+                        if s.tabs.is_empty() && s.floating.is_none() {
+                            None
+                        } else {
+                            Some(s)
+                        }
                     })
                     .collect()
             };
@@ -1348,83 +1357,83 @@ fn main() {
                     "{:<14} {:<18} {:<6} {:<18} {:<12} {:<6} MESSAGE / CWD",
                     "SESSION", "TAB", "PANE", "STATUS", "PROCESS", "AGE"
                 );
+                let print_pane =
+                    |sess_name: &str, tab_label: String, p: &iskra_proto::PaneOverview| {
+                        let (st_str, age, msg) = match &p.agent {
+                            Some(a) => {
+                                let mut st = a.display_state().to_string();
+                                if let Some(k) = a.kind {
+                                    st.push('(');
+                                    st.push_str(k.as_str());
+                                    st.push(')');
+                                }
+                                if let Some(pct) = a.progress {
+                                    st.push_str(&format!(" {pct}%"));
+                                }
+                                let text = match (a.title.as_deref(), a.message.as_str()) {
+                                    (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
+                                        format!("{ti}: {m}")
+                                    }
+                                    (Some(ti), _) if !ti.is_empty() => ti.to_string(),
+                                    (_, m) if !m.is_empty() => m.to_string(),
+                                    _ => p.cwd.as_deref().unwrap_or("").to_string(),
+                                };
+                                (st, format_age_ms(status_age_since(a)), text)
+                            }
+                            None => (
+                                "idle".to_string(),
+                                "-".to_string(),
+                                p.cwd.as_deref().unwrap_or("").to_string(),
+                            ),
+                        };
+                        let proc_str = p
+                            .agent
+                            .as_ref()
+                            .and_then(|a| a.app.as_deref())
+                            .or(p.process.as_deref())
+                            .unwrap_or("-");
+                        println!(
+                            "{:<14} {:<18} {:<6} {:<18} {:<12} {:<6} {}",
+                            sess_name, tab_label, p.id.0, st_str, proc_str, age, msg
+                        );
+                        if p.statuses.len() > 1 {
+                            for sub in &p.statuses {
+                                let mut sst = sub.state.as_str().to_string();
+                                if let Some(k) = sub.kind {
+                                    sst.push('(');
+                                    sst.push_str(k.as_str());
+                                    sst.push(')');
+                                }
+                                if let Some(pct) = sub.progress {
+                                    sst.push_str(&format!(" {pct}%"));
+                                }
+                                let sub_id = sub.id.as_deref().unwrap_or("<root>");
+                                let sub_text = match (sub.title.as_deref(), sub.message.as_str()) {
+                                    (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
+                                        format!("{ti}: {m}")
+                                    }
+                                    (Some(ti), _) if !ti.is_empty() => ti.to_string(),
+                                    (_, m) => m.to_string(),
+                                };
+                                println!(
+                                    "  └─ {:<35} {:<18} {:<12} {:<6} {}",
+                                    sub_id,
+                                    sst,
+                                    sub.app.as_deref().unwrap_or("-"),
+                                    format_age_ms(sub.state_since_ms),
+                                    sub_text
+                                );
+                            }
+                        }
+                    };
                 for s in &filtered {
                     for t in &s.tabs {
                         for p in &t.panes {
-                            let (st_str, age, msg) = match &p.agent {
-                                Some(a) => {
-                                    let mut st = a.display_state().to_string();
-                                    if let Some(k) = a.kind {
-                                        st.push('(');
-                                        st.push_str(k.as_str());
-                                        st.push(')');
-                                    }
-                                    if let Some(pct) = a.progress {
-                                        st.push_str(&format!(" {pct}%"));
-                                    }
-                                    let text = match (a.title.as_deref(), a.message.as_str()) {
-                                        (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
-                                            format!("{ti}: {m}")
-                                        }
-                                        (Some(ti), _) if !ti.is_empty() => ti.to_string(),
-                                        (_, m) if !m.is_empty() => m.to_string(),
-                                        _ => p.cwd.as_deref().unwrap_or("").to_string(),
-                                    };
-                                    (st, format_age_ms(status_age_since(a)), text)
-                                }
-                                None => (
-                                    "idle".to_string(),
-                                    "-".to_string(),
-                                    p.cwd.as_deref().unwrap_or("").to_string(),
-                                ),
-                            };
-                            let proc_str = p
-                                .agent
-                                .as_ref()
-                                .and_then(|a| a.app.as_deref())
-                                .or(p.process.as_deref())
-                                .unwrap_or("-");
-                            println!(
-                                "{:<14} {:<18} {:<6} {:<18} {:<12} {:<6} {}",
-                                s.name,
-                                format!("{}:{}", t.index, t.name),
-                                p.id.0,
-                                st_str,
-                                proc_str,
-                                age,
-                                msg
-                            );
-                            if p.statuses.len() > 1 {
-                                for sub in &p.statuses {
-                                    let mut sst = sub.state.as_str().to_string();
-                                    if let Some(k) = sub.kind {
-                                        sst.push('(');
-                                        sst.push_str(k.as_str());
-                                        sst.push(')');
-                                    }
-                                    if let Some(pct) = sub.progress {
-                                        sst.push_str(&format!(" {pct}%"));
-                                    }
-                                    let sub_id = sub.id.as_deref().unwrap_or("<root>");
-                                    let sub_text =
-                                        match (sub.title.as_deref(), sub.message.as_str()) {
-                                            (Some(ti), m) if !ti.is_empty() && !m.is_empty() => {
-                                                format!("{ti}: {m}")
-                                            }
-                                            (Some(ti), _) if !ti.is_empty() => ti.to_string(),
-                                            (_, m) => m.to_string(),
-                                        };
-                                    println!(
-                                        "  └─ {:<35} {:<18} {:<12} {:<6} {}",
-                                        sub_id,
-                                        sst,
-                                        sub.app.as_deref().unwrap_or("-"),
-                                        format_age_ms(sub.state_since_ms),
-                                        sub_text
-                                    );
-                                }
-                            }
+                            print_pane(&s.name, format!("{}:{}", t.index, t.name), p);
                         }
+                    }
+                    if let Some(ref fp) = s.floating {
+                        print_pane(&s.name, "[popup]".to_string(), fp);
                     }
                 }
             }
@@ -1812,22 +1821,34 @@ fn main() {
                 match args[i].as_str() {
                     "--session" | "-s" => {
                         i += 1;
-                        session = args.get(i).cloned();
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -s/--session")),
+                        );
                     }
                     "--name" => {
                         i += 1;
-                        name = args.get(i).cloned();
+                        name = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --name")),
+                        );
                     }
                     "--cwd" => {
                         i += 1;
-                        cwd = args.get(i).cloned();
+                        cwd = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --cwd")),
+                        );
                     }
                     "-b" | "--background" => focus = false,
                     "--" => {
                         cmd = Some(args[i + 1..].to_vec());
                         break;
                     }
-                    _ => {}
+                    other => fail(format!("unknown argument `{other}` for `iskra new-tab`")),
                 }
                 i += 1;
             }
@@ -1857,12 +1878,16 @@ fn main() {
                 match args[i].as_str() {
                     "--session" | "-s" => {
                         i += 1;
-                        session = args.get(i).cloned();
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -s/--session")),
+                        );
                     }
                     other if !other.starts_with('-') && target.is_none() => {
                         target = Some(other.to_string());
                     }
-                    _ => {}
+                    other => fail(format!("unknown argument `{other}` for `iskra select-tab`")),
                 }
                 i += 1;
             }
@@ -1920,12 +1945,16 @@ fn main() {
                 match args[i].as_str() {
                     "--session" | "-s" => {
                         i += 1;
-                        session = args.get(i).cloned();
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -s/--session")),
+                        );
                     }
                     other if !other.starts_with('-') && target.is_none() => {
                         target = Some(other.to_string());
                     }
-                    _ => {}
+                    other => fail(format!("unknown argument `{other}` for `iskra close-tab`")),
                 }
                 i += 1;
             }
@@ -1964,16 +1993,29 @@ fn main() {
                 match args[i].as_str() {
                     "--tab" => {
                         i += 1;
-                        tab_id = args.get(i).and_then(|s| s.parse::<u64>().ok()).map(TabId);
+                        tab_id = Some(
+                            args.get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .map(TabId)
+                                .unwrap_or_else(|| fail("invalid tab id after --tab")),
+                        );
                     }
                     "--session" | "-s" => {
                         i += 1;
-                        session = args.get(i).cloned();
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -s/--session")),
+                        );
                     }
                     other if !other.starts_with('-') && new_slot.is_none() => {
-                        new_slot = other.parse::<usize>().ok();
+                        new_slot = Some(
+                            other
+                                .parse::<usize>()
+                                .unwrap_or_else(|_| fail(format!("invalid slot `{other}`"))),
+                        );
                     }
-                    _ => {}
+                    other => fail(format!("unknown argument `{other}` for `iskra move-tab`")),
                 }
                 i += 1;
             }
@@ -2062,31 +2104,43 @@ fn main() {
                     "-v" | "--vertical" => axis = SplitAxis::Vertical,
                     "--ratio" => {
                         i += 1;
-                        if let Some(r) = args.get(i).and_then(|s| s.parse::<f32>().ok()) {
-                            ratio = r;
-                        }
+                        ratio = args
+                            .get(i)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|r| r.is_finite())
+                            .unwrap_or_else(|| fail("invalid ratio after --ratio"));
                     }
                     "--session" | "-s" => {
                         i += 1;
-                        session = args.get(i).cloned();
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -s/--session")),
+                        );
                     }
                     "--pane" | "-p" => {
                         i += 1;
-                        pane = args
-                            .get(i)
-                            .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
-                            .map(PaneId);
+                        pane = Some(
+                            args.get(i)
+                                .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
+                                .map(PaneId)
+                                .unwrap_or_else(|| fail("invalid pane id after -p/--pane")),
+                        );
                     }
                     "--cwd" => {
                         i += 1;
-                        cwd = args.get(i).cloned();
+                        cwd = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --cwd")),
+                        );
                     }
                     "-b" | "--background" => focus = false,
                     "--" => {
                         cmd = Some(args[i + 1..].to_vec());
                         break;
                     }
-                    _ => {}
+                    other => fail(format!("unknown argument `{other}` for `iskra split`")),
                 }
                 i += 1;
             }
@@ -2245,25 +2299,31 @@ fn main() {
                 match args[i].as_str() {
                     "--width" => {
                         i += 1;
-                        if let Some(w) = args.get(i).and_then(|s| s.parse::<u8>().ok()) {
-                            width_pct = w;
-                        }
+                        width_pct = args
+                            .get(i)
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or_else(|| fail("invalid percentage after --width"));
                     }
                     "--height" => {
                         i += 1;
-                        if let Some(h) = args.get(i).and_then(|s| s.parse::<u8>().ok()) {
-                            height_pct = h;
-                        }
+                        height_pct = args
+                            .get(i)
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or_else(|| fail("invalid percentage after --height"));
                     }
                     "--cwd" => {
                         i += 1;
-                        cwd = args.get(i).cloned();
+                        cwd = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --cwd")),
+                        );
                     }
                     "--" => {
                         cmd = Some(args[i + 1..].to_vec());
                         break;
                     }
-                    _ => {}
+                    other => fail(format!("unknown argument `{other}` for `iskra popup`")),
                 }
                 i += 1;
             }
@@ -2299,6 +2359,7 @@ fn main() {
             let mut text: Option<String> = None;
             let mut append_enter = false;
             let mut force = false;
+            let mut explicit_bracketed = false;
             let mut wait_after = false;
             let mut until_states = vec![
                 WireAgentState::Done,
@@ -2309,10 +2370,24 @@ fn main() {
             let mut timeout_secs: Option<u64> = None;
             let mut from_last_output: Option<String> = None;
             let mut from_last_turn = false;
+            let mut positional_only = false;
 
             let mut i = 1;
             while i < args.len() {
+                if positional_only {
+                    let arg = &args[i];
+                    if target.is_none() {
+                        target = Some(arg.clone());
+                    } else if text.is_none() {
+                        text = Some(arg.clone());
+                    } else {
+                        fail(format!("unexpected argument `{arg}` for `iskra send`"));
+                    }
+                    i += 1;
+                    continue;
+                }
                 match args[i].as_str() {
+                    "--" => positional_only = true,
                     flag @ ("--from-last-output" | "--from-last-turn") => {
                         i += 1;
                         if from_last_output.is_some() {
@@ -2334,6 +2409,7 @@ fn main() {
                                 .unwrap_or_else(|e| fail(format!("failed to read {path}: {e}"))),
                         );
                     }
+                    "--bracketed" | "--paste" => explicit_bracketed = true,
                     "--enter" => append_enter = true,
                     "--force" => force = true,
                     "--wait" => wait_after = true,
@@ -2357,13 +2433,15 @@ fn main() {
                             target = Some(other.to_string());
                         } else if text.is_none() {
                             text = Some(other.to_string());
+                        } else {
+                            fail(format!("unexpected argument `{other}` for `iskra send`"));
                         }
                     }
                     other => fail(format!("unknown flag `{other}` for `iskra send`")),
                 }
                 i += 1;
             }
-            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--enter] [--force] [--wait]";
+            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--force] [--wait]";
             let target = target.unwrap_or_else(|| fail(SEND_USAGE));
             if from_last_output.is_some() && text.is_some() {
                 fail("--from-last-output / --from-last-turn can't be combined with text or -f");
@@ -2371,10 +2449,17 @@ fn main() {
             let overview = get_overview_or_fail(&socket);
             let pane = resolve_single_pane(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
-            let bracketed = from_last_output.is_some();
+            let bracketed = from_last_output.is_some() || explicit_bracketed;
             let mut payload = match from_last_output.as_deref() {
                 Some(src) => last_output_payload(&socket, &overview, src, pane, from_last_turn),
-                None => text.unwrap_or_else(|| fail(SEND_USAGE)),
+                None => {
+                    let raw = text.unwrap_or_else(|| fail(SEND_USAGE));
+                    if explicit_bracketed {
+                        iskra_config::agents::sanitize_paste_text(&raw)
+                    } else {
+                        raw
+                    }
+                }
             };
             if append_enter && !bracketed && !payload.ends_with('\r') && !payload.ends_with('\n') {
                 payload.push('\r');
@@ -2547,25 +2632,59 @@ fn main() {
                 match args[i].as_str() {
                     "--session" | "-s" => {
                         i += 1;
-                        session = args.get(i).cloned();
+                        session = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -s/--session")),
+                        );
                     }
                     "--name" => {
                         i += 1;
-                        tab_name = args.get(i).cloned();
+                        tab_name = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --name")),
+                        );
                     }
                     "--cwd" => {
                         i += 1;
-                        cwd = args.get(i).cloned();
+                        cwd = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after --cwd")),
+                        );
                     }
                     "--agent" | "-a" => {
                         i += 1;
-                        agent = args.get(i).cloned();
+                        agent = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value after -a/--agent")),
+                        );
                     }
                     "-p" | "--prompt" => {
                         i += 1;
-                        prompt = args.get(i).cloned();
+                        prompt = Some(
+                            args.get(i)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing text after -p/--prompt")),
+                        );
                     }
                     "-b" | "--background" => focus = false,
+                    "--" => {
+                        i += 1;
+                        if i < args.len() && layout_name.is_none() {
+                            layout_name = Some(args[i].clone());
+                            i += 1;
+                        }
+                        if i < args.len() {
+                            fail(format!(
+                                "unexpected argument `{}` for `iskra layout-apply`",
+                                args[i]
+                            ));
+                        }
+                        break;
+                    }
                     other if !other.starts_with('-') && layout_name.is_none() => {
                         layout_name = Some(other.to_string());
                     }

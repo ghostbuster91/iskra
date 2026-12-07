@@ -598,16 +598,6 @@ impl Config {
         }
     }
 
-    /// Merge a project-local `.iskra.toml` (`[worktree]` and `[layouts.*]`) onto this global config.
-    pub fn apply_project_override(&mut self, path: &Path) -> Result<Vec<String>, String> {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
-        };
-        self.apply_project_override_str(&contents)
-    }
-
     /// Merge a project-local `.iskra.toml` only after verifying it in the user's trust store
     /// (`iskra trust`). Missing files are ignored silently; present untrusted files return `Err`.
     pub fn apply_project_override_trusted(&mut self, path: &Path) -> Result<Vec<String>, String> {
@@ -636,30 +626,47 @@ impl Config {
         }
         Ok(warnings)
     }
+    /// Load the global config from [`default_config_path`], returning defaults when no config
+    /// environment variable (`ISKRA_CONFIG`, `XDG_CONFIG_HOME`, `HOME`) is set.
+    pub fn load_default() -> Result<(Self, Vec<String>), String> {
+        match try_default_config_path() {
+            Some(path) => Self::load_from_path(&path),
+            None => Ok((Self::default(), Vec::new())),
+        }
+    }
 }
 
 /// Resolve the default config file path (`$ISKRA_CONFIG`, else `$XDG_CONFIG_HOME/iskra/config.toml`,
-/// else `$HOME/.config/iskra/config.toml`).
-pub fn default_config_path() -> PathBuf {
+/// else `$HOME/.config/iskra/config.toml`). Returns `None` if none of those environment variables
+/// are set, so callers never accidentally load an untrusted `./iskra.toml` from CWD.
+pub fn try_default_config_path() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("ISKRA_CONFIG")
         && !path.is_empty()
     {
-        return PathBuf::from(path);
+        return Some(PathBuf::from(path));
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("iskra").join("config.toml");
+        return Some(PathBuf::from(xdg).join("iskra").join("config.toml"));
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("iskra")
-            .join("config.toml");
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("iskra")
+                .join("config.toml"),
+        );
     }
-    PathBuf::from("iskra.toml")
+    None
+}
+
+/// Resolve the default config file path, or a non-existent path under `/dev/null` when
+/// `ISKRA_CONFIG`, `XDG_CONFIG_HOME`, and `HOME` are all unset (never falls back to CWD).
+pub fn default_config_path() -> PathBuf {
+    try_default_config_path().unwrap_or_else(|| PathBuf::from("/dev/null/iskra/config.toml"))
 }
 
 /// Parse a chord string such as `"ctrl+b"`, `"ctrl+shift+r"`, `"alt+left"`, `"ctrl+="`.
@@ -877,11 +884,11 @@ fn parse_window_section(
                 _ => warnings.push("`window.padding` must be a number".to_string()),
             },
             "width" => match v.as_i64() {
-                Some(w) if w >= 240 => out.width = (w as u32).min(8192),
+                Some(w) if w >= 240 => out.width = w.min(8192) as u32,
                 _ => warnings.push("`window.width` must be an integer >= 240".to_string()),
             },
             "height" => match v.as_i64() {
-                Some(h) if h >= 160 => out.height = (h as u32).min(8192),
+                Some(h) if h >= 160 => out.height = h.min(8192) as u32,
                 _ => warnings.push("`window.height` must be an integer >= 160".to_string()),
             },
             "titlebar" => match v.as_bool() {
@@ -1163,8 +1170,8 @@ fn parse_sidebar_section(
                 None => warnings.push("`sidebar.enabled` must be a boolean".to_string()),
             },
             "width_cols" => match v.as_i64() {
-                Some(w) if w >= 12 => out.width_cols = (w as u16).clamp(16, 60),
-                _ => warnings.push("`sidebar.width_cols` must be an integer >= 12".to_string()),
+                Some(w) if w >= 16 => out.width_cols = w.clamp(16, 60) as u16,
+                _ => warnings.push("`sidebar.width_cols` must be an integer >= 16".to_string()),
             },
             other => warnings.push(format!("unknown key `sidebar.{other}`")),
         }
@@ -1443,6 +1450,23 @@ mod tests {
         assert_eq!(cfg.theme.name, "kanagawa");
         assert!((cfg.font.size - 12.0).abs() < 1e-4);
         assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "b");
+        assert_eq!(
+            cfg.agents.handoff_max_bytes,
+            Config::default().agents.handoff_max_bytes
+        );
+
+        // Malformed UTF-8 unicode escapes & hex colors must return Err, never panic.
+        assert!(toml::parse("a = \"\\u0éé\"").is_err());
+        assert!(theme::parse_hex_rgb("#🦀ab").is_err());
+        assert!(theme::parse_hex_rgb("#+1+2+3").is_err());
+        // Huge integer dimensions clamp cleanly without u32/u16 wrap-around.
+        let (clamped, _) = Config::parse_toml(
+            "[window]\nwidth = 4294967296\nheight = 4294967296\n[sidebar]\nwidth_cols = 65536\n",
+        )
+        .unwrap();
+        assert_eq!(clamped.window.width, 8192);
+        assert_eq!(clamped.window.height, 8192);
+        assert_eq!(clamped.sidebar.width_cols, 60);
     }
 
     #[test]

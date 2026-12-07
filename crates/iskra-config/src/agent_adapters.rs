@@ -137,10 +137,10 @@ pub fn expand_argv(
     prompt: Option<&str>,
 ) -> Result<Vec<String>, String> {
     if let Some(id) = id
-        && id.starts_with('-')
+        && (id.is_empty() || id.starts_with('-'))
     {
         return Err(format!(
-            "invalid session id `{id}`: must not start with `-`"
+            "invalid session id `{id}`: must be non-empty and must not start with `-`"
         ));
     }
     let mut out = Vec::with_capacity(template.len() + 1);
@@ -171,6 +171,10 @@ pub fn expand_argv(
             continue;
         }
         let expanded = replace_placeholders_once(part, id, prompt)?;
+        if !part.starts_with('-') && expanded.starts_with('-') && !saw_end_of_opts {
+            out.push("--".to_string());
+            saw_end_of_opts = true;
+        }
         out.push(expanded);
     }
     if out.first().is_none_or(|c| c.is_empty()) {

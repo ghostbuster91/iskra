@@ -70,9 +70,26 @@ fn canonical_leaf_location(path: &Path) -> Result<PathBuf, String> {
     Ok(canon_parent.join(file_name))
 }
 
+/// `O_NOFOLLOW | O_NONBLOCK` on Linux (prevents symlink swaps and FIFO open hangs).
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "mips",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+
 /// Open and read a regular, non-symlink file capped at `max_bytes`, verifying inode identity
-/// across `symlink_metadata` -> `open` -> `fstat` to prevent symlink/FIFO/swap attacks.
-/// Returns `Ok(None)` when `path` does not exist.
+/// across `symlink_metadata` -> `open(O_NOFOLLOW|O_NONBLOCK)` -> `fstat` to prevent
+/// symlink/FIFO/swap attacks. Returns `Ok(None)` when `path` does not exist.
 fn read_regular_no_symlink(
     path: &Path,
     max_bytes: u64,
@@ -89,7 +106,12 @@ fn read_regular_no_symlink(
             path.display()
         ));
     }
-    let file = std::fs::File::open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+    let file = opts
+        .open(path)
         .map_err(|e| format!("failed to open {label} {}: {e}", path.display()))?;
     let fmeta = file
         .metadata()
@@ -119,16 +141,25 @@ pub(crate) fn read_trusted_project_config_with_store(
     path: &Path,
     store_path: &Path,
 ) -> Result<Option<String>, String> {
+    let canon = match canonical_leaf_location(path) {
+        Ok(c) => c,
+        Err(_) if std::fs::symlink_metadata(path).is_err() => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let Some((_, contents)) =
-        read_regular_no_symlink(path, MAX_PROJECT_CONFIG_BYTES, "project config")?
+        read_regular_no_symlink(&canon, MAX_PROJECT_CONFIG_BYTES, "project config")?
     else {
         return Ok(None);
     };
-    let canon = canonical_leaf_location(path)?;
+    let key = canon.to_str().ok_or_else(|| {
+        format!(
+            "project config path `{}` is not valid UTF-8",
+            canon.display()
+        )
+    })?;
     let digest = sha256_hex(contents.as_bytes());
     let entries = load_store(store_path)?;
-    let key = canon.to_string_lossy();
-    if entries.get(key.as_ref()).is_some_and(|h| h == &digest) {
+    if entries.get(key).is_some_and(|h| h == &digest) {
         Ok(Some(contents))
     } else {
         Err(format!(
@@ -149,16 +180,24 @@ pub(crate) fn trust_project_config_with_store(
     path: &Path,
     store_path: &Path,
 ) -> Result<PathBuf, String> {
+    let canon = canonical_leaf_location(path)?;
     let Some((_, contents)) =
-        read_regular_no_symlink(path, MAX_PROJECT_CONFIG_BYTES, "project config")?
+        read_regular_no_symlink(&canon, MAX_PROJECT_CONFIG_BYTES, "project config")?
     else {
         return Err(format!(
             "project config `{}` does not exist",
             path.display()
         ));
     };
-    let canon = canonical_leaf_location(path)?;
-    let key = canon.to_string_lossy().into_owned();
+    let key = canon
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "project config path `{}` is not valid UTF-8",
+                canon.display()
+            )
+        })?
+        .to_string();
     if key.contains('\n') || key.contains('\r') || key.contains('\t') {
         return Err(format!("unsupported control character in path `{key}`"));
     }

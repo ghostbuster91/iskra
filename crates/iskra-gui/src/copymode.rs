@@ -653,6 +653,16 @@ impl CopyMode {
             Some("o") => {
                 if let Some(ref mut vis) = self.visual {
                     std::mem::swap(&mut vis.anchor, &mut self.cursor);
+                    if vis.mode == SelectionMode::Word {
+                        let (r, c) = vis.anchor;
+                        if r >= sb.offset && r < sb.offset + u64::from(frame.rows) {
+                            let max_c = frame.cols.saturating_sub(1);
+                            vis.anchor_word =
+                                Some(word_bounds_at(frame, (r - sb.offset) as u16, c.min(max_c)));
+                        } else {
+                            vis.anchor_word = None;
+                        }
+                    }
                 }
                 self.ensure_cursor_visible_cmd(frame, sb)
             }

@@ -8,20 +8,31 @@ use serde::de::DeserializeOwned;
 /// Maximum single wire message size (32 MiB — generous for large viewports / future image chunks).
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 
-struct VecExtend<'a>(&'a mut Vec<u8>);
+struct VecExtend<'a> {
+    out: &'a mut Vec<u8>,
+    remaining: usize,
+}
 
 impl postcard::ser_flavors::Flavor for VecExtend<'_> {
     type Output = ();
 
     #[inline]
     fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-        self.0.push(data);
+        if self.remaining == 0 {
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.remaining -= 1;
+        self.out.push(data);
         Ok(())
     }
 
     #[inline]
     fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-        self.0.extend_from_slice(data);
+        if data.len() > self.remaining {
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.remaining -= data.len();
+        self.out.extend_from_slice(data);
         Ok(())
     }
 
@@ -34,18 +45,20 @@ impl postcard::ser_flavors::Flavor for VecExtend<'_> {
 pub fn encode_frame<T: Serialize>(msg: &T, out: &mut Vec<u8>) -> io::Result<()> {
     let start = out.len();
     out.extend_from_slice(&[0u8; 4]);
-    if let Err(e) = postcard::serialize_with_flavor(msg, VecExtend(out)) {
+    let flavor = VecExtend {
+        out,
+        remaining: MAX_FRAME_LEN,
+    };
+    if let Err(e) = postcard::serialize_with_flavor(msg, flavor) {
         out.truncate(start);
-        return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+        let msg = if matches!(e, postcard::Error::SerializeBufferFull) {
+            "frame exceeds MAX_FRAME_LEN".to_string()
+        } else {
+            e.to_string()
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
     }
     let payload_len = out.len() - start - 4;
-    if payload_len > MAX_FRAME_LEN {
-        out.truncate(start);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame exceeds MAX_FRAME_LEN",
-        ));
-    }
     out[start..start + 4].copy_from_slice(&(payload_len as u32).to_le_bytes());
     Ok(())
 }

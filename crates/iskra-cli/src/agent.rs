@@ -120,6 +120,7 @@ fn claude_hook_action(input: &str, app: &str) -> Result<HookAction, String> {
         Some("SessionStart") => {
             let id = v
                 .str_field("session_id")
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| "hook input has no `session_id`".to_string())?;
             Ok(HookAction::Set(WireAgentSession {
                 app: app.to_string(),
@@ -493,10 +494,12 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    if !wt_mode && (layout.is_some() || session.is_some() || !carry) {
-        return Err("--layout, --session and --no-carry only apply with --wt"
-            .to_string()
-            .into());
+    if !wt_mode && (layout.is_some() || session.is_some() || !carry || ask) {
+        return Err(
+            "--layout, --session, --no-carry and --ask only apply with --wt"
+                .to_string()
+                .into(),
+        );
     }
 
     let src = resolve_source_agent(socket, target.as_deref())?;
@@ -889,7 +892,15 @@ pub(crate) fn branch_worktree(
     };
     let carried = RefCell::new(Carried::default());
     let carry_hook = |dst: &Path| -> Result<(), String> {
-        *carried.borrow_mut() = carry_changes(&src_root, dst)?;
+        let c = carry_changes(&src_root, dst)?;
+        // Snapshot carried changes BEFORE `apply_file_ops` and `post_create` hooks run so files
+        // written by hooks are not misattributed to carried worktree edits.
+        if c.any() {
+            snapshot_carried(dst, &branch)?;
+        } else {
+            let _ = git_str(&src_root, &["update-ref", "-d", &carried_ref(&branch)]);
+        }
+        *carried.borrow_mut() = c;
         Ok(())
     };
     let created = wt::create_worktree(
@@ -905,6 +916,9 @@ pub(crate) fn branch_worktree(
         carry.then_some(&carry_hook as wt::BeforeHooks),
     )?;
     let carried = carried.into_inner();
+    if !carry {
+        let _ = git_str(&src_root, &["update-ref", "-d", &carried_ref(&branch)]);
+    }
     // The merge target for `iskra wt merge` and the `/iskra:merge` skill. `git branch -d`
     // removes it together with the branch.
     if let Some(src_branch) = &src_branch {
@@ -917,9 +931,6 @@ pub(crate) fn branch_worktree(
                 src_branch,
             ],
         );
-    }
-    if carried.any() {
-        snapshot_carried(&created.path, &branch)?;
     }
     Ok(BranchedWorktree {
         src_root,
@@ -1197,15 +1208,31 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
         .map(str::to_string)
         .ok_or_else(|| format!("pane %{}'s working directory is unknown", src.pane.0))?;
     let cwd_path = Path::new(&cwd);
-    git_str(cwd_path, &["rev-parse", "--show-toplevel"])
-        .map_err(|_| format!("{cwd} is not inside a git repository"))?;
-    let cfg = load_config()?;
+    let top = PathBuf::from(
+        git_str(cwd_path, &["rev-parse", "--show-toplevel"])
+            .map_err(|_| format!("{cwd} is not inside a git repository"))?,
+    );
+    let mut cfg = load_config()?;
+    // Apply trusted project `.iskra.toml` if present (ignore untrusted or absent project configs).
+    let _ = cfg.apply_project_override_trusted(&top.join(".iskra.toml"));
     let scope = scope.unwrap_or(if is_linked_worktree(cwd_path) {
         ReviewScope::Branch
     } else {
         ReviewScope::Worktree
     });
-    let diff_cmd = diff_command(cwd_path, scope, cfg.worktree.base_branch.as_deref())?;
+    let branch = git_str(cwd_path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let recorded_base = branch.as_deref().and_then(|br| {
+        git_str(
+            cwd_path,
+            &["config", "--get", &format!("branch.{br}.iskra-base")],
+        )
+        .ok()
+        .filter(|b| !b.is_empty())
+    });
+    let base_branch = recorded_base
+        .as_deref()
+        .or(cfg.worktree.base_branch.as_deref());
+    let diff_cmd = diff_command(cwd_path, scope, base_branch)?;
     let (reviewer, adapter) = pick_agent(
         &cfg,
         agent.as_deref(),
@@ -1214,7 +1241,6 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
         |a| a.review.is_some(),
         "review",
     )?;
-    let branch = git_str(cwd_path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let prompt = review_prompt(
         cfg.agents
             .review_prompt
@@ -1274,6 +1300,8 @@ mod tests {
         assert_eq!(claude_hook_action(other, "x").unwrap(), HookAction::Ignore);
         let no_id = r#"{"hook_event_name":"SessionStart","transcript_path":""}"#;
         assert!(claude_hook_action(no_id, "x").is_err());
+        let empty_id = r#"{"hook_event_name":"SessionStart","session_id":""}"#;
+        assert!(claude_hook_action(empty_id, "x").is_err());
         assert!(claude_hook_action("not json", "x").is_err());
     }
 

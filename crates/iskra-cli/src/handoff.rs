@@ -336,11 +336,7 @@ fn git_summary(cwd: &Path) -> Option<String> {
     {
         out.push_str(&format!("- **Uncommitted**: {stat}\n"));
     }
-    let changed: Vec<String> = git_str(cwd, &["status", "--porcelain"])
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.get(3..).unwrap_or(l).to_string())
-        .collect();
+    let changed = wt::dirty_paths(cwd).unwrap_or_default();
     if !changed.is_empty() {
         let shown: Vec<String> = changed.iter().take(12).map(|f| format!("`{f}`")).collect();
         let more = changed.len().saturating_sub(12);
@@ -639,7 +635,8 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
                 other => Err(format!("unexpected reply: {other:?}").into()),
             }
         };
-        send(text, true, true)?;
+        let safe_text = iskra_config::agents::sanitize_paste_text(&text);
+        send(safe_text, true, true)?;
         if submit {
             send("\r".to_string(), false, false)?;
         }

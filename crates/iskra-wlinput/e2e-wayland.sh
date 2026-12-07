@@ -41,10 +41,24 @@ cleanup() {
   # nixpkgs' sway is a wrapper that forks the compositor, so ask the compositor itself to exit.
   [ -n "${SWAYSOCK:-}" ] && swaymsg exit >/dev/null 2>&1 || true
   [ -n "$SWAY_PID" ] && kill "$SWAY_PID" 2>/dev/null || true
+  local _i alive pid
+  for _i in 1 2 3 4 5 6 7 8 9 10; do
+    alive=0
+    for pid in "$GUI_PID" "$SERVER_PID" "$SWAY_PID"; do
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        alive=1
+      fi
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 0.1
+  done
+  for pid in "$GUI_PID" "$SERVER_PID" "$SWAY_PID"; do
+    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+  done
   wait 2>/dev/null || true
   rm -rf "$RUN"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 export XDG_RUNTIME_DIR="$RUN"
 unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY ISKRA_SESSION ISKRA_PANE ISKRA_TAB
@@ -89,7 +103,7 @@ on_screen() { screen | grep -qF -- "$1"; }
 clipboard_is() { [ "$(wl-paste -n 2>/dev/null)" = "$1" ]; }
 xdg_opened() { grep -qxF -- "$1" "$RUN/xdg-open.log" 2>/dev/null; }
 shot() { grim "$OUT/$1.png"; }
-differs() { ! cmp -s "$OUT/$1.png" "$OUT/$2.png"; }
+differs() { [ -s "$OUT/$1.png" ] && [ -s "$OUT/$2.png" ] && ! cmp -s "$OUT/$1.png" "$OUT/$2.png"; }
 title_is() { swaymsg -t get_tree | grep -qF "\"name\": \"$1"; }
 fresh() { # clear the prompt line and the screen
   K key:ctrl+c key:ctrl+l
@@ -112,7 +126,18 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
 SWAY_PID=$!
 until_true test -S "$RUN/wayland-1" || { echo "sway did not start" >&2; tail -20 "$OUT/sway.log" >&2; exit 1; }
 export WAYLAND_DISPLAY=wayland-1
-export SWAYSOCK; SWAYSOCK="$(ls "$RUN"/sway-ipc.*.sock)"
+sway_sock_ready() {
+  local s
+  for s in "$RUN"/sway-ipc.*.sock; do
+    if [ -S "$s" ]; then
+      SWAYSOCK="$s"
+      return 0
+    fi
+  done
+  return 1
+}
+until_true sway_sock_ready || { echo "sway IPC socket did not appear" >&2; tail -20 "$OUT/sway.log" >&2; exit 1; }
+export SWAYSOCK
 
 # Started here rather than by the GUI, so cleanup knows its pid.
 "$BIN/iskra-server" --socket "$ISKRA_SOCKET" --config "$ISKRA_CONFIG" > "$OUT/server.log" 2>&1 &

@@ -477,20 +477,27 @@ fn pane_text(core: &AppCore, pane: PaneId) -> String {
 /// `"ctrl+shift+h"` → modifiers, physical key and the text it types (none with Ctrl/Alt/Logo).
 fn parse_chord(chord: &str) -> (InputMods, Key, Option<char>) {
     let mut mods = InputMods::default();
-    let mut parts: Vec<&str> = chord.split('+').collect();
-    // A trailing `+` is the plus key itself ("ctrl++").
-    let key_tok = match parts.pop() {
-        Some("") => "+",
-        Some(tok) => tok,
-        None => panic!("empty chord"),
+    // Handle literal `+` ("+") and modified `+` ("ctrl++", "ctrl+shift++") without producing
+    // spurious empty modifier tokens.
+    let (mods_part, key_tok) = if chord == "+" {
+        ("", "+")
+    } else if let Some(prefix) = chord.strip_suffix("++") {
+        (prefix, "+")
+    } else if let Some((prefix, key)) = chord.rsplit_once('+') {
+        (prefix, key)
+    } else {
+        ("", chord)
     };
-    for part in parts {
-        match part {
-            "ctrl" => mods.ctrl = true,
-            "alt" => mods.alt = true,
-            "shift" => mods.shift = true,
-            "logo" | "super" => mods.logo = true,
-            other => panic!("unknown modifier {other:?} in chord {chord:?}"),
+    assert!(!key_tok.is_empty(), "empty chord {chord:?}");
+    if !mods_part.is_empty() {
+        for part in mods_part.split('+') {
+            match part {
+                "ctrl" => mods.ctrl = true,
+                "alt" => mods.alt = true,
+                "shift" => mods.shift = true,
+                "logo" | "super" => mods.logo = true,
+                other => panic!("unknown modifier {other:?} in chord {chord:?}"),
+            }
         }
     }
     let named = match key_tok {
@@ -613,4 +620,24 @@ fn us_key(ch: char) -> Option<(Key, bool)> {
         '?' => (Key::Slash, true),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chord_handles_literal_plus_keys() {
+        let (mods, key, ch) = parse_chord("ctrl++");
+        assert!(mods.ctrl);
+        assert!(mods.shift);
+        assert_eq!(key, Key::Equal);
+        assert_eq!(ch, None);
+
+        let (mods, key, ch) = parse_chord("+");
+        assert!(!mods.ctrl);
+        assert!(mods.shift);
+        assert_eq!(key, Key::Equal);
+        assert_eq!(ch, Some('+'));
+    }
 }

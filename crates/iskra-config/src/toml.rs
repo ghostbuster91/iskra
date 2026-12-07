@@ -83,11 +83,14 @@ pub fn parse(input: &str) -> Result<Table, ParseError> {
     parser.parse_document()
 }
 
+const MAX_NESTING_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     line: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -97,6 +100,7 @@ impl<'a> Parser<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             line: 1,
+            depth: 0,
         }
     }
 
@@ -193,8 +197,9 @@ impl<'a> Parser<'a> {
                 if self.bump() != Some(b']') {
                     return Err(self.err("expected `]` to close table header"));
                 }
+                let stmt_line = self.line;
                 self.skip_rest_of_line()?;
-                ensure_table_path(&mut root, &path, self.line)?;
+                ensure_table_path(&mut root, &path, stmt_line)?;
                 current_path = path;
             } else {
                 let key_path = self.parse_key_path()?;
@@ -204,11 +209,12 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_inline_ws();
                 let val = self.parse_value()?;
+                let stmt_line = self.line;
                 self.skip_rest_of_line()?;
 
                 let mut full_path = current_path.clone();
                 full_path.extend(key_path);
-                insert_path(&mut root, &full_path, val, self.line)?;
+                insert_path(&mut root, &full_path, val, stmt_line)?;
             }
         }
 
@@ -339,7 +345,11 @@ impl<'a> Parser<'a> {
         if self.pos + digits > self.bytes.len() {
             return Err(self.err("incomplete unicode escape"));
         }
-        let hex = &self.src[self.pos..self.pos + digits];
+        let raw = &self.bytes[self.pos..self.pos + digits];
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.err("invalid unicode escape"));
+        }
+        let hex = std::str::from_utf8(raw).map_err(|_| self.err("invalid unicode escape"))?;
         let code = u32::from_str_radix(hex, 16)
             .map_err(|_| self.err(format!("invalid unicode escape `{hex}`")))?;
         self.pos += digits;
@@ -403,58 +413,74 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Value, ParseError> {
-        self.bump(); // '['
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            if self.peek() == Some(b']') {
-                self.bump();
-                return Ok(Value::Array(items));
-            }
-            items.push(self.parse_value()?);
-            self.skip_ws_and_comments();
-            match self.peek() {
-                Some(b',') => {
-                    self.bump();
-                }
-                Some(b']') => {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(self.err("maximum TOML nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let res = (|| {
+            self.bump(); // '['
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws_and_comments();
+                if self.peek() == Some(b']') {
                     self.bump();
                     return Ok(Value::Array(items));
                 }
-                _ => return Err(self.err("expected `,` or `]` in array")),
+                items.push(self.parse_value()?);
+                self.skip_ws_and_comments();
+                match self.peek() {
+                    Some(b',') => {
+                        self.bump();
+                    }
+                    Some(b']') => {
+                        self.bump();
+                        return Ok(Value::Array(items));
+                    }
+                    _ => return Err(self.err("expected `,` or `]` in array")),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_inline_table(&mut self) -> Result<Value, ParseError> {
-        self.bump(); // '{'
-        let mut tbl = Table::new();
-        loop {
-            self.skip_inline_ws();
-            if self.peek() == Some(b'}') {
-                self.bump();
-                return Ok(Value::Table(tbl));
-            }
-            let key_path = self.parse_key_path()?;
-            self.skip_inline_ws();
-            if self.bump() != Some(b'=') {
-                return Err(self.err("expected `=` in inline table"));
-            }
-            self.skip_inline_ws();
-            let val = self.parse_value()?;
-            insert_path(&mut tbl, &key_path, val, self.line)?;
-            self.skip_inline_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.bump();
-                }
-                Some(b'}') => {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(self.err("maximum TOML nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let res = (|| {
+            self.bump(); // '{'
+            let mut tbl = Table::new();
+            loop {
+                self.skip_inline_ws();
+                if self.peek() == Some(b'}') {
                     self.bump();
                     return Ok(Value::Table(tbl));
                 }
-                _ => return Err(self.err("expected `,` or `}` in inline table")),
+                let key_path = self.parse_key_path()?;
+                self.skip_inline_ws();
+                if self.bump() != Some(b'=') {
+                    return Err(self.err("expected `=` in inline table"));
+                }
+                self.skip_inline_ws();
+                let val = self.parse_value()?;
+                insert_path(&mut tbl, &key_path, val, self.line)?;
+                self.skip_inline_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.bump();
+                    }
+                    Some(b'}') => {
+                        self.bump();
+                        return Ok(Value::Table(tbl));
+                    }
+                    _ => return Err(self.err("expected `,` or `}` in inline table")),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 }
 
@@ -501,6 +527,14 @@ fn insert_path(
                 });
             }
         }
+    }
+    if let Some(existing) = cur.get(last)
+        && (matches!(existing, Value::Table(_)) || matches!(val, Value::Table(_)))
+    {
+        return Err(ParseError {
+            line,
+            message: format!("cannot redefine `{last}` between table and value"),
+        });
     }
     cur.insert(last.clone(), val);
     Ok(())
