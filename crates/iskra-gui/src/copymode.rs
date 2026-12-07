@@ -181,6 +181,7 @@ impl CopyMode {
         self.entered_for_prompt = false;
         self.pending_g = false;
         self.pending_find = None;
+        self.last_mouse_selection = None;
         self.cursor = cursor;
         self.visual = Some(VisualSelection {
             anchor,
@@ -388,6 +389,7 @@ impl CopyMode {
         let sr = start_row.min(max_row);
         let er = end_row.min(max_row);
         let (sr, er) = if sr <= er { (sr, er) } else { (er, sr) };
+        self.last_mouse_selection = None;
         self.visual = Some(VisualSelection::new((sr, 0), SelectionMode::Line));
         self.cursor = (er, max_col);
         self.ensure_cursor_visible_cmd(frame, sb)
@@ -399,7 +401,10 @@ impl CopyMode {
         let max_col = frame.cols.saturating_sub(1);
         self.cursor.0 = self.cursor.0.min(max_row);
         self.cursor.1 = self.cursor.1.min(max_col);
-        if let Some(ref mut vis) = self.visual {
+        for vis in [&mut self.visual, &mut self.last_mouse_selection]
+            .into_iter()
+            .flatten()
+        {
             vis.anchor.0 = vis.anchor.0.min(max_row);
             vis.anchor.1 = vis.anchor.1.min(max_col);
             if let Some((ref mut wl, ref mut wr)) = vis.anchor_word {

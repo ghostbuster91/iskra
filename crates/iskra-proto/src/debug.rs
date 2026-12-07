@@ -4,7 +4,7 @@
 //! typed keys, pasted text and screen contents stay out of them. Read once at startup; when unset,
 //! every log site is a single branch on a `Copy` enum.
 
-use crate::{ClientMsg, ServerMsg};
+use crate::{ClientMsg, ServerMsg, WireReply, WireRequest};
 
 /// How much protocol traffic `ISKRA_DEBUG_IPC` logs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,6 +132,47 @@ impl ClientMsg {
                 | Self::FrameAck { .. }
         )
     }
+
+    /// A short, payload-free detail worth logging next to the name, if any.
+    pub fn debug_detail(&self) -> Option<String> {
+        match self {
+            Self::Request { id, request } => Some(format!("id={} {}", id.0, request.name())),
+            _ => None,
+        }
+    }
+}
+
+impl WireRequest {
+    /// The variant name, for logs.
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ExtractRange { .. } => "ExtractRange",
+            Self::SendText { .. } => "SendText",
+        }
+    }
+}
+
+impl WireReply {
+    /// The variant name, for logs.
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ok => "Ok",
+            Self::Error { .. } => "Error",
+            Self::SendRefused { .. } => "SendRefused",
+            Self::ExtractedText { .. } => "ExtractedText",
+        }
+    }
+
+    /// A short, payload-free detail worth logging next to the name, if any.
+    pub fn debug_detail(&self) -> Option<String> {
+        match self {
+            Self::Error { message } => Some(format!("message={message:?}")),
+            Self::SendRefused { reason, .. } => Some(format!("reason={reason:?}")),
+            Self::Ok | Self::ExtractedText { .. } => None,
+        }
+    }
 }
 
 impl ServerMsg {
@@ -189,9 +230,9 @@ impl ServerMsg {
             Self::Error { message } => Some(format!("message={message:?}")),
             Self::SendRefused { reason, .. } => Some(format!("reason={reason:?}")),
             Self::Event(ev) => Some(format!("event={}", ev.kind.event_name())),
-            Self::Reply { id, msg } => Some(match msg.debug_detail() {
-                Some(detail) => format!("id={} {} {detail}", id.0, msg.name()),
-                None => format!("id={} {}", id.0, msg.name()),
+            Self::Reply { id, reply } => Some(match reply.debug_detail() {
+                Some(detail) => format!("id={} {} {detail}", id.0, reply.name()),
+                None => format!("id={} {}", id.0, reply.name()),
             }),
             _ => None,
         }
@@ -217,5 +258,46 @@ mod tests {
         assert!(IpcDebug::Control.logs(false));
         assert!(!IpcDebug::Control.logs(true));
         assert!(IpcDebug::All.logs(true));
+    }
+
+    #[test]
+    fn request_and_reply_debug_details_omit_payloads() {
+        use crate::{ClientMsg, PaneId, RequestId, ServerMsg, WireReply, WireRequest};
+
+        let req = ClientMsg::Request {
+            id: RequestId(12),
+            request: WireRequest::SendText {
+                pane: PaneId(1),
+                text: "secret-payload".to_string(),
+                refuse_if_waiting: true,
+                bracketed: true,
+                require_bracketed: true,
+            },
+        };
+        assert_eq!(req.debug_detail().as_deref(), Some("id=12 SendText"));
+
+        let reply = ServerMsg::Reply {
+            id: RequestId(12),
+            reply: WireReply::SendRefused {
+                pane: PaneId(1),
+                reason: "agent_waiting".to_string(),
+            },
+        };
+        assert_eq!(
+            reply.debug_detail().as_deref(),
+            Some("id=12 SendRefused reason=\"agent_waiting\"")
+        );
+
+        let extracted = ServerMsg::Reply {
+            id: RequestId(13),
+            reply: WireReply::ExtractedText {
+                pane: PaneId(1),
+                text: "secret-screen-text".to_string(),
+            },
+        };
+        assert_eq!(
+            extracted.debug_detail().as_deref(),
+            Some("id=13 ExtractedText")
+        );
     }
 }

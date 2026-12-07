@@ -19,8 +19,8 @@ use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
     WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WirePlacement, WireProgressState, WireScrollbar, WireTurnMeta, WireUiPromptResult,
-    WireViewport,
+    WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta,
+    WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{Frame, Key, Rgb};
 
@@ -1276,7 +1276,16 @@ impl AppCore {
                         .is_some_and(|m| m.origin == ModalOrigin::ReplyNote)
                     {
                         self.modal = None;
+                        self.request_redraw();
                     }
+                }
+                if self
+                    .modal
+                    .as_ref()
+                    .is_some_and(|m| m.origin == ModalOrigin::ReviewNotes(pane))
+                {
+                    self.modal = None;
+                    self.request_redraw();
                 }
                 self.agent_seen.remove(&pane);
                 self.focus_recency.remove(&pane);
@@ -2281,7 +2290,7 @@ impl AppCore {
                 };
                 self.execute_copy_command(pane, cmd);
             }
-            ServerMsg::Reply { id, msg } => self.handle_reply(id, *msg),
+            ServerMsg::Reply { id, reply } => self.handle_reply(id, reply),
             ServerMsg::CommandOutputRange {
                 pane, text, turn, ..
             } if self
@@ -2717,7 +2726,7 @@ impl AppCore {
         };
         let pane = target.pane;
         self.request(
-            ClientMsg::SendText {
+            WireRequest::SendText {
                 pane,
                 text: payload,
                 refuse_if_waiting: true,
@@ -2728,27 +2737,36 @@ impl AppCore {
         );
     }
 
-    /// Send `msg` as a `ClientMsg::Request`; [`Self::handle_reply`] finishes `pending` when the
-    /// server answers it.
-    pub fn request(&mut self, msg: ClientMsg, pending: PendingRequest) {
+    /// Send `request` as a `ClientMsg::Request`; [`Self::handle_reply`] finishes `pending` when
+    /// the server answers it.
+    pub fn request(&mut self, request: WireRequest, pending: PendingRequest) {
         let id = RequestId(self.next_request_id);
         self.next_request_id += 1;
+        if let Err(err) = self.client.send(&ClientMsg::Request { id, request }) {
+            if let PendingRequest::AgentSend { notes, .. } = pending {
+                if let Some(n) = notes {
+                    self.notes_sending.remove(&n.source);
+                }
+                self.show_toast(
+                    "Not sent to agent",
+                    err.to_string(),
+                    Duration::from_millis(2600),
+                );
+            }
+            return;
+        }
         self.pending_requests.insert(id, pending);
-        let _ = self.client.send(&ClientMsg::Request {
-            id,
-            msg: Box::new(msg),
-        });
     }
 
     /// The server answered request `id`.
-    pub fn handle_reply(&mut self, id: RequestId, reply: ServerMsg) {
+    pub fn handle_reply(&mut self, id: RequestId, reply: WireReply) {
         let Some(pending) = self.pending_requests.remove(&id) else {
             return; // given up on (its pane exited, or the session changed)
         };
         match pending {
             PendingRequest::Extract { pane, purpose } => {
                 // Anything but the text means the pane is gone: nothing to yank or quote.
-                if let ServerMsg::ExtractedText { text, .. } = reply {
+                if let WireReply::ExtractedText { text, .. } = reply {
                     match purpose {
                         ExtractFor::Yank(exit_cm) => self.finish_yank(text, exit_cm),
                         ExtractFor::Note => self.begin_note(pane, &text),
@@ -2767,13 +2785,13 @@ impl AppCore {
         &mut self,
         target: &agent_send::AgentCandidate,
         notes: Option<NotesSend>,
-        reply: ServerMsg,
+        reply: WireReply,
     ) {
         if let Some(n) = &notes {
             self.notes_sending.remove(&n.source);
         }
         match reply {
-            ServerMsg::Ok => {
+            WireReply::Ok => {
                 if let Some(n) = notes
                     && let Some(list) = self.reply_notes.get_mut(&n.source)
                 {
@@ -2788,11 +2806,11 @@ impl AppCore {
                     Duration::from_millis(1400),
                 );
             }
-            ServerMsg::SendRefused { reason, .. } => self.show_send_refused(&reason),
-            ServerMsg::Error { message } => {
+            WireReply::SendRefused { reason, .. } => self.show_send_refused(&reason),
+            WireReply::Error { message } => {
                 self.show_toast("Not sent to agent", message, Duration::from_millis(2600))
             }
-            _ => {}
+            WireReply::ExtractedText { .. } => {}
         }
         self.request_redraw();
     }
@@ -3015,7 +3033,7 @@ impl AppCore {
                 mode,
             } => {
                 self.request(
-                    ClientMsg::ExtractRange {
+                    WireRequest::ExtractRange {
                         pane,
                         start_row,
                         start_col,
@@ -3097,7 +3115,7 @@ impl AppCore {
                 mode,
             } => {
                 self.request(
-                    ClientMsg::ExtractRange {
+                    WireRequest::ExtractRange {
                         pane,
                         start_row,
                         start_col,
@@ -3131,7 +3149,7 @@ impl AppCore {
                 mode,
             } => {
                 self.request(
-                    ClientMsg::ExtractRange {
+                    WireRequest::ExtractRange {
                         pane,
                         start_row,
                         start_col,
@@ -3232,6 +3250,9 @@ impl AppCore {
             return;
         }
         let key = event.key;
+        if is_modifier_key(key) {
+            return;
+        }
         // Allow `Ctrl+Shift+C` to yank the active Copy Mode visual selection too.
         if self.modifiers.ctrl
             && self.modifiers.shift
@@ -4493,6 +4514,7 @@ impl AppCore {
                         {
                             cm.cursor = abs_pos;
                             cm.visual = None;
+                            cm.last_mouse_selection = None;
                             cm.flash = None;
                             cm.search.editing = false;
                             cm.entered_for_prompt = false;

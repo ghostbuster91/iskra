@@ -1599,13 +1599,57 @@ pub enum ClientMsg {
         session: String,
         viewport: WireViewport,
     },
-    /// `msg`, whose answer comes back as one `ServerMsg::Reply { id, .. }`, so a client with many
-    /// requests in flight on one connection knows which one it answers. Only `SendText` and
-    /// `ExtractRange` can be wrapped; anything else is answered with a wrapped `Error`.
+    /// A request whose answer comes back as one `ServerMsg::Reply { id, reply }`, so a client with
+    /// many requests in flight on one connection knows which one it answers (ADR-0018).
     Request {
         id: RequestId,
-        msg: Box<ClientMsg>,
+        request: WireRequest,
     },
+}
+
+/// Requests that can be sent with a [`RequestId`] via [`ClientMsg::Request`] (ADR-0018).
+///
+/// Non-recursive by construction (unlike wrapping `Box<ClientMsg>`), so unsupported requests are
+/// unrepresentable on the wire and nested `Request` frames cannot overflow the daemon's stack
+/// during `postcard` deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireRequest {
+    ExtractRange {
+        pane: PaneId,
+        start_row: u64,
+        start_col: u16,
+        end_row: u64,
+        end_col: u16,
+        mode: WireSelectionMode,
+    },
+    SendText {
+        pane: PaneId,
+        text: String,
+        refuse_if_waiting: bool,
+        bracketed: bool,
+        require_bracketed: bool,
+    },
+}
+
+/// Answer to a [`ClientMsg::Request`], carried by [`ServerMsg::Reply`] (ADR-0018).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireReply {
+    Ok,
+    Error { message: String },
+    SendRefused { pane: PaneId, reason: String },
+    ExtractedText { pane: PaneId, text: String },
+}
+
+impl WireReply {
+    /// Convert a reply into the equivalent bare [`ServerMsg`] for unwrapped requests.
+    pub fn into_server_msg(self) -> ServerMsg {
+        match self {
+            Self::Ok => ServerMsg::Ok,
+            Self::Error { message } => ServerMsg::Error { message },
+            Self::SendRefused { pane, reason } => ServerMsg::SendRefused { pane, reason },
+            Self::ExtractedText { pane, text } => ServerMsg::ExtractedText { pane, text },
+        }
+    }
 }
 
 /// Messages from the server. The first three variants are frozen; see [`ClientMsg`].
@@ -1759,11 +1803,10 @@ pub enum ServerMsg {
         result: WireUiPromptResult,
     },
     Ok,
-    /// The answer to `ClientMsg::Request { id, .. }`: whatever the unwrapped request would have
-    /// been answered with (`Ok`, `Error`, `SendRefused`, `ExtractedText`).
+    /// The answer to `ClientMsg::Request { id, .. }` (ADR-0018).
     Reply {
         id: RequestId,
-        msg: Box<ServerMsg>,
+        reply: WireReply,
     },
 }
 
@@ -2195,21 +2238,21 @@ mod tests {
     fn roundtrips_requests_and_their_replies() {
         let request = ClientMsg::Request {
             id: RequestId(41),
-            msg: Box::new(ClientMsg::ExtractRange {
+            request: WireRequest::ExtractRange {
                 pane: PaneId(3),
                 start_row: 10,
                 start_col: 0,
                 end_row: 12,
                 end_col: 4,
                 mode: WireSelectionMode::Line,
-            }),
+            },
         };
         let reply = ServerMsg::Reply {
             id: RequestId(41),
-            msg: Box::new(ServerMsg::SendRefused {
+            reply: WireReply::SendRefused {
                 pane: PaneId(3),
                 reason: "agent_waiting".to_string(),
-            }),
+            },
         };
         let mut wire = Vec::new();
         encode_frame(&request, &mut wire).unwrap();

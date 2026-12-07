@@ -26,8 +26,8 @@ use iskra_proto::{
     PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
     SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
-    WireEvent, WireEventKind, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult,
-    WireViewport,
+    WireEvent, WireEventKind, WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind,
+    WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -661,6 +661,11 @@ impl ServerState {
                 if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
                     if matches!(msg, ClientMsg::RespondUiPrompt { .. }) {
                         eprintln!("[iskra:ipc] srv client={client_id} recv {}", msg.name());
+                    } else if let Some(detail) = msg.debug_detail() {
+                        eprintln!(
+                            "[iskra:ipc] srv client={client_id} recv {} bytes={len} {detail}",
+                            msg.name()
+                        );
                     } else {
                         eprintln!(
                             "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
@@ -1378,25 +1383,43 @@ impl ServerState {
                     );
                 }
             }
-            msg @ (ClientMsg::ExtractRange { .. } | ClientMsg::SendText { .. }) => {
-                if let Some(reply) = self.answer_request(msg) {
-                    self.send_to_client(client_id, &reply);
-                }
+            ClientMsg::ExtractRange {
+                pane,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => {
+                let reply = self.answer_request(WireRequest::ExtractRange {
+                    pane,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    mode,
+                });
+                self.send_to_client(client_id, &reply.into_server_msg());
             }
-            ClientMsg::Request { id, msg } => {
-                let name = msg.name();
-                let reply = self
-                    .answer_request(*msg)
-                    .unwrap_or_else(|| ServerMsg::Error {
-                        message: format!("{name} cannot be sent as a request"),
-                    });
-                self.send_to_client(
-                    client_id,
-                    &ServerMsg::Reply {
-                        id,
-                        msg: Box::new(reply),
-                    },
-                );
+            ClientMsg::SendText {
+                pane,
+                text,
+                refuse_if_waiting,
+                bracketed,
+                require_bracketed,
+            } => {
+                let reply = self.answer_request(WireRequest::SendText {
+                    pane,
+                    text,
+                    refuse_if_waiting,
+                    bracketed,
+                    require_bracketed,
+                });
+                self.send_to_client(client_id, &reply.into_server_msg());
+            }
+            ClientMsg::Request { id, request } => {
+                let reply = self.answer_request(request);
+                self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
             }
             ClientMsg::JumpPrompt { pane, delta } => {
                 let moved = if let Some(p) = self.panes.get_mut(&pane) {
@@ -2902,21 +2925,20 @@ impl ServerState {
         true
     }
 
-    /// The answer to a request that can also arrive wrapped in `ClientMsg::Request`; `None` for
-    /// any other message.
-    fn answer_request(&mut self, msg: ClientMsg) -> Option<ServerMsg> {
-        let not_found = |pane: PaneId| ServerMsg::Error {
+    /// The answer to a request, shared by both bare messages and `ClientMsg::Request`.
+    fn answer_request(&mut self, request: WireRequest) -> WireReply {
+        let not_found = |pane: PaneId| WireReply::Error {
             message: format!("pane {} not found", pane.0),
         };
-        match msg {
-            ClientMsg::ExtractRange {
+        match request {
+            WireRequest::ExtractRange {
                 pane,
                 start_row,
                 start_col,
                 end_row,
                 end_col,
                 mode,
-            } => Some(match self.panes.get(&pane) {
+            } => match self.panes.get(&pane) {
                 Some(p) => {
                     let text = p.terminal.extract_screen_range(
                         start_row,
@@ -2925,11 +2947,11 @@ impl ServerState {
                         end_col,
                         wire_selection_mode_to_extract(mode),
                     );
-                    ServerMsg::ExtractedText { pane, text }
+                    WireReply::ExtractedText { pane, text }
                 }
                 None => not_found(pane),
-            }),
-            ClientMsg::SendText {
+            },
+            WireRequest::SendText {
                 pane,
                 text,
                 refuse_if_waiting,
@@ -2937,23 +2959,23 @@ impl ServerState {
                 require_bracketed,
             } => {
                 let Some(p) = self.panes.get_mut(&pane) else {
-                    return Some(not_found(pane));
+                    return not_found(pane);
                 };
                 if refuse_if_waiting
                     && p.status_store
                         .effective_status()
                         .is_some_and(|st| st.state == WireAgentState::Waiting)
                 {
-                    return Some(ServerMsg::SendRefused {
+                    return WireReply::SendRefused {
                         pane,
                         reason: "agent_waiting".to_string(),
-                    });
+                    };
                 }
                 if require_bracketed && !p.terminal.bracketed_paste_enabled() {
-                    return Some(ServerMsg::SendRefused {
+                    return WireReply::SendRefused {
                         pane,
                         reason: "bracketed_paste_disabled".to_string(),
-                    });
+                    };
                 }
                 let queued = if bracketed || require_bracketed {
                     // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
@@ -2963,14 +2985,13 @@ impl ServerState {
                     p.pty.queue_write(text.as_bytes())
                 };
                 if !queued {
-                    return Some(ServerMsg::Error {
+                    return WireReply::Error {
                         message: format!("pane {} input buffer is full", pane.0),
-                    });
+                    };
                 }
                 p.immediate_flush_requested = true;
-                Some(ServerMsg::Ok)
+                WireReply::Ok
             }
-            _ => None,
         }
     }
 
@@ -7465,39 +7486,73 @@ mod tests {
             Some(ServerMsg::SendRefused { pane: p, reason }) if p == pane && reason == "agent_waiting"
         ));
 
-        // The same paste as a request: the refusal comes back wrapped with the request's id. A
-        // message that can't be a request is still answered, with a wrapped error.
+        // The same paste as a request: the refusal comes back wrapped with the request's id.
+        // ExtractRange as a request returns ExtractedText for a live pane and Error for a missing
+        // one, each tagged with its own id.
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Request {
                 id: RequestId(7),
-                msg: Box::new(ClientMsg::SendText {
+                request: WireRequest::SendText {
                     pane,
                     text: "blocked\n".to_string(),
                     refuse_if_waiting: true,
                     bracketed: false,
                     require_bracketed: false,
-                }),
+                },
             },
         )
         .unwrap();
         assert!(matches!(
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
-            Some(ServerMsg::Reply { id: RequestId(7), msg })
-                if matches!(*msg, ServerMsg::SendRefused { ref reason, .. } if reason == "agent_waiting")
+            Some(ServerMsg::Reply {
+                id: RequestId(7),
+                reply: WireReply::SendRefused { ref reason, .. }
+            }) if reason == "agent_waiting"
         ));
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::Request {
                 id: RequestId(8),
-                msg: Box::new(ClientMsg::QueryAttention),
+                request: WireRequest::ExtractRange {
+                    pane,
+                    start_row: 0,
+                    start_col: 0,
+                    end_row: 0,
+                    end_col: 0,
+                    mode: iskra_proto::WireSelectionMode::Line,
+                },
             },
         )
         .unwrap();
         assert!(matches!(
             read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
-            Some(ServerMsg::Reply { id: RequestId(8), msg })
-                if matches!(*msg, ServerMsg::Error { .. })
+            Some(ServerMsg::Reply {
+                id: RequestId(8),
+                reply: WireReply::ExtractedText { pane: p, .. }
+            }) if p == pane
+        ));
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Request {
+                id: RequestId(9),
+                request: WireRequest::ExtractRange {
+                    pane: PaneId(999_999),
+                    start_row: 0,
+                    start_col: 0,
+                    end_row: 0,
+                    end_col: 0,
+                    mode: iskra_proto::WireSelectionMode::Line,
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Reply {
+                id: RequestId(9),
+                reply: WireReply::Error { .. }
+            })
         ));
 
         // Emit standard OSC 7501 `state=done:app=claude-code:msg=<base64("all green")>` through the PTY

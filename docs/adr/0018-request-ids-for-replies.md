@@ -25,15 +25,16 @@ The options were:
 
 ## Decision
 
-Add a request id (option 3) as a generic wrapper rather than a field on each message:
+Add a request id (option 3) with non-recursive request/reply enums rather than a field on each
+message or a self-recursive `Box<ClientMsg>` / `Box<ServerMsg>`:
 
-- `ClientMsg::Request { id: RequestId, msg: Box<ClientMsg> }`: the client picks the id.
-- `ServerMsg::Reply { id: RequestId, msg: Box<ServerMsg> }`: the server answers a wrapped request
-  with exactly one reply carrying the same id, wrapping whatever it would have answered the bare
-  message with.
-- Only messages with a single direct answer can be wrapped. Today that is `SendText` and
-  `ExtractRange`, answered by one server function (`answer_request`) shared by the bare and wrapped
-  paths. Anything else is answered with a wrapped `Error`, so a request never goes unanswered.
+- `ClientMsg::Request { id: RequestId, request: WireRequest }`: the client picks the id.
+- `ServerMsg::Reply { id: RequestId, reply: WireReply }`: the server answers each request with
+  exactly one reply carrying the same id.
+- Only messages with a single direct answer belong in `WireRequest` (`SendText` and `ExtractRange`
+  today), answered by one server function (`answer_request`) shared by the bare and wrapped paths.
+  Unsupported requests are unrepresentable on the wire, and because `WireRequest`/`WireReply` are
+  non-recursive, nested frames cannot overflow the daemon's stack during `postcard` deserialization.
 - Bare messages behave as before. The CLI keeps one request per connection and doesn't wrap.
 - The GUI keeps `pending_requests: HashMap<RequestId, PendingRequest>` saying what each request was
   for, and finishes it when its reply arrives. A pane exiting or a session switch drops pending
@@ -46,9 +47,8 @@ Add a request id (option 3) as a generic wrapper rather than a field on each mes
 - The GUI knows the outcome of each paste: notes leave their pane only on `Ok`, and "Sent to agent"
   appears only once the server took the paste.
 - Requests stay on the shared connection, ordered with the user's keys.
-- New request types opt in by being answered in `answer_request`; their replies need no new
-  correlation code.
-- `Box` costs one allocation per wrapped message. Wrapped messages are user actions, never the hot
-  path; keystrokes and frames stay unwrapped.
+- New request types opt in by adding a variant to `WireRequest` (and `WireReply` if needed) and
+  answering it in `answer_request`; their replies need no new correlation code.
+- No heap indirection (`Box`) and no recursion risk on the wire.
 - A wire change: after upgrading, sessions on the v31 daemon are reached through `iskra daemons`
   (ADR-0016) until they end.

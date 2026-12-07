@@ -497,8 +497,12 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     h.type_text("c");
     h.wait_until("the note prompt", |core, _| note_prompt(core));
     h.type_text("first\n");
-    // Any other key forgets the mouse selection: `j` then `c` notes the next line.
-    h.type_text("jc");
+    // A single click elsewhere after a drag forgets the drag selection: `c` notes only the
+    // clicked line, not the span from the old drag anchor to the click.
+    h.drag(row, col + 10, col + 17);
+    let (gamma_row, gamma_col) = h.locate_line("gamma-three");
+    h.click(gamma_row, gamma_col, 1, InputMods::default());
+    h.type_text("c");
     h.wait_until("the second note prompt", |core, _| note_prompt(core));
     h.type_text("second\n");
     assert_eq!(
@@ -527,6 +531,47 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     assert_eq!(
         noted(h.core()),
         vec![("alpha-one".to_string(), "first".to_string())]
+    );
+}
+
+#[test]
+fn copy_mode_notes_a_scrollback_spanning_selection() {
+    let mut h = Harness::start("copy_mode_notes_a_scrollback_spanning_selection");
+    let pane = h.core().focused_pane.expect("attached");
+    // Print enough lines to push `scroll-start` well above the visible viewport so extracting
+    // from `scroll-end` to `scroll-start` must go through `ClientMsg::Request(ExtractRange)`.
+    h.type_text("printf 'scroll-start\\n'; seq 1 120; printf 'scroll-end\\n'\n");
+    h.wait_line("scroll-end");
+
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    // Select from `scroll-end` all the way to the top of scrollback, then note it.
+    h.type_text("kVgg");
+    h.wait_until("scrolled to top of scrollback", |core, _| {
+        let sb = core.pane_scrollbars.get(&pane)?;
+        (sb.offset == 0 && core.frames.contains_key(&pane)).then_some(())
+    });
+    h.type_text("c");
+    h.wait_until("the note prompt from server ExtractRange", |core, _| {
+        let modal = core.modal.as_ref()?;
+        (modal.origin == ModalOrigin::ReplyNote).then_some(())
+    });
+    h.type_text("spans scrollback\n");
+    let notes = h
+        .core()
+        .reply_notes
+        .get(&pane)
+        .expect("a note stored on the pane");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].quote.contains("scroll-start") && notes[0].quote.contains("scroll-end"),
+        "expected scrollback-spanning quote, got: {:?}",
+        notes[0].quote
+    );
+    assert_eq!(notes[0].note, "spans scrollback");
+    assert!(
+        h.core().pending_requests.is_empty(),
+        "completed ExtractRange request leaves pending_requests"
     );
 }
 

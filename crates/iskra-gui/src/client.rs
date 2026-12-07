@@ -82,6 +82,8 @@ impl ServerClient {
         if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency()) {
             if matches!(msg, ClientMsg::RespondUiPrompt { .. }) {
                 eprintln!("[iskra:ipc] gui send {}", msg.name());
+            } else if let Some(detail) = msg.debug_detail() {
+                eprintln!("[iskra:ipc] gui send {} bytes={len} {detail}", msg.name());
             } else {
                 eprintln!("[iskra:ipc] gui send {} bytes={len}", msg.name());
             }
