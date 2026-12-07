@@ -68,6 +68,8 @@ const MAX_TERM_ROWS: u16 = 512;
 /// Hard upper bounds on concurrent sessions and panes in one daemon.
 const MAX_SESSIONS: usize = 128;
 const MAX_PANES: usize = 512;
+const STALL_OFF_WAIT_ERROR: &str =
+    "stall detection is off: set `[agents] stall_after` to wait for a stall";
 
 fn clamp_term_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(1, MAX_TERM_COLS), rows.clamp(1, MAX_TERM_ROWS))
@@ -2413,9 +2415,7 @@ impl ServerState {
                     self.send_to_client(
                         client_id,
                         &ServerMsg::Error {
-                            message: "stall detection is off: set `[agents] stall_after` to wait \
-                                      for a stall"
-                                .to_string(),
+                            message: STALL_OFF_WAIT_ERROR.to_string(),
                         },
                     );
                 } else if targets.is_empty() || (states.is_empty() && !stalled) {
@@ -4090,10 +4090,34 @@ impl ServerState {
             }
             self.arm_stall_timer(pane_id);
         }
-        for sid in sessions {
-            self.broadcast_layout_and_frames(sid, false);
+        if after.is_none() && !self.waiters.is_empty() {
+            let mut rejected = Vec::new();
+            let mut kept = Vec::with_capacity(self.waiters.len());
+            for w in self.waiters.drain(..) {
+                if w.states.is_empty() && w.stalled {
+                    if self.clients.contains_key(&w.client_id) {
+                        rejected.push(w.client_id);
+                    }
+                } else {
+                    kept.push(w);
+                }
+            }
+            self.waiters = kept;
+            for cid in rejected {
+                self.send_to_client(
+                    cid,
+                    &ServerMsg::Error {
+                        message: STALL_OFF_WAIT_ERROR.to_string(),
+                    },
+                );
+            }
         }
-        self.broadcast_overview_if_needed();
+        if !sessions.is_empty() {
+            for sid in sessions {
+                self.broadcast_layout_and_frames(sid, false);
+            }
+            self.broadcast_overview_if_needed();
+        }
     }
 
     /// An in-band `OSC 7502` message (independent of `OSC 7501`).
@@ -4535,7 +4559,7 @@ impl ServerState {
         items.sort_by_key(|it| {
             (
                 it.status.attention_rank(),
-                it.status.state_since_ms,
+                it.status.age_since_ms(),
                 it.session.0,
                 it.pane.0,
             )
@@ -8992,12 +9016,110 @@ mod tests {
         // A threshold the quiet time hasn't reached clears the stall; so does turning it off.
         reload(&mut ctl, "1h");
         assert_eq!(attention(&mut ctl), Vec::new());
+
+        // An in-flight stall-only waiter fails when reload disables stall detection.
+        let mut pending = srv.connect();
+        write_frame_blocking(&mut pending, &wait_stall).unwrap();
+        // Round-trip on the same stream guarantees WaitForStatus is queued before ReloadConfig.
+        assert!(matches!(
+            rpc(&mut pending, &ClientMsg::QueryAttention),
+            ServerMsg::AttentionQueue(_)
+        ));
+        reload(&mut ctl, "off");
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut pending).unwrap(),
+            Some(ServerMsg::Error { .. })
+        ));
+
         reload(&mut ctl, "200ms");
         crate::testing::wait_until("stalled again after re-enabling", || {
             (attention(&mut ctl) == vec![(pane, "stalled")]).then_some(())
         });
         reload(&mut ctl, "off");
         assert_eq!(attention(&mut ctl), Vec::new());
+    }
+
+    #[test]
+    fn stalled_attention_orders_by_quiet_since_not_state_since() {
+        let srv = TestServer::start_with_config("[agents]\nstall_after = \"150ms\"\n");
+        let spawn = |name: &str| {
+            let mut s = srv.connect();
+            match rpc(
+                &mut s,
+                &ClientMsg::NewSession {
+                    name: name.to_string(),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+                    pinned: true,
+                    hidden: false,
+                },
+            ) {
+                ServerMsg::PaneCreated { pane, .. } => pane,
+                other => panic!("expected PaneCreated, got {other:?}"),
+            }
+        };
+        let older_working = spawn("older");
+        let newer_working = spawn("newer");
+        let mut ctl = srv.connect();
+        let report_working = |ctl: &mut UnixStream, pane: PaneId, msg: &str| {
+            assert_eq!(
+                rpc(
+                    ctl,
+                    &ClientMsg::SetAgentStatus {
+                        pane,
+                        id: None,
+                        state: Some(WireAgentState::Working),
+                        kind: None,
+                        progress: None,
+                        app: Some("claude-code".into()),
+                        title: None,
+                        message: msg.into(),
+                    }
+                ),
+                ServerMsg::Ok
+            );
+        };
+        let wait_stalled = |pane: PaneId| {
+            let mut w = srv.connect();
+            match rpc(
+                &mut w,
+                &ClientMsg::WaitForStatus {
+                    targets: vec![pane],
+                    states: Vec::new(),
+                    stalled: true,
+                    any: false,
+                },
+            ) {
+                ServerMsg::WaitResult { matched, .. } => {
+                    assert_eq!(matched.len(), 1);
+                    matched[0].1.clone()
+                }
+                other => panic!("expected WaitResult, got {other:?}"),
+            }
+        };
+
+        // `older_working` enters working first, then `newer_working` enters later and stalls.
+        report_working(&mut ctl, older_working, "step 1");
+        let _ = wait_stalled(older_working);
+        report_working(&mut ctl, newer_working, "step 1");
+        let _ = wait_stalled(newer_working);
+
+        // `older_working` re-reports working (keeps its earlier `state_since_ms`, resets quiet
+        // time) and then stalls again: now `newer_working` has been quiet longer.
+        report_working(&mut ctl, older_working, "step 2");
+        let _ = wait_stalled(older_working);
+
+        let items = match rpc(&mut ctl, &ClientMsg::QueryAttention) {
+            ServerMsg::AttentionQueue(items) => items,
+            other => panic!("expected AttentionQueue, got {other:?}"),
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].pane, newer_working);
+        assert_eq!(items[1].pane, older_working);
+        assert!(items[1].status.state_since_ms < items[0].status.state_since_ms);
+        assert!(items[0].status.quiet_since_ms < items[1].status.quiet_since_ms);
     }
 
     fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {

@@ -163,7 +163,7 @@ pub fn agent_status_glyph(st: &WireAgentStatus) -> &'static str {
 
 /// Start of the time label: time in state, or since the last status report for a stalled agent.
 pub fn agent_status_since(st: &WireAgentStatus) -> u64 {
-    st.quiet_since_ms.unwrap_or(st.state_since_ms)
+    st.age_since_ms()
 }
 
 /// Time label next to the glyph: time in state, or `stalled 12m` (since the last status report)

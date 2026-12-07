@@ -41,7 +41,7 @@ fn candidate(s: &SessionOverview, tab_name: &str, p: &PaneOverview) -> Option<Ag
         cwd: p.cwd.clone(),
         location: format!("{} · {}", s.name, tab_name),
         app: app.to_string(),
-        state: p.agent.as_ref().map_or("idle", |a| a.state.as_str()),
+        state: p.agent.as_ref().map_or("idle", |a| a.display_state()),
     })
 }
 

@@ -440,7 +440,7 @@ pub(crate) fn spawn_layout_tab(
 
 /// Start of the AGE column: time in state, or since the last report for a stalled agent.
 fn status_age_since(st: &WireAgentStatus) -> u64 {
-    st.quiet_since_ms.unwrap_or(st.state_since_ms)
+    st.age_since_ms()
 }
 
 fn format_age_ms(since_ms: u64) -> String {
@@ -747,6 +747,8 @@ fn format_event_human(ev: &WireEvent) -> String {
                     pane.0,
                     st.state.as_str()
                 )
+            } else if let Some(eff) = effective {
+                format!("pane={}{id_s} effective={}", pane.0, eff.display_state())
             } else {
                 format!("pane={}{id_s}", pane.0)
             }

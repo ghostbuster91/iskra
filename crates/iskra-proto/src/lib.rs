@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,6 +153,15 @@ impl WireAgentStatus {
             "stalled"
         } else {
             self.state.as_str()
+        }
+    }
+
+    /// Unix timestamp in milliseconds from which elapsed time is measured: when a stalled agent
+    /// went quiet, or otherwise when the record entered its current `state`.
+    pub const fn age_since_ms(&self) -> u64 {
+        match self.quiet_since_ms {
+            Some(t) => t,
+            None => self.state_since_ms,
         }
     }
 
