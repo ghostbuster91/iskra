@@ -952,15 +952,21 @@ fn zooming_a_pane_reports_its_new_size_to_an_app_that_asked_for_it_in_band() {
         Some((layout.zoomed, p.cols, p.rows))
     };
     // What the app is sent, as the tty echoes it: `CSI 48 ; rows ; cols ; height ; width t`.
+    // The echo wraps at the pane's edge.
     let reports = |screen: &str, cols: u16, rows: u16| {
-        screen.matches(&format!("^[[48;{rows};{cols};")).count()
+        screen
+            .replace('\n', "")
+            .matches(&format!("^[[48;{rows};{cols};"))
+            .count()
     };
 
     // An app that takes its size from in-band reports (mode 2048) and stays quiet, as Neovim
-    // does: it ignores SIGWINCH, so the report is all it hears of a resize.
+    // does: it ignores SIGWINCH, so the reports are all it hears of its size.
     let (_, split_cols, split_rows) = grid(h.core()).expect("pane geometry");
-    h.type_text("printf '\\033[?2048h'; echo listening; cat -v\n");
-    h.wait_line("listening");
+    h.type_text("printf '\\033[?2048h'; cat -v\n");
+    h.wait_screen("the size reported when the mode is set", |screen| {
+        reports(screen, split_cols, split_rows) == 1
+    });
 
     h.key("ctrl+b");
     h.key("z");
@@ -978,6 +984,6 @@ fn zooming_a_pane_reports_its_new_size_to_an_app_that_asked_for_it_in_band() {
         grid(core).filter(|g| *g == (false, split_cols, split_rows))
     });
     h.wait_screen("the split size reported again", |screen| {
-        reports(screen, split_cols, split_rows) == 1
+        reports(screen, split_cols, split_rows) == 2
     });
 }

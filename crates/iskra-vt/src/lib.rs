@@ -1477,6 +1477,8 @@ pub struct Terminal {
     /// `true` if `CSI ? 2026 l` (synchronized output end) was seen since the last
     /// [`Terminal::take_saw_dec2026_end`] call.
     saw_dec2026_end: bool,
+    /// Mode 2048 (in-band size reports) as it stood after the last `vt_write`.
+    in_band_resize: bool,
     /// Reusable `GhosttyRenderStateColors` buffer (784 B) avoiding per-snapshot zero-init.
     cached_colors: ffi::GhosttyRenderStateColors,
     /// `OSC 7502` begins and ends found by the scanner in the chunk being written (reused buffer).
@@ -1702,6 +1704,7 @@ impl Terminal {
             callbacks,
             osc7501: osc7501::Osc7501Scanner::default(),
             saw_dec2026_end: false,
+            in_band_resize: false,
             cached_colors: ffi::GhosttyRenderStateColors::default(),
             turn_marks: Vec::new(),
             marks: HashMap::new(),
@@ -1789,6 +1792,30 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
+        self.parse(bytes);
+        self.report_size_if_in_band_resize_was_set();
+    }
+
+    /// An app that sets mode 2048 is told the size at once, as the mode asks: it may have
+    /// stopped listening for SIGWINCH and will not ask again. `libghostty-vt` reports on
+    /// resize only, so the first report is written here, in the same form. Setting the mode
+    /// again while it is on reports nothing.
+    fn report_size_if_in_band_resize_was_set(&mut self) {
+        let on = self.mode_enabled(ffi::GHOSTTY_MODE_IN_BAND_RESIZE);
+        if on && !self.in_band_resize {
+            let cb = self.callbacks_mut();
+            let (rows, cols) = (u32::from(cb.rows), u32::from(cb.cols));
+            let report = format!(
+                "\x1b[48;{rows};{cols};{};{}t",
+                rows.saturating_mul(cb.cell_height_px),
+                cols.saturating_mul(cb.cell_width_px),
+            );
+            cb.pty_writes.push(report.into_bytes());
+        }
+        self.in_band_resize = on;
+    }
+
+    fn parse(&mut self, bytes: &[u8]) {
         // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c, and CSI ? 2026 l
         // BEFORE `ghostty_terminal_vt_write` so a capability probe (`OSC 7501;? ST`) followed by
         // a DA1 query (`CSI c`) in the same write emits the OSC 7501 reply first.
@@ -3857,6 +3884,33 @@ mod tests {
             unshifted_codepoint: 0,
         });
         assert_eq!(ctrl_enter, b"\x1b[13;5u");
+    }
+
+    #[test]
+    fn in_band_size_reports_follow_mode_2048() {
+        let replies = |term: &mut Terminal| -> Vec<u8> {
+            term.take_pty_writes().into_iter().flatten().collect()
+        };
+        let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
+        term.resize(90, 30, 10, 20);
+        assert_eq!(replies(&mut term), b"", "no report before the app asks");
+
+        // Setting the mode reports the size as it is: rows, columns, height and width in px.
+        term.vt_write(b"\x1b[?2048h");
+        assert_eq!(replies(&mut term), b"\x1b[48;30;90;600;900t");
+        term.vt_write(b"still on");
+        assert_eq!(replies(&mut term), b"");
+
+        // Each resize reports the new size in the same form.
+        term.resize(120, 40, 10, 20);
+        assert_eq!(replies(&mut term), b"\x1b[48;40;120;800;1200t");
+
+        // Off, then on again: silent while off, and a fresh report when set.
+        term.vt_write(b"\x1b[?2048l");
+        term.resize(80, 24, 10, 20);
+        assert_eq!(replies(&mut term), b"");
+        term.vt_write(b"\x1b[?2048h");
+        assert_eq!(replies(&mut term), b"\x1b[48;24;80;480;800t");
     }
 
     #[test]
