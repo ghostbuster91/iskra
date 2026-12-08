@@ -9703,4 +9703,40 @@ mod tests {
         assert_eq!(layout.viewport.grid(layout.viewport.bounds()), (100, 30));
         assert_eq!(frame, Some((100, 30)));
     }
+
+    #[test]
+    fn a_new_pane_reports_the_directory_it_was_started_in_at_once() {
+        let srv = TestServer::start();
+        let dir = srv.dir().join("work");
+        std::fs::create_dir(&dir).unwrap();
+        // `/proc` reports the resolved path once the program runs.
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = dir.to_string_lossy().into_owned();
+
+        let mut ctl = srv.connect();
+        // No waiting between the two requests: the answer must not depend on how far the new
+        // pane's program has got.
+        for n in 0..40 {
+            let name = format!("s{n}");
+            let reply = rpc(
+                &mut ctl,
+                &ClientMsg::NewSession {
+                    name: name.clone(),
+                    cols: 80,
+                    rows: 24,
+                    cwd: Some(dir.clone()),
+                    command: Vec::new(),
+                    pinned: false,
+                    hidden: false,
+                },
+            );
+            assert!(matches!(reply, ServerMsg::PaneCreated { .. }), "{reply:?}");
+            let ServerMsg::OverviewUpdate(ov) = rpc(&mut ctl, &ClientMsg::GetOverview) else {
+                panic!("expected OverviewUpdate");
+            };
+            let session = ov.iter().find(|s| s.name == name).expect("the new session");
+            let cwd = session.tabs[0].panes[0].cwd.as_deref();
+            assert_eq!(cwd, Some(dir.as_str()), "session {name}");
+        }
+    }
 }

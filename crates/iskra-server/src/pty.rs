@@ -1,5 +1,6 @@
 //! Linux pseudo-terminal (PTY) lifecycle management owned by `iskra-server`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -36,6 +37,17 @@ pub struct Pty {
     pending_write_offset: usize,
     exit_status: Option<PtyExitStatus>,
     reap_handed_off: bool,
+    /// Set until the child is seen to have run its program; see [`Pty::starting_cwd`].
+    starting: Cell<Option<Starting>>,
+}
+
+/// A child that was told where to start and may still be between `fork` and `exec`.
+struct Starting {
+    /// Read end of a close-on-exec pipe whose write end only the child holds: it reads as
+    /// "would block" until the child runs its program (or dies), and as end of file after.
+    exec_pipe: OwnedFd,
+    /// The directory the child was told to start in.
+    cwd: String,
 }
 
 impl Pty {
@@ -81,6 +93,10 @@ impl Pty {
         argv_ptrs.push(ptr::null());
 
         let cwd_c = cfg.cwd.and_then(|d| CString::new(d).ok());
+        // Lets the parent tell a child that has not reached `chdir` and `exec` yet from one that
+        // has (`starting_cwd`). Without it the pane keeps working; only that answer is missing.
+        let exec_pipe = cwd_c.as_ref().and_then(|_| exec_pipe());
+        let exec_w = exec_pipe.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
         // Build the complete child environment in the parent BEFORE `fork()` so the post-fork
         // child never allocates or acquires glibc env/malloc locks (which would deadlock when
         // background threads such as `iskra-editor-open` or `TestServer` exist).
@@ -137,8 +153,12 @@ impl Pty {
                 libc::signal(libc::SIGTTOU, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                if let Some(ref dir) = cwd_c {
-                    libc::chdir(dir.as_ptr());
+                if let Some(ref dir) = cwd_c
+                    && libc::chdir(dir.as_ptr()) != 0
+                    && exec_w >= 0
+                {
+                    // It starts in the daemon's directory after all; a byte says so.
+                    libc::write(exec_w, [0u8].as_ptr().cast(), 1);
                 }
 
                 libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
@@ -159,6 +179,13 @@ impl Pty {
         }
 
         let master = Rc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
+        // Dropping the write end here leaves the child's copy as the only one.
+        let starting = exec_pipe
+            .zip(cfg.cwd)
+            .map(|((exec_pipe, _write_end), cwd)| Starting {
+                exec_pipe,
+                cwd: cwd.to_string(),
+            });
         Ok(Self {
             master,
             child_pid: pid,
@@ -166,7 +193,33 @@ impl Pty {
             pending_write_offset: 0,
             exit_status: None,
             reap_handed_off: false,
+            starting: Cell::new(starting),
         })
+    }
+
+    /// The directory the child was told to start in, while it has not run its program yet.
+    ///
+    /// Between `fork` and `exec` the child is still a copy of the daemon in the daemon's own
+    /// directory, and `/proc/<pid>/cwd` says so. A client that asks about a pane it has just
+    /// created would be told the daemon's directory. One non-blocking `read`, and nothing once
+    /// the child has been seen past `exec`.
+    fn starting_cwd(&self) -> Option<String> {
+        let starting = self.starting.take()?;
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(starting.exec_pipe.as_raw_fd(), (&raw mut byte).cast(), 1) };
+        let waiting = n < 0
+            && matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            );
+        if !waiting {
+            // End of file: the program runs (or the child is gone), so `/proc` is right now.
+            // A byte: `chdir` failed. Either way the pipe is closed here.
+            return None;
+        }
+        let cwd = starting.cwd.clone();
+        self.starting.set(Some(starting));
+        Some(cwd)
     }
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
@@ -336,6 +389,8 @@ impl Pty {
         if let Some(st) = self.exit_status {
             return Some(st);
         }
+        // Closes the start pipe of a pane whose directory nobody asks for.
+        let _ = self.starting_cwd();
         let mut status: libc::c_int = 0;
         let res = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
         if res == self.child_pid {
@@ -381,6 +436,9 @@ impl Pty {
     /// via Linux `/proc/<pid>/cwd`, used to inherit CWD on split/new-tab when OSC 7 is absent.
     /// Does not call `stat(2)`/`is_dir()` so stale NFS/FUSE mounts can never stall the event loop.
     pub fn current_cwd(&self) -> Option<String> {
+        if let Some(cwd) = self.starting_cwd() {
+            return Some(cwd);
+        }
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if fg_pgrp > 0
             && let Ok(path) = std::fs::read_link(format!("/proc/{fg_pgrp}/cwd"))
@@ -435,6 +493,13 @@ impl Drop for Pty {
 
 /// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
 /// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
+/// A non-blocking, close-on-exec pipe as (read end, write end).
+fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds: [libc::c_int; 2] = [-1; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    (rc == 0).then(|| unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
 fn configure_termios(fd: libc::c_int) {
     unsafe {
         let mut attrs: libc::termios = std::mem::zeroed();

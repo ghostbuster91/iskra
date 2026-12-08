@@ -1634,6 +1634,8 @@ review = ["sh", "{prompt}"]
     fn shell_pane_in_repo(server: &iskra_server::testing::TestServer) -> (PathBuf, PaneId) {
         let repo = server.dir().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        // The server reports a pane's directory with symlinks resolved.
+        let repo = std::fs::canonicalize(&repo).unwrap();
         sh(
             &repo,
             "git init -q -b main && git commit -q --allow-empty -m a",
@@ -1663,6 +1665,9 @@ review = ["sh", "{prompt}"]
         let src = resolve_source_pane(server.socket(), Some(&format!("%{}", pane.0)))
             .unwrap_or_else(|e| panic!("{}", e.message));
         assert!(src.has_no_agent());
+        // Everything below runs git in the pane's directory. Stop here if that is not the
+        // fixture, before a worktree is added to whatever checkout it is instead.
+        assert_eq!(src.cwd().map(Path::new), Some(repo.as_path()));
 
         let opts = NewWtOpts {
             branch: None,
