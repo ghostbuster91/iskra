@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
-use iskra_config::{LayoutSpec, ThemePalette};
+use iskra_config::{LayoutSpec, NamedCommand, ThemePalette};
 use iskra_proto::{
     Direction, PaneId, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind,
 };
@@ -56,6 +56,8 @@ pub enum PaletteAction {
     RenameTabPrompt,
     PopupCommandPrompt,
     ApplyLayout(String),
+    /// Run the `[commands.<name>]` entry with this name.
+    RunCommand(String),
 }
 
 /// What owns an active `UiModal` so `iskra-gui` knows how to handle submission/cancellation.
@@ -490,8 +492,12 @@ impl UiModal {
         }
     }
 
-    pub fn command_palette(leader: &str, layouts: &BTreeMap<String, LayoutSpec>) -> Self {
-        let (options, actions) = build_command_palette_entries(leader, layouts);
+    pub fn command_palette(
+        leader: &str,
+        layouts: &BTreeMap<String, LayoutSpec>,
+        commands: &[NamedCommand],
+    ) -> Self {
+        let (options, actions) = build_command_palette_entries(leader, layouts, commands);
         Self {
             origin: ModalOrigin::CommandPalette(actions),
             kind: ModalKind::Pick(PickModalState::new(
@@ -900,6 +906,7 @@ fn handle_text_field_key(
 fn build_command_palette_entries(
     leader: &str,
     layouts: &BTreeMap<String, LayoutSpec>,
+    commands: &[NamedCommand],
 ) -> (Vec<WirePickOption>, Vec<PaletteAction>) {
     let mut options = Vec::new();
     let mut actions = Vec::new();
@@ -1201,6 +1208,15 @@ fn build_command_palette_entries(
         );
     }
 
+    // User-defined `[commands.*]` from config.toml
+    for named in commands {
+        push(
+            format!("Command: Run `{}`", named.name),
+            Some(named.argv.join(" ")),
+            PaletteAction::RunCommand(named.name.clone()),
+        );
+    }
+
     (options, actions)
 }
 
@@ -1375,7 +1391,7 @@ mod tests {
     fn command_palette_includes_builtin_and_configured_layouts() {
         let mut layouts = BTreeMap::new();
         layouts.insert("dev".to_string(), LayoutSpec::default());
-        let mut pal = UiModal::command_palette("Ctrl+b", &layouts);
+        let mut pal = UiModal::command_palette("Ctrl+b", &layouts, &[]);
         let mods = InputMods::default();
         assert_eq!(
             pal.handle_key(Key::KeyL, Some("layout dev"), &mods),

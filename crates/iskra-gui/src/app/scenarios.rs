@@ -987,3 +987,56 @@ fn zooming_a_pane_reports_its_new_size_to_an_app_that_asked_for_it_in_band() {
         reports(screen, split_cols, split_rows) == 2
     });
 }
+
+#[test]
+fn a_bound_key_and_the_palette_run_a_named_command_in_its_own_pane() {
+    let mut h = Harness::start("a_bound_key_and_the_palette_run_a_named_command_in_its_own_pane");
+    let shell = h.core().focused_pane.expect("attached");
+    // Each command prints a line and then waits for Enter, so its pane stays until asked.
+    h.edit_config(
+        r#"
+[commands.where]
+run = ["sh", "-c", "echo popup-in:$PWD; read _"]
+
+[commands.greet]
+run = "sh -c 'echo hello-from-the-palette; read _'"
+in = "split_horizontal"
+
+[keys.leader_bindings]
+g = "run:where"
+"#,
+    );
+    h.type_text("cd / && echo moved\n");
+    h.wait_line("moved");
+
+    // The bound key opens the popup, and the command starts in the shell's directory.
+    h.key("ctrl+b");
+    h.key("g");
+    let popup = h.wait_until("a focused popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let placed = layout.panes.iter().find(|p| p.floating && p.focused)?;
+        Some(placed.pane)
+    });
+    assert_ne!(popup, shell);
+    h.wait_line("popup-in:/");
+
+    // The popup goes away with its command.
+    h.key("enter");
+    h.wait_until("the popup to close", |core, _| {
+        (!core.has_floating_popup() && core.focused_pane == Some(shell)).then_some(())
+    });
+
+    // The palette lists the other command and runs it in a split.
+    run_from_palette(&mut h, "greet", "Command: Run `greet`");
+    h.wait_until("a focused split", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let tiled = layout.panes.iter().filter(|p| !p.floating).count();
+        (tiled == 2 && core.focused_pane != Some(shell)).then_some(())
+    });
+    h.wait_line("hello-from-the-palette");
+    h.key("enter");
+    h.wait_until("the split to close", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.panes.len() == 1 && core.focused_pane == Some(shell)).then_some(())
+    });
+}

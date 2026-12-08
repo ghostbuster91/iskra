@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
-    BUILTIN_THEME_NAMES, ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderScope,
-    ThemePalette,
+    BUILTIN_THEME_NAMES, ChromeColors, CommandTarget, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT,
+    ShaderScope, ThemePalette, split_shell_words,
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
@@ -3921,6 +3921,16 @@ impl AppCore {
                                 PaletteAction::ApplyLayout(name) => {
                                     self.spawn_layout_from_palette(&name);
                                 }
+                                PaletteAction::RunCommand(name) => {
+                                    // By name: the config may have been reloaded under the
+                                    // open palette.
+                                    let commands = &self.config.commands;
+                                    if let Some(index) =
+                                        commands.iter().position(|c| c.name == name)
+                                    {
+                                        self.run_named_command(index);
+                                    }
+                                }
                             }
                         }
                     }
@@ -4522,7 +4532,11 @@ impl AppCore {
                 }
                 self.mouse_drag = None;
                 let leader = self.keys.leader_label();
-                self.modal = Some(UiModal::command_palette(&leader, &self.config.layouts));
+                self.modal = Some(UiModal::command_palette(
+                    &leader,
+                    &self.config.layouts,
+                    &self.config.commands,
+                ));
                 self.request_redraw();
             }
             LocalAction::CloseTab if action == WireKeyAction::Press => {
@@ -4551,8 +4565,50 @@ impl AppCore {
                     dir,
                 });
             }
+            LocalAction::RunCommand(index) if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.unfocus_dock();
+                    self.request_redraw();
+                }
+                self.run_named_command(index);
+            }
             _ => {}
         }
+    }
+
+    /// Run the `[commands.*]` entry at `index` in a new pane of its own. The server starts it
+    /// in the focused pane's directory and closes the pane when the command exits.
+    fn run_named_command(&mut self, index: usize) {
+        let Some(named) = self.config.commands.get(index) else {
+            return;
+        };
+        let command = Some(named.argv.clone());
+        let msg = match named.target {
+            CommandTarget::Popup => ClientMsg::OpenPopup {
+                session: None,
+                width_pct: 85,
+                height_pct: 80,
+                cwd: None,
+                command,
+            },
+            CommandTarget::Split(axis) => ClientMsg::SplitPane {
+                session: None,
+                pane: None,
+                axis,
+                ratio: 0.5,
+                cwd: None,
+                command,
+                focus: true,
+            },
+            CommandTarget::Tab => ClientMsg::NewTab {
+                session: None,
+                name: None,
+                cwd: None,
+                command,
+                focus: true,
+            },
+        };
+        let _ = self.client.send(&msg);
     }
 
     pub fn paste_into_modal(&mut self) {
@@ -5085,33 +5141,4 @@ pub fn active_button_from_mask(mask: u8) -> Option<WireMouseButton> {
     } else {
         None
     }
-}
-
-pub fn split_shell_words(cmd: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '\\' if !in_single => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if !cur.is_empty() {
-                    args.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        args.push(cur);
-    }
-    args
 }

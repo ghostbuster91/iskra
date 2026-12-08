@@ -60,7 +60,8 @@ leader = "ctrl+b"
 # "ctrl+shift+a" = "next_attention"
 
 [keys.leader_bindings]
-# Override or add post-leader keybindings:
+# Override or add post-leader keybindings ("run:<name>" runs a `[commands.<name>]` entry):
+# "g" = "run:lazygit"
 # "r" = "reload_config"
 # "[" = "enter_copy_mode"
 # "s" = "flash_jump"
@@ -161,6 +162,17 @@ merge_strategy = "rebase"
 # copy_files = [".env"]
 # symlink_files = ["node_modules"]
 # post_create = ["direnv allow"]
+
+# Named commands, run from a key bound to "run:<name>" or from the command palette. Each runs in
+# a new pane that starts in the focused pane's directory and closes when the command exits.
+# `run` is a command line, or an argv array when it needs a shell. `in` is "popup" (the default),
+# "split_horizontal", "split_vertical" or "tab".
+# [commands.lazygit]
+# run = "lazygit"
+#
+# [commands.log]
+# run = ["sh", "-c", "git log --oneline | less"]
+# in = "split_vertical"
 
 # Declarative multi-pane layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`:
 # [layouts.dev]

@@ -64,6 +64,8 @@ pub enum LocalAction {
     SwapPick,
     /// Rebalance the active tab's splits to equal sizes.
     Equalize,
+    /// Run the `[commands.*]` entry at this index of the loaded config's `commands`.
+    RunCommand(usize),
 }
 
 fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
@@ -121,6 +123,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::SwapPane(dir) => Some(LocalAction::SwapPane(dir)),
         ConfigAction::SwapPick => Some(LocalAction::SwapPick),
         ConfigAction::Equalize => Some(LocalAction::Equalize),
+        ConfigAction::RunCommand(index) => Some(LocalAction::RunCommand(index)),
     }
 }
 

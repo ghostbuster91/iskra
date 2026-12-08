@@ -26,6 +26,7 @@ use iskra_config::theme_file::{
 };
 use iskra_config::{
     Config, LayoutSpec, ThemePalette, default_config_path, default_config_toml, format_hex_rgb,
+    split_shell_words,
 };
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
@@ -279,35 +280,6 @@ pub(crate) fn encode_named_key(token: &str) -> Vec<u8> {
             other.as_bytes().to_vec()
         }
     }
-}
-
-fn split_shell_words(cmd: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '\\' if !in_single => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if !cur.is_empty() {
-                    args.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        args.push(cur);
-    }
-    args
 }
 
 /// What the layout's `<agent>` pane runs.
@@ -2974,14 +2946,6 @@ mod tests {
         assert_eq!(
             resolve_pane_command(Some("<agent>"), &dash_prompt).unwrap(),
             vec!["claude", "--", "--dangerously-skip-permissions"]
-        );
-    }
-
-    #[test]
-    fn splits_shell_words_with_quotes() {
-        assert_eq!(
-            split_shell_words("claude --model 'sonnet 4' \"--flag=a b\""),
-            vec!["claude", "--model", "sonnet 4", "--flag=a b"]
         );
     }
 

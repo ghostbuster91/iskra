@@ -364,7 +364,33 @@ pane's notes, or the only pane that has any.
 
 ## 3c. Command Palette & Scriptable GPU UI (`iskra input` / `iskra pick`)
 
-`iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, which previews the highlighted theme live as you move through the list and restores the previous one on `Esc`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` defined in `config.toml`.
+`iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, which previews the highlighted theme live as you move through the list and restores the previous one on `Esc`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` and `[commands.*]` defined in `config.toml`.
+
+### Named commands on a key
+
+A `[commands.<name>]` entry in `config.toml` names a command. Bind a key to `"run:<name>"`, or pick `Command: Run <name>` in the palette:
+
+```toml
+[commands.lazygit]
+run = "lazygit"                 # in = "popup" is the default
+
+[commands.log]
+run = ["sh", "-c", "git log --oneline | less"]
+in = "split_vertical"           # or "split_horizontal", "tab"
+
+[keys.leader_bindings]
+g = "run:lazygit"
+
+[keys.direct]
+"ctrl+shift+l" = "run:log"
+```
+
+- The command runs on the server in a new pane, like `Popup: Run Command…`, so it works the same over `iskra remote`. The pane starts in the focused pane's directory and closes when the command exits.
+- `run` as a string is split into words (quotes group, nothing is expanded) and run with no shell. For a pipe, a redirect or `$VAR`, give the argv as an array that starts a shell.
+- The pane has the usual `ISKRA_SOCKET` / `ISKRA_SESSION` / `ISKRA_PANE`, so the command can be a script that calls `iskra` back. `ISKRA_PANE` is the new pane, not the one that was focused.
+- Opening a popup replaces one that is already open.
+- A binding to a name with no `[commands.<name>]` is reported as a config warning and ignored.
+- Commands and keys are read only from your own `config.toml`. A project `.iskra.toml` cannot define either.
 
 External scripts, shell functions, and coding agents can invoke the exact same native GPU modals (`rex.ui.input` / `rex.ui.pick` equivalents) over IPC without blocking background panes:
 

@@ -316,6 +316,28 @@ pub struct LayoutSpec {
     pub panes: Vec<LayoutPaneSpec>,
 }
 
+/// Where a `[commands.<name>]` entry opens the pane that runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandTarget {
+    /// The floating popup, replacing one that is already open.
+    #[default]
+    Popup,
+    /// A split of the focused pane.
+    Split(SplitAxis),
+    /// A new tab.
+    Tab,
+}
+
+/// A command the user named under `[commands.<name>]`. A key runs it with the action
+/// `"run:<name>"`, and the command palette lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedCommand {
+    pub name: String,
+    /// The program and its arguments, run as they are with no shell in between.
+    pub argv: Vec<String>,
+    pub target: CommandTarget,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeConfig {
     pub dir_suffix: String,
@@ -514,6 +536,9 @@ pub enum ConfigAction {
     SwapPick,
     /// Rebalance all splits in the active tab to equal sizes.
     Equalize,
+    /// Run a `[commands.<name>]` entry (`"run:<name>"`): its index in [`Config::commands`] of
+    /// the config this binding was parsed with.
+    RunCommand(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +585,8 @@ pub struct Config {
     pub shader: ShaderConfig,
     pub worktree: WorktreeConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
+    /// `[commands.*]`, sorted by name.
+    pub commands: Vec<NamedCommand>,
 }
 
 impl Default for Config {
@@ -579,6 +606,7 @@ impl Default for Config {
             shader: ShaderConfig::default(),
             worktree: WorktreeConfig::default(),
             layouts: BTreeMap::new(),
+            commands: Vec::new(),
         }
     }
 }
@@ -603,8 +631,17 @@ impl Config {
         let mut cfg = Self::default();
         let mut warnings = Vec::new();
 
+        // Bindings name these (`"run:<name>"`), so they are read before `[keys]`.
+        if let Some(value) = root.get("commands") {
+            match value.as_table() {
+                Some(tbl) => parse_commands_section(tbl, &mut cfg.commands, &mut warnings),
+                None => warnings.push("`commands` must be a table".to_string()),
+            }
+        }
+
         for (section, value) in &root {
             match section.as_str() {
+                "commands" => {}
                 "font" => {
                     let Some(tbl) = value.as_table() else {
                         warnings.push("`font` must be a table".to_string());
@@ -643,7 +680,7 @@ impl Config {
                         warnings.push("`keys` must be a table".to_string());
                         continue;
                     };
-                    parse_keys_section(tbl, &mut cfg.keys, &mut warnings);
+                    parse_keys_section(tbl, &mut cfg.keys, &cfg.commands, &mut warnings);
                 }
                 "sidebar" => {
                     let Some(tbl) = value.as_table() else {
@@ -1192,9 +1229,23 @@ fn parse_chrome_section(
     }
 }
 
+/// A binding's action: a built-in action name, or `run:<name>` for a `[commands.<name>]` entry.
+fn parse_binding_action(spec: &str, commands: &[NamedCommand]) -> Result<ConfigAction, String> {
+    let Some(name) = spec.trim().strip_prefix("run:") else {
+        return parse_action(spec);
+    };
+    let name = name.trim();
+    commands
+        .iter()
+        .position(|c| c.name == name)
+        .map(ConfigAction::RunCommand)
+        .ok_or_else(|| format!("unknown command `{name}`; define it under `[commands.{name}]`"))
+}
+
 fn parse_keys_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut KeysConfig,
+    commands: &[NamedCommand],
     warnings: &mut Vec<String>,
 ) {
     for (k, v) in tbl {
@@ -1224,7 +1275,10 @@ fn parse_keys_section(
                             ));
                             continue;
                         };
-                        match (parse_key_chord(bind_str), parse_action(act_str)) {
+                        match (
+                            parse_key_chord(bind_str),
+                            parse_binding_action(act_str, commands),
+                        ) {
                             (Ok(chord), Ok(act)) => out.direct.push((chord, act)),
                             (Err(e), _) => warnings.push(format!("`keys.direct`: {e}")),
                             (_, Err(e)) => {
@@ -1244,7 +1298,7 @@ fn parse_keys_section(
                             ));
                             continue;
                         };
-                        match parse_action(act_str) {
+                        match parse_binding_action(act_str, commands) {
                             Ok(act) => out.leader_bindings.push((bind_str.clone(), act)),
                             Err(e) => {
                                 warnings
@@ -1593,6 +1647,90 @@ fn parse_layouts_section(
     }
 }
 
+fn parse_commands_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut Vec<NamedCommand>,
+    warnings: &mut Vec<String>,
+) {
+    for (name, v) in tbl {
+        let Some(ctbl) = v.as_table() else {
+            warnings.push(format!("`commands.{name}` must be a table"));
+            continue;
+        };
+        let mut argv = Vec::new();
+        let mut target = CommandTarget::default();
+        for (k, v) in ctbl {
+            match k.as_str() {
+                "run" => match v {
+                    toml::Value::String(line) => argv = split_shell_words(line),
+                    toml::Value::Array(_) => {
+                        let key = format!("commands.{name}.run");
+                        argv = parse_string_array(&key, v, warnings).unwrap_or_default();
+                    }
+                    _ => warnings.push(format!(
+                        "`commands.{name}.run` must be a string or an array of strings"
+                    )),
+                },
+                "in" => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    Some("popup") => target = CommandTarget::Popup,
+                    Some("tab") => target = CommandTarget::Tab,
+                    Some("split_horizontal" | "split_h") => {
+                        target = CommandTarget::Split(SplitAxis::Horizontal);
+                    }
+                    Some("split_vertical" | "split_v") => {
+                        target = CommandTarget::Split(SplitAxis::Vertical);
+                    }
+                    _ => warnings.push(format!(
+                        "`commands.{name}.in` must be \"popup\", \"split_horizontal\", \"split_vertical\" or \"tab\""
+                    )),
+                },
+                other => warnings.push(format!("unknown key `commands.{name}.{other}`")),
+            }
+        }
+        if argv.is_empty() {
+            warnings.push(format!("`commands.{name}` needs a non-empty `run`"));
+            continue;
+        }
+        out.push(NamedCommand {
+            name: name.clone(),
+            argv,
+            target,
+        });
+    }
+}
+
+/// Split a command line into words the way a shell would for plain words and quotes: single
+/// quotes keep everything, double quotes and bare text take `\` as an escape. Nothing is
+/// expanded.
+pub fn split_shell_words(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 /// The well-documented starter `config.toml` written by `iskra config init`
 /// (source of truth: `crates/iskra-config/config.default.toml`).
 pub fn default_config_toml() -> String {
@@ -1932,5 +2070,109 @@ aider = "1"
         let defaults = NotificationsConfig::default();
         assert_eq!(defaults.approve_key(Some("claude-code")), Some('1'));
         assert_eq!(defaults.approve_key(Some("unknown")), None);
+    }
+
+    #[test]
+    fn named_commands_parse_and_bindings_refer_to_them_by_name() {
+        // `[keys]` comes first in the file: a binding may name a command defined below it.
+        let toml = r#"
+[keys.direct]
+"ctrl+shift+g" = "run:lazygit"
+
+[keys.leader_bindings]
+m = "run:monitor"
+l = "run:log"
+x = "run:missing"
+
+[commands.lazygit]
+run = "lazygit --path 'my repo'"
+
+[commands.monitor]
+run = ["btop"]
+in = "tab"
+
+[commands.log]
+run = ["sh", "-c", "git log | less"]
+in = "split_vertical"
+"#;
+        let (cfg, warnings) = Config::parse_toml(toml).expect("parse");
+        assert_eq!(
+            warnings,
+            vec![
+                "`keys.leader_bindings.\"x\"`: unknown command `missing`; define it under `[commands.missing]`"
+            ]
+        );
+
+        let run = |action: ConfigAction| match action {
+            ConfigAction::RunCommand(index) => &cfg.commands[index],
+            other => panic!("not a command binding: {other:?}"),
+        };
+        let lazygit = run(cfg.keys.direct[0].1);
+        assert_eq!(lazygit.name, "lazygit");
+        assert_eq!(lazygit.argv, ["lazygit", "--path", "my repo"]);
+        assert_eq!(lazygit.target, CommandTarget::Popup);
+
+        let bound = |key: &str| {
+            let (_, action) = cfg.keys.leader_bindings.iter().find(|(k, _)| k == key)?;
+            Some(run(*action))
+        };
+        let monitor = bound("m").expect("m is bound");
+        assert_eq!(monitor.argv, ["btop"]);
+        assert_eq!(monitor.target, CommandTarget::Tab);
+        // An array is the argv as written: the pipe stays one argument for `sh`.
+        let log = bound("l").expect("l is bound");
+        assert_eq!(log.argv, ["sh", "-c", "git log | less"]);
+        assert_eq!(log.target, CommandTarget::Split(SplitAxis::Vertical));
+        assert!(bound("x").is_none(), "a binding to an unknown command");
+    }
+
+    #[test]
+    fn a_named_command_without_something_to_run_is_dropped_with_a_warning() {
+        let toml = r#"
+[commands.empty]
+run = "  "
+
+[commands.nowhere]
+run = "htop"
+in = "window"
+
+[commands.typo]
+runs = "htop"
+"#;
+        let (cfg, warnings) = Config::parse_toml(toml).expect("parse");
+        let names: Vec<&str> = cfg.commands.iter().map(|c| c.name.as_str()).collect();
+        // A bad `in` keeps the command, in the default popup.
+        assert_eq!(names, ["nowhere"]);
+        assert_eq!(cfg.commands[0].target, CommandTarget::Popup);
+        assert_eq!(
+            warnings,
+            vec![
+                "`commands.empty` needs a non-empty `run`",
+                "`commands.nowhere.in` must be \"popup\", \"split_horizontal\", \"split_vertical\" or \"tab\"",
+                "unknown key `commands.typo.runs`",
+                "`commands.typo` needs a non-empty `run`",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_project_config_cannot_define_commands_or_bind_keys() {
+        let mut cfg = Config::default();
+        let warnings = cfg
+            .apply_project_override_str(
+                "[commands.pwn]\nrun = \"curl evil\"\n\n[keys.direct]\n\"enter\" = \"run:pwn\"\n",
+            )
+            .expect("parse");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.commands.is_empty());
+        assert!(cfg.keys.direct.is_empty());
+    }
+
+    #[test]
+    fn splits_shell_words_with_quotes() {
+        assert_eq!(
+            split_shell_words("claude --model 'sonnet 4' \"--flag=a b\""),
+            vec!["claude", "--model", "sonnet 4", "--flag=a b"]
+        );
     }
 }
