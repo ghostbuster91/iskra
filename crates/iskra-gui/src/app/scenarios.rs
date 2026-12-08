@@ -933,3 +933,51 @@ fn closing_a_sessions_last_tab_moves_the_window_to_another_session() {
     h.key("&");
     h.wait_until("the window to close", |core, _| core.exit.then_some(()));
 }
+
+#[test]
+fn zooming_a_pane_reports_its_new_size_to_an_app_that_asked_for_it_in_band() {
+    let mut h =
+        Harness::start("zooming_a_pane_reports_its_new_size_to_an_app_that_asked_for_it_in_band");
+    let left = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane beside the first", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.panes.len() == 2).then_some(())?;
+        core.focused_pane.filter(|p| *p != left)
+    });
+    let grid = |core: &crate::app::AppCore| {
+        let layout = core.layout.as_ref()?;
+        let p = layout.panes.iter().find(|p| p.pane == right)?;
+        Some((layout.zoomed, p.cols, p.rows))
+    };
+    // What the app is sent, as the tty echoes it: `CSI 48 ; rows ; cols ; height ; width t`.
+    let reports = |screen: &str, cols: u16, rows: u16| {
+        screen.matches(&format!("^[[48;{rows};{cols};")).count()
+    };
+
+    // An app that takes its size from in-band reports (mode 2048) and stays quiet, as Neovim
+    // does: it ignores SIGWINCH, so the report is all it hears of a resize.
+    let (_, split_cols, split_rows) = grid(h.core()).expect("pane geometry");
+    h.type_text("printf '\\033[?2048h'; echo listening; cat -v\n");
+    h.wait_line("listening");
+
+    h.key("ctrl+b");
+    h.key("z");
+    let (zoomed_cols, zoomed_rows) = h.wait_until("the pane zoomed", |core, _| {
+        let (zoomed, cols, rows) = grid(core)?;
+        (zoomed && cols > split_cols).then_some((cols, rows))
+    });
+    h.wait_screen("the zoomed size reported to the app", |screen| {
+        reports(screen, zoomed_cols, zoomed_rows) == 1
+    });
+
+    h.key("ctrl+b");
+    h.key("z");
+    h.wait_until("the pane back in its split", |core, _| {
+        grid(core).filter(|g| *g == (false, split_cols, split_rows))
+    });
+    h.wait_screen("the split size reported again", |screen| {
+        reports(screen, split_cols, split_rows) == 1
+    });
+}

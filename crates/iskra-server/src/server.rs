@@ -3674,11 +3674,17 @@ impl ServerState {
             pane.rows = rows;
             pane.cell_width_px = cell_width_px;
             pane.cell_height_px = cell_height_px;
-            pane.terminal
-                .resize(cols, rows, cell_width_px, cell_height_px);
             let pw = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
             let ph = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
             pane.pty.resize(cols, rows, pw, ph);
+            pane.terminal
+                .resize(cols, rows, cell_width_px, cell_height_px);
+            // An app in mode 2048 (Neovim) takes its size from the in-band report the resize
+            // just produced and ignores SIGWINCH. It may never write again until it has the
+            // report, so the report cannot wait for the next read of the PTY.
+            for report in pane.terminal.take_pty_writes() {
+                pane.pty.queue_write(&report);
+            }
         }
     }
 
