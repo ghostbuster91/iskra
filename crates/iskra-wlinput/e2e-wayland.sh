@@ -78,11 +78,11 @@ output HEADLESS-1 resolution ${W}x${H} scale 1
 default_border none
 focus_follows_mouse no
 EOF
-write_config() { # write_config <theme> [shader file] [animation seconds]
+write_config() { # write_config <theme> [shader file] [animation seconds] [more [shader] lines]
   local cfg
   cfg=$(printf '[font]\nsize = 12.0\n\n[theme]\nname = "%s"\n\n[window]\ntitlebar = false\n' "$1")
   if [ -n "${2:-}" ]; then
-    cfg=$(printf '%s\n\n[shader]\npath = "%s"\nanimation_secs = %s\n' "$cfg" "$2" "${3:-2}")
+    cfg=$(printf '%s\n\n[shader]\npath = "%s"\nanimation_secs = %s\n%s\n' "$cfg" "$2" "${3:-2}" "${4:-}")
   fi
   printf '%s\n' "$cfg" > "$ISKRA_CONFIG"
 }
@@ -273,6 +273,30 @@ check "the shader leaves the pane that lost focus" until_true px_is_not 6 6 "$GR
 check "without marking it as a miss" px_is_not 6 6 "$RED"
 K ptr:move:200,400 ptr:click
 check "and returns with focus" until_true px_is 6 6 "$GREEN"
+
+# Over the whole window the probe's corner is the window's, whichever pane holds the cursor.
+right_pane_shows() { PANE=2 on_screen "$1"; }
+write_config nord "$RUN/probe.glsl" 1.5 'scope = "window"'
+check "over the window the shader finds the cursor too" until_true px_is 6 6 "$GREEN"
+K ptr:move:900,400 ptr:click 'type:echo in-the-right-pane' key:enter
+until_true right_pane_shows in-the-right-pane
+check "and finds it in the other pane without moving" until_true px_is 6 6 "$GREEN"
+shot 06a-shader-window
+K ptr:move:200,400 ptr:click
+
+# Nothing moves the cursor below: only the animation mode decides whether frames are drawn.
+write_config nord "$RUN/probe.glsl" 0.3 'animation = "always"'
+sleep 1.5
+check "always: frames keep coming with no input and no focus" clock_moves
+write_config nord "$RUN/probe.glsl" 0.3 'animation = "focused"'
+sleep 1.5
+check "focused: no frames while the window has no keyboard" clock_still
+K type:a sleep:3000 &
+holding=$!
+sleep 1
+check "focused: frames while it has one" until_true clock_moves
+wait "$holding"
+K key:ctrl+u
 
 printf 'void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = nope; }\n' > "$RUN/probe.glsl"
 write_config nord "$RUN/probe.glsl" 1.5

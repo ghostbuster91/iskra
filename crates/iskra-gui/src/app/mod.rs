@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
-    BUILTIN_THEME_NAMES, ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ThemePalette,
+    BUILTIN_THEME_NAMES, ChromeColors, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderScope,
+    ThemePalette,
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
@@ -33,7 +34,7 @@ use crate::agent_cli::{AgentCliDone, AgentCliOutcome};
 use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode};
-use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene};
+use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
 use crate::flash::{self, HintAction};
 use crate::images::ImageAssembler;
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
@@ -264,6 +265,11 @@ pub struct AppCore {
     pub custom_shader: Option<CustomShader>,
     /// `custom_shader` changed and the renderer has not been told yet.
     pub custom_shader_dirty: bool,
+    /// The next frame of the shader's animation is to be drawn. Unlike `needs_redraw` it says
+    /// that nothing else changed, so the last scene is drawn again with the clock moved on.
+    pub shader_frame_pending: bool,
+    /// The compositor asked for that frame sooner than `[shader] max_fps` allows: draw it then.
+    pub shader_frame_due: Option<Instant>,
     pub text: TextEngine,
     pub client: ServerClient,
     pub session_name: String,
@@ -503,6 +509,8 @@ impl AppCore {
             renderer: None,
             custom_shader: None,
             custom_shader_dirty: false,
+            shader_frame_pending: false,
+            shader_frame_due: None,
             text,
             client,
             session_name,
@@ -664,6 +672,10 @@ impl AppCore {
         {
             self.yank_highlight = None;
             self.request_redraw();
+        }
+        if self.shader_frame_due.is_some_and(|due| now >= due) {
+            self.shader_frame_due = None;
+            self.shader_frame_pending = true;
         }
         self.tick_agent_clock();
     }
@@ -870,6 +882,8 @@ impl AppCore {
     /// up at the next draw. A missing or broken file turns the shader off and says why.
     pub fn load_custom_shader(&mut self) {
         let had_shader = self.custom_shader.take().is_some();
+        self.shader_frame_pending = false;
+        self.shader_frame_due = None;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let path = self
             .config
@@ -881,8 +895,11 @@ impl AppCore {
                 .and_then(|source| custom_shader::compile(&source));
             match compiled {
                 Ok(module) => {
-                    let animation = Duration::from_secs_f32(self.config.shader.animation_secs);
-                    self.custom_shader = Some(CustomShader::new(module, animation, Instant::now()));
+                    self.custom_shader = Some(CustomShader::new(
+                        module,
+                        &self.config.shader,
+                        Instant::now(),
+                    ));
                 }
                 Err(err) => self.report_shader_error(&path.display().to_string(), &err),
             }
@@ -918,8 +935,9 @@ impl AppCore {
         }
     }
 
-    /// What the custom shader sees this frame: the focused pane and its cursor, in the pane's
-    /// own pixels. `None` before the first layout or frame.
+    /// What the custom shader sees this frame: its target (the focused pane or the window,
+    /// by `[shader] scope`) and the cursor in the target's own pixels. `None` before the first
+    /// layout or frame.
     pub fn shader_scene(&self) -> Option<ShaderScene> {
         let layout = self.layout.as_ref()?;
         let geom = self.pane_geom()?;
@@ -931,6 +949,23 @@ impl AppCore {
         let m = self.text.metrics();
         let area = geom.area(p);
         let (grid_x, grid_y) = geom.grid_origin(p);
+        // The target's top-left corner in scene space (the window's is above the title bar)
+        // and its size.
+        let (target, corner, size) = match self.config.shader.scope {
+            ShaderScope::Pane => (
+                ShaderTarget::Pane(p.pane),
+                (area.x, area.y),
+                (area.w, area.h),
+            ),
+            ShaderScope::Window => {
+                let (w, h) = self.physical_size();
+                (
+                    ShaderTarget::Window,
+                    (0.0, -self.decorations().titlebar_h),
+                    (w as f32, h as f32),
+                )
+            }
+        };
         // As the renderer decides it: a popup has focus with the window, a tiled pane loses
         // it to the sidebar.
         let focused = self.focused && (p.floating || !self.sidebar.captures_keys());
@@ -974,8 +1009,8 @@ impl AppCore {
                 let [dx, dy, w, h] = cursor_rect(c.style, (m.width, m.height));
                 ShaderCursor {
                     rect: [
-                        grid_x - area.x + f32::from(c.x) * m.width + dx,
-                        grid_y - area.y + f32::from(c.y) * m.height + dy,
+                        grid_x - corner.0 + f32::from(c.x) * m.width + dx,
+                        grid_y - corner.1 + f32::from(c.y) * m.height + dy,
                         w,
                         h,
                     ],
@@ -987,10 +1022,12 @@ impl AppCore {
         let theme = &self.config.theme;
         let selection = self.chrome_colors.selection_bg;
         Some(ShaderScene {
+            target,
             pane: p.pane,
-            size: (area.w, area.h),
+            size,
             cursor,
             focused,
+            window_focused: self.focused,
             background: float3(frame.default_bg),
             foreground: float3(frame.default_fg),
             theme_cursor: custom_shader::rgb(theme.cursor),
@@ -1007,14 +1044,59 @@ impl AppCore {
     }
 
     /// The compositor is ready for another frame. While the custom shader is animating that
-    /// is the next frame of the animation; otherwise nothing is drawn.
+    /// is the next frame of the animation, now or when `[shader] max_fps` allows it; otherwise
+    /// nothing is drawn.
     pub fn on_frame_callback(&mut self) {
-        if self
-            .custom_shader
-            .as_ref()
-            .is_some_and(CustomShader::animating)
-        {
-            self.request_redraw();
+        let Some(shader) = self.custom_shader.as_ref() else {
+            return;
+        };
+        if !shader.animating() {
+            return;
+        }
+        match shader.next_frame_due(Instant::now()) {
+            None => self.shader_frame_pending = true,
+            Some(due) => self.shader_frame_due = Some(due),
+        }
+    }
+
+    /// The next [`Self::draw_if_needed`] will draw a frame.
+    pub fn will_draw(&self) -> bool {
+        self.configured && (self.needs_redraw || self.shader_frame_pending)
+    }
+
+    /// Draw the next frame of the custom shader's animation when nothing else has changed:
+    /// the scene already on the GPU again, with the shader's clock moved on. If that cannot
+    /// be done the frame is left to a full draw.
+    fn draw_shader_frame(&mut self) {
+        self.shader_frame_pending = false;
+        let Some(shader) = self.custom_shader.as_mut() else {
+            return;
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            // No window (tests): the frame is its uniforms.
+            shader.tick(Instant::now());
+            return;
+        };
+        if self.custom_shader_dirty || !renderer.can_replay() {
+            self.needs_redraw = true;
+            return;
+        }
+        let t0 = self.debug_render.then(Instant::now);
+        if !renderer.replay_scene(shader.tick(Instant::now())) {
+            self.needs_redraw = true;
+            return;
+        }
+        if let Some(start) = t0 {
+            let t = renderer.last_timings();
+            eprintln!(
+                "[iskra:render] +{}ms shader frame={:.2}ms (acq={:.2} sub={:.2} pres={:.2} inst={})",
+                self.start_time.elapsed().as_millis(),
+                start.elapsed().as_secs_f64() * 1000.0,
+                t.acquire_ms,
+                t.submit_ms,
+                t.present_ms,
+                t.instances,
+            );
         }
     }
 
@@ -1672,6 +1754,12 @@ impl AppCore {
             let rem = period.saturating_sub(self.agent_clock_tick.elapsed());
             clamp(rem.max(Duration::from_millis(1)));
         }
+        if let Some(due) = self.shader_frame_due {
+            clamp(
+                due.saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            );
+        }
         timeout
     }
 
@@ -1832,9 +1920,18 @@ impl AppCore {
     }
 
     pub fn draw_if_needed(&mut self) {
-        if !self.configured || !self.needs_redraw {
+        if !self.configured {
             return;
         }
+        if !self.needs_redraw && self.shader_frame_pending {
+            self.draw_shader_frame();
+        }
+        if !self.needs_redraw {
+            return;
+        }
+        // A full frame is also the next frame of any animation.
+        self.shader_frame_pending = false;
+        self.shader_frame_due = None;
         self.sync_custom_shader();
         self.needs_redraw = false;
         self.sync_theme_preview();
@@ -1866,10 +1963,10 @@ impl AppCore {
             .is_some()
             .then(|| self.shader_scene())
             .flatten();
-        let shader_pane = match (self.custom_shader.as_mut(), shader_scene) {
+        let shader_target = match (self.custom_shader.as_mut(), shader_scene) {
             (Some(shader), Some(scene)) => {
                 shader.frame(now_inst, &scene);
-                Some(scene.pane)
+                Some(scene.target)
             }
             (Some(shader), None) => {
                 shader.idle();
@@ -1942,9 +2039,9 @@ impl AppCore {
                     .titlebar_pressed
                     .filter(|p| self.titlebar_hover == Some(*p)),
             }),
-            custom_shader: shader_pane
+            custom_shader: shader_target
                 .zip(self.custom_shader.as_ref())
-                .map(|(pane, shader)| (pane, shader.globals())),
+                .map(|(target, shader)| (target, shader.globals())),
         };
         let mut presented = true;
         if let Some(renderer) = self.renderer.as_mut() {

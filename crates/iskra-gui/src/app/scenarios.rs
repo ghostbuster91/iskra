@@ -816,3 +816,85 @@ fn a_custom_shader_follows_the_cursor_and_animates_until_it_settles() {
     assert!(h.core().custom_shader.is_none());
     assert!(!h.core().wants_frame_callback());
 }
+
+#[test]
+fn a_window_shader_sees_the_cursor_across_panes_and_keeps_to_its_frame_rate() {
+    let mut h =
+        Harness::start("a_window_shader_sees_the_cursor_across_panes_and_keeps_to_its_frame_rate");
+    let first_pane = h.core().focused_pane.expect("attached");
+    std::fs::write(
+        h.core()
+            .config_path
+            .parent()
+            .expect("config directory")
+            .join("probe.glsl"),
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n    fragColor = texture(iChannel0, fragCoord / iResolution.xy);\n}\n",
+    )
+    .expect("write shader");
+    let config = |animation: &str| {
+        format!(
+            "[shader]\npath = \"probe.glsl\"\nscope = \"window\"\nanimation = \"{animation}\"\nanimation_secs = 0.2\nmax_fps = 20\n"
+        )
+    };
+    h.edit_config(&config("always"));
+    h.type_text("echo ready\n");
+    h.wait_line("ready");
+
+    // The window is the shader's screen.
+    let start = h.wait_until("the shader to see the cursor", |core, _| {
+        let g = core.custom_shader.as_ref()?.globals();
+        (g.cursor_visible == 1).then_some(*g)
+    });
+    let (width, height) = h.core().physical_size();
+    assert_eq!(start.resolution, [width as f32, height as f32, 1.0]);
+
+    // `always` needs no input to keep drawing, and `max_fps` holds it back: the harness
+    // answers every frame callback at once, far more often than 20 times a second.
+    let later = h.wait_until("half a second of animation with no input", |core, _| {
+        let g = core.custom_shader.as_ref()?.globals();
+        (g.time - start.time >= 0.5).then_some(*g)
+    });
+    let frames = (later.frame - start.frame) as f32;
+    let secs = later.time - start.time;
+    assert!(frames >= 3.0, "{frames} frames in {secs}s");
+    assert!(
+        frames <= secs * 20.0 * 1.25 + 5.0,
+        "more than 20 fps: {frames} frames in {secs}s"
+    );
+
+    // Splitting moves focus to the new pane on the right. The cursor is given in window
+    // pixels, so it is now right of where that pane begins.
+    h.key("ctrl+b");
+    h.key("%");
+    let (cursor_x, pane_x) = h.wait_until("the cursor uniform in the new pane", |core, _| {
+        let pane = core.focused_pane.filter(|p| *p != first_pane)?;
+        let (grid_x, grid_y, ..) = core.pane_origin_and_size(pane)?;
+        let cursor = core.frames.get(&pane)?.cursor?;
+        let m = core.text.metrics();
+        let g = core.custom_shader.as_ref()?.globals();
+        let left = grid_x + f32::from(cursor.x) * m.width;
+        let bottom = grid_y + (f32::from(cursor.y) + 1.0) * m.height;
+        ((g.current_cursor[0] - left).abs() < 0.01 && (g.current_cursor[1] - bottom).abs() < 0.01)
+            .then_some((g.current_cursor[0], grid_x))
+    });
+    assert!(pane_x > width as f32 / 4.0, "the new pane is on the right");
+    assert!(cursor_x >= pane_x);
+
+    // `focused` draws all the time only while the window has keyboard focus.
+    h.edit_config(&config("focused"));
+    h.wait_until("frames with focus", |core, _| {
+        let shader = core.custom_shader.as_ref()?;
+        (shader.animating() && shader.globals().frame > 3).then_some(())
+    });
+    h.set_focus(false);
+    let idle = h.wait_until("no more frames without focus", |core, _| {
+        let shader = core.custom_shader.as_ref()?;
+        (!shader.animating() && !core.will_draw() && core.shader_frame_due.is_none())
+            .then_some(shader.globals().frame)
+    });
+    h.set_focus(true);
+    h.wait_until("frames again with focus", |core, _| {
+        let shader = core.custom_shader.as_ref()?;
+        (shader.animating() && shader.globals().frame > idle + 3).then_some(())
+    });
+}

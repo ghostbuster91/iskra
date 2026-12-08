@@ -70,27 +70,94 @@ impl Default for GraphicsConfig {
 pub const DEFAULT_SHADER_ANIMATION_SECS: f32 = 2.0;
 /// Upper bound for `[shader] animation_secs`.
 pub const MAX_SHADER_ANIMATION_SECS: f32 = 60.0;
+/// `[shader] max_fps` when unset and `animation` is `"focused"` or `"always"`.
+pub const DEFAULT_CONTINUOUS_SHADER_MAX_FPS: u32 = 60;
+/// Upper bound for `[shader] max_fps`.
+pub const MAX_SHADER_MAX_FPS: u32 = 1000;
 
-/// `[shader]`: a Ghostty-compatible custom shader run over the focused pane (ADR-0019).
+/// `[shader] animation`: when the window draws frames nothing but the shader asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShaderAnimation {
+    /// For `animation_secs` after the cursor moves or focus changes.
+    #[default]
+    Cursor,
+    /// As `Cursor`, and all the time while the window has keyboard focus.
+    Focused,
+    /// All the time while the window is visible.
+    Always,
+}
+
+impl ShaderAnimation {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cursor" => Some(Self::Cursor),
+            "focused" => Some(Self::Focused),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+/// `[shader] scope`: what the shader sees as its screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShaderScope {
+    /// The focused pane, like one Ghostty split.
+    #[default]
+    Pane,
+    /// The whole window, chrome included.
+    Window,
+}
+
+impl ShaderScope {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pane" => Some(Self::Pane),
+            "window" => Some(Self::Window),
+            _ => None,
+        }
+    }
+}
+
+/// `[shader]`: a Ghostty-compatible custom shader (ADR-0019).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShaderConfig {
     /// The GLSL file; `None` (or an empty string) turns the shader pass off.
     pub path: Option<String>,
+    pub animation: ShaderAnimation,
     /// How long the window keeps drawing frames after the cursor moves or focus changes, so
-    /// the shader's animation can play out. Between those it draws nothing.
+    /// the shader's animation can play out.
     pub animation_secs: f32,
+    pub scope: ShaderScope,
+    /// Most frames per second drawn for the shader's animation alone; `Some(0)` follows the
+    /// display, and `None` leaves it to the animation mode ([`Self::frame_rate_cap`]). Frames
+    /// for input and terminal output are never held back.
+    pub max_fps: Option<u32>,
 }
 
 impl Default for ShaderConfig {
     fn default() -> Self {
         Self {
             path: None,
+            animation: ShaderAnimation::default(),
             animation_secs: DEFAULT_SHADER_ANIMATION_SECS,
+            scope: ShaderScope::default(),
+            max_fps: None,
         }
     }
 }
 
 impl ShaderConfig {
+    /// The most animation frames per second, `0` for as many as the display shows. Unless
+    /// `max_fps` says otherwise, the short animation after a cursor move follows the display,
+    /// and a shader that draws all the time is held to
+    /// [`DEFAULT_CONTINUOUS_SHADER_MAX_FPS`].
+    pub fn frame_rate_cap(&self) -> u32 {
+        self.max_fps.unwrap_or(match self.animation {
+            ShaderAnimation::Cursor => 0,
+            ShaderAnimation::Focused | ShaderAnimation::Always => DEFAULT_CONTINUOUS_SHADER_MAX_FPS,
+        })
+    }
+
     /// Where the shader file is: `~/` is the home directory, and a relative path starts at the
     /// directory of the config file that named it.
     pub fn resolved_path(&self, config_path: &Path, home: Option<&Path>) -> Option<PathBuf> {
@@ -1357,6 +1424,22 @@ fn parse_shader_section(
                 _ => warnings
                     .push("`shader.animation_secs` must be a non-negative number".to_string()),
             },
+            "animation" => match v.as_str().and_then(ShaderAnimation::parse) {
+                Some(mode) => out.animation = mode,
+                None => warnings.push(
+                    "`shader.animation` must be \"cursor\", \"focused\" or \"always\"".to_string(),
+                ),
+            },
+            "scope" => match v.as_str().and_then(ShaderScope::parse) {
+                Some(scope) => out.scope = scope,
+                None => warnings.push("`shader.scope` must be \"pane\" or \"window\"".to_string()),
+            },
+            "max_fps" => match v.as_i64() {
+                Some(fps) if fps >= 0 => {
+                    out.max_fps = Some((fps as u64).min(u64::from(MAX_SHADER_MAX_FPS)) as u32);
+                }
+                _ => warnings.push("`shader.max_fps` must be a non-negative integer".to_string()),
+            },
             other => warnings.push(format!("unknown key `shader.{other}`")),
         }
     }
@@ -1619,6 +1702,66 @@ mod tests {
         let (cfg, warnings) = Config::parse_toml("[shader]\npath = \"\"\n").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.shader.path, None, "an empty path turns the shader off");
+    }
+
+    #[test]
+    fn parses_shader_animation_scope_and_frame_rate() {
+        let defaults = ShaderConfig::default();
+        assert_eq!(
+            (defaults.animation, defaults.scope, defaults.max_fps),
+            (ShaderAnimation::Cursor, ShaderScope::Pane, None)
+        );
+        assert_eq!(
+            defaults.frame_rate_cap(),
+            0,
+            "the animation after a cursor move follows the display"
+        );
+        for animation in [ShaderAnimation::Focused, ShaderAnimation::Always] {
+            let continuous = ShaderConfig {
+                animation,
+                ..ShaderConfig::default()
+            };
+            assert_eq!(continuous.frame_rate_cap(), 60, "{animation:?}");
+            let uncapped = ShaderConfig {
+                max_fps: Some(0),
+                ..continuous
+            };
+            assert_eq!(uncapped.frame_rate_cap(), 0, "{animation:?}, asked for");
+        }
+        let capped = ShaderConfig {
+            max_fps: Some(30),
+            ..ShaderConfig::default()
+        };
+        assert_eq!(
+            capped.frame_rate_cap(),
+            30,
+            "a cap asked for applies to any mode"
+        );
+
+        let (cfg, warnings) = Config::parse_toml(
+            "[shader]\nanimation = \"always\"\nscope = \"window\"\nmax_fps = 30\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            (cfg.shader.animation, cfg.shader.scope, cfg.shader.max_fps),
+            (ShaderAnimation::Always, ShaderScope::Window, Some(30))
+        );
+
+        let (cfg, _) =
+            Config::parse_toml("[shader]\nanimation = \"focused\"\nmax_fps = 0\n").unwrap();
+        assert_eq!(cfg.shader.animation, ShaderAnimation::Focused);
+        assert_eq!(cfg.shader.max_fps, Some(0), "0 follows the display");
+
+        let (cfg, warnings) = Config::parse_toml(
+            "[shader]\nanimation = \"sometimes\"\nscope = \"tab\"\nmax_fps = -5\n",
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(cfg.shader, defaults);
+
+        let (cfg, _) = Config::parse_toml("[shader]\nmax_fps = 100000\n").unwrap();
+        assert_eq!(cfg.shader.max_fps, Some(MAX_SHADER_MAX_FPS));
     }
 
     #[test]

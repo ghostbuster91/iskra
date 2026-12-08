@@ -6,12 +6,13 @@
 //!
 //! This module holds everything about it that needs no GPU: compiling the GLSL ([`compile`]),
 //! the uniform block ([`Globals`]) and the state behind it ([`CustomShader`]), which also
-//! decides how long the window keeps drawing after the cursor moves.
+//! decides when the window draws a frame only the shader asked for, and how often.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
+use iskra_config::{ShaderAnimation, ShaderConfig};
 use iskra_proto::{PaneId, WireRgb};
 use wgpu::naga;
 
@@ -174,10 +175,19 @@ fn palette_256(ansi: &[WireRgb; 16]) -> [[f32; 4]; 256] {
     palette
 }
 
+/// What the shader runs over and sees as its screen (`[shader] scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderTarget {
+    /// One pane's area, padding included.
+    Pane(PaneId),
+    /// The whole window, chrome included.
+    Window,
+}
+
 /// The cursor as the pane draws it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShaderCursor {
-    /// Left, top, width, height in pixels from the pane's top-left corner.
+    /// Left, top, width, height in pixels from the target's top-left corner.
     pub rect: [f32; 4],
     /// The colour the cursor has on screen.
     pub color: [f32; 3],
@@ -187,16 +197,20 @@ pub struct ShaderCursor {
     pub style: i32,
 }
 
-/// What one frame of the focused pane looks like to the shader.
+/// What one frame looks like to the shader.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShaderScene {
+    pub target: ShaderTarget,
+    /// The focused pane, whose cursor this is.
     pub pane: PaneId,
-    /// The pane's size in pixels, padding included.
+    /// The target's size in pixels.
     pub size: (f32, f32),
     /// `None` while the pane shows no cursor.
     pub cursor: Option<ShaderCursor>,
     /// The pane has keyboard focus.
     pub focused: bool,
+    /// The window has keyboard focus.
+    pub window_focused: bool,
     pub background: [f32; 3],
     pub foreground: [f32; 3],
     pub theme_cursor: [f32; 3],
@@ -210,12 +224,16 @@ pub struct ShaderScene {
 /// is drawn with.
 pub struct CustomShader {
     module: Option<naga::Module>,
+    mode: ShaderAnimation,
     /// How long frames keep coming after the cursor moves or the pane gains focus.
     animation: Duration,
+    /// The least time between two frames drawn for the animation alone (`max_fps`).
+    frame_interval: Option<Duration>,
     epoch: Instant,
     last_frame: Option<Instant>,
     pane: Option<PaneId>,
     focused: bool,
+    window_focused: bool,
     cursor_changed_at: Option<Instant>,
     focused_at: Option<Instant>,
     animating: bool,
@@ -224,7 +242,7 @@ pub struct CustomShader {
 }
 
 impl CustomShader {
-    pub fn new(module: naga::Module, animation: Duration, now: Instant) -> Self {
+    pub fn new(module: naga::Module, config: &ShaderConfig, now: Instant) -> Self {
         let mut globals: Box<Globals> = Box::new(Globals::zeroed());
         globals.sample_rate = 44_100.0;
         globals.frame_rate = 60.0;
@@ -234,11 +252,16 @@ impl CustomShader {
         globals.palette = palette_256(&ansi);
         Self {
             module: Some(module),
-            animation,
+            mode: config.animation,
+            animation: Duration::from_secs_f32(config.animation_secs),
+            frame_interval: Some(config.frame_rate_cap())
+                .filter(|fps| *fps > 0)
+                .map(|fps| Duration::from_secs(1) / fps),
             epoch: now,
             last_frame: None,
             pane: None,
             focused: false,
+            window_focused: false,
             cursor_changed_at: None,
             focused_at: None,
             animating: false,
@@ -252,12 +275,12 @@ impl CustomShader {
         self.module.take()
     }
 
-    /// No pane to run over this frame: nothing is animating.
+    /// Nothing to run over this frame: nothing is animating.
     pub fn idle(&mut self) {
         self.animating = false;
     }
 
-    /// The uniforms of the last [`Self::frame`].
+    /// The uniforms of the last [`Self::frame`] or [`Self::tick`].
     pub fn globals(&self) -> &Globals {
         &self.globals
     }
@@ -265,6 +288,15 @@ impl CustomShader {
     /// Whether the last frame fell inside an animation, so another one should follow it.
     pub fn animating(&self) -> bool {
         self.animating
+    }
+
+    /// When the next frame of the animation may be drawn under `max_fps`: `None` means now.
+    /// A frame that is nearly due counts as due, so a display running at the cap's own rate
+    /// is not made to skip every other refresh by a millisecond of jitter.
+    pub fn next_frame_due(&self, now: Instant) -> Option<Instant> {
+        let interval = self.frame_interval?;
+        let due = self.last_frame? + interval;
+        (now + interval / 10 < due).then_some(due)
     }
 
     fn secs(&self, at: Option<Instant>) -> f32 {
@@ -275,18 +307,27 @@ impl CustomShader {
         }
     }
 
-    /// Advance to the frame drawn at `now` and return its uniforms.
+    /// Advance to the frame drawn at `now`, of a scene that may have changed, and return its
+    /// uniforms.
     pub fn frame(&mut self, now: Instant, scene: &ShaderScene) -> &Globals {
+        // Not while animating, where a jump in `iTime` would show. A shader that always
+        // animates therefore loses time precision after hours, as it does in Ghostty.
         if !self.animating && now.duration_since(self.epoch) > CLOCK_REBASE {
             self.epoch = now - CLOCK_REBASE_TO;
         }
 
+        // Measured from a pane's corner, another pane's cursor is not where this one came
+        // from, so there is nothing to glide over: the shader starts afresh on the new pane.
+        // Across the window the cursor really does travel from one pane to the other.
+        let first = self.pane.is_none();
         let moved_pane = self.pane != Some(scene.pane);
+        let restart = first || (moved_pane && matches!(scene.target, ShaderTarget::Pane(_)));
         self.pane = Some(scene.pane);
-        if scene.focused && (moved_pane || !self.focused) {
+        if scene.focused && (restart || !self.focused) {
             self.focused_at = Some(now);
         }
         self.focused = scene.focused;
+        self.window_focused = scene.window_focused;
 
         if scene.ansi != self.ansi {
             self.ansi = scene.ansi;
@@ -298,8 +339,7 @@ impl CustomShader {
             let [x, y, w, h] = cursor.rect;
             let rect = [x, y + h, w, h];
             let color = [cursor.color[0], cursor.color[1], cursor.color[2], 1.0];
-            if moved_pane {
-                // Another pane's cursor is not where this one came from: nothing to glide over.
+            if restart {
                 g.previous_cursor = rect;
                 g.previous_cursor_color = color;
                 g.previous_cursor_style = cursor.style;
@@ -325,6 +365,18 @@ impl CustomShader {
         g.selection_foreground = padded(scene.selection_foreground);
         g.selection_background = padded(scene.selection_background);
 
+        self.advance(now);
+        &self.globals
+    }
+
+    /// Advance to a frame drawn at `now` of the same scene as the last one: only the clock
+    /// moves.
+    pub fn tick(&mut self, now: Instant) -> &Globals {
+        self.advance(now);
+        &self.globals
+    }
+
+    fn advance(&mut self, now: Instant) {
         let delta = self
             .last_frame
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
@@ -345,8 +397,13 @@ impl CustomShader {
 
         let within =
             |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < self.animation);
-        self.animating = within(self.cursor_changed_at) || within(self.focused_at);
-        &self.globals
+        self.animating = match self.mode {
+            ShaderAnimation::Always => true,
+            ShaderAnimation::Focused if self.window_focused => true,
+            ShaderAnimation::Focused | ShaderAnimation::Cursor => {
+                within(self.cursor_changed_at) || within(self.focused_at)
+            }
+        };
     }
 }
 
@@ -363,6 +420,7 @@ mod tests {
 
     fn scene(pane: u64, cursor_x: f32) -> ShaderScene {
         ShaderScene {
+            target: ShaderTarget::Pane(PaneId(pane)),
             pane: PaneId(pane),
             size: (800.0, 600.0),
             cursor: Some(ShaderCursor {
@@ -372,6 +430,7 @@ mod tests {
                 style: CURSOR_STYLE_BLOCK,
             }),
             focused: true,
+            window_focused: true,
             background: [0.0; 3],
             foreground: [1.0; 3],
             theme_cursor: [1.0, 0.5, 0.0],
@@ -381,10 +440,18 @@ mod tests {
         }
     }
 
+    fn shader_with(config: &ShaderConfig, now: Instant) -> CustomShader {
+        CustomShader::new(compile(PASSTHROUGH).expect("compiles"), config, now)
+    }
+
+    /// Animating for `animation_ms` after a cursor move, at the display's rate.
     fn shader(animation_ms: u64, now: Instant) -> CustomShader {
-        CustomShader::new(
-            compile(PASSTHROUGH).expect("compiles"),
-            Duration::from_millis(animation_ms),
+        shader_with(
+            &ShaderConfig {
+                animation_secs: animation_ms as f32 / 1000.0,
+                max_fps: Some(0),
+                ..ShaderConfig::default()
+            },
             now,
         )
     }
@@ -548,6 +615,113 @@ mod tests {
         let g = *s.frame(t2 + Duration::from_secs(1), &scene(2, 300.0));
         assert_eq!((g.focus, g.time_focus), (1, g.time));
         assert!(s.animating());
+    }
+
+    #[test]
+    fn across_the_window_the_cursor_glides_from_one_pane_to_the_next() {
+        let t0 = Instant::now();
+        let mut s = shader(500, t0);
+        let on_window = |pane: u64, x: f32| ShaderScene {
+            target: ShaderTarget::Window,
+            ..scene(pane, x)
+        };
+        let g = *s.frame(t0, &on_window(1, 100.0));
+        assert_eq!(
+            g.previous_cursor, g.current_cursor,
+            "nowhere to come from yet"
+        );
+
+        let t1 = t0 + Duration::from_secs(5);
+        let g = *s.frame(t1, &on_window(2, 700.0));
+        assert_eq!(g.previous_cursor, [100.0, 60.0, 10.0, 20.0]);
+        assert_eq!(g.current_cursor, [700.0, 60.0, 10.0, 20.0]);
+        assert_eq!(g.time_cursor_change, g.time);
+        assert!(
+            g.time_focus < g.time,
+            "no focus flash: the window kept its focus"
+        );
+    }
+
+    #[test]
+    fn animation_modes_decide_when_frames_keep_coming() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(30);
+        let mode = |animation| ShaderConfig {
+            animation,
+            animation_secs: 0.5,
+            ..ShaderConfig::default()
+        };
+        let mut unfocused = scene(1, 100.0);
+        unfocused.focused = false;
+        unfocused.window_focused = false;
+
+        let mut cursor = shader_with(&mode(ShaderAnimation::Cursor), t0);
+        cursor.frame(t0, &scene(1, 100.0));
+        cursor.frame(later, &scene(1, 100.0));
+        assert!(!cursor.animating(), "only after a move");
+
+        let mut focused = shader_with(&mode(ShaderAnimation::Focused), t0);
+        focused.frame(t0, &scene(1, 100.0));
+        focused.frame(later, &scene(1, 100.0));
+        assert!(focused.animating(), "all the time with focus");
+        focused.frame(later + Duration::from_secs(1), &unfocused);
+        assert!(!focused.animating(), "and not without");
+        let mut moved = unfocused;
+        moved.cursor = scene(1, 130.0).cursor;
+        focused.frame(later + Duration::from_secs(2), &moved);
+        assert!(focused.animating(), "but a cursor move still plays out");
+
+        let mut always = shader_with(&mode(ShaderAnimation::Always), t0);
+        always.frame(t0, &unfocused);
+        always.frame(later, &unfocused);
+        assert!(always.animating());
+        always.idle();
+        assert!(!always.animating(), "nothing to draw over");
+    }
+
+    #[test]
+    fn a_tick_moves_only_the_clock() {
+        let t0 = Instant::now();
+        let mut s = shader(500, t0);
+        let before = *s.frame(t0, &scene(1, 100.0));
+        let after = *s.tick(t0 + Duration::from_millis(100));
+        assert_eq!(after.frame, before.frame + 1);
+        assert!((after.time - before.time - 0.1).abs() < 1e-3);
+        assert!((after.time_delta - 0.1).abs() < 1e-3);
+        assert_eq!(after.current_cursor, before.current_cursor);
+        assert_eq!(after.time_focus, before.time_focus);
+        assert!(s.animating());
+        s.tick(t0 + Duration::from_millis(600));
+        assert!(!s.animating(), "the window ends on a tick as on a frame");
+    }
+
+    #[test]
+    fn the_frame_rate_cap_says_when_the_next_animation_frame_is_due() {
+        let t0 = Instant::now();
+        let capped = ShaderConfig {
+            max_fps: Some(50),
+            ..ShaderConfig::default()
+        };
+        let mut s = shader_with(&capped, t0);
+        assert_eq!(s.next_frame_due(t0), None, "nothing drawn yet");
+        s.frame(t0, &scene(1, 100.0));
+        // 20 ms apart. A 144 Hz display asks 7 ms after the frame: too early.
+        let early = t0 + Duration::from_millis(7);
+        assert_eq!(
+            s.next_frame_due(early),
+            Some(t0 + Duration::from_millis(20))
+        );
+        // A 50 Hz display asks about 20 ms after it, a little early or late: due.
+        assert_eq!(s.next_frame_due(t0 + Duration::from_millis(19)), None);
+        assert_eq!(s.next_frame_due(t0 + Duration::from_millis(21)), None);
+
+        let mut uncapped = shader(500, t0);
+        uncapped.frame(t0, &scene(1, 100.0));
+        assert_eq!(
+            uncapped.next_frame_due(early),
+            None,
+            "max_fps = 0 follows the display"
+        );
     }
 
     #[test]

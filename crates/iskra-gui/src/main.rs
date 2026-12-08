@@ -1212,7 +1212,7 @@ fn main() -> std::process::ExitCode {
             app.core.exit = true;
             break;
         }
-        if app.core.needs_redraw {
+        if app.core.will_draw() {
             app.request_frame_callback();
         }
         app.core.draw_if_needed();

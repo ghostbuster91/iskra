@@ -14,7 +14,7 @@ A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in
 - Remote attach: `iskra remote <host>` runs the GUI against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go ([ADR-0014](docs/adr/0014-remote-attach-over-ssh.md))
 - `iskra wt` git worktree management, and Neovim follow mode (`iskra-follow.lua`), `smart-splits.nvim`, and `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
 - TOML config with live reload, runtime font scaling, and 10 built-in themes plus any Ghostty or iTerm2 (`.itermcolors`) theme
-- Ghostty-compatible cursor shaders (`[shader] path`), run over the focused pane and idle between keystrokes; [Lantern Cursor](contrib/shaders) ships with it ([ADR-0019](docs/adr/0019-custom-shader-pass.md))
+- Ghostty-compatible shaders (`[shader] path`), run over the focused pane or the whole window and idle between keystrokes unless you ask otherwise; [Lantern Cursor](contrib/shaders) ships with it ([ADR-0019](docs/adr/0019-custom-shader-pass.md))
 - Fast by design: zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md))
 
 ## Why
@@ -173,7 +173,7 @@ A shader written for Ghostty's `custom-shader` runs over the focused pane. Copy 
 path = "shaders/lantern-cursor.glsl"      # relative to config.toml; `~/` works
 ```
 
-[`contrib/shaders/README.md`](contrib/shaders/README.md) says what to expect from other Ghostty shaders.
+`scope = "window"` runs it over the whole window, and `animation = "always"` keeps a shader that moves on its own going. [`contrib/shaders/README.md`](contrib/shaders/README.md) has the options and what to expect from other Ghostty shaders.
 
 ### Scripting
 

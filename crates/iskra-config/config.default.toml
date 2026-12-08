@@ -139,9 +139,18 @@ allow_shared_mem = true
 # trails, glows and the like. `~/` works, and a relative path starts at this file's directory.
 # It is recompiled on every config reload. See contrib/shaders/ for one that ships with iskra.
 # path = "shaders/lantern-cursor.glsl"
-# Seconds the window keeps drawing after the cursor moves or focus changes, so the shader's
-# animation can finish. Between those nothing is drawn.
+# What the shader sees as its screen: "pane" (the focused pane, like one Ghostty split) or
+# "window" (everything, chrome included; for CRT-style effects).
+scope = "pane"
+# When the window draws frames only the shader asked for:
+#   "cursor"   for `animation_secs` after the cursor moves or focus changes; idle otherwise
+#   "focused"  also all the time while the window has keyboard focus
+#   "always"   all the time while the window is visible
+animation = "cursor"
 animation_secs = 2.0
+# Most animation frames per second (0 = the display's rate). Unset, "cursor" follows the
+# display and "focused" / "always" are held to 60. Typing and output are never held back.
+# max_fps = 60
 
 [worktree]
 dir_suffix = "__worktrees"

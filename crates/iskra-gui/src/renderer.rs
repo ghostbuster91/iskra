@@ -22,7 +22,7 @@ use raw_window_handle::{
 use wgpu::util::DeviceExt;
 
 use crate::copymode::CopyMode;
-use crate::custom_shader::Globals;
+use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
@@ -185,8 +185,8 @@ pub struct SceneChrome<'a> {
     pub now_ms: u64,
     /// Client-side title bar; the whole scene is shifted below it.
     pub titlebar: Option<TitlebarScene<'a>>,
-    /// The pane the custom shader runs over this frame, and its uniforms (ADR-0019).
-    pub custom_shader: Option<(PaneId, &'a Globals)>,
+    /// What the custom shader runs over this frame, and its uniforms (ADR-0019).
+    pub custom_shader: Option<(ShaderTarget, &'a Globals)>,
 }
 
 /// Active `Ctrl+hover` link (OSC 8 hyperlink or plain-text URL) to underline and preview.
@@ -394,6 +394,15 @@ struct PaneCopy {
     height: u32,
 }
 
+/// The scene `render_scene` last left in the instance buffer, when a custom shader ran over
+/// it: enough to draw it again without building it.
+#[derive(Clone, Copy)]
+struct DrawnScene {
+    clear_bg: Rgb,
+    /// Where the shader's target ends in the instance list, and its rectangle on the surface.
+    shader: (u32, [u32; 4]),
+}
+
 /// GPU side of a loaded custom shader (ADR-0019).
 struct CustomPass {
     pipeline: wgpu::RenderPipeline,
@@ -408,6 +417,7 @@ pub struct GpuRenderer {
     /// What the surface's textures can be used for besides drawing into them.
     surface_usages: wgpu::TextureUsages,
     custom: Option<CustomPass>,
+    last_scene: Option<DrawnScene>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -670,6 +680,7 @@ impl GpuRenderer {
             surface,
             surface_usages: caps.usages,
             custom: None,
+            last_scene: None,
             device,
             queue,
             config,
@@ -705,6 +716,7 @@ impl GpuRenderer {
             Some(Err(err)) => (None, Err(err)),
         };
         self.custom = custom;
+        self.last_scene = None;
         // Reading the pane back needs the surface texture as a copy source; without a shader
         // the surface stays exactly as it was.
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -837,21 +849,21 @@ impl GpuRenderer {
         })
     }
 
-    /// Get the custom shader ready to run over `area` (scene space) this frame: a texture of
-    /// the pane's size to copy it into, and the uniforms. Returns the pane's rectangle in
-    /// surface pixels, or `None` when the pass cannot run this frame.
-    fn prepare_custom_pass(&mut self, globals: &Globals, area: Area) -> Option<[u32; 4]> {
+    /// Get the custom shader ready to run this frame over `target`, a rectangle in surface
+    /// pixels: a texture of that size to copy it into, and the uniforms. Returns the rectangle
+    /// in whole pixels, or `None` when the pass cannot run this frame.
+    fn prepare_custom_pass(&mut self, globals: &Globals, target: [f32; 4]) -> Option<[u32; 4]> {
         let custom = self.custom.as_mut()?;
-        let x0 = area.x.round();
-        let y0 = (area.y + self.scene_origin_y).round();
-        let (w, h) = (area.w.round(), area.h.round());
-        // A pane that is not wholly on the surface would not match its uniforms.
+        let [x0, y0, w, h] = target.map(f32::round);
+        // A target that is not wholly on the surface, or not the size its uniforms were made
+        // for, would not match them.
         if x0 < 0.0
             || y0 < 0.0
             || w < 1.0
             || h < 1.0
             || x0 + w > self.config.width as f32
             || y0 + h > self.config.height as f32
+            || globals.resolution[..2] != [w, h]
         {
             return None;
         }
@@ -901,11 +913,139 @@ impl GpuRenderer {
                 height: rect[3],
             });
         }
-        let mut globals = *globals;
-        globals.origin = [x0, y0];
-        self.queue
-            .write_buffer(&custom.globals_buf, 0, bytemuck::bytes_of(&globals));
+        Self::write_custom_globals(&self.queue, custom, globals, rect);
         Some(rect)
+    }
+
+    /// Upload the shader's uniforms for a target at `rect` on the surface.
+    fn write_custom_globals(
+        queue: &wgpu::Queue,
+        custom: &CustomPass,
+        globals: &Globals,
+        rect: [u32; 4],
+    ) {
+        let mut globals = *globals;
+        globals.origin = [rect[0] as f32, rect[1] as f32];
+        queue.write_buffer(&custom.globals_buf, 0, bytemuck::bytes_of(&globals));
+    }
+
+    /// Whether the last scene drawn can be drawn again by [`Self::replay_scene`]: the custom
+    /// shader ran over it and neither it nor the surface has changed since.
+    pub fn can_replay(&self) -> bool {
+        self.last_scene.is_some() && self.custom.is_some()
+    }
+
+    /// Draw the last scene again with new shader uniforms, for a frame in which nothing but
+    /// the shader's clock moved. The scene is not rebuilt and nothing but the uniforms is
+    /// uploaded: the instances, the atlas and the images are the ones already on the GPU.
+    /// `false` if nothing was presented.
+    pub fn replay_scene(&mut self, globals: &Globals) -> bool {
+        let (Some(scene), Some(custom)) = (self.last_scene, self.custom.as_ref()) else {
+            return false;
+        };
+        let t_start = Instant::now();
+        Self::write_custom_globals(&self.queue, custom, globals, scene.shader.1);
+        self.present_scene(scene.clear_bg, Some(scene.shader), t_start)
+    }
+
+    /// Acquire the surface, draw the instances already uploaded (with the custom shader over
+    /// its target when `shader_pass` says where) and present. `false` if the surface was not
+    /// ready. `t_start` is when work on this frame began, for the timings.
+    fn present_scene(
+        &mut self,
+        clear_bg: Rgb,
+        shader_pass: Option<(u32, [u32; 4])>,
+        t_start: Instant,
+    ) -> bool {
+        let t_scene_done = Instant::now();
+        let output = match self.surface.get_current_texture() {
+            Ok(tex) => tex,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            Err(
+                wgpu::SurfaceError::Timeout
+                | wgpu::SurfaceError::OutOfMemory
+                | wgpu::SurfaceError::Other,
+            ) => return false,
+        };
+        let t_acquired = Instant::now();
+
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("iskra-encoder"),
+            });
+        let clear = wgpu::LoadOp::Clear(wgpu::Color {
+            r: clear_bg.r as f64 / 255.0,
+            g: clear_bg.g as f64 / 255.0,
+            b: clear_bg.b as f64 / 255.0,
+            a: 1.0,
+        });
+        let total = self.instances.len() as u32;
+        match shader_pass
+            .zip(self.custom.as_ref())
+            .and_then(|((split, rect), custom)| Some((split, rect, custom, custom.pane.as_ref()?)))
+        {
+            None => {
+                let mut pass = begin_pass(&mut encoder, &view, clear);
+                self.draw_instances(&mut pass, 0..total);
+            }
+            Some((split, [x, y, w, h], custom, pane)) => {
+                // The scene up to and including the shader's target.
+                {
+                    let mut pass = begin_pass(&mut encoder, &view, clear);
+                    self.draw_instances(&mut pass, 0..split);
+                }
+                // The target as drawn becomes the shader's `iChannel0`.
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &output.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pane.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                // The shader's output replaces its target. Over a pane, the borders and the
+                // chrome then go on top; over the window there is nothing left to draw.
+                let mut pass = begin_pass(&mut encoder, &view, wgpu::LoadOp::Load);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_pipeline(&custom.pipeline);
+                pass.set_bind_group(0, &pane.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                self.draw_instances(&mut pass, split..total);
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let t_submitted = Instant::now();
+        output.present();
+        let t_presented = Instant::now();
+        self.last_timings = RenderTimings {
+            scene_ms: t_scene_done.duration_since(t_start).as_secs_f64() * 1000.0,
+            acquire_ms: t_acquired.duration_since(t_scene_done).as_secs_f64() * 1000.0,
+            submit_ms: t_submitted.duration_since(t_acquired).as_secs_f64() * 1000.0,
+            present_ms: t_presented.duration_since(t_submitted).as_secs_f64() * 1000.0,
+            instances: self.instances.len(),
+        };
+        true
     }
 
     /// Draw `range` of this frame's instances: one call, or one per Kitty image and per run
@@ -1133,6 +1273,7 @@ impl GpuRenderer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.last_scene = None;
         self.surface.configure(&self.device, &self.config);
         self.write_uniforms();
     }
@@ -2022,9 +2163,12 @@ impl GpuRenderer {
             .map_or(raw_clear_bg, |rm| rm.map_rgb(raw_clear_bg));
 
         let mut hitboxes = SceneHitboxes::default();
-        // Where the custom shader's pane ends in `self.instances`, and the pane's area: the
-        // shader runs over what is drawn up to there, and the rest goes on top of its output.
-        let mut shader_split: Option<(u32, Area)> = None;
+        // Where the custom shader's target ends in `self.instances`, and its rectangle on the
+        // surface: the shader runs over what is drawn up to there, and the rest goes on top of
+        // its output.
+        let mut shader_split: Option<(u32, [f32; 4])> = None;
+        let origin_y = self.scene_origin_y;
+        let on_surface = move |a: Area| [a.x, a.y + origin_y, a.w, a.h];
         // If the 2048x2048 glyph atlas fills up and clears mid-frame, earlier instances in
         // `self.instances` would hold stale pre-clear UVs; detect that via `atlas_generation` and
         // re-emit the scene once against the freshly cleared atlas.
@@ -2158,10 +2302,10 @@ impl GpuRenderer {
                     }
                 }
 
-                if let Some((pane, _)) = chrome.custom_shader
+                if let Some((ShaderTarget::Pane(pane), _)) = chrome.custom_shader
                     && let Some(p) = tiled.iter().find(|p| p.pane == pane)
                 {
-                    shader_split = Some((self.instances.len() as u32, geom.area(p)));
+                    shader_split = Some((self.instances.len() as u32, on_surface(geom.area(p))));
                 }
 
                 // 2. Crisp 1.5px split borders (inactive first, active pane on top).
@@ -2951,11 +3095,12 @@ impl GpuRenderer {
                             },
                         );
                     }
-                    if chrome
-                        .custom_shader
-                        .is_some_and(|(pane, _)| pane == pop.pane)
-                    {
-                        shader_split = Some((self.instances.len() as u32, geom.area(pop)));
+                    if matches!(
+                        chrome.custom_shader,
+                        Some((ShaderTarget::Pane(pane), _)) if pane == pop.pane
+                    ) {
+                        shader_split =
+                            Some((self.instances.len() as u32, on_surface(geom.area(pop))));
                     }
                 }
             } else {
@@ -3809,101 +3954,28 @@ impl GpuRenderer {
                 .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.instances));
         }
 
+        // Over the window the shader's target is everything, chrome included.
+        if matches!(chrome.custom_shader, Some((ShaderTarget::Window, _))) {
+            shader_split = Some((
+                self.instances.len() as u32,
+                [
+                    0.0,
+                    0.0,
+                    self.config.width as f32,
+                    self.config.height as f32,
+                ],
+            ));
+        }
         let shader_pass = match (chrome.custom_shader, shader_split) {
-            (Some((_, globals)), Some((split, area))) => self
-                .prepare_custom_pass(globals, area)
+            (Some((_, globals)), Some((split, target))) => self
+                .prepare_custom_pass(globals, target)
                 .map(|rect| (split, rect)),
             _ => None,
         };
+        // What is on the GPU now can be drawn again while only the shader's clock moves.
+        self.last_scene = shader_pass.map(|shader| DrawnScene { clear_bg, shader });
 
-        let t_scene_done = Instant::now();
-        let output = match self.surface.get_current_texture() {
-            Ok(tex) => tex,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                return hitboxes;
-            }
-            Err(
-                wgpu::SurfaceError::Timeout
-                | wgpu::SurfaceError::OutOfMemory
-                | wgpu::SurfaceError::Other,
-            ) => return hitboxes,
-        };
-        let t_acquired = Instant::now();
-
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("iskra-encoder"),
-            });
-        let clear = wgpu::LoadOp::Clear(wgpu::Color {
-            r: clear_bg.r as f64 / 255.0,
-            g: clear_bg.g as f64 / 255.0,
-            b: clear_bg.b as f64 / 255.0,
-            a: 1.0,
-        });
-        let total = self.instances.len() as u32;
-        match shader_pass
-            .zip(self.custom.as_ref())
-            .and_then(|((split, rect), custom)| Some((split, rect, custom, custom.pane.as_ref()?)))
-        {
-            None => {
-                let mut pass = begin_pass(&mut encoder, &view, clear);
-                self.draw_instances(&mut pass, 0..total);
-            }
-            Some((split, [x, y, w, h], custom, pane)) => {
-                // The scene up to and including the shader's pane.
-                {
-                    let mut pass = begin_pass(&mut encoder, &view, clear);
-                    self.draw_instances(&mut pass, 0..split);
-                }
-                // The pane as drawn becomes the shader's `iChannel0`.
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &output.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x, y, z: 0 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &pane.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                // The shader's output replaces the pane; borders and chrome go on top of it.
-                let mut pass = begin_pass(&mut encoder, &view, wgpu::LoadOp::Load);
-                pass.set_scissor_rect(x, y, w, h);
-                pass.set_pipeline(&custom.pipeline);
-                pass.set_bind_group(0, &pane.bind_group, &[]);
-                pass.draw(0..3, 0..1);
-                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                self.draw_instances(&mut pass, split..total);
-            }
-        }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-        let t_submitted = Instant::now();
-        output.present();
-        let t_presented = Instant::now();
-        hitboxes.presented = true;
-        self.last_timings = RenderTimings {
-            scene_ms: t_scene_done.duration_since(t_start).as_secs_f64() * 1000.0,
-            acquire_ms: t_acquired.duration_since(t_scene_done).as_secs_f64() * 1000.0,
-            submit_ms: t_submitted.duration_since(t_acquired).as_secs_f64() * 1000.0,
-            present_ms: t_presented.duration_since(t_submitted).as_secs_f64() * 1000.0,
-            instances: self.instances.len(),
-        };
+        hitboxes.presented = self.present_scene(clear_bg, shader_pass, t_start);
         hitboxes
     }
 }
