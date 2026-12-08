@@ -2,6 +2,7 @@
 //! IPC, but no window, no GPU and a scripted keyboard. Scenarios in `scenarios.rs` use it to
 //! prove a user flow end to end and leave a transcript in `target/e2e/<scenario>/`.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
@@ -37,6 +38,8 @@ pub struct Harness {
     clipboard: String,
     last_toast: Option<String>,
     next_notification_id: u32,
+    /// Panes whose shell has shown its first prompt (see [`Self::wait_for_shell`]).
+    shells_ready: HashSet<PaneId>,
     event_loop: EventLoop<'static, State>,
     state: State,
     /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
@@ -137,6 +140,7 @@ impl Harness {
             clipboard: String::new(),
             last_toast: None,
             next_notification_id: 1,
+            shells_ready: HashSet::new(),
             event_loop,
             state: State {
                 core,
@@ -294,8 +298,26 @@ impl Harness {
         self.pump();
     }
 
+    /// Before the first text typed into a pane, wait for its shell's first prompt. A pane
+    /// exists before its shell is running, and what is typed until then is echoed by the tty
+    /// and run later with its output on the prompt's own row, where no scenario looks for it.
+    /// On a loaded machine the shell can take that long.
+    fn wait_for_shell(&mut self) {
+        let Some(pane) = self.state.core.focused_pane else {
+            return;
+        };
+        if self.shells_ready.contains(&pane) {
+            return;
+        }
+        self.wait_until("the shell's first prompt", |core, _| {
+            at_shell_prompt(core, pane).then_some(())
+        });
+        self.shells_ready.insert(pane);
+    }
+
     /// Type text on a US keyboard; `\n` is Enter.
     pub fn type_text(&mut self, text: &str) {
+        self.wait_for_shell();
         let _ = writeln!(self.transcript, "type {text:?}");
         for ch in text.chars() {
             if ch == '\n' {
@@ -485,6 +507,25 @@ fn pane_text(core: &AppCore, pane: PaneId) -> String {
     }
     out.truncate(out.trim_end().len());
     out
+}
+
+/// Whether `pane`'s cursor sits right after a `/bin/sh` prompt (`$ `, or `# ` as root).
+fn at_shell_prompt(core: &AppCore, pane: PaneId) -> bool {
+    let Some(frame) = core.frames.get(&pane) else {
+        return false;
+    };
+    let Some(cursor) = frame.cursor else {
+        return false;
+    };
+    let before: String = (0..cursor.x)
+        .map(
+            |col| match frame.cell(cursor.y, col).map(|c| c.text.as_str()) {
+                Some(text) if !text.is_empty() => text,
+                _ => " ",
+            },
+        )
+        .collect();
+    before.ends_with("$ ") || before.ends_with("# ")
 }
 
 /// `"ctrl+shift+h"` → modifiers, physical key and the text it types (none with Ctrl/Alt/Logo).
