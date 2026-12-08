@@ -3197,13 +3197,22 @@ impl GpuRenderer {
                     .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 
                 let rows = chrome.sidebar.visible_rows(session_name);
-                let visible_count = rows.len().clamp(1, 14);
-                let card_w = (vw * 0.56).clamp(380.0, 680.0).min((vw - 24.0).max(240.0));
-                let row_h = (m.height + 6.0).round();
-                let card_h = (m.height * 3.6 + visible_count as f32 * (row_h + 2.0) + 18.0)
-                    .min((vh - 48.0).max(160.0));
-                let card_x = ((vw - card_w) * 0.5).round();
-                let card_y = ((vh - card_h) * 0.28).round().max(16.0);
+                let layout = compute_switcher_layout(
+                    rows.len(),
+                    chrome.sidebar.selected_idx,
+                    vw,
+                    vh,
+                    m.height,
+                );
+                let SwitcherLayout {
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    row_h,
+                    first_row,
+                    visible_count,
+                } = layout;
 
                 self.instances.push(Instance::rounded(
                     card_x,
@@ -3250,7 +3259,7 @@ impl GpuRenderer {
                     colors.overlay_body_fg,
                     &mut sw_glyphs,
                 );
-                y += m.height + 12.0;
+                y = layout.rows_top(m.height);
 
                 if rows.is_empty() {
                     let create_hint = if chrome.sidebar.filter.trim().is_empty() {
@@ -3269,15 +3278,7 @@ impl GpuRenderer {
                         &mut sw_glyphs,
                     );
                 } else {
-                    let start_idx = if chrome.sidebar.selected_idx >= visible_count {
-                        chrome.sidebar.selected_idx + 1 - visible_count
-                    } else {
-                        0
-                    };
-                    for (idx, row) in rows.iter().enumerate().skip(start_idx).take(visible_count) {
-                        if y + row_h > card_y + card_h - m.height - 10.0 {
-                            break;
-                        }
+                    for (idx, row) in rows.iter().enumerate().skip(first_row).take(visible_count) {
                         let selected = idx == chrome.sidebar.selected_idx;
                         if selected {
                             self.instances.push(Instance::solid(
@@ -3352,7 +3353,7 @@ impl GpuRenderer {
                                 );
                             }
                         }
-                        y += row_h + 2.0;
+                        y += row_h + SWITCHER_ROW_GAP;
                     }
                 }
 
@@ -3361,7 +3362,7 @@ impl GpuRenderer {
                         "Type to filter · ↑/↓ select · Enter switch/create · Esc close",
                         max_cols,
                     ),
-                    (card_x + 16.0, card_y + card_h - m.height - 6.0),
+                    (card_x + 16.0, layout.rows_bottom(m.height) + 4.0),
                     false,
                     colors.overlay_muted_fg,
                     &mut sw_glyphs,
@@ -4109,6 +4110,78 @@ impl HelpOverlayContent {
     }
 }
 
+/// Most rows the session switcher lists at once; the rest scroll with the selection.
+const SWITCHER_MAX_ROWS: usize = 14;
+/// Vertical gap between two switcher rows.
+const SWITCHER_ROW_GAP: f32 = 2.0;
+
+/// Where the session switcher card sits and which of its rows are on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SwitcherLayout {
+    card_x: f32,
+    card_y: f32,
+    card_w: f32,
+    card_h: f32,
+    row_h: f32,
+    /// Index of the first listed row; rows before it are scrolled away.
+    first_row: usize,
+    /// How many rows are listed from `first_row`; all of them fit above the footer.
+    visible_count: usize,
+}
+
+impl SwitcherLayout {
+    /// Top of the row list: below the title line and the filter box.
+    fn rows_top(&self, cell_h: f32) -> f32 {
+        self.card_y + switcher_header_h(cell_h)
+    }
+
+    /// Bottom edge the row list must stay above: the footer hint with its padding.
+    fn rows_bottom(&self, cell_h: f32) -> f32 {
+        self.card_y + self.card_h - switcher_footer_h(cell_h)
+    }
+}
+
+/// Height of the switcher's title line and filter box, down to the first row.
+fn switcher_header_h(cell_h: f32) -> f32 {
+    12.0 + (cell_h + 6.0) + (cell_h + 12.0)
+}
+
+/// Height the footer hint keeps free under the last row.
+fn switcher_footer_h(cell_h: f32) -> f32 {
+    cell_h + 10.0
+}
+
+/// Size the session switcher card for `row_count` rows and choose the rows to list so the one at
+/// `selected_idx` is always among them. The card grows by exactly one row pitch per listed row, so
+/// the last row never falls behind the footer.
+fn compute_switcher_layout(
+    row_count: usize,
+    selected_idx: usize,
+    vw: f32,
+    vh: f32,
+    cell_h: f32,
+) -> SwitcherLayout {
+    let row_h = (cell_h + 6.0).round();
+    let pitch = row_h + SWITCHER_ROW_GAP;
+    let chrome_h = switcher_header_h(cell_h) + switcher_footer_h(cell_h);
+    let rows_fit = (((vh - 48.0).max(160.0) - chrome_h) / pitch)
+        .floor()
+        .max(1.0) as usize;
+    let visible_count = row_count.clamp(1, SWITCHER_MAX_ROWS.min(rows_fit));
+    let card_w = (vw * 0.56).clamp(380.0, 680.0).min((vw - 24.0).max(240.0));
+    let card_h = chrome_h + visible_count as f32 * pitch;
+    let selected_idx = selected_idx.min(row_count.saturating_sub(1));
+    SwitcherLayout {
+        card_x: ((vw - card_w) * 0.5).round(),
+        card_y: ((vh - card_h) * 0.28).round().max(16.0),
+        card_w,
+        card_h,
+        row_h,
+        first_row: (selected_idx + 1).saturating_sub(visible_count),
+        visible_count,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct HelpMeasuredWidths {
     header_max_w: f32,
@@ -4385,6 +4458,53 @@ mod tests {
         assert_eq!(inst.rect, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(inst.uv, [0.0, 0.25, 1.0, 0.75]);
         assert_eq!(inst.color, [255; 4]);
+    }
+
+    /// Bottom edge of the last listed row, as the switcher draws it.
+    fn switcher_last_row_bottom(l: &SwitcherLayout, cell_h: f32) -> f32 {
+        l.rows_top(cell_h) + l.visible_count as f32 * (l.row_h + SWITCHER_ROW_GAP)
+            - SWITCHER_ROW_GAP
+    }
+
+    #[test]
+    fn switcher_lists_every_row_of_a_short_list_above_its_footer() {
+        // 1x, 1.5x and 2x cell heights: the last row used to fall behind the footer below ~34px.
+        for cell_h in [17.0, 20.0, 30.0, 40.0] {
+            for row_count in 1..=SWITCHER_MAX_ROWS {
+                let l = compute_switcher_layout(row_count, 0, 1600.0, 1400.0, cell_h);
+                assert_eq!(
+                    (l.first_row, l.visible_count),
+                    (0, row_count),
+                    "{row_count} rows at cell height {cell_h}"
+                );
+                assert!(
+                    switcher_last_row_bottom(&l, cell_h) <= l.rows_bottom(cell_h),
+                    "last of {row_count} rows overlaps the footer at cell height {cell_h}"
+                );
+                assert!(l.card_y >= 0.0 && l.card_y + l.card_h <= 1400.0);
+            }
+        }
+    }
+
+    #[test]
+    fn switcher_scrolls_a_long_list_to_keep_the_selection_listed() {
+        // Tall window: capped at SWITCHER_MAX_ROWS. Short window: capped by what fits.
+        for vh in [1400.0, 420.0] {
+            let rows = 40;
+            for selected in 0..rows {
+                let l = compute_switcher_layout(rows, selected, 1200.0, vh, 20.0);
+                assert!(l.visible_count <= SWITCHER_MAX_ROWS);
+                assert!(
+                    (l.first_row..l.first_row + l.visible_count).contains(&selected),
+                    "row {selected} is not listed in a {vh}px window: {l:?}"
+                );
+                assert!(l.first_row + l.visible_count <= rows);
+                assert!(switcher_last_row_bottom(&l, 20.0) <= l.rows_bottom(20.0));
+                assert!(l.card_y + l.card_h <= vh);
+            }
+        }
+        let short = compute_switcher_layout(40, 0, 1200.0, 420.0, 20.0);
+        assert!(short.visible_count < SWITCHER_MAX_ROWS);
     }
 
     fn sample_content() -> HelpOverlayContent {
