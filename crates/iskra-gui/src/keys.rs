@@ -58,6 +58,8 @@ pub enum LocalAction {
     AgentCli(AgentCliKind),
     SessionSwitcher,
     CommandPalette,
+    /// List the toasts shown so far; Enter copies one.
+    ToastHistory,
     CloseTab,
     SwapPane(Direction),
     /// Label the panes of the active tab and swap the focused pane with the picked one.
@@ -119,6 +121,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::FinishWorktree => Some(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
         ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
         ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
+        ConfigAction::ToastHistory => Some(LocalAction::ToastHistory),
         ConfigAction::CloseTab => Some(LocalAction::CloseTab),
         ConfigAction::SwapPane(dir) => Some(LocalAction::SwapPane(dir)),
         ConfigAction::SwapPick => Some(LocalAction::SwapPick),

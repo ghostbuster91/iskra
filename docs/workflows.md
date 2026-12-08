@@ -366,6 +366,20 @@ pane's notes, or the only pane that has any.
 
 `iskra-gui` includes a native fuzzy **Command Palette** (`Ctrl+Shift+P` or `Ctrl+b :`, configurable via `"command_palette"`) exposing all built-in pane/tab/copy/hint/sidebar actions, interactive sub-prompts (`Theme: Switch Theme…`, which previews the highlighted theme live as you move through the list and restores the previous one on `Esc`, `Session: New Session…`, `Tab: Rename Tab…`, `Popup: Run Command…`), and any `[layouts.*]` and `[commands.*]` defined in `config.toml`.
 
+### Notification history
+
+A toast (a program's `OSC 9` / `OSC 777` notification, a config or shader error, a failed agent
+action, `Copied`, …) stays a few seconds, shows one line of its text, and gives way to the next
+one. The palette's `Help: Notification History` (action `toast_history`, no default key) lists the
+last 100 shown in this window, newest first with their age. Type to filter; `Enter` copies the
+whole text of the picked one, including what the toast cut off. The same toast repeated in a row
+is listed once. The history lives in the GUI and ends with the window.
+
+```toml
+[keys.leader_bindings]
+"N" = "toast_history"
+```
+
 ### Named commands on a key
 
 A `[commands.<name>]` entry in `config.toml` names a command. Bind a key to `"run:<name>"`, or pick `Command: Run <name>` in the palette:

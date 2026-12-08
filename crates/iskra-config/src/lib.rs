@@ -531,6 +531,8 @@ pub enum ConfigAction {
     FinishWorktree,
     SessionSwitcher,
     CommandPalette,
+    /// List the toasts shown so far, to read or copy one that has gone.
+    ToastHistory,
     CloseTab,
     SwapPane(Direction),
     /// Label every pane in the tab and swap the focused pane with the one picked.
@@ -989,6 +991,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "finish_worktree" | "merge_worktree" => Ok(ConfigAction::FinishWorktree),
         "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
         "command_palette" | "palette" | "commands" => Ok(ConfigAction::CommandPalette),
+        "toast_history" | "notification_history" | "toasts" => Ok(ConfigAction::ToastHistory),
         "close_tab" => Ok(ConfigAction::CloseTab),
         "swap_left" => Ok(ConfigAction::SwapPane(Direction::Left)),
         "swap_right" => Ok(ConfigAction::SwapPane(Direction::Right)),

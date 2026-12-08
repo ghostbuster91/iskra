@@ -74,6 +74,8 @@ pub enum ModalOrigin {
     ReplyNote,
     /// Mark notes on this pane to drop.
     ReviewNotes(PaneId),
+    /// Pick a past toast to copy; values are the toasts' full text.
+    ToastHistory,
     Remote(UiPromptId),
 }
 
@@ -613,6 +615,29 @@ impl UiModal {
                 options,
                 false,
                 true,
+            )),
+        }
+    }
+
+    /// Picker over the toasts shown so far, newest first; values are their full text.
+    pub fn toast_history_picker(log: &crate::toasts::ToastLog, now: std::time::Instant) -> Self {
+        let options = log
+            .newest_first()
+            .map(|entry| WirePickOption {
+                value: entry.text(),
+                label: entry.one_line(),
+                detail: Some(entry.age_label(now)),
+            })
+            .collect();
+        Self {
+            origin: ModalOrigin::ToastHistory,
+            kind: ModalKind::Pick(PickModalState::new(
+                "Notification History (Enter copies)".to_string(),
+                Some("Filter notifications…".to_string()),
+                String::new(),
+                options,
+                false,
+                false,
             )),
         }
     }
@@ -1191,6 +1216,11 @@ fn build_command_palette_entries(
         "Config: Reload Configuration".to_string(),
         Some("Ctrl+Shift+R".to_string()),
         PaletteAction::Local(LocalAction::ReloadConfig),
+    );
+    push(
+        "Help: Notification History (Past Toasts)".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::ToastHistory),
     );
     push(
         "Help: Show Diagnostics & Shortcuts".to_string(),

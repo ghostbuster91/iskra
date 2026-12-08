@@ -7,7 +7,7 @@ use super::headless::Harness;
 use crate::flash::{FlashMode, HintAction};
 use crate::input::InputMods;
 use crate::notify::Urgency;
-use crate::palette::ModalOrigin;
+use crate::palette::{ModalKind, ModalOrigin};
 use crate::platform::{PlatformEffect, WindowOp};
 
 /// The clipboard texts the GUI has set so far.
@@ -1098,4 +1098,60 @@ g = "run:where"
         let layout = core.layout.as_ref()?;
         (layout.panes.len() == 1 && core.focused_pane == Some(shell)).then_some(())
     });
+}
+
+#[test]
+fn a_notification_that_has_gone_is_read_back_and_copied_from_the_history() {
+    let mut h =
+        Harness::start("a_notification_that_has_gone_is_read_back_and_copied_from_the_history");
+    let shown = |core: &super::AppCore| {
+        let toast = core.toast.as_ref()?;
+        Some((toast.title.clone(), toast.body.clone()))
+    };
+
+    // Nothing shown yet: the history has nothing to list.
+    run_from_palette(&mut h, "notification history", "Help: Notification History");
+    h.wait_until("the empty-history toast", |core, _| {
+        shown(core).filter(|(title, _)| title == "Notification history")
+    });
+    assert!(h.core().modal.is_none(), "no picker over an empty history");
+
+    // A program's OSC 9 notification, longer than a toast shows, then a second one in its place.
+    let long = "deploy failed: the staging cluster refused the rollout because quota ran out";
+    h.type_text(&format!("printf '\\033]9;{long}\\007'\n"));
+    h.wait_until("the first notification's toast", |core, _| {
+        shown(core).filter(|(_, body)| body == long)
+    });
+    h.type_text("printf '\\033]777;notify;CI;tests passed\\007'\n");
+    h.wait_until("the second toast in its place", |core, _| {
+        shown(core).filter(|(title, body)| title == "CI" && body == "tests passed")
+    });
+
+    // The history lists both, newest first, and not the toast about the empty history.
+    run_from_palette(&mut h, "notification history", "Help: Notification History");
+    let rows = h.wait_until("the history picker", |core, _| {
+        let modal = core.modal.as_ref()?;
+        (modal.origin == ModalOrigin::ToastHistory).then_some(())?;
+        match &modal.kind {
+            ModalKind::Pick(pick) => Some(
+                pick.options
+                    .iter()
+                    .map(|o| o.label.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            ModalKind::Input(_) => None,
+        }
+    });
+    assert_eq!(rows, vec!["CI: tests passed".to_string(), long.to_string()]);
+
+    // Filter to the one that was replaced; Enter copies it in full.
+    h.type_text("deploy");
+    h.wait_until("the picker on the first notification", |core, _| {
+        (core.modal.as_ref()?.highlighted_label()? == long).then_some(())
+    });
+    h.key("enter");
+    h.wait_until("the whole notification on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&long).then_some(())
+    });
+    assert!(h.core().modal.is_none(), "the picker closes after copying");
 }

@@ -59,6 +59,7 @@ use crate::titlebar::{
     DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
     ResizeEdge, TitlebarButton,
 };
+use crate::toasts::ToastLog;
 
 /// "Send to agent" request waiting on the server (see `AppCore::start_agent_send`).
 pub struct PendingAgentSend {
@@ -323,6 +324,8 @@ pub struct AppCore {
     pub last_pointer_pos: Option<(f32, f32)>,
     pub pending_hyperlink_hint: Option<PendingHyperlinkHint>,
     pub toast: Option<Toast>,
+    /// Every toast shown so far (capped), for the history picker.
+    pub toast_log: ToastLog,
     /// `NextAttention` sent `QueryAttention`; the next `AttentionQueue` reply is ours to act on.
     pub attention_jump_pending: bool,
     /// "Send to agent" in flight: waiting for the output text, an overview, or the picker.
@@ -495,6 +498,10 @@ impl AppCore {
                 config.theme.background.b,
             ),
         );
+        let mut toast_log = ToastLog::default();
+        if let Some(toast) = &initial_toast {
+            toast_log.record(&toast.title, &toast.body, Instant::now());
+        }
         let mut core = Self {
             reported_refresh_mhz: 0,
             window_info: WindowInfo::INITIAL,
@@ -574,6 +581,7 @@ impl AppCore {
             last_pointer_pos: None,
             pending_hyperlink_hint: None,
             toast: initial_toast,
+            toast_log,
             logical_width: init_w,
             logical_height: init_h,
             floating_size: Some((init_w, init_h)),
@@ -740,11 +748,32 @@ impl AppCore {
     }
 
     pub fn show_toast(&mut self, title: impl Into<String>, body: impl Into<String>, dur: Duration) {
+        let (title, body) = (title.into(), body.into());
+        let now = Instant::now();
+        self.toast_log.record(&title, &body, now);
         self.toast = Some(Toast {
-            title: title.into(),
-            body: body.into(),
-            expires_at: Instant::now() + dur,
+            title,
+            body,
+            expires_at: now + dur,
         });
+        self.request_redraw();
+    }
+
+    /// Open the picker over the toasts shown so far; Enter copies the picked one in full.
+    pub fn open_toast_history(&mut self) {
+        if self.toast_log.is_empty() {
+            // Not through `show_toast`: this one says nothing worth reading back.
+            self.toast = Some(Toast {
+                title: "Notification history".to_string(),
+                body: "Nothing shown yet".to_string(),
+                expires_at: Instant::now() + Duration::from_millis(1400),
+            });
+        } else {
+            self.modal = Some(UiModal::toast_history_picker(
+                &self.toast_log,
+                Instant::now(),
+            ));
+        }
         self.request_redraw();
     }
 
@@ -2480,12 +2509,7 @@ impl AppCore {
                         tag: None,
                     }));
                 }
-                self.toast = Some(Toast {
-                    title,
-                    body,
-                    expires_at: Instant::now() + Duration::from_secs(4),
-                });
-                self.request_redraw();
+                self.show_toast(title, body, Duration::from_secs(4));
             }
             ServerMsg::ProgressReport {
                 pane,
@@ -3959,6 +3983,12 @@ impl AppCore {
                         let typed = values.first().map(String::as_str).unwrap_or("");
                         self.add_note(typed);
                     }
+                    ModalOrigin::ToastHistory => {
+                        if let Some(text) = values.into_iter().next() {
+                            self.show_copied_toast(&text);
+                            self.set_clipboard_text(text);
+                        }
+                    }
                     ModalOrigin::ReviewNotes(pane) => {
                         let drop: HashSet<u64> =
                             values.iter().filter_map(|v| v.parse().ok()).collect();
@@ -4562,6 +4592,13 @@ impl AppCore {
                     &self.config.commands,
                 ));
                 self.request_redraw();
+            }
+            LocalAction::ToastHistory if action == WireKeyAction::Press => {
+                if sidebar_focused {
+                    self.sidebar.unfocus_dock();
+                }
+                self.mouse_drag = None;
+                self.open_toast_history();
             }
             LocalAction::CloseTab if action == WireKeyAction::Press => {
                 if sidebar_focused {
