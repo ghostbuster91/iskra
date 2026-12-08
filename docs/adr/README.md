@@ -22,6 +22,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0017](0017-enforced-crate-boundaries-and-panic-free-daemon.md) | Enforced Crate Boundaries and a Panic-Free Daemon | Accepted |
 | [0018](0018-request-ids-for-replies.md) | Request IDs Pair Replies with Requests | Accepted |
 | [0019](0019-custom-shader-pass.md) | Ghostty-Compatible Custom Shaders over the Focused Pane | Accepted |
+| [0020](0020-pane-key-passthrough.md) | Pane Focus/Resize Keys Pass Through to Listed Programs, Decided on the Server | Accepted |
 
 Numbers 0007–0009 are unused.
 

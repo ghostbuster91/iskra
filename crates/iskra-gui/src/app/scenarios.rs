@@ -129,6 +129,65 @@ fn the_leader_key_splits_the_pane_and_moves_focus_back() {
 }
 
 #[test]
+fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
+    let mut h = Harness::start("pane_keys_reach_a_passthrough_program_instead_of_moving_focus");
+    // `fakevim` stands in for Neovim: a script (so its process is named `fakevim` before it
+    // prints anything) running `cat -v`, which shows the keys it gets.
+    let dir = std::env::temp_dir().join(format!("iskra-fakevim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let fakevim = dir.join("fakevim");
+    std::fs::write(&fakevim, "#!/bin/sh\necho ready\ncat -v\n").expect("write fakevim");
+    std::fs::set_permissions(
+        &fakevim,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("chmod fakevim");
+    h.edit_config("[keys]\npassthrough = [\"fakevim\"]\n");
+    let left = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane with focus", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.panes.len() == 2).then_some(())?;
+        core.focused_pane.filter(|p| *p != left)
+    });
+    let widths = |h: &Harness| {
+        let layout = h.core().layout.as_ref().expect("layout");
+        layout.panes.iter().map(|p| p.cols).collect::<Vec<_>>()
+    };
+    let before = widths(&h);
+
+    h.type_text(&format!("{}\n", fakevim.display()));
+    h.wait_line("ready");
+
+    // Alt+Left and Ctrl+Left go to it instead of moving focus or resizing.
+    h.key("alt+left");
+    h.wait_screen("fakevim showing Alt+Left", |screen| {
+        screen.contains("^[[1;3D")
+    });
+    h.key("ctrl+left");
+    h.wait_screen("fakevim showing Ctrl+Left", |screen| {
+        screen.contains("^[[1;5D")
+    });
+    assert_eq!(h.core().focused_pane, Some(right));
+    assert_eq!(widths(&h), before);
+
+    // The leader binding stays iskra's own.
+    h.key("ctrl+b");
+    h.key("left");
+    h.wait_until("focus on the shell pane", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+
+    // From a pane not running a listed program, Alt+Right moves focus as before.
+    h.key("alt+right");
+    h.wait_until("focus back on the fakevim pane", |core, _| {
+        (core.focused_pane == Some(right)).then_some(())
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn side_by_side_panes_keep_their_padding_between_them() {
     let mut h = Harness::start("side_by_side_panes_keep_their_padding_between_them");
     let left = h.core().focused_pane.expect("attached");

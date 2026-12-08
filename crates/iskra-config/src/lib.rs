@@ -550,6 +550,9 @@ pub struct KeysConfig {
     pub direct: Vec<(KeyChord, ConfigAction)>,
     /// User overrides for post-leader bindings (either character/key name or modifier+key).
     pub leader_bindings: Vec<(String, ConfigAction)>,
+    /// Programs (foreground process names, e.g. `nvim`) that get the direct pane focus/resize
+    /// keys (`Alt+Arrows`, `Ctrl+Arrows`) instead of iskra, like tmux's `is_vim` (ADR-0020).
+    pub passthrough: Vec<String>,
 }
 
 impl Default for KeysConfig {
@@ -566,6 +569,7 @@ impl Default for KeysConfig {
             }),
             direct: Vec::new(),
             leader_bindings: Vec::new(),
+            passthrough: Vec::new(),
         }
     }
 }
@@ -1310,6 +1314,15 @@ fn parse_keys_section(
                 }
                 None => warnings.push("`keys.leader_bindings` must be a table".to_string()),
             },
+            "passthrough" => {
+                if let Some(programs) = parse_string_array("keys.passthrough", v, warnings) {
+                    out.passthrough = programs
+                        .into_iter()
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                }
+            }
             other => warnings.push(format!("unknown key `keys.{other}`")),
         }
     }
@@ -1978,6 +1991,19 @@ leader = "ctrl+a"
         assert_eq!(cfg.keys.leader.as_ref().unwrap().key, "a");
         assert_eq!(cfg.keys.direct.len(), 2);
         assert_eq!(cfg.keys.leader_bindings.len(), 1);
+    }
+
+    #[test]
+    fn parses_key_passthrough_programs() {
+        assert!(Config::default().keys.passthrough.is_empty());
+        let (cfg, warnings) =
+            Config::parse_toml("[keys]\npassthrough = [\"nvim\", \" vim \", \"\"]\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.keys.passthrough, ["nvim", "vim"]);
+
+        let (cfg, warnings) = Config::parse_toml("[keys]\npassthrough = \"nvim\"\n").unwrap();
+        assert!(cfg.keys.passthrough.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]

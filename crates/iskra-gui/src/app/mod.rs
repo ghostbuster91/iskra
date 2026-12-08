@@ -20,8 +20,8 @@ use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
     WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta,
-    WireUiPromptResult, WireViewport,
+    WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar,
+    WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -2308,9 +2308,12 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
-            ServerMsg::FocusMoved { moved, .. } => {
+            ServerMsg::FocusMoved {
+                moved, forwarded, ..
+            } => {
                 if self.pending_focus_moves.pop_front().unwrap_or(false)
                     && !moved
+                    && !forwarded
                     && self.sidebar.open
                     && !self.has_floating_popup()
                 {
@@ -4191,7 +4194,16 @@ impl AppCore {
                 if was_leader != self.keys.is_leader_active() {
                     self.request_redraw();
                 }
-                self.dispatch_local_action(local, action);
+                // A direct (non-leader) focus/resize key goes to the pane instead when its
+                // program is in `[keys] passthrough`; the server decides (ADR-0020).
+                let passthrough = (!was_leader
+                    && matches!(local, LocalAction::FocusDir(_) | LocalAction::ResizeDir(_))
+                    && !self.config.keys.passthrough.is_empty())
+                .then(|| WirePassthrough {
+                    key: to_wire_key_event(&event, &self.modifiers, action),
+                    programs: self.config.keys.passthrough.clone(),
+                });
+                self.dispatch_action(local, action, passthrough);
                 return;
             }
             KeyDisposition::Forward => {
@@ -4221,6 +4233,15 @@ impl AppCore {
     }
 
     pub fn dispatch_local_action(&mut self, local: LocalAction, action: WireKeyAction) {
+        self.dispatch_action(local, action, None);
+    }
+
+    fn dispatch_action(
+        &mut self,
+        local: LocalAction,
+        action: WireKeyAction,
+        passthrough: Option<WirePassthrough>,
+    ) {
         let sidebar_focused = self.sidebar.open && self.sidebar.focused;
         match local {
             LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
@@ -4393,9 +4414,11 @@ impl AppCore {
                     let try_sidebar =
                         dir == Direction::Left && self.sidebar.open && !self.has_floating_popup();
                     self.pending_focus_moves.push_back(try_sidebar);
-                    let _ = self
-                        .client
-                        .send(&ClientMsg::FocusDirection { session: None, dir });
+                    let _ = self.client.send(&ClientMsg::FocusDirection {
+                        session: None,
+                        dir,
+                        passthrough,
+                    });
                 }
             }
             LocalAction::ResizeDir(dir) => {
@@ -4405,6 +4428,7 @@ impl AppCore {
                         pane: self.focused_pane,
                         dir,
                         delta: 0.05,
+                        passthrough,
                     });
                 }
             }

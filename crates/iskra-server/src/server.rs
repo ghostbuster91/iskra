@@ -26,8 +26,8 @@ use iskra_proto::{
     PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
     SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
-    WireEvent, WireEventKind, WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult, WireViewport,
+    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WirePassthrough, WireReply, WireRequest,
+    WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -1310,40 +1310,7 @@ impl ServerState {
                     self.broadcast_layout_and_frames(sid, true);
                 }
             }
-            ClientMsg::KeyInput { pane, event } => {
-                let mut need_scroll_redraw = false;
-                let mut had_input = false;
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    if p.scrolled_up
-                        && matches!(
-                            event.action,
-                            iskra_proto::WireKeyAction::Press | iskra_proto::WireKeyAction::Repeat
-                        )
-                    {
-                        p.terminal.scroll_bottom();
-                        p.scrolled_up = false;
-                        need_scroll_redraw = true;
-                    }
-                    let input = wire_to_key_input(&event);
-                    p.terminal
-                        .encode_key_into(&input, &mut self.key_encode_scratch);
-                    if !self.key_encode_scratch.is_empty() {
-                        p.pty.queue_write(&self.key_encode_scratch);
-                        p.immediate_flush_requested = true;
-                        had_input = true;
-                        if self.debug_render {
-                            p.perf.key_inputs += 1;
-                        }
-                    }
-                }
-                if need_scroll_redraw {
-                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
-                    // Preserve 0 ms echo flush for the keystroke just written to the PTY.
-                    if had_input && let Some(p) = self.panes.get_mut(&pane) {
-                        p.immediate_flush_requested = true;
-                    }
-                }
-            }
+            ClientMsg::KeyInput { pane, event } => self.write_key(pane, &event),
             ClientMsg::MouseInput { pane, event } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let input = wire_to_mouse_input(&event);
@@ -2027,7 +1994,11 @@ impl ServerState {
                 self.broadcast_layout_and_frames(sid, true);
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
-            ClientMsg::FocusDirection { session, dir } => {
+            ClientMsg::FocusDirection {
+                session,
+                dir,
+                passthrough,
+            } => {
                 let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
                     self.send_to_client(
                         client_id,
@@ -2037,6 +2008,19 @@ impl ServerState {
                     );
                     return true;
                 };
+                if let Some(cur) = self.sessions.get(&sid).map(|s| s.focused_pane())
+                    && self.pass_key_through(cur, passthrough.as_ref())
+                {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::FocusMoved {
+                            moved: false,
+                            pane: cur,
+                            forwarded: true,
+                        },
+                    );
+                    return true;
+                }
                 let (prev, next, moved, unzoomed) = {
                     let Some(s) = self.sessions.get_mut(&sid) else {
                         return true;
@@ -2068,7 +2052,14 @@ impl ServerState {
                     }
                     self.broadcast_layout_and_frames(sid, unzoomed);
                 }
-                self.send_to_client(client_id, &ServerMsg::FocusMoved { moved, pane: next });
+                self.send_to_client(
+                    client_id,
+                    &ServerMsg::FocusMoved {
+                        moved,
+                        pane: next,
+                        forwarded: false,
+                    },
+                );
             }
             ClientMsg::FocusPane { pane } => {
                 let Some(sid) = self.panes.get(&pane).map(|p| p.session_id) else {
@@ -2119,6 +2110,7 @@ impl ServerState {
                         &ServerMsg::FocusMoved {
                             moved: prev != next,
                             pane: next,
+                            forwarded: false,
                         },
                     );
                 }
@@ -2128,6 +2120,7 @@ impl ServerState {
                 pane,
                 dir,
                 delta,
+                passthrough,
             } => {
                 if !delta.is_finite() {
                     self.send_to_client(
@@ -2151,6 +2144,10 @@ impl ServerState {
                     return true;
                 };
                 let target = pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
+                if self.pass_key_through(target, passthrough.as_ref()) {
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                    return true;
+                }
                 let resized_tab = self.sessions.get_mut(&sid).and_then(|s| {
                     let tab_idx = s
                         .tabs
@@ -3036,6 +3033,55 @@ impl ServerState {
                 WireReply::Ok
             }
         }
+    }
+
+    /// Encode `event` with `pane`'s live keyboard modes and write it to the PTY.
+    fn write_key(&mut self, pane: PaneId, event: &WireKeyEvent) {
+        let mut need_scroll_redraw = false;
+        let mut had_input = false;
+        if let Some(p) = self.panes.get_mut(&pane) {
+            if p.scrolled_up && matches!(event.action, WireKeyAction::Press | WireKeyAction::Repeat)
+            {
+                p.terminal.scroll_bottom();
+                p.scrolled_up = false;
+                need_scroll_redraw = true;
+            }
+            let input = wire_to_key_input(event);
+            p.terminal
+                .encode_key_into(&input, &mut self.key_encode_scratch);
+            if !self.key_encode_scratch.is_empty() {
+                p.pty.queue_write(&self.key_encode_scratch);
+                p.immediate_flush_requested = true;
+                had_input = true;
+                if self.debug_render {
+                    p.perf.key_inputs += 1;
+                }
+            }
+        }
+        if need_scroll_redraw {
+            self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
+            // Preserve 0 ms echo flush for the keystroke just written to the PTY.
+            if had_input && let Some(p) = self.panes.get_mut(&pane) {
+                p.immediate_flush_requested = true;
+            }
+        }
+    }
+
+    /// Write the passthrough key to `pane` when its foreground program is one the client named
+    /// (ADR-0020). Reads `/proc` only for requests that carry a passthrough key.
+    fn pass_key_through(&mut self, pane: PaneId, passthrough: Option<&WirePassthrough>) -> bool {
+        let Some(pt) = passthrough.filter(|pt| !pt.programs.is_empty()) else {
+            return false;
+        };
+        let wants_key = self
+            .panes
+            .get(&pane)
+            .and_then(|p| p.pty.foreground_process())
+            .is_some_and(|comm| runs_program(&comm, &pt.programs));
+        if wants_key {
+            self.write_key(pane, &pt.key);
+        }
+        wants_key
     }
 
     fn apply_theme_to_all_panes(&mut self, theme: Theme) {
@@ -5500,6 +5546,14 @@ impl ServerState {
     }
 }
 
+/// Whether a foreground process named `comm` is one of `programs`. A Nix `wrapProgram` binary
+/// shows up as `.nvim-wrapped`, so that counts as `nvim`.
+fn runs_program(comm: &str, programs: &[String]) -> bool {
+    let name = comm.strip_prefix('.').unwrap_or(comm);
+    let name = name.strip_suffix("-wrapped").unwrap_or(name);
+    programs.iter().any(|p| p == name || p == comm)
+}
+
 fn has_disallowed_control_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
 }
@@ -6352,6 +6406,7 @@ mod tests {
             &ClientMsg::FocusDirection {
                 session: Some("dev".to_string()),
                 dir: Direction::Left,
+                passthrough: None,
             },
         )
         .unwrap();
@@ -6359,10 +6414,125 @@ mod tests {
             read_frame_blocking::<_, ServerMsg>(&mut c2).unwrap(),
             Some(ServerMsg::FocusMoved {
                 moved: true,
-                pane: pane1
+                pane: pane1,
+                forwarded: false,
             })
         );
         srv.wait_capture_contains(pane1, "^[[I");
+    }
+
+    #[test]
+    fn focus_and_resize_keys_pass_through_to_a_listed_program() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let left = match rpc(ClientMsg::NewSession {
+            name: "pt".into(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            command: Vec::new(),
+            pinned: false,
+            hidden: true,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // The focused right pane runs `cat -v` under a process named like a Nix `wrapProgram`
+        // binary (`.cat-wrapped`); the tty echoes a key written to it as `^[[…`.
+        let wrapped = srv.dir().join(".cat-wrapped");
+        std::fs::write(&wrapped, "#!/bin/sh\necho ready\ncat -v\n").unwrap();
+        std::fs::set_permissions(
+            &wrapped,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let right = match rpc(ClientMsg::SplitPane {
+            session: Some("pt".into()),
+            pane: Some(left),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: None,
+            command: Some(vec![wrapped.to_string_lossy().into_owned(), "-v".into()]),
+            focus: true,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let key = |mods: iskra_vt::Mods| WireKeyEvent {
+            action: WireKeyAction::Press,
+            key: Key::ArrowLeft as i32,
+            mods: mods.0,
+            consumed_mods: 0,
+            composing: false,
+            utf8: None,
+            unshifted_codepoint: 0,
+        };
+        let passthrough = |mods, programs: &[&str]| {
+            Some(WirePassthrough {
+                key: key(mods),
+                programs: programs.iter().map(|p| p.to_string()).collect(),
+            })
+        };
+        let widths =
+            |rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>| match rpc(ClientMsg::GetLayout {
+                session: Some("pt".into()),
+            }) {
+                Some(ServerMsg::LayoutUpdate(l)) => (
+                    l.focused_pane,
+                    l.panes.iter().map(|p| p.cols).collect::<Vec<_>>(),
+                ),
+                other => panic!("expected LayoutUpdate, got {other:?}"),
+            };
+        srv.wait_capture_contains(right, "ready");
+        let before = widths(&mut rpc);
+        assert_eq!(before.0, right);
+
+        // `cat` is listed: Alt+Left goes to it and focus stays.
+        assert_eq!(
+            rpc(ClientMsg::FocusDirection {
+                session: Some("pt".into()),
+                dir: Direction::Left,
+                passthrough: passthrough(iskra_vt::Mods::ALT, &["nvim", "cat"]),
+            }),
+            Some(ServerMsg::FocusMoved {
+                moved: false,
+                pane: right,
+                forwarded: true,
+            })
+        );
+        srv.wait_capture_contains(right, "^[[1;3D");
+
+        // Ctrl+Left goes to it too, and the panes keep their size.
+        assert_eq!(
+            rpc(ClientMsg::ResizePane {
+                session: Some("pt".into()),
+                pane: None,
+                dir: Direction::Left,
+                delta: 0.05,
+                passthrough: passthrough(iskra_vt::Mods::CTRL, &["cat"]),
+            }),
+            Some(ServerMsg::Ok)
+        );
+        srv.wait_capture_contains(right, "^[[1;5D");
+        assert_eq!(widths(&mut rpc), before);
+
+        // Not listed: iskra moves focus as usual.
+        assert_eq!(
+            rpc(ClientMsg::FocusDirection {
+                session: Some("pt".into()),
+                dir: Direction::Left,
+                passthrough: passthrough(iskra_vt::Mods::ALT, &["nvim"]),
+            }),
+            Some(ServerMsg::FocusMoved {
+                moved: true,
+                pane: left,
+                forwarded: false,
+            })
+        );
     }
 
     #[test]

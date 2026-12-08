@@ -672,9 +672,26 @@ your laptop through `iskra remote <host> --detach` (§6).
 - If `vim.g.iskra_follow` is enabled (and you are in Normal mode), Neovim opens or reuses a normal non-floating window, jumps to the edited line range, centers it, and flashes the changed lines (`IskraFollowFlash`, default 1.5 s) without stealing `iskra` pane focus.
 - Any script or other agent can call it directly: `iskra editor reveal src/main.rs --line 42 --end-line 50 --flash` (pass `--force` to jump even when `vim.g.iskra_follow` is off, or `--json` for structured output).
 
+**Arrow keys shared with Neovim (`[keys] passthrough`):** iskra handles `Alt+Arrows` (move focus)
+and `Ctrl+Arrows` (resize) itself, so by default Neovim never sees them. List Neovim and those keys
+go to it whenever it is the focused pane's foreground program, as tmux's `is_vim` bindings do
+([ADR-0020](adr/0020-pane-key-passthrough.md)):
+
+```toml
+[keys]
+passthrough = ["nvim"]   # matched against the process name; Nix's `.nvim-wrapped` counts too
+```
+
+The leader bindings (`Ctrl+b ←`, …) stay iskra's. Neovim then moves between its own splits and hands
+over at its edge: `smart-splits-iskra.lua` with `keys = "arrows"` maps `Alt+Arrows` to move and
+`Ctrl+Arrows` to resize, calling `iskra focus` / `iskra resize` when there is no split left that way.
+If you already map those keys with `smart-splits.nvim`, call `.setup({ keymaps = false })` instead:
+it only registers the `at_edge` hand-over. Without such a mapping, a listed Neovim keeps the keys and
+focus can't leave it with them.
+
 Drop-in Lua shims are included under `contrib/nvim/` (and installed to `$out/share/iskra/nvim/` in the `iskra` Nix package):
 - **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, and `statusline()` helper. (Works standalone too with `:let g:iskra_follow = 1`.)
-- **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`).
+- **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`); `setup({ keys = "arrows" })` uses iskra's `Alt+Arrows` / `Ctrl+Arrows` instead (with `[keys] passthrough`).
 - **[contrib/nvim/claudecode-iskra.lua](../contrib/nvim/claudecode-iskra.lua):** `:IskraAgentSplit`, `:IskraAgentPopup`, `:IskraSendSelection`, and `:IskraStatus` commands wired directly to `iskra` CLI (`--json` layout lookup + `iskra send`).
 
 ### Installing the Neovim shims

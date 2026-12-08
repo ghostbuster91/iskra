@@ -3,6 +3,9 @@
 -- Features:
 --   * Seamless `Ctrl+h/j/k/l` navigation between Neovim splits and `iskra` panes
 --   * Seamless `Alt+h/j/k/l` resizing of Neovim splits or `iskra` pane boundaries
+--   * Or, with `setup({ keys = "arrows" })`, iskra's own keys: `Alt+Arrows` move, `Ctrl+Arrows`
+--     resize. Pair it with `[keys] passthrough = ["nvim"]` in iskra's config so those keys reach
+--     Neovim instead of iskra (ADR-0020).
 --   * Falls back cleanly to standard Neovim window commands when not running inside `iskra`
 --
 -- Usage (e.g. in your lazy.nvim or init.lua):
@@ -77,7 +80,17 @@ function M.setup(opts)
   opts = opts or {}
   local map = vim.keymap.set
 
-  if opts.keymaps ~= false then
+  if opts.keymaps ~= false and opts.keys == "arrows" then
+    map({ "n", "x", "t" }, "<A-Left>", function() M.move("left") end, { desc = "Move left (nvim / iskra)" })
+    map({ "n", "x", "t" }, "<A-Down>", function() M.move("down") end, { desc = "Move down (nvim / iskra)" })
+    map({ "n", "x", "t" }, "<A-Up>", function() M.move("up") end, { desc = "Move up (nvim / iskra)" })
+    map({ "n", "x", "t" }, "<A-Right>", function() M.move("right") end, { desc = "Move right (nvim / iskra)" })
+
+    map("n", "<C-Left>", function() M.resize("left") end, { desc = "Resize left (nvim / iskra)" })
+    map("n", "<C-Down>", function() M.resize("down") end, { desc = "Resize down (nvim / iskra)" })
+    map("n", "<C-Up>", function() M.resize("up") end, { desc = "Resize up (nvim / iskra)" })
+    map("n", "<C-Right>", function() M.resize("right") end, { desc = "Resize right (nvim / iskra)" })
+  elseif opts.keymaps ~= false then
     map({ "n", "t" }, "<C-h>", function() M.move("left") end, { desc = "Move left (nvim / iskra)" })
     map({ "n", "t" }, "<C-j>", function() M.move("down") end, { desc = "Move down (nvim / iskra)" })
     map({ "n", "t" }, "<C-k>", function() M.move("up") end, { desc = "Move up (nvim / iskra)" })

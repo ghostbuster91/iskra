@@ -2189,7 +2189,7 @@ fn main() {
                 .unwrap_or_else(|| fail("usage: iskra focus <left|right|up|down|pane_id>"));
             if let Ok(pid) = target.strip_prefix('%').unwrap_or(target).parse::<u64>() {
                 match rpc(&socket, ClientMsg::FocusPane { pane: PaneId(pid) }) {
-                    Ok(ServerMsg::FocusMoved { moved, pane }) => {
+                    Ok(ServerMsg::FocusMoved { moved, pane, .. }) => {
                         println!("moved={moved} pane={}", pane.0);
                     }
                     Ok(ServerMsg::Error { message }) => fail(message),
@@ -2203,9 +2203,10 @@ fn main() {
                     ClientMsg::FocusDirection {
                         session: env_session(),
                         dir,
+                        passthrough: None,
                     },
                 ) {
-                    Ok(ServerMsg::FocusMoved { moved, pane }) => {
+                    Ok(ServerMsg::FocusMoved { moved, pane, .. }) => {
                         println!("moved={moved} pane={}", pane.0);
                         if !moved {
                             std::process::exit(1);
@@ -2233,6 +2234,7 @@ fn main() {
                     pane: env_pane(),
                     dir,
                     delta,
+                    passthrough: None,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}

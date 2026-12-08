@@ -45,6 +45,9 @@ name = "kanagawa"
 [keys]
 # Prefix key for tmux-style multiplexing ("ctrl+b", "ctrl+a", "ctrl+space", or "none").
 leader = "ctrl+b"
+# Programs that get the direct pane focus/resize keys (Alt+Arrows, Ctrl+Arrows) instead of
+# iskra, like tmux's `is_vim` bindings. Leader bindings stay iskra's. See docs/workflows.md §5.
+# passthrough = ["nvim"]
 
 [keys.direct]
 # Override or add direct keybindings (use "none" to unbind a default):

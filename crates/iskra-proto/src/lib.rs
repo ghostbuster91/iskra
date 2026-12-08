@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1130,6 +1130,16 @@ pub enum WireKeyAction {
 
 /// Structured platform key event sent from GUI → Server so `iskra-server` runs
 /// `libghostty-vt`'s `KeyEncoder` against the focused pane's live Kitty keyboard stack.
+/// The key behind a pane focus/resize request, offered to the pane first (ADR-0020): when the
+/// pane's foreground program is one of `programs` (e.g. `nvim`), the server writes `key` to the
+/// pane instead of moving focus or resizing, like tmux's `is_vim` bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePassthrough {
+    pub key: WireKeyEvent,
+    /// Program names matched against the foreground process name (`/proc/<pid>/comm`).
+    pub programs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireKeyEvent {
     pub action: WireKeyAction,
@@ -1408,6 +1418,8 @@ pub enum ClientMsg {
     FocusDirection {
         session: Option<String>,
         dir: Direction,
+        /// Hand the key to the focused pane instead when its program wants it.
+        passthrough: Option<WirePassthrough>,
     },
     FocusPane {
         pane: PaneId,
@@ -1418,6 +1430,8 @@ pub enum ClientMsg {
         dir: Direction,
         /// Fractional ratio adjustment (e.g. `0.05`).
         delta: f32,
+        /// Hand the key to the pane instead when its program wants it.
+        passthrough: Option<WirePassthrough>,
     },
     OpenPopup {
         session: Option<String>,
@@ -1693,6 +1707,8 @@ pub enum ServerMsg {
     FocusMoved {
         moved: bool,
         pane: PaneId,
+        /// The request's passthrough key went to `pane` instead; focus was not moved.
+        forwarded: bool,
     },
     CapturedText {
         pane: PaneId,
