@@ -29,7 +29,10 @@ enum Request {
 
 /// Handle to the notifier threads; dropping it closes the request channel.
 pub struct DesktopNotifier {
-    requests: mpsc::SyncSender<Request>,
+    /// `None` once [`Self::finish`] has closed the channel.
+    requests: Option<mpsc::SyncSender<Request>>,
+    /// Disconnects when the request thread ends.
+    done: mpsc::Receiver<()>,
 }
 
 impl DesktopNotifier {
@@ -37,9 +40,12 @@ impl DesktopNotifier {
     /// every later `show` is a no-op.
     pub fn spawn(events: LoopSender<NotifierEvent>) -> Self {
         let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_REQUESTS);
+        let (done_tx, done) = mpsc::channel::<()>();
         let spawned = std::thread::Builder::new()
             .name("iskra-notify".to_string())
             .spawn(move || {
+                // Dropped when the thread ends, however it ends.
+                let _done = done_tx;
                 if let Err(e) = serve(&rx, &events) {
                     eprintln!("iskra-gui: desktop notifications unavailable: {e}");
                     // Release any tags queued before startup failed so `pending_notices` never leaks.
@@ -55,16 +61,31 @@ impl DesktopNotifier {
         if let Err(e) = spawned {
             eprintln!("iskra-gui: cannot start notification thread: {e}");
         }
-        Self { requests: tx }
+        Self {
+            requests: Some(tx),
+            done,
+        }
     }
 
     /// Queue a notification for delivery. Returns `false` if the notifier is unavailable or full.
     pub fn show(&self, notification: Notification) -> bool {
-        self.requests.try_send(Request::Show(notification)).is_ok()
+        self.requests
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(Request::Show(notification)).is_ok())
     }
 
     pub fn close(&self, id: u32) {
-        let _ = self.requests.try_send(Request::Close(id));
+        if let Some(tx) = &self.requests {
+            let _ = tx.try_send(Request::Close(id));
+        }
+    }
+
+    /// Stop taking requests and give the ones already queued up to `timeout` to reach the
+    /// notification service. For a notification sent just before the process exits.
+    pub fn finish(&mut self, timeout: std::time::Duration) {
+        self.requests = None;
+        // An error is the thread ending (the sender dropped) or the timeout; both end the wait.
+        let _ = self.done.recv_timeout(timeout);
     }
 }
 

@@ -85,9 +85,25 @@ A **session** holds **tabs**, and each tab holds a binary tree of **splits** wit
 - **Agent sessions**: each pane can carry an opaque agent session id, and config-driven adapters describe how to fork, prompt and review each agent CLI ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md)).
 - **`contrib/`**: the Claude Code plugin (status and session hooks plus the `/iskra:merge` skill), Neovim shims for `smart-splits.nvim` and `claudecode.nvim`, and a zsh plugin. They depend on CLI behavior and are kept in sync with it.
 
+## Logs and crashes
+
+Diagnostics go to `stderr`, and `stderr` goes to a file when nobody chose a place for it ([ADR-0021](adr/0021-log-files-and-crash-reports.md)). The files are in `$XDG_STATE_HOME/iskra/` (usually `~/.local/state/iskra/`):
+
+| File | Written by |
+| :--- | :--- |
+| `server-v<N>.log` | A daemon that the GUI or `iskra ensure-server` started. Named after its socket, so each protocol version has its own. |
+| `gui.log` | Every GUI window whose `stderr` is not a terminal or a regular file, which is the case when a launcher or the compositor starts it. A GUI panic is written here in any case. |
+| `<name>.old` | The previous file. A log that passes 4 MiB is moved here and a new one started, also while the daemon or GUI keeps running, so a log and its `.old` stay near 8 MiB however long the process lives. |
+
+Each run begins with `--- <program> started <UTC time> pid <n> proto v<n> ---`. A panic in the daemon or the GUI leaves a `--- <program> panic … ---` block with the message, the location and a backtrace. A crash from a signal (a segfault inside `libghostty-vt`) leaves no block; look for a core dump with `coredumpctl list iskra-server`.
+
+When the daemon goes away, each attached window sends a desktop notification naming the daemon's log before it closes.
+
+A daemon started by hand (`iskra-server`, `iskra server`) keeps the `stderr` it was given. `ISKRA_LOG=stderr` makes the GUI and the daemon it starts do the same.
+
 ## Debugging
 
-Each subsystem has an opt-in environment flag. It is read once at startup and costs nothing when unset.
+Each subsystem has an opt-in environment flag. It is read once at startup and costs nothing when unset. The flags write to `stderr`: for the GUI that is the terminal it was started from, and for a daemon the GUI started it is the daemon's log file (see above).
 
 | Flag | Where | Logs to `stderr` |
 | :--- | :--- | :--- |
@@ -137,6 +153,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Named commands** | `[commands.<name>]` in `config.toml` names a command (`run`, and `in` = popup, split or tab); a key bound to `"run:<name>"` or the palette's `Command: Run <name>` runs it in a new pane through the existing `OpenPopup` / `SplitPane` / `NewTab`. Read only from the user's config, never a project `.iskra.toml`. No wire change. |
 | **Key passthrough** (v34) | `[keys] passthrough = ["nvim"]`: a direct `Alt+Arrows` / `Ctrl+Arrows` focus or resize request carries its key (`WirePassthrough`), and the server writes it to the pane instead when the pane's foreground program is listed, like tmux's `is_vim`; `FocusMoved::forwarded`. `smart-splits-iskra.lua` `keys = "arrows"` hands back at Neovim's edge ([ADR-0020](adr/0020-pane-key-passthrough.md)). |
 | **Notification history** | The GUI keeps the last 100 toasts it showed (`toasts::ToastLog`); the palette's `Help: Notification History` or a key bound to `toast_history` lists them, and `Enter` copies the full text of one. No wire change. |
+| **Log files** | `iskra_proto::logs`: a daemon started by the GUI or `iskra ensure-server` gets `$XDG_STATE_HOME/iskra/server-v<N>.log` as its `stderr` and its own process group; the GUI writes to `gui.log` when its `stderr` is unwatched; a panic hook in both leaves a dated report with a backtrace; both keep their file under 4 MiB while they run; and a window that loses its daemon says so in a desktop notification naming the log ([ADR-0021](adr/0021-log-files-and-crash-reports.md)). No wire change. |
 
 ## Roadmap
 

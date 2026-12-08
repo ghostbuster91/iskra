@@ -16,7 +16,7 @@ use iskra_gui::notify::NotifierEvent;
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_proto::remote::RemoteTarget;
-use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path};
+use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
 
 mod wayland;
 use wayland::keys::{evdev_to_ghostty_key, input_mods, key_input};
@@ -974,6 +974,17 @@ fn parse_args() -> (String, PathBuf, PathBuf, bool) {
 }
 
 fn main() -> std::process::ExitCode {
+    // A launcher's `stderr` is read by nobody; ours goes to a file then (ADR-0021). A panic is
+    // recorded in that file even when `stderr` stays where it is.
+    let log = logs::redirect_unwatched_stderr(logs::gui_log_path());
+    match &log {
+        Some(_) => {
+            logs::install_panic_hook("iskra-gui", None);
+            logs::announce("iskra-gui");
+        }
+        None => logs::install_panic_hook("iskra-gui", logs::gui_log_path()),
+    }
+
     let (session_name, socket_path, config_path, explicit_config) = parse_args();
     let (config, initial_toast) = match Config::load_from_path(&config_path) {
         Ok((cfg, warnings)) => {
@@ -1085,6 +1096,11 @@ fn main() -> std::process::ExitCode {
         client,
         session_name,
         remote_host: remote.as_ref().map(|r| r.host.clone()),
+        // A remote daemon's log is on its own host.
+        server_log: match &remote {
+            Some(_) => None,
+            None => logs::server_log_path(&socket_path),
+        },
         initial_toast,
         agent_send_tx,
         theme_events_tx,
@@ -1133,12 +1149,7 @@ fn main() -> std::process::ExitCode {
                 && app.core.client.has_pending_writes()
                 && let Err(err) = app.core.client.flush()
             {
-                eprintln!(
-                    "iskra-gui: IPC write error on {}: {err}",
-                    socket_path_log.display()
-                );
-                app.core.exit_error = true;
-                app.core.exit = true;
+                app.core.server_write_failed(&socket_path_log, &err);
                 return Ok(PostAction::Remove);
             }
             if readiness.readable && !app.core.read_server(&socket_path_log) {
@@ -1196,20 +1207,24 @@ fn main() -> std::process::ExitCode {
         agent_cli_tx,
         activation,
     };
+    let mut last_log_check = Instant::now();
     while !app.core.exit {
         let timeout = app.core.next_idle_timeout();
         event_loop
             .dispatch(timeout, &mut app)
             .expect("calloop dispatch");
-        app.core.tick(Instant::now());
+        let now = Instant::now();
+        app.core.tick(now);
+        // A window can stay open for weeks; keep the log it writes to bounded meanwhile.
+        if let Some(log) = &log
+            && now.duration_since(last_log_check) >= logs::CHECK_INTERVAL
+        {
+            last_log_check = now;
+            log.maintain();
+        }
         app.run_effects();
         if let Err(err) = app.core.client.flush() {
-            eprintln!(
-                "iskra-gui: IPC write error on {}: {err}",
-                socket_path.display()
-            );
-            app.core.exit_error = true;
-            app.core.exit = true;
+            app.core.server_write_failed(&socket_path, &err);
             break;
         }
         if app.core.will_draw() {
@@ -1221,6 +1236,11 @@ fn main() -> std::process::ExitCode {
 
     // Best-effort flush (e.g. `Detach`) before tearing down.
     let _ = app.core.client.flush();
+    if app.core.exit_error {
+        // The window goes without a word otherwise: let the notification that says why out.
+        app.run_effects();
+        app.notifier.finish(Duration::from_secs(1));
+    }
     // Unregister `BorrowedFd` sources (`server_source`, `watch_source`) before `app` drops and
     // closes their underlying fds!
     drop(event_loop);

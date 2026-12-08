@@ -21,6 +21,7 @@ use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationTok
 use iskra_config::Config;
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
+use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
     AttentionItem, ClientMsg, Inventory, InventorySession, LayoutSnapshot, PROTOCOL_VERSION,
     PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
@@ -460,6 +461,9 @@ struct ServerState {
     start_time: Instant,
     last_reap_check: Instant,
     last_cwd_check: Instant,
+    /// See [`ServerOptions::stderr_log`].
+    stderr_log: Option<StderrLog>,
+    last_log_check: Instant,
 }
 
 /// `ISKRA_DEBUG_IPC` line for a message the server sent.
@@ -487,6 +491,7 @@ impl ServerState {
             config_path,
             runtime_dir,
             home,
+            stderr_log,
         } = options;
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
             .map(|v| !v.is_empty() && v != "0")
@@ -554,6 +559,8 @@ impl ServerState {
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
             last_cwd_check: Instant::now(),
+            stderr_log,
+            last_log_check: Instant::now(),
         }
     }
 
@@ -5404,6 +5411,14 @@ impl ServerState {
         if check_cwd {
             self.last_cwd_check = now;
         }
+        // A daemon runs for weeks without its log being reopened, so the size limit is applied
+        // here (ADR-0021). After a dispatch only: an idle daemon writes nothing.
+        if let Some(log) = &self.stderr_log
+            && now.duration_since(self.last_log_check) >= logs::CHECK_INTERVAL
+        {
+            self.last_log_check = now;
+            log.maintain();
+        }
         let mut sync_timed_out = Vec::new();
         let mut exited = Vec::new();
         let mut cwd_check_panes = Vec::new();
@@ -5648,16 +5663,21 @@ pub struct ServerOptions {
     pub runtime_dir: Option<PathBuf>,
     /// Home directory used to expand `~` in editor locations.
     pub home: Option<PathBuf>,
+    /// The log file this process's `stderr` is, when its starter gave it one (ADR-0021). The
+    /// daemon keeps it bounded while it runs. `None`: `stderr` is left alone.
+    pub stderr_log: Option<StderrLog>,
 }
 
 impl ServerOptions {
-    /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config override.
+    /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
+    /// override, and no log to look after.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
             config_path: None,
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             home: std::env::var_os("HOME").map(PathBuf::from),
+            stderr_log: None,
         }
     }
 }

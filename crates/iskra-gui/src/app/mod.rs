@@ -277,6 +277,8 @@ pub struct AppCore {
     /// Set when attached through `iskra remote <host>` (ADR-0014): shown in the window title,
     /// and send-to-agent never spills into local context files the remote agent can't read.
     pub remote_host: Option<String>,
+    /// See [`AppInit::server_log`].
+    pub server_log: Option<PathBuf>,
     pub focused_pane: Option<PaneId>,
     pub layout: Option<LayoutSnapshot>,
     pub frames: HashMap<PaneId, Frame>,
@@ -403,6 +405,9 @@ pub struct AppInit {
     pub session_name: String,
     /// The host when attached through `iskra remote` ([`AppCore::remote_host`]).
     pub remote_host: Option<String>,
+    /// The log of the daemon behind `client` when it is on this machine and iskra started it
+    /// (ADR-0021); named when the daemon goes away.
+    pub server_log: Option<PathBuf>,
     /// Shown at startup, e.g. for a config that failed to load.
     pub initial_toast: Option<Toast>,
     /// Sending halves of loop channels whose receivers call
@@ -437,6 +442,7 @@ impl AppCore {
             mut client,
             session_name,
             remote_host,
+            server_log,
             initial_toast,
             agent_send_tx,
             theme_events_tx,
@@ -522,6 +528,7 @@ impl AppCore {
             client,
             session_name,
             remote_host,
+            server_log,
             focused_pane: None,
             layout: None,
             frames: HashMap::new(),
@@ -712,16 +719,30 @@ impl AppCore {
                 }
                 if eof {
                     if !self.detach_requested && !self.exit {
-                        eprintln!(
-                            "iskra-gui: server at {} closed the connection unexpectedly",
-                            socket_path.display()
-                        );
+                        self.report_server_gone(socket_path, None);
                         self.exit_error = true;
                     }
                     self.exit = true;
                     return false;
                 }
                 true
+            }
+            // A daemon that dies with our frames unread resets the connection instead of
+            // closing it, so this is how a crash usually arrives.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                if !self.detach_requested && !self.exit {
+                    self.report_server_gone(socket_path, Some(&err));
+                    self.exit_error = true;
+                }
+                self.exit = true;
+                false
             }
             Err(err) => {
                 eprintln!(
@@ -733,6 +754,49 @@ impl AppCore {
                 false
             }
         }
+    }
+
+    /// Writing to the server failed, which ends the GUI like a failed read does.
+    pub fn server_write_failed(&mut self, socket_path: &Path, err: &io::Error) {
+        if !self.detach_requested && !self.exit {
+            self.report_server_gone(socket_path, Some(err));
+        }
+        self.exit_error = true;
+        self.exit = true;
+    }
+
+    /// The server closed the connection without being asked to. The window is about to go,
+    /// so the reason and where to read more go to a desktop notification as well as `stderr`.
+    fn report_server_gone(&mut self, socket_path: &Path, err: Option<&io::Error>) {
+        // Only a log that exists is worth sending someone to: a daemon started by hand logs
+        // wherever it was told to.
+        let log = self.server_log.as_deref().filter(|path| path.exists());
+        let log_hint = log
+            .map(|path| format!(" Its log: {}", path.display()))
+            .unwrap_or_default();
+        let cause = err.map(|e| format!(" ({e})")).unwrap_or_default();
+        eprintln!(
+            "iskra-gui: server at {} closed the connection unexpectedly{cause}.{log_hint}",
+            socket_path.display()
+        );
+        let (summary, body) = match &self.remote_host {
+            Some(host) => (
+                format!("iskra lost its server on {host}"),
+                "The connection closed. Sessions keep running if the daemon is still up."
+                    .to_string(),
+            ),
+            None => (
+                "iskra-server closed the connection".to_string(),
+                format!("If the daemon stopped, its sessions ended with it.{log_hint}"),
+            ),
+        };
+        self.effects.push(PlatformEffect::Notify(Notification {
+            summary,
+            body,
+            actions: Vec::new(),
+            urgency: Urgency::Critical,
+            tag: None,
+        }));
     }
 
     pub fn physical_size(&self) -> (u32, u32) {

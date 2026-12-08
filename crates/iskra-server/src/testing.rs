@@ -67,6 +67,7 @@ impl TestServer {
             config_path: config.map(|_| config_path),
             runtime_dir: Some(dir.clone()),
             home: Some(dir.clone()),
+            stderr_log: None,
         };
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
@@ -98,6 +99,14 @@ impl TestServer {
     /// `ClientMsg::ReloadConfig` to change it live.
     pub fn config_path(&self) -> PathBuf {
         self.dir.join("config.toml")
+    }
+
+    /// Ask the server to stop without waiting for it, so a test can watch its clients lose
+    /// it. Dropping the fixture still joins the thread.
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // The loop only looks at the flag after a dispatch; a connection wakes it.
+        let _ = UnixStream::connect(&self.socket);
     }
 
     /// A connection that has completed the `Hello`/`Welcome` handshake, with a read timeout of
@@ -151,9 +160,7 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        // The loop only looks at the flag after a dispatch; a connection wakes it.
-        let _ = UnixStream::connect(&self.socket);
+        self.stop();
         let joined = self.thread.take().map(JoinHandle::join);
         let _ = std::fs::remove_dir_all(&self.dir);
         if let Some(Err(panic)) = joined

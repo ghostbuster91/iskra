@@ -1155,3 +1155,28 @@ fn a_notification_that_has_gone_is_read_back_and_copied_from_the_history() {
     });
     assert!(h.core().modal.is_none(), "the picker closes after copying");
 }
+
+#[test]
+fn a_server_that_goes_away_is_reported_with_its_log() {
+    let mut h = Harness::start("a_server_that_goes_away_is_reported_with_its_log");
+    // The daemon's log, opened the way whoever starts a daemon opens it (ADR-0021).
+    let log = h.server_log();
+    drop(iskra_proto::logs::open(&log).expect("create the server log"));
+
+    h.stop_server();
+
+    // The window is about to close, so the reason has to reach the desktop.
+    let notification = h.wait_until("the GUI to report the lost server", |core, effects| {
+        core.exit.then_some(())?;
+        effects.iter().find_map(|e| match e {
+            PlatformEffect::Notify(n) => Some(n.clone()),
+            _ => None,
+        })
+    });
+    assert!(h.core().exit_error, "losing the server is a failed exit");
+    assert_eq!(notification.urgency, Urgency::Critical);
+    assert!(
+        notification.body.contains(&log.display().to_string()),
+        "the notification names the daemon's log: {notification:?}"
+    );
+}

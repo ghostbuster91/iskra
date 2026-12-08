@@ -113,6 +113,8 @@ iskra attach work                         # same as iskra-gui --session work
 
 Close the window and everything keeps running; start the GUI again to reattach.
 
+If something goes wrong, the daemon's log is `~/.local/state/iskra/server-v<N>.log` and the GUI's is `gui.log` next to it; a crash leaves a backtrace there ([details](docs/architecture.md#logs-and-crashes)).
+
 To use a daemon on another machine (same iskra version there, reachable over ssh):
 
 ```sh

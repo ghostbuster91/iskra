@@ -3,8 +3,9 @@
 #
 # Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
 # Wayland clipboard both ways, xdg-open, pointer input, the custom shader pass on a real GPU
-# (ADR-0019), live config reload, detach on close, and attaching through `iskra remote` over a
-# real loopback sshd (ADR-0014).
+# (ADR-0019), live config reload, detach on close, the log files of a window started with nobody
+# reading its stderr and of the daemon it starts (ADR-0021), and attaching through `iskra remote`
+# over a real loopback sshd (ADR-0014).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -13,8 +14,9 @@
 # VK_ICD_FILENAMES to lavapipe's ICD when there is no GPU. Screenshots and logs go to
 # $ISKRA_E2E_OUT (default target/e2e-wayland). Exits non-zero if any check fails.
 #
-# The session is isolated: private XDG_RUNTIME_DIR, socket and config, SHELL=/bin/sh, no session
-# bus, and a stub xdg-open first on PATH, so nothing reaches the developer's desktop.
+# The session is isolated: private XDG_RUNTIME_DIR and XDG_STATE_HOME, socket and config,
+# SHELL=/bin/sh, no session bus, and a stub xdg-open first on PATH, so nothing reaches the
+# developer's desktop.
 set -euo pipefail
 
 BIN="$(cd "${ISKRA_BIN_DIR:-target/debug}" && pwd)"
@@ -33,9 +35,11 @@ OUT="$(cd "$OUT" && pwd)"
 # Unix socket paths are capped at 108 bytes, so the runtime dir stays short.
 RUN="$(mktemp -d /tmp/iskra-e2e-XXXXXX)"
 SWAYSOCK=
-SWAY_PID= SERVER_PID= GUI_PID= REMOTE_PID=
+SWAY_PID= SERVER_PID= GUI_PID= REMOTE_PID= LOGS_GUI_PID= LOGS_SERVER_PID=
 cleanup() {
   [ -n "$GUI_PID" ] && kill "$GUI_PID" 2>/dev/null || true
+  [ -n "$LOGS_GUI_PID" ] && kill -9 "$LOGS_GUI_PID" 2>/dev/null || true
+  [ -n "$LOGS_SERVER_PID" ] && kill -9 "$LOGS_SERVER_PID" 2>/dev/null || true
   [ -n "$REMOTE_PID" ] && kill "$REMOTE_PID" 2>/dev/null || true
   [ -f "$RUN/sshd.pid" ] && kill "$(cat "$RUN/sshd.pid")" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
@@ -61,8 +65,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-export XDG_RUNTIME_DIR="$RUN"
-unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY ISKRA_SESSION ISKRA_PANE ISKRA_TAB
+export XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$RUN/state"
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY ISKRA_SESSION ISKRA_PANE ISKRA_TAB ISKRA_LOG
 export SHELL=/bin/sh PS1='$ '
 export ISKRA_SOCKET="$RUN/iskra.sock"
 export ISKRA_CONFIG="$RUN/config.toml"
@@ -343,6 +347,39 @@ wait "$GUI_PID" || gui_status=$?
 GUI_PID=
 check "closing the window exits 0" test "$gui_status" -eq 0
 check "the session survives the window" bash -c "'$BIN/iskra' ls | grep -q e2e"
+
+log "logs"
+# A window started the way a launcher starts one: nobody reads its stderr, and no daemon listens
+# on its socket yet, so it starts one.
+LOGS="$XDG_STATE_HOME/iskra"
+"$BIN/iskra-gui" --session logs --socket "$RUN/logs-e2e.sock" --config "$ISKRA_CONFIG" > /dev/null 2>&1 &
+LOGS_GUI_PID=$!
+check "a window started without a stderr opens" until_true window_focused
+check "it writes to gui.log instead" until_true grep -q -- '^--- iskra-gui started ' "$LOGS/gui.log"
+check "the daemon it started writes to a log named after its socket" \
+  until_true grep -q -- '^--- iskra-server started ' "$LOGS/logs-e2e.log"
+LOGS_SERVER_PID=$(sed -n 's/^--- iskra-server started .* pid \([0-9]*\) .*/\1/p' "$LOGS/logs-e2e.log" | tail -n 1)
+# Field 5 of /proc/<pid>/stat is the process group: a daemon in its own group is not hit by a
+# Ctrl+C or a hangup aimed at the GUI that started it.
+own_group() { local _pid _comm _state _ppid pgrp _rest; read -r _pid _comm _state _ppid pgrp _rest < "/proc/$1/stat" && [ "$pgrp" = "$1" ]; }
+check "that daemon runs in its own process group" own_group "${LOGS_SERVER_PID:-0}"
+# A daemon is not restarted for weeks, so it has to bound its log while it runs. Grow the file
+# past the limit and keep the daemon busy; it looks at its log every few seconds.
+truncate -s 5M "$LOGS/logs-e2e.log"
+log_rotated() {
+  ISKRA_SOCKET="$RUN/logs-e2e.sock" "$BIN/iskra" ls > /dev/null 2>&1
+  [ -f "$LOGS/logs-e2e.log.old" ] && grep -q -- '^--- log continued ' "$LOGS/logs-e2e.log"
+}
+log_rotated_soon() { until_true log_rotated || until_true log_rotated || until_true log_rotated; }
+check "the running daemon moves an oversized log aside and continues in a new one" log_rotated_soon
+[ -n "$LOGS_SERVER_PID" ] && kill -9 "$LOGS_SERVER_PID"
+logs_status=0
+wait "$LOGS_GUI_PID" || logs_status=$?
+LOGS_GUI_PID= LOGS_SERVER_PID=
+check "a window whose daemon died exits non-zero" test "$logs_status" -ne 0
+check "and its log says where the daemon's log is" grep -qF "Its log: $LOGS/logs-e2e.log" "$LOGS/gui.log"
+cp "$LOGS/gui.log" "$OUT/launcher-gui.log" 2>/dev/null
+cp "$LOGS/logs-e2e.log" "$OUT/launcher-server.log" 2>/dev/null
 
 log "remote"
 # A loopback sshd with throwaway keys stands in for the remote host; its iskra is this server.

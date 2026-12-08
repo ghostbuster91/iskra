@@ -99,6 +99,7 @@ impl Harness {
             client,
             session_name: "main".to_string(),
             remote_host: None,
+            server_log: Some(server_log_path(&server)),
             initial_toast: None,
             agent_send_tx,
             theme_events_tx,
@@ -150,6 +151,17 @@ impl Harness {
         };
         harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
         harness
+    }
+
+    /// Where a GUI that had started this server itself would have put its log.
+    pub fn server_log(&self) -> PathBuf {
+        server_log_path(&self.server)
+    }
+
+    /// Stop the server under the attached GUI, as a daemon that died would.
+    pub fn stop_server(&mut self) {
+        let _ = writeln!(self.transcript, "stop the server");
+        self.server.stop();
     }
 
     pub fn core(&self) -> &AppCore {
@@ -481,6 +493,12 @@ impl Drop for Harness {
             let _ = std::fs::write(dir.join("transcript.txt"), &self.transcript);
         }
     }
+}
+
+fn server_log_path(server: &TestServer) -> PathBuf {
+    server
+        .dir()
+        .join(iskra_proto::logs::server_log_file_name(server.socket()))
 }
 
 fn screen_of(core: &AppCore) -> String {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use iskra_proto::remote::{
     self, ENV_REMOTE, ENV_REMOTE_BIN, ENV_REMOTE_CONTROL, ENV_SSH, EnsuredServer, RemoteTarget,
 };
-use iskra_proto::{PROTOCOL_VERSION, default_socket_path};
+use iskra_proto::{PROTOCOL_VERSION, default_socket_path, logs};
 
 use crate::{connect_handshake, fail, find_sibling_binary};
 
@@ -210,23 +210,21 @@ fn ensure_server(socket: &Path, server_bin: &Path) -> Result<EnsuredServer, Stri
     if connect_handshake(socket).is_ok() {
         return Ok(ensured);
     }
-    let log_path = socket.with_extension("log");
     if let Some(dir) = socket.parent() {
         let _ = DirBuilder::new().recursive(true).mode(0o700).create(dir);
     }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    // The same log a GUI on that host would give the daemon (ADR-0021).
+    let (stderr, log_hint) = match logs::open_server_log(socket) {
+        Some((file, path)) => (Stdio::from(file), format!(" (log: {})", path.display())),
+        None => (Stdio::null(), String::new()),
+    };
     // Its own process group and no inherited pipes, so the daemon outlives the ssh session.
     let mut child = Command::new(server_bin)
         .arg("--socket")
         .arg(socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log)
+        .stderr(stderr)
         .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", server_bin.display()))?;
@@ -240,14 +238,12 @@ fn ensure_server(socket: &Path, server_bin: &Path) -> Result<EnsuredServer, Stri
     });
     match exited {
         Some(status) => Err(format!(
-            "iskra-server exited with {status} before listening (log: {})",
-            log_path.display()
+            "iskra-server exited with {status} before listening{log_hint}"
         )),
         None if up => Ok(ensured),
         None => Err(format!(
-            "iskra-server didn't start listening on {} (log: {})",
-            socket.display(),
-            log_path.display()
+            "iskra-server didn't start listening on {}{log_hint}",
+            socket.display()
         )),
     }
 }

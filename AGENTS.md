@@ -42,7 +42,7 @@ nix run .#bench -- --filter text_shape            # run a subset
 nix run .#vtebench / nix run .#notcurses-bench    # external throughput suites
 ```
 
-Debug telemetry env vars (zero overhead when unset): `ISKRA_DEBUG_RENDER`, `ISKRA_DEBUG_KEYS`, `ISKRA_DEBUG_MOUSE`, `ISKRA_DEBUG_OSC`, `ISKRA_DEBUG_IPC` (`=all` adds frames/input). Config: `~/.config/iskra/config.toml`, overridable via `$ISKRA_CONFIG` / `--config`.
+Debug telemetry env vars (zero overhead when unset): `ISKRA_DEBUG_RENDER`, `ISKRA_DEBUG_KEYS`, `ISKRA_DEBUG_MOUSE`, `ISKRA_DEBUG_OSC`, `ISKRA_DEBUG_IPC` (`=all` adds frames/input). They write to `stderr`; a daemon the GUI started has `~/.local/state/iskra/server-v<N>.log` as its `stderr`, and the GUI uses `gui.log` there when nobody watches its own (ADR-0021; `ISKRA_LOG=stderr` keeps both on the terminal). Panics in either leave a backtrace in those files. Config: `~/.config/iskra/config.toml`, overridable via `$ISKRA_CONFIG` / `--config`.
 
 ## Architecture
 

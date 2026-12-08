@@ -17,6 +17,7 @@
 pub mod daemons;
 pub mod debug;
 pub mod framing;
+pub mod logs;
 pub mod remote;
 pub mod rows_blob;
 
