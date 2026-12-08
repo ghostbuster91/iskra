@@ -898,3 +898,38 @@ fn a_window_shader_sees_the_cursor_across_panes_and_keeps_to_its_frame_rate() {
         (shader.animating() && shader.globals().frame > idle + 3).then_some(())
     });
 }
+
+#[test]
+fn closing_a_sessions_last_tab_moves_the_window_to_another_session() {
+    let mut h = Harness::start("closing_a_sessions_last_tab_moves_the_window_to_another_session");
+    let main_pane = h.core().focused_pane.expect("attached");
+    h.type_text("echo in-main\n");
+    h.wait_line("in-main");
+
+    // A second session, made from the switcher.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("work\n");
+    h.wait_until("the window on session work", |core, _| {
+        (core.session_name == "work" && core.focused_pane != Some(main_pane)).then_some(())
+    });
+    h.type_text("echo in-work\n");
+    h.wait_line("in-work");
+
+    // Closing its only tab ends `work`; the window goes back to `main` instead of closing.
+    h.key("ctrl+b");
+    h.key("&");
+    h.wait_until("the window back on session main", |core, _| {
+        (core.session_name == "main" && core.focused_pane == Some(main_pane)).then_some(())
+    });
+    h.wait_line("in-main");
+    assert!(
+        !h.core().exit,
+        "the window closed with session main still open"
+    );
+
+    // With no session left to go to, closing the last tab closes the window.
+    h.key("ctrl+b");
+    h.key("&");
+    h.wait_until("the window to close", |core, _| core.exit.then_some(()));
+}

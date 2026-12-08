@@ -239,6 +239,9 @@ struct Session {
     size_pinned: bool,
     /// `NewSession { hidden: true }`: GUIs leave it out of sidebar, attention and notifications.
     hidden: bool,
+    /// When a client last attached or switched to it (`ServerState::next_attach_seq`; 0 = never).
+    /// A client whose session closes moves to the most recently attached one left.
+    last_attached: u64,
 }
 
 impl Session {
@@ -434,6 +437,7 @@ struct ServerState {
     ui_prompts: Vec<PendingUiPrompt>,
     next_ui_prompt_id: u64,
     next_focus_seq: u64,
+    next_attach_seq: u64,
     event_subscriber_count: usize,
     next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
@@ -528,6 +532,7 @@ impl ServerState {
             ui_prompts: Vec::new(),
             next_ui_prompt_id: 1,
             next_focus_seq: 1,
+            next_attach_seq: 1,
             event_subscriber_count: 0,
             next_event_seq: 1,
             dirty_panes: HashSet::new(),
@@ -736,6 +741,84 @@ impl ServerState {
         if let Some(pid) = changed_pane {
             self.send_focus_event(pid, any_focused);
         }
+    }
+
+    fn mark_session_attached(&mut self, session_id: SessionId) {
+        let seq = self.next_attach_seq;
+        self.next_attach_seq = self.next_attach_seq.wrapping_add(1).max(1);
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.last_attached = seq;
+        }
+    }
+
+    /// Move an attached client live to `session_id` (which must exist) and send it the session.
+    /// `viewport: None` keeps the session's size; the client resends its own on `Attached`.
+    fn switch_client_session(
+        &mut self,
+        client_id: ClientId,
+        session_id: SessionId,
+        viewport: Option<WireViewport>,
+    ) {
+        let Some((session_name, tab_id, focused_pane)) = self
+            .sessions
+            .get(&session_id)
+            .map(|s| (s.name.clone(), s.active_tab().id, s.focused_pane()))
+        else {
+            return;
+        };
+        let prev_session = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.attached_session);
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.attached_session = Some(session_id);
+            client.in_flight_frame = None;
+            client.images.clear();
+        }
+        self.mark_session_attached(session_id);
+        if prev_session != Some(session_id) {
+            if let Some(old_sid) = prev_session
+                && self.sessions.contains_key(&old_sid)
+            {
+                self.sync_session_window_focus(old_sid);
+                let attached_clients = self.attached_client_count(old_sid);
+                self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
+                    attached_clients,
+                });
+            }
+            let attached_clients = self.attached_client_count(session_id);
+            self.emit_session_event(session_id, || WireEventKind::ClientAttached {
+                attached_clients,
+            });
+        }
+        self.sync_session_window_focus(session_id);
+
+        if let Some(viewport) = viewport {
+            self.resize_session_viewport(session_id, viewport);
+        }
+
+        self.send_to_client(
+            client_id,
+            &ServerMsg::Attached {
+                session: session_id,
+                session_name,
+                tab: tab_id,
+                pane: focused_pane,
+            },
+        );
+        // To every attached client, not only this one: its size may have resized the
+        // session under the others.
+        self.broadcast_layout_and_frames(session_id, true);
+    }
+
+    /// Where a client attached to a session that just closed goes next: the most recently
+    /// attached session that isn't hidden, else the oldest one.
+    fn fallback_session(&self) -> Option<SessionId> {
+        self.sessions
+            .values()
+            .filter(|s| !s.hidden)
+            .max_by_key(|s| (s.last_attached, std::cmp::Reverse(s.id.0)))
+            .map(|s| s.id)
     }
 
     fn bump_client_focus_seq(&mut self, client_id: ClientId, focused: bool) {
@@ -1160,6 +1243,7 @@ impl ServerState {
                     // The GUI drops all textures on `Attached`; resend on demand.
                     client.images.clear();
                 }
+                self.mark_session_attached(session_id);
                 self.bump_client_focus_seq(client_id, true);
                 if prev_session != Some(session_id) {
                     if let Some(old_sid) = prev_session
@@ -2189,48 +2273,7 @@ impl ServerState {
                     }
                 };
 
-                let prev_session = self
-                    .clients
-                    .get(&client_id)
-                    .and_then(|c| c.attached_session);
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.attached_session = Some(session_id);
-                    client.in_flight_frame = None;
-                    client.images.clear();
-                }
-                if prev_session != Some(session_id) {
-                    if let Some(old_sid) = prev_session
-                        && self.sessions.contains_key(&old_sid)
-                    {
-                        let attached_clients = self.attached_client_count(old_sid);
-                        self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
-                            attached_clients,
-                        });
-                    }
-                    let attached_clients = self.attached_client_count(session_id);
-                    self.emit_session_event(session_id, || WireEventKind::ClientAttached {
-                        attached_clients,
-                    });
-                }
-
-                self.resize_session_viewport(session_id, viewport);
-
-                let (session_name, tab_id, focused_pane) = {
-                    let s = &self.sessions[&session_id];
-                    (s.name.clone(), s.active_tab().id, s.focused_pane())
-                };
-                self.send_to_client(
-                    client_id,
-                    &ServerMsg::Attached {
-                        session: session_id,
-                        session_name,
-                        tab: tab_id,
-                        pane: focused_pane,
-                    },
-                );
-                // To every attached client, not only this one: its size may have resized the
-                // session under the others.
-                self.broadcast_layout_and_frames(session_id, true);
+                self.switch_client_session(client_id, session_id, Some(viewport));
             }
             ClientMsg::GetOverview => {
                 let overview = self.build_overview();
@@ -3256,6 +3299,7 @@ impl ServerState {
                 window_focused: true,
                 size_pinned: spawn.pinned,
                 hidden: spawn.hidden,
+                last_attached: 0,
             },
         );
         self.emit_session_event(session_id, || WireEventKind::SessionCreated);
@@ -5204,6 +5248,7 @@ impl ServerState {
         };
         let session_name = session.name;
         let session_hidden = session.hidden;
+        let session_viewport = (!session.size_pinned).then_some(session.viewport);
         let mut remaining_panes: Vec<(Option<TabId>, PaneId, bool)> = session
             .tabs
             .iter()
@@ -5262,20 +5307,27 @@ impl ServerState {
             .iter()
             .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
             .collect();
-        for cid in targets {
+        for &cid in &targets {
             if let Some(client) = self.clients.get_mut(&cid) {
                 client.attached_session = None;
             }
-            self.send_to_client(
-                cid,
-                &ServerMsg::SessionClosed {
-                    session: session_id,
-                },
-            );
         }
         self.emit_event_raw(Some((session_id, session_name, session_hidden)), || {
             WireEventKind::SessionClosed
         });
+        // Its clients move on to another session; only with none left do they get
+        // `SessionClosed` (and a GUI closes its window).
+        for cid in targets {
+            match self.fallback_session() {
+                Some(next) => self.switch_client_session(cid, next, session_viewport),
+                None => self.send_to_client(
+                    cid,
+                    &ServerMsg::SessionClosed {
+                        session: session_id,
+                    },
+                ),
+            }
+        }
         self.broadcast_overview_if_needed();
         self.resolve_waiters();
     }
