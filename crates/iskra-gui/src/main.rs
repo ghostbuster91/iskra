@@ -118,6 +118,17 @@ impl App {
             .handle_key_tagged(key_input(event, self.core.modifiers.shift), action, tag);
     }
 
+    /// Before a draw while a custom shader is loaded: ask the compositor to say when it wants
+    /// the next frame. The request rides on the commit that presents the draw, and its answer
+    /// (`CompositorHandler::frame`) is what steps the shader's animation, in step with the
+    /// display and not at all while the window is hidden.
+    fn request_frame_callback(&self) {
+        if self.core.wants_frame_callback() {
+            let surface = self.window.wl_surface();
+            surface.frame(&self.qh, surface.clone());
+        }
+    }
+
     /// Carry out queued effects, including any that doing so queues in turn.
     fn run_effects(&mut self) {
         while !self.core.effects.is_empty() {
@@ -379,6 +390,7 @@ impl CompositorHandler for App {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        self.core.on_frame_callback();
     }
 
     fn surface_enter(
@@ -462,6 +474,7 @@ impl WindowHandler for App {
             }
             self.core.renderer = Some(gpu);
         }
+        self.request_frame_callback();
         self.core.after_configure();
     }
 }
@@ -1198,6 +1211,9 @@ fn main() -> std::process::ExitCode {
             app.core.exit_error = true;
             app.core.exit = true;
             break;
+        }
+        if app.core.needs_redraw {
+            app.request_frame_callback();
         }
         app.core.draw_if_needed();
         let _ = conn.flush();

@@ -742,3 +742,77 @@ fn a_quiet_working_agent_shows_as_stalled_until_it_reports_again() {
         pane_status(core).filter(|(stalled, ..)| *stalled)
     });
 }
+
+#[test]
+fn a_custom_shader_follows_the_cursor_and_animates_until_it_settles() {
+    let mut h = Harness::start("a_custom_shader_follows_the_cursor_and_animates_until_it_settles");
+    let shader_file = h
+        .core()
+        .config_path
+        .parent()
+        .expect("config directory")
+        .join("probe.glsl");
+    let config = "[shader]\npath = \"probe.glsl\"\nanimation_secs = 0.2\n";
+    std::fs::write(
+        &shader_file,
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n    fragColor = texture(iChannel0, fragCoord / iResolution.xy);\n}\n",
+    )
+    .expect("write shader");
+    h.edit_config(config);
+
+    // Loading it plays the focus flash; then nothing asks for another frame.
+    let before = h.wait_until(
+        "the shader to load and its focus flash to end",
+        |core, _| {
+            let shader = core.custom_shader.as_ref()?;
+            let g = shader.globals();
+            (g.cursor_visible == 1 && g.focus == 1 && !shader.animating()).then_some(*g)
+        },
+    );
+    assert!(!h.core().needs_redraw, "idle draws nothing");
+
+    h.type_text("abc");
+    let cell = h.core().text.metrics().width;
+    let moved = h.wait_until("the cursor uniform three cells to the right", |core, _| {
+        let g = core.custom_shader.as_ref()?.globals();
+        ((g.current_cursor[0] - before.current_cursor[0] - 3.0 * cell).abs() < 0.01).then_some(*g)
+    });
+    assert!(
+        moved.previous_cursor[0] < moved.current_cursor[0],
+        "the shader is told where the cursor came from: {:?} -> {:?}",
+        moved.previous_cursor,
+        moved.current_cursor
+    );
+    assert_eq!(moved.current_cursor[1], before.current_cursor[1]);
+    assert!(moved.time_cursor_change > before.time);
+    assert!(h.core().custom_shader.as_ref().unwrap().animating());
+
+    // With no more input, frame callbacks alone carry the animation to its end.
+    let settled = h.wait_until("the animation to end", |core, _| {
+        let shader = core.custom_shader.as_ref()?;
+        (!shader.animating()).then_some(*shader.globals())
+    });
+    assert!(
+        settled.frame > moved.frame + 2,
+        "frames drawn while animating: {} -> {}",
+        moved.frame,
+        settled.frame
+    );
+    assert!(settled.time - settled.time_cursor_change >= 0.2);
+    assert!(!h.core().needs_redraw, "and then the window is idle again");
+
+    // A shader that does not compile says so and is turned off.
+    std::fs::write(
+        &shader_file,
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n    fragColor = nope;\n}\n",
+    )
+    .expect("write shader");
+    h.edit_config(config);
+    let toast = h.wait_until("the shader error toast", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Shader error").then(|| toast.body.clone())
+    });
+    assert!(toast.starts_with("line 2: "), "{toast}");
+    assert!(h.core().custom_shader.is_none());
+    assert!(!h.core().wants_frame_callback());
+}

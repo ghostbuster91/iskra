@@ -18,7 +18,8 @@ pollster = "0.4"
 raw-window-handle = "0.6"
 smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
-wgpu = "25"
+# `glsl` + `naga-ir`: custom shaders are GLSL, compiled once and handed over as a module.
+wgpu = { version = "25", features = ["glsl", "naga-ir"] }
 zbus = "5.19"
 
 [dev-dependencies]

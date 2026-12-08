@@ -3,7 +3,9 @@
 //! Renders tiled split trees with crisp 1.5–2px borders, a native bottom tab strip,
 //! floating PTY popup frames, and optional diagnostic overlays in a single instanced pass.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -20,6 +22,7 @@ use raw_window_handle::{
 use wgpu::util::DeviceExt;
 
 use crate::copymode::CopyMode;
+use crate::custom_shader::Globals;
 use crate::flash::FlashMode;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
@@ -38,6 +41,29 @@ const KIND_GLYPH_COLOR: u32 = 2;
 const KIND_ROUNDED_CARD: u32 = 3;
 const KIND_UNDERCURL: u32 = 4;
 const KIND_IMAGE: u32 = 5;
+
+/// Opacity of the PTY cursor in a pane with keyboard focus, and in one without.
+pub const CURSOR_ALPHA_FOCUSED: u8 = 217;
+pub const CURSOR_ALPHA_UNFOCUSED: u8 = 102;
+
+/// Where a cursor of `style` sits in its cell: left, top, width and height from the cell's
+/// top-left corner. A hollow block is an outline of the same extent.
+pub fn cursor_rect(style: CursorStyle, cell: (f32, f32)) -> [f32; 4] {
+    match style {
+        CursorStyle::Bar => [0.0, 0.0, 2.0, cell.1],
+        CursorStyle::Underline => [0.0, cell.1 - 2.5, cell.0, 2.5],
+        CursorStyle::Block | CursorStyle::BlockHollow => [0.0, 0.0, cell.0, cell.1],
+    }
+}
+
+/// Vertex stage of the custom shader pass: one triangle covering the target.
+const FULLSCREEN_VS: &str = "
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+";
 
 /// Height in physical pixels reserved for the native bottom tab strip.
 pub fn tab_bar_height(cell_height: f32) -> f32 {
@@ -159,6 +185,8 @@ pub struct SceneChrome<'a> {
     pub now_ms: u64,
     /// Client-side title bar; the whole scene is shifted below it.
     pub titlebar: Option<TitlebarScene<'a>>,
+    /// The pane the custom shader runs over this frame, and its uniforms (ADR-0019).
+    pub custom_shader: Option<(PaneId, &'a Globals)>,
 }
 
 /// Active `Ctrl+hover` link (OSC 8 hyperlink or plain-text URL) to underline and preview.
@@ -358,8 +386,28 @@ struct TitlebarTitleCache {
     glyphs: Vec<PositionedGlyph>,
 }
 
+/// The focused pane as drawn this frame, for the custom shader to read.
+struct PaneCopy {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+/// GPU side of a loaded custom shader (ADR-0019).
+struct CustomPass {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    globals_buf: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    pane: Option<PaneCopy>,
+}
+
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
+    /// What the surface's textures can be used for besides drawing into them.
+    surface_usages: wgpu::TextureUsages,
+    custom: Option<CustomPass>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -620,6 +668,8 @@ impl GpuRenderer {
 
         Self {
             surface,
+            surface_usages: caps.usages,
+            custom: None,
             device,
             queue,
             config,
@@ -644,6 +694,243 @@ impl GpuRenderer {
 
     pub fn backend_summary(&self) -> &str {
         &self.backend_summary
+    }
+
+    /// Install a compiled custom shader (`custom_shader::compile`), or remove it with `None`.
+    /// On an error there is no custom shader afterwards.
+    pub fn set_custom_shader(&mut self, module: Option<wgpu::naga::Module>) -> Result<(), String> {
+        let (custom, result) = match module.map(|m| self.build_custom_pass(m)) {
+            None => (None, Ok(())),
+            Some(Ok(pass)) => (Some(pass), Ok(())),
+            Some(Err(err)) => (None, Err(err)),
+        };
+        self.custom = custom;
+        // Reading the pane back needs the surface texture as a copy source; without a shader
+        // the surface stays exactly as it was.
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if self.custom.is_some() {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        if self.config.usage != usage {
+            self.config.usage = usage;
+            self.surface.configure(&self.device, &self.config);
+        }
+        result
+    }
+
+    pub fn has_custom_shader(&self) -> bool {
+        self.custom.is_some()
+    }
+
+    fn build_custom_pass(&self, module: wgpu::naga::Module) -> Result<CustomPass, String> {
+        if !self.surface_usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err(
+                "this GPU backend cannot read the window back (custom shaders need Vulkan)"
+                    .to_string(),
+            );
+        }
+        // A shader the driver rejects is the user's to fix, not a reason to die.
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let fragment = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iskra-custom-shader"),
+                source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+            });
+        let vertex = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iskra-custom-shader-vs"),
+                source: wgpu::ShaderSource::Wgsl(FULLSCREEN_VS.into()),
+            });
+        // Bindings as `custom_shader_prefix.glsl` declares them.
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("iskra-custom-shader-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("iskra-custom-shader-pl"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("iskra-custom-shader-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &vertex,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fragment,
+                    entry_point: Some("main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.config.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+            let text = err.to_string();
+            let line: Vec<&str> = text.split_whitespace().collect();
+            return Err(line.join(" "));
+        }
+        let globals_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iskra-custom-shader-globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("iskra-custom-shader-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Ok(CustomPass {
+            pipeline,
+            layout,
+            globals_buf,
+            sampler,
+            pane: None,
+        })
+    }
+
+    /// Get the custom shader ready to run over `area` (scene space) this frame: a texture of
+    /// the pane's size to copy it into, and the uniforms. Returns the pane's rectangle in
+    /// surface pixels, or `None` when the pass cannot run this frame.
+    fn prepare_custom_pass(&mut self, globals: &Globals, area: Area) -> Option<[u32; 4]> {
+        let custom = self.custom.as_mut()?;
+        let x0 = area.x.round();
+        let y0 = (area.y + self.scene_origin_y).round();
+        let (w, h) = (area.w.round(), area.h.round());
+        // A pane that is not wholly on the surface would not match its uniforms.
+        if x0 < 0.0
+            || y0 < 0.0
+            || w < 1.0
+            || h < 1.0
+            || x0 + w > self.config.width as f32
+            || y0 + h > self.config.height as f32
+        {
+            return None;
+        }
+        let rect = [x0 as u32, y0 as u32, w as u32, h as u32];
+        if custom
+            .pane
+            .as_ref()
+            .is_none_or(|p| p.width != rect[2] || p.height != rect[3])
+        {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("iskra-custom-shader-pane"),
+                size: wgpu::Extent3d {
+                    width: rect[2],
+                    height: rect[3],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iskra-custom-shader-bg"),
+                layout: &custom.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: custom.globals_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&custom.sampler),
+                    },
+                ],
+            });
+            custom.pane = Some(PaneCopy {
+                texture,
+                bind_group,
+                width: rect[2],
+                height: rect[3],
+            });
+        }
+        let mut globals = *globals;
+        globals.origin = [x0, y0];
+        self.queue
+            .write_buffer(&custom.globals_buf, 0, bytemuck::bytes_of(&globals));
+        Some(rect)
+    }
+
+    /// Draw `range` of this frame's instances: one call, or one per Kitty image and per run
+    /// between them, in instance (= layering) order.
+    fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>) {
+        if range.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.instance_buf.slice(..));
+        for (segment, image) in draw_segments(self.instances.len() as u32, &self.image_marks) {
+            let segment = segment.start.max(range.start)..segment.end.min(range.end);
+            if segment.is_empty() {
+                continue;
+            }
+            let bind_group = match image {
+                None => &self.bind_group,
+                Some(key) => match self.gpu_images.get(&key) {
+                    Some(img) => &img.bind_group,
+                    None => continue,
+                },
+            };
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..4, segment);
+        }
     }
 
     /// Apply queued Kitty texture uploads / drops in arrival order.
@@ -1182,19 +1469,18 @@ impl GpuRenderer {
             let cx = origin_x + cur.x as f32 * m.width;
             let cy = origin_y + cur.y as f32 * m.height;
             let cur_rgb = theme_remap.map_or(cur.color, |rm| rm.map_rgb(cur.color));
-            let color = pack_rgb(cur_rgb, if pane_focused { 217 } else { 102 });
+            let color = pack_rgb(
+                cur_rgb,
+                if pane_focused {
+                    CURSOR_ALPHA_FOCUSED
+                } else {
+                    CURSOR_ALPHA_UNFOCUSED
+                },
+            );
             match cur.style {
-                CursorStyle::Bar => {
-                    instances.push(Instance::solid_rgba8(cx, cy, 2.0, m.height, color));
-                }
-                CursorStyle::Underline => {
-                    instances.push(Instance::solid_rgba8(
-                        cx,
-                        cy + m.height - 2.5,
-                        m.width,
-                        2.5,
-                        color,
-                    ));
+                CursorStyle::Bar | CursorStyle::Underline => {
+                    let [dx, dy, w, h] = cursor_rect(cur.style, cell);
+                    instances.push(Instance::solid_rgba8(cx + dx, cy + dy, w, h, color));
                 }
                 CursorStyle::Block if pane_focused => {
                     instances.push(Instance::solid_rgba8(cx, cy, m.width, m.height, color));
@@ -1736,6 +2022,9 @@ impl GpuRenderer {
             .map_or(raw_clear_bg, |rm| rm.map_rgb(raw_clear_bg));
 
         let mut hitboxes = SceneHitboxes::default();
+        // Where the custom shader's pane ends in `self.instances`, and the pane's area: the
+        // shader runs over what is drawn up to there, and the rest goes on top of its output.
+        let mut shader_split: Option<(u32, Area)> = None;
         // If the 2048x2048 glyph atlas fills up and clears mid-frame, earlier instances in
         // `self.instances` would hold stale pre-clear UVs; detect that via `atlas_generation` and
         // re-emit the scene once against the freshly cleared atlas.
@@ -1744,6 +2033,7 @@ impl GpuRenderer {
             self.instances.clear();
             self.image_marks.clear();
             hitboxes = SceneHitboxes::default();
+            shader_split = None;
 
             if let Some(layout) = layout {
                 let geom = PaneGeom::new(&layout.viewport, (m.width, m.height), sidebar_w);
@@ -1866,6 +2156,12 @@ impl GpuRenderer {
                             colors.inactive_dim,
                         ));
                     }
+                }
+
+                if let Some((pane, _)) = chrome.custom_shader
+                    && let Some(p) = tiled.iter().find(|p| p.pane == pane)
+                {
+                    shader_split = Some((self.instances.len() as u32, geom.area(p)));
                 }
 
                 // 2. Crisp 1.5px split borders (inactive first, active pane on top).
@@ -2654,6 +2950,12 @@ impl GpuRenderer {
                                 marks: &mut self.image_marks,
                             },
                         );
+                    }
+                    if chrome
+                        .custom_shader
+                        .is_some_and(|(pane, _)| pane == pop.pane)
+                    {
+                        shader_split = Some((self.instances.len() as u32, geom.area(pop)));
                     }
                 }
             } else {
@@ -3507,6 +3809,13 @@ impl GpuRenderer {
                 .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.instances));
         }
 
+        let shader_pass = match (chrome.custom_shader, shader_split) {
+            (Some((_, globals)), Some((split, area))) => self
+                .prepare_custom_pass(globals, area)
+                .map(|rect| (split, rect)),
+            _ => None,
+        };
+
         let t_scene_done = Instant::now();
         let output = match self.surface.get_current_texture() {
             Ok(tex) => tex,
@@ -3531,43 +3840,55 @@ impl GpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("iskra-encoder"),
             });
+        let clear = wgpu::LoadOp::Clear(wgpu::Color {
+            r: clear_bg.r as f64 / 255.0,
+            g: clear_bg.g as f64 / 255.0,
+            b: clear_bg.b as f64 / 255.0,
+            a: 1.0,
+        });
+        let total = self.instances.len() as u32;
+        match shader_pass
+            .zip(self.custom.as_ref())
+            .and_then(|((split, rect), custom)| Some((split, rect, custom, custom.pane.as_ref()?)))
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iskra-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: clear_bg.r as f64 / 255.0,
-                            g: clear_bg.g as f64 / 255.0,
-                            b: clear_bg.b as f64 / 255.0,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            if !self.instances.is_empty() {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_vertex_buffer(0, self.instance_buf.slice(..));
-                // Single draw when no Kitty images are on screen; otherwise switch bind groups
-                // per image quad while preserving exact instance (= layering) order.
-                for (range, image) in draw_segments(self.instances.len() as u32, &self.image_marks)
+            None => {
+                let mut pass = begin_pass(&mut encoder, &view, clear);
+                self.draw_instances(&mut pass, 0..total);
+            }
+            Some((split, [x, y, w, h], custom, pane)) => {
+                // The scene up to and including the shader's pane.
                 {
-                    let bind_group = match image {
-                        None => &self.bind_group,
-                        Some(key) => match self.gpu_images.get(&key) {
-                            Some(img) => &img.bind_group,
-                            None => continue,
-                        },
-                    };
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..4, range);
+                    let mut pass = begin_pass(&mut encoder, &view, clear);
+                    self.draw_instances(&mut pass, 0..split);
                 }
+                // The pane as drawn becomes the shader's `iChannel0`.
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &output.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pane.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                // The shader's output replaces the pane; borders and chrome go on top of it.
+                let mut pass = begin_pass(&mut encoder, &view, wgpu::LoadOp::Load);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_pipeline(&custom.pipeline);
+                pass.set_bind_group(0, &pane.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                self.draw_instances(&mut pass, split..total);
             }
         }
 
@@ -3585,6 +3906,28 @@ impl GpuRenderer {
         };
         hitboxes
     }
+}
+
+/// A render pass onto the window that starts by clearing it or by keeping what is there.
+fn begin_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("iskra-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

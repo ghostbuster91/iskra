@@ -66,6 +66,51 @@ impl Default for GraphicsConfig {
     }
 }
 
+/// Default for `[shader] animation_secs`.
+pub const DEFAULT_SHADER_ANIMATION_SECS: f32 = 2.0;
+/// Upper bound for `[shader] animation_secs`.
+pub const MAX_SHADER_ANIMATION_SECS: f32 = 60.0;
+
+/// `[shader]`: a Ghostty-compatible custom shader run over the focused pane (ADR-0019).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShaderConfig {
+    /// The GLSL file; `None` (or an empty string) turns the shader pass off.
+    pub path: Option<String>,
+    /// How long the window keeps drawing frames after the cursor moves or focus changes, so
+    /// the shader's animation can play out. Between those it draws nothing.
+    pub animation_secs: f32,
+}
+
+impl Default for ShaderConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            animation_secs: DEFAULT_SHADER_ANIMATION_SECS,
+        }
+    }
+}
+
+impl ShaderConfig {
+    /// Where the shader file is: `~/` is the home directory, and a relative path starts at the
+    /// directory of the config file that named it.
+    pub fn resolved_path(&self, config_path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+        let path = self.path.as_deref()?;
+        if let Some(rest) = path.strip_prefix("~/")
+            && let Some(home) = home
+        {
+            return Some(home.join(rest));
+        }
+        let path = Path::new(path);
+        if path.is_absolute() {
+            return Some(path.to_path_buf());
+        }
+        Some(match config_path.parent() {
+            Some(dir) => dir.join(path),
+            None => path.to_path_buf(),
+        })
+    }
+}
+
 impl GraphicsConfig {
     /// Effective storage limit in bytes (`0` when disabled).
     pub fn storage_limit_bytes(&self) -> u64 {
@@ -445,6 +490,7 @@ pub struct Config {
     pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
     pub graphics: GraphicsConfig,
+    pub shader: ShaderConfig,
     pub worktree: WorktreeConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
 }
@@ -463,6 +509,7 @@ impl Default for Config {
             notifications: NotificationsConfig::default(),
             agents: AgentsConfig::default(),
             graphics: GraphicsConfig::default(),
+            shader: ShaderConfig::default(),
             worktree: WorktreeConfig::default(),
             layouts: BTreeMap::new(),
         }
@@ -565,6 +612,13 @@ impl Config {
                         continue;
                     };
                     parse_graphics_section(tbl, &mut cfg.graphics, &mut warnings);
+                }
+                "shader" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`shader` must be a table".to_string());
+                        continue;
+                    };
+                    parse_shader_section(tbl, &mut cfg.shader, &mut warnings);
                 }
                 "worktree" => {
                     let Some(tbl) = value.as_table() else {
@@ -1285,6 +1339,29 @@ fn parse_graphics_section(
     }
 }
 
+fn parse_shader_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut ShaderConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "path" => match v.as_str() {
+                Some(p) => out.path = (!p.trim().is_empty()).then(|| p.trim().to_string()),
+                None => warnings.push("`shader.path` must be a string".to_string()),
+            },
+            "animation_secs" => match v.as_f64() {
+                Some(secs) if secs.is_finite() && secs >= 0.0 => {
+                    out.animation_secs = (secs as f32).min(MAX_SHADER_ANIMATION_SECS);
+                }
+                _ => warnings
+                    .push("`shader.animation_secs` must be a non-negative number".to_string()),
+            },
+            other => warnings.push(format!("unknown key `shader.{other}`")),
+        }
+    }
+}
+
 fn parse_worktree_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut WorktreeConfig,
@@ -1522,6 +1599,46 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert_eq!(cfg.graphics, GraphicsConfig::default());
         assert_eq!(cfg.graphics.storage_limit_bytes(), 320 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_shader_section() {
+        let (cfg, warnings) = Config::parse_toml(
+            "[shader]\npath = \"shaders/lantern.glsl\"\nanimation_secs = 1\nbogus = 1\n",
+        )
+        .unwrap();
+        assert_eq!(warnings, vec!["unknown key `shader.bogus`".to_string()]);
+        assert_eq!(cfg.shader.path.as_deref(), Some("shaders/lantern.glsl"));
+        assert_eq!(cfg.shader.animation_secs, 1.0);
+
+        let (cfg, warnings) =
+            Config::parse_toml("[shader]\npath = 3\nanimation_secs = -1\n").unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(cfg.shader, ShaderConfig::default());
+
+        let (cfg, warnings) = Config::parse_toml("[shader]\npath = \"\"\n").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.shader.path, None, "an empty path turns the shader off");
+    }
+
+    #[test]
+    fn a_shader_path_resolves_against_home_and_the_config_directory() {
+        let config = Path::new("/etc/iskra/config.toml");
+        let home = Some(Path::new("/home/u"));
+        let at = |path: &str| {
+            ShaderConfig {
+                path: Some(path.to_string()),
+                ..ShaderConfig::default()
+            }
+            .resolved_path(config, home)
+        };
+        assert_eq!(at("~/s/a.glsl"), Some(PathBuf::from("/home/u/s/a.glsl")));
+        assert_eq!(at("/abs/a.glsl"), Some(PathBuf::from("/abs/a.glsl")));
+        assert_eq!(
+            at("shaders/a.glsl"),
+            Some(PathBuf::from("/etc/iskra/shaders/a.glsl"))
+        );
+        assert_eq!(ShaderConfig::default().resolved_path(config, home), None);
     }
 
     #[test]

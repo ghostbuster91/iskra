@@ -108,6 +108,11 @@
                 install -Dm644 "$f" "$out/share/iskra/nvim/$(basename "$f")"
               done
 
+              # Custom shaders that run as shipped (`[shader] path`, ADR-0019), with their licences.
+              for f in contrib/shaders/*; do
+                install -Dm644 "$f" "$out/share/iskra/shaders/$(basename "$f")"
+              done
+
               plugin="$out/share/iskra/claude-plugin"
               mkdir -p "$(dirname "$plugin")"
               cp -r contrib/claude-plugin "$plugin"

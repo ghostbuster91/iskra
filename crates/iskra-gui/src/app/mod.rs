@@ -22,7 +22,7 @@ use iskra_proto::{
     WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta,
     WireUiPromptResult, WireViewport,
 };
-use iskra_vt::{Frame, Key, Rgb};
+use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
 #[cfg(test)]
 mod headless;
@@ -33,6 +33,7 @@ use crate::agent_cli::{AgentCliDone, AgentCliOutcome};
 use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode};
+use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene};
 use crate::flash::{self, HintAction};
 use crate::images::ImageAssembler;
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
@@ -46,8 +47,9 @@ use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
 use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use crate::renderer::{
-    GpuRenderer, HoveredLink, SceneChrome, SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene,
-    YankHighlight, tab_bar_height,
+    CURSOR_ALPHA_FOCUSED, CURSOR_ALPHA_UNFOCUSED, GpuRenderer, HoveredLink, SceneChrome,
+    SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight, cursor_rect,
+    tab_bar_height,
 };
 use crate::selection::SelectionMode;
 use crate::sidebar::{SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget, preview_lines};
@@ -258,6 +260,10 @@ pub struct AppCore {
     pub chrome_colors: ChromeColors,
     pub font_size_offset_pt: f32,
     pub renderer: Option<GpuRenderer>,
+    /// The loaded `[shader]` (ADR-0019), with the uniforms of the last frame.
+    pub custom_shader: Option<CustomShader>,
+    /// `custom_shader` changed and the renderer has not been told yet.
+    pub custom_shader_dirty: bool,
     pub text: TextEngine,
     pub client: ServerClient,
     pub session_name: String,
@@ -483,7 +489,7 @@ impl AppCore {
                 config.theme.background.b,
             ),
         );
-        let core = Self {
+        let mut core = Self {
             reported_refresh_mhz: 0,
             window_info: WindowInfo::INITIAL,
             effects: Vec::new(),
@@ -495,6 +501,8 @@ impl AppCore {
             chrome_colors: config.chrome_colors(),
             font_size_offset_pt: 0.0,
             renderer: None,
+            custom_shader: None,
+            custom_shader_dirty: false,
             text,
             client,
             session_name,
@@ -584,6 +592,7 @@ impl AppCore {
             config,
         };
         core.spawn_theme_catalog_refresh();
+        core.load_custom_shader();
         Ok(core)
     }
 
@@ -844,6 +853,8 @@ impl AppCore {
                     ),
                     Duration::from_millis(2000),
                 );
+                // The shader file may have changed even when its path did not.
+                self.load_custom_shader();
             }
             Err(err) => {
                 eprintln!(
@@ -852,6 +863,158 @@ impl AppCore {
                 );
                 self.show_toast("Config error", err, Duration::from_secs(4));
             }
+        }
+    }
+
+    /// (Re)load the `[shader]` file: read it, compile it, and leave it for the renderer to pick
+    /// up at the next draw. A missing or broken file turns the shader off and says why.
+    pub fn load_custom_shader(&mut self) {
+        let had_shader = self.custom_shader.take().is_some();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let path = self
+            .config
+            .shader
+            .resolved_path(&self.config_path, home.as_deref());
+        if let Some(path) = path {
+            let compiled = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read file: {e}"))
+                .and_then(|source| custom_shader::compile(&source));
+            match compiled {
+                Ok(module) => {
+                    let animation = Duration::from_secs_f32(self.config.shader.animation_secs);
+                    self.custom_shader = Some(CustomShader::new(module, animation, Instant::now()));
+                }
+                Err(err) => self.report_shader_error(&path.display().to_string(), &err),
+            }
+        }
+        if had_shader || self.custom_shader.is_some() {
+            self.custom_shader_dirty = true;
+            self.request_redraw();
+        }
+    }
+
+    fn report_shader_error(&mut self, what: &str, err: &str) {
+        eprintln!("iskra-gui shader error ({what}): {err}");
+        let first = err.lines().next().unwrap_or(err).to_string();
+        self.show_toast("Shader error", first, Duration::from_secs(6));
+    }
+
+    /// Hand a newly loaded (or removed) custom shader to the renderer, once there is one.
+    fn sync_custom_shader(&mut self) {
+        if !self.custom_shader_dirty {
+            return;
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        self.custom_shader_dirty = false;
+        let module = self
+            .custom_shader
+            .as_mut()
+            .and_then(CustomShader::take_module);
+        if let Err(err) = renderer.set_custom_shader(module) {
+            self.custom_shader = None;
+            self.report_shader_error("GPU", &err);
+        }
+    }
+
+    /// What the custom shader sees this frame: the focused pane and its cursor, in the pane's
+    /// own pixels. `None` before the first layout or frame.
+    pub fn shader_scene(&self) -> Option<ShaderScene> {
+        let layout = self.layout.as_ref()?;
+        let geom = self.pane_geom()?;
+        let p = layout
+            .panes
+            .iter()
+            .find(|p| p.pane == layout.focused_pane)?;
+        let frame = self.frames.get(&p.pane)?;
+        let m = self.text.metrics();
+        let area = geom.area(p);
+        let (grid_x, grid_y) = geom.grid_origin(p);
+        // As the renderer decides it: a popup has focus with the window, a tiled pane loses
+        // it to the sidebar.
+        let focused = self.focused && (p.floating || !self.sidebar.captures_keys());
+        let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == p.pane);
+        let float3 = |c: Rgb| {
+            custom_shader::rgb(iskra_proto::WireRgb {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+            })
+        };
+        let cursor = frame
+            .cursor
+            .filter(|c| {
+                !in_copy_mode && c.x < frame.cols.min(p.cols) && c.y < frame.rows.min(p.rows)
+            })
+            .map(|c| {
+                let cell = frame
+                    .cells
+                    .get(usize::from(c.y) * usize::from(frame.cols) + usize::from(c.x));
+                let under = cell
+                    .filter(|cell| cell.flags & CELL_FLAG_HAS_EXPLICIT_BG != 0)
+                    .map_or(frame.default_bg, |cell| cell.bg);
+                let text = cell.map_or(frame.default_fg, |cell| cell.fg);
+                // The cursor is drawn translucent over its cell, so that mix is its colour.
+                let alpha = f32::from(if focused {
+                    CURSOR_ALPHA_FOCUSED
+                } else {
+                    CURSOR_ALPHA_UNFOCUSED
+                }) / 255.0;
+                let (over, base) = (float3(c.color), float3(under));
+                let color = [0, 1, 2].map(|i| base[i] + (over[i] - base[i]) * alpha);
+                let style = match c.style {
+                    CursorStyle::Bar => custom_shader::CURSOR_STYLE_BAR,
+                    CursorStyle::Underline => custom_shader::CURSOR_STYLE_UNDERLINE,
+                    CursorStyle::Block if focused => custom_shader::CURSOR_STYLE_BLOCK,
+                    CursorStyle::Block | CursorStyle::BlockHollow => {
+                        custom_shader::CURSOR_STYLE_BLOCK_HOLLOW
+                    }
+                };
+                let [dx, dy, w, h] = cursor_rect(c.style, (m.width, m.height));
+                ShaderCursor {
+                    rect: [
+                        grid_x - area.x + f32::from(c.x) * m.width + dx,
+                        grid_y - area.y + f32::from(c.y) * m.height + dy,
+                        w,
+                        h,
+                    ],
+                    color,
+                    text: float3(text),
+                    style,
+                }
+            });
+        let theme = &self.config.theme;
+        let selection = self.chrome_colors.selection_bg;
+        Some(ShaderScene {
+            pane: p.pane,
+            size: (area.w, area.h),
+            cursor,
+            focused,
+            background: float3(frame.default_bg),
+            foreground: float3(frame.default_fg),
+            theme_cursor: custom_shader::rgb(theme.cursor),
+            selection_foreground: float3(frame.default_fg),
+            selection_background: [selection[0], selection[1], selection[2]],
+            ansi: theme.ansi_16,
+        })
+    }
+
+    /// A custom shader is loaded: the host asks the compositor for a frame callback with
+    /// every draw and answers it with [`Self::on_frame_callback`].
+    pub fn wants_frame_callback(&self) -> bool {
+        self.custom_shader.is_some()
+    }
+
+    /// The compositor is ready for another frame. While the custom shader is animating that
+    /// is the next frame of the animation; otherwise nothing is drawn.
+    pub fn on_frame_callback(&mut self) {
+        if self
+            .custom_shader
+            .as_ref()
+            .is_some_and(CustomShader::animating)
+        {
+            self.request_redraw();
         }
     }
 
@@ -1672,6 +1835,7 @@ impl AppCore {
         if !self.configured || !self.needs_redraw {
             return;
         }
+        self.sync_custom_shader();
         self.needs_redraw = false;
         self.sync_theme_preview();
 
@@ -1696,6 +1860,23 @@ impl AppCore {
             .yank_highlight
             .filter(|(_, exp)| *exp > now_inst)
             .map(|(yh, _)| yh);
+        // Nothing here runs without a `[shader]`.
+        let shader_scene = self
+            .custom_shader
+            .is_some()
+            .then(|| self.shader_scene())
+            .flatten();
+        let shader_pane = match (self.custom_shader.as_mut(), shader_scene) {
+            (Some(shader), Some(scene)) => {
+                shader.frame(now_inst, &scene);
+                Some(scene.pane)
+            }
+            (Some(shader), None) => {
+                shader.idle();
+                None
+            }
+            (None, _) => None,
+        };
         let font_info = if self.show_overlay {
             format!(
                 "{:.1}pt {}",
@@ -1761,6 +1942,9 @@ impl AppCore {
                     .titlebar_pressed
                     .filter(|p| self.titlebar_hover == Some(*p)),
             }),
+            custom_shader: shader_pane
+                .zip(self.custom_shader.as_ref())
+                .map(|(pane, shader)| (pane, shader.globals())),
         };
         let mut presented = true;
         if let Some(renderer) = self.renderer.as_mut() {

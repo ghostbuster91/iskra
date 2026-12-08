@@ -166,7 +166,12 @@ impl Harness {
         self.note_toast();
         let _ = self.state.core.client.flush();
         // Without a renderer this only acknowledges the frame, which keeps the server sending.
+        // A compositor answers the frame callback asked for with a draw; here it is at once.
+        let frame_callback = self.state.core.needs_redraw && self.state.core.wants_frame_callback();
         self.state.core.draw_if_needed();
+        if frame_callback {
+            self.state.core.on_frame_callback();
+        }
     }
 
     /// Stand in for the platform: remember the clipboard, answer pastes and notifications.

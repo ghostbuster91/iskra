@@ -14,6 +14,7 @@ A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in
 - Remote attach: `iskra remote <host>` runs the GUI against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go ([ADR-0014](docs/adr/0014-remote-attach-over-ssh.md))
 - `iskra wt` git worktree management, and Neovim follow mode (`iskra-follow.lua`), `smart-splits.nvim`, and `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
 - TOML config with live reload, runtime font scaling, and 10 built-in themes plus any Ghostty or iTerm2 (`.itermcolors`) theme
+- Ghostty-compatible cursor shaders (`[shader] path`), run over the focused pane and idle between keystrokes; [Lantern Cursor](contrib/shaders) ships with it ([ADR-0019](docs/adr/0019-custom-shader-pass.md))
 - Fast by design: zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md))
 
 ## Why
@@ -123,7 +124,7 @@ See [docs/workflows.md §6](docs/workflows.md#6-remote-attach-over-ssh-iskra-rem
 
 ## Integrations
 
-All three integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/nvim/`). Full details and manual hook configs live in [docs/workflows.md](docs/workflows.md).
+The integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/nvim/`, `$out/share/iskra/shaders/`). Full details and manual hook configs live in [docs/workflows.md](docs/workflows.md).
 
 ### Shell integration (zsh)
 
@@ -162,6 +163,17 @@ Drop-in Lua shims in [`contrib/nvim/`](contrib/nvim): `iskra-follow.lua` (`:Iskr
   ```
 - **NixOS (`programs.neovim.configure.customRC`):** wrap the same `dofile(...)` calls in `lua << EOF ... EOF`, with `${config.programs.iskra.package}/share/iskra/nvim/...` as the path.
 - **Non-Nix (`init.lua`):** `dofile("/path/to/iskra/contrib/nvim/iskra-follow.lua").setup({ enabled = false })` (and same for `smart-splits-iskra.lua` / `claudecode-iskra.lua`).
+
+### Custom shaders
+
+A shader written for Ghostty's `custom-shader` runs over the focused pane. Copy [`contrib/shaders/lantern-cursor.glsl`](contrib/shaders) (a gliding cursor with a trail, glow and embers) next to your config and name it:
+
+```toml
+[shader]
+path = "shaders/lantern-cursor.glsl"      # relative to config.toml; `~/` works
+```
+
+[`contrib/shaders/README.md`](contrib/shaders/README.md) says what to expect from other Ghostty shaders.
 
 ### Scripting
 

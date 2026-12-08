@@ -2,8 +2,9 @@
 # Smoke of the real iskra-gui binary under headless sway (Slice 9G).
 #
 # Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
-# Wayland clipboard both ways, xdg-open, pointer input, live config reload, detach on close, and
-# attaching through `iskra remote` over a real loopback sshd (ADR-0014).
+# Wayland clipboard both ways, xdg-open, pointer input, the custom shader pass on a real GPU
+# (ADR-0019), live config reload, detach on close, and attaching through `iskra remote` over a
+# real loopback sshd (ADR-0014).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -77,8 +78,13 @@ output HEADLESS-1 resolution ${W}x${H} scale 1
 default_border none
 focus_follows_mouse no
 EOF
-write_config() { # write_config <theme>
-  printf '[font]\nsize = 12.0\n\n[theme]\nname = "%s"\n\n[window]\ntitlebar = false\n' "$1" > "$ISKRA_CONFIG"
+write_config() { # write_config <theme> [shader file] [animation seconds]
+  local cfg
+  cfg=$(printf '[font]\nsize = 12.0\n\n[theme]\nname = "%s"\n\n[window]\ntitlebar = false\n' "$1")
+  if [ -n "${2:-}" ]; then
+    cfg=$(printf '%s\n\n[shader]\npath = "%s"\nanimation_secs = %s\n' "$cfg" "$2" "${3:-2}")
+  fi
+  printf '%s\n' "$cfg" > "$ISKRA_CONFIG"
 }
 write_config nord
 
@@ -103,6 +109,10 @@ on_screen() { screen | grep -qF -- "$1"; }
 clipboard_is() { [ "$(wl-paste -n 2>/dev/null)" = "$1" ]; }
 xdg_opened() { grep -qxF -- "$1" "$RUN/xdg-open.log" 2>/dev/null; }
 shot() { grim "$OUT/$1.png"; }
+# One pixel of the output as "R G B".
+px() { grim -t ppm -g "$1,$2 1x1" - 2>/dev/null | tail -c 3 | od -An -tu1 | tr -s ' ' | sed 's/^ //; s/ $//'; }
+px_is() { [ "$(px "$1" "$2")" = "$3" ]; }
+px_is_not() { local c; c=$(px "$1" "$2"); [ -n "$c" ] && [ "$c" != "$3" ]; }
 differs() { [ -s "$OUT/$1.png" ] && [ -s "$OUT/$2.png" ] && ! cmp -s "$OUT/$1.png" "$OUT/$2.png"; }
 title_is() { swaymsg -t get_tree | grep -qF "\"name\": \"$1"; }
 fresh() { # clear the prompt line and the screen
@@ -225,6 +235,75 @@ sleep 0.3
 shot 06-split
 K ptr:move:200,400 ptr:click 'type:echo left-pane-has-focus' key:enter
 check "click focuses the left pane" until_true on_screen left-pane-has-focus
+
+log "shader"
+# A probe that answers in flat colours in the top-left corner of the pane it runs over:
+#   (0..12, 0..12)   green when the pane's pixels at iCurrentCursor have the cursor's colour,
+#                    so the uniforms, the pane copy and the pane's origin all agree; red if not.
+#                    It looks at the cursor's left edge, which a hollow cursor (the window has
+#                    no keyboard focus between two `K` calls) draws too.
+#   (12..24, 0..12)  a grey that follows iTime, so it changes only while frames are drawn
+cat > "$RUN/probe.glsl" <<'GLSL'
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    fragColor = texture(iChannel0, fragCoord / iResolution.xy);
+    vec2 edge = iCurrentCursor.xy + vec2(0.5, -iCurrentCursor.w * 0.5);
+    vec3 under = texture(iChannel0, edge / iResolution.xy).rgb;
+    bool found = iCursorVisible == 1 && distance(under, iCurrentCursorColor.rgb) < 0.02;
+    if (fragCoord.y < 12.0 && fragCoord.x < 12.0) {
+        fragColor = found ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);
+    } else if (fragCoord.y < 12.0 && fragCoord.x < 24.0) {
+        fragColor = vec4(vec3(fract(iTime * 0.7)), 1.0);
+    }
+}
+GLSL
+GREEN="0 255 0" RED="255 0 0"
+clock_moves() { local a b; a=$(px 18 6); sleep 0.2; b=$(px 18 6); [ -n "$a" ] && [ "$a" != "$b" ]; }
+clock_still() { local a b; a=$(px 18 6); sleep 0.3; b=$(px 18 6); [ -n "$a" ] && [ "$a" = "$b" ]; }
+fresh
+write_config nord "$RUN/probe.glsl" 1.5
+check "the shader finds the cursor where its uniforms say" until_true px_is 6 6 "$GREEN"
+shot 06a-shader-probe
+check "an idle window draws no frames" until_true clock_still
+K type:x
+check "frames keep coming while the cursor animates" until_true clock_moves
+check "and stop when the animation is over" until_true clock_still
+check "the moved cursor is found again" px_is 6 6 "$GREEN"
+K ptr:move:900,400 ptr:click
+check "the shader leaves the pane that lost focus" until_true px_is_not 6 6 "$GREEN"
+check "without marking it as a miss" px_is_not 6 6 "$RED"
+K ptr:move:200,400 ptr:click
+check "and returns with focus" until_true px_is 6 6 "$GREEN"
+
+printf 'void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = nope; }\n' > "$RUN/probe.glsl"
+write_config nord "$RUN/probe.glsl" 1.5
+check "a shader that does not compile is reported" until_true grep -q 'shader error' "$OUT/gui.log"
+check "and the pane is drawn without it" until_true px_is_not 6 6 "$GREEN"
+check "the window survives it" kill -0 "$GUI_PID"
+
+# The shipped cursor shader, mid-animation and after it. It only draws in a focused window, so
+# one `K` call holds the keyboard for both screenshots.
+LANTERN="$BIN/../share/iskra/shaders/lantern-cursor.glsl"
+[ -f "$LANTERN" ] || LANTERN="$(cd "$(dirname "$0")/../.." && pwd)/contrib/shaders/lantern-cursor.glsl"
+if [ -f "$LANTERN" ]; then
+  errors_before=$(grep -c 'shader error' "$OUT/gui.log")
+  fresh
+  write_config nord "$LANTERN" 2
+  sleep 1
+  K sleep:1500 type:lantern sleep:5000 &
+  typing=$!
+  until_true on_screen '$ lantern'
+  shot 06b-lantern
+  sleep 3
+  shot 06c-lantern-settled
+  wait "$typing"
+  check "the lantern cursor shader compiles on this GPU" test "$(grep -c 'shader error' "$OUT/gui.log")" -eq "$errors_before"
+  check "it draws while the cursor moves and stops after" differs 06b-lantern 06c-lantern-settled
+else
+  bad "contrib/shaders/lantern-cursor.glsl found"
+fi
+K key:ctrl+u
+write_config nord
+sleep 1
 
 log "config"
 shot 07-before-reload

@@ -134,6 +134,15 @@ allow_file = true
 allow_temp_file = true
 allow_shared_mem = true
 
+[shader]
+# A Ghostty-compatible custom shader (GLSL `mainImage`), run over the focused pane: cursor
+# trails, glows and the like. `~/` works, and a relative path starts at this file's directory.
+# It is recompiled on every config reload. See contrib/shaders/ for one that ships with iskra.
+# path = "shaders/lantern-cursor.glsl"
+# Seconds the window keeps drawing after the cursor moves or focus changes, so the shader's
+# animation can finish. Between those nothing is drawn.
+animation_secs = 2.0
+
 [worktree]
 dir_suffix = "__worktrees"
 default_agent = "claude"
