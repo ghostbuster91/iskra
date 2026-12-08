@@ -223,9 +223,9 @@ fn validate_dir_component(val: &str, label: &str, allow_empty: bool) -> Result<(
     Ok(())
 }
 
-/// First free `fork/<source>-<n>` branch whose worktree directory doesn't exist either.
+/// First free `<prefix>/<source>-<n>` branch whose worktree directory doesn't exist either.
 /// `<source>` is the source checkout's directory name (a worktree's handle when forking a fork).
-pub(crate) fn next_fork_branch(src_root: &Path) -> Result<String, String> {
+pub(crate) fn next_free_branch(src_root: &Path, prefix: &str) -> Result<String, String> {
     let main_root = main_worktree_root(src_root)?;
     let cfg = load_effective_config(&main_root)?;
     validate_dir_component(&cfg.worktree.dir_suffix, "worktree.dir_suffix", true)?;
@@ -248,7 +248,7 @@ pub(crate) fn next_fork_branch(src_root: &Path) -> Result<String, String> {
         &[
             "for-each-ref",
             "--format=%(refname:short)",
-            "refs/heads/fork/",
+            &format!("refs/heads/{prefix}/"),
         ],
     )
     .unwrap_or_default()
@@ -256,9 +256,9 @@ pub(crate) fn next_fork_branch(src_root: &Path) -> Result<String, String> {
     .map(str::to_string)
     .collect();
     (1..1000)
-        .map(|n| format!("fork/{source}-{n}"))
+        .map(|n| format!("{prefix}/{source}-{n}"))
         .find(|b| !existing.contains(b) && !wt_parent.join(slugify_branch(b)).exists())
-        .ok_or_else(|| format!("no free fork/{source}-N branch name"))
+        .ok_or_else(|| format!("no free {prefix}/{source}-N branch name"))
 }
 
 fn default_worktree_layout() -> LayoutSpec {

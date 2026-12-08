@@ -56,7 +56,7 @@ impl AgentCliKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::Fork => "Fork",
-            Self::ForkWorktree => "Fork into worktree",
+            Self::ForkWorktree => "New worktree",
             Self::Review => "Review",
             Self::Handoff => "Hand off",
             Self::FinishWorktree => "Merge worktree",
@@ -68,7 +68,8 @@ impl AgentCliKind {
         let p = format!("%{}", pane.0);
         let v: &[&str] = match self {
             Self::Fork => &["fork", &p],
-            Self::ForkWorktree => &["fork", &p, "--wt", "--ask"],
+            // A pane with no agent gets a fresh worktree and agent instead of a fork.
+            Self::ForkWorktree => &["fork", &p, "--wt", "--ask", "--or-new"],
             Self::Review => &["review", &p],
             Self::Handoff => &["handoff", &p, "--ask"],
             Self::FinishWorktree => &["wt", "finish", "--pane", &p],
@@ -189,7 +190,7 @@ mod tests {
     fn args_target_the_pane() {
         assert_eq!(
             AgentCliKind::ForkWorktree.args(PaneId(12)),
-            vec!["fork", "%12", "--wt", "--ask"]
+            vec!["fork", "%12", "--wt", "--ask", "--or-new"]
         );
         assert_eq!(
             AgentCliKind::Handoff.args(PaneId(3)),
@@ -211,7 +212,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args.last().unwrap(), "iskra fork %12 --wt --ask");
+        assert_eq!(args.last().unwrap(), "iskra fork %12 --wt --ask --or-new");
         assert!(args.contains(&"box".to_string()));
     }
 

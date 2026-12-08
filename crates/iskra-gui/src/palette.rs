@@ -1094,7 +1094,7 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Fork)),
     );
     push(
-        "Agent: Fork Session into Worktree…".to_string(),
+        "Agent: New Worktree (fork the agent if any)…".to_string(),
         l("W"),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
     );

@@ -313,22 +313,28 @@ pub fn resolve_source_pane(socket: &Path, target: Option<&str>) -> Result<Source
     })
 }
 
-/// Resolve `target` (or `$ISKRA_PANE`) to a pane with a reported agent session.
-pub fn resolve_source_agent(socket: &Path, target: Option<&str>) -> Result<SourceAgent, CliError> {
-    let src = resolve_source_pane(socket, target)?;
-    let session = src.session.ok_or_else(|| {
-        no_session(format!(
-            "pane %{} has no agent session; install the `iskra set-agent-session --from-claude-hook` \
-             SessionStart/SessionEnd hook (docs/workflows.md)",
-            src.pane.0
-        ))
-    })?;
-    Ok(SourceAgent {
-        pane: src.pane,
-        session_name: src.session_name,
-        pane_cwd: src.pane_cwd,
-        session,
-    })
+impl SourcePane {
+    /// No agent here at all: no session record and no OSC 7501 `app`.
+    fn has_no_agent(&self) -> bool {
+        self.session.is_none() && self.app.is_none()
+    }
+
+    /// This pane as a fork source; it must have a reported agent session.
+    fn into_agent(self) -> Result<SourceAgent, CliError> {
+        let Some(session) = self.session else {
+            return Err(no_session(format!(
+                "pane %{} has no agent session; install the `iskra set-agent-session \
+                 --from-claude-hook` SessionStart/SessionEnd hook (docs/workflows.md)",
+                self.pane.0
+            )));
+        };
+        Ok(SourceAgent {
+            pane: self.pane,
+            session_name: self.session_name,
+            pane_cwd: self.pane_cwd,
+            session,
+        })
+    }
 }
 
 pub(crate) fn load_config() -> Result<Config, String> {
@@ -450,7 +456,7 @@ pub(crate) fn opt_pane_json(p: Option<PaneId>) -> String {
 
 pub fn fork_usage() -> &'static str {
     "usage: iskra fork [<pane>] [--right|--down|--tab|--popup] [-p PROMPT] [-b] [--json]\n       \
-     iskra fork [<pane>] --wt [BRANCH | --ask] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b] [--json]"
+     iskra fork [<pane>] --wt [BRANCH | --ask] [--or-new] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b] [--json]"
 }
 
 pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
@@ -465,6 +471,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let mut session: Option<String> = None;
     let mut carry = true;
     let mut ask = false;
+    let mut or_new = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -487,6 +494,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
             "--session" | "-s" => session = Some(take_value(args, &mut i)?),
             "--no-carry" => carry = false,
             "--ask" => ask = true,
+            "--or-new" => or_new = true,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string());
             }
@@ -494,15 +502,53 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    if !wt_mode && (layout.is_some() || session.is_some() || !carry || ask) {
+    if !wt_mode && (layout.is_some() || session.is_some() || !carry || ask || or_new) {
         return Err(
-            "--layout, --session, --no-carry and --ask only apply with --wt"
+            "--layout, --session, --no-carry, --ask and --or-new only apply with --wt"
                 .to_string()
                 .into(),
         );
     }
 
-    let src = resolve_source_agent(socket, target.as_deref())?;
+    let src_pane = resolve_source_pane(socket, target.as_deref())?;
+    if or_new && src_pane.has_no_agent() {
+        let r = new_worktree_from_pane(
+            socket,
+            &src_pane,
+            &NewWtOpts {
+                branch: branch.as_deref(),
+                ask,
+                layout: layout.as_deref(),
+                session: session.as_deref(),
+                prompt: prompt.as_deref(),
+                focus: !background,
+                agent: None,
+            },
+        )?;
+        if as_json {
+            println!(
+                "{{\"source_pane\":{},\"forked\":false,\"handle\":{},\"branch\":{},\"path\":{},\"base\":{},\"tab\":{},\"pane\":{}}}",
+                src_pane.pane.0,
+                json::escape_str(&r.handle),
+                json::escape_str(&r.branch),
+                json::escape_str(&r.path.to_string_lossy()),
+                json::escape_str(&r.base),
+                r.tab,
+                r.pane,
+            );
+        } else {
+            println!(
+                "new worktree `{}` ({}) at {}  tab={} pane={}",
+                r.handle,
+                r.branch,
+                r.path.display(),
+                r.tab,
+                r.pane,
+            );
+        }
+        return Ok(());
+    }
+    let src = src_pane.into_agent()?;
     if wt_mode {
         let r = fork_into_worktree(
             socket,
@@ -519,7 +565,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         )?;
         if as_json {
             println!(
-                "{{\"source_pane\":{},\"handle\":{},\"branch\":{},\"path\":{},\"base\":{},\"tab\":{},\"pane\":{},\"carried\":{{\"tracked\":{},\"untracked\":{}}}}}",
+                "{{\"source_pane\":{},\"forked\":true,\"handle\":{},\"branch\":{},\"path\":{},\"base\":{},\"tab\":{},\"pane\":{},\"carried\":{{\"tracked\":{},\"untracked\":{}}}}}",
                 src.pane.0,
                 json::escape_str(&r.handle),
                 json::escape_str(&r.branch),
@@ -888,7 +934,7 @@ pub(crate) fn branch_worktree(
     let src_branch = git_str(&src_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let branch = match branch {
         Some(b) => b.to_string(),
-        None => wt::next_fork_branch(&src_root)?,
+        None => wt::next_free_branch(&src_root, "fork")?,
     };
     let carried = RefCell::new(Carried::default());
     let carry_hook = |dst: &Path| -> Result<(), String> {
@@ -958,7 +1004,7 @@ pub fn fork_into_worktree(
         Some(b) => Some(b),
         None if opts.ask => {
             let root = source_root(src.pane, src_cwd.as_deref())?;
-            let default = wt::next_fork_branch(&root)?;
+            let default = wt::next_free_branch(&root, "fork")?;
             asked = ask_text(
                 socket,
                 &src.session_name,
@@ -1012,6 +1058,87 @@ pub fn fork_into_worktree(
         tab: tab.0,
         pane: pane.0,
         carried,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// A fresh worktree from a pane with no agent (`fork --wt --or-new`)
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) struct NewWtOpts<'a> {
+    pub branch: Option<&'a str>,
+    /// Ask for the branch name in the GUI (prefilled with the default) when none was given.
+    pub ask: bool,
+    pub layout: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub focus: bool,
+    /// Agent command to start; `[worktree] default_agent` when `None`.
+    pub agent: Option<&'a str>,
+}
+
+pub(crate) struct NewWtResult {
+    pub handle: String,
+    pub branch: String,
+    pub path: PathBuf,
+    pub base: String,
+    pub tab: u64,
+    pub pane: u64,
+}
+
+/// A new worktree on a `wt/<source>-N` (or the given) branch at the pane's checkout `HEAD`, with
+/// nothing carried over, opened in a layout tab running a fresh agent. Like a fork, it records
+/// the source branch as `branch.<new>.iskra-base`, so `iskra wt merge` / `wt finish` merge it back.
+pub(crate) fn new_worktree_from_pane(
+    socket: &Path,
+    src: &SourcePane,
+    opts: &NewWtOpts,
+) -> Result<NewWtResult, CliError> {
+    let src_cwd = src.cwd();
+    let branch = match opts.branch {
+        Some(b) => b.to_string(),
+        None => {
+            let default = wt::next_free_branch(&source_root(src.pane, src_cwd)?, "wt")?;
+            if opts.ask {
+                let asked = ask_text(
+                    socket,
+                    &src.session_name,
+                    &format!("New worktree from %{}: branch", src.pane.0),
+                    Some("branch name"),
+                    &default,
+                )?;
+                match asked.trim() {
+                    "" => default,
+                    b => b.to_string(),
+                }
+            } else {
+                default
+            }
+        }
+    };
+    let b = branch_worktree(src.pane, src_cwd, Some(&branch), false)?;
+    let agent = opts
+        .agent
+        .map(str::to_string)
+        .unwrap_or_else(|| b.created.cfg.worktree.default_agent.clone());
+    let (tab, pane) = wt::open_worktree_tab(
+        socket,
+        &b.created,
+        opts.layout,
+        opts.session.or(Some(&src.session_name)),
+        &AgentLaunch::Fresh {
+            agent: &agent,
+            prompt: opts.prompt,
+        },
+        opts.focus,
+    )?;
+    Ok(NewWtResult {
+        handle: b.created.handle.clone(),
+        path: b.created.path.clone(),
+        branch: b.branch,
+        base: b.base,
+        tab: tab.0,
+        pane: pane.0,
     })
 }
 
@@ -1501,5 +1628,120 @@ review = ["sh", "{prompt}"]
         );
         assert!(p.contains("`evil{branch}`"), "unexpected expansion: {p}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A shell pane in `repo` (on `main`) of a new session `s` on a real server.
+    fn shell_pane_in_repo(server: &iskra_server::testing::TestServer) -> (PathBuf, PaneId) {
+        let repo = server.dir().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q -b main && git commit -q --allow-empty -m a",
+        );
+        let reply = rpc(
+            server.socket(),
+            ClientMsg::NewSession {
+                name: "s".into(),
+                cols: 80,
+                rows: 24,
+                cwd: Some(repo.to_string_lossy().into_owned()),
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            },
+        );
+        let Ok(ServerMsg::PaneCreated { pane, .. }) = reply else {
+            panic!("expected PaneCreated, got {reply:?}");
+        };
+        (repo, pane)
+    }
+
+    #[test]
+    fn or_new_on_a_pane_without_an_agent_opens_a_fresh_worktree() {
+        let server = iskra_server::testing::TestServer::start();
+        let (repo, pane) = shell_pane_in_repo(&server);
+        let src = resolve_source_pane(server.socket(), Some(&format!("%{}", pane.0)))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(src.has_no_agent());
+
+        let opts = NewWtOpts {
+            branch: None,
+            ask: false,
+            layout: None,
+            session: None,
+            prompt: None,
+            focus: true,
+            agent: Some("cat"),
+        };
+        let r = new_worktree_from_pane(server.socket(), &src, &opts)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        assert_eq!(r.branch, "wt/repo-1");
+        assert_eq!(r.base, git_str(&repo, &["rev-parse", "HEAD"]).unwrap());
+        assert_eq!(git_str(&r.path, &["rev-parse", "HEAD"]).unwrap(), r.base);
+        assert_eq!(
+            git_str(&r.path, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            "wt/repo-1"
+        );
+        // `wt merge` / `wt finish` merge it back into the branch it came from.
+        assert_eq!(
+            git_str(&repo, &["config", "branch.wt/repo-1.iskra-base"]).unwrap(),
+            "main"
+        );
+        // Nothing carried, so no carried-state ref for `wt merge` to compare against.
+        assert!(
+            git_str(
+                &repo,
+                &["rev-parse", "--verify", "-q", &carried_ref(&r.branch)]
+            )
+            .is_err()
+        );
+
+        // A tab named after the worktree, in the source pane's session, holding the agent pane.
+        let ov = get_overview(server.socket()).unwrap();
+        let s = ov.iter().find(|s| s.name == "s").expect("session s");
+        let tab = s
+            .tabs
+            .iter()
+            .find(|t| t.name == r.handle)
+            .unwrap_or_else(|| panic!("no tab `{}` in {:?}", r.handle, s.tabs));
+        assert!(tab.panes.iter().any(|p| p.id.0 == r.pane));
+
+        // The next default name doesn't collide.
+        let r2 = new_worktree_from_pane(server.socket(), &src, &opts)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(r2.branch, "wt/repo-2");
+    }
+
+    #[test]
+    fn or_new_still_refuses_an_agent_pane_with_no_session_record() {
+        let server = iskra_server::testing::TestServer::start();
+        let (repo, pane) = shell_pane_in_repo(&server);
+        let reply = rpc(
+            server.socket(),
+            ClientMsg::SetAgentStatus {
+                pane,
+                id: None,
+                state: Some(iskra_proto::WireAgentState::Working),
+                kind: None,
+                progress: None,
+                app: Some("claude-code".into()),
+                title: None,
+                message: String::new(),
+            },
+        );
+        assert!(matches!(reply, Ok(ServerMsg::Ok)), "{reply:?}");
+
+        // Forking would lose the conversation, and starting a fresh agent instead would hide that.
+        let args: Vec<String> = [&format!("%{}", pane.0), "--wt", "--or-new"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let Err(err) = run_fork(server.socket(), &args) else {
+            panic!("fork --or-new on an agent pane must be refused");
+        };
+        assert_eq!(err.code, EXIT_NO_SESSION, "{}", err.message);
+        assert!(err.message.contains("no agent session"), "{}", err.message);
+        assert!(!repo.with_file_name("repo__worktrees").exists());
     }
 }
