@@ -33,6 +33,8 @@ pub struct PtyExitStatus {
 pub struct Pty {
     master: Rc<OwnedFd>,
     child_pid: libc::pid_t,
+    /// File name of the program the child was started as.
+    program_name: String,
     pending_write: Vec<u8>,
     pending_write_offset: usize,
     exit_status: Option<PtyExitStatus>,
@@ -81,6 +83,7 @@ impl Pty {
 
         let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let program = cfg.program.unwrap_or(&default_shell);
+        let program_name = program.rsplit('/').next().unwrap_or(program).to_string();
         let prog_c = CString::new(program).unwrap_or_else(|_| c"/bin/sh".to_owned());
         let mut argv_c: Vec<CString> = Vec::with_capacity(1 + cfg.args.len());
         argv_c.push(prog_c.clone());
@@ -189,6 +192,7 @@ impl Pty {
         Ok(Self {
             master,
             child_pid: pid,
+            program_name,
             pending_write: Vec::new(),
             pending_write_offset: 0,
             exit_status: None,
@@ -425,6 +429,11 @@ impl Pty {
     pub fn foreground_pgid(&self) -> Option<i32> {
         let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         (pgid > 0).then_some(pgid)
+    }
+
+    /// File name of the program the initial child was started as (`zsh` for `/usr/bin/zsh`).
+    pub fn program_name(&self) -> &str {
+        &self.program_name
     }
 
     /// PID of the initial child process spawned inside this PTY.

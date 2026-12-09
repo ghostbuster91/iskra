@@ -165,6 +165,9 @@ struct Pane {
     session_id: SessionId,
     tab_id: Option<TabId>,
     pty: Pty,
+    /// Started as the user's shell, not with a command of its own (a named command, a layout
+    /// pane, a forked agent).
+    started_as_shell: bool,
     terminal: Terminal,
     cols: u16,
     rows: u16,
@@ -198,6 +201,38 @@ struct Pane {
     /// wall-clock step neither delays nor hastens a stall.
     last_status_report: Option<Instant>,
     perf: PanePerf,
+}
+
+impl Pane {
+    /// Whether a line typed into the pane lands on an interactive shell's prompt: the pane was
+    /// started as a shell, nothing that shell ran has the terminal, and it has not `exec`ed
+    /// into some other kind of program. A pane started with a command fails the first test
+    /// whatever it runs: its first process is that program, or a script's shell whose children
+    /// share its process group.
+    fn shell_reads_keys(&self) -> bool {
+        self.started_as_shell
+            && self.pty.foreground_pgid() == Some(self.pty.child_pid())
+            && self
+                .pty
+                .foreground_process()
+                .is_some_and(|comm| is_shell_name(&comm, self.pty.program_name()))
+    }
+}
+
+/// What a pane's first process may be called after an `exec` (say `exec fish` in `.bashrc`)
+/// and still be a shell.
+const SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "yash", "tcsh", "csh", "nu", "elvish",
+    "xonsh", "pwsh", "ion", "osh", "ysh",
+];
+
+/// Whether the process named `comm` is a shell: the one the pane was started as, or a known one.
+/// The kernel keeps 15 bytes of a name, and a Nix `wrapProgram` binary shows up as
+/// `.zsh-wrapped`.
+fn is_shell_name(comm: &str, started_as: &str) -> bool {
+    let name = comm.strip_prefix('.').unwrap_or(comm);
+    let name = name.strip_suffix("-wrapped").unwrap_or(name);
+    comm == started_as.get(..15).unwrap_or(started_as) || SHELL_NAMES.contains(&name)
 }
 
 struct Tab {
@@ -3201,6 +3236,7 @@ impl ServerState {
                 session_id,
                 tab_id,
                 pty,
+                started_as_shell: command.is_none_or(<[String]>::is_empty),
                 terminal,
                 cols,
                 rows,
@@ -4541,8 +4577,8 @@ impl ServerState {
         );
     }
 
-    /// Type `cd <dir>` and Enter into `pane`, if its shell is the one reading the keys: with a
-    /// program in the foreground the line would be that program's input.
+    /// Type `cd <dir>` and Enter into `pane`, if a shell prompt is what reads its keys: anywhere
+    /// else the line would be some program's input.
     fn cd_pane(&mut self, pane: PaneId, dir: &Path) -> WireOpenOutcome {
         let Some(p) = self.panes.get_mut(&pane) else {
             return WireOpenOutcome::NotOpened;
@@ -4550,7 +4586,7 @@ impl ServerState {
         let Some(command) = crate::nvim::cd_command(dir) else {
             return WireOpenOutcome::NotOpened;
         };
-        if p.pty.foreground_pgid() != Some(p.pty.child_pid()) {
+        if !p.shell_reads_keys() {
             return WireOpenOutcome::ShellBusy;
         }
         if !p.pty.queue_write(command.as_bytes()) {
@@ -6471,6 +6507,103 @@ mod tests {
             })
         );
         srv.wait_capture_contains(pane1, "^[[I");
+    }
+
+    #[test]
+    fn a_hinted_directory_is_only_entered_at_a_shell_prompt() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let shell = match rpc(ClientMsg::NewSession {
+            name: "cd".into(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            command: Vec::new(),
+            pinned: false,
+            hidden: true,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // A pane started with a command: `cat` is its first process, as a shell would be.
+        let program = match rpc(ClientMsg::SplitPane {
+            session: Some("cd".into()),
+            pane: Some(shell),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: None,
+            command: Some(vec!["cat".into()]),
+            focus: false,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let dir = srv.dir().to_string_lossy().into_owned();
+        let open_dir_in = |rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>, cd_pane| match rpc(
+            ClientMsg::OpenInEditor {
+                pane: shell,
+                location: dir.clone(),
+                cd_pane,
+            },
+        ) {
+            Some(ServerMsg::EditorOpenResult { outcome, .. }) => outcome,
+            other => panic!("expected EditorOpenResult, got {other:?}"),
+        };
+
+        assert_eq!(
+            open_dir_in(&mut rpc, program),
+            WireOpenOutcome::ShellBusy,
+            "a program a pane was started with is not a shell prompt"
+        );
+        assert_eq!(
+            open_dir_in(&mut rpc, shell),
+            WireOpenOutcome::ChangedDir(shell)
+        );
+        srv.wait_capture_contains(shell, &format!("cd {dir}"));
+
+        // The shell replaces itself with `cat`: same process, no longer a shell.
+        let mut typist = srv.connect();
+        write_frame_blocking(
+            &mut typist,
+            &ClientMsg::Paste {
+                pane: shell,
+                text: "exec cat".into(),
+            },
+        )
+        .unwrap();
+        write_frame_blocking(
+            &mut typist,
+            &ClientMsg::KeyInput {
+                pane: shell,
+                event: WireKeyEvent {
+                    action: WireKeyAction::Press,
+                    key: Key::Enter as i32,
+                    mods: 0,
+                    consumed_mods: 0,
+                    composing: false,
+                    utf8: None,
+                    unshifted_codepoint: 0,
+                },
+            },
+        )
+        .unwrap();
+        crate::testing::wait_until("the shell to become cat", || {
+            match rpc(ClientMsg::GetLayout {
+                session: Some("cd".into()),
+            }) {
+                Some(ServerMsg::LayoutUpdate(l)) => l
+                    .panes
+                    .iter()
+                    .any(|p| p.pane == shell && p.process.as_deref() == Some("cat"))
+                    .then_some(()),
+                other => panic!("expected LayoutUpdate, got {other:?}"),
+            }
+        });
+        assert_eq!(open_dir_in(&mut rpc, shell), WireOpenOutcome::ShellBusy);
     }
 
     #[test]

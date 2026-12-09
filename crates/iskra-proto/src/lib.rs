@@ -488,7 +488,8 @@ pub enum WireOpenOutcome {
     Editor(PaneId),
     /// A directory: `cd` to it was typed at this pane's shell prompt.
     ChangedDir(PaneId),
-    /// A directory, but the pane to `cd` has a program in the foreground, so nothing was typed.
+    /// A directory, but the pane to `cd` is not at a shell prompt (a program has the terminal,
+    /// or the pane was started with a command), so nothing was typed.
     ShellBusy,
     /// Nothing took it: no Neovim in the tab, or the path could not be resolved.
     NotOpened,
