@@ -721,6 +721,54 @@ fn the_wheel_scrolls_back_and_forward() {
     h.wait_line("300");
 }
 
+#[test]
+fn keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amount() {
+    let mut h = Harness::start(
+        "keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amount",
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    // What the status bar says about the pane while it is scrolled back.
+    let position = |core: &super::AppCore| {
+        crate::renderer::scroll_position_label(*core.pane_scrollbars.get(&pane)?)
+    };
+    let history = {
+        let sb = h.core().pane_scrollbars[&pane];
+        sb.total - sb.len
+    };
+    assert_eq!(position(h.core()), None, "nothing to show at the bottom");
+
+    run_from_palette(&mut h, "scroll top", "Scroll: Jump to Top");
+    h.wait_until("the top of scrollback", |core, _| {
+        (core.pane_scrollbars.get(&pane)?.offset == 0).then_some(())
+    });
+    assert_eq!(
+        position(h.core()),
+        Some(format!("-{history} / {history} L · 100%"))
+    );
+
+    h.key("shift+end");
+    h.wait_until("the bottom again", |core, _| {
+        position(core).is_none().then_some(())
+    });
+    h.key("shift+home");
+    h.wait_until("the top of scrollback, by key", |core, _| {
+        (core.pane_scrollbars.get(&pane)?.offset == 0).then_some(())
+    });
+    h.key("shift+end");
+    h.wait_until("the bottom, by key", |core, _| {
+        position(core).is_none().then_some(())
+    });
+
+    // A binding can say how many lines it scrolls.
+    h.edit_config("[keys.direct]\n\"shift+page_up\" = \"scroll_up:3\"\n");
+    h.key("shift+page_up");
+    h.wait_until("three lines back", |core, _| {
+        (position(core)? == format!("-3 / {history} L · 1%")).then_some(())
+    });
+}
+
 /// Make the focused pane a stand-in agent: it reports `state` over OSC 7501 as Claude Code
 /// would, turns on bracketed paste, and echoes what it is sent. Returns once the server has
 /// the status, with the agent's tab.

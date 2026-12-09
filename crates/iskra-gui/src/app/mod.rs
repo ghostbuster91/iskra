@@ -4588,6 +4588,16 @@ impl AppCore {
                     let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
                 }
             }
+            LocalAction::ScrollTop if action == WireKeyAction::Press => {
+                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                    let _ = self.client.send(&ClientMsg::ScrollTop { pane });
+                }
+            }
+            LocalAction::ScrollBottom if action == WireKeyAction::Press => {
+                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                    let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+                }
+            }
             LocalAction::JumpPrompt(delta) => {
                 if !sidebar_focused && let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });

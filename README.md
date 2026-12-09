@@ -236,6 +236,8 @@ Defaults follow `tmux`: a `Ctrl+b` leader for multiplexing, plus `Ctrl+Shift` ch
 
 Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"`), and rebind or unbind anything under `[keys.direct]` and `[keys.leader_bindings]` in your config.
 
+While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is.
+
 ### Direct
 
 | Shortcut | Action |
@@ -253,7 +255,8 @@ Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"
 | `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
 | `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) |
-| `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down |
+| `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down 10 lines (`"scroll_up:<lines>"` / `"scroll_down:<lines>"` for another amount) |
+| `Shift+Home` / `Shift+End` | Jump to the Top / Bottom of Scrollback |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
 | `Ctrl+Shift+R` | Reload Config |
 | `Ctrl+Shift+O` | Toggle Diagnostic Overlay |

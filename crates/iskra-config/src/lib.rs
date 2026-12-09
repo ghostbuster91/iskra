@@ -497,8 +497,11 @@ pub enum ConfigAction {
     CopySelection,
     PasteClipboard,
     Detach,
+    /// Scroll by this many lines; negative is up (`scroll_up`, `scroll_up:<lines>`).
     ScrollUp(isize),
     ScrollDown(isize),
+    ScrollTop,
+    ScrollBottom,
     JumpPrompt(isize),
     YankLastOutput,
     SelectLastOutput,
@@ -940,6 +943,22 @@ pub fn normalize_key_token(tok: &str) -> String {
     }
 }
 
+/// Lines a bare `scroll_up` / `scroll_down` moves.
+pub const DEFAULT_SCROLL_LINES: isize = 10;
+
+/// The `<lines>` of `scroll_up:<lines>` / `scroll_down:<lines>`.
+fn parse_scroll_lines(lines: &str, spec: &str) -> Result<isize, String> {
+    match lines.trim().parse::<isize>() {
+        Ok(n) if (1..=MAX_SCROLL_LINES).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "scroll amount in `{spec}` must be a number of lines from 1 to {MAX_SCROLL_LINES}"
+        )),
+    }
+}
+
+/// The most lines one `scroll_up:<lines>` / `scroll_down:<lines>` may move.
+const MAX_SCROLL_LINES: isize = 100_000;
+
 pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
     let norm = spec.trim().to_ascii_lowercase().replace('-', "_");
     if let Some(rest) = norm.strip_prefix("select_tab_or_create_") {
@@ -966,14 +985,22 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         }
         return Err(format!("tab index out of range 1..=10 in `{spec}`"));
     }
+    if let Some(lines) = norm.strip_prefix("scroll_up:") {
+        return Ok(ConfigAction::ScrollUp(-parse_scroll_lines(lines, spec)?));
+    }
+    if let Some(lines) = norm.strip_prefix("scroll_down:") {
+        return Ok(ConfigAction::ScrollDown(parse_scroll_lines(lines, spec)?));
+    }
     match norm.as_str() {
         "none" | "unbind" | "disabled" => Ok(ConfigAction::None),
         "toggle_overlay" | "overlay" => Ok(ConfigAction::ToggleOverlay),
         "copy_selection" | "copy" => Ok(ConfigAction::CopySelection),
         "paste_clipboard" | "paste" => Ok(ConfigAction::PasteClipboard),
         "detach" => Ok(ConfigAction::Detach),
-        "scroll_up" => Ok(ConfigAction::ScrollUp(-10)),
-        "scroll_down" => Ok(ConfigAction::ScrollDown(10)),
+        "scroll_up" => Ok(ConfigAction::ScrollUp(-DEFAULT_SCROLL_LINES)),
+        "scroll_down" => Ok(ConfigAction::ScrollDown(DEFAULT_SCROLL_LINES)),
+        "scroll_top" | "scroll_to_top" => Ok(ConfigAction::ScrollTop),
+        "scroll_bottom" | "scroll_to_bottom" => Ok(ConfigAction::ScrollBottom),
         "prompt_prev" | "jump_prompt_prev" => Ok(ConfigAction::JumpPrompt(-1)),
         "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpPrompt(1)),
         "yank_last_output" | "copy_last_output" => Ok(ConfigAction::YankLastOutput),
@@ -2068,6 +2095,30 @@ leader = "ctrl+a"
         let (cfg, warnings) = Config::parse_toml("[keys]\npassthrough = \"nvim\"\n").unwrap();
         assert!(cfg.keys.passthrough.is_empty());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn scroll_actions_take_a_number_of_lines() {
+        assert_eq!(parse_action("scroll_up"), Ok(ConfigAction::ScrollUp(-10)));
+        assert_eq!(parse_action("scroll_up:3"), Ok(ConfigAction::ScrollUp(-3)));
+        assert_eq!(
+            parse_action("scroll-down: +25"),
+            Ok(ConfigAction::ScrollDown(25))
+        );
+        assert_eq!(parse_action("scroll_top"), Ok(ConfigAction::ScrollTop));
+        assert_eq!(
+            parse_action("scroll_bottom"),
+            Ok(ConfigAction::ScrollBottom)
+        );
+        for bad in [
+            "scroll_up:0",
+            "scroll_up:-4",
+            "scroll_down:page",
+            "scroll_down:",
+        ] {
+            let err = parse_action(bad).unwrap_err();
+            assert!(err.contains("1 to 100000"), "{bad}: {err}");
+        }
     }
 
     #[test]
