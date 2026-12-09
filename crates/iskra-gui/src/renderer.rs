@@ -1722,9 +1722,10 @@ impl GpuRenderer {
             }
         }
 
-        // Flash / GPU Regex Hints overlay (strictly scoped and clipped to this pane's rect).
-        if let Some(cm) = pane_cm
-            && let Some(ref flash) = cm.flash
+        // Flash / GPU Regex Hints overlay, on every pane the session labels (strictly scoped and
+        // clipped to this pane's rect).
+        if let Some(flash) = copy_mode.and_then(|cm| cm.flash.as_ref())
+            && flash.panes.contains(&pane_id)
             && vis_cols > 0
             && vis_rows > 0
         {
@@ -1738,7 +1739,7 @@ impl GpuRenderer {
 
             let max_c = (vis_cols - 1) as u16;
             let crisp_fg = pack_rgba(colors.tab_active_fg);
-            for target in &flash.targets {
+            for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
                 if (target.row as usize) >= vis_rows || target.start_col > max_c {
                     continue;
                 }
@@ -1783,7 +1784,7 @@ impl GpuRenderer {
 
             // Draw jump label badges on top of everything, clamped strictly within this pane.
             let mut badge_glyphs = Vec::new();
-            for target in &flash.targets {
+            for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
                 if target.label.is_empty() || (target.row as usize) >= vis_rows {
                     continue;
                 }
@@ -2854,7 +2855,7 @@ impl GpuRenderer {
                             colors.copy_cursor_bg,
                             colors.copy_cursor_fg,
                             format!(
-                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · c:note · q:exit]",
+                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · p:paste · Y/O:out · a:send · c:note · q:exit]",
                                 cm.cursor.0 + 1,
                                 total,
                                 cm.cursor.1 + 1

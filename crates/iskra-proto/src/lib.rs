@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -479,6 +479,19 @@ pub struct PaneOverview {
     pub statuses: Vec<WireAgentStatus>,
     /// The agent conversation running in this pane, if its hooks reported one.
     pub agent_session: Option<WireAgentSession>,
+}
+
+/// What `ClientMsg::OpenInEditor` did with its location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireOpenOutcome {
+    /// The Neovim in this pane opened the file.
+    Editor(PaneId),
+    /// A directory: `cd` to it was typed at this pane's shell prompt.
+    ChangedDir(PaneId),
+    /// A directory, but the pane to `cd` has a program in the foreground, so nothing was typed.
+    ShellBusy,
+    /// Nothing took it: no Neovim in the tab, or the path could not be resolved.
+    NotOpened,
 }
 
 /// One pane in the same tab that may be running an editor (returned by `ClientMsg::FindEditor`).
@@ -1520,11 +1533,13 @@ pub enum ClientMsg {
     /// (`waiting`, then `error`, then stalled `working`, then `done`; oldest `state_since_ms` first
     /// within each).
     QueryAttention,
-    /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd) in a Neovim already
-    /// running in `pane`'s tab (only that tab). Replies `EditorOpenResult`.
+    /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd). A file goes to a Neovim
+    /// already running in `pane`'s tab (only that tab). A directory is entered by typing `cd` at
+    /// `cd_pane`'s shell prompt. Replies `EditorOpenResult`.
     OpenInEditor {
         pane: PaneId,
         location: String,
+        cd_pane: PaneId,
     },
     /// Query same-tab candidate panes and source-pane cwd metadata so the CLI can discover and
     /// talk to a running Neovim directly without touching the server's event loop with `/proc`
@@ -1723,9 +1738,9 @@ pub enum ServerMsg {
         pane: PaneId,
         reason: String,
     },
-    /// Response to `ClientMsg::OpenInEditor`: the Neovim pane that got the file, if any.
+    /// Response to `ClientMsg::OpenInEditor`: what became of `location`.
     EditorOpenResult {
-        editor_pane: Option<PaneId>,
+        outcome: WireOpenOutcome,
         location: String,
     },
     /// Response to `ClientMsg::FindEditor`: source pane cwd metadata and same-tab pane candidates.

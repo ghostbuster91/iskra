@@ -20,8 +20,8 @@ use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
     WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar,
-    WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
+    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -33,9 +33,9 @@ mod scenarios;
 use crate::agent_cli::{AgentCliDone, AgentCliOutcome};
 use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
-use crate::copymode::{CopyCommand, CopyMode};
+use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
 use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
-use crate::flash::{self, HintAction};
+use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
 use crate::images::ImageAssembler;
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::keys::{
@@ -91,6 +91,8 @@ pub enum ExtractFor {
     Yank(bool),
     /// The quote of a note.
     Note,
+    /// Text to paste into this pane, which then gets focus (copy mode `p`).
+    PasteBack(PaneId),
 }
 
 /// What a `ClientMsg::Request` in flight is for; its `ServerMsg::Reply` finishes it (ADR-0018).
@@ -189,11 +191,35 @@ pub struct ThemePreview {
 
 /// An OSC 8 hyperlink picked in Hints mode, waiting for `ServerMsg::HyperlinkUri` before applying `action`.
 pub struct PendingHyperlinkHint {
+    /// The pane showing the link.
     pub pane: PaneId,
     pub row: u16,
     pub col: u16,
     pub action: HintAction,
     pub fallback: String,
+    /// The pane the hints were started from (see [`AppCore::apply_hint_text`]).
+    pub origin: PaneId,
+}
+
+/// The other visible panes a window-wide flash or hint session labels besides `host`, in layout
+/// order. None while a popup floats: it covers them and keeps the focus.
+fn flash_peers<'a>(
+    layout: Option<&LayoutSnapshot>,
+    frames: &'a HashMap<PaneId, Frame>,
+    host: PaneId,
+) -> Vec<FlashView<'a>> {
+    let Some(layout) = layout else {
+        return Vec::new();
+    };
+    if layout.panes.iter().any(|p| p.floating) {
+        return Vec::new();
+    }
+    layout
+        .panes
+        .iter()
+        .filter(|p| p.pane != host)
+        .filter_map(|p| Some(FlashView::at_cursor(p.pane, frames.get(&p.pane)?)))
+        .collect()
 }
 
 pub enum ThemeWorkerEvent {
@@ -301,6 +327,9 @@ pub struct AppCore {
     pub last_title: String,
     pub mouse_drag: Option<MouseDrag>,
     pub copy_mode: Option<CopyMode>,
+    /// The pane a flash or hint pick moved Copy Mode to while asking the server to focus it.
+    /// Copy Mode on it survives layouts that still name the old focus.
+    pub copy_mode_focus_pending: Option<PaneId>,
     /// Requests sent as `ClientMsg::Request`, by id, until their `ServerMsg::Reply` arrives.
     pub pending_requests: HashMap<RequestId, PendingRequest>,
     pub next_request_id: u64,
@@ -569,6 +598,7 @@ impl AppCore {
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
+            copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
             reply_notes: HashMap::new(),
@@ -2424,24 +2454,30 @@ impl AppCore {
                 self.request_redraw();
             }
             ServerMsg::Event(ev) => self.handle_server_event(*ev),
-            ServerMsg::EditorOpenResult {
-                editor_pane,
-                location,
-            } => {
+            ServerMsg::EditorOpenResult { outcome, location } => {
                 let preview: String = location.chars().take(48).collect();
-                match editor_pane {
-                    Some(editor) => {
+                // What nothing took is copied instead, under a title saying why.
+                let unopened = match outcome {
+                    WireOpenOutcome::Editor(editor) => {
                         self.send_focus_pane(editor);
-                        self.show_toast("Opened in Neovim", preview, Duration::from_millis(1400));
+                        self.show_toast("Opened in Neovim", &preview, Duration::from_millis(1400));
+                        None
                     }
-                    None => {
-                        self.finish_yank(location, true);
-                        self.show_toast(
-                            "No Neovim in this tab",
-                            format!("copied {preview}"),
-                            Duration::from_millis(1800),
-                        );
+                    WireOpenOutcome::ChangedDir(_) => {
+                        let dur = Duration::from_millis(1400);
+                        self.show_toast("Changed directory", &preview, dur);
+                        None
                     }
+                    WireOpenOutcome::ShellBusy => Some("Pane is busy, no cd"),
+                    WireOpenOutcome::NotOpened => Some("No Neovim in this tab"),
+                };
+                if let Some(title) = unopened {
+                    self.finish_yank(location, true);
+                    self.show_toast(
+                        title,
+                        format!("copied {preview}"),
+                        Duration::from_millis(1800),
+                    );
                 }
             }
             ServerMsg::AttentionQueue(items) => {
@@ -2537,10 +2573,17 @@ impl AppCore {
                 {
                     self.yank_highlight = None;
                 }
+                if self
+                    .copy_mode_focus_pending
+                    .is_some_and(|p| p == layout.focused_pane || !visible_ids.contains(&p.0))
+                {
+                    self.copy_mode_focus_pending = None;
+                }
                 if let Some(ref cm) = self.copy_mode
                     && (!visible_ids.contains(&cm.pane.0)
                         || (cm.pane != layout.focused_pane
-                            && self.mouse_drag.is_none_or(|d| d.pane != cm.pane)))
+                            && self.mouse_drag.is_none_or(|d| d.pane != cm.pane)
+                            && self.copy_mode_focus_pending != Some(cm.pane)))
                 {
                     self.copy_mode = None;
                 }
@@ -2552,6 +2595,15 @@ impl AppCore {
                     .and_then(|pick| pick.refreshed(&layout));
                 self.text.prune_panes(&visible_ids);
                 self.layout = Some(layout);
+                // Panes came or went: a window-wide flash session labels the ones shown now.
+                if let Some(host) = self
+                    .copy_mode
+                    .as_ref()
+                    .filter(|cm| cm.flash_spans_window())
+                    .map(|cm| cm.pane)
+                {
+                    self.refresh_copy_mode(host);
+                }
                 self.update_pointer_cursor();
                 self.request_redraw();
             }
@@ -2607,7 +2659,7 @@ impl AppCore {
                     {
                         if let Some(pending) = self.pending_hyperlink_hint.take() {
                             let text = uri.unwrap_or(pending.fallback);
-                            self.apply_hint_text(pane, pending.action, text);
+                            self.apply_hint_text(pane, pending.origin, pending.action, text);
                         }
                     } else if let Some(url) = uri
                         && flash::is_openable_url(&url)
@@ -2786,11 +2838,7 @@ impl AppCore {
                     )
                 });
                 apply_wire_update(frame, upd);
-                if let Some(ref mut cm) = self.copy_mode
-                    && cm.pane == pane_id
-                {
-                    cm.on_frame_updated(frame, sb);
-                }
+                self.refresh_copy_mode(pane_id);
                 if self.modifiers.ctrl
                     && self
                         .hovered_link
@@ -2883,6 +2931,36 @@ impl AppCore {
                 }
             }
         }
+    }
+
+    /// Re-clamp Copy Mode and relabel its flash session after `changed` got a new frame. A
+    /// window-wide session relabels for any pane's frame.
+    fn refresh_copy_mode(&mut self, changed: PaneId) {
+        let Some(cm) = self.copy_mode.as_mut() else {
+            return;
+        };
+        let spans_window = cm.flash_spans_window();
+        if cm.pane != changed && !spans_window {
+            return;
+        }
+        let Some(frame) = self.frames.get(&cm.pane) else {
+            return;
+        };
+        let sb = self
+            .pane_scrollbars
+            .get(&cm.pane)
+            .copied()
+            .unwrap_or(WireScrollbar {
+                total: u64::from(frame.rows),
+                offset: 0,
+                len: u64::from(frame.rows),
+            });
+        let peers = if spans_window {
+            flash_peers(self.layout.as_ref(), &self.frames, cm.pane)
+        } else {
+            Vec::new()
+        };
+        cm.on_frame_updated(frame, sb, &peers);
     }
 
     pub fn pane_scrollbar(&self, pane: PaneId, frame: &Frame) -> WireScrollbar {
@@ -3142,6 +3220,7 @@ impl AppCore {
                     match purpose {
                         ExtractFor::Yank(exit_cm) => self.finish_yank(text, exit_cm),
                         ExtractFor::Note => self.begin_note(pane, &text),
+                        ExtractFor::PasteBack(dest) => self.paste_back(dest, &text),
                     }
                 }
             }
@@ -3502,13 +3581,13 @@ impl AppCore {
                 );
             }
             CopyCommand::HintYank(text) => {
-                self.apply_hint_text(pane, HintAction::Yank, text);
+                self.apply_hint_text(pane, pane, HintAction::Yank, text);
             }
             CopyCommand::SendCommandOutput { at_row } => {
                 self.start_agent_send(pane, None, at_row);
             }
             CopyCommand::HintSend(text) => {
-                self.apply_hint_text(pane, HintAction::Send, text);
+                self.apply_hint_text(pane, pane, HintAction::Send, text);
             }
             CopyCommand::NoteLocal(text) => {
                 self.begin_note(pane, &text);
@@ -3539,11 +3618,39 @@ impl AppCore {
             CopyCommand::SendNotes => {
                 self.send_reply_notes(Some(pane));
             }
+            CopyCommand::PasteBackLocal(text) => {
+                let dest = self.paste_back_pane(pane);
+                self.paste_back(dest, &text);
+            }
+            CopyCommand::PasteBackRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => {
+                let dest = self.paste_back_pane(pane);
+                self.request(
+                    WireRequest::ExtractRange {
+                        pane,
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        mode,
+                    },
+                    PendingRequest::Extract {
+                        pane,
+                        purpose: ExtractFor::PasteBack(dest),
+                    },
+                );
+                self.request_redraw();
+            }
             CopyCommand::HintPaste(text) => {
-                self.apply_hint_text(pane, HintAction::Paste, text);
+                self.apply_hint_text(pane, pane, HintAction::Paste, text);
             }
             CopyCommand::HintOpen(text) => {
-                self.apply_hint_text(pane, HintAction::Open, text);
+                self.apply_hint_text(pane, pane, HintAction::Open, text);
             }
             CopyCommand::HintHyperlink {
                 row,
@@ -3551,26 +3658,125 @@ impl AppCore {
                 action,
                 fallback,
             } => {
-                self.copy_mode = None;
-                self.pending_hyperlink_hint = Some(PendingHyperlinkHint {
+                self.resolve_hyperlink_hint(PendingHyperlinkHint {
                     pane,
                     row,
                     col,
                     action,
                     fallback,
+                    origin: pane,
                 });
-                let _ = self.client.send(&ClientMsg::QueryHyperlink {
-                    pane,
-                    row,
-                    col,
-                    open: true,
-                });
-                self.request_redraw();
+            }
+            CopyCommand::PickInPane { target, mode } => {
+                self.pick_in_other_pane(pane, target, mode);
             }
         }
     }
 
-    pub fn apply_hint_text(&mut self, pane: PaneId, action: HintAction, text: String) {
+    /// Where copy mode `p` on `pane` pastes: the pane a flash jump or hint `SELECT` came from
+    /// while it is still shown, else `pane` itself.
+    fn paste_back_pane(&self, pane: PaneId) -> PaneId {
+        self.copy_mode
+            .as_ref()
+            .filter(|cm| cm.pane == pane)
+            .and_then(|cm| cm.came_from)
+            .filter(|from| {
+                self.layout
+                    .as_ref()
+                    .is_some_and(|l| l.panes.iter().any(|p| p.pane == *from))
+            })
+            .unwrap_or(pane)
+    }
+
+    /// Leave copy mode, paste `text` into `dest` and give it the focus. The line break ending a
+    /// line-wise selection is left out, so a shell prompt gets the text and no empty line.
+    fn paste_back(&mut self, dest: PaneId, text: &str) {
+        self.copy_mode = None;
+        self.mouse_drag = None;
+        let text = text.trim_end_matches(['\r', '\n']);
+        if !text.is_empty() {
+            let _ = self.client.send(&ClientMsg::Paste {
+                pane: dest,
+                text: text.to_string(),
+            });
+            let preview: String = text.chars().take(42).collect();
+            self.show_toast("Pasted", preview, Duration::from_millis(1400));
+        }
+        if self.focused_pane != Some(dest) {
+            self.send_focus_pane(dest);
+        }
+        self.request_redraw();
+    }
+
+    /// Leave hints and ask the server for the target of the OSC 8 link `pending` points at; its
+    /// action runs on the `HyperlinkUri` reply.
+    fn resolve_hyperlink_hint(&mut self, pending: PendingHyperlinkHint) {
+        self.copy_mode = None;
+        let _ = self.client.send(&ClientMsg::QueryHyperlink {
+            pane: pending.pane,
+            row: pending.row,
+            col: pending.col,
+            open: true,
+        });
+        self.pending_hyperlink_hint = Some(pending);
+        self.request_redraw();
+    }
+
+    /// Carry out a flash or hint pick in `target.pane`, made from a session started in `origin`.
+    /// A flash jump and hint `SELECT` move focus and Copy Mode to that pane; the other hint
+    /// actions leave focus where it is.
+    fn pick_in_other_pane(&mut self, origin: PaneId, target: FlashTarget, mode: FlashMode) {
+        let pane = target.pane;
+        let action = match mode {
+            FlashMode::Hints { action } if action != HintAction::Select => action,
+            FlashMode::Search | FlashMode::Hints { .. } => {
+                self.mouse_drag = None;
+                self.copy_mode = self.frames.get(&pane).map(|frame| {
+                    let row = self.pane_scrollbar(pane, frame).offset + u64::from(target.row);
+                    let mut cm = CopyMode::enter_at(pane, (row, target.start_col));
+                    cm.came_from = Some(origin);
+                    if mode != FlashMode::Search {
+                        cm.visual = Some(VisualSelection::new(
+                            (row, target.start_col),
+                            SelectionMode::Char,
+                        ));
+                        cm.cursor = (row, target.end_col);
+                    }
+                    cm
+                });
+                if self.copy_mode.is_some() {
+                    self.copy_mode_focus_pending = Some(pane);
+                    self.send_focus_pane(pane);
+                }
+                self.request_redraw();
+                return;
+            }
+        };
+        if target.hint_kind == Some(HintKind::Hyperlink) {
+            self.resolve_hyperlink_hint(PendingHyperlinkHint {
+                pane,
+                row: target.row,
+                col: target.start_col,
+                action,
+                fallback: target.text,
+                origin,
+            });
+        } else {
+            self.apply_hint_text(pane, origin, action, target.text);
+        }
+    }
+
+    /// Carry out a hint `action` on `text`, shown in pane `shown_in` and picked from a session
+    /// started in pane `origin` (the same pane unless the hints cover the window). `PASTE` types
+    /// into `origin`. `OPEN` resolves a relative path against `shown_in`'s directory and enters
+    /// a directory in `origin`. `SEND` names `shown_in` as the source.
+    pub fn apply_hint_text(
+        &mut self,
+        shown_in: PaneId,
+        origin: PaneId,
+        action: HintAction,
+        text: String,
+    ) {
         match action {
             HintAction::Yank => {
                 self.finish_yank(text, true);
@@ -3578,7 +3784,7 @@ impl AppCore {
             HintAction::Send => {
                 self.copy_mode = None;
                 if !text.is_empty() {
-                    self.start_agent_send(pane, Some(text), None);
+                    self.start_agent_send(shown_in, Some(text), None);
                 }
                 self.request_redraw();
             }
@@ -3586,7 +3792,7 @@ impl AppCore {
                 self.copy_mode = None;
                 if !text.is_empty() {
                     let _ = self.client.send(&ClientMsg::Paste {
-                        pane,
+                        pane: origin,
                         text: text.clone(),
                     });
                     let preview: String = text.chars().take(42).collect();
@@ -3601,11 +3807,13 @@ impl AppCore {
                     let preview: String = text.chars().take(48).collect();
                     self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                 } else if text.contains('/') {
-                    // File and Nix store paths: hand to this tab's Neovim; the reply either
-                    // focuses it or falls back to yanking (`EditorOpenResult`).
+                    // File and Nix store paths: a file goes to this tab's Neovim, a directory
+                    // is entered with `cd` in `origin`. The reply focuses the editor, or falls
+                    // back to yanking (`EditorOpenResult`).
                     let _ = self.client.send(&ClientMsg::OpenInEditor {
-                        pane,
+                        pane: shown_in,
                         location: text,
+                        cd_pane: origin,
                     });
                 } else {
                     self.finish_yank(text, true);
@@ -3653,7 +3861,19 @@ impl AppCore {
                     offset: 0,
                     len: u64::from(frame.rows),
                 });
-            let cmd = cm.handle_key(key, event.utf8.as_deref(), &self.modifiers, frame, sb);
+            let peers = if cm.flash_spans_window() {
+                flash_peers(self.layout.as_ref(), &self.frames, pane)
+            } else {
+                Vec::new()
+            };
+            let cmd = cm.handle_key(
+                key,
+                event.utf8.as_deref(),
+                &self.modifiers,
+                frame,
+                sb,
+                &peers,
+            );
             Some((pane, cmd))
         }) else {
             return;
@@ -3668,9 +3888,12 @@ impl AppCore {
                 | CopyCommand::HintOpen(_)
                 | CopyCommand::HintSend(_)
                 | CopyCommand::HintHyperlink { .. }
+                | CopyCommand::PickInPane { .. }
                 | CopyCommand::NoteLocal(_)
                 | CopyCommand::NoteRange { .. }
                 | CopyCommand::SendNotes
+                | CopyCommand::PasteBackLocal(_)
+                | CopyCommand::PasteBackRange { .. }
         ) {
             self.keys.swallow_release(event.key);
         }
@@ -4576,8 +4799,11 @@ impl AppCore {
                     && let Some(frame) = self.frames.get(&pane)
                 {
                     let sb = self.pane_scrollbar(pane, frame);
+                    let peers = flash_peers(self.layout.as_ref(), &self.frames, pane);
+                    let scope = self.config.flash.scope;
                     self.mouse_drag = None;
-                    self.copy_mode = Some(CopyMode::enter_with_flash(pane, frame, sb));
+                    self.copy_mode =
+                        Some(CopyMode::enter_with_flash(pane, frame, sb, scope, &peers));
                     self.request_redraw();
                 }
             }
@@ -4602,13 +4828,22 @@ impl AppCore {
                     && let Some(frame) = self.frames.get(&pane)
                 {
                     let sb = self.pane_scrollbar(pane, frame);
-                    let cm = CopyMode::enter_with_hints(pane, frame, sb, HintAction::Yank);
+                    let peers = flash_peers(self.layout.as_ref(), &self.frames, pane);
+                    let cm = CopyMode::enter_with_hints(
+                        pane,
+                        frame,
+                        sb,
+                        self.config.flash.scope,
+                        &peers,
+                        HintAction::Yank,
+                    );
                     if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
-                        self.show_toast(
-                            "Hints",
-                            "No targets in focused pane",
-                            Duration::from_millis(1200),
-                        );
+                        let body = if cm.flash_spans_window() {
+                            "No targets in this window"
+                        } else {
+                            "No targets in focused pane"
+                        };
+                        self.show_toast("Hints", body, Duration::from_millis(1200));
                     } else {
                         self.mouse_drag = None;
                         self.copy_mode = Some(cm);

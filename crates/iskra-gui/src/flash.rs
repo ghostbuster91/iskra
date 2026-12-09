@@ -1,6 +1,8 @@
 //! `flash.nvim`-style incremental jump labels and GPU regex hints (`tmux-thumbs` replacement).
 //!
-//! Operates directly on the client's visible `Frame` with zero IPC latency:
+//! Operates directly on the client's visible `Frame`s with zero IPC latency. A session labels the
+//! panes it is given as [`FlashView`]s: the pane it started in, and with `[flash] scope = "window"`
+//! every other visible pane too. The first view's targets get the best labels.
 //! - **Flash Search:** Type 1+ characters -> smart-case matches across the pane get home-row
 //!   jump badges sorted by distance from the cursor, automatically excluding any character
 //!   that immediately follows a match so continuing to type never collides with jumping.
@@ -10,6 +12,8 @@
 
 use std::collections::HashSet;
 
+use iskra_config::FlashScope;
+use iskra_proto::PaneId;
 use iskra_vt::{Cell, CellWidth, Frame, ROW_DECOR_LINE};
 
 /// URI schemes that `iskra-gui` is allowed to hand to `xdg-open`.
@@ -96,9 +100,35 @@ pub enum FlashMode {
     Hints { action: HintAction },
 }
 
-/// A single labeled jump target on the visible pane viewport.
+/// One pane a session labels: its viewport, and the spot its targets are ranked from.
+#[derive(Debug, Clone, Copy)]
+pub struct FlashView<'a> {
+    pub pane: PaneId,
+    pub frame: &'a Frame,
+    /// Viewport `(row, col)`; the targets closest to it get the home-row labels.
+    pub origin: (u16, u16),
+}
+
+impl<'a> FlashView<'a> {
+    /// A pane ranked from its cursor, or from its bottom row when the cursor is scrolled out of
+    /// view: the newest output is there.
+    pub fn at_cursor(pane: PaneId, frame: &'a Frame) -> Self {
+        let origin = frame
+            .cursor
+            .map_or((frame.rows.saturating_sub(1), 0), |c| (c.y, c.x));
+        Self {
+            pane,
+            frame,
+            origin,
+        }
+    }
+}
+
+/// A single labeled jump target on a pane's visible viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlashTarget {
+    /// The pane the target is in.
+    pub pane: PaneId,
     /// 0-based viewport row.
     pub row: u16,
     /// Inclusive 0-based start column.
@@ -135,44 +165,47 @@ pub struct FlashSession {
     pub query: String,
     /// For 2-char Hint labels, stores the first typed prefix char.
     pub label_prefix: Option<char>,
-    /// Origin `(row, col)` used to prioritize closest matches with home-row labels.
-    pub origin: (u16, u16),
+    /// Whether the session labels only the pane it started in or every visible pane. Whoever
+    /// drives the session passes the views to match.
+    pub scope: FlashScope,
+    /// The panes labeled at the last recompute, the pane the session started in first.
+    pub panes: Vec<PaneId>,
     /// Currently visible targets with assigned labels.
     pub targets: Vec<FlashTarget>,
 }
 
 impl FlashSession {
-    pub fn new_search(origin: (u16, u16)) -> Self {
-        Self {
-            mode: FlashMode::Search,
-            query: String::new(),
-            label_prefix: None,
-            origin,
-            targets: Vec::new(),
-        }
+    pub fn new_search(views: &[FlashView<'_>], scope: FlashScope) -> Self {
+        Self::new(FlashMode::Search, views, scope)
     }
 
-    pub fn new_hints(frame: &Frame, origin: (u16, u16), action: HintAction) -> Self {
+    pub fn new_hints(views: &[FlashView<'_>], scope: FlashScope, action: HintAction) -> Self {
+        Self::new(FlashMode::Hints { action }, views, scope)
+    }
+
+    fn new(mode: FlashMode, views: &[FlashView<'_>], scope: FlashScope) -> Self {
         let mut sess = Self {
-            mode: FlashMode::Hints { action },
+            mode,
             query: String::new(),
             label_prefix: None,
-            origin,
+            scope,
+            panes: Vec::new(),
             targets: Vec::new(),
         };
-        sess.recompute(frame);
+        sess.recompute(views);
         sess
     }
 
-    /// Recompute targets and labels against the current viewport `Frame`.
-    pub fn recompute(&mut self, frame: &Frame) {
+    /// Recompute targets and labels against the panes' current viewports.
+    pub fn recompute(&mut self, views: &[FlashView<'_>]) {
         self.label_prefix = None;
+        self.panes = views.iter().map(|v| v.pane).collect();
         match self.mode {
             FlashMode::Search => {
-                self.targets = compute_search_targets(frame, &self.query, self.origin);
+                self.targets = compute_search_targets(views, &self.query);
             }
             FlashMode::Hints { .. } => {
-                self.targets = compute_hint_targets(frame, self.origin);
+                self.targets = compute_hint_targets(views);
             }
         }
     }
@@ -195,11 +228,11 @@ impl FlashSession {
         }
     }
 
-    pub fn handle_backspace(&mut self, frame: &Frame) -> FlashOutcome {
+    pub fn handle_backspace(&mut self, views: &[FlashView<'_>]) -> FlashOutcome {
         match self.mode {
             FlashMode::Search => {
                 if self.query.pop().is_some() {
-                    self.recompute(frame);
+                    self.recompute(views);
                 }
                 FlashOutcome::Continue
             }
@@ -225,7 +258,7 @@ impl FlashSession {
     }
 
     /// Process a typed printable character.
-    pub fn handle_char(&mut self, ch: char, frame: &Frame) -> FlashOutcome {
+    pub fn handle_char(&mut self, ch: char, views: &[FlashView<'_>]) -> FlashOutcome {
         match self.mode {
             FlashMode::Search => {
                 // If we already have a non-empty query, check if `ch` is an active jump label.
@@ -243,7 +276,7 @@ impl FlashSession {
                     };
                 }
                 self.query.push(ch);
-                self.recompute(frame);
+                self.recompute(views);
                 FlashOutcome::Continue
             }
             FlashMode::Hints { .. } => {
@@ -343,8 +376,9 @@ fn distance_score(origin: (u16, u16), row: u16, col: u16) -> u32 {
 }
 
 /// Compute `flash.nvim`-style search targets with automatic next-character label exclusion.
-pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) -> Vec<FlashTarget> {
-    if query.is_empty() || frame.cols == 0 || frame.rows == 0 {
+/// Labels go to the first view's matches first, closest to its origin, then to the next view's.
+pub fn compute_search_targets(views: &[FlashView<'_>], query: &str) -> Vec<FlashTarget> {
+    if query.is_empty() {
         return Vec::new();
     }
     let case_sensitive = query.chars().any(char::is_uppercase);
@@ -354,8 +388,51 @@ pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) ->
         query.to_lowercase()
     };
 
-    let mut raw_matches: Vec<(FlashTarget, Option<char>)> = Vec::new();
+    // A character that follows a match in any pane is never a label, so typing on always narrows.
     let mut blocked_chars: HashSet<char> = HashSet::new();
+    let mut targets = Vec::new();
+    for view in views {
+        let mut found = scan_search_matches(view, &needle, case_sensitive, &mut blocked_chars);
+        sort_closest_first(&mut found, view.origin);
+        targets.append(&mut found);
+    }
+
+    // Assign single-char labels skipping any `blocked_chars`.
+    let mut label_iter = FLASH_LABELS
+        .iter()
+        .copied()
+        .filter(|ch| !blocked_chars.contains(ch));
+    for target in &mut targets {
+        if let Some(lbl) = label_iter.next() {
+            target.label.push(lbl);
+        }
+    }
+    targets
+}
+
+/// Sort closest to `origin` first so home-row keys land right where you're looking.
+fn sort_closest_first(targets: &mut [FlashTarget], origin: (u16, u16)) {
+    targets.sort_by_key(|t| {
+        (
+            distance_score(origin, t.row, t.start_col),
+            t.row,
+            t.start_col,
+        )
+    });
+}
+
+/// Unlabeled matches of `needle` in one pane, adding the character after each to `blocked_chars`.
+fn scan_search_matches(
+    view: &FlashView<'_>,
+    needle: &str,
+    case_sensitive: bool,
+    blocked_chars: &mut HashSet<char>,
+) -> Vec<FlashTarget> {
+    let frame = view.frame;
+    let mut matches = Vec::new();
+    if frame.cols == 0 || frame.rows == 0 {
+        return matches;
+    }
 
     for r in 0..frame.rows {
         let map = build_row_text_map(frame, r);
@@ -389,7 +466,7 @@ pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) ->
 
         let mut pos = 0usize;
         while pos + needle.len() <= hay.len() {
-            let Some(rel) = hay[pos..].find(&needle) else {
+            let Some(rel) = hay[pos..].find(needle) else {
                 break;
             };
             let h0 = pos + rel;
@@ -401,8 +478,7 @@ pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) ->
 
             // Record the character immediately following this match so we never assign it as a
             // jump label (`flash.nvim`'s signature collision-free typing rule).
-            let next_char = map.text[orig_b1 + 1..].chars().next();
-            if let Some(nc) = next_char {
+            if let Some(nc) = map.text[orig_b1 + 1..].chars().next() {
                 blocked_chars.insert(nc);
                 if !case_sensitive {
                     for lc in nc.to_lowercase() {
@@ -419,49 +495,23 @@ pub fn compute_search_targets(frame: &Frame, query: &str, origin: (u16, u16)) ->
             } else {
                 start_col
             };
-            let matched_text = map.text[orig_b0..=orig_b1].to_string();
-            raw_matches.push((
-                FlashTarget {
-                    row: r,
-                    start_col,
-                    end_col,
-                    label_col,
-                    label: String::new(),
-                    text: matched_text,
-                    hint_kind: None,
-                },
-                next_char,
-            ));
+            matches.push(FlashTarget {
+                pane: view.pane,
+                row: r,
+                start_col,
+                end_col,
+                label_col,
+                label: String::new(),
+                text: map.text[orig_b0..=orig_b1].to_string(),
+                hint_kind: None,
+            });
 
             // Advance by 1 char so overlapping/repeated runs still find subsequent occurrences.
             let step = hay[h0..].chars().next().map_or(1, char::len_utf8);
             pos = h0 + step;
         }
     }
-
-    // Sort closest to cursor origin first so home-row keys land right where you're looking.
-    raw_matches.sort_by_key(|(t, _)| {
-        (
-            distance_score(origin, t.row, t.start_col),
-            t.row,
-            t.start_col,
-        )
-    });
-
-    // Assign single-char labels skipping any `blocked_chars`.
-    let mut label_iter = FLASH_LABELS
-        .iter()
-        .copied()
-        .filter(|ch| !blocked_chars.contains(ch));
-
-    let mut out = Vec::with_capacity(raw_matches.len());
-    for (mut target, _) in raw_matches {
-        if let Some(lbl) = label_iter.next() {
-            target.label.push(lbl);
-        }
-        out.push(target);
-    }
-    out
+    matches
 }
 
 fn is_blank_cell(cell: &Cell) -> bool {
@@ -597,12 +647,26 @@ pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, Stri
 
 /// Detect structured terminal tokens (OSC 8 hyperlinks, URLs, Nix SRI hashes, Nix store paths,
 /// file paths, UUIDs, IPv4 addresses, git SHAs, emails) and assign 1- or 2-character home-row labels.
-pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarget> {
-    if frame.cols == 0 || frame.rows == 0 {
-        return Vec::new();
-    }
-
+/// The first view's tokens are labeled first, closest to its origin (typically the cursor at the
+/// bottom of the pane, so recent output gets `a`, `s`, `d`, `f`), then the next view's.
+pub fn compute_hint_targets(views: &[FlashView<'_>]) -> Vec<FlashTarget> {
     let mut targets = Vec::new();
+    for view in views {
+        let mut found = scan_hint_targets(view);
+        sort_closest_first(&mut found, view.origin);
+        targets.append(&mut found);
+    }
+    assign_hint_labels(&mut targets);
+    targets
+}
+
+/// Unlabeled hint tokens in one pane.
+fn scan_hint_targets(view: &FlashView<'_>) -> Vec<FlashTarget> {
+    let frame = view.frame;
+    let mut targets = Vec::new();
+    if frame.cols == 0 || frame.rows == 0 {
+        return targets;
+    }
 
     for r in 0..frame.rows {
         let osc8_spans = if (frame.row_decor_flags(r as usize) & ROW_DECOR_LINE) != 0 {
@@ -612,6 +676,7 @@ pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarge
         };
         for &(start_col, end_col, ref text) in &osc8_spans {
             targets.push(FlashTarget {
+                pane: view.pane,
                 row: r,
                 start_col,
                 end_col,
@@ -642,6 +707,7 @@ pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarge
                 continue;
             }
             targets.push(FlashTarget {
+                pane: view.pane,
                 row: r,
                 start_col,
                 end_col,
@@ -652,17 +718,6 @@ pub fn compute_hint_targets(frame: &Frame, origin: (u16, u16)) -> Vec<FlashTarge
             });
         }
     }
-
-    // Sort closest to origin (typically bottom of pane / cursor) so recent output gets `a`, `s`, `d`, `f`.
-    targets.sort_by_key(|t| {
-        (
-            distance_score(origin, t.row, t.start_col),
-            t.row,
-            t.start_col,
-        )
-    });
-
-    assign_hint_labels(&mut targets);
     targets
 }
 
@@ -1037,6 +1092,15 @@ mod tests {
         assert_eq!(a.cycle_next(), HintAction::Yank);
     }
 
+    /// `frame` as the only pane of a session, ranked from its top-left corner.
+    fn one_pane(frame: &Frame) -> [FlashView<'_>; 1] {
+        [FlashView {
+            pane: PaneId(1),
+            frame,
+            origin: (0, 0),
+        }]
+    }
+
     fn frame_from_lines(lines: &[&str], cols: u16) -> Frame {
         let mut f = Frame::blank(cols, lines.len() as u16, Rgb::default(), Rgb::default());
         for (r, line) in lines.iter().enumerate() {
@@ -1053,10 +1117,19 @@ mod tests {
     #[test]
     fn flash_search_excludes_next_chars_from_labels_and_jumps_cleanly() {
         let frame = frame_from_lines(&["error: failed on errno and erra"], 40);
-        let mut sess = FlashSession::new_search((0, 0));
-        assert_eq!(sess.handle_char('e', &frame), FlashOutcome::Continue);
-        assert_eq!(sess.handle_char('r', &frame), FlashOutcome::Continue);
-        assert_eq!(sess.handle_char('r', &frame), FlashOutcome::Continue);
+        let mut sess = FlashSession::new_search(&one_pane(&frame), FlashScope::Pane);
+        assert_eq!(
+            sess.handle_char('e', &one_pane(&frame)),
+            FlashOutcome::Continue
+        );
+        assert_eq!(
+            sess.handle_char('r', &one_pane(&frame)),
+            FlashOutcome::Continue
+        );
+        assert_eq!(
+            sess.handle_char('r', &one_pane(&frame)),
+            FlashOutcome::Continue
+        );
         assert_eq!(sess.targets.len(), 3);
 
         // Next characters following `err` are `o`, `n`, `a` -> none of them may be assigned as labels!
@@ -1070,13 +1143,16 @@ mod tests {
         }
 
         // Continuing to type `n` refines to `errno` instead of jumping.
-        assert_eq!(sess.handle_char('n', &frame), FlashOutcome::Continue);
+        assert_eq!(
+            sess.handle_char('n', &one_pane(&frame)),
+            FlashOutcome::Continue
+        );
         assert_eq!(sess.targets.len(), 1);
         assert_eq!(sess.targets[0].start_col, 17);
 
         // Pressing the assigned label jumps immediately to `errno`.
         let lbl = sess.targets[0].label.chars().next().unwrap();
-        match sess.handle_char(lbl, &frame) {
+        match sess.handle_char(lbl, &one_pane(&frame)) {
             FlashOutcome::Picked { target, .. } => {
                 assert_eq!(target.row, 0);
                 assert_eq!(target.start_col, 17);
@@ -1096,7 +1172,7 @@ mod tests {
             ],
             90,
         );
-        let targets = compute_hint_targets(&frame, (0, 0));
+        let targets = compute_hint_targets(&one_pane(&frame));
         let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
         assert!(
             texts.contains(&"https://nixos.org/manual/"),
@@ -1125,7 +1201,7 @@ mod tests {
         }
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let frame = frame_from_lines(&refs, 40);
-        let targets = compute_hint_targets(&frame, (0, 0));
+        let targets = compute_hint_targets(&one_pane(&frame));
         assert_eq!(targets.len(), 35);
 
         let labels: Vec<&str> = targets.iter().map(|t| t.label.as_str()).collect();
@@ -1197,7 +1273,7 @@ mod tests {
         assert_eq!(osc8_span_at(&frame, 0, 8), Some((8, 5, 12)));
         assert_eq!(osc8_span_at(&frame, 0, 0), None);
 
-        let targets = compute_hint_targets(&frame, (0, 0));
+        let targets = compute_hint_targets(&one_pane(&frame));
         // Should have 3 targets: `[PR #42]` (Hyperlink), `https://short.link` (Hyperlink, not duplicated),
         // and `crates/a/b.rs` (Path).
         assert_eq!(targets.len(), 3, "got {targets:?}");
@@ -1213,6 +1289,64 @@ mod tests {
 
         let path = targets.iter().find(|t| t.text == "crates/a/b.rs").unwrap();
         assert_eq!(path.hint_kind, Some(HintKind::Path));
+    }
+
+    #[test]
+    fn the_first_pane_keeps_the_best_labels_when_a_second_pane_is_hinted_too() {
+        let here = frame_from_lines(&["see https://example.org/here"], 40);
+        let mut lines = Vec::new();
+        for i in 0..30 {
+            lines.push(format!("commit {:07x}a", 0x100000 + i));
+        }
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let there = frame_from_lines(&refs, 40);
+        let views = [
+            FlashView::at_cursor(PaneId(1), &here),
+            FlashView::at_cursor(PaneId(2), &there),
+        ];
+
+        let targets = compute_hint_targets(&views);
+        assert_eq!(targets.len(), 31);
+        assert_eq!(
+            (targets[0].pane, targets[0].label.as_str()),
+            (PaneId(1), "a")
+        );
+        assert!(targets[1..].iter().all(|t| t.pane == PaneId(2)));
+        // With no cursor in view, the other pane is ranked from its bottom row.
+        assert_eq!(targets[1].row, 29);
+    }
+
+    #[test]
+    fn flash_search_labels_every_pane_and_blocks_continuations_from_all_of_them() {
+        let here = frame_from_lines(&["cargo test"], 20);
+        let there = frame_from_lines(&["cars and cards"], 20);
+        let views = [
+            FlashView::at_cursor(PaneId(1), &here),
+            FlashView::at_cursor(PaneId(2), &there),
+        ];
+        let mut sess = FlashSession::new_search(&views, FlashScope::Window);
+        for ch in "car".chars() {
+            assert_eq!(sess.handle_char(ch, &views), FlashOutcome::Continue);
+        }
+
+        let panes: Vec<PaneId> = sess.targets.iter().map(|t| t.pane).collect();
+        assert_eq!(panes, [PaneId(1), PaneId(2), PaneId(2)]);
+        // `g` continues `cargo` here, `s` and `d` continue `cars` and `cards` over there.
+        for t in &sess.targets {
+            assert!(
+                !matches!(t.label.as_str(), "g" | "s" | "d"),
+                "label `{}` collides with a continuation",
+                t.label
+            );
+        }
+
+        let label = sess.targets[2].label.chars().next().unwrap();
+        match sess.handle_char(label, &views) {
+            FlashOutcome::Picked { target, .. } => {
+                assert_eq!((target.pane, target.start_col), (PaneId(2), 9));
+            }
+            other => panic!("expected Picked, got {other:?}"),
+        }
     }
 
     #[test]

@@ -27,8 +27,9 @@ use iskra_proto::{
     PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
     SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
-    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WirePassthrough, WireReply, WireRequest,
-    WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
+    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireOpenOutcome, WirePassthrough,
+    WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult,
+    WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -329,12 +330,15 @@ const MAX_QUEUED_EDITOR_OPENS: usize = 16;
 
 struct EditorOpenJob {
     client_id: ClientId,
+    /// The pane to `cd` when the location is a directory.
+    cd_pane: PaneId,
     req: crate::nvim::OpenInEditorRequest,
 }
 
 struct EditorOpenDone {
     client_id: ClientId,
-    editor_pane: Option<PaneId>,
+    cd_pane: PaneId,
+    target: Option<crate::nvim::OpenTarget>,
     location: String,
 }
 
@@ -2756,8 +2760,12 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
-            ClientMsg::OpenInEditor { pane, location } => {
-                self.dispatch_open_in_editor(client_id, pane, location);
+            ClientMsg::OpenInEditor {
+                pane,
+                location,
+                cd_pane,
+            } => {
+                self.dispatch_open_in_editor(client_id, pane, location, cd_pane);
             }
             ClientMsg::FindEditor { pane } => {
                 self.handle_find_editor(client_id, pane);
@@ -4487,36 +4495,69 @@ impl ServerState {
     /// Snapshot pane/tab metadata on the event loop and dispatch Neovim socket discovery + RPC
     /// to a bounded background worker so `/proc`, `std::fs::metadata` (potentially NFS/FUSE),
     /// `$XDG_RUNTIME_DIR` scans, and socket probes never touch the `calloop` thread.
-    fn dispatch_open_in_editor(&mut self, client_id: ClientId, pane: PaneId, location: String) {
-        let Some(req) = self.build_open_in_editor_request(pane, &location) else {
+    fn dispatch_open_in_editor(
+        &mut self,
+        client_id: ClientId,
+        pane: PaneId,
+        location: String,
+        cd_pane: PaneId,
+    ) {
+        let queued = self
+            .build_open_in_editor_request(pane, &location)
+            .zip(self.ensure_editor_worker())
+            .is_some_and(|(req, tx)| {
+                tx.try_send(EditorOpenJob {
+                    client_id,
+                    cd_pane,
+                    req,
+                })
+                .is_ok()
+            });
+        if !queued {
             self.send_to_client(
                 client_id,
                 &ServerMsg::EditorOpenResult {
-                    editor_pane: None,
-                    location,
-                },
-            );
-            return;
-        };
-        let Some(tx) = self.ensure_editor_worker() else {
-            self.send_to_client(
-                client_id,
-                &ServerMsg::EditorOpenResult {
-                    editor_pane: None,
-                    location,
-                },
-            );
-            return;
-        };
-        if tx.try_send(EditorOpenJob { client_id, req }).is_err() {
-            self.send_to_client(
-                client_id,
-                &ServerMsg::EditorOpenResult {
-                    editor_pane: None,
+                    outcome: WireOpenOutcome::NotOpened,
                     location,
                 },
             );
         }
+    }
+
+    /// Back on the event loop with what the worker found: enter a directory, then tell the
+    /// client what happened.
+    fn finish_open_in_editor(&mut self, done: EditorOpenDone) {
+        let outcome = match done.target {
+            Some(crate::nvim::OpenTarget::Editor(pane)) => WireOpenOutcome::Editor(pane),
+            Some(crate::nvim::OpenTarget::Directory(dir)) => self.cd_pane(done.cd_pane, &dir),
+            None => WireOpenOutcome::NotOpened,
+        };
+        self.send_to_client(
+            done.client_id,
+            &ServerMsg::EditorOpenResult {
+                outcome,
+                location: done.location,
+            },
+        );
+    }
+
+    /// Type `cd <dir>` and Enter into `pane`, if its shell is the one reading the keys: with a
+    /// program in the foreground the line would be that program's input.
+    fn cd_pane(&mut self, pane: PaneId, dir: &Path) -> WireOpenOutcome {
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return WireOpenOutcome::NotOpened;
+        };
+        let Some(command) = crate::nvim::cd_command(dir) else {
+            return WireOpenOutcome::NotOpened;
+        };
+        if p.pty.foreground_pgid() != Some(p.pty.child_pid()) {
+            return WireOpenOutcome::ShellBusy;
+        }
+        if !p.pty.queue_write(command.as_bytes()) {
+            return WireOpenOutcome::ShellBusy;
+        }
+        p.immediate_flush_requested = true;
+        WireOpenOutcome::ChangedDir(pane)
     }
 
     /// Collect same-tab pane PID metadata on the event loop without touching `/proc` or sockets.
@@ -4582,7 +4623,6 @@ impl ServerState {
         {
             return None;
         }
-        let runtime_dir = self.runtime_dir.clone()?;
         let found = self.same_tab_editor_candidates(pane)?;
         let candidates: Vec<crate::nvim::CandidatePane> = found
             .candidates
@@ -4593,12 +4633,9 @@ impl ServerState {
                 child_pid: c.child_pid,
             })
             .collect();
-        if candidates.is_empty() {
-            return None;
-        }
         Some(crate::nvim::OpenInEditorRequest {
             location: location.to_string(),
-            runtime_dir,
+            runtime_dir: self.runtime_dir.clone(),
             home: self.home.clone(),
             source_osc7_cwd: found.source_osc7_cwd,
             source_fg_pgid: found.source_fg_pgid,
@@ -4617,13 +4654,7 @@ impl ServerState {
             .loop_handle
             .insert_source(done_rx, |event, _, state: &mut ServerState| {
                 if let loop_channel::Event::Msg(done) = event {
-                    state.send_to_client(
-                        done.client_id,
-                        &ServerMsg::EditorOpenResult {
-                            editor_pane: done.editor_pane,
-                            location: done.location,
-                        },
-                    );
+                    state.finish_open_in_editor(done);
                 }
             })
             .is_err()
@@ -4635,11 +4666,12 @@ impl ServerState {
             .name("iskra-editor-open".to_string())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    let editor_pane = crate::nvim::run_open_in_editor(&job.req);
+                    let target = crate::nvim::run_open_in_editor(&job.req);
                     if done_tx
                         .send(EditorOpenDone {
                             client_id: job.client_id,
-                            editor_pane,
+                            cd_pane: job.cd_pane,
+                            target,
                             location: job.req.location,
                         })
                         .is_err()

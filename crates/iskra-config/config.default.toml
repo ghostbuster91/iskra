@@ -87,6 +87,10 @@ width_cols = 28
 # Double- and triple-click always copy the word/line and exit Copy Mode.
 exit_on_mouse_copy = false
 
+[flash]
+# Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).
+scope = "window"
+
 [notifications]
 # Desktop notification when an agent needs you while the iskra window is unfocused.
 # Clicking it focuses that agent's pane; "Approve" answers a permission prompt.

@@ -223,6 +223,9 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 [sidebar]
 enabled = false                           # agent sidebar on startup
 
+[flash]
+scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
+
 [notifications]
 agents = true                             # notify when an agent needs you
 ```
@@ -247,8 +250,8 @@ Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste |
 | `Ctrl+Shift+F` | Search Scrollback |
 | `Ctrl+Shift+X` | Vi Copy Mode |
-| `Ctrl+Shift+Space` | Flash Jump Labels |
-| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …) |
+| `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
+| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) |
 | `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |

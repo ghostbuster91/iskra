@@ -212,6 +212,23 @@ pub struct CopyModeConfig {
     pub exit_on_mouse_copy: bool,
 }
 
+/// Which panes flash jump and hints label when started from a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlashScope {
+    /// Only the focused pane.
+    Pane,
+    /// Every pane visible in the window.
+    #[default]
+    Window,
+}
+
+/// `[flash]`: flash jump labels and hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlashConfig {
+    /// `"window"` (default) or `"pane"`.
+    pub scope: FlashScope,
+}
+
 /// `[notifications]`: desktop notifications for agents while the window is unfocused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationsConfig {
@@ -586,6 +603,7 @@ pub struct Config {
     pub keys: KeysConfig,
     pub sidebar: SidebarConfig,
     pub copy_mode: CopyModeConfig,
+    pub flash: FlashConfig,
     pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
     pub graphics: GraphicsConfig,
@@ -607,6 +625,7 @@ impl Default for Config {
             keys: KeysConfig::default(),
             sidebar: SidebarConfig::default(),
             copy_mode: CopyModeConfig::default(),
+            flash: FlashConfig::default(),
             notifications: NotificationsConfig::default(),
             agents: AgentsConfig::default(),
             graphics: GraphicsConfig::default(),
@@ -702,6 +721,13 @@ impl Config {
                         continue;
                     };
                     parse_copy_mode_section(tbl, &mut cfg.copy_mode, &mut warnings);
+                }
+                "flash" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`flash` must be a table".to_string());
+                        continue;
+                    };
+                    parse_flash_section(tbl, &mut cfg.flash, &mut warnings);
                 }
                 "notifications" => {
                     let Some(tbl) = value.as_table() else {
@@ -1388,6 +1414,23 @@ fn parse_copy_mode_section(
     }
 }
 
+fn parse_flash_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut FlashConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "scope" => match v.as_str() {
+                Some("pane") => out.scope = FlashScope::Pane,
+                Some("window") => out.scope = FlashScope::Window,
+                _ => warnings.push("`flash.scope` must be \"pane\" or \"window\"".to_string()),
+            },
+            other => warnings.push(format!("unknown key `flash.{other}`")),
+        }
+    }
+}
+
 fn parse_notifications_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut NotificationsConfig,
@@ -1782,6 +1825,24 @@ mod tests {
         assert_eq!(clamped.window.width, 8192);
         assert_eq!(clamped.window.height, 8192);
         assert_eq!(clamped.sidebar.width_cols, 60);
+    }
+
+    #[test]
+    fn flash_scope_defaults_to_window_and_parses() {
+        assert_eq!(Config::default().flash.scope, FlashScope::Window);
+        let (cfg, warnings) = Config::parse_toml("[flash]\nscope = \"pane\"\n").unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.flash.scope, FlashScope::Pane);
+
+        let (cfg, warnings) = Config::parse_toml("[flash]\nscope = \"tab\"\nbogus = 1\n").unwrap();
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown key `flash.bogus`".to_string(),
+                "`flash.scope` must be \"pane\" or \"window\"".to_string(),
+            ]
+        );
+        assert_eq!(cfg.flash.scope, FlashScope::Window);
     }
 
     #[test]
