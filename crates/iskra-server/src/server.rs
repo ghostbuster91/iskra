@@ -9041,21 +9041,32 @@ mod tests {
             other => panic!("expected PaneCreated, got {other:?}"),
         };
 
-        write_frame_blocking(&mut c, &ClientMsg::FindEditor { pane: pane1 }).unwrap();
-        match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
-            Some(ServerMsg::EditorCandidates {
-                source_child_pid,
-                candidates,
-                ..
-            }) => {
-                assert!(source_child_pid > 0);
-                let ids: Vec<PaneId> = candidates.iter().map(|c| c.pane).collect();
-                assert!(ids.contains(&pane1), "expected pane1 in {ids:?}");
-                assert!(ids.contains(&pane2), "expected pane2 in {ids:?}");
-                assert!(!ids.contains(&pane3), "pane3 from another tab in {ids:?}");
+        let mut candidates_for = |pane: PaneId| {
+            write_frame_blocking(&mut c, &ClientMsg::FindEditor { pane }).unwrap();
+            match read_frame_blocking::<_, ServerMsg>(&mut c).unwrap() {
+                Some(ServerMsg::EditorCandidates {
+                    source_child_pid,
+                    candidates,
+                    ..
+                }) => {
+                    assert!(source_child_pid > 0);
+                    candidates.iter().map(|c| c.pane).collect::<Vec<PaneId>>()
+                }
+                other => panic!("expected EditorCandidates, got {other:?}"),
             }
-            other => panic!("expected EditorCandidates, got {other:?}"),
-        }
+        };
+        // A pane is a candidate once its child has taken the terminal: until then the terminal
+        // has no foreground process group, and nothing in it could be an editor. So wait for all
+        // three, each asked about from its own tab, before looking at who is listed for pane1.
+        crate::testing::wait_until("every pane to be a candidate in its own tab", || {
+            let here = candidates_for(pane1);
+            (here.contains(&pane1) && here.contains(&pane2) && candidates_for(pane3) == [pane3])
+                .then_some(())
+        });
+        let ids = candidates_for(pane1);
+        assert!(ids.contains(&pane1), "expected pane1 in {ids:?}");
+        assert!(ids.contains(&pane2), "expected pane2 in {ids:?}");
+        assert!(!ids.contains(&pane3), "pane3 from another tab in {ids:?}");
 
         // Unknown pane returns Error.
         write_frame_blocking(
