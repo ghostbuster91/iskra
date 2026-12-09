@@ -1722,9 +1722,10 @@ impl GpuRenderer {
             }
         }
 
-        // Flash / GPU Regex Hints overlay (strictly scoped and clipped to this pane's rect).
-        if let Some(cm) = pane_cm
-            && let Some(ref flash) = cm.flash
+        // Flash / GPU Regex Hints overlay, on every pane the session labels (strictly scoped and
+        // clipped to this pane's rect).
+        if let Some(flash) = copy_mode.and_then(|cm| cm.flash.as_ref())
+            && flash.panes.contains(&pane_id)
             && vis_cols > 0
             && vis_rows > 0
         {
@@ -1738,7 +1739,7 @@ impl GpuRenderer {
 
             let max_c = (vis_cols - 1) as u16;
             let crisp_fg = pack_rgba(colors.tab_active_fg);
-            for target in &flash.targets {
+            for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
                 if (target.row as usize) >= vis_rows || target.start_col > max_c {
                     continue;
                 }
@@ -1783,7 +1784,7 @@ impl GpuRenderer {
 
             // Draw jump label badges on top of everything, clamped strictly within this pane.
             let mut badge_glyphs = Vec::new();
-            for target in &flash.targets {
+            for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
                 if target.label.is_empty() || (target.row as usize) >= vis_rows {
                     continue;
                 }
@@ -2203,7 +2204,16 @@ impl GpuRenderer {
                             && pane_placements.is_empty()
                             && chrome.theme_remap.is_none()
                             && chrome.selection.is_none_or(|s| s.pane != p.pane)
-                            && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
+                            // Copy Mode draws on its own pane, and a flash or hint session on
+                            // every pane it labels. Neither is in the cache key, so such a pane
+                            // is drawn afresh, and its cache entry dropped, while that lasts.
+                            && chrome.copy_mode.is_none_or(|cm| {
+                                cm.pane != p.pane
+                                    && cm
+                                        .flash
+                                        .as_ref()
+                                        .is_none_or(|flash| !flash.panes.contains(&p.pane))
+                            })
                             && chrome.yank_highlight.is_none_or(|yh| yh.pane != p.pane)
                             && chrome.hovered_link.is_none_or(|l| l.pane != p.pane);
                         let cache_key = PaneCacheKey {
@@ -2854,7 +2864,7 @@ impl GpuRenderer {
                             colors.copy_cursor_bg,
                             colors.copy_cursor_fg,
                             format!(
-                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · Y/O:out · a:send · c:note · q:exit]",
+                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · p:paste · Y/O:out · a:send · c:note · q:exit]",
                                 cm.cursor.0 + 1,
                                 total,
                                 cm.cursor.1 + 1
@@ -2983,12 +2993,12 @@ impl GpuRenderer {
 
                     // Right-side status hints
                     let mut tags: Vec<String> = Vec::new();
-                    if let Some(sb) = chrome.pane_scrollbars.get(&layout.focused_pane)
-                        && sb.total > sb.len
-                        && sb.offset + sb.len < sb.total
+                    if let Some(position) = chrome
+                        .pane_scrollbars
+                        .get(&layout.focused_pane)
+                        .and_then(|sb| scroll_position_label(*sb))
                     {
-                        let up = sb.total - (sb.offset + sb.len);
-                        tags.push(format!("[-{up}L]"));
+                        tags.push(format!("[{position}]"));
                     }
                     if floating.is_some() {
                         tags.push("POPUP".to_string());
@@ -4426,9 +4436,75 @@ fn resolve_window_clear_bg(
     }
 }
 
+/// What the status bar says about a focused pane scrolled into its history: lines above the live
+/// screen, out of all the history there is, e.g. `-1,234 / 98,766 L · 1%`. `None` at the bottom.
+pub fn scroll_position_label(sb: WireScrollbar) -> Option<String> {
+    let history = sb.total.saturating_sub(sb.len);
+    let scrolled = sb.total.saturating_sub(sb.offset.saturating_add(sb.len));
+    if history == 0 || scrolled == 0 {
+        return None;
+    }
+    let scrolled = scrolled.min(history);
+    // Whole percent, but 100% only at the very top and never 0% once scrolled.
+    let percent = (scrolled * 100 / history).clamp(1, 100);
+    Some(format!(
+        "-{} / {} L · {percent}%",
+        group_thousands(scrolled),
+        group_thousands(history)
+    ))
+}
+
+/// `1234567` as `1,234,567`.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_position_label_counts_lines_above_the_live_screen() {
+        let sb = |offset| WireScrollbar {
+            total: 100_040,
+            offset,
+            len: 40,
+        };
+        // At the bottom there is nothing to say.
+        assert_eq!(scroll_position_label(sb(100_000)), None);
+        assert_eq!(
+            scroll_position_label(sb(99_990)).as_deref(),
+            Some("-10 / 100,000 L · 1%")
+        );
+        assert_eq!(
+            scroll_position_label(sb(87_660)).as_deref(),
+            Some("-12,340 / 100,000 L · 12%")
+        );
+        // 100% is kept for the very top.
+        assert_eq!(
+            scroll_position_label(sb(1)).as_deref(),
+            Some("-99,999 / 100,000 L · 99%")
+        );
+        assert_eq!(
+            scroll_position_label(sb(0)).as_deref(),
+            Some("-100,000 / 100,000 L · 100%")
+        );
+        // A screen with no history never shows one.
+        let no_history = WireScrollbar {
+            total: 40,
+            offset: 0,
+            len: 40,
+        };
+        assert_eq!(scroll_position_label(no_history), None);
+    }
 
     #[test]
     fn shader_wgsl_parses_and_validates() {

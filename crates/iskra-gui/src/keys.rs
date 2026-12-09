@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 
-use iskra_config::{ConfigAction, KeyChord, KeysConfig, ModSpec, parse_key_chord};
+use iskra_config::{
+    ConfigAction, DEFAULT_SCROLL_LINES, KeyChord, KeysConfig, ModSpec, parse_key_chord,
+};
 use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
 
 use crate::agent_cli::AgentCliKind;
@@ -18,6 +20,8 @@ pub enum LocalAction {
     Detach,
     ScrollUp(isize),
     ScrollDown(isize),
+    ScrollTop,
+    ScrollBottom,
     JumpPrompt(isize),
     YankLastOutput,
     SelectLastOutput,
@@ -79,6 +83,8 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::Detach => Some(LocalAction::Detach),
         ConfigAction::ScrollUp(d) => Some(LocalAction::ScrollUp(d)),
         ConfigAction::ScrollDown(d) => Some(LocalAction::ScrollDown(d)),
+        ConfigAction::ScrollTop => Some(LocalAction::ScrollTop),
+        ConfigAction::ScrollBottom => Some(LocalAction::ScrollBottom),
         ConfigAction::JumpPrompt(d) => Some(LocalAction::JumpPrompt(d)),
         ConfigAction::YankLastOutput => Some(LocalAction::YankLastOutput),
         ConfigAction::SelectLastOutput => Some(LocalAction::SelectLastOutput),
@@ -822,8 +828,10 @@ fn check_direct_action(key: Key, mods: &InputMods) -> Option<LocalAction> {
 
     if mods.shift && !mods.ctrl && !mods.alt && !mods.logo {
         match key {
-            Key::PageUp => return Some(LocalAction::ScrollUp(-10)),
-            Key::PageDown => return Some(LocalAction::ScrollDown(10)),
+            Key::PageUp => return Some(LocalAction::ScrollUp(-DEFAULT_SCROLL_LINES)),
+            Key::PageDown => return Some(LocalAction::ScrollDown(DEFAULT_SCROLL_LINES)),
+            Key::Home => return Some(LocalAction::ScrollTop),
+            Key::End => return Some(LocalAction::ScrollBottom),
             _ => {}
         }
     }
@@ -1185,6 +1193,35 @@ mod tests {
                 WireKeyAction::Release
             ),
             KeyDisposition::Consumed { redraw: false }
+        );
+    }
+
+    #[test]
+    fn shift_with_the_paging_keys_scrolls_the_pane() {
+        let mut disp = KeyDispatcher::new();
+        let shift = InputMods {
+            shift: true,
+            ..Default::default()
+        };
+        for (key, action) in [
+            (Key::PageUp, LocalAction::ScrollUp(-10)),
+            (Key::PageDown, LocalAction::ScrollDown(10)),
+            (Key::Home, LocalAction::ScrollTop),
+            (Key::End, LocalAction::ScrollBottom),
+        ] {
+            assert_eq!(
+                disp.process(&mk_event(key, None), &shift, WireKeyAction::Press),
+                KeyDisposition::Action(action)
+            );
+        }
+        // Without Shift they belong to the program in the pane.
+        assert_eq!(
+            disp.process(
+                &mk_event(Key::Home, None),
+                &InputMods::default(),
+                WireKeyAction::Press
+            ),
+            KeyDisposition::Forward
         );
     }
 

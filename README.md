@@ -223,6 +223,9 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 [sidebar]
 enabled = false                           # agent sidebar on startup
 
+[flash]
+scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
+
 [notifications]
 agents = true                             # notify when an agent needs you
 ```
@@ -232,6 +235,8 @@ agents = true                             # notify when an agent needs you
 Defaults follow `tmux`: a `Ctrl+b` leader for multiplexing, plus `Ctrl+Shift` chords for the GUI-only features. Everything else passes through to the shell or editor.
 
 Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"`), and rebind or unbind anything under `[keys.direct]` and `[keys.leader_bindings]` in your config.
+
+While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is.
 
 ### Direct
 
@@ -247,10 +252,11 @@ Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste |
 | `Ctrl+Shift+F` | Search Scrollback |
 | `Ctrl+Shift+X` | Vi Copy Mode |
-| `Ctrl+Shift+Space` | Flash Jump Labels |
-| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …) |
+| `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
+| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) |
-| `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down |
+| `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down 10 lines (`"scroll_up:<lines>"` / `"scroll_down:<lines>"` for another amount) |
+| `Shift+Home` / `Shift+End` | Jump to the Top / Bottom of Scrollback |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
 | `Ctrl+Shift+R` | Reload Config |
 | `Ctrl+Shift+O` | Toggle Diagnostic Overlay |

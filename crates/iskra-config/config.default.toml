@@ -55,6 +55,10 @@ leader = "ctrl+b"
 # "ctrl+minus" = "font_decrease"
 # "ctrl+0" = "font_reset"
 # "ctrl+shift+r" = "reload_config"
+# "shift+page_up" = "scroll_up"           # 10 lines; "scroll_up:<lines>" for another amount
+# "shift+page_down" = "scroll_down:10"
+# "shift+home" = "scroll_top"
+# "shift+end" = "scroll_bottom"
 # "ctrl+shift+space" = "flash_jump"
 # "ctrl+shift+f" = "search_scrollback"
 # "ctrl+shift+x" = "enter_copy_mode"
@@ -86,6 +90,10 @@ width_cols = 28
 # When false (default), iskra stays in Copy Mode so you can keep browsing scrollback.
 # Double- and triple-click always copy the word/line and exit Copy Mode.
 exit_on_mouse_copy = false
+
+[flash]
+# Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).
+scope = "window"
 
 [notifications]
 # Desktop notification when an agent needs you while the iskra window is unfocused.

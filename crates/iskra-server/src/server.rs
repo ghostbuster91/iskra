@@ -27,8 +27,9 @@ use iskra_proto::{
     PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
     SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
-    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WirePassthrough, WireReply, WireRequest,
-    WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
+    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireOpenOutcome, WirePassthrough,
+    WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult,
+    WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -164,6 +165,9 @@ struct Pane {
     session_id: SessionId,
     tab_id: Option<TabId>,
     pty: Pty,
+    /// Started as the user's shell, not with a command of its own (a named command, a layout
+    /// pane, a forked agent).
+    started_as_shell: bool,
     terminal: Terminal,
     cols: u16,
     rows: u16,
@@ -197,6 +201,38 @@ struct Pane {
     /// wall-clock step neither delays nor hastens a stall.
     last_status_report: Option<Instant>,
     perf: PanePerf,
+}
+
+impl Pane {
+    /// Whether a line typed into the pane lands on an interactive shell's prompt: the pane was
+    /// started as a shell, nothing that shell ran has the terminal, and it has not `exec`ed
+    /// into some other kind of program. A pane started with a command fails the first test
+    /// whatever it runs: its first process is that program, or a script's shell whose children
+    /// share its process group.
+    fn shell_reads_keys(&self) -> bool {
+        self.started_as_shell
+            && self.pty.foreground_pgid() == Some(self.pty.child_pid())
+            && self
+                .pty
+                .foreground_process()
+                .is_some_and(|comm| is_shell_name(&comm, self.pty.program_name()))
+    }
+}
+
+/// What a pane's first process may be called after an `exec` (say `exec fish` in `.bashrc`)
+/// and still be a shell.
+const SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "yash", "tcsh", "csh", "nu", "elvish",
+    "xonsh", "pwsh", "ion", "osh", "ysh",
+];
+
+/// Whether the process named `comm` is a shell: the one the pane was started as, or a known one.
+/// The kernel keeps 15 bytes of a name, and a Nix `wrapProgram` binary shows up as
+/// `.zsh-wrapped`.
+fn is_shell_name(comm: &str, started_as: &str) -> bool {
+    let name = comm.strip_prefix('.').unwrap_or(comm);
+    let name = name.strip_suffix("-wrapped").unwrap_or(name);
+    comm == started_as.get(..15).unwrap_or(started_as) || SHELL_NAMES.contains(&name)
 }
 
 struct Tab {
@@ -329,12 +365,15 @@ const MAX_QUEUED_EDITOR_OPENS: usize = 16;
 
 struct EditorOpenJob {
     client_id: ClientId,
+    /// The pane to `cd` when the location is a directory.
+    cd_pane: PaneId,
     req: crate::nvim::OpenInEditorRequest,
 }
 
 struct EditorOpenDone {
     client_id: ClientId,
-    editor_pane: Option<PaneId>,
+    cd_pane: PaneId,
+    target: Option<crate::nvim::OpenTarget>,
     location: String,
 }
 
@@ -2756,8 +2795,12 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
-            ClientMsg::OpenInEditor { pane, location } => {
-                self.dispatch_open_in_editor(client_id, pane, location);
+            ClientMsg::OpenInEditor {
+                pane,
+                location,
+                cd_pane,
+            } => {
+                self.dispatch_open_in_editor(client_id, pane, location, cd_pane);
             }
             ClientMsg::FindEditor { pane } => {
                 self.handle_find_editor(client_id, pane);
@@ -3193,6 +3236,7 @@ impl ServerState {
                 session_id,
                 tab_id,
                 pty,
+                started_as_shell: command.is_none_or(<[String]>::is_empty),
                 terminal,
                 cols,
                 rows,
@@ -4487,36 +4531,69 @@ impl ServerState {
     /// Snapshot pane/tab metadata on the event loop and dispatch Neovim socket discovery + RPC
     /// to a bounded background worker so `/proc`, `std::fs::metadata` (potentially NFS/FUSE),
     /// `$XDG_RUNTIME_DIR` scans, and socket probes never touch the `calloop` thread.
-    fn dispatch_open_in_editor(&mut self, client_id: ClientId, pane: PaneId, location: String) {
-        let Some(req) = self.build_open_in_editor_request(pane, &location) else {
+    fn dispatch_open_in_editor(
+        &mut self,
+        client_id: ClientId,
+        pane: PaneId,
+        location: String,
+        cd_pane: PaneId,
+    ) {
+        let queued = self
+            .build_open_in_editor_request(pane, &location)
+            .zip(self.ensure_editor_worker())
+            .is_some_and(|(req, tx)| {
+                tx.try_send(EditorOpenJob {
+                    client_id,
+                    cd_pane,
+                    req,
+                })
+                .is_ok()
+            });
+        if !queued {
             self.send_to_client(
                 client_id,
                 &ServerMsg::EditorOpenResult {
-                    editor_pane: None,
-                    location,
-                },
-            );
-            return;
-        };
-        let Some(tx) = self.ensure_editor_worker() else {
-            self.send_to_client(
-                client_id,
-                &ServerMsg::EditorOpenResult {
-                    editor_pane: None,
-                    location,
-                },
-            );
-            return;
-        };
-        if tx.try_send(EditorOpenJob { client_id, req }).is_err() {
-            self.send_to_client(
-                client_id,
-                &ServerMsg::EditorOpenResult {
-                    editor_pane: None,
+                    outcome: WireOpenOutcome::NotOpened,
                     location,
                 },
             );
         }
+    }
+
+    /// Back on the event loop with what the worker found: enter a directory, then tell the
+    /// client what happened.
+    fn finish_open_in_editor(&mut self, done: EditorOpenDone) {
+        let outcome = match done.target {
+            Some(crate::nvim::OpenTarget::Editor(pane)) => WireOpenOutcome::Editor(pane),
+            Some(crate::nvim::OpenTarget::Directory(dir)) => self.cd_pane(done.cd_pane, &dir),
+            None => WireOpenOutcome::NotOpened,
+        };
+        self.send_to_client(
+            done.client_id,
+            &ServerMsg::EditorOpenResult {
+                outcome,
+                location: done.location,
+            },
+        );
+    }
+
+    /// Type `cd <dir>` and Enter into `pane`, if a shell prompt is what reads its keys: anywhere
+    /// else the line would be some program's input.
+    fn cd_pane(&mut self, pane: PaneId, dir: &Path) -> WireOpenOutcome {
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return WireOpenOutcome::NotOpened;
+        };
+        let Some(command) = crate::nvim::cd_command(dir) else {
+            return WireOpenOutcome::NotOpened;
+        };
+        if !p.shell_reads_keys() {
+            return WireOpenOutcome::ShellBusy;
+        }
+        if !p.pty.queue_write(command.as_bytes()) {
+            return WireOpenOutcome::ShellBusy;
+        }
+        p.immediate_flush_requested = true;
+        WireOpenOutcome::ChangedDir(pane)
     }
 
     /// Collect same-tab pane PID metadata on the event loop without touching `/proc` or sockets.
@@ -4582,7 +4659,6 @@ impl ServerState {
         {
             return None;
         }
-        let runtime_dir = self.runtime_dir.clone()?;
         let found = self.same_tab_editor_candidates(pane)?;
         let candidates: Vec<crate::nvim::CandidatePane> = found
             .candidates
@@ -4593,12 +4669,9 @@ impl ServerState {
                 child_pid: c.child_pid,
             })
             .collect();
-        if candidates.is_empty() {
-            return None;
-        }
         Some(crate::nvim::OpenInEditorRequest {
             location: location.to_string(),
-            runtime_dir,
+            runtime_dir: self.runtime_dir.clone(),
             home: self.home.clone(),
             source_osc7_cwd: found.source_osc7_cwd,
             source_fg_pgid: found.source_fg_pgid,
@@ -4617,13 +4690,7 @@ impl ServerState {
             .loop_handle
             .insert_source(done_rx, |event, _, state: &mut ServerState| {
                 if let loop_channel::Event::Msg(done) = event {
-                    state.send_to_client(
-                        done.client_id,
-                        &ServerMsg::EditorOpenResult {
-                            editor_pane: done.editor_pane,
-                            location: done.location,
-                        },
-                    );
+                    state.finish_open_in_editor(done);
                 }
             })
             .is_err()
@@ -4635,11 +4702,12 @@ impl ServerState {
             .name("iskra-editor-open".to_string())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    let editor_pane = crate::nvim::run_open_in_editor(&job.req);
+                    let target = crate::nvim::run_open_in_editor(&job.req);
                     if done_tx
                         .send(EditorOpenDone {
                             client_id: job.client_id,
-                            editor_pane,
+                            cd_pane: job.cd_pane,
+                            target,
                             location: job.req.location,
                         })
                         .is_err()
@@ -6439,6 +6507,124 @@ mod tests {
             })
         );
         srv.wait_capture_contains(pane1, "^[[I");
+    }
+
+    #[test]
+    fn a_hinted_directory_is_only_entered_at_a_shell_prompt() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let shell = match rpc(ClientMsg::NewSession {
+            name: "cd".into(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            command: Vec::new(),
+            pinned: false,
+            hidden: true,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // A pane started with a command: `cat` is its first process, as a shell would be.
+        let program = match rpc(ClientMsg::SplitPane {
+            session: Some("cd".into()),
+            pane: Some(shell),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: None,
+            command: Some(vec!["cat".into()]),
+            focus: false,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // A directory neither pane starts in, by the path `/proc` gives a process that is there.
+        let dir = srv.dir().join("entered");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        /// Poll the session's layout until `pane` is as `ready` wants it.
+        fn wait_pane(
+            rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>,
+            what: &str,
+            pane: PaneId,
+            ready: impl Fn(&PanePlacement) -> bool,
+        ) {
+            crate::testing::wait_until(what, || {
+                match rpc(ClientMsg::GetLayout {
+                    session: Some("cd".into()),
+                }) {
+                    Some(ServerMsg::LayoutUpdate(l)) => l
+                        .panes
+                        .iter()
+                        .any(|p| p.pane == pane && ready(p))
+                        .then_some(()),
+                    other => panic!("expected LayoutUpdate, got {other:?}"),
+                }
+            });
+        }
+        let open_dir_in = |rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>, cd_pane| match rpc(
+            ClientMsg::OpenInEditor {
+                pane: shell,
+                location: dir.clone(),
+                cd_pane,
+            },
+        ) {
+            Some(ServerMsg::EditorOpenResult { outcome, .. }) => outcome,
+            other => panic!("expected EditorOpenResult, got {other:?}"),
+        };
+
+        assert_eq!(
+            open_dir_in(&mut rpc, program),
+            WireOpenOutcome::ShellBusy,
+            "a program a pane was started with is not a shell prompt"
+        );
+        // Until the pane's child has become the shell there is no prompt to type at.
+        wait_pane(&mut rpc, "the shell to start", shell, |p| {
+            p.process.as_deref() == Some("sh")
+        });
+        assert_eq!(
+            open_dir_in(&mut rpc, shell),
+            WireOpenOutcome::ChangedDir(shell)
+        );
+        // The shell went there. What it echoes is not looked at: the line wraps in a narrow pane.
+        wait_pane(&mut rpc, "the shell to enter the directory", shell, |p| {
+            p.cwd.as_deref() == Some(dir.as_str())
+        });
+
+        // The shell replaces itself with `cat`: same process, no longer a shell.
+        let mut typist = srv.connect();
+        write_frame_blocking(
+            &mut typist,
+            &ClientMsg::Paste {
+                pane: shell,
+                text: "exec cat".into(),
+            },
+        )
+        .unwrap();
+        write_frame_blocking(
+            &mut typist,
+            &ClientMsg::KeyInput {
+                pane: shell,
+                event: WireKeyEvent {
+                    action: WireKeyAction::Press,
+                    key: Key::Enter as i32,
+                    mods: 0,
+                    consumed_mods: 0,
+                    composing: false,
+                    utf8: None,
+                    unshifted_codepoint: 0,
+                },
+            },
+        )
+        .unwrap();
+        wait_pane(&mut rpc, "the shell to become cat", shell, |p| {
+            p.process.as_deref() == Some("cat")
+        });
+        assert_eq!(open_dir_in(&mut rpc, shell), WireOpenOutcome::ShellBusy);
     }
 
     #[test]

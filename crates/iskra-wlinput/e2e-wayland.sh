@@ -2,10 +2,10 @@
 # Smoke of the real iskra-gui binary under headless sway (Slice 9G).
 #
 # Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
-# Wayland clipboard both ways, xdg-open, pointer input, the custom shader pass on a real GPU
-# (ADR-0019), live config reload, detach on close, the log files of a window started with nobody
-# reading its stderr and of the daemon it starts (ADR-0021), and attaching through `iskra remote`
-# over a real loopback sshd (ADR-0014).
+# Wayland clipboard both ways, xdg-open, pointer input, hint labels drawn on the pane next door,
+# the custom shader pass on a real GPU (ADR-0019), live config reload, detach on close, the log
+# files of a window started with nobody reading its stderr and of the daemon it starts (ADR-0021),
+# and attaching through `iskra remote` over a real loopback sshd (ADR-0014).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -240,6 +240,25 @@ shot 06-split
 K ptr:move:200,400 ptr:click 'type:echo left-pane-has-focus' key:enter
 check "click focuses the left pane" until_true on_screen left-pane-has-focus
 
+log "hints across panes"
+# The pane next door is drawn from the renderer's per-pane cache while nothing in it changes.
+# Its veil and labels have to get past that cache, and must not stay in it afterwards.
+right_pane_shows() { PANE=2 on_screen "$1"; }
+url=https://example.org/e2e/next-door
+K ptr:move:900,400 ptr:click "type:echo $url" key:enter
+until_true right_pane_shows "$url"
+K ptr:move:200,400 ptr:click
+sleep 0.3
+next_door=$(px 900 600)
+K key:ctrl+shift+h
+check "hints started here veil the pane next door" until_true px_is_not 900 600 "$next_door"
+shot 06b-hints-next-door
+# Output under the labels draws that pane with them once more: the frame that must not be kept.
+"$BIN/iskra" send 2 'echo printed-under-hints' --enter > /dev/null
+until_true right_pane_shows printed-under-hints
+K key:escape
+check "and cancelling them clears it" until_true px_is 900 600 "$next_door"
+
 log "shader"
 # A probe that answers in flat colours in the top-left corner of the pane it runs over:
 #   (0..12, 0..12)   green when the pane's pixels at iCurrentCursor have the cursor's colour,
@@ -279,7 +298,6 @@ K ptr:move:200,400 ptr:click
 check "and returns with focus" until_true px_is 6 6 "$GREEN"
 
 # Over the whole window the probe's corner is the window's, whichever pane holds the cursor.
-right_pane_shows() { PANE=2 on_screen "$1"; }
 write_config nord "$RUN/probe.glsl" 1.5 'scope = "window"'
 check "over the window the shader finds the cursor too" until_true px_is 6 6 "$GREEN"
 K ptr:move:900,400 ptr:click 'type:echo in-the-right-pane' key:enter

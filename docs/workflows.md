@@ -380,6 +380,36 @@ is listed once. The history lives in the GUI and ends with the window.
 "N" = "toast_history"
 ```
 
+### Flash jump and hints across panes
+
+Flash jump (`Ctrl+Shift+Space`, `Ctrl+b s`) and hints (`Ctrl+Shift+H`, `Ctrl+b u`) label every pane
+visible in the window, not only the focused one. The focused pane's targets are labeled first, so
+they keep the keys they would have on their own; the other panes follow in layout order, each from
+its cursor outwards.
+
+Picking a target in another pane:
+
+- **Flash jump** and hint **`SELECT`** focus that pane and put Copy Mode on the target. From
+  there `p` pastes the selection (or, with none, the cursor's line) into the pane you came from
+  and returns to it, so any text on screen reaches your prompt in one trip. `y` still copies.
+- Hint **`YANK`** copies, and **`PASTE`** types the text into the pane you started from. Focus
+  stays where it was, so a path or SHA in the pane next door lands on your prompt.
+- Hint **`OPEN`** resolves a relative path against the directory of the pane showing it. A file
+  goes to the tab's Neovim; a directory is entered with `cd` in the pane you started from (§5).
+- Hint **`SEND`** names the pane showing the text as the source (§3.7).
+
+`p` works in any Copy Mode: entered in the pane itself, it pastes into that pane's own prompt, which
+brings a line of scrollback back to the command line.
+
+A zoomed pane or an open popup is labeled alone: nothing else can be seen, or take focus, while it
+is up. Flash and hints started inside Copy Mode (`s`, `S`) stay in that pane, because a selection
+cannot leave it. To label only the focused pane everywhere:
+
+```toml
+[flash]
+scope = "pane"   # default "window"
+```
+
 ### Named commands on a key
 
 A `[commands.<name>]` entry in `config.toml` names a command. Bind a key to `"run:<name>"`, or pick `Command: Run <name>` in the palette:
@@ -678,7 +708,9 @@ your laptop through `iskra remote <host> --detach` (§6).
 
 ## 5. Neovim Integration (`smart-splits.nvim`, `claudecode.nvim`, & Follow Mode)
 
-**Open hinted paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path opens it in a Neovim that is already running in the same tab (only that tab; a floating popup counts as the active tab) and focuses that pane. Relative paths resolve against the source pane's directory; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed. With no Neovim in the tab, the path is copied instead.
+**Open hinted paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path opens it in a Neovim that is already running in the same tab (only that tab; a floating popup counts as the active tab) and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed. With no Neovim in the tab, the path is copied instead.
+
+**Open a hinted directory with `cd`:** `OPEN` on a directory types `cd <directory>` and Enter at the shell prompt of the pane you started the hints from. The path is resolved the same way, so `./build` printed in the pane next door takes this shell to that pane's `build`. Nothing is typed unless your pane is at a shell prompt: not while a program is in its foreground (an editor, an agent, a running command), and never into a pane that was started with a command instead of a shell (a `[commands.*]` entry, a layout pane, a forked agent). The path is copied instead, and a toast says the pane is busy. Whatever is already on the prompt's line stays there, in front of the `cd`.
 
 **Neovim follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. The server only returns the same-tab pane PIDs (`FindEditor`); the CLI probes the Neovim socket and sends one non-blocking msgpack-rpc notification directly so high-frequency edits never touch the daemon loop:
 

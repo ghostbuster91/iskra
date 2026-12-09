@@ -1,7 +1,7 @@
 //! End-to-end scenarios: a user flow through PTY → server → IPC → GUI logic, asserted on what the
 //! GUI decoded and on the platform effects it asked for.
 
-use iskra_proto::{TabId, WireAgentState};
+use iskra_proto::{PaneId, TabId, WireAgentState};
 
 use super::headless::Harness;
 use crate::flash::{FlashMode, HintAction};
@@ -100,6 +100,346 @@ fn a_hint_yank_reaches_the_clipboard_and_pastes_back_into_the_pane() {
         .filter(|e| matches!(e, PlatformEffect::RequestPaste(_)))
         .count();
     assert_eq!(pastes, 1);
+}
+
+/// Split the window left/right and return `(left, right)`; the new right pane has focus and
+/// its first frame, so it can be hinted and searched.
+fn split_in_two(h: &mut Harness) -> (PaneId, PaneId) {
+    let left = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane with focus and a frame", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.panes.len() == 2).then_some(())?;
+        core.focused_pane
+            .filter(|p| *p != left && core.frames.contains_key(p))
+    });
+    (left, right)
+}
+
+/// Start hints from the focused pane, cycle to `action`, and return the label on the target
+/// in `pane` that reads `text`.
+fn start_hints(h: &mut Harness, action: HintAction, pane: PaneId, text: &str) -> String {
+    h.key("ctrl+shift+h");
+    h.wait_until("hint labels", |core, _| {
+        core.copy_mode.as_ref()?.flash.as_ref().map(|_| ())
+    });
+    let tabs = match action {
+        HintAction::Yank => 0,
+        HintAction::Paste => 1,
+        HintAction::Open => 2,
+        HintAction::Send => 3,
+        HintAction::Select => 4,
+    };
+    for _ in 0..tabs {
+        h.key("tab");
+    }
+    let what = format!("a {} hint on {text:?}", action.label());
+    h.wait_until(&what, |core, _| {
+        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
+        (hints.mode == FlashMode::Hints { action }).then_some(())?;
+        hints
+            .targets
+            .iter()
+            .find(|t| t.pane == pane && t.text == text)
+            .map(|t| t.label.clone())
+    })
+}
+
+fn wait_toast(h: &mut Harness, title: &str) {
+    h.wait_until(&format!("the toast {title:?}"), |core, _| {
+        core.toast
+            .as_ref()
+            .is_some_and(|t| t.title == title)
+            .then_some(())
+    });
+}
+
+/// Move focus to the pane on that side (`"left"` or `"right"`) and wait for it.
+fn focus_pane(h: &mut Harness, side: &str, pane: PaneId) {
+    h.key("ctrl+b");
+    h.key(side);
+    h.wait_until(&format!("focus on the {side} pane"), |core, _| {
+        (core.focused_pane == Some(pane)).then_some(())
+    });
+}
+
+/// A fresh directory holding `nested/`, which holds one file named `marker`. Returns the
+/// directory, by the path a shell that `cd`s there reports.
+fn dir_with_nested(name: &str, marker: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("iskra-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("nested")).expect("temp dir");
+    std::fs::write(dir.join("nested").join(marker), "").expect("marker file");
+    dir.canonicalize().expect("temp dir path")
+}
+
+#[test]
+fn opening_a_directory_hinted_in_another_pane_changes_into_it_here() {
+    let mut h = Harness::start("opening_a_directory_hinted_in_another_pane_changes_into_it_here");
+    let dir = dir_with_nested("open-dir", "marker-of-nested");
+    let (left, right) = split_in_two(&mut h);
+
+    // Only the left shell is in `dir`, so `./nested` means something there and nothing here.
+    focus_pane(&mut h, "left", left);
+    h.type_text(&format!("cd {} && echo ./nested\n", dir.display()));
+    h.wait_line("./nested");
+    focus_pane(&mut h, "right", right);
+
+    let label = start_hints(&mut h, HintAction::Open, left, "./nested");
+    h.type_text(&label);
+    wait_toast(&mut h, "Changed directory");
+
+    // The shell with focus went there: it lists what only that directory holds.
+    h.type_text("ls\n");
+    h.wait_line("marker-of-nested");
+    assert_eq!(h.core().focused_pane, Some(right), "focus stays put");
+    assert!(h.core().copy_mode.is_none(), "hints close after opening");
+}
+
+#[test]
+fn opening_a_hinted_directory_types_nothing_into_a_running_program() {
+    let mut h = Harness::start("opening_a_hinted_directory_types_nothing_into_a_running_program");
+    let dir = dir_with_nested("open-dir-busy", "marker-of-nested");
+    let pane = h.core().focused_pane.expect("attached");
+    // `cat` has the terminal: a `cd` typed now would be its input.
+    h.type_text(&format!("cd {} && echo ./nested && cat\n", dir.display()));
+    h.wait_line("./nested");
+
+    let label = start_hints(&mut h, HintAction::Open, pane, "./nested");
+    h.type_text(&label);
+    wait_toast(&mut h, "Pane is busy, no cd");
+
+    // The path is copied instead, and `cat` has echoed nothing.
+    assert_eq!(clipboard_sets(h.effects()), ["./nested"]);
+    let screen = h.screen();
+    let last = screen.lines().rfind(|row| !row.trim().is_empty());
+    assert_eq!(last.map(str::trim), Some("./nested"), "screen:\n{screen}");
+}
+
+#[test]
+fn a_hint_in_another_pane_is_sent_to_the_agent_with_focus() {
+    let mut h = Harness::start("a_hint_in_another_pane_is_sent_to_the_agent_with_focus");
+    let url = "https://example.org/e2e/send";
+    h.type_text(&format!("echo {url}\n"));
+    h.wait_line(url);
+    let (left, agent) = split_in_two(&mut h);
+    become_agent(&mut h, "idle");
+
+    // The pane showing the URL is the source, so the agent the hints were started in gets it.
+    let label = start_hints(&mut h, HintAction::Send, left, url);
+    h.type_text(&label);
+
+    h.wait_pane(agent, "the URL in the agent's pane", |screen| {
+        screen.contains(url)
+    });
+    wait_toast(&mut h, "Sent to agent");
+    assert_eq!(h.core().focused_pane, Some(agent), "focus stays put");
+}
+
+#[test]
+fn selecting_a_hint_in_another_pane_takes_focus_and_copy_mode_there() {
+    let mut h = Harness::start("selecting_a_hint_in_another_pane_takes_focus_and_copy_mode_there");
+    let url = "https://example.org/e2e/select";
+    h.type_text(&format!("echo {url}\n"));
+    h.wait_line(url);
+    let (left, _) = split_in_two(&mut h);
+
+    let label = start_hints(&mut h, HintAction::Select, left, url);
+    h.type_text(&label);
+    h.wait_until("focus on the pane selected in", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    let cm = h.core().copy_mode.as_ref().expect("copy mode on the pick");
+    assert_eq!(cm.pane, left);
+    assert!(cm.visual.is_some(), "the hinted text is selected");
+
+    // The selection is the hinted text: yanking it copies the URL.
+    h.type_text("y");
+    h.wait_until("the URL on the clipboard", |_, effects| {
+        effects
+            .contains(&PlatformEffect::SetClipboard(url.to_string()))
+            .then_some(())
+    });
+}
+
+#[test]
+fn a_link_hinted_in_another_pane_pastes_its_target_into_the_focused_one() {
+    let mut h =
+        Harness::start("a_link_hinted_in_another_pane_pastes_its_target_into_the_focused_one");
+    // A hyperlink whose visible text is not its target, so only the server knows the URI.
+    h.type_text(
+        "printf '\\033]8;;https://example.com/docs\\033\\\\docs-link\\033]8;;\\033\\\\\\n'\n",
+    );
+    h.wait_line("docs-link");
+    let (left, right) = split_in_two(&mut h);
+    h.type_text("echo pasted=");
+
+    // The server resolves the link in the pane showing it; the paste lands in this one.
+    let label = start_hints(&mut h, HintAction::Paste, left, "docs-link");
+    h.type_text(&label);
+    wait_toast(&mut h, "Pasted hint");
+
+    h.type_text("\n");
+    h.wait_line("pasted=https://example.com/docs");
+    assert_eq!(h.core().focused_pane, Some(right), "focus stays put");
+}
+
+#[test]
+fn a_hint_in_another_pane_pastes_into_the_focused_one() {
+    let mut h = Harness::start("a_hint_in_another_pane_pastes_into_the_focused_one");
+    let url = "https://example.org/e2e/left";
+    h.type_text(&format!("echo {url}\n"));
+    h.wait_line(url);
+    let (left, right) = split_in_two(&mut h);
+    h.type_text("echo pasted=");
+
+    // Hints cover the window by default, so the URL in the unfocused pane gets a label.
+    let label = start_hints(&mut h, HintAction::Paste, left, url);
+    h.type_text(&label);
+    h.wait_until("hints to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+
+    h.type_text("\n");
+    h.wait_line(&format!("pasted={url}"));
+    assert_eq!(h.core().focused_pane, Some(right), "focus stays put");
+}
+
+#[test]
+fn a_flash_jump_into_another_pane_takes_focus_and_copy_mode_there() {
+    let mut h = Harness::start("a_flash_jump_into_another_pane_takes_focus_and_copy_mode_there");
+    h.type_text("echo jump-zq-here\n");
+    h.wait_line("jump-zq-here");
+    let (left, right) = split_in_two(&mut h);
+
+    h.key("ctrl+shift+space");
+    h.type_text("zq");
+    let (label, col) = h.wait_until("a jump label in the other pane", |core, _| {
+        let cm = core.copy_mode.as_ref().filter(|cm| cm.pane == right)?;
+        let target = cm.flash.as_ref()?.targets.iter().find(|t| t.pane == left)?;
+        Some((target.label.clone(), target.start_col))
+    });
+    h.type_text(&label);
+
+    h.wait_until("focus on the pane jumped into", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    let cm = h
+        .core()
+        .copy_mode
+        .as_ref()
+        .expect("copy mode after the jump");
+    assert_eq!((cm.pane, cm.cursor.1), (left, col));
+    assert!(cm.flash.is_none(), "the jump ends the flash prompt");
+}
+
+#[test]
+fn copy_mode_p_pastes_a_line_from_another_pane_back_where_the_jump_started() {
+    let mut h =
+        Harness::start("copy_mode_p_pastes_a_line_from_another_pane_back_where_the_jump_started");
+    h.type_text("echo take-zq-this\n");
+    h.wait_line("take-zq-this");
+    let (left, right) = split_in_two(&mut h);
+    h.type_text("echo got=");
+
+    // Flash to the output line in the other pane (the lower of the two matches there).
+    h.key("ctrl+shift+space");
+    h.type_text("zq");
+    let label = h.wait_until("a jump label on the other pane's output", |core, _| {
+        let flash = core.copy_mode.as_ref()?.flash.as_ref()?;
+        let on_left = flash.targets.iter().filter(|t| t.pane == left);
+        on_left.max_by_key(|t| t.row).map(|t| t.label.clone())
+    });
+    h.type_text(&label);
+    h.wait_until("copy mode in the other pane", |core, _| {
+        (core.focused_pane == Some(left) && core.copy_mode.as_ref()?.pane == left).then_some(())
+    });
+
+    // `p` takes the line under the cursor back to the pane the jump came from.
+    h.type_text("p");
+    h.wait_until("focus back where the jump started", |core, _| {
+        (core.focused_pane == Some(right) && core.copy_mode.is_none()).then_some(())
+    });
+    h.type_text("\n");
+    h.wait_line("got=take-zq-this");
+}
+
+#[test]
+fn copy_mode_p_pastes_a_scrollback_line_into_its_own_prompt() {
+    let mut h = Harness::start("copy_mode_p_pastes_a_scrollback_line_into_its_own_prompt");
+    h.type_text("echo reuse-this-line\n");
+    h.wait_line("reuse-this-line");
+    h.type_text("echo again=");
+
+    // Entered here, copy mode has no pane to go back to: `p` pastes into this one.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.type_text("kp");
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+    h.type_text("\n");
+    h.wait_line("again=reuse-this-line");
+}
+
+#[test]
+fn copy_mode_p_pastes_a_selection_that_reaches_into_scrollback() {
+    let mut h = Harness::start("copy_mode_p_pastes_a_selection_that_reaches_into_scrollback");
+    let pane = h.core().focused_pane.expect("attached");
+    let dir = std::env::temp_dir().join(format!("iskra-paste-range-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let pasted = dir.join("pasted.txt");
+    // Enough lines to push `scroll-start` far above the viewport, so the text has to come from
+    // the server. `cat` then stores what the pane is sent, for the whole of it to be checked.
+    h.type_text(&format!(
+        "printf 'scroll-start\\n'; seq 1 120; printf 'scroll-end\\n'; cat > {}\n",
+        pasted.display()
+    ));
+    h.wait_line("scroll-end");
+
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    // Select from `scroll-end` up to the top of scrollback.
+    h.type_text("kVgg");
+    h.wait_until("scrolled to top of scrollback", |core, _| {
+        let sb = core.pane_scrollbars.get(&pane)?;
+        (sb.offset == 0 && core.frames.contains_key(&pane)).then_some(())
+    });
+    h.type_text("p");
+    h.wait_until("copy mode to close on the server's text", |core, _| {
+        (core.copy_mode.is_none() && core.pending_requests.is_empty()).then_some(())
+    });
+
+    // The paste ends without a line break; Enter hands `cat` its last line.
+    h.type_text("\n");
+    let numbers: Vec<String> = (1..=120).map(|n| n.to_string()).collect();
+    let expected = format!("scroll-start\n{}\nscroll-end\n", numbers.join("\n"));
+    h.wait_until("every selected line in the pane's input", |_, _| {
+        let got = std::fs::read_to_string(&pasted).ok()?;
+        got.ends_with(&expected).then_some(())
+    });
+}
+
+#[test]
+fn pane_scoped_hints_leave_the_other_panes_alone() {
+    let mut h = Harness::start("pane_scoped_hints_leave_the_other_panes_alone");
+    h.edit_config("[flash]\nscope = \"pane\"\n");
+    h.type_text("echo https://example.org/e2e/left\n");
+    h.wait_line("https://example.org/e2e/left");
+    let (_, right) = split_in_two(&mut h);
+    h.type_text("echo https://example.org/e2e/right\n");
+    h.wait_line("https://example.org/e2e/right");
+
+    h.key("ctrl+shift+h");
+    let panes = h.wait_until("hint labels", |core, _| {
+        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
+        hints
+            .targets
+            .iter()
+            .any(|t| t.text == "https://example.org/e2e/right")
+            .then(|| hints.targets.iter().map(|t| t.pane).collect::<Vec<_>>())
+    });
+    assert!(panes.iter().all(|p| *p == right), "got {panes:?}");
 }
 
 #[test]
@@ -379,6 +719,54 @@ fn the_wheel_scrolls_back_and_forward() {
 
     h.scroll(row, col, 5);
     h.wait_line("300");
+}
+
+#[test]
+fn keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amount() {
+    let mut h = Harness::start(
+        "keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amount",
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    // What the status bar says about the pane while it is scrolled back.
+    let position = |core: &super::AppCore| {
+        crate::renderer::scroll_position_label(*core.pane_scrollbars.get(&pane)?)
+    };
+    let history = {
+        let sb = h.core().pane_scrollbars[&pane];
+        sb.total - sb.len
+    };
+    assert_eq!(position(h.core()), None, "nothing to show at the bottom");
+
+    run_from_palette(&mut h, "scroll top", "Scroll: Jump to Top");
+    h.wait_until("the top of scrollback", |core, _| {
+        (core.pane_scrollbars.get(&pane)?.offset == 0).then_some(())
+    });
+    assert_eq!(
+        position(h.core()),
+        Some(format!("-{history} / {history} L · 100%"))
+    );
+
+    h.key("shift+end");
+    h.wait_until("the bottom again", |core, _| {
+        position(core).is_none().then_some(())
+    });
+    h.key("shift+home");
+    h.wait_until("the top of scrollback, by key", |core, _| {
+        (core.pane_scrollbars.get(&pane)?.offset == 0).then_some(())
+    });
+    h.key("shift+end");
+    h.wait_until("the bottom, by key", |core, _| {
+        position(core).is_none().then_some(())
+    });
+
+    // A binding can say how many lines it scrolls.
+    h.edit_config("[keys.direct]\n\"shift+page_up\" = \"scroll_up:3\"\n");
+    h.key("shift+page_up");
+    h.wait_until("three lines back", |core, _| {
+        (position(core)? == format!("-3 / {history} L · 1%")).then_some(())
+    });
 }
 
 /// Make the focused pane a stand-in agent: it reports `state` over OSC 7501 as Claude Code

@@ -1161,6 +1161,16 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::StartHints),
     );
     push(
+        "Scroll: Jump to Top of Scrollback".to_string(),
+        Some("Shift+Home".to_string()),
+        PaletteAction::Local(LocalAction::ScrollTop),
+    );
+    push(
+        "Scroll: Jump to Bottom of Scrollback".to_string(),
+        Some("Shift+End".to_string()),
+        PaletteAction::Local(LocalAction::ScrollBottom),
+    );
+    push(
         "Prompt: Jump to Previous Shell Prompt / Agent Turn".to_string(),
         Some("Ctrl+Shift+Up".to_string()),
         PaletteAction::Local(LocalAction::JumpPrompt(-1)),

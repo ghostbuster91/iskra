@@ -3,10 +3,13 @@
 //! All coordinates use absolute screen rows (`0..scrollbar.total`) so selections and
 //! cursor positions survive scrolling across arbitrary scrollback history.
 
+use iskra_config::FlashScope;
 use iskra_proto::{PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
 use iskra_vt::{CellWidth, Frame, Key};
 
-use crate::flash::{FlashMode, FlashOutcome, FlashSession, HintAction, HintKind};
+use crate::flash::{
+    FlashMode, FlashOutcome, FlashSession, FlashTarget, FlashView, HintAction, HintKind,
+};
 use crate::input::InputMods;
 use crate::selection::{SelectionMode, word_bounds_at};
 
@@ -98,12 +101,28 @@ pub enum CopyCommand {
     },
     /// Send the pane's notes to its agent (`C`).
     SendNotes,
+    /// Paste this text into the pane Copy Mode was reached from, and go back there (`p`).
+    PasteBackLocal(String),
+    /// The same for a selection that reaches into scrollback: the server extracts the text.
+    PasteBackRange {
+        start_row: u64,
+        start_col: u16,
+        end_row: u64,
+        end_col: u16,
+        mode: WireSelectionMode,
+    },
     /// Resolve an OSC 8 hyperlink cell on the server before applying `action` (`Yank`/`Paste`/`Open`/`Send`).
     HintHyperlink {
         row: u16,
         col: u16,
         action: HintAction,
         fallback: String,
+    },
+    /// A flash or hint label picked in another pane (`[flash] scope = "window"`): `App` moves
+    /// Copy Mode there, or carries out the hint action on its text.
+    PickInPane {
+        target: FlashTarget,
+        mode: FlashMode,
     },
 }
 
@@ -123,6 +142,9 @@ pub struct CopyMode {
     /// The selection a mouse copy just yanked and cleared; only the very next key (`c`) can
     /// still note it.
     pub last_mouse_selection: Option<VisualSelection>,
+    /// The pane a flash jump or hint `SELECT` brought Copy Mode here from. `p` pastes into it
+    /// and returns there; entered in this pane, `p` pastes into this one.
+    pub came_from: Option<PaneId>,
 }
 
 impl CopyMode {
@@ -149,6 +171,7 @@ impl CopyMode {
             flash: None,
             entered_for_prompt: false,
             last_mouse_selection: None,
+            came_from: None,
         }
     }
 
@@ -190,10 +213,18 @@ impl CopyMode {
         });
     }
 
-    pub fn enter_with_flash(pane: PaneId, frame: &Frame, sb: WireScrollbar) -> Self {
+    /// Enter with a flash jump prompt. `peers` are the other visible panes; a `Window` scope
+    /// labels them too.
+    pub fn enter_with_flash(
+        pane: PaneId,
+        frame: &Frame,
+        sb: WireScrollbar,
+        scope: FlashScope,
+        peers: &[FlashView<'_>],
+    ) -> Self {
         let mut cm = Self::enter(pane, frame, sb);
-        let origin = cm.viewport_cursor(frame, sb);
-        cm.flash = Some(FlashSession::new_search(origin));
+        let views = cm.flash_views(scope, frame, sb, peers);
+        cm.flash = Some(FlashSession::new_search(&views, scope));
         cm.entered_for_prompt = true;
         cm
     }
@@ -211,17 +242,49 @@ impl CopyMode {
         cm
     }
 
+    /// Enter with hint labels shown. `peers` as for [`Self::enter_with_flash`].
     pub fn enter_with_hints(
         pane: PaneId,
         frame: &Frame,
         sb: WireScrollbar,
+        scope: FlashScope,
+        peers: &[FlashView<'_>],
         action: HintAction,
     ) -> Self {
         let mut cm = Self::enter(pane, frame, sb);
-        let origin = cm.viewport_cursor(frame, sb);
-        cm.flash = Some(FlashSession::new_hints(frame, origin, action));
+        let views = cm.flash_views(scope, frame, sb, peers);
+        cm.flash = Some(FlashSession::new_hints(&views, scope, action));
         cm.entered_for_prompt = true;
         cm
+    }
+
+    /// Whether the active flash or hint session labels the other visible panes too. Its caller
+    /// then owes [`Self::handle_key`] and [`Self::on_frame_updated`] those panes as `peers`.
+    pub fn flash_spans_window(&self) -> bool {
+        self.flash
+            .as_ref()
+            .is_some_and(|fl| fl.scope == FlashScope::Window)
+    }
+
+    /// The panes a session of `scope` labels: this one first, ranked from the Copy Mode cursor,
+    /// then `peers` when it spans the window.
+    fn flash_views<'a>(
+        &self,
+        scope: FlashScope,
+        frame: &'a Frame,
+        sb: WireScrollbar,
+        peers: &[FlashView<'a>],
+    ) -> Vec<FlashView<'a>> {
+        let own = FlashView {
+            pane: self.pane,
+            frame,
+            origin: self.viewport_cursor(frame, sb),
+        };
+        let peers: &[FlashView<'a>] = match scope {
+            FlashScope::Pane => &[],
+            FlashScope::Window => peers,
+        };
+        std::iter::once(own).chain(peers.iter().copied()).collect()
     }
 
     /// Viewport-relative `(row, col)` of the Copy Mode cursor (clamped to current viewport).
@@ -396,7 +459,7 @@ impl CopyMode {
     }
 
     /// Clamp cursor/selection to this pane's current dimensions and refresh active Flash targets.
-    pub fn on_frame_updated(&mut self, frame: &Frame, sb: WireScrollbar) {
+    pub fn on_frame_updated(&mut self, frame: &Frame, sb: WireScrollbar, peers: &[FlashView<'_>]) {
         let max_row = sb.total.saturating_sub(1);
         let max_col = frame.cols.saturating_sub(1);
         self.cursor.0 = self.cursor.0.min(max_row);
@@ -412,14 +475,16 @@ impl CopyMode {
                 *wr = (*wr).min(max_col);
             }
         }
-        let origin = self.viewport_cursor(frame, sb);
-        if let Some(ref mut flash) = self.flash {
-            flash.origin = origin;
-            flash.recompute(frame);
+        if let Some(scope) = self.flash.as_ref().map(|fl| fl.scope) {
+            let views = self.flash_views(scope, frame, sb, peers);
+            if let Some(ref mut flash) = self.flash {
+                flash.recompute(&views);
+            }
         }
     }
 
-    /// Handle a key press/repeat while Copy Mode (or Flash / Hints / Search) is active.
+    /// Handle a key press/repeat while Copy Mode (or Flash / Hints / Search) is active. `peers`
+    /// are the other visible panes, needed while [`Self::flash_spans_window`].
     pub fn handle_key(
         &mut self,
         key: Key,
@@ -427,11 +492,13 @@ impl CopyMode {
         mods: &InputMods,
         frame: &Frame,
         sb: WireScrollbar,
+        peers: &[FlashView<'_>],
     ) -> CopyCommand {
         let mouse_selection = self.last_mouse_selection.take();
         // 1. Active Flash or Hints overlay consumes all keys first.
-        if self.flash.is_some() {
-            return self.handle_flash_key(key, utf8, mods, frame, sb);
+        if let Some(scope) = self.flash.as_ref().map(|fl| fl.scope) {
+            let views = self.flash_views(scope, frame, sb, peers);
+            return self.handle_flash_key(key, utf8, mods, &views, sb);
         }
 
         // 2. Active Search prompt input consumes keys next.
@@ -697,17 +764,19 @@ impl CopyMode {
                 }
                 self.build_yank_cmd(frame, sb)
             }
+            Some("p") => self.paste_back_selection(frame, sb),
             // `flash.nvim`-style jump & visual-selection extension!
+            // Started inside Copy Mode they stay in this pane: a selection cannot leave it.
             Some("s") => {
-                let origin = self.viewport_cursor(frame, sb);
-                self.flash = Some(FlashSession::new_search(origin));
+                let views = self.flash_views(FlashScope::Pane, frame, sb, &[]);
+                self.flash = Some(FlashSession::new_search(&views, FlashScope::Pane));
                 self.entered_for_prompt = false;
                 CopyCommand::Redraw
             }
             // `flash.nvim` Treesitter-like structured token hint selection (scoped to this pane).
             Some("S") => {
-                let origin = self.viewport_cursor(frame, sb);
-                let hints = FlashSession::new_hints(frame, origin, HintAction::Select);
+                let views = self.flash_views(FlashScope::Pane, frame, sb, &[]);
+                let hints = FlashSession::new_hints(&views, FlashScope::Pane, HintAction::Select);
                 if !hints.targets.is_empty() {
                     self.flash = Some(hints);
                     self.entered_for_prompt = false;
@@ -739,7 +808,7 @@ impl CopyMode {
         key: Key,
         utf8: Option<&str>,
         mods: &InputMods,
-        frame: &Frame,
+        views: &[FlashView<'_>],
         sb: WireScrollbar,
     ) -> CopyCommand {
         match key {
@@ -769,7 +838,7 @@ impl CopyMode {
                 let outcome = self
                     .flash
                     .as_mut()
-                    .map(|fl| fl.handle_backspace(frame))
+                    .map(|fl| fl.handle_backspace(views))
                     .unwrap_or(FlashOutcome::Cancelled);
                 if outcome == FlashOutcome::Cancelled {
                     self.flash = None;
@@ -811,7 +880,7 @@ impl CopyMode {
             let outcome = self
                 .flash
                 .as_mut()
-                .map(|fl| fl.handle_char(ch, frame))
+                .map(|fl| fl.handle_char(ch, views))
                 .unwrap_or(FlashOutcome::Cancelled);
             return self.apply_flash_outcome(outcome, sb);
         }
@@ -835,6 +904,9 @@ impl CopyMode {
             FlashOutcome::Picked { target, mode } => {
                 self.flash = None;
                 self.entered_for_prompt = false;
+                if target.pane != self.pane {
+                    return CopyCommand::PickInPane { target, mode };
+                }
                 let abs_row = sb.offset + u64::from(target.row);
                 match mode {
                     FlashMode::Search => {
@@ -911,10 +983,10 @@ impl CopyMode {
                 Key::KeyS => {
                     // Seamless handoff from Search bar -> Flash labels on visible viewport!
                     self.search.editing = false;
-                    let origin = self.viewport_cursor(frame, sb);
-                    let mut fl = FlashSession::new_search(origin);
+                    let views = self.flash_views(FlashScope::Pane, frame, sb, &[]);
+                    let mut fl = FlashSession::new_search(&views, FlashScope::Pane);
                     fl.query = self.search.query.clone();
-                    fl.recompute(frame);
+                    fl.recompute(&views);
                     self.flash = Some(fl);
                     return CopyCommand::Redraw;
                 }
@@ -1059,6 +1131,34 @@ impl CopyMode {
                 end_col,
                 mode,
             } => CopyCommand::NoteRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            },
+            other => other,
+        }
+    }
+
+    /// The selection, or like `y` the line under the cursor, as text for the pane Copy Mode was
+    /// reached from.
+    fn paste_back_selection(&mut self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        if self.visual.is_none() {
+            self.visual = Some(VisualSelection::new(
+                (self.cursor.0, 0),
+                SelectionMode::Line,
+            ));
+        }
+        match self.build_yank_cmd(frame, sb) {
+            CopyCommand::YankLocal(text) => CopyCommand::PasteBackLocal(text),
+            CopyCommand::YankRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+                mode,
+            } => CopyCommand::PasteBackRange {
                 start_row,
                 start_col,
                 end_row,
@@ -1330,13 +1430,13 @@ mod tests {
         let mods = InputMods::default();
 
         // Enter Copy Mode via Flash, jump to `beta`, press `v`, Flash to `delta`, press `y`!
-        let mut cm = CopyMode::enter_with_flash(PaneId(1), &frame, sb);
+        let mut cm = CopyMode::enter_with_flash(PaneId(1), &frame, sb, FlashScope::Pane, &[]);
         assert_eq!(
-            cm.handle_key(Key::KeyB, Some("b"), &mods, &frame, sb),
+            cm.handle_key(Key::KeyB, Some("b"), &mods, &frame, sb, &[]),
             CopyCommand::Redraw
         );
         assert_eq!(
-            cm.handle_key(Key::KeyE, Some("e"), &mods, &frame, sb),
+            cm.handle_key(Key::KeyE, Some("e"), &mods, &frame, sb, &[]),
             CopyCommand::Redraw
         );
         let lbl1 = cm.flash.as_ref().unwrap().targets[0]
@@ -1346,36 +1446,36 @@ mod tests {
             .unwrap();
         let lbl1_str = lbl1.to_string();
         assert_eq!(
-            cm.handle_key(Key::Unidentified, Some(&lbl1_str), &mods, &frame, sb),
+            cm.handle_key(Key::Unidentified, Some(&lbl1_str), &mods, &frame, sb, &[]),
             CopyCommand::Redraw
         );
         assert!(cm.flash.is_none());
         assert_eq!(cm.cursor, (0, 6)); // start of "beta"
 
         // Enter visual char mode & trigger second Flash to "delta".
-        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb);
-        cm.handle_key(Key::KeyS, Some("s"), &mods, &frame, sb);
-        cm.handle_key(Key::KeyD, Some("d"), &mods, &frame, sb);
-        cm.handle_key(Key::KeyE, Some("e"), &mods, &frame, sb);
+        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb, &[]);
+        cm.handle_key(Key::KeyS, Some("s"), &mods, &frame, sb, &[]);
+        cm.handle_key(Key::KeyD, Some("d"), &mods, &frame, sb, &[]);
+        cm.handle_key(Key::KeyE, Some("e"), &mods, &frame, sb, &[]);
         let lbl2 = cm.flash.as_ref().unwrap().targets[0]
             .label
             .chars()
             .next()
             .unwrap();
         let lbl2_str = lbl2.to_string();
-        cm.handle_key(Key::Unidentified, Some(&lbl2_str), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some(&lbl2_str), &mods, &frame, sb, &[]);
 
         // Because we were visually selecting forward, cursor lands on end_col of "de" (col 18)!
         // Wait: "de" matched cols 17..=18 -> yank gives "beta gamma de"!
         // Let's also verify full word match when typing "delta" -> "beta gamma delta".
-        cm.handle_key(Key::KeyS, Some("s"), &mods, &frame, sb);
+        cm.handle_key(Key::KeyS, Some("s"), &mods, &frame, sb, &[]);
         for ch in "delta".chars() {
             let s = ch.to_string();
-            cm.handle_key(Key::Unidentified, Some(&s), &mods, &frame, sb);
+            cm.handle_key(Key::Unidentified, Some(&s), &mods, &frame, sb, &[]);
         }
-        cm.handle_key(Key::Enter, None, &mods, &frame, sb);
+        cm.handle_key(Key::Enter, None, &mods, &frame, sb, &[]);
 
-        match cm.handle_key(Key::KeyY, Some("y"), &mods, &frame, sb) {
+        match cm.handle_key(Key::KeyY, Some("y"), &mods, &frame, sb, &[]) {
             CopyCommand::YankLocal(txt) => assert_eq!(txt, "beta gamma delta"),
             other => panic!("expected YankLocal, got {other:?}"),
         }
@@ -1392,10 +1492,10 @@ mod tests {
         let mods = InputMods::default();
         let mut cm = CopyMode::enter(PaneId(7), &frame, sb);
         cm.cursor = (10, 2);
-        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb);
+        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb, &[]);
         // Simulate scrolling up into earlier history.
         cm.cursor = (4, 1);
-        match cm.handle_key(Key::KeyY, Some("y"), &mods, &frame, sb) {
+        match cm.handle_key(Key::KeyY, Some("y"), &mods, &frame, sb, &[]) {
             CopyCommand::YankRange {
                 start_row,
                 start_col,
@@ -1423,20 +1523,20 @@ mod tests {
         let mut cm = CopyMode::enter(PaneId(1), &frame, sb);
         cm.cursor = (0, 0);
 
-        cm.handle_key(Key::Unidentified, Some("^"), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some("^"), &mods, &frame, sb, &[]);
         assert_eq!(cm.cursor.1, 2); // 'f'
 
-        cm.handle_key(Key::Unidentified, Some("w"), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some("w"), &mods, &frame, sb, &[]);
         assert_eq!(cm.cursor.1, 10); // '-'
 
-        cm.handle_key(Key::Unidentified, Some("w"), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some("w"), &mods, &frame, sb, &[]);
         assert_eq!(cm.cursor.1, 13); // 'b'
 
-        cm.handle_key(Key::Unidentified, Some("f"), &mods, &frame, sb);
-        cm.handle_key(Key::Unidentified, Some("("), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some("f"), &mods, &frame, sb, &[]);
+        cm.handle_key(Key::Unidentified, Some("("), &mods, &frame, sb, &[]);
         assert_eq!(cm.cursor.1, 16); // '('
 
-        cm.handle_key(Key::Unidentified, Some("b"), &mods, &frame, sb);
+        cm.handle_key(Key::Unidentified, Some("b"), &mods, &frame, sb, &[]);
         assert_eq!(cm.cursor.1, 13); // 'b'
     }
 
@@ -1449,10 +1549,11 @@ mod tests {
             len: 1,
         };
         let mods = InputMods::default();
-        let mut cm = CopyMode::enter_with_flash(PaneId(42), &wide_frame, wide_sb);
+        let mut cm =
+            CopyMode::enter_with_flash(PaneId(42), &wide_frame, wide_sb, FlashScope::Pane, &[]);
         cm.cursor = (4, 38);
         cm.visual = Some(VisualSelection::new((4, 35), SelectionMode::Char));
-        cm.handle_key(Key::KeyE, Some("e"), &mods, &wide_frame, wide_sb);
+        cm.handle_key(Key::KeyE, Some("e"), &mods, &wide_frame, wide_sb, &[]);
 
         // Simulate splitting the pane in half (40 cols -> 18 cols).
         let narrow_frame = frame_from_lines(&["left pane text and"], 18);
@@ -1461,7 +1562,7 @@ mod tests {
             offset: 2,
             len: 1,
         };
-        cm.on_frame_updated(&narrow_frame, narrow_sb);
+        cm.on_frame_updated(&narrow_frame, narrow_sb, &[]);
 
         assert_eq!(cm.pane, PaneId(42));
         assert!(cm.cursor.0 <= 2);
@@ -1479,37 +1580,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hints_stay_scoped_to_focused_pane_only() {
-        let pane_a_frame = frame_from_lines(&["visit https://example.org/a now"], 40);
-        let pane_b_frame = frame_from_lines(&["other https://example.org/b 9783726a"], 40);
+    /// Two panes side by side, each showing one URL; `PaneId(1)` is the one with focus.
+    fn two_panes_with_a_url_each() -> (Frame, Frame, WireScrollbar) {
         let sb = WireScrollbar {
             total: 1,
             offset: 0,
             len: 1,
         };
-        let mut cm = CopyMode::enter_with_hints(PaneId(1), &pane_a_frame, sb, HintAction::Yank);
+        (
+            frame_from_lines(&["visit https://example.org/a now"], 40),
+            frame_from_lines(&["other https://example.org/b"], 40),
+            sb,
+        )
+    }
+
+    #[test]
+    fn pane_scoped_hints_ignore_the_other_panes() {
+        let (here, there, sb) = two_panes_with_a_url_each();
+        let peers = [FlashView::at_cursor(PaneId(2), &there)];
+        let mut cm = CopyMode::enter_with_hints(
+            PaneId(1),
+            &here,
+            sb,
+            FlashScope::Pane,
+            &peers,
+            HintAction::Yank,
+        );
         let hints = cm.flash.as_ref().unwrap();
-        assert_eq!(cm.pane, PaneId(1));
+        assert!(!cm.flash_spans_window());
         assert_eq!(hints.targets.len(), 1);
         assert_eq!(hints.targets[0].text, "https://example.org/a");
-        assert!(hints.targets[0].end_col < pane_a_frame.cols);
 
-        // Even when another pane has hints, pressing a label on `cm` only ever acts on `PaneId(1)`.
-        assert_ne!(pane_a_frame.cells.len(), 0);
-        assert_ne!(pane_b_frame.cells.len(), 0);
         let lbl = hints.targets[0].label.clone();
         let cmd = cm.handle_key(
             Key::Unidentified,
             Some(&lbl),
             &InputMods::default(),
-            &pane_a_frame,
+            &here,
             sb,
+            &peers,
         );
         assert_eq!(
             cmd,
             CopyCommand::HintYank("https://example.org/a".to_string())
         );
+    }
+
+    #[test]
+    fn window_scoped_hints_label_the_other_panes_and_hand_their_picks_to_the_app() {
+        let (here, there, sb) = two_panes_with_a_url_each();
+        let peers = [FlashView::at_cursor(PaneId(2), &there)];
+        let mut cm = CopyMode::enter_with_hints(
+            PaneId(1),
+            &here,
+            sb,
+            FlashScope::Window,
+            &peers,
+            HintAction::Yank,
+        );
+        assert!(cm.flash_spans_window());
+        let hints = cm.flash.as_ref().unwrap();
+        // This pane's target comes first, so it keeps the label it has in a pane-scoped session.
+        let found: Vec<(PaneId, &str, &str)> = hints
+            .targets
+            .iter()
+            .map(|t| (t.pane, t.label.as_str(), t.text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (PaneId(1), "a", "https://example.org/a"),
+                (PaneId(2), "s", "https://example.org/b"),
+            ]
+        );
+
+        let cmd = cm.handle_key(
+            Key::Unidentified,
+            Some("s"),
+            &InputMods::default(),
+            &here,
+            sb,
+            &peers,
+        );
+        match cmd {
+            CopyCommand::PickInPane { target, mode } => {
+                assert_eq!(target.pane, PaneId(2));
+                assert_eq!(target.text, "https://example.org/b");
+                assert_eq!(
+                    mode,
+                    FlashMode::Hints {
+                        action: HintAction::Yank
+                    }
+                );
+            }
+            other => panic!("expected PickInPane, got {other:?}"),
+        }
+        assert!(cm.flash.is_none());
+    }
+
+    #[test]
+    fn p_hands_over_the_selection_or_the_cursor_line_for_pasting_back() {
+        let frame = frame_from_lines(&["first line", "second line"], 20);
+        let sb = WireScrollbar {
+            total: 2,
+            offset: 0,
+            len: 2,
+        };
+        let mods = InputMods::default();
+
+        // No selection: the line under the cursor, as `y` would take.
+        let mut cm = CopyMode::enter_at(PaneId(1), (1, 3));
+        assert_eq!(
+            cm.handle_key(Key::KeyP, Some("p"), &mods, &frame, sb, &[]),
+            CopyCommand::PasteBackLocal("second line".to_string())
+        );
+
+        // A selection: exactly that text.
+        let mut cm = CopyMode::enter_at(PaneId(1), (0, 0));
+        cm.handle_key(Key::KeyV, Some("v"), &mods, &frame, sb, &[]);
+        for _ in 0..4 {
+            cm.handle_key(Key::KeyL, Some("l"), &mods, &frame, sb, &[]);
+        }
+        assert_eq!(
+            cm.handle_key(Key::KeyP, Some("p"), &mods, &frame, sb, &[]),
+            CopyCommand::PasteBackLocal("first".to_string())
+        );
+    }
+
+    #[test]
+    fn flash_started_inside_copy_mode_stays_in_its_pane() {
+        let (here, there, sb) = two_panes_with_a_url_each();
+        let peers = [FlashView::at_cursor(PaneId(2), &there)];
+        let mods = InputMods::default();
+        let mut cm = CopyMode::enter(PaneId(1), &here, sb);
+        cm.handle_key(Key::KeyS, Some("s"), &mods, &here, sb, &peers);
+        for ch in ["o", "r", "g"] {
+            cm.handle_key(Key::Unidentified, Some(ch), &mods, &here, sb, &peers);
+        }
+        let flash = cm.flash.as_ref().unwrap();
+        assert!(!cm.flash_spans_window());
+        assert_eq!(flash.targets.len(), 1);
+        assert_eq!(flash.targets[0].pane, PaneId(1));
     }
 
     #[test]
@@ -1524,14 +1735,21 @@ mod tests {
             offset: 0,
             len: 1,
         };
-        let mut cm = CopyMode::enter_with_hints(PaneId(2), &frame, sb, HintAction::Yank);
+        let mut cm = CopyMode::enter_with_hints(
+            PaneId(2),
+            &frame,
+            sb,
+            FlashScope::Pane,
+            &[],
+            HintAction::Yank,
+        );
         // Tab twice: Yank -> Paste -> Open.
         assert_eq!(
-            cm.handle_key(Key::Tab, None, &InputMods::default(), &frame, sb),
+            cm.handle_key(Key::Tab, None, &InputMods::default(), &frame, sb, &[]),
             CopyCommand::Redraw
         );
         assert_eq!(
-            cm.handle_key(Key::Tab, None, &InputMods::default(), &frame, sb),
+            cm.handle_key(Key::Tab, None, &InputMods::default(), &frame, sb, &[]),
             CopyCommand::Redraw
         );
         let lbl = cm.flash.as_ref().unwrap().targets[0].label.clone();
@@ -1541,6 +1759,7 @@ mod tests {
             &InputMods::default(),
             &frame,
             sb,
+            &[],
         );
         assert_eq!(
             cmd,
@@ -1553,7 +1772,14 @@ mod tests {
         );
 
         // In `Select` mode, picking an OSC 8 hint selects the visible span directly.
-        let mut cm_sel = CopyMode::enter_with_hints(PaneId(2), &frame, sb, HintAction::Select);
+        let mut cm_sel = CopyMode::enter_with_hints(
+            PaneId(2),
+            &frame,
+            sb,
+            FlashScope::Pane,
+            &[],
+            HintAction::Select,
+        );
         let lbl = cm_sel.flash.as_ref().unwrap().targets[0].label.clone();
         assert_eq!(
             cm_sel.handle_key(
@@ -1562,6 +1788,7 @@ mod tests {
                 &InputMods::default(),
                 &frame,
                 sb,
+                &[],
             ),
             CopyCommand::Redraw
         );
@@ -1582,15 +1809,15 @@ mod tests {
         cm.cursor = (3, 2);
 
         assert_eq!(
-            cm.handle_key(Key::KeyY, Some("Y"), &mods, &frame, sb),
+            cm.handle_key(Key::KeyY, Some("Y"), &mods, &frame, sb, &[]),
             CopyCommand::YankCommandOutput { at_row: Some(3) }
         );
         assert_eq!(
-            cm.handle_key(Key::KeyO, Some("O"), &mods, &frame, sb),
+            cm.handle_key(Key::KeyO, Some("O"), &mods, &frame, sb, &[]),
             CopyCommand::SelectCommandOutput { at_row: Some(3) }
         );
         assert_eq!(
-            cm.handle_key(Key::KeyA, Some("a"), &mods, &frame, sb),
+            cm.handle_key(Key::KeyA, Some("a"), &mods, &frame, sb, &[]),
             CopyCommand::SendCommandOutput { at_row: Some(3) }
         );
 
