@@ -6542,7 +6542,30 @@ mod tests {
             Some(ServerMsg::PaneCreated { pane, .. }) => pane,
             other => panic!("expected PaneCreated, got {other:?}"),
         };
-        let dir = srv.dir().to_string_lossy().into_owned();
+        // A directory neither pane starts in, by the path `/proc` gives a process that is there.
+        let dir = srv.dir().join("entered");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        /// Poll the session's layout until `pane` is as `ready` wants it.
+        fn wait_pane(
+            rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>,
+            what: &str,
+            pane: PaneId,
+            ready: impl Fn(&PanePlacement) -> bool,
+        ) {
+            crate::testing::wait_until(what, || {
+                match rpc(ClientMsg::GetLayout {
+                    session: Some("cd".into()),
+                }) {
+                    Some(ServerMsg::LayoutUpdate(l)) => l
+                        .panes
+                        .iter()
+                        .any(|p| p.pane == pane && ready(p))
+                        .then_some(()),
+                    other => panic!("expected LayoutUpdate, got {other:?}"),
+                }
+            });
+        }
         let open_dir_in = |rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>, cd_pane| match rpc(
             ClientMsg::OpenInEditor {
                 pane: shell,
@@ -6559,11 +6582,18 @@ mod tests {
             WireOpenOutcome::ShellBusy,
             "a program a pane was started with is not a shell prompt"
         );
+        // Until the pane's child has become the shell there is no prompt to type at.
+        wait_pane(&mut rpc, "the shell to start", shell, |p| {
+            p.process.as_deref() == Some("sh")
+        });
         assert_eq!(
             open_dir_in(&mut rpc, shell),
             WireOpenOutcome::ChangedDir(shell)
         );
-        srv.wait_capture_contains(shell, &format!("cd {dir}"));
+        // The shell went there. What it echoes is not looked at: the line wraps in a narrow pane.
+        wait_pane(&mut rpc, "the shell to enter the directory", shell, |p| {
+            p.cwd.as_deref() == Some(dir.as_str())
+        });
 
         // The shell replaces itself with `cat`: same process, no longer a shell.
         let mut typist = srv.connect();
@@ -6591,17 +6621,8 @@ mod tests {
             },
         )
         .unwrap();
-        crate::testing::wait_until("the shell to become cat", || {
-            match rpc(ClientMsg::GetLayout {
-                session: Some("cd".into()),
-            }) {
-                Some(ServerMsg::LayoutUpdate(l)) => l
-                    .panes
-                    .iter()
-                    .any(|p| p.pane == shell && p.process.as_deref() == Some("cat"))
-                    .then_some(()),
-                other => panic!("expected LayoutUpdate, got {other:?}"),
-            }
+        wait_pane(&mut rpc, "the shell to become cat", shell, |p| {
+            p.process.as_deref() == Some("cat")
         });
         assert_eq!(open_dir_in(&mut rpc, shell), WireOpenOutcome::ShellBusy);
     }
