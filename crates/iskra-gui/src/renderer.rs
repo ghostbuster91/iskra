@@ -2204,7 +2204,16 @@ impl GpuRenderer {
                             && pane_placements.is_empty()
                             && chrome.theme_remap.is_none()
                             && chrome.selection.is_none_or(|s| s.pane != p.pane)
-                            && chrome.copy_mode.is_none_or(|cm| cm.pane != p.pane)
+                            // Copy Mode draws on its own pane, and a flash or hint session on
+                            // every pane it labels. Neither is in the cache key, so such a pane
+                            // is drawn afresh, and its cache entry dropped, while that lasts.
+                            && chrome.copy_mode.is_none_or(|cm| {
+                                cm.pane != p.pane
+                                    && cm
+                                        .flash
+                                        .as_ref()
+                                        .is_none_or(|flash| !flash.panes.contains(&p.pane))
+                            })
                             && chrome.yank_highlight.is_none_or(|yh| yh.pane != p.pane)
                             && chrome.hovered_link.is_none_or(|l| l.pane != p.pane);
                         let cache_key = PaneCacheKey {
