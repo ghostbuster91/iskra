@@ -102,6 +102,9 @@
               # zsh shell integration (OSC 133 prompt marks + OSC 7 cwd).
               install -Dm644 contrib/shell/iskra.plugin.zsh \
                 "$out/share/zsh/plugins/iskra/iskra.plugin.zsh"
+              # zsh completion, on fpath in any profile the package is installed in.
+              install -Dm644 contrib/shell/site-functions/_iskra \
+                "$out/share/zsh/site-functions/_iskra"
 
               # Neovim integration shims (follow mode, smart-splits, claudecode bridge).
               for f in contrib/nvim/*.lua; do
@@ -393,6 +396,20 @@
               test "$args" = "--plugin-dir ${pkg}/share/iskra/claude-plugin -p hello"
               touch $out
             '';
+
+          # Presses Tab in a real zsh with the installed completion function.
+          zsh-completion =
+            pkgs.runCommand "iskra-zsh-completion"
+              {
+                nativeBuildInputs = [
+                  pkgs.zsh
+                  pkgs.git
+                ];
+              }
+              ''
+                zsh -f ${./contrib/shell/test-completion.zsh} ${pkg}/share/zsh/site-functions
+                touch $out
+              '';
 
           iskra-fmt = pkgs.runCommand "iskra-fmt" { nativeBuildInputs = [ pkgs.rustfmt ]; } ''
             cd ${./.}

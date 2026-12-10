@@ -24,6 +24,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::SKILL;
     use crate::USAGE;
     use crate::wt::WT_USAGE;
@@ -238,6 +240,40 @@ mod tests {
                 "`iskra wt add` does not take `--nope`",
             ]
         );
+    }
+
+    const ZSH_COMPLETION: &str = include_str!("../../../contrib/shell/site-functions/_iskra");
+
+    /// The lines of the zsh array `name=( ... )` in the completion function.
+    fn zsh_array(name: &str) -> &'static str {
+        ZSH_COMPLETION
+            .split_once(&format!("local -a {name}=(\n"))
+            .and_then(|(_, rest)| rest.split_once("\n      )"))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("no `{name}` array in _iskra"))
+    }
+
+    #[test]
+    fn zsh_completion_offers_every_documented_command() {
+        let documented = |usage, depth: usize| -> BTreeSet<String> {
+            usage_entries(usage)
+                .into_iter()
+                .filter_map(|e| e.path.get(depth).cloned())
+                .filter(|v| is_word(v))
+                .collect()
+        };
+        let verbs: BTreeSet<String> = zsh_array("verbs")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(verbs, documented(USAGE, 0));
+
+        let subcommands: BTreeSet<String> = zsh_array("subcommands")
+            .lines()
+            .filter_map(|l| l.trim().trim_start_matches(['\'', '"']).split_once(':'))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        assert_eq!(subcommands, documented(WT_USAGE, 1));
     }
 
     #[test]

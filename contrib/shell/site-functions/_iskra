@@ -1,0 +1,150 @@
+#compdef iskra
+
+# zsh completion for the `iskra` CLI: every verb by name, and `iskra wt` in full, worktree handles
+# included. The directory has to be on `fpath` before `compinit` runs; the Nix package installs it
+# in share/zsh/site-functions, which is there already.
+#
+# Handles come from git, like `iskra wt` itself finds them, so completing never waits on the daemon.
+
+# `handle:branch` for each worktree, into `reply`. With `linked`, leave out the main checkout,
+# which `iskra wt remove` and `merge` refuse.
+_iskra_list_worktrees() {
+  local line wt_path branch
+  local -i bare=0 main_seen=0
+  reply=()
+  # The extra empty line ends the last record, whose own one `$(...)` strips.
+  for line in "${(@f)$(_call_program worktrees git worktree list --porcelain 2>/dev/null)}" ''; do
+    case $line in
+      'worktree '*) wt_path=${line#worktree } branch='(detached)' bare=0 ;;
+      'branch '*) branch=${${line#branch }#refs/heads/} ;;
+      bare) bare=1 ;;
+      '')
+        if [[ -n $wt_path ]] && (( ! bare )); then
+          if [[ $1 != linked ]] || (( main_seen )); then
+            reply+=("${${wt_path:t}//:/\\:}:$branch")
+          fi
+          main_seen=1
+        fi
+        wt_path=
+        ;;
+    esac
+  done
+}
+
+_iskra_worktrees() {
+  local -a reply
+  _iskra_list_worktrees
+  _describe -t worktrees worktree reply
+}
+
+_iskra_linked_worktrees() {
+  local -a reply
+  _iskra_list_worktrees linked
+  _describe -t worktrees worktree reply
+}
+
+_iskra_branches() {
+  local -a branches expl
+  # `_call_program` evaluates its arguments, so the format is quoted twice.
+  branches=(${(f)"$(_call_program branches git for-each-ref "--format='%(refname:short)'" refs/heads 2>/dev/null)"})
+  _wanted branches expl branch compadd -a branches
+}
+
+_iskra_wt() {
+  local curcontext=$curcontext state state_descr line
+  local -A opt_args
+  _arguments -C '1: :->subcommand' '*:: :->args' && return
+
+  case $state in
+    subcommand)
+      local -a subcommands=(
+        'add:create a worktree and open it in a tab'
+        'list:list worktrees with their tab and agent status'
+        'open:open a worktree in a tab, or switch to it'
+        'close:close the tab, keep the worktree'
+        'remove:remove the worktree, its branch and its tab'
+        'merge:merge the branch and clean up'
+        "finish:ask the worktree's agent to merge"
+        'path:print the worktree path'
+      )
+      _describe -t commands 'wt subcommand' subcommands
+      ;;
+    args)
+      curcontext="${curcontext%:*}-$words[1]:"
+      local -a open_opts=(
+        '(-l --layout)'{-l,--layout}'[layout from the config]:layout: '
+        '(-a --agent)'{-a,--agent}'[agent to start]:agent: '
+        '(-s --session)'{-s,--session}'[session to open the tab in]:session: '
+        '(-b --background)'{-b,--background}"[don't switch to the new tab]"
+      )
+      case $words[1] in
+        add)
+          _arguments $open_opts \
+            '--base[branch to start from]:branch:_iskra_branches' \
+            '--name[worktree directory name]:handle: ' \
+            '(-p --prompt -P --prompt-file)'{-p,--prompt}'[first prompt for the agent]:prompt: ' \
+            '(-p --prompt -P --prompt-file)'{-P,--prompt-file}'[read the prompt from a file]:file:_files' \
+            '--no-hooks[skip post_create hooks]' \
+            "--no-file-ops[don't copy or symlink files]" \
+            '--headless[create the worktree without a tab]' \
+            '--json[print JSON]' \
+            "--fork=-[fork a pane's agent conversation into it]::pane: " \
+            '1:branch:_iskra_branches'
+          ;;
+        list|ls) _arguments '--json[print JSON]' ;;
+        open) _arguments $open_opts '1:worktree:_iskra_worktrees' ;;
+        close|path) _arguments '1:worktree:_iskra_worktrees' ;;
+        remove|rm)
+          _arguments \
+            '(-f --force)'{-f,--force}'[remove it even with changes or an unmerged branch]' \
+            '--keep-branch[keep the git branch]' \
+            '1:worktree:_iskra_linked_worktrees'
+          ;;
+        merge)
+          _arguments \
+            '(--squash --merge)--rebase[rebase, then fast-forward]' \
+            '(--rebase --merge)--squash[squash into one commit]' \
+            '(--rebase --squash)--merge[create a merge commit]' \
+            '--into[branch to merge into]:branch:_iskra_branches' \
+            '--keep[keep the worktree afterwards]' \
+            '1:worktree:_iskra_linked_worktrees'
+          ;;
+        finish)
+          _arguments \
+            '(-p --pane)'{-p,--pane}'[pane of the agent to ask]:pane: ' \
+            '(-k --keep)'{-k,--keep}'[keep the worktree afterwards]' \
+            '1:worktree:_iskra_linked_worktrees'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_iskra() {
+  local curcontext=$curcontext state state_descr line
+  local -A opt_args
+  _arguments -C '1: :->verb' '*:: :->args' && return
+
+  case $state in
+    verb)
+      # `skill::tests` checks this list, and the `wt` one above, against the CLI's usage text.
+      local -a verbs=(
+        attach remote ensure-server ls layout status set-status set-agent-session set-turn editor
+        fork review handoff attention wait events input pick ui new-session resize-session new-tab
+        select-tab rename-tab close-tab move-tab split swap equalize zoom focus resize close-pane
+        popup close-popup send send-keys capture layout-apply wt skill theme reload-config config
+        trust untrust kill-session daemons stdio server
+      )
+      _describe -t commands 'iskra command' verbs
+      ;;
+    args)
+      curcontext="${curcontext%:*}-$words[1]:"
+      case $words[1] in
+        wt) _iskra_wt ;;
+        *) _default ;;
+      esac
+      ;;
+  esac
+}
+
+_iskra "$@"

@@ -143,6 +143,8 @@ Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --las
 - **NixOS:** the module above sources it when `programs.zsh.enable` is on, or by hand: `programs.zsh.interactiveShellInit = "source ${inputs.iskra}/contrib/shell/iskra.plugin.zsh";`
 - **Non-Nix (`.zshrc`):** `source /path/to/iskra/contrib/shell/iskra.plugin.zsh`
 
+Tab completion for the `iskra` CLI (commands, `iskra wt` options, worktree and branch names) comes with the Nix package. Without it, add `fpath=(/path/to/iskra/contrib/shell/site-functions $fpath)` to `.zshrc` before `compinit`.
+
 ### Claude Code plugin & hooks
 
 Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / `handoff`), and Neovim follow-mode edit events, plus `/iskra:merge`, `/iskra:supervise` (one agent watching over another until its task is done) and the `iskra` agent skill.

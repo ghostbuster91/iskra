@@ -129,6 +129,21 @@ source /path/to/iskra/contrib/shell/iskra.plugin.zsh
 Its `precmd` hook runs first, so it reads the real exit status even when a prompt theme (starship,
 p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading to turn it off.
 
+### Tab completion
+
+[contrib/shell/site-functions/_iskra](../contrib/shell/site-functions/_iskra) completes `iskra`
+commands, and for `iskra wt` also the options, worktree handles (with their branch) and branch
+names. `iskra wt remove <Tab>` and `merge` leave out the main checkout, which they refuse. The Nix
+package installs it in `share/zsh/site-functions`, so it works wherever the package is in your
+profile. Without Nix, put it on `fpath` before `compinit`:
+
+```zsh
+fpath=(/path/to/iskra/contrib/shell/site-functions $fpath)
+autoload -Uz compinit && compinit
+```
+
+`zsh -f contrib/shell/test-completion.zsh` checks it in a real zsh (also part of `nix flake check`).
+
 ---
 
 ## 2. Collapsible GPU Agent Sidebar & Live Session Switcher

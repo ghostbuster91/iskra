@@ -1,0 +1,64 @@
+#!/usr/bin/env zsh
+# Presses Tab in a real interactive zsh and checks what `_iskra` puts on the command line.
+# Usage: zsh -f contrib/shell/test-completion.zsh [site-functions dir]   (needs git)
+emulate -L zsh
+setopt err_exit no_unset
+zmodload zsh/zpty
+
+functions_dir=${1:-${0:A:h}/site-functions}
+functions_dir=${functions_dir:A}
+tmp=$(mktemp -d)
+trap 'zpty -d sh 2>/dev/null || true; rm -rf $tmp' EXIT
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_{AUTHOR,COMMITTER}_NAME=t GIT_{AUTHOR,COMMITTER}_EMAIL=t@t
+git init -q -b main $tmp/shop
+git -C $tmp/shop commit -q --allow-empty -m init
+git -C $tmp/shop worktree add -q -b feat/auth $tmp/wt/feat-auth
+git -C $tmp/shop worktree add -q -b fix/cart $tmp/wt/shop-cart
+
+export TERM=dumb
+zpty sh zsh -f -i
+send() { zpty -w sh "$1" }
+# Reads until the marker shows up; a hung shell fails instead of blocking forever.
+expect() {
+  local out= chunk
+  local -F deadline=$(( SECONDS + 20 ))
+  while [[ $out != *$1* ]]; do
+    (( SECONDS < deadline )) || { print -ru2 "timed out waiting for $1; got: ${(V)out}"; exit 1 }
+    if zpty -rt sh chunk; then out+=$chunk; else sleep 0.02; fi
+  done
+  REPLY=$out
+}
+typeset -F SECONDS
+# Ctrl+X Ctrl+L prints the command line in brackets and clears it.
+send "PS1=; unsetopt zle_bracketed_paste 2>/dev/null; fpath=(${(q)functions_dir} \$fpath)
+autoload -Uz compinit && compinit -u -d ${(q)tmp}/zcompdump
+setopt no_beep no_list_ambiguous
+show() { zle -I; print -r -- \"<[\$BUFFER]>\"; BUFFER= }; zle -N show; bindkey '^X^L' show
+cd ${(q)tmp}/shop; print rea''dy"
+expect ready
+
+integer failed=0
+check() {
+  zpty -wn sh "$1"$'\t\C-x\C-l'
+  expect ']>'
+  local got=${${REPLY##*<\[}%%\]>*}
+  if [[ $got == "$2" ]]; then
+    print -r -- "ok    $1<Tab> -> $got"
+  else
+    print -r -- "FAIL  $1<Tab> -> '$got', expected '$2'"
+    failed=1
+  fi
+}
+
+check 'iskra equ' 'iskra equalize '
+check 'iskra wt rem' 'iskra wt remove '
+check 'iskra wt remove f' 'iskra wt remove feat-auth '
+check 'iskra wt rm --force f' 'iskra wt rm --force feat-auth '
+# The main checkout (`shop`) can be opened but not removed.
+check 'iskra wt remove s' 'iskra wt remove shop-cart '
+check 'iskra wt path s' 'iskra wt path shop'
+check 'iskra wt remove --k' 'iskra wt remove --keep-branch '
+check 'iskra wt merge --into fe' 'iskra wt merge --into feat/auth '
+exit $failed
