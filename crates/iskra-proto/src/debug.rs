@@ -149,6 +149,8 @@ impl WireRequest {
         match self {
             Self::ExtractRange { .. } => "ExtractRange",
             Self::SendText { .. } => "SendText",
+            Self::ListCommandOutputs { .. } => "ListCommandOutputs",
+            Self::ExtractCommandOutput { .. } => "ExtractCommandOutput",
         }
     }
 }
@@ -162,6 +164,7 @@ impl WireReply {
             Self::Error { .. } => "Error",
             Self::SendRefused { .. } => "SendRefused",
             Self::ExtractedText { .. } => "ExtractedText",
+            Self::CommandOutputs { .. } => "CommandOutputs",
         }
     }
 
@@ -170,7 +173,7 @@ impl WireReply {
         match self {
             Self::Error { message } => Some(format!("message={message:?}")),
             Self::SendRefused { reason, .. } => Some(format!("reason={reason:?}")),
-            Self::Ok | Self::ExtractedText { .. } => None,
+            Self::Ok | Self::ExtractedText { .. } | Self::CommandOutputs { .. } => None,
         }
     }
 }

@@ -76,6 +76,11 @@ pub enum ModalOrigin {
     ReviewNotes(PaneId),
     /// Pick a past toast to copy; values are the toasts' full text.
     ToastHistory,
+    /// Pick a past command of `pane` to copy its output, from the server's listing `list`.
+    OutputHistory {
+        pane: PaneId,
+        list: u64,
+    },
     Remote(UiPromptId),
 }
 
@@ -642,6 +647,36 @@ impl UiModal {
         }
     }
 
+    /// Picker over `pane`'s past commands, newest first as the server listed them.
+    pub fn output_history_picker(
+        pane: PaneId,
+        list: u64,
+        outputs: Vec<iskra_proto::WireCommandOutput>,
+    ) -> Self {
+        let options = outputs
+            .into_iter()
+            .map(|o| {
+                let unit = if o.rows == 1 { "line" } else { "lines" };
+                WirePickOption {
+                    detail: Some(format!("{} {unit} · {}", o.rows, o.last_line)),
+                    value: o.command.clone(),
+                    label: o.command,
+                }
+            })
+            .collect();
+        Self {
+            origin: ModalOrigin::OutputHistory { pane, list },
+            kind: ModalKind::Pick(PickModalState::new(
+                "Command Output History (Enter copies)".to_string(),
+                Some("Filter commands…".to_string()),
+                String::new(),
+                options,
+                false,
+                false,
+            )),
+        }
+    }
+
     pub fn new_session_input() -> Self {
         Self {
             origin: ModalOrigin::NewSession,
@@ -1189,6 +1224,11 @@ fn build_command_palette_entries(
         "Prompt: Select Last Command Output / Agent Turn".to_string(),
         Some("Copy: O".to_string()),
         PaletteAction::Local(LocalAction::SelectLastOutput),
+    );
+    push(
+        "Prompt: Command Output History…".to_string(),
+        Some("picker".to_string()),
+        PaletteAction::Local(LocalAction::OutputHistory),
     );
     push(
         "Clipboard: Copy Selection".to_string(),

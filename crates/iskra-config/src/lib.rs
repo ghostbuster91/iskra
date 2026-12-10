@@ -507,6 +507,8 @@ pub enum ConfigAction {
     JumpPrompt(isize),
     YankLastOutput,
     SelectLastOutput,
+    /// List the focused pane's past commands, to copy the output of one.
+    OutputHistory,
     NewTab,
     NextTab,
     PrevTab,
@@ -1007,6 +1009,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpPrompt(1)),
         "yank_last_output" | "copy_last_output" => Ok(ConfigAction::YankLastOutput),
         "select_last_output" => Ok(ConfigAction::SelectLastOutput),
+        "output_history" | "command_outputs" => Ok(ConfigAction::OutputHistory),
         "new_tab" => Ok(ConfigAction::NewTab),
         "next_tab" => Ok(ConfigAction::NextTab),
         "prev_tab" => Ok(ConfigAction::PrevTab),

@@ -71,6 +71,29 @@ pub enum ExtractMode {
 #[derive(Clone)]
 pub struct CellText(CellTextInner);
 
+/// A command that printed something, found through its OSC 133 marks. Rows are absolute screen
+/// rows; see [`Terminal::command_outputs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub prompt_row: u64,
+    /// First and last row with output (inclusive).
+    pub start_row: u64,
+    pub end_row: u64,
+    /// The command as typed, on one line and cut to a length fit for a list.
+    pub command: String,
+    /// The last line of the output, treated the same way.
+    pub last_line: String,
+}
+
+/// `text` with every run of whitespace as one space, cut to 256 characters.
+fn one_line(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match joined.char_indices().nth(256) {
+        Some((cut, _)) => joined[..cut].to_string(),
+        None => joined,
+    }
+}
+
 #[derive(Clone)]
 enum CellTextInner {
     Inline { len: u8, buf: [u8; 15] },
@@ -1918,16 +1941,22 @@ impl Terminal {
 
     /// Start tracking row `y` of the active area (see [`Self::mark_cursor_row`]).
     pub fn mark_active_row(&mut self, y: u16) -> Option<MarkId> {
+        self.mark_point_row(ffi::GHOSTTY_POINT_TAG_ACTIVE, u32::from(y))
+    }
+
+    /// Start tracking the absolute screen row `row` (see [`Self::mark_cursor_row`]).
+    pub fn mark_screen_row(&mut self, row: u64) -> Option<MarkId> {
+        self.mark_point_row(ffi::GHOSTTY_POINT_TAG_SCREEN, u32::try_from(row).ok()?)
+    }
+
+    fn mark_point_row(&mut self, tag: c_int, y: u32) -> Option<MarkId> {
         if self.marks.len() >= MAX_TRACKED_MARKS {
             return None;
         }
         let point = ffi::GhosttyPoint {
-            tag: ffi::GHOSTTY_POINT_TAG_ACTIVE,
+            tag,
             value: ffi::GhosttyPointValue {
-                coordinate: ffi::GhosttyPointCoordinate {
-                    x: 0,
-                    y: u32::from(y),
-                },
+                coordinate: ffi::GhosttyPointCoordinate { x: 0, y },
             },
         };
         let mut tracked: ffi::GhosttyTrackedGridRef = ptr::null_mut();
@@ -2271,18 +2300,115 @@ impl Terminal {
             }
             r += 1;
         }
-        let mut first_out: Option<u64> = None;
-        let mut last_out: Option<u64> = None;
-        for row in r..block_end {
+        // Only the ends are classified: reading every cell of a long output is slow.
+        let is_output = |&row: &u64| {
             let (is_header, has_output) = self.classify_semantic_row(row);
-            if !is_header && has_output {
-                if first_out.is_none() {
-                    first_out = Some(row);
+            !is_header && has_output
+        };
+        let first_out = (r..block_end).find(is_output)?;
+        let last_out = (first_out..block_end).rev().find(is_output)?;
+        Some((first_out, last_out))
+    }
+
+    /// The commands on screen and in scrollback that printed something, newest first, at most
+    /// `max` of them (OSC 133). A command still running counts once it has output.
+    pub fn command_outputs(&self, max: usize) -> Vec<CommandOutput> {
+        let mut found = Vec::new();
+        let mut block_end = self.scrollbar().total;
+        while found.len() < max && block_end > 0 {
+            let Some(prompt_row) = self.prev_prompt_row(block_end - 1) else {
+                break;
+            };
+            found.extend(self.command_output_in_block(prompt_row, block_end));
+            block_end = prompt_row;
+        }
+        found
+    }
+
+    /// The command whose OSC 133 prompt starts on `prompt_row`, if it printed something.
+    pub fn command_output_at_prompt(&self, prompt_row: u64) -> Option<CommandOutput> {
+        if self.row_semantic_prompt(prompt_row) != ffi::GHOSTTY_ROW_SEMANTIC_PROMPT {
+            return None;
+        }
+        let block_end = self.next_prompt_row(prompt_row, self.scrollbar().total);
+        self.command_output_in_block(prompt_row, block_end)
+    }
+
+    fn command_output_in_block(&self, prompt_row: u64, block_end: u64) -> Option<CommandOutput> {
+        let (start_row, end_row) = self.output_span_in_prompt_block(prompt_row, block_end)?;
+        Some(CommandOutput {
+            prompt_row,
+            start_row,
+            end_row,
+            command: self.command_line_text(prompt_row, start_row),
+            last_line: one_line(&self.screen_row_text(end_row)),
+        })
+    }
+
+    /// What was typed at the prompt in `prompt_row..output_row`, on one line. A shell that does
+    /// not mark its input (no `OSC 133;B`) gives the prompt's last line instead.
+    fn command_line_text(&self, prompt_row: u64, output_row: u64) -> String {
+        const MAX_ROWS: u64 = 32;
+        let rows = prompt_row..output_row.min(prompt_row + MAX_ROWS);
+        let mut typed = String::new();
+        for row in rows.clone() {
+            let cells = self.read_screen_row_cells(row).unwrap_or_default();
+            let mut wrapped = false;
+            for (x, (text, width)) in (0u16..).zip(&cells) {
+                if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                    continue;
                 }
-                last_out = Some(row);
+                let is_input =
+                    self.cell_semantic_content(row, x) == ffi::GHOSTTY_CELL_SEMANTIC_INPUT;
+                let text = text.as_str();
+                wrapped = is_input && !text.is_empty();
+                if is_input {
+                    typed.push_str(if text.is_empty() { " " } else { text });
+                }
+            }
+            // A row filled to its last column goes on in the next one.
+            if !wrapped {
+                typed.push(' ');
             }
         }
-        first_out.zip(last_out)
+        let typed = one_line(&typed);
+        if !typed.is_empty() {
+            return typed;
+        }
+        rows.rev()
+            .map(|row| one_line(&self.screen_row_text(row)))
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+    }
+
+    fn screen_row_text(&self, row: u64) -> String {
+        self.extract_screen_range(row, 0, row, u16::MAX, ExtractMode::Line)
+    }
+
+    fn cell_semantic_content(&self, row: u64, x: u16) -> c_int {
+        let mut sem: c_int = ffi::GHOSTTY_CELL_SEMANTIC_OUTPUT;
+        let Ok(y) = u32::try_from(row) else {
+            return sem;
+        };
+        let point = ffi::GhosttyPoint {
+            tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
+            value: ffi::GhosttyPointValue {
+                coordinate: ffi::GhosttyPointCoordinate { x, y },
+            },
+        };
+        let mut gref = ffi::GhosttyGridRef::default();
+        let mut cell: ffi::GhosttyCell = 0;
+        unsafe {
+            if ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) == ffi::GHOSTTY_SUCCESS
+                && ffi::ghostty_grid_ref_cell(&gref, &mut cell) == ffi::GHOSTTY_SUCCESS
+            {
+                let key = ffi::GHOSTTY_CELL_DATA_SEMANTIC_CONTENT;
+                let mut val: *mut c_void = (&mut sem as *mut c_int).cast();
+                let mut written: usize = 0;
+                ffi::ghostty_cell_get_multi(cell, 1, &key, &mut val, &mut written);
+            }
+        }
+        sem
     }
 
     /// Absolute screen row of the nearest OSC 133 prompt at or above `row`.
@@ -4454,6 +4580,38 @@ mod tests {
             .extract_command_output(Some(sr1 + 1))
             .expect("first command output from body");
         assert_eq!(text1_from_body, "out1 line a\n\nout1 line b");
+
+        // The list has both commands, newest first, without the idle prompt.
+        let listed = term.command_outputs(10);
+        let commands: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|o| (o.command.as_str(), o.last_line.as_str()))
+            .collect();
+        assert_eq!(
+            commands,
+            vec![
+                ("false_cmd", "err line 2"),
+                ("echo first_command_that_wraps_line", "out1 line b"),
+            ]
+        );
+        assert_eq!((listed[1].start_row, listed[1].end_row), (sr1, er1));
+        assert_eq!(term.command_outputs(1), listed[..1]);
+        assert_eq!(
+            term.command_output_at_prompt(listed[1].prompt_row).as_ref(),
+            Some(&listed[1])
+        );
+        assert_eq!(term.command_output_at_prompt(sr1), None, "not a prompt row");
+    }
+
+    #[test]
+    fn lists_the_prompt_line_of_a_shell_that_does_not_mark_its_input() {
+        let mut term = Terminal::new(40, 6, 10, 20).expect("terminal init");
+        term.vt_write(
+            b"\x1b]133;A\x07$ make all\r\n\x1b]133;C\x07built\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        let listed = term.command_outputs(10);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].command, "$ make all");
     }
 
     #[test]

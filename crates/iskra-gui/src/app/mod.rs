@@ -100,6 +100,10 @@ pub enum ExtractFor {
 pub enum PendingRequest {
     /// Text selected on `pane`.
     Extract { pane: PaneId, purpose: ExtractFor },
+    /// The past commands of `pane`, to pick one from.
+    ListOutputs { pane: PaneId },
+    /// The output of the command picked from that list.
+    CopyOutput { pane: PaneId },
     /// A paste into an agent pane.
     AgentSend {
         target: agent_send::AgentCandidate,
@@ -1633,9 +1637,12 @@ impl AppCore {
             WireEventKind::PaneExited { pane, .. } => {
                 self.reply_notes.remove(&pane);
                 self.notes_sending.remove(&pane);
-                self.pending_requests.retain(
-                    |_, r| !matches!(r, PendingRequest::Extract { pane: p, .. } if *p == pane),
-                );
+                self.pending_requests.retain(|_, r| match r {
+                    PendingRequest::Extract { pane: p, .. }
+                    | PendingRequest::ListOutputs { pane: p }
+                    | PendingRequest::CopyOutput { pane: p } => *p != pane,
+                    PendingRequest::AgentSend { .. } => true,
+                });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
                     if self
@@ -3227,6 +3234,37 @@ impl AppCore {
             PendingRequest::AgentSend { target, notes } => {
                 self.finish_agent_paste(&target, notes, reply)
             }
+            PendingRequest::ListOutputs { pane } => self.open_output_history(pane, reply),
+            PendingRequest::CopyOutput { .. } => match reply {
+                WireReply::ExtractedText { text, .. } => self.finish_yank(text, false),
+                WireReply::Error { message } => {
+                    self.show_toast("Output not copied", message, Duration::from_millis(2600));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// Open the picker over the past commands of `pane` the server listed. A list that arrives
+    /// while another dialog is open doesn't replace it.
+    fn open_output_history(&mut self, pane: PaneId, reply: WireReply) {
+        if self.modal.is_some() {
+            return;
+        }
+        match reply {
+            WireReply::CommandOutputs { list, outputs, .. } if !outputs.is_empty() => {
+                self.modal = Some(UiModal::output_history_picker(pane, list, outputs));
+                self.request_redraw();
+            }
+            WireReply::CommandOutputs { .. } => self.show_toast(
+                "Command outputs",
+                "None found (needs OSC 133 shell integration)",
+                Duration::from_millis(2600),
+            ),
+            WireReply::Error { message } => {
+                self.show_toast("Command outputs", message, Duration::from_millis(2600));
+            }
+            _ => {}
         }
     }
 
@@ -3261,7 +3299,7 @@ impl AppCore {
             WireReply::Error { message } => {
                 self.show_toast("Not sent to agent", message, Duration::from_millis(2600))
             }
-            WireReply::ExtractedText { .. } => {}
+            WireReply::ExtractedText { .. } | WireReply::CommandOutputs { .. } => {}
         }
         self.request_redraw();
     }
@@ -4276,6 +4314,14 @@ impl AppCore {
                             self.set_clipboard_text(text);
                         }
                     }
+                    ModalOrigin::OutputHistory { pane, list } => {
+                        if let Some(index) = indices.first().and_then(|&i| u32::try_from(i).ok()) {
+                            self.request(
+                                WireRequest::ExtractCommandOutput { pane, list, index },
+                                PendingRequest::CopyOutput { pane },
+                            );
+                        }
+                    }
                     ModalOrigin::ReviewNotes(pane) => {
                         let drop: HashSet<u64> =
                             values.iter().filter_map(|v| v.parse().ok()).collect();
@@ -4641,6 +4687,18 @@ impl AppCore {
                         yank: false,
                         source: WireBlockSource::Any,
                     });
+                }
+            }
+            LocalAction::OutputHistory if action == WireKeyAction::Press => {
+                if let Some(pane) = self.focused_pane {
+                    if sidebar_focused {
+                        self.sidebar.unfocus_dock();
+                    }
+                    self.mouse_drag = None;
+                    self.request(
+                        WireRequest::ListCommandOutputs { pane },
+                        PendingRequest::ListOutputs { pane },
+                    );
                 }
             }
             LocalAction::NewTab if action == WireKeyAction::Press => {

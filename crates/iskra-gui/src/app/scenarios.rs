@@ -1601,6 +1601,63 @@ fn a_notification_that_has_gone_is_read_back_and_copied_from_the_history() {
 }
 
 #[test]
+fn the_output_of_an_earlier_command_is_found_by_name_and_copied() {
+    let mut h = Harness::start("the_output_of_an_earlier_command_is_found_by_name_and_copied");
+
+    // No command has been marked yet.
+    run_from_palette(&mut h, "output history", "Prompt: Command Output History");
+    h.wait_until("the nothing-found toast", |core, _| {
+        (core.toast.as_ref()?.title == "Command outputs").then_some(())
+    });
+    assert!(h.core().modal.is_none(), "no picker over an empty list");
+
+    // Three finished commands, marked with OSC 133 as shell integration would.
+    h.type_text(concat!(
+        "run() { printf \"\\033]133;A\\007\\$ \\033]133;B\\007$1\\r\\n",
+        "\\033]133;C\\007$2\\r\\n\\033]133;D;0\\007\"; }; clear; ",
+        "run 'make test' 'compiling\\r\\n7 passed'; run 'git status' 'nothing to commit'; ",
+        "run 'ls docs' 'adr plans'; printf '\\033]133;A\\007'\n",
+    ));
+    h.wait_line("adr plans");
+
+    run_from_palette(&mut h, "output history", "Prompt: Command Output History");
+    let rows = h.wait_until("the list of past commands", |core, _| {
+        let modal = core.modal.as_ref()?;
+        match (&modal.origin, &modal.kind) {
+            (ModalOrigin::OutputHistory { .. }, ModalKind::Pick(pick)) => Some(
+                pick.options
+                    .iter()
+                    .map(|o| (o.label.clone(), o.detail.clone().unwrap_or_default()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        }
+    });
+    let expected = [
+        ("ls docs", "1 line · adr plans"),
+        ("git status", "1 line · nothing to commit"),
+        ("make test", "2 lines · 7 passed"),
+    ];
+    assert_eq!(
+        rows,
+        expected.map(|(command, detail)| (command.to_string(), detail.to_string()))
+    );
+
+    // Neither the last command nor the one before: filter to it, and Enter copies all it printed.
+    h.type_text("test");
+    h.wait_until("the picker on the first command", |core, _| {
+        (core.modal.as_ref()?.highlighted_label()? == "make test").then_some(())
+    });
+    h.key("enter");
+    h.wait_until("its output on the clipboard", |_, effects| {
+        clipboard_sets(effects)
+            .contains(&"compiling\n7 passed")
+            .then_some(())
+    });
+    assert!(h.core().modal.is_none(), "the picker closes after copying");
+}
+
+#[test]
 fn a_server_that_goes_away_is_reported_with_its_log() {
     let mut h = Harness::start("a_server_that_goes_away_is_reported_with_its_log");
     // The daemon's log, opened the way whoever starts a daemon opens it (ADR-0021).

@@ -25,6 +25,8 @@ pub enum LocalAction {
     JumpPrompt(isize),
     YankLastOutput,
     SelectLastOutput,
+    /// List the focused pane's past commands; Enter copies the output of one.
+    OutputHistory,
     NewTab,
     NextTab,
     PrevTab,
@@ -88,6 +90,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::JumpPrompt(d) => Some(LocalAction::JumpPrompt(d)),
         ConfigAction::YankLastOutput => Some(LocalAction::YankLastOutput),
         ConfigAction::SelectLastOutput => Some(LocalAction::SelectLastOutput),
+        ConfigAction::OutputHistory => Some(LocalAction::OutputHistory),
         ConfigAction::NewTab => Some(LocalAction::NewTab),
         ConfigAction::NextTab => Some(LocalAction::NextTab),
         ConfigAction::PrevTab => Some(LocalAction::PrevTab),

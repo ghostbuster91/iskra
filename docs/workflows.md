@@ -264,6 +264,25 @@ iskra resize-session t 60x20                          # then check how the TUI r
 
 ---
 
+## 3.6b. Copy the Output of an Earlier Command
+
+The palette's `Prompt: Command Output History` (action `output_history`, no default key) lists the
+focused pane's past commands, newest first, with how many rows each printed and its last line. Type
+to filter by command or last line; `Enter` copies everything the picked command printed. It needs
+OSC 133 shell integration and lists up to 200 commands that printed something and are still in
+scrollback. Agent replies are not listed (§3.8).
+
+```toml
+[keys.leader_bindings]
+"y" = "output_history"
+```
+
+If the output left scrollback, or the pane was resized while the list was open, a toast says so and
+nothing is copied. To find an output by its contents, search in copy mode (`/`) and press `Y` on a
+match.
+
+---
+
 ## 3.7. Send Command Output to an Agent
 
 Hand a failing test or build to the agent in the same tab without copy-paste. It needs OSC 133 shell

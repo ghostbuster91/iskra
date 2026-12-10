@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1660,15 +1660,47 @@ pub enum WireRequest {
         bracketed: bool,
         require_bracketed: bool,
     },
+    /// List the pane's commands that printed something (OSC 133), newest first. Answered with
+    /// [`WireReply::CommandOutputs`].
+    ListCommandOutputs { pane: PaneId },
+    /// The whole output of entry `index` of the listing `list`. Answered with
+    /// [`WireReply::ExtractedText`], or `Error` when the output has left scrollback, the pane was
+    /// resized, or the pane was listed again since.
+    ExtractCommandOutput { pane: PaneId, list: u64, index: u32 },
+}
+
+/// One command in a [`WireReply::CommandOutputs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCommandOutput {
+    /// The command as typed, on one line.
+    pub command: String,
+    /// The last line it printed.
+    pub last_line: String,
+    /// Screen rows its output takes.
+    pub rows: u32,
 }
 
 /// Answer to a [`ClientMsg::Request`], carried by [`ServerMsg::Reply`] (ADR-0018).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireReply {
     Ok,
-    Error { message: String },
-    SendRefused { pane: PaneId, reason: String },
-    ExtractedText { pane: PaneId, text: String },
+    Error {
+        message: String,
+    },
+    SendRefused {
+        pane: PaneId,
+        reason: String,
+    },
+    ExtractedText {
+        pane: PaneId,
+        text: String,
+    },
+    CommandOutputs {
+        pane: PaneId,
+        /// Names this listing in [`WireRequest::ExtractCommandOutput`].
+        list: u64,
+        outputs: Vec<WireCommandOutput>,
+    },
 }
 
 impl WireReply {
@@ -1679,6 +1711,10 @@ impl WireReply {
             Self::Error { message } => ServerMsg::Error { message },
             Self::SendRefused { pane, reason } => ServerMsg::SendRefused { pane, reason },
             Self::ExtractedText { pane, text } => ServerMsg::ExtractedText { pane, text },
+            // Only a wrapped request asks for these.
+            Self::CommandOutputs { .. } => ServerMsg::Error {
+                message: "command outputs are only listed in a reply".to_string(),
+            },
         }
     }
 }

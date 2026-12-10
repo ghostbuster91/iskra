@@ -42,6 +42,7 @@ use crate::convert::{
 };
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
+use crate::outputs::{self, ListedOutputs};
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
@@ -181,6 +182,8 @@ struct Pane {
     agent_session: Option<Box<WireAgentSession>>,
     /// Agent turns (`OSC 7502` / `iskra set-turn`), created on the first turn message.
     turns: Option<Box<PaneTurns>>,
+    /// The past command outputs a client listed last (`WireRequest::ListCommandOutputs`).
+    listed_outputs: Option<ListedOutputs>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
@@ -3088,6 +3091,23 @@ impl ServerState {
                 p.immediate_flush_requested = true;
                 WireReply::Ok
             }
+            WireRequest::ListCommandOutputs { pane } => match self.panes.get_mut(&pane) {
+                Some(p) => outputs::list(pane, &mut p.terminal, p.cols, &mut p.listed_outputs),
+                None => not_found(pane),
+            },
+            WireRequest::ExtractCommandOutput { pane, list, index } => {
+                match self.panes.get(&pane) {
+                    Some(p) => outputs::extract(
+                        pane,
+                        &p.terminal,
+                        p.cols,
+                        p.listed_outputs.as_ref(),
+                        list,
+                        index,
+                    ),
+                    None => not_found(pane),
+                }
+            }
         }
     }
 
@@ -3254,6 +3274,7 @@ impl ServerState {
                 status_store: ProgramStatusStore::default(),
                 agent_session: None,
                 turns: None,
+                listed_outputs: None,
                 scrolled_up: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
