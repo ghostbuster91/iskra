@@ -104,6 +104,12 @@ pub enum PendingRequest {
     ListOutputs { pane: PaneId },
     /// The output of the command picked from that list.
     CopyOutput { pane: PaneId },
+    /// Where copy mode's cursor goes on `pane`: `delta` prompts away from row `from`.
+    PromptJump {
+        pane: PaneId,
+        from: u64,
+        delta: isize,
+    },
     /// A paste into an agent pane.
     AgentSend {
         target: agent_send::AgentCandidate,
@@ -1640,7 +1646,8 @@ impl AppCore {
                 self.pending_requests.retain(|_, r| match r {
                     PendingRequest::Extract { pane: p, .. }
                     | PendingRequest::ListOutputs { pane: p }
-                    | PendingRequest::CopyOutput { pane: p } => *p != pane,
+                    | PendingRequest::CopyOutput { pane: p }
+                    | PendingRequest::PromptJump { pane: p, .. } => *p != pane,
                     PendingRequest::AgentSend { .. } => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -3234,6 +3241,11 @@ impl AppCore {
             PendingRequest::AgentSend { target, notes } => {
                 self.finish_agent_paste(&target, notes, reply)
             }
+            PendingRequest::PromptJump { pane, delta, .. } => {
+                if let WireReply::PromptRow { row, .. } = reply {
+                    self.finish_prompt_jump(pane, delta, row);
+                }
+            }
             PendingRequest::ListOutputs { pane } => self.open_output_history(pane, reply),
             PendingRequest::CopyOutput { .. } => match reply {
                 WireReply::ExtractedText { text, .. } => self.finish_yank(text, false),
@@ -3242,6 +3254,59 @@ impl AppCore {
                 }
                 _ => {}
             },
+        }
+    }
+
+    /// Ask the server where the prompt `delta` away from copy mode's cursor is. A jump still
+    /// waiting for its answer is replaced by one that covers both, so quick presses add up.
+    fn start_prompt_jump(&mut self, pane: PaneId, delta: isize) {
+        let Some(cursor_row) = self
+            .copy_mode
+            .as_ref()
+            .filter(|cm| cm.pane == pane)
+            .map(|cm| cm.cursor.0)
+        else {
+            return;
+        };
+        let waiting = self.pending_requests.iter().find_map(|(id, r)| match r {
+            PendingRequest::PromptJump {
+                pane: p,
+                from,
+                delta,
+            } if *p == pane => Some((*id, *from, *delta)),
+            _ => None,
+        });
+        let (from, delta) = match waiting {
+            Some((id, from, before)) => {
+                self.pending_requests.remove(&id);
+                (from, before.saturating_add(delta))
+            }
+            None => (cursor_row, delta),
+        };
+        self.request(
+            WireRequest::FindPrompt {
+                pane,
+                from_row: from,
+                delta,
+            },
+            PendingRequest::PromptJump { pane, from, delta },
+        );
+    }
+
+    /// Move copy mode's cursor to the prompt the server found. With none below, it goes to the
+    /// last row; with none above, it stays.
+    fn finish_prompt_jump(&mut self, pane: PaneId, delta: isize, row: Option<u64>) {
+        let Some(frame) = self.frames.get(&pane).cloned() else {
+            return;
+        };
+        let sb = self.pane_scrollbar(pane, &frame);
+        let Some(row) = row.or((delta > 0).then(|| sb.total.saturating_sub(1))) else {
+            return;
+        };
+        if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+            let cmd = cm.jump_to_row(row, &frame, sb);
+            self.request_redraw();
+            self.execute_copy_command(pane, cmd);
         }
     }
 
@@ -3299,7 +3364,9 @@ impl AppCore {
             WireReply::Error { message } => {
                 self.show_toast("Not sent to agent", message, Duration::from_millis(2600))
             }
-            WireReply::ExtractedText { .. } | WireReply::CommandOutputs { .. } => {}
+            WireReply::ExtractedText { .. }
+            | WireReply::CommandOutputs { .. }
+            | WireReply::PromptRow { .. } => {}
         }
         self.request_redraw();
     }
@@ -3566,9 +3633,7 @@ impl AppCore {
             CopyCommand::ScrollToRow(row) => {
                 let _ = self.client.send(&ClientMsg::ScrollToRow { pane, row });
             }
-            CopyCommand::JumpPrompt(delta) => {
-                let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
-            }
+            CopyCommand::JumpPrompt(delta) => self.start_prompt_jump(pane, delta),
             CopyCommand::YankCommandOutput { at_row } => {
                 let _ = self.client.send(&ClientMsg::QueryCommandOutput {
                     pane,

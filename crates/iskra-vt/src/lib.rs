@@ -2096,72 +2096,14 @@ impl Terminal {
         let max_offset = sb.total.saturating_sub(sb.len);
         let cur = sb.offset.min(max_offset);
 
-        let is_prompt_row = |y: u64| -> bool {
-            if extra.binary_search(&y).is_ok() {
-                return true;
-            }
-            let Ok(y32) = u32::try_from(y) else {
-                return false;
-            };
-            let point = ffi::GhosttyPoint {
-                tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
-                value: ffi::GhosttyPointValue {
-                    coordinate: ffi::GhosttyPointCoordinate { x: 0, y: y32 },
-                },
-            };
-            let mut gref = ffi::GhosttyGridRef::default();
-            if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
-                != ffi::GHOSTTY_SUCCESS
-            {
-                return false;
-            }
-            let mut row: ffi::GhosttyRow = 0;
-            if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut row) } != ffi::GHOSTTY_SUCCESS {
-                return false;
-            }
-            let mut sem: c_int = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
-            unsafe {
-                ffi::ghostty_row_get(
-                    row,
-                    ffi::GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
-                    (&mut sem as *mut c_int).cast(),
-                );
-            }
-            sem == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT
-        };
-
-        let target: Option<u64> = if delta < 0 {
-            let mut remaining = delta.unsigned_abs();
-            let mut found = None;
-            let mut y = cur;
-            while y > 0 {
-                y -= 1;
-                if is_prompt_row(y) {
-                    remaining -= 1;
-                    found = Some(y);
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-            found
+        let target = self.anchor_from(cur, delta, extra);
+        let target = if delta < 0 {
+            target
         } else {
-            let mut remaining = delta as usize;
-            let mut found = None;
-            for y in (cur + 1)..sb.total {
-                if is_prompt_row(y) {
-                    remaining -= 1;
-                    found = Some(y.min(max_offset));
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-            if found.is_none() && cur < max_offset {
-                Some(max_offset)
-            } else {
-                found
-            }
+            // Past the last anchor, go on to the bottom.
+            target
+                .map(|y| y.min(max_offset))
+                .or((cur < max_offset).then_some(max_offset))
         };
 
         if let Some(row) = target
@@ -2177,6 +2119,24 @@ impl Terminal {
             true
         } else {
             false
+        }
+    }
+
+    /// The `delta`-th OSC 133 prompt row (or row in `extra`, sorted ascending) above
+    /// (`delta < 0`) or below `from`; with fewer than that, the furthest one. `None` without any.
+    pub fn anchor_from(&self, from: u64, delta: isize, extra: &[u64]) -> Option<u64> {
+        let is_anchor = |y: &u64| {
+            extra.binary_search(y).is_ok()
+                || self.row_semantic_prompt(*y) == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT
+        };
+        let total = self.scrollbar().total;
+        let count = delta.unsigned_abs();
+        if delta < 0 {
+            let above = (0..from.min(total)).rev();
+            above.filter(is_anchor).take(count).last()
+        } else {
+            let below = from.saturating_add(1)..total;
+            below.filter(is_anchor).take(count).last()
         }
     }
 

@@ -207,6 +207,14 @@ struct Pane {
 }
 
 impl Pane {
+    /// Rows where agent turns start, sorted: stops for prompt jumps besides OSC 133 prompts.
+    fn turn_rows(&self) -> Vec<u64> {
+        self.turns
+            .as_deref()
+            .map(|t| t.anchor_rows(|m| self.terminal.mark_row(m)))
+            .unwrap_or_default()
+    }
+
     /// Whether a line typed into the pane lands on an interactive shell's prompt: the pane was
     /// started as a shell, nothing that shell ran has the terminal, and it has not `exec`ed
     /// into some other kind of program. A pane started with a command fails the first test
@@ -1529,11 +1537,7 @@ impl ServerState {
             }
             ClientMsg::JumpPrompt { pane, delta } => {
                 let moved = if let Some(p) = self.panes.get_mut(&pane) {
-                    let anchors = p
-                        .turns
-                        .as_deref()
-                        .map(|t| t.anchor_rows(|m| p.terminal.mark_row(m)))
-                        .unwrap_or_default();
+                    let anchors = p.turn_rows();
                     let moved = p.terminal.jump_to_anchor(delta, &anchors);
                     if moved {
                         p.scrolled_up = !p.terminal.viewport_active();
@@ -3091,6 +3095,17 @@ impl ServerState {
                 p.immediate_flush_requested = true;
                 WireReply::Ok
             }
+            WireRequest::FindPrompt {
+                pane,
+                from_row,
+                delta,
+            } => match self.panes.get(&pane) {
+                Some(p) => WireReply::PromptRow {
+                    pane,
+                    row: p.terminal.anchor_from(from_row, delta, &p.turn_rows()),
+                },
+                None => not_found(pane),
+            },
             WireRequest::ListCommandOutputs { pane } => match self.panes.get_mut(&pane) {
                 Some(p) => outputs::list(pane, &mut p.terminal, p.cols, &mut p.listed_outputs),
                 None => not_found(pane),

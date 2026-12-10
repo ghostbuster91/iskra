@@ -323,7 +323,8 @@ under the cursor can be copied or sent. What gets copied is the reply the agent 
 Markdown, never the TUI's spinners, tool boxes or hard wraps.
 
 - **Jump:** `Ctrl+Shift+Up` / `Ctrl+Shift+Down` and copy mode `{` / `}` stop at turn starts as well as
-  shell prompts.
+  shell prompts. The first pair scrolls the view; `{` / `}` move the cursor, so `{` then `Y` copies
+  the block you landed on.
 - **Copy:** in copy mode, `y` copies the reply of the turn the cursor is in, `o` selects its rows on
   screen, and `a` sends it to another agent. Palette `Prompt: Yank Last Command Output / Agent Reply`
   (and `Select …`) act on the newest block, whichever kind it is. A row belongs to the nearest anchor

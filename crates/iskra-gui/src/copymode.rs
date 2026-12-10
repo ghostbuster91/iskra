@@ -62,6 +62,8 @@ pub enum CopyCommand {
     ScrollTop,
     ScrollBottom,
     ScrollToRow(u64),
+    /// Move the cursor this many prompts or agent turns up (negative) or down. The server knows
+    /// where they are; [`CopyMode::jump_to_row`] finishes it.
     JumpPrompt(isize),
     YankCommandOutput {
         at_row: Option<u64>,
@@ -425,6 +427,12 @@ impl CopyMode {
             }
         };
         self.jump_to_search_index(next, frame, sb)
+    }
+
+    /// Put the cursor at the start of `row`, scrolling only when it is out of view.
+    pub fn jump_to_row(&mut self, row: u64, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        self.cursor = (row.min(sb.total.saturating_sub(1)), 0);
+        self.ensure_cursor_visible_cmd(frame, sb)
     }
 
     fn ensure_cursor_visible_cmd(&self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {

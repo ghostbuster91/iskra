@@ -1658,6 +1658,69 @@ fn the_output_of_an_earlier_command_is_found_by_name_and_copied() {
 }
 
 #[test]
+fn copy_mode_jumps_between_prompts_and_copies_the_output_it_landed_on() {
+    let mut h =
+        Harness::start("copy_mode_jumps_between_prompts_and_copies_the_output_it_landed_on");
+    let offset = |core: &super::AppCore| {
+        let pane = core.focused_pane?;
+        Some(core.pane_scrollbars.get(&pane)?.offset)
+    };
+    let cursor_row = |core: &super::AppCore| Some(core.copy_mode.as_ref()?.cursor.0);
+
+    // Three finished commands and an idle prompt, all on screen: there is nothing to scroll.
+    h.type_text(concat!(
+        "run() { printf \"\\033]133;A\\007\\$ \\033]133;B\\007$1\\r\\n",
+        "\\033]133;C\\007$2\\r\\n\\033]133;D;0\\007\"; }; clear; ",
+        "run one 'out-one'; run two 'out-two'; run three 'out-three'; printf '\\033]133;A\\007'\n",
+    ));
+    h.wait_line("out-three");
+    h.key("ctrl+shift+x");
+    let start = h.wait_until("copy mode", |core, _| cursor_row(core));
+
+    // Each jump lands one prompt higher, and quick presses add up.
+    h.key("{");
+    h.wait_until("the prompt above", |core, _| {
+        (cursor_row(core)? == start - 2).then_some(())
+    });
+    h.key("{");
+    h.key("{");
+    h.wait_until("the first prompt", |core, _| {
+        (cursor_row(core)? == start - 6).then_some(())
+    });
+    h.key("}");
+    h.wait_until("the second prompt", |core, _| {
+        (cursor_row(core)? == start - 4).then_some(())
+    });
+    assert_eq!(offset(h.core()), Some(0), "every prompt was in view");
+
+    h.type_text("Y");
+    h.wait_until("the second command's output", |_, effects| {
+        clipboard_sets(effects).contains(&"out-two").then_some(())
+    });
+
+    // With the prompts scrolled away, the view follows the cursor.
+    h.type_text("seq 200; printf '\\033]133;A\\007'\n");
+    h.wait_line("200");
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode at the bottom", |core, _| {
+        (cursor_row(core)? > 200).then_some(())
+    });
+    for _ in 0..3 {
+        h.key("{");
+    }
+    h.wait_until("a prompt above the long output in view", |core, _| {
+        let (row, top) = (cursor_row(core)?, offset(core)?);
+        (row <= start && top <= row).then_some(())
+    });
+    for _ in 0..9 {
+        h.key("}");
+    }
+    h.wait_until("the bottom again", |core, _| {
+        (cursor_row(core)? > 200 && offset(core)? > 100).then_some(())
+    });
+}
+
+#[test]
 fn a_server_that_goes_away_is_reported_with_its_log() {
     let mut h = Harness::start("a_server_that_goes_away_is_reported_with_its_log");
     // The daemon's log, opened the way whoever starts a daemon opens it (ADR-0021).

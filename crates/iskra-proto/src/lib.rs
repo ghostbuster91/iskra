@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1667,6 +1667,14 @@ pub enum WireRequest {
     /// [`WireReply::ExtractedText`], or `Error` when the output has left scrollback, the pane was
     /// resized, or the pane was listed again since.
     ExtractCommandOutput { pane: PaneId, list: u64, index: u32 },
+    /// The row of the `delta`-th OSC 133 prompt or agent turn start above (`delta < 0`) or below
+    /// `from_row`, or the furthest one there is. Nothing scrolls. Answered with
+    /// [`WireReply::PromptRow`].
+    FindPrompt {
+        pane: PaneId,
+        from_row: u64,
+        delta: isize,
+    },
 }
 
 /// One command in a [`WireReply::CommandOutputs`].
@@ -1701,6 +1709,11 @@ pub enum WireReply {
         list: u64,
         outputs: Vec<WireCommandOutput>,
     },
+    /// Absolute screen row, `None` when there is no prompt that way.
+    PromptRow {
+        pane: PaneId,
+        row: Option<u64>,
+    },
 }
 
 impl WireReply {
@@ -1712,8 +1725,8 @@ impl WireReply {
             Self::SendRefused { pane, reason } => ServerMsg::SendRefused { pane, reason },
             Self::ExtractedText { pane, text } => ServerMsg::ExtractedText { pane, text },
             // Only a wrapped request asks for these.
-            Self::CommandOutputs { .. } => ServerMsg::Error {
-                message: "command outputs are only listed in a reply".to_string(),
+            Self::CommandOutputs { .. } | Self::PromptRow { .. } => ServerMsg::Error {
+                message: "this answer is only sent in a reply".to_string(),
             },
         }
     }
