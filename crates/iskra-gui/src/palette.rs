@@ -256,15 +256,24 @@ impl TextField {
 
 /// Fuzzy subsequence score for a single lowercase token against a lowercase haystack.
 fn fuzzy_score_token(token: &[char], haystack: &[char]) -> Option<i32> {
-    if token.is_empty() {
+    let Some(first) = token.first() else {
         return Some(0);
-    }
+    };
+    // The earliest first letter may belong to another word ("new" in "Agent: New …"), so try each.
+    (0..haystack.len())
+        .filter(|&start| haystack[start] == *first)
+        .filter_map(|start| fuzzy_score_token_from(token, haystack, start))
+        .max()
+}
+
+/// Score `token` matched greedily from `start` on.
+fn fuzzy_score_token_from(token: &[char], haystack: &[char], start: usize) -> Option<i32> {
     let mut score = 0i32;
     let mut t_idx = 0usize;
     let mut prev_match: Option<usize> = None;
     let mut first_match: Option<usize> = None;
 
-    for (h_idx, &hch) in haystack.iter().enumerate() {
+    for (h_idx, &hch) in haystack.iter().enumerate().skip(start) {
         if hch == token[t_idx] {
             if first_match.is_none() {
                 first_match = Some(h_idx);
@@ -1306,6 +1315,11 @@ mod tests {
 
     #[test]
     fn fuzzy_matcher_ranks_word_boundaries_and_multi_tokens() {
+        // A whole word beats letters scattered from an earlier word into the next ones.
+        let new = fuzzy_score("new worktree", "Agent: New Worktree…", None).unwrap();
+        let merge = fuzzy_score("new worktree", "Agent: Merge Worktree", None).unwrap();
+        assert!(new > merge, "new={new} merge={merge}");
+
         let s_exact = fuzzy_score("split h", "Pane: Split Horizontal (Left / Right)", None)
             .expect("should match split h");
         let s_loose =
