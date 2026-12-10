@@ -337,7 +337,12 @@ impl SourcePane {
     }
 }
 
+/// The user's config. Tests get the defaults: whoever runs them may have a `[worktree] dir` and
+/// hooks of their own, which a test must neither depend on nor touch.
 pub(crate) fn load_config() -> Result<Config, String> {
+    if cfg!(test) {
+        return Ok(Config::default());
+    }
     let (cfg, warnings) = Config::load_from_path(&default_config_path())?;
     for w in warnings {
         eprintln!("iskra config warning: {w}");

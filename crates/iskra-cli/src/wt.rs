@@ -9,9 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use iskra_config::agents::expand_path;
-use iskra_config::{
-    Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, WorktreeConfig, default_config_path,
-};
+use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, WorktreeConfig};
 use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
 
 use crate::{AgentLaunch, json, rpc, spawn_layout_tab};
@@ -151,10 +149,7 @@ fn git_branch_exists(repo: &Path, branch: &str) -> bool {
 }
 
 fn load_effective_config(repo_root: &Path) -> Result<Config, String> {
-    let (mut cfg, warnings) = Config::load_from_path(&default_config_path())?;
-    for w in warnings {
-        eprintln!("iskra config warning: {w}");
-    }
+    let mut cfg = crate::agent::load_config()?;
     let project_cfg = repo_root.join(".iskra.toml");
     let proj_warnings = cfg.apply_project_override_trusted(&project_cfg)?;
     for w in proj_warnings {
