@@ -165,7 +165,9 @@ animation_secs = 2.0
 # max_fps = 60
 
 [worktree]
-dir_suffix = "__worktrees"
+# Directory new worktrees go in. `{project}` is the main checkout's directory name, `~` and `$VAR`
+# are expanded, and a relative path starts at the main checkout.
+dir = "../{project}__worktrees"
 default_agent = "claude"
 merge_strategy = "rebase"
 # base_branch = "main"

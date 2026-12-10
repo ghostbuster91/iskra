@@ -467,7 +467,7 @@ Define reusable multi-pane layouts and worktree defaults in `~/.config/iskra/con
 
 ```toml
 [worktree]
-dir_suffix = "__worktrees"
+dir = "../{project}__worktrees"
 default_agent = "claude"
 default_layout = "dev"
 merge_strategy = "rebase"
@@ -482,6 +482,18 @@ panes = [
   { split = "vertical", ratio = 0.65 },
 ]
 ```
+
+`dir` is the directory new worktrees go in; the default puts them next to the main checkout.
+`{project}` is the main checkout's directory name, `~` and `$VAR` are expanded, and a relative path
+starts at the main checkout. To keep them out of sight, for example:
+
+```toml
+[worktree]
+dir = "~/workspace/.worktrees/{project}__worktrees"
+```
+
+Worktrees that already exist stay where they are, and the other `iskra wt` verbs still find them,
+because they ask git.
 
 Then manage isolated git worktrees paired with `iskra` tabs:
 

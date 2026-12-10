@@ -357,7 +357,9 @@ pub struct NamedCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeConfig {
-    pub dir_suffix: String,
+    /// Directory new worktrees go in, with `~`, `$VAR` and `{project}` still unexpanded. A
+    /// relative path starts at the main checkout.
+    pub dir: String,
     pub base_branch: Option<String>,
     pub default_agent: String,
     pub default_layout: Option<String>,
@@ -370,7 +372,7 @@ pub struct WorktreeConfig {
 impl Default for WorktreeConfig {
     fn default() -> Self {
         Self {
-            dir_suffix: "__worktrees".to_string(),
+            dir: "../{project}__worktrees".to_string(),
             base_branch: None,
             default_agent: "claude".to_string(),
             default_layout: None,
@@ -1593,9 +1595,9 @@ fn parse_worktree_section(
 ) {
     for (k, v) in tbl {
         match k.as_str() {
-            "dir_suffix" => match v.as_str() {
-                Some(s) if !s.trim().is_empty() => out.dir_suffix = s.trim().to_string(),
-                _ => warnings.push("`worktree.dir_suffix` must be a non-empty string".to_string()),
+            "dir" => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => out.dir = s.trim().to_string(),
+                _ => warnings.push("`worktree.dir` must be a non-empty string".to_string()),
             },
             "base_branch" => match v.as_str() {
                 Some(s) => {
@@ -2140,7 +2142,7 @@ enabled = true
 width_cols = 32
 
 [worktree]
-dir_suffix = ".wt"
+dir = "~/wts/{project}"
 base_branch = "develop"
 default_agent = "codex"
 default_layout = "dev"
@@ -2160,7 +2162,7 @@ panes = [
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert!(cfg.sidebar.enabled);
         assert_eq!(cfg.sidebar.width_cols, 32);
-        assert_eq!(cfg.worktree.dir_suffix, ".wt");
+        assert_eq!(cfg.worktree.dir, "~/wts/{project}");
         assert_eq!(cfg.worktree.base_branch.as_deref(), Some("develop"));
         assert_eq!(cfg.worktree.default_agent, "codex");
         assert_eq!(cfg.worktree.default_layout.as_deref(), Some("dev"));

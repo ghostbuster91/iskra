@@ -8,7 +8,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, default_config_path};
+use iskra_config::agents::expand_path;
+use iskra_config::{
+    Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, WorktreeConfig, default_config_path,
+};
 use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
 
 use crate::{AgentLaunch, json, rpc, spawn_layout_tab};
@@ -200,21 +203,17 @@ fn validate_git_ref(val: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a single directory/handle suffix so `dir_suffix` and `--name` cannot escape `wt_parent`.
-fn validate_dir_component(val: &str, label: &str, allow_empty: bool) -> Result<(), String> {
+/// Validate a worktree handle so `--name` cannot escape `wt_parent`.
+fn validate_dir_component(val: &str, label: &str) -> Result<(), String> {
     if val.is_empty() {
-        return if allow_empty {
-            Ok(())
-        } else {
-            Err(format!("{label} cannot be empty"))
-        };
+        return Err(format!("{label} cannot be empty"));
     }
     if val == "."
         || val == ".."
         || val.contains('/')
         || val.contains('\\')
         || val.contains('\0')
-        || (!allow_empty && val.starts_with('-'))
+        || val.starts_with('-')
     {
         return Err(format!(
             "invalid {label} `{val}`: must be a single safe path segment"
@@ -223,20 +222,62 @@ fn validate_dir_component(val: &str, label: &str, allow_empty: bool) -> Result<(
     Ok(())
 }
 
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Directory the worktrees of the repository at `main_root` are created in (`[worktree] dir`).
+fn worktree_parent(
+    main_root: &Path,
+    cfg: &WorktreeConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let project = main_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+    let raw = cfg.dir.as_str();
+    let invalid = |why: &str| format!("invalid worktree.dir `{raw}`: {why}");
+    // `{project}` goes in last, so a `$` in the repository's name is not expanded.
+    let expanded = expand_path(raw, env).map_err(|e| invalid(&e))?;
+    if expanded.replace("{project}", "").contains(['{', '}']) {
+        return Err(invalid("the only placeholder is `{project}`"));
+    }
+    let dir = PathBuf::from(expanded.replace("{project}", &project));
+    if !dir.components().any(|c| matches!(c, Component::Normal(_))) {
+        return Err(invalid("must name a directory"));
+    }
+    if expanded.starts_with('~') || dir.to_string_lossy().contains(char::is_control) {
+        return Err(invalid("not a usable path"));
+    }
+    // Resolve `..` here: the path goes into tab directories, which are compared by component.
+    let mut parent = PathBuf::new();
+    for c in main_root.join(dir).components() {
+        match c {
+            Component::ParentDir => {
+                parent.pop();
+            }
+            c => parent.push(c),
+        }
+    }
+    Ok(parent)
+}
+
+/// Whether `path` is a checkout git lists for the repository at `main_root`.
+fn is_worktree_of(main_root: &Path, path: &Path) -> Result<bool, String> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let path = real(path);
+    Ok(list_git_worktrees(main_root)?
+        .iter()
+        .any(|w| real(&w.path) == path))
+}
+
 /// First free `<prefix>/<source>-<n>` branch whose worktree directory doesn't exist either.
 /// `<source>` is the source checkout's directory name (a worktree's handle when forking a fork).
 pub(crate) fn next_free_branch(src_root: &Path, prefix: &str) -> Result<String, String> {
     let main_root = main_worktree_root(src_root)?;
     let cfg = load_effective_config(&main_root)?;
-    validate_dir_component(&cfg.worktree.dir_suffix, "worktree.dir_suffix", true)?;
-    let repo_name = main_root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".to_string());
-    let wt_parent = main_root
-        .parent()
-        .unwrap_or(&main_root)
-        .join(format!("{repo_name}{}", cfg.worktree.dir_suffix));
+    let wt_parent = worktree_parent(&main_root, &cfg.worktree, &env_var)?;
     let source = slugify_branch(
         &src_root
             .file_name()
@@ -791,21 +832,22 @@ pub(crate) fn create_worktree(
 ) -> Result<CreatedWorktree, String> {
     let main_root = main_worktree_root(cwd)?;
     let cfg = load_effective_config(&main_root)?;
+    create_worktree_with(cwd, &main_root, cfg, opts, before_hooks)
+}
 
-    let repo_name = main_root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".to_string());
+fn create_worktree_with(
+    cwd: &Path,
+    main_root: &Path,
+    cfg: Config,
+    opts: &WtCreateOpts,
+    before_hooks: Option<BeforeHooks>,
+) -> Result<CreatedWorktree, String> {
     let handle = opts
         .handle
         .map(str::to_string)
         .unwrap_or_else(|| slugify_branch(opts.branch));
-    validate_dir_component(&handle, "worktree handle", false)?;
-    validate_dir_component(&cfg.worktree.dir_suffix, "worktree.dir_suffix", true)?;
-    let wt_parent = main_root
-        .parent()
-        .unwrap_or(&main_root)
-        .join(format!("{repo_name}{}", cfg.worktree.dir_suffix));
+    validate_dir_component(&handle, "worktree handle")?;
+    let wt_parent = worktree_parent(main_root, &cfg.worktree, &env_var)?;
     let wt_path = wt_parent.join(&handle);
     let branch = opts.branch;
     validate_git_ref(branch, "branch")?;
@@ -817,12 +859,20 @@ pub(crate) fn create_worktree(
         if wt_path.exists() {
             return Err(format!("{} already exists", wt_path.display()));
         }
-        if git_branch_exists(&main_root, branch) {
+        if git_branch_exists(main_root, branch) {
             return Err(format!("branch `{branch}` already exists"));
         }
     }
 
     if wt_path.exists() {
+        // `worktree.dir` without `{project}` is shared between repositories.
+        if !is_worktree_of(main_root, &wt_path)? {
+            return Err(format!(
+                "{} already exists and is not a worktree of {}; pass --name to choose a different worktree handle",
+                wt_path.display(),
+                main_root.display(),
+            ));
+        }
         let existing_branch = current_branch(&wt_path);
         if existing_branch.as_deref() != Some(branch) {
             return Err(format!(
@@ -838,8 +888,8 @@ pub(crate) fn create_worktree(
         std::fs::create_dir_all(&wt_parent)
             .map_err(|e| format!("failed to create {}: {e}", wt_parent.display()))?;
         let wt_path_str = wt_path.to_string_lossy().into_owned();
-        if git_branch_exists(&main_root, branch) {
-            git_output(&main_root, &["worktree", "add", &wt_path_str, branch])?;
+        if git_branch_exists(main_root, branch) {
+            git_output(main_root, &["worktree", "add", &wt_path_str, branch])?;
         } else {
             let base_ref = opts
                 .base
@@ -849,7 +899,7 @@ pub(crate) fn create_worktree(
                 .unwrap_or_else(|| "HEAD".to_string());
             validate_git_ref(&base_ref, "base ref")?;
             git_output(
-                &main_root,
+                main_root,
                 &["worktree", "add", "-b", branch, &wt_path_str, &base_ref],
             )?;
         }
@@ -857,7 +907,7 @@ pub(crate) fn create_worktree(
             hook(&wt_path)?;
         }
         if !opts.no_file_ops {
-            apply_file_ops(&main_root, &wt_path, &cfg)?;
+            apply_file_ops(main_root, &wt_path, &cfg)?;
         }
         if !opts.no_hooks {
             run_post_create_hooks(&wt_path, &cfg)?;
@@ -1784,21 +1834,76 @@ branch refs/heads/feat/auth
             );
         }
 
-        assert!(validate_dir_component("__worktrees", "dir_suffix", true).is_ok());
-        assert!(validate_dir_component("", "dir_suffix", true).is_ok());
-        for bad in ["..", ".", "../evil", "a/b", "a\\b", "a\0b"] {
-            assert!(
-                validate_dir_component(bad, "dir_suffix", true).is_err(),
-                "{bad:?}"
-            );
+        assert!(validate_dir_component("feat-1", "handle").is_ok());
+        for bad in ["", "-rf", "..", ".", "../evil", "a/b", "a\\b", "a\0b"] {
+            assert!(validate_dir_component(bad, "handle").is_err(), "{bad:?}");
         }
-        assert!(validate_dir_component("feat-1", "handle", false).is_ok());
-        for bad in ["", "-rf", "..", "a/b"] {
-            assert!(
-                validate_dir_component(bad, "handle", false).is_err(),
-                "{bad:?}"
-            );
+    }
+
+    #[test]
+    fn worktree_parent_resolves_dir() {
+        let env = |name: &str| (name == "HOME").then(|| "/home/u".to_string());
+        let parent = |dir: &str| {
+            let cfg = WorktreeConfig {
+                dir: dir.to_string(),
+                ..Default::default()
+            };
+            worktree_parent(Path::new("/w/repo"), &cfg, &env)
+        };
+        for (dir, want) in [
+            (WorktreeConfig::default().dir.as_str(), "/w/repo__worktrees"),
+            ("../{project}.wt", "/w/repo.wt"),
+            (
+                "~/.worktrees/{project}__worktrees",
+                "/home/u/.worktrees/repo__worktrees",
+            ),
+            ("/srv/wt", "/srv/wt"),
+            (".worktrees", "/w/repo/.worktrees"),
+        ] {
+            assert_eq!(parent(dir).as_deref(), Ok(Path::new(want)), "{dir:?}");
         }
+        for bad in ["/", ".", "~/{branch}", "$NOPE/wt", "~other/wt", "a\0b"] {
+            assert!(parent(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn create_worktree_uses_dir_and_never_adopts_another_repos_worktree() {
+        let root = std::env::temp_dir().join(format!("iskra-wt-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared = root.join("hidden/shared");
+        let make_repo = |name: &str| {
+            let repo = root.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            git_output(&repo, &["init", "-q", "-b", "main"]).unwrap();
+            // The Nix build sandbox has no git identity.
+            git_output(&repo, &["config", "user.name", "t"]).unwrap();
+            git_output(&repo, &["config", "user.email", "t@t"]).unwrap();
+            git_output(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]).unwrap();
+            repo
+        };
+        let mut cfg = Config::default();
+        cfg.worktree.dir = shared.to_string_lossy().into_owned();
+        let opts = WtCreateOpts {
+            branch: "feat/x",
+            handle: None,
+            base: None,
+            no_hooks: true,
+            no_file_ops: true,
+            require_new: false,
+        };
+
+        let (a, b) = (make_repo("a"), make_repo("b"));
+        let created = create_worktree_with(&a, &a, cfg.clone(), &opts, None).unwrap();
+        assert_eq!(created.path, shared.join("feat-x"));
+        assert_eq!(current_branch(&created.path).as_deref(), Some("feat/x"));
+        // The same repository opens it again; another one with the same branch name must not.
+        assert!(create_worktree_with(&a, &a, cfg.clone(), &opts, None).is_ok());
+        let err = create_worktree_with(&b, &b, cfg, &opts, None)
+            .err()
+            .expect("another repository's worktree must be refused");
+        assert!(err.contains("not a worktree of"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
