@@ -547,6 +547,9 @@ pub enum ConfigAction {
     /// Fork it into a new git worktree tab, asking for the branch name; a pane with no agent gets
     /// a fresh worktree and agent instead.
     ForkAgentWorktree,
+    /// Open a new git worktree tab with a fresh agent, asking for the branch name, even when the
+    /// pane has an agent that could be forked.
+    NewWorktree,
     /// Open another agent beside it for a read-only review of its changes.
     ReviewAgentCross,
     /// Hand its task to another agent (picker for the target).
@@ -1043,7 +1046,8 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "review_notes" | "review_reply_notes" => Ok(ConfigAction::ReviewReplyNotes),
         "clear_notes" | "clear_reply_notes" => Ok(ConfigAction::ClearReplyNotes),
         "fork_agent" => Ok(ConfigAction::ForkAgent),
-        "fork_agent_worktree" | "new_worktree" => Ok(ConfigAction::ForkAgentWorktree),
+        "fork_agent_worktree" => Ok(ConfigAction::ForkAgentWorktree),
+        "new_worktree" => Ok(ConfigAction::NewWorktree),
         "review_agent_cross" | "cross_review" => Ok(ConfigAction::ReviewAgentCross),
         "handoff_agent" | "handoff" => Ok(ConfigAction::HandoffAgent),
         "finish_worktree" | "merge_worktree" => Ok(ConfigAction::FinishWorktree),

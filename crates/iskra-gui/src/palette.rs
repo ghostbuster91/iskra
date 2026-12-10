@@ -1163,9 +1163,14 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Fork)),
     );
     push(
-        "Agent: New Worktree (fork the agent if any)…".to_string(),
+        "Agent: Fork into Worktree…".to_string(),
         l("W"),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
+    );
+    push(
+        "Agent: New Worktree…".to_string(),
+        l("A"),
+        PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::NewWorktree)),
     );
     push(
         "Agent: Cross-Review Changes".to_string(),

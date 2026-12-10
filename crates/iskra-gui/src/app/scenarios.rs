@@ -4,6 +4,7 @@
 use iskra_proto::{PaneId, TabId, WireAgentState};
 
 use super::headless::Harness;
+use crate::agent_cli::AgentCliKind;
 use crate::flash::{FlashMode, HintAction};
 use crate::input::InputMods;
 use crate::notify::Urgency;
@@ -1542,6 +1543,36 @@ g = "run:where"
         let layout = core.layout.as_ref()?;
         (layout.panes.len() == 1 && core.focused_pane == Some(shell)).then_some(())
     });
+}
+
+#[test]
+fn an_agent_pane_can_ask_for_a_new_worktree_instead_of_a_fork() {
+    let mut h = Harness::start("an_agent_pane_can_ask_for_a_new_worktree_instead_of_a_fork");
+    become_agent(&mut h, "idle");
+    let agent = h.core().focused_pane.expect("attached");
+    let runs = |effects: &[PlatformEffect], kind: AgentCliKind| {
+        let run = PlatformEffect::RunAgentCli { kind, pane: agent };
+        effects.iter().filter(|e| **e == run).count()
+    };
+    let new = AgentCliKind::NewWorktree;
+
+    // The default key, the palette, and a key bound by name.
+    h.key("ctrl+b");
+    h.key("A");
+    h.wait_until("the key to ask for a new worktree", |_, effects| {
+        (runs(effects, new) == 1).then_some(())
+    });
+    run_from_palette(&mut h, "new worktree", "Agent: New Worktree");
+    h.wait_until("the palette to ask for one", |_, effects| {
+        (runs(effects, new) == 2).then_some(())
+    });
+    h.edit_config("[keys.leader_bindings]\ny = \"new_worktree\"\n");
+    h.key("ctrl+b");
+    h.key("y");
+    h.wait_until("the bound key to ask for one", |_, effects| {
+        (runs(effects, new) == 3).then_some(())
+    });
+    assert_eq!(runs(h.effects(), AgentCliKind::ForkWorktree), 0);
 }
 
 #[test]

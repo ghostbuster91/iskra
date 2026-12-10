@@ -461,7 +461,7 @@ pub(crate) fn opt_pane_json(p: Option<PaneId>) -> String {
 
 pub fn fork_usage() -> &'static str {
     "usage: iskra fork [<pane>] [--right|--down|--tab|--popup] [-p PROMPT] [-b] [--json]\n       \
-     iskra fork [<pane>] --wt [BRANCH | --ask] [--or-new] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b] [--json]"
+     iskra fork [<pane>] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b] [--json]"
 }
 
 pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
@@ -476,7 +476,9 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let mut session: Option<String> = None;
     let mut carry = true;
     let mut ask = false;
+    // `--or-new`: a fresh worktree and agent if the pane has none. `--new`: always.
     let mut or_new = false;
+    let mut always_new = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -500,6 +502,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
             "--no-carry" => carry = false,
             "--ask" => ask = true,
             "--or-new" => or_new = true,
+            "--new" => always_new = true,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string());
             }
@@ -507,16 +510,17 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    if !wt_mode && (layout.is_some() || session.is_some() || !carry || ask || or_new) {
+    if !wt_mode && (layout.is_some() || session.is_some() || !carry || ask || or_new || always_new)
+    {
         return Err(
-            "--layout, --session, --no-carry, --ask and --or-new only apply with --wt"
+            "--layout, --session, --no-carry, --ask, --or-new and --new only apply with --wt"
                 .to_string()
                 .into(),
         );
     }
 
     let src_pane = resolve_source_pane(socket, target.as_deref())?;
-    if or_new && src_pane.has_no_agent() {
+    if always_new || (or_new && src_pane.has_no_agent()) {
         let r = new_worktree_from_pane(
             socket,
             &src_pane,
@@ -1067,7 +1071,7 @@ pub fn fork_into_worktree(
 }
 
 // ---------------------------------------------------------------------------------------------
-// A fresh worktree from a pane with no agent (`fork --wt --or-new`)
+// A fresh worktree and agent, nothing forked (`fork --wt --or-new` / `--new`)
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) struct NewWtOpts<'a> {
@@ -1724,7 +1728,7 @@ review = ["sh", "{prompt}"]
     }
 
     #[test]
-    fn or_new_still_refuses_an_agent_pane_with_no_session_record() {
+    fn only_new_starts_over_from_an_agent_pane_with_no_session_record() {
         let server = iskra_server::testing::TestServer::start();
         let (repo, pane) = shell_pane_in_repo(&server);
         let reply = rpc(
@@ -1753,5 +1757,20 @@ review = ["sh", "{prompt}"]
         assert_eq!(err.code, EXIT_NO_SESSION, "{}", err.message);
         assert!(err.message.contains("no agent session"), "{}", err.message);
         assert!(!repo.with_file_name("repo__worktrees").exists());
+
+        // `--new` asks for exactly that, so the agent here doesn't matter. The unknown layout
+        // stops it after the worktree is made, before the default agent would really start.
+        let args: Vec<String> = [&format!("%{}", pane.0), "--wt", "--new", "--layout", "nope"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let Err(err) = run_fork(server.socket(), &args) else {
+            panic!("the layout `nope` must be unknown");
+        };
+        assert!(err.message.contains("unknown layout"), "{}", err.message);
+        assert_eq!(
+            git_str(&repo, &["config", "branch.wt/repo-1.iskra-base"]).unwrap(),
+            "main"
+        );
     }
 }

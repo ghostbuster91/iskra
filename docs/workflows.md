@@ -576,6 +576,7 @@ iskra fork --wt                  # or: --wt my-branch, -p "try approach B", --no
 iskra wt add try-b --fork        # same thing, from the worktree side
 iskra fork --wt --or-new         # on a pane with no agent: a fresh worktree on wt/<repo>-N at the
                                  # pane's HEAD (nothing carried) with [worktree] default_agent started
+iskra fork --wt --new            # the same fresh worktree from any pane, even one with an agent
 iskra wt list                    # forks show ⑂ <branch>@<sha>
 
 # A different installed agent reviews the changes, read-only (Claude plan mode / Codex read-only)
@@ -591,15 +592,21 @@ iskra handoff --to-pane %7 --submit         # bracketed paste; refused while %7 
 iskra handoff --wt --to-agent codex          # into a new worktree
 ```
 
-In the GUI: `Ctrl+b F` fork, `Ctrl+b W` new worktree (asks for the branch), `Ctrl+b V` review,
-`Ctrl+b X` hand off (picker), `Ctrl+b M` merge the focused worktree (`wt finish`), also in the command
-palette. They act on the focused pane; errors appear as a toast.
+In the GUI: `Ctrl+b F` fork, `Ctrl+b W` fork into a worktree (asks for the branch), `Ctrl+b A` new
+worktree (asks too, never forks), `Ctrl+b V` review, `Ctrl+b X` hand off (picker), `Ctrl+b M` merge the
+focused worktree (`wt finish`), also in the command palette. They act on the focused pane; errors appear
+as a toast.
 
-`Ctrl+b W` (`fork_agent_worktree`, alias `new_worktree`) runs `iskra fork --wt --ask --or-new`: on an
+`Ctrl+b W` (`fork_agent_worktree`) runs `iskra fork --wt --ask --or-new`: on an
 agent pane it forks the conversation into the worktree; on a pane with no agent (a shell, an editor)
 it opens a fresh worktree and agent instead, and the prompt reads "New worktree" rather than "Fork %N".
 A pane whose agent reports status but no session record is still refused, since starting over there
 would silently drop the conversation you meant to fork.
+
+`Ctrl+b A` (`new_worktree`, palette `Agent: New Worktree`) runs `iskra fork --wt --ask --new`: always
+a fresh worktree with `[worktree] default_agent`, also from an agent pane. It branches from the `HEAD` of
+the checkout that pane works in and leaves the conversation and uncommitted changes behind. The source
+branch is recorded like a fork's, so `Ctrl+b M` / `iskra wt merge` merge it back there.
 
 ### Merging a fork
 

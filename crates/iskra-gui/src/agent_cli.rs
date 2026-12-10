@@ -46,6 +46,8 @@ impl CliRunner {
 pub enum AgentCliKind {
     Fork,
     ForkWorktree,
+    /// A new worktree with a fresh agent, whether or not the pane has one to fork.
+    NewWorktree,
     Review,
     Handoff,
     /// Ask the worktree's agent to commit, rebase and merge (`iskra wt finish` → `/iskra:merge`).
@@ -56,7 +58,8 @@ impl AgentCliKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::Fork => "Fork",
-            Self::ForkWorktree => "New worktree",
+            Self::ForkWorktree => "Fork into worktree",
+            Self::NewWorktree => "New worktree",
             Self::Review => "Review",
             Self::Handoff => "Hand off",
             Self::FinishWorktree => "Merge worktree",
@@ -70,6 +73,7 @@ impl AgentCliKind {
             Self::Fork => &["fork", &p],
             // A pane with no agent gets a fresh worktree and agent instead of a fork.
             Self::ForkWorktree => &["fork", &p, "--wt", "--ask", "--or-new"],
+            Self::NewWorktree => &["fork", &p, "--wt", "--ask", "--new"],
             Self::Review => &["review", &p],
             Self::Handoff => &["handoff", &p, "--ask"],
             Self::FinishWorktree => &["wt", "finish", "--pane", &p],
@@ -191,6 +195,10 @@ mod tests {
         assert_eq!(
             AgentCliKind::ForkWorktree.args(PaneId(12)),
             vec!["fork", "%12", "--wt", "--ask", "--or-new"]
+        );
+        assert_eq!(
+            AgentCliKind::NewWorktree.args(PaneId(12)),
+            vec!["fork", "%12", "--wt", "--ask", "--new"]
         );
         assert_eq!(
             AgentCliKind::Handoff.args(PaneId(3)),
