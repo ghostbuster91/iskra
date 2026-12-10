@@ -878,6 +878,22 @@ impl ServerState {
         }
     }
 
+    /// The most recently used window attached to `session`, or to any session when `None`: a
+    /// focused one first, then the one focused last.
+    fn most_recent_client(&self, session: Option<SessionId>) -> Option<ClientId> {
+        self.clients
+            .iter()
+            .filter_map(|(&cid, c)| {
+                let sid = c.attached_session?;
+                if session.is_some_and(|want| want != sid) {
+                    return None;
+                }
+                Some((cid, (c.window_focused, c.last_focus_seq, cid)))
+            })
+            .max_by_key(|(_, rank)| *rank)
+            .map(|(cid, _)| cid)
+    }
+
     fn pick_ui_prompt_gui(&self, session: Option<&str>) -> Option<ClientId> {
         let target_sid = if let Some(req) = session {
             Some(
@@ -889,17 +905,7 @@ impl ServerState {
         } else {
             None
         };
-        self.clients
-            .iter()
-            .filter_map(|(&cid, c)| {
-                let sid = c.attached_session?;
-                if target_sid.is_some_and(|want| want != sid) {
-                    return None;
-                }
-                Some((cid, (c.window_focused, c.last_focus_seq, cid)))
-            })
-            .max_by_key(|(_, rank)| *rank)
-            .map(|(cid, _)| cid)
+        self.most_recent_client(target_sid)
     }
 
     fn dispatch_next_ui_prompt_for_gui(&mut self, gui_id: ClientId) {
@@ -3903,7 +3909,7 @@ impl ServerState {
         }
     }
 
-    /// Send something `pane_id` raised (bell, notification, progress) to the clients attached to
+    /// Send something `pane_id` raised (bell, progress) to the clients attached to
     /// its session, whatever tab they show, and to the clients watching the pane.
     fn broadcast_pane_notice(&mut self, session_id: SessionId, pane_id: PaneId, msg: &ServerMsg) {
         let targets: Vec<ClientId> = self
@@ -3916,12 +3922,16 @@ impl ServerState {
         }
     }
 
-    /// Send a message only to clients attached to `session_id` (not to passive watchers).
-    fn broadcast_to_attached_session(&mut self, session_id: SessionId, msg: &ServerMsg) {
+    /// Send a desktop notification `pane_id` raised to the most recently used window attached to
+    /// its session, so two windows don't both show it, and to the clients watching the pane.
+    fn send_pane_notification(&mut self, session_id: SessionId, pane_id: PaneId, msg: &ServerMsg) {
+        let recent = self.most_recent_client(Some(session_id));
         let targets: Vec<ClientId> = self
             .clients
             .iter()
-            .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
+            .filter_map(|(&cid, c)| {
+                (recent == Some(cid) || c.watched.contains(&pane_id)).then_some(cid)
+            })
             .collect();
         for cid in targets {
             self.send_to_client(cid, msg);
@@ -3969,13 +3979,17 @@ impl ServerState {
                         );
                     }
                     if !text.is_empty() {
-                        self.broadcast_to_attached_session(
-                            session_id,
-                            &ServerMsg::ClipboardSet {
-                                pane: pane_id,
-                                text,
-                            },
-                        );
+                        // One window only, and never a passive watcher: several would fight
+                        // over the clipboard.
+                        if let Some(cid) = self.most_recent_client(Some(session_id)) {
+                            self.send_to_client(
+                                cid,
+                                &ServerMsg::ClipboardSet {
+                                    pane: pane_id,
+                                    text,
+                                },
+                            );
+                        }
                     }
                 }
                 TerminalEvent::DesktopNotification { title, body } => {
@@ -3991,7 +4005,7 @@ impl ServerState {
                         title: title.clone(),
                         body: body.clone(),
                     });
-                    self.broadcast_pane_notice(
+                    self.send_pane_notification(
                         session_id,
                         pane_id,
                         &ServerMsg::DesktopNotification {

@@ -380,6 +380,9 @@ is listed once. The history lives in the GUI and ends with the window.
 "N" = "toast_history"
 ```
 
+With several windows on one session, a program's notification and its clipboard writes (`OSC 52`)
+go only to the window you used last.
+
 ### Flash jump and hints across panes
 
 Flash jump (`Ctrl+Shift+Space`, `Ctrl+b s`) and hints (`Ctrl+Shift+H`, `Ctrl+b u`) label every pane

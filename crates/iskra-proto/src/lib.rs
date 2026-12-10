@@ -1753,14 +1753,14 @@ pub enum ServerMsg {
     },
     /// Response to `ClientMsg::QueryAttention`.
     AttentionQueue(Vec<AttentionItem>),
-    /// OSC 52 / OSC 1337 clipboard write forwarded to the session's attached clients only (never
-    /// to passive watchers).
+    /// OSC 52 / OSC 1337 clipboard write forwarded to the session's most recently used attached
+    /// client only (never to passive watchers).
     ClipboardSet {
         pane: PaneId,
         text: String,
     },
-    /// OSC 9 / OSC 777 desktop notification forwarded to the session's attached clients and the
-    /// pane's watchers.
+    /// OSC 9 / OSC 777 desktop notification forwarded to the session's most recently used attached
+    /// client and the pane's watchers.
     DesktopNotification {
         pane: PaneId,
         title: String,

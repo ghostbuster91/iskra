@@ -1125,6 +1125,62 @@ fn a_second_gui_shares_the_session_and_detaches_without_closing_it() {
 }
 
 #[test]
+fn only_the_window_used_last_gets_clipboard_writes_and_notifications() {
+    let mut first =
+        Harness::start("only_the_window_used_last_gets_clipboard_writes_and_notifications");
+    let mut second = first.attach_another("only_the_window_used_last__second_window");
+
+    // `text` is what the base64 payload decodes to. The marker is printed after both sequences,
+    // so a window that shows it has been sent everything that came before.
+    fn copy_and_notify(text: &str, payload: &str) -> String {
+        format!("printf '\\033]52;c;{payload}\\007\\033]9;note {text}\\007'; echo sent-{text}\n")
+    }
+    fn notified(h: &Harness) -> Vec<&str> {
+        h.effects()
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEffect::Notify(n) => Some(n.body.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // The second window attached later, but the first is the one in use.
+    second.set_focus(false);
+    first.set_focus(true);
+    first.type_text(&copy_and_notify("one", "b25l"));
+    first.wait_line("sent-one");
+    second.wait_line("sent-one");
+    assert_eq!(clipboard_sets(first.effects()), ["one"]);
+    assert!(clipboard_sets(second.effects()).is_empty());
+    let toast = first.core().toast.as_ref().map(|t| t.body.as_str());
+    assert_eq!(toast, Some("note one"));
+    assert!(second.core().toast.is_none());
+
+    // Focusing the second window moves them there.
+    first.set_focus(false);
+    second.set_focus(true);
+    second.type_text(&copy_and_notify("two", "dHdv"));
+    second.wait_line("sent-two");
+    first.wait_line("sent-two");
+    assert_eq!(clipboard_sets(second.effects()), ["two"]);
+    assert_eq!(clipboard_sets(first.effects()), ["one"]);
+
+    // With neither window focused, the one used last raises the only desktop notification.
+    second.type_text(&format!("read _; {}", copy_and_notify("three", "dGhyZWU=")));
+    second.set_focus(false);
+    first.set_focus(true);
+    first.set_focus(false);
+    first.type_text("\n");
+    first.wait_line("sent-three");
+    second.wait_line("sent-three");
+    assert_eq!(notified(&first), ["note three"]);
+    assert!(notified(&second).is_empty());
+    assert_eq!(clipboard_sets(first.effects()), ["one", "three"]);
+    assert_eq!(clipboard_sets(second.effects()), ["two"]);
+}
+
+#[test]
 fn the_attention_key_jumps_to_a_waiting_agent_in_another_tab() {
     let mut h = Harness::start("the_attention_key_jumps_to_a_waiting_agent_in_another_tab");
     let agent = h.core().focused_pane.expect("attached");
