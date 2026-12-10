@@ -18,6 +18,8 @@ height = 680
 titlebar = true
 
 [terminal]
+# Rows of scrollback per pane; 0 keeps none. The daemon only uses memory for rows that were
+# printed: a pane that filled all 100000 takes about 70 MB at 80 columns, 170 MB at 200.
 scrollback_lines = 100000
 # shell = "/run/current-system/sw/bin/zsh"
 

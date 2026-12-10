@@ -85,6 +85,21 @@ pub struct CommandOutput {
     pub last_line: String,
 }
 
+/// What OSC 133 says the cell `gref` points at is: prompt, input or output.
+fn cell_semantic_content(gref: &ffi::GhosttyGridRef) -> c_int {
+    let mut sem: c_int = ffi::GHOSTTY_CELL_SEMANTIC_OUTPUT;
+    let mut cell: ffi::GhosttyCell = 0;
+    unsafe {
+        if ffi::ghostty_grid_ref_cell(gref, &mut cell) == ffi::GHOSTTY_SUCCESS {
+            let key = ffi::GHOSTTY_CELL_DATA_SEMANTIC_CONTENT;
+            let mut val: *mut c_void = (&mut sem as *mut c_int).cast();
+            let mut written: usize = 0;
+            ffi::ghostty_cell_get_multi(cell, 1, &key, &mut val, &mut written);
+        }
+    }
+    sem
+}
+
 /// `text` with every run of whitespace as one space, cut to 256 characters.
 fn one_line(text: &str) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1705,12 +1720,6 @@ impl Terminal {
                 on_progress_report as *const c_void,
             );
 
-            let scrollback: usize = scrollback_lines;
-            ffi::ghostty_terminal_set(
-                raw,
-                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-                (&scrollback as *const usize).cast(),
-            );
             ffi::ghostty_terminal_resize(raw, cols, rows, cell_width_px, cell_height_px);
         }
 
@@ -1735,6 +1744,7 @@ impl Terminal {
             last_cursor: None,
             _not_send_sync: PhantomData,
         };
+        term.set_scrollback_lines(scrollback_lines);
         term.set_theme(theme);
         term.set_kitty_graphics(&KittyGraphicsOptions::default());
         Ok(term)
@@ -1754,12 +1764,27 @@ impl Terminal {
         unsafe { &mut *self.callbacks.as_ref().get() }
     }
 
+    /// Keep up to `max_lines` rows of scrollback, give or take a page of them; 0 keeps none.
     pub fn set_scrollback_lines(&mut self, max_lines: usize) {
+        // libghostty applies whichever limit is reached first, and its default one on bytes is
+        // 10 kB: a few hundred rows. NULL removes it, so the line limit is the one that counts.
+        // Only zero bytes turns scrollback off.
+        let no_bytes: usize = 0;
+        let max_bytes: *const usize = if max_lines == 0 {
+            &no_bytes
+        } else {
+            ptr::null()
+        };
         unsafe {
             ffi::ghostty_terminal_set(
                 self.raw,
                 ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
                 (&max_lines as *const usize).cast(),
+            );
+            ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                max_bytes.cast(),
             );
         }
     }
@@ -2140,22 +2165,28 @@ impl Terminal {
         }
     }
 
-    fn row_semantic_prompt(&self, row: u64) -> c_int {
-        let Ok(y32) = u32::try_from(row) else {
-            return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
-        };
+    /// Reference to the first cell of an absolute screen row. Finding a row walks the page list
+    /// from the top, so readers look it up once and step through the cells by setting `x` (below
+    /// the terminal's width). Valid until the terminal changes.
+    fn row_grid_ref(&self, row: u64) -> Option<ffi::GhosttyGridRef> {
         let point = ffi::GhosttyPoint {
             tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
             value: ffi::GhosttyPointValue {
-                coordinate: ffi::GhosttyPointCoordinate { x: 0, y: y32 },
+                coordinate: ffi::GhosttyPointCoordinate {
+                    x: 0,
+                    y: u32::try_from(row).ok()?,
+                },
             },
         };
         let mut gref = ffi::GhosttyGridRef::default();
-        if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
-            != ffi::GHOSTTY_SUCCESS
-        {
+        let res = unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) };
+        (res == ffi::GHOSTTY_SUCCESS).then_some(gref)
+    }
+
+    fn row_semantic_prompt(&self, row: u64) -> c_int {
+        let Some(gref) = self.row_grid_ref(row) else {
             return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
-        }
+        };
         let mut raw_row: ffi::GhosttyRow = 0;
         if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
             return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
@@ -2181,7 +2212,7 @@ impl Terminal {
         {
             return (true, false);
         }
-        let Ok(y32) = u32::try_from(row) else {
+        let Some(mut gref) = self.row_grid_ref(row) else {
             return (false, false);
         };
         let cols = self.callbacks_ref().cols;
@@ -2193,18 +2224,7 @@ impl Terminal {
         let mut has_input_or_prompt = false;
         let mut has_output_text = false;
         for x in 0..cols {
-            let point = ffi::GhosttyPoint {
-                tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
-                value: ffi::GhosttyPointValue {
-                    coordinate: ffi::GhosttyPointCoordinate { x, y: y32 },
-                },
-            };
-            let mut gref = ffi::GhosttyGridRef::default();
-            if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
-                != ffi::GHOSTTY_SUCCESS
-            {
-                break;
-            }
+            gref.x = x;
             let mut raw_cell: ffi::GhosttyCell = 0;
             if unsafe { ffi::ghostty_grid_ref_cell(&gref, &mut raw_cell) } != ffi::GHOSTTY_SUCCESS {
                 continue;
@@ -2313,13 +2333,16 @@ impl Terminal {
         let mut typed = String::new();
         for row in rows.clone() {
             let cells = self.read_screen_row_cells(row).unwrap_or_default();
+            let Some(mut gref) = self.row_grid_ref(row) else {
+                break;
+            };
             let mut wrapped = false;
             for (x, (text, width)) in (0u16..).zip(&cells) {
                 if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
                     continue;
                 }
-                let is_input =
-                    self.cell_semantic_content(row, x) == ffi::GHOSTTY_CELL_SEMANTIC_INPUT;
+                gref.x = x;
+                let is_input = cell_semantic_content(&gref) == ffi::GHOSTTY_CELL_SEMANTIC_INPUT;
                 let text = text.as_str();
                 wrapped = is_input && !text.is_empty();
                 if is_input {
@@ -2343,32 +2366,6 @@ impl Terminal {
 
     fn screen_row_text(&self, row: u64) -> String {
         self.extract_screen_range(row, 0, row, u16::MAX, ExtractMode::Line)
-    }
-
-    fn cell_semantic_content(&self, row: u64, x: u16) -> c_int {
-        let mut sem: c_int = ffi::GHOSTTY_CELL_SEMANTIC_OUTPUT;
-        let Ok(y) = u32::try_from(row) else {
-            return sem;
-        };
-        let point = ffi::GhosttyPoint {
-            tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
-            value: ffi::GhosttyPointValue {
-                coordinate: ffi::GhosttyPointCoordinate { x, y },
-            },
-        };
-        let mut gref = ffi::GhosttyGridRef::default();
-        let mut cell: ffi::GhosttyCell = 0;
-        unsafe {
-            if ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) == ffi::GHOSTTY_SUCCESS
-                && ffi::ghostty_grid_ref_cell(&gref, &mut cell) == ffi::GHOSTTY_SUCCESS
-            {
-                let key = ffi::GHOSTTY_CELL_DATA_SEMANTIC_CONTENT;
-                let mut val: *mut c_void = (&mut sem as *mut c_int).cast();
-                let mut written: usize = 0;
-                ffi::ghostty_cell_get_multi(cell, 1, &key, &mut val, &mut written);
-            }
-        }
-        sem
     }
 
     /// Absolute screen row of the nearest OSC 133 prompt at or above `row`.
@@ -2617,24 +2614,13 @@ impl Terminal {
 
     /// Read plain-text cell contents and widths for a single absolute screen row `y`.
     fn read_screen_row_cells(&self, row: u64) -> Option<Vec<(CellText, CellWidth)>> {
-        let y32 = u32::try_from(row).ok()?;
+        let mut gref = self.row_grid_ref(row)?;
         let cols = self.callbacks_ref().cols;
         let mut out = Vec::with_capacity(cols as usize);
         let mut cp_buf = [0u32; 16];
 
         for x in 0..cols {
-            let point = ffi::GhosttyPoint {
-                tag: ffi::GHOSTTY_POINT_TAG_SCREEN,
-                value: ffi::GhosttyPointValue {
-                    coordinate: ffi::GhosttyPointCoordinate { x, y: y32 },
-                },
-            };
-            let mut gref = ffi::GhosttyGridRef::default();
-            if unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut gref) }
-                != ffi::GHOSTTY_SUCCESS
-            {
-                return None;
-            }
+            gref.x = x;
             let mut raw_cell: ffi::GhosttyCell = 0;
             if unsafe { ffi::ghostty_grid_ref_cell(&gref, &mut raw_cell) } != ffi::GHOSTTY_SUCCESS {
                 out.push((CellText::empty(), CellWidth::Narrow));
@@ -4206,6 +4192,29 @@ mod tests {
         term.vt_write(b"\x1b[?996n");
         let light_resp: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
         assert_eq!(light_resp, b"\x1b[?997;2n");
+    }
+
+    #[test]
+    fn scrollback_keeps_as_many_lines_as_configured() {
+        let filled = |lines: usize| {
+            let mut term = Terminal::new_with_config(200, 50, 10, 20, &Theme::kanagawa(), lines)
+                .expect("terminal init");
+            for n in 0..30_000 {
+                term.vt_write(format!("line {n}\r\n").as_bytes());
+            }
+            term
+        };
+        // Whole pages of rows are dropped, so the count stays within one of them.
+        let mut term = filled(20_000);
+        let total = term.scrollbar().total;
+        assert!((19_000..=21_000).contains(&total), "kept {total} rows");
+
+        // A lower limit applies at once, and none at all keeps only the screen.
+        term.set_scrollback_lines(5_000);
+        let total = term.scrollbar().total;
+        assert!((4_000..=6_000).contains(&total), "kept {total} rows");
+        let total = filled(0).scrollbar().total;
+        assert_eq!(total, 50, "no scrollback");
     }
 
     #[test]
