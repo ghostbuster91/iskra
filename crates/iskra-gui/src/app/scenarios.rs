@@ -104,7 +104,8 @@ fn a_hint_yank_reaches_the_clipboard_and_pastes_back_into_the_pane() {
 }
 
 /// Split the window left/right and return `(left, right)`; the new right pane has focus and
-/// its first frame, so it can be hinted and searched.
+/// its first prompt, so it can be hinted and searched: a prompt that came later would move the
+/// labels already read off the screen.
 fn split_in_two(h: &mut Harness) -> (PaneId, PaneId) {
     let left = h.core().focused_pane.expect("attached");
     h.key("ctrl+b");
@@ -115,6 +116,7 @@ fn split_in_two(h: &mut Harness) -> (PaneId, PaneId) {
         core.focused_pane
             .filter(|p| *p != left && core.frames.contains_key(p))
     });
+    h.wait_prompt();
     (left, right)
 }
 
@@ -184,11 +186,20 @@ fn opening_a_directory_hinted_in_another_pane_changes_into_it_here() {
     focus_pane(&mut h, "left", left);
     h.type_text(&format!("cd {} && echo ./nested\n", dir.display()));
     h.wait_line("./nested");
+    // A prompt that shows its directory is a hint target too, and one that comes after the
+    // hints have opened moves their labels.
+    h.wait_prompt();
     focus_pane(&mut h, "right", right);
 
     let label = start_hints(&mut h, HintAction::Open, left, "./nested");
     h.type_text(&label);
     wait_toast(&mut h, "Changed directory");
+
+    // The toast can come before the shell has run the `cd`.
+    h.wait_screen("the `cd` typed into the shell", |screen| {
+        screen.contains("cd ")
+    });
+    h.wait_prompt();
 
     // The shell with focus went there: it lists what only that directory holds.
     h.type_text("ls\n");
@@ -202,8 +213,12 @@ fn opening_a_hinted_directory_types_nothing_into_a_running_program() {
     let mut h = Harness::start("opening_a_hinted_directory_types_nothing_into_a_running_program");
     let dir = dir_with_nested("open-dir-busy", "marker-of-nested");
     let pane = h.core().focused_pane.expect("attached");
-    // `cat` has the terminal: a `cd` typed now would be its input.
-    h.type_text(&format!("cd {} && echo ./nested && cat\n", dir.display()));
+    // `cat` has the terminal: a `cd` typed now would be its input. The path is printed by the
+    // same foreground job, so once it shows the shell has given the terminal away.
+    h.type_text(&format!(
+        "cd {} && sh -c 'echo ./nested; cat'\n",
+        dir.display()
+    ));
     h.wait_line("./nested");
 
     let label = start_hints(&mut h, HintAction::Open, pane, "./nested");
@@ -1120,6 +1135,7 @@ fn a_second_gui_shares_the_session_and_detaches_without_closing_it() {
 
     // Closing the second window detaches it; the pane and the first window carry on.
     drop(second);
+    first.wait_prompt();
     first.type_text("echo still-running\n");
     first.wait_line("still-running");
     assert_eq!(first.core().focused_pane, Some(pane));
@@ -1168,7 +1184,13 @@ fn only_the_window_used_last_gets_clipboard_writes_and_notifications() {
     assert_eq!(clipboard_sets(first.effects()), ["one"]);
 
     // With neither window focused, the one used last raises the only desktop notification.
-    second.type_text(&format!("read _; {}", copy_and_notify("three", "dGhyZWU=")));
+    second.wait_prompt();
+    second.type_text(&format!(
+        "echo reading; read _; {}",
+        copy_and_notify("three", "dGhyZWU=")
+    ));
+    // An Enter that arrives while the shell still edits the line is not a newline to `read`.
+    first.wait_line("reading");
     second.set_focus(false);
     first.set_focus(true);
     first.set_focus(false);

@@ -321,10 +321,19 @@ impl Harness {
         if self.shells_ready.contains(&pane) {
             return;
         }
-        self.wait_until("the shell's first prompt", |core, _| {
-            at_shell_prompt(core, pane).then_some(())
-        });
+        self.wait_prompt();
         self.shells_ready.insert(pane);
+    }
+
+    /// Wait until the focused pane's cursor is at a shell prompt. Use it between two commands
+    /// when the second one's output is waited for with [`Self::wait_line`]: the first one's
+    /// output shows before the shell is back at its prompt, and a command typed in between
+    /// prints on the prompt's own row. Wait for something of the first command before this,
+    /// or the prompt it was typed at is the one found.
+    pub fn wait_prompt(&mut self) {
+        self.wait_until("a shell prompt", |core, _| {
+            at_shell_prompt(core, core.focused_pane?).then_some(())
+        });
     }
 
     /// Type text on a US keyboard; `\n` is Enter.
