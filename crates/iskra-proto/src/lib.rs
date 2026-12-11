@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 40;
+pub const PROTOCOL_VERSION: u32 = 41;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1662,12 +1662,12 @@ pub enum WireRequest {
         bracketed: bool,
         require_bracketed: bool,
     },
-    /// List the pane's commands that printed something (OSC 133), newest first. Answered with
-    /// [`WireReply::CommandOutputs`].
+    /// List the pane's commands that printed something (OSC 133) and its completed agent turns,
+    /// newest first. Answered with [`WireReply::CommandOutputs`].
     ListCommandOutputs { pane: PaneId },
-    /// The whole output of entry `index` of the listing `list`. Answered with
-    /// [`WireReply::ExtractedText`], or `Error` when the output has left scrollback, the pane was
-    /// resized, or the pane was listed again since.
+    /// The whole output or reply of entry `index` of the listing `list`. Answered with
+    /// [`WireReply::ExtractedText`], or `Error` when the pane was listed again since, a command's
+    /// output has left scrollback or the pane was resized, or a reply is no longer kept.
     ExtractCommandOutput { pane: PaneId, list: u64, index: u32 },
     /// The row of the `delta`-th OSC 133 prompt or agent turn start above (`delta < 0`) or below
     /// `from_row`, or the furthest one there is. Nothing scrolls. Answered with
@@ -1700,15 +1700,27 @@ pub struct WireNote {
     pub note: String,
 }
 
-/// One command in a [`WireReply::CommandOutputs`].
+/// One entry of a [`WireReply::CommandOutputs`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WireCommandOutput {
-    /// The command as typed, on one line.
-    pub command: String,
-    /// The last line it printed.
-    pub last_line: String,
-    /// Screen rows its output takes.
-    pub rows: u32,
+pub enum WirePastOutput {
+    Command {
+        /// The command as typed, on one line.
+        command: String,
+        /// The last line it printed.
+        last_line: String,
+        /// Screen rows its output takes.
+        rows: u32,
+    },
+    /// The reply of a completed agent turn.
+    AgentReply {
+        app: Option<String>,
+        /// One-line preview of the prompt it answers.
+        prompt: Option<String>,
+        /// The reply's first line with text, cut when long.
+        first_line: String,
+        /// Lines in the whole reply.
+        lines: u32,
+    },
 }
 
 /// Answer to a [`ClientMsg::Request`], carried by [`ServerMsg::Reply`] (ADR-0018).
@@ -1730,7 +1742,7 @@ pub enum WireReply {
         pane: PaneId,
         /// Names this listing in [`WireRequest::ExtractCommandOutput`].
         list: u64,
-        outputs: Vec<WireCommandOutput>,
+        outputs: Vec<WirePastOutput>,
     },
     /// Absolute screen row, `None` when there is no prompt that way.
     PromptRow {

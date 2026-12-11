@@ -2,7 +2,7 @@
 //! GUI decoded and on the platform effects it asked for.
 
 use iskra_proto::{
-    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireUiPromptKind,
+    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireTurnOp, WireUiPromptKind,
     WireUiPromptResult,
 };
 
@@ -2201,9 +2201,13 @@ fn the_output_of_an_earlier_command_is_found_by_name_and_copied() {
     let mut h = Harness::start("the_output_of_an_earlier_command_is_found_by_name_and_copied");
 
     // No command has been marked yet.
-    run_from_palette(&mut h, "output history", "Prompt: Command Output History");
+    run_from_palette(
+        &mut h,
+        "output history",
+        "Prompt: Command Output / Agent Reply History",
+    );
     h.wait_until("the nothing-found toast", |core, _| {
-        (core.toast.as_ref()?.title == "Command outputs").then_some(())
+        (core.toast.as_ref()?.title == "Output history").then_some(())
     });
     assert!(h.core().modal.is_none(), "no picker over an empty list");
 
@@ -2216,7 +2220,11 @@ fn the_output_of_an_earlier_command_is_found_by_name_and_copied() {
     ));
     h.wait_line("adr plans");
 
-    run_from_palette(&mut h, "output history", "Prompt: Command Output History");
+    run_from_palette(
+        &mut h,
+        "output history",
+        "Prompt: Command Output / Agent Reply History",
+    );
     let rows = h.wait_until("the list of past commands", |core, _| {
         let modal = core.modal.as_ref()?;
         match (&modal.origin, &modal.kind) {
@@ -2251,6 +2259,74 @@ fn the_output_of_an_earlier_command_is_found_by_name_and_copied() {
             .then_some(())
     });
     assert!(h.core().modal.is_none(), "the picker closes after copying");
+}
+
+#[test]
+fn an_earlier_agent_reply_is_found_by_its_prompt_and_copied() {
+    let mut h = Harness::start("an_earlier_agent_reply_is_found_by_its_prompt_and_copied");
+    let pane = h.wait_until("a focused pane", |core, _| core.focused_pane);
+
+    // A finished command, then two turns reported the way the Claude Code hooks do.
+    h.type_text(concat!(
+        "clear; printf '\\033]133;A\\007$ \\033]133;B\\007make test\\r\\n",
+        "\\033]133;C\\0077 passed\\r\\n\\033]133;D;0\\007\\033]133;A\\007'\n",
+    ));
+    h.wait_line("7 passed");
+    let reply = "## Cause\n\n- a **stale** lock";
+    for (prompt, text) in [("why does it hang", reply), ("thanks", "Any time.")] {
+        for op in [
+            WireTurnOp::Begin {
+                app: Some("claude-code".to_string()),
+                prompt: Some(prompt.to_string()),
+            },
+            WireTurnOp::End {
+                app: None,
+                text: text.to_string(),
+            },
+        ] {
+            assert_eq!(
+                h.cli_request(&ClientMsg::SetTurn { pane, op }),
+                ServerMsg::Ok
+            );
+        }
+    }
+
+    run_from_palette(
+        &mut h,
+        "output history",
+        "Prompt: Command Output / Agent Reply History",
+    );
+    let rows = h.wait_until("the list of outputs and replies", |core, _| {
+        let modal = core.modal.as_ref()?;
+        match (&modal.origin, &modal.kind) {
+            (ModalOrigin::OutputHistory { .. }, ModalKind::Pick(pick)) => Some(
+                pick.options
+                    .iter()
+                    .map(|o| (o.label.clone(), o.detail.clone().unwrap_or_default()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        }
+    });
+    let expected = [
+        ("thanks", "claude-code reply · 1 line · Any time."),
+        ("why does it hang", "claude-code reply · 3 lines · ## Cause"),
+        ("make test", "1 line · 7 passed"),
+    ];
+    assert_eq!(
+        rows,
+        expected.map(|(label, detail)| (label.to_string(), detail.to_string()))
+    );
+
+    // Enter copies the reply as the agent wrote it, not what the screen shows.
+    h.type_text("hang");
+    h.wait_until("the picker on the first reply", |core, _| {
+        (core.modal.as_ref()?.highlighted_label()? == "why does it hang").then_some(())
+    });
+    h.key("enter");
+    h.wait_until("the reply on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&reply).then_some(())
+    });
 }
 
 #[test]

@@ -37,6 +37,8 @@ struct OpenTurn {
 
 #[derive(Debug)]
 pub struct DoneTurn {
+    /// Never reused within the pane, so a turn can be named after the history moved on.
+    pub id: u64,
     pub meta: WireTurnMeta,
     pub text: Box<str>,
     pub begin: Option<MarkId>,
@@ -57,6 +59,7 @@ pub struct PaneTurns {
     open: Option<OpenTurn>,
     done: VecDeque<DoneTurn>,
     done_bytes: usize,
+    next_id: u64,
 }
 
 /// Cut `text` to at most `max` bytes on a char boundary.
@@ -256,7 +259,10 @@ impl PaneTurns {
             finished_at_ms: now_ms,
         };
         self.done_bytes += text.len();
+        let id = self.next_id;
+        self.next_id += 1;
         self.done.push_back(DoneTurn {
+            id,
             meta,
             text: text.into_boxed_str(),
             begin,
@@ -281,6 +287,15 @@ impl PaneTurns {
 
     pub fn done(&self, index: usize) -> Option<&DoneTurn> {
         self.done.get(index)
+    }
+
+    /// The completed turns, newest first.
+    pub fn done_newest_first(&self) -> impl Iterator<Item = &DoneTurn> {
+        self.done.iter().rev()
+    }
+
+    pub fn done_by_id(&self, id: u64) -> Option<&DoneTurn> {
+        self.done.iter().find(|t| t.id == id)
     }
 
     pub fn is_empty(&self) -> bool {

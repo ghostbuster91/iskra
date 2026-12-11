@@ -162,6 +162,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Sidebar keys** (v38) | `iskra focus left` past the leftmost pane (what Neovim runs at its last split) reaches the sidebar: the server tells the window used last with `ServerMsg::FocusEdge`. The resize keys set the focused sidebar's width, and `M` on a tab asks its agent to merge the worktree. `KeyFocus` says whether a pane, the sidebar or the switcher has the keyboard, and `LocalAction::with_sidebar_focus` what each action does with the sidebar focused; the agent, send-output and notes actions run for the selected tab. |
 | **Notes on the server** (v39) | Reply notes moved from each GUI's memory to the pane in `iskra-server` (`WireRequest::AddNote` / `DropNotes`). The server gives them their ids and sends every window the pane's whole list when it changes, and the lists there are when a window attaches (`ServerMsg::PaneNotes`); the GUI only keeps a copy. |
 | **Prompts that need an answer** (v40) | `WireUiPromptKind::Input` has `required`: the GUI keeps such a prompt open and says why when it is confirmed blank. The branch prompt of `iskra fork --wt --ask` sets it. |
+| **Agent replies in the output history** (v41) | `output_history` lists the pane's completed agent turns among its commands, ordered by the rows they started on (`WirePastOutput`). A reply is picked by its turn's id and copied from the kept text, so it survives scrollback and resizes. |
 
 ## Roadmap
 

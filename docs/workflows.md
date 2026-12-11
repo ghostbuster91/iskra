@@ -267,21 +267,27 @@ iskra resize-session t 60x20                          # then check how the TUI r
 
 ---
 
-## 3.6b. Copy the Output of an Earlier Command
+## 3.6b. Copy an Earlier Command Output or Agent Reply
 
-The palette's `Prompt: Command Output History` (action `output_history`, no default key) lists the
-focused pane's past commands, newest first, with how many rows each printed and its last line. Type
-to filter by command or last line; `Enter` copies everything the picked command printed. It needs
-OSC 133 shell integration and lists up to 200 commands that printed something and are still in
-scrollback. Agent replies are not listed (§3.8).
+The palette's `Prompt: Command Output / Agent Reply History` (action `output_history`, no default
+key) lists what the focused pane's past commands printed and its agent replied, newest first. `Enter`
+copies the whole output or reply.
+
+- **Commands** show how many rows they printed and their last line. They need OSC 133 shell
+  integration; up to 200 that printed something and are still in scrollback are listed.
+- **Agent replies** show the prompt they answer, the agent, how many lines they have and the first
+  one. They need an agent that reports its turns (§3.8), are copied as the Markdown the agent
+  reported, and stay listed after their rows left scrollback, up to the 32 turns kept per pane.
+
+Type to filter by any of that: `reply` narrows the list to agent replies.
 
 ```toml
 [keys.leader_bindings]
 "y" = "output_history"
 ```
 
-If the output left scrollback, or the pane was resized while the list was open, a toast says so and
-nothing is copied. To find an output by its contents, search in copy mode (`/`) and press `Y` on a
+If a command's output left scrollback, or the pane was resized while the list was open, a toast says
+so and nothing is copied. To find an output by its contents, search in copy mode (`/`) and press `Y` on a
 match.
 
 ---
@@ -328,11 +334,11 @@ Markdown, never the TUI's spinners, tool boxes or hard wraps.
 - **Jump:** `Ctrl+Shift+Up` / `Ctrl+Shift+Down` and copy mode `{` / `}` stop at turn starts as well as
   shell prompts. The first pair scrolls the view; `{` / `}` move the cursor, so `{` then `Y` copies
   the block you landed on.
-- **Copy:** in copy mode, `y` copies the reply of the turn the cursor is in, `o` selects its rows on
+- **Copy:** in copy mode, `Y` copies the reply of the turn the cursor is in, `O` selects its rows on
   screen, and `a` sends it to another agent. Palette `Prompt: Yank Last Command Output / Agent Reply`
   (and `Select …`) act on the newest block, whichever kind it is. A row belongs to the nearest anchor
   above it, a shell prompt or a turn start. While a turn is still running, its block falls back to
-  the previous finished turn.
+  the previous finished turn. To pick an earlier reply from a list, use the history (§3.6b).
 - **Send:** `Agent: Send Last Command Output / Agent Reply` (or copy mode `a`) pastes
   `Reply from pane %12 (claude-code, ~/wt/x):` and the reply into the target agent, with the same
   target rules, `waiting` refusal and context-file threshold as §3.7.

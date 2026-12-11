@@ -182,7 +182,7 @@ struct Pane {
     agent_session: Option<Box<WireAgentSession>>,
     /// Agent turns (`OSC 7502` / `iskra set-turn`), created on the first turn message.
     turns: Option<Box<PaneTurns>>,
-    /// The past command outputs a client listed last (`WireRequest::ListCommandOutputs`).
+    /// The past command outputs and agent replies a client listed last (`WireRequest::ListCommandOutputs`).
     listed_outputs: Option<ListedOutputs>,
     /// Notes the user took on this pane's text, oldest first; every window shows the same ones.
     notes: Vec<WireNote>,
@@ -3195,7 +3195,13 @@ impl ServerState {
                 WireReply::Ok
             }
             WireRequest::ListCommandOutputs { pane } => match self.panes.get_mut(&pane) {
-                Some(p) => outputs::list(pane, &mut p.terminal, p.cols, &mut p.listed_outputs),
+                Some(p) => outputs::list(
+                    pane,
+                    &mut p.terminal,
+                    p.turns.as_deref(),
+                    p.cols,
+                    &mut p.listed_outputs,
+                ),
                 None => not_found(pane),
             },
             WireRequest::ExtractCommandOutput { pane, list, index } => {
@@ -3203,6 +3209,7 @@ impl ServerState {
                     Some(p) => outputs::extract(
                         pane,
                         &p.terminal,
+                        p.turns.as_deref(),
                         p.cols,
                         p.listed_outputs.as_ref(),
                         list,

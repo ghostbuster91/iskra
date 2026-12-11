@@ -3399,7 +3399,7 @@ impl AppCore {
         }
     }
 
-    /// Open the picker over the past commands of `pane` the server listed. A list that arrives
+    /// Open the picker over the past commands and agent replies of `pane` the server listed. A list that arrives
     /// while another dialog is open doesn't replace it.
     fn open_output_history(&mut self, pane: PaneId, reply: WireReply) {
         if self.modal.is_some() {
@@ -3411,12 +3411,12 @@ impl AppCore {
                 self.request_redraw();
             }
             WireReply::CommandOutputs { .. } => self.show_toast(
-                "Command outputs",
-                "None found (needs OSC 133 shell integration)",
+                "Output history",
+                "None found (needs OSC 133 shell integration or agent turns)",
                 Duration::from_millis(2600),
             ),
             WireReply::Error { message } => {
-                self.show_toast("Command outputs", message, Duration::from_millis(2600));
+                self.show_toast("Output history", message, Duration::from_millis(2600));
             }
             _ => {}
         }

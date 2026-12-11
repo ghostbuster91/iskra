@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{LayoutSpec, NamedCommand, ThemePalette};
 use iskra_proto::{
-    Direction, PaneId, SplitAxis, TabId, UiPromptId, WirePickOption, WireUiPromptKind,
+    Direction, PaneId, SplitAxis, TabId, UiPromptId, WirePastOutput, WirePickOption,
+    WireUiPromptKind,
 };
 use iskra_vt::Key;
 
@@ -78,7 +79,7 @@ pub enum ModalOrigin {
     CloseSession(String),
     /// Pick a past toast to copy; values are the toasts' full text.
     ToastHistory,
-    /// Pick a past command of `pane` to copy its output, from the server's listing `list`.
+    /// Pick a past command output or agent reply of `pane` to copy, from the server's listing `list`.
     OutputHistory {
         pane: PaneId,
         list: u64,
@@ -711,28 +712,45 @@ impl UiModal {
         }
     }
 
-    /// Picker over `pane`'s past commands, newest first as the server listed them.
-    pub fn output_history_picker(
-        pane: PaneId,
-        list: u64,
-        outputs: Vec<iskra_proto::WireCommandOutput>,
-    ) -> Self {
+    /// Picker over `pane`'s past commands and agent replies, newest first as the server listed
+    /// them.
+    pub fn output_history_picker(pane: PaneId, list: u64, outputs: Vec<WirePastOutput>) -> Self {
         let options = outputs
             .into_iter()
-            .map(|o| {
-                let unit = if o.rows == 1 { "line" } else { "lines" };
+            .map(|output| {
+                let count = |n: u32| format!("{n} {}", if n == 1 { "line" } else { "lines" });
+                let (label, detail) = match output {
+                    WirePastOutput::Command {
+                        command,
+                        last_line,
+                        rows,
+                    } => (command, format!("{} · {last_line}", count(rows))),
+                    WirePastOutput::AgentReply {
+                        app,
+                        prompt,
+                        first_line,
+                        lines,
+                    } => {
+                        let who = app.as_deref().unwrap_or("agent");
+                        let detail = format!("{who} reply · {}", count(lines));
+                        match prompt {
+                            Some(prompt) => (prompt, format!("{detail} · {first_line}")),
+                            None => (first_line, detail),
+                        }
+                    }
+                };
                 WirePickOption {
-                    detail: Some(format!("{} {unit} · {}", o.rows, o.last_line)),
-                    value: o.command.clone(),
-                    label: o.command,
+                    value: label.clone(),
+                    label,
+                    detail: Some(detail),
                 }
             })
             .collect();
         Self {
             origin: ModalOrigin::OutputHistory { pane, list },
             kind: ModalKind::Pick(PickModalState::new(
-                "Command Output History (Enter copies)".to_string(),
-                Some("Filter commands…".to_string()),
+                "Command Output / Agent Reply History (Enter copies)".to_string(),
+                Some("Filter commands and prompts…".to_string()),
                 String::new(),
                 options,
                 false,
@@ -1315,7 +1333,7 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::SelectLastOutput),
     );
     push(
-        "Prompt: Command Output History…".to_string(),
+        "Prompt: Command Output / Agent Reply History…".to_string(),
         Some("picker".to_string()),
         PaletteAction::Local(LocalAction::OutputHistory),
     );
