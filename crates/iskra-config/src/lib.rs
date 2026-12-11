@@ -1041,7 +1041,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "flash_jump" | "flash" | "start_flash" => Ok(ConfigAction::StartFlash),
         "search_scrollback" | "search" | "start_search" => Ok(ConfigAction::StartSearch),
         "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
-        "toggle_sidebar" | "sidebar" => Ok(ConfigAction::ToggleSidebar),
+        "toggle_sidebar" => Ok(ConfigAction::ToggleSidebar),
         "close_sidebar" => Ok(ConfigAction::CloseSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
         "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
