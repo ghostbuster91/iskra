@@ -5,7 +5,7 @@
 
 use crate::input::InputMods;
 use iskra_config::{MAX_SIDEBAR_WIDTH_COLS, MIN_SIDEBAR_WIDTH_COLS};
-use iskra_proto::{PaneId, SessionOverview, TabId, WireAgentState, WireAgentStatus};
+use iskra_proto::{PaneId, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus};
 use iskra_vt::Key;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +43,6 @@ pub enum SidebarRow {
         process: Option<String>,
         /// Pane in this tab whose agent is `waiting` for the user (reply target).
         waiting_pane: Option<PaneId>,
-        /// Pane an action on this tab's worktree runs for (see [`tab_agent_pane`]).
-        agent_pane: PaneId,
     },
 }
 
@@ -95,10 +93,8 @@ pub enum SidebarCommand {
     NewTab {
         session: String,
     },
-    CloseTab {
-        session: String,
-        tab: TabId,
-    },
+    /// Close the selected tab or session.
+    CloseRow,
     /// Ask the agent of the selected tab to merge its worktree.
     MergeWorktree,
     /// Encode the key being handled and send it to this waiting agent's pane, verified against
@@ -205,7 +201,7 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
         .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
-fn tab_process(t: &iskra_proto::TabOverview) -> Option<&str> {
+fn tab_process(t: &TabOverview) -> Option<&str> {
     t.panes
         .iter()
         .find(|p| p.id == t.active_pane)
@@ -213,20 +209,20 @@ fn tab_process(t: &iskra_proto::TabOverview) -> Option<&str> {
         .and_then(|p| p.process.as_deref())
 }
 
-fn tab_waiting_target(t: &iskra_proto::TabOverview) -> Option<(PaneId, u64)> {
+fn tab_waiting_target(t: &TabOverview) -> Option<(PaneId, u64)> {
     t.panes.iter().find_map(|p| {
         let st = p.agent.as_ref()?;
         (st.state == WireAgentState::Waiting).then_some((p.id, st.state_since_ms))
     })
 }
 
-fn tab_waiting_pane(t: &iskra_proto::TabOverview) -> Option<PaneId> {
+fn tab_waiting_pane(t: &TabOverview) -> Option<PaneId> {
     tab_waiting_target(t).map(|(p, _)| p)
 }
 
 /// The tab's agent pane: the active pane if it runs an agent, else the first that does, else the
 /// active pane.
-fn tab_agent_pane(t: &iskra_proto::TabOverview) -> PaneId {
+pub fn tab_agent_pane(t: &TabOverview) -> PaneId {
     let mut agents = t
         .panes
         .iter()
@@ -239,7 +235,7 @@ fn tab_agent_pane(t: &iskra_proto::TabOverview) -> PaneId {
         .unwrap_or(t.active_pane)
 }
 
-fn tab_matches_filter(t: &iskra_proto::TabOverview, sess_matches: bool, needle: &str) -> bool {
+fn tab_matches_filter(t: &TabOverview, sess_matches: bool, needle: &str) -> bool {
     if sess_matches || needle.is_empty() {
         return true;
     }
@@ -358,10 +354,20 @@ impl SidebarState {
             .map(|(p, _)| p)
     }
 
-    /// The pane an action on the selected tab's worktree runs for; `None` on a session row.
-    pub fn selected_agent_pane(&self, current_session: &str) -> Option<PaneId> {
-        match self.visible_rows(current_session).get(self.selected_idx)? {
-            SidebarRow::Tab { agent_pane, .. } => Some(*agent_pane),
+    pub fn selected_row(&self, current_session: &str) -> Option<SidebarRow> {
+        self.visible_rows(current_session)
+            .into_iter()
+            .nth(self.selected_idx)
+    }
+
+    /// The tab whose row is selected; `None` on a session row.
+    pub fn selected_tab(&self, current_session: &str) -> Option<&TabOverview> {
+        match self.selected_row(current_session)? {
+            SidebarRow::Tab { tab_id, .. } => self
+                .overview
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .find(|t| t.id == tab_id),
             SidebarRow::Session { .. } => None,
         }
     }
@@ -497,7 +503,6 @@ impl SidebarState {
                         agent: t.agent.clone(),
                         process: tab_process(t).map(str::to_string),
                         waiting_pane: tab_waiting_pane(t),
-                        agent_pane: tab_agent_pane(t),
                     });
                 }
             }
@@ -756,21 +761,7 @@ impl SidebarState {
             Key::KeyM if mods.shift && !mods.ctrl && !mods.alt && !mods.logo => {
                 SidebarCommand::MergeWorktree
             }
-            Key::KeyX => {
-                if let Some(SidebarRow::Tab {
-                    session_name,
-                    tab_id,
-                    ..
-                }) = rows.get(self.selected_idx)
-                {
-                    SidebarCommand::CloseTab {
-                        session: session_name.clone(),
-                        tab: *tab_id,
-                    }
-                } else {
-                    SidebarCommand::None
-                }
-            }
+            Key::KeyX => SidebarCommand::CloseRow,
             _ => SidebarCommand::None,
         }
     }
@@ -779,7 +770,7 @@ impl SidebarState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iskra_proto::{PaneId, PaneOverview, SessionId, TabOverview};
+    use iskra_proto::{PaneOverview, SessionId};
 
     fn sample_overview() -> Vec<SessionOverview> {
         vec![

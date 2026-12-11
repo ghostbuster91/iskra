@@ -85,14 +85,17 @@ pub enum WithSidebarFocus {
     LeavesSidebar,
     /// The same as from a pane, and the sidebar keeps the focus.
     Unchanged,
-    /// Something of its own, about the sidebar or its selected row.
+    /// Something of its own, about the sidebar itself.
     OnSidebar,
+    /// The same as from a pane, for the tab selected in the sidebar. Also when picked from the
+    /// command palette opened there.
+    OnSelectedTab,
 }
 
 impl LocalAction {
     /// Every action is listed, with no catch-all, so that a new one has to choose.
     pub fn with_sidebar_focus(self) -> WithSidebarFocus {
-        use WithSidebarFocus::{Ignored, LeavesSidebar, OnSidebar, Unchanged};
+        use WithSidebarFocus::{Ignored, LeavesSidebar, OnSelectedTab, OnSidebar, Unchanged};
         match self {
             Self::CopySelection
             | Self::PasteClipboard
@@ -112,7 +115,6 @@ impl LocalAction {
             | Self::PrevTab
             | Self::SelectTab { .. }
             | Self::StartRenameTab
-            | Self::CloseTab
             | Self::Split(_)
             | Self::ToggleZoom
             | Self::TogglePopup
@@ -121,7 +123,6 @@ impl LocalAction {
             | Self::StartSearch
             | Self::StartHints
             | Self::NextAttention
-            | Self::CommandPalette
             | Self::ToastHistory
             | Self::RunCommand(_) => LeavesSidebar,
 
@@ -134,15 +135,17 @@ impl LocalAction {
             | Self::ToggleSidebar
             | Self::FocusSidebar
             | Self::SessionSwitcher
+            | Self::CommandPalette
+            | Self::Equalize => Unchanged,
+
+            Self::FocusDir(_) | Self::ResizeDir(_) | Self::ClosePane => OnSidebar,
+
+            Self::CloseTab
+            | Self::AgentCli(_)
             | Self::SendLastOutputToAgent
             | Self::SendReplyNotes
             | Self::ReviewReplyNotes
-            | Self::ClearReplyNotes
-            | Self::Equalize => Unchanged,
-
-            Self::FocusDir(_) | Self::ResizeDir(_) | Self::ClosePane | Self::AgentCli(_) => {
-                OnSidebar
-            }
+            | Self::ClearReplyNotes => OnSelectedTab,
         }
     }
 }

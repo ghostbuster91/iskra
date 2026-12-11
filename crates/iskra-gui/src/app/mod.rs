@@ -18,10 +18,11 @@ use iskra_config::{
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
-    ServerMsg, TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
-    WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
-    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
+    WireBlockedKind, WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction,
+    WireMouseButton, WireMouseEvent, WireOpenOutcome, WirePassthrough, WirePlacement,
+    WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult,
+    WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -54,7 +55,10 @@ use crate::renderer::{
     tab_bar_height,
 };
 use crate::selection::SelectionMode;
-use crate::sidebar::{SidebarCommand, SidebarHitbox, SidebarState, SidebarTarget, preview_lines};
+use crate::sidebar::{
+    SidebarCommand, SidebarHitbox, SidebarRow, SidebarState, SidebarTarget, preview_lines,
+    tab_agent_pane,
+};
 use crate::text::TextEngine;
 use crate::titlebar::{
     DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
@@ -611,11 +615,11 @@ impl AppCore {
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
+            next_note_id: 0,
             copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
             reply_notes: HashMap::new(),
-            next_note_id: 0,
             pending_note: None,
             notes_sending: HashSet::new(),
             yank_highlight: None,
@@ -1596,18 +1600,54 @@ impl AppCore {
         }
     }
 
-    /// Run `kind` for the agent of the tab selected in the sidebar. A session row names no tab,
-    /// and must not stand for the pane the focus came from.
-    fn run_agent_cli_on_selected_tab(&mut self, kind: AgentCliKind) {
-        match self.sidebar.selected_agent_pane(&self.session_name) {
-            Some(pane) => self
-                .effects
-                .push(PlatformEffect::RunAgentCli { kind, pane }),
-            None => self.show_toast(
-                kind.title(),
+    /// Run an agent or notes action ([`WithSidebarFocus::OnSelectedTab`]) for the tab selected in
+    /// the sidebar. A session row names no
+    /// tab, and must not stand for the pane the focus came from.
+    fn dispatch_on_selected_tab(&mut self, local: LocalAction) {
+        let Some(tab) = self.sidebar.selected_tab(&self.session_name) else {
+            self.show_toast(
+                "Sidebar",
                 "select a tab, not a session",
                 Duration::from_millis(1800),
-            ),
+            );
+            return;
+        };
+        let active = tab.active_pane;
+        let agent = tab_agent_pane(tab);
+        let notes = self.notes_pane_in(tab);
+        match local {
+            LocalAction::CloseTab => self.close_selected_row(),
+            LocalAction::AgentCli(kind) => self
+                .effects
+                .push(PlatformEffect::RunAgentCli { kind, pane: agent }),
+            LocalAction::SendLastOutputToAgent => self.start_agent_send(active, None, None),
+            LocalAction::SendReplyNotes => self.send_reply_notes(notes),
+            LocalAction::ReviewReplyNotes => self.review_reply_notes(notes),
+            LocalAction::ClearReplyNotes => self.clear_reply_notes(notes),
+            _ => {}
+        }
+    }
+
+    /// Close the tab selected in the sidebar, or ask whether to close the selected session.
+    fn close_selected_row(&mut self) {
+        match self.sidebar.selected_row(&self.session_name) {
+            Some(SidebarRow::Tab {
+                session_name,
+                tab_id,
+                ..
+            }) => {
+                let _ = self.client.send(&ClientMsg::CloseTab {
+                    session: Some(session_name),
+                    tab: Some(tab_id),
+                });
+            }
+            Some(SidebarRow::Session {
+                name, tab_count, ..
+            }) => {
+                self.modal = Some(UiModal::close_session_confirm(&name, tab_count));
+                self.request_redraw();
+            }
+            None => {}
         }
     }
 
@@ -3498,9 +3538,26 @@ impl AppCore {
         }
     }
 
-    /// Send the notes on `hint`'s pane to the agent as one bracketed paste (copy mode `C`).
-    pub fn send_reply_notes(&mut self, hint: Option<PaneId>) {
-        let Some(source) = self.notes_pane(hint) else {
+    /// The pane of `tab` whose notes an action on the tab means: the active one when it has notes,
+    /// otherwise the only one that has any. Notes in other tabs are never meant.
+    fn notes_pane_in(&self, tab: &TabOverview) -> Option<PaneId> {
+        let mut noted = tab
+            .panes
+            .iter()
+            .map(|p| p.id)
+            .filter(|p| self.reply_notes.contains_key(p));
+        if self.reply_notes.contains_key(&tab.active_pane) {
+            return Some(tab.active_pane);
+        }
+        match (noted.next(), noted.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Send the notes on `source` to the agent as one bracketed paste (copy mode `C`).
+    pub fn send_reply_notes(&mut self, source: Option<PaneId>) {
+        let Some(source) = source else {
             self.show_toast(
                 "Send notes",
                 "No notes yet (copy mode c adds one)",
@@ -3540,8 +3597,8 @@ impl AppCore {
         let _ = self.client.send(&ClientMsg::GetOverview);
     }
 
-    pub fn review_reply_notes(&mut self, hint: Option<PaneId>) {
-        match self.notes_pane(hint) {
+    pub fn review_reply_notes(&mut self, source: Option<PaneId>) {
+        match source {
             Some(pane) => {
                 let list = self
                     .reply_notes
@@ -3555,8 +3612,8 @@ impl AppCore {
         }
     }
 
-    pub fn clear_reply_notes(&mut self, hint: Option<PaneId>) {
-        if let Some(pane) = self.notes_pane(hint)
+    pub fn clear_reply_notes(&mut self, source: Option<PaneId>) {
+        if let Some(pane) = source
             && let Some(list) = self.reply_notes.remove(&pane)
         {
             self.show_toast(
@@ -3752,7 +3809,7 @@ impl AppCore {
                 self.request_redraw();
             }
             CopyCommand::SendNotes => {
-                self.send_reply_notes(Some(pane));
+                self.send_reply_notes(self.notes_pane(Some(pane)));
             }
             CopyCommand::PasteBackLocal(text) => {
                 let dest = self.paste_back_pane(pane);
@@ -4107,14 +4164,16 @@ impl AppCore {
             SidebarCommand::MergeWorktree => {
                 // A held key must not ask twice.
                 if action == WireKeyAction::Press {
-                    self.run_agent_cli_on_selected_tab(AgentCliKind::FinishWorktree);
+                    self.dispatch_on_selected_tab(LocalAction::AgentCli(
+                        AgentCliKind::FinishWorktree,
+                    ));
                 }
             }
-            SidebarCommand::CloseTab { session, tab } => {
-                let _ = self.client.send(&ClientMsg::CloseTab {
-                    session: Some(session),
-                    tab: Some(tab),
-                });
+            SidebarCommand::CloseRow => {
+                // A held key must not close one row after another.
+                if action == WireKeyAction::Press {
+                    self.close_selected_row();
+                }
             }
         }
     }
@@ -4340,6 +4399,19 @@ impl AppCore {
                     }
                     ModalOrigin::CommandPalette(actions) => {
                         if let Some(act) = indices.first().and_then(|&i| actions.get(i)).cloned() {
+                            // The sidebar keeps the focus under a palette opened from it, for the
+                            // actions on its selected tab. One picked by name is never ignored:
+                            // the rest run on the pane.
+                            let stays = matches!(
+                                &act,
+                                PaletteAction::Local(local) if matches!(
+                                    local.with_sidebar_focus(),
+                                    WithSidebarFocus::OnSelectedTab | WithSidebarFocus::Unchanged
+                                )
+                            );
+                            if !stays {
+                                self.sidebar.focus_pane();
+                            }
                             match act {
                                 PaletteAction::Local(local) => {
                                     self.dispatch_local_action(local, WireKeyAction::Press);
@@ -4411,6 +4483,11 @@ impl AppCore {
                     ModalOrigin::ReplyNote => {
                         let typed = values.first().map(String::as_str).unwrap_or("");
                         self.add_note(typed);
+                    }
+                    ModalOrigin::CloseSession(name) => {
+                        if values.first().is_some_and(|v| v == "close") {
+                            let _ = self.client.send(&ClientMsg::KillSession { target: name });
+                        }
                     }
                     ModalOrigin::ToastHistory => {
                         if let Some(text) = values.into_iter().next() {
@@ -4714,10 +4791,7 @@ impl AppCore {
                 self.sidebar.focus_pane();
                 self.request_redraw();
             }
-            LocalAction::ClosePane if action == WireKeyAction::Press => self.toggle_sidebar(),
-            LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
-                self.run_agent_cli_on_selected_tab(kind);
-            }
+            LocalAction::ClosePane if action == WireKeyAction::Press => self.close_selected_row(),
             _ => {}
         }
     }
@@ -4733,6 +4807,12 @@ impl AppCore {
                 WithSidebarFocus::Ignored => return,
                 WithSidebarFocus::OnSidebar => {
                     self.dispatch_on_sidebar(local, action);
+                    return;
+                }
+                WithSidebarFocus::OnSelectedTab => {
+                    if action == WireKeyAction::Press {
+                        self.dispatch_on_selected_tab(local);
+                    }
                     return;
                 }
                 WithSidebarFocus::LeavesSidebar if action == WireKeyAction::Press => {
@@ -4793,13 +4873,13 @@ impl AppCore {
                 }
             }
             LocalAction::SendReplyNotes if action == WireKeyAction::Press => {
-                self.send_reply_notes(self.focused_pane);
+                self.send_reply_notes(self.notes_pane(self.focused_pane));
             }
             LocalAction::ReviewReplyNotes if action == WireKeyAction::Press => {
-                self.review_reply_notes(self.focused_pane);
+                self.review_reply_notes(self.notes_pane(self.focused_pane));
             }
             LocalAction::ClearReplyNotes if action == WireKeyAction::Press => {
-                self.clear_reply_notes(self.focused_pane);
+                self.clear_reply_notes(self.notes_pane(self.focused_pane));
             }
             LocalAction::YankLastOutput if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {

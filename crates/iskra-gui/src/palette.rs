@@ -74,6 +74,8 @@ pub enum ModalOrigin {
     ReplyNote,
     /// Mark notes on this pane to drop.
     ReviewNotes(PaneId),
+    /// Confirm closing this session and everything in it.
+    CloseSession(String),
     /// Pick a past toast to copy; values are the toasts' full text.
     ToastHistory,
     /// Pick a past command of `pane` to copy its output, from the server's listing `list`.
@@ -629,6 +631,30 @@ impl UiModal {
                 options,
                 false,
                 true,
+            )),
+        }
+    }
+
+    /// Ask before closing session `name`; the submitted value is `close` to go ahead.
+    pub fn close_session_confirm(name: &str, tabs: usize) -> Self {
+        let what = match tabs {
+            1 => "its tab".to_string(),
+            n => format!("its {n} tabs"),
+        };
+        let option = |value: &str, label: &str| WirePickOption {
+            value: value.to_string(),
+            label: label.to_string(),
+            detail: None,
+        };
+        Self {
+            origin: ModalOrigin::CloseSession(name.to_string()),
+            kind: ModalKind::Pick(PickModalState::new(
+                format!("Close session “{name}” and {what}?"),
+                None,
+                String::new(),
+                vec![option("close", "Close session"), option("keep", "Keep it")],
+                false,
+                false,
             )),
         }
     }

@@ -10,6 +10,7 @@ use crate::input::InputMods;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
 use crate::platform::{PlatformEffect, WindowOp};
+use crate::sidebar::SidebarTarget;
 
 /// The clipboard texts the GUI has set so far.
 fn clipboard_sets(effects: &[PlatformEffect]) -> Vec<&str> {
@@ -678,18 +679,193 @@ fn agent_keys_in_the_sidebar_act_on_the_selected_tab() {
     h.wait_until("Ctrl+b V to ask for a review of it", |_, effects| {
         (runs(effects) == asked).then_some(())
     });
+    // And the palette opened from the sidebar, which has the focus again after `Esc`.
+    h.key("ctrl+shift+p");
+    h.key("escape");
+    assert!(h.core().modal.is_none() && h.core().sidebar.dock_focused());
+    run_from_palette(&mut h, "merge worktree", "Agent: Merge Worktree");
+    let asked = [ask, ask, (AgentCliKind::Review, agent), ask];
+    h.wait_until(
+        "the palette to ask the same agent to merge",
+        |_, effects| (runs(effects) == asked).then_some(()),
+    );
 
     // A session row names no worktree: neither key falls back to another pane.
     h.key("k");
     h.key("M");
     h.key("ctrl+b");
     h.key("M");
-    wait_toast(&mut h, "Merge worktree");
+    wait_toast(&mut h, "Sidebar");
     assert_eq!(runs(h.effects()), asked);
     assert!(
         h.core().sidebar.dock_focused(),
         "the sidebar keeps the focus"
     );
+
+    // What a key does nothing for here still runs on the pane when picked by name.
+    run_from_palette(&mut h, "swap with", "Pane: Swap With");
+    wait_toast(&mut h, "Swap pane");
+    assert!(!h.core().sidebar.dock_focused());
+}
+
+#[test]
+fn close_keys_in_the_sidebar_close_the_selected_tab_or_session() {
+    let mut h = Harness::start("close_keys_in_the_sidebar_close_the_selected_tab_or_session");
+    let rows = |core: &super::AppCore| {
+        core.sidebar
+            .visible_rows(&core.session_name)
+            .into_iter()
+            .map(|r| r.target())
+            .collect::<Vec<_>>()
+    };
+    // Session `work` with three tabs, the last of them on screen, besides `main`.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("work\n");
+    h.wait_until("the window on session work", |core, _| {
+        (core.session_name == "work").then_some(())
+    });
+    for tabs in 2..=3 {
+        h.key("ctrl+b");
+        h.key("c");
+        h.wait_until("another tab", |core, _| {
+            (core.layout.as_ref()?.tabs.len() == tabs).then_some(())
+        });
+    }
+    let shown = h.core().layout.as_ref().expect("layout").active_tab;
+    h.key("ctrl+b");
+    h.key("B");
+    let mut listed = h.wait_until("both sessions in the sidebar", |core, _| {
+        let rows = rows(core);
+        (core.sidebar.dock_focused() && rows.len() == 6).then_some(rows)
+    });
+    let select = |h: &mut Harness, what: &str, is: &dyn Fn(&SidebarTarget) -> bool| {
+        for _ in 0..6 {
+            let core = h.core();
+            if is(&rows(core)[core.sidebar.selected_idx]) {
+                return;
+            }
+            h.key("j");
+        }
+        panic!("no row for {what}");
+    };
+
+    // `Ctrl+b x`, then plain `x`: the selected tab closes, not the one on screen.
+    for keys in [&["ctrl+b", "x"][..], &["x"][..]] {
+        let other = listed
+            .iter()
+            .find(|t| {
+                matches!(t, SidebarTarget::Tab { session_name, tab_id, .. }
+                    if session_name == "work" && *tab_id != shown)
+            })
+            .expect("a tab off screen")
+            .clone();
+        select(&mut h, "the tab off screen", &|t| *t == other);
+        for key in keys {
+            h.key(key);
+        }
+        listed = h.wait_until("the selected tab to close", |core, _| {
+            let rows = rows(core);
+            (!rows.contains(&other)).then_some(rows)
+        });
+        assert!(h.core().sidebar.open && h.core().sidebar.dock_focused());
+        assert_eq!(h.core().layout.as_ref().expect("layout").active_tab, shown);
+    }
+
+    // A session is asked about first, and `Esc` keeps it.
+    let main = SidebarTarget::Session {
+        name: "main".to_string(),
+    };
+    select(&mut h, "session main", &|t| *t == main);
+    h.key("x");
+    assert!(h.core().modal.is_some(), "asks before closing a session");
+    h.key("escape");
+    assert!(h.core().modal.is_none() && rows(h.core()).contains(&main));
+    h.key("x");
+    h.key("enter");
+    h.wait_until("session main to close", |core, _| {
+        (!rows(core).contains(&main)).then_some(())
+    });
+    assert_eq!(h.core().session_name, "work");
+}
+
+#[test]
+fn output_and_notes_sent_from_the_sidebar_are_those_of_the_selected_tab() {
+    let mut h =
+        Harness::start("output_and_notes_sent_from_the_sidebar_are_those_of_the_selected_tab");
+    h.edit_config(concat!(
+        "[keys.leader_bindings]\n",
+        "y = \"send_last_output\"\ne = \"send_notes\"\ng = \"clear_notes\"\n",
+    ));
+    // First tab: an agent, and beside it the active pane with a command's output and a note.
+    let agent = h.core().focused_pane.expect("attached");
+    become_agent(&mut h, "idle");
+    h.key("ctrl+b");
+    h.key("%");
+    let source = h.wait_until("a shell beside the agent", |core, _| {
+        core.focused_pane.filter(|p| *p != agent)
+    });
+    h.type_text(concat!(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007make\\r\\n",
+        "\\033]133;C\\007first-tab-output\\r\\n\\033]133;D;0\\007'\n",
+    ));
+    h.wait_line("first-tab-output");
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.type_text("kVc");
+    h.wait_until("the note prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ReplyNote).then_some(())
+    });
+    h.type_text("look-here\n");
+    h.wait_until("the note", |core, _| {
+        core.reply_notes.get(&source).map(|_| ())
+    });
+    h.key("escape");
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+
+    // The second tab is on screen, with nothing to send, and its row is selected.
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("a second tab", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.tabs.len() == 2 && layout.panes.len() == 1).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("B");
+    h.wait_until("the sidebar to list both tabs", |core, _| {
+        let rows = core.sidebar.visible_rows(&core.session_name);
+        (core.sidebar.dock_focused() && rows.len() == 3).then_some(())
+    });
+    while h.core().sidebar.selected_idx != 2 {
+        h.key("j");
+    }
+    h.key("ctrl+b");
+    h.key("g");
+    assert!(
+        h.core().reply_notes.contains_key(&source),
+        "clearing one tab's notes leaves another's"
+    );
+
+    h.key("k");
+    h.key("ctrl+b");
+    h.key("y");
+    wait_toast(&mut h, "Sent to agent");
+    h.key("ctrl+b");
+    h.key("e");
+    h.wait_until("the notes to be taken", |core, _| {
+        core.reply_notes.is_empty().then_some(())
+    });
+    assert!(
+        h.core().sidebar.dock_focused(),
+        "the sidebar keeps the focus"
+    );
+
+    h.key("enter");
+    h.wait_pane(agent, "the output and the note in the agent", |screen| {
+        screen.contains("first-tab-output") && screen.contains("look-here")
+    });
 }
 
 #[test]
