@@ -1692,6 +1692,105 @@ fn the_attention_key_jumps_to_a_waiting_agent_in_another_tab() {
     });
 }
 
+/// Press the last-pane key and wait for `pane`, in `session`, to have the focus.
+fn last_pane(h: &mut Harness, session: &str, pane: PaneId) {
+    h.key("ctrl+b");
+    h.key(";");
+    h.wait_until(&format!("focus on {pane:?} in {session}"), |core, _| {
+        let layout = core.layout.as_ref()?;
+        (core.session_name == session && layout.focused_pane == pane).then_some(())
+    });
+}
+
+#[test]
+fn the_last_pane_key_goes_back_and_forth_across_tabs_and_sessions() {
+    let mut h = Harness::start("the_last_pane_key_goes_back_and_forth_across_tabs_and_sessions");
+    h.key("ctrl+b");
+    h.key(";");
+    wait_toast(&mut h, "Last pane");
+
+    // In one tab.
+    let (left, right) = split_in_two(&mut h);
+    last_pane(&mut h, "main", left);
+    last_pane(&mut h, "main", right);
+
+    // Across tabs.
+    h.key("ctrl+b");
+    h.key("c");
+    let second_tab = h.wait_until("a second tab with focus", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.tabs.len() == 2 && layout.focused_pane != right).then_some(layout.focused_pane)
+    });
+    last_pane(&mut h, "main", right);
+
+    // Across sessions, and the pane it lands on takes the keyboard.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("work\n");
+    let work = h.wait_until("the window on session work", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.session_name == "work").then_some(layout.focused_pane)
+    });
+    last_pane(&mut h, "main", right);
+    last_pane(&mut h, "work", work);
+    h.type_text("echo in-$((40+2))\n");
+    h.wait_line("in-42");
+
+    // A tab picked in another session: the pane that session showed before was never focused.
+    let target = h.core().focus_history.last_before(Some(work));
+    assert_eq!(target, Some((right, "main")));
+    h.key("ctrl+b");
+    h.key("B");
+    let is_second_tab = |core: &super::AppCore| {
+        let rows = core.sidebar.visible_rows(&core.session_name);
+        let tabs: Vec<_> = rows
+            .iter()
+            .map(|r| r.target())
+            .filter(
+                |t| matches!(t, SidebarTarget::Tab { session_name, .. } if session_name == "main"),
+            )
+            .collect();
+        let selected = rows.get(core.sidebar.selected_idx)?.target();
+        (tabs.len() == 2).then(|| tabs[1] == selected)
+    };
+    h.wait_until("both tabs of main in the sidebar", |core, _| {
+        is_second_tab(core).map(|_| ())
+    });
+    for _ in 0..5 {
+        if is_second_tab(h.core()) == Some(true) {
+            break;
+        }
+        h.key("j");
+    }
+    h.key("enter");
+    h.wait_until("the second tab of main", |core, _| {
+        (core.layout.as_ref()?.focused_pane == second_tab).then_some(())
+    });
+    last_pane(&mut h, "work", work);
+
+    // A pane that closed is skipped: back on the second tab, close `work`.
+    last_pane(&mut h, "main", second_tab);
+    h.cli_request(&ClientMsg::KillSession {
+        target: "work".to_string(),
+    });
+    h.wait_until("the pane of work to be forgotten", |core, _| {
+        core.focus_history.rank(work).is_none().then_some(())
+    });
+    last_pane(&mut h, "main", right);
+
+    // A popup keeps the focus.
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("the popup", |core, _| {
+        core.has_floating_popup().then_some(())
+    });
+    h.key("ctrl+b");
+    h.key(";");
+    h.wait_until("the toast about the popup", |core, _| {
+        (core.toast.as_ref()?.body == "Close the popup first").then_some(())
+    });
+}
+
 #[test]
 fn a_quiet_working_agent_shows_as_stalled_until_it_reports_again() {
     let mut h = Harness::start_with_server_config(

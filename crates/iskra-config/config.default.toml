@@ -80,6 +80,7 @@ leader = "ctrl+b"
 # "B" = "focus_sidebar"
 # "q" = "close_sidebar"                  # not bound by default; does nothing when it is closed
 # "a" = "next_attention"
+# ";" = "last_pane"
 # "w" = "session_switcher"
 # ":" = "command_palette"
 # "&" = "close_tab"

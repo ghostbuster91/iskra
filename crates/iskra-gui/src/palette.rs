@@ -1127,6 +1127,11 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::FocusDir(Direction::Down)),
     );
     push(
+        "Pane: Focus Last Pane".to_string(),
+        l(";"),
+        PaletteAction::Local(LocalAction::LastPane),
+    );
+    push(
         "Pane: Swap Left".to_string(),
         None,
         PaletteAction::Local(LocalAction::SwapPane(Direction::Left)),

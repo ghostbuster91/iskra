@@ -3,7 +3,7 @@
 //! An agent pane is one whose OSC 7501 status carries an `app=`. Prefer agents in the source
 //! pane's own tab (most recently focused first); otherwise offer every agent pane elsewhere.
 
-use std::collections::HashMap;
+use crate::focus_history::FocusHistory;
 
 use iskra_proto::{PaneId, PaneOverview, SessionOverview};
 
@@ -45,15 +45,15 @@ fn candidate(s: &SessionOverview, tab_name: &str, p: &PaneOverview) -> Option<Ag
     })
 }
 
-/// Pick the receiving agent for output from `source`. `recency` maps panes to a focus sequence
-/// number (higher = focused more recently).
+/// Pick the receiving agent for output from `source`. `history` prefers the agent focused most
+/// recently.
 pub fn choose_target(
     overview: &[SessionOverview],
     source: PaneId,
-    recency: &HashMap<PaneId, u64>,
+    history: &FocusHistory,
 ) -> TargetChoice {
     let by_recency = |list: &mut Vec<AgentCandidate>| {
-        list.sort_by_key(|c| std::cmp::Reverse(recency.get(&c.pane).copied().unwrap_or(0)));
+        list.sort_by_key(|c| std::cmp::Reverse(history.rank(c.pane)));
     };
     // The source tab: the tab holding `source`, or the active tab when `source` is a popup.
     let source_tab = overview.iter().find_map(|s| {
@@ -105,7 +105,7 @@ pub fn choose_target(
 pub fn choose_notes_target(
     overview: &[SessionOverview],
     source: PaneId,
-    recency: &HashMap<PaneId, u64>,
+    history: &FocusHistory,
 ) -> TargetChoice {
     // The source pane in a tab, or the session's floating popup (shown over the active tab).
     let own = overview.iter().find_map(|s| {
@@ -130,7 +130,7 @@ pub fn choose_notes_target(
     });
     match own {
         Some(agent) => TargetChoice::One(agent),
-        None => choose_target(overview, source, recency),
+        None => choose_target(overview, source, history),
     }
 }
 
@@ -216,11 +216,11 @@ mod tests {
                 tab(2, vec![pane(4, Some("claude-code"))]),
             ],
         )];
-        let mut rec = HashMap::new();
-        rec.insert(PaneId(2), 5);
-        rec.insert(PaneId(3), 9);
+        let mut rec = FocusHistory::default();
+        rec.record(PaneId(2), "main");
+        rec.record(PaneId(3), "main");
         assert_eq!(pane_of(&choose_target(&ov, PaneId(1), &rec)), Some(3));
-        rec.insert(PaneId(2), 10);
+        rec.record(PaneId(2), "main");
         assert_eq!(pane_of(&choose_target(&ov, PaneId(1), &rec)), Some(2));
     }
 
@@ -232,7 +232,7 @@ mod tests {
             vec![tab(1, vec![pane(1, Some("claude-code")), pane(2, None)])],
         )];
         assert_eq!(
-            choose_target(&ov, PaneId(1), &HashMap::new()),
+            choose_target(&ov, PaneId(1), &FocusHistory::default()),
             TargetChoice::None
         );
     }
@@ -251,8 +251,8 @@ mod tests {
                 ],
             )],
         )];
-        let mut rec = HashMap::new();
-        rec.insert(PaneId(3), 7);
+        let mut rec = FocusHistory::default();
+        rec.record(PaneId(3), "main");
         assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(1), &rec)), Some(1));
         // Notes on a plain pane's text go to an agent the way command output does.
         assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(2), &rec)), Some(3));
@@ -270,7 +270,11 @@ mod tests {
         s.floating = Some(popup);
         let ov = vec![s];
         assert_eq!(
-            pane_of(&choose_notes_target(&ov, PaneId(9), &HashMap::new())),
+            pane_of(&choose_notes_target(
+                &ov,
+                PaneId(9),
+                &FocusHistory::default()
+            )),
             Some(9)
         );
     }
@@ -286,7 +290,7 @@ mod tests {
             ],
         )];
         assert_eq!(
-            pane_of(&choose_target(&one, PaneId(1), &HashMap::new())),
+            pane_of(&choose_target(&one, PaneId(1), &FocusHistory::default())),
             Some(4)
         );
 
@@ -302,7 +306,7 @@ mod tests {
             session("other", false, vec![tab(3, vec![pane(5, Some("codex"))])]),
             session("test", true, vec![tab(4, vec![pane(6, Some("codex"))])]),
         ];
-        match choose_target(&many, PaneId(1), &HashMap::new()) {
+        match choose_target(&many, PaneId(1), &FocusHistory::default()) {
             TargetChoice::Pick(c) => {
                 let ids: Vec<u64> = c.iter().map(|c| c.pane.0).collect();
                 assert_eq!(ids.len(), 2);

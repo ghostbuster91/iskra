@@ -163,6 +163,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Notes on the server** (v39) | Reply notes moved from each GUI's memory to the pane in `iskra-server` (`WireRequest::AddNote` / `DropNotes`). The server gives them their ids and sends every window the pane's whole list when it changes, and the lists there are when a window attaches (`ServerMsg::PaneNotes`); the GUI only keeps a copy. |
 | **Prompts that need an answer** (v40) | `WireUiPromptKind::Input` has `required`: the GUI keeps such a prompt open and says why when it is confirmed blank. The branch prompt of `iskra fork --wt --ask` sets it. |
 | **Agent replies in the output history** (v41) | `output_history` lists the pane's completed agent turns among its commands, ordered by the rows they started on (`WirePastOutput`). A reply is picked by its turn's id and copied from the kept text, so it survives scrollback and resizes. |
+| **Last pane** | `last_pane` (`Ctrl+b ;`) goes back and forth between the two panes focused last, across tabs and sessions. Each window keeps its own order (`iskra-gui::focus_history`), which also picks the agent that output is sent to. No wire change. |
 
 ## Roadmap
 

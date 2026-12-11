@@ -37,6 +37,7 @@ use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
 use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
 use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
+use crate::focus_history::FocusHistory;
 use crate::images::ImageAssembler;
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::keys::{
@@ -382,9 +383,8 @@ pub struct AppCore {
     pub attention_jump_pending: bool,
     /// "Send to agent" in flight: waiting for the output text, an overview, or the picker.
     pub agent_send: Option<PendingAgentSend>,
-    /// Focus sequence per pane (higher = more recent), to prefer the last-used agent.
-    pub focus_recency: HashMap<PaneId, u64>,
-    pub focus_seq: u64,
+    /// For `LastPane`, and to prefer the last-used agent.
+    pub focus_history: FocusHistory,
     /// Last waiting-agent preview capture requested `(pane, when)` (refreshed about once a second).
     pub preview_captured: Option<(PaneId, Instant)>,
     /// Last redraw driven only by "time in state" labels ageing.
@@ -591,8 +591,7 @@ impl AppCore {
             sidebar_hitboxes: Vec::new(),
             attention_jump_pending: false,
             agent_send: None,
-            focus_recency: HashMap::new(),
-            focus_seq: 0,
+            focus_history: FocusHistory::default(),
             preview_captured: None,
             agent_clock_tick: Instant::now(),
             notifier_actions: None,
@@ -1695,7 +1694,29 @@ impl AppCore {
             return;
         };
         let (session, pane) = (target.session_name.clone(), target.pane);
-        self.focus_agent_pane(&session, pane);
+        self.focus_pane_in(&session, pane);
+    }
+
+    /// Focus the pane focused before this one, in whichever tab or session it is.
+    fn focus_last_pane(&mut self) {
+        let last = self
+            .focus_history
+            .last_before(self.focused_pane)
+            .map(|(pane, session)| (pane, session.to_string()));
+        let Some((pane, session)) = last else {
+            self.show_toast(
+                "Last pane",
+                "No other pane yet",
+                Duration::from_millis(1400),
+            );
+            return;
+        };
+        // A popup keeps the focus over every tab of its session.
+        if session == self.session_name && self.has_floating_popup() {
+            self.show_toast("Last pane", "Close the popup first", Duration::from_secs(2));
+            return;
+        }
+        self.focus_pane_in(&session, pane);
     }
 
     /// Send `ClientMsg::FocusPane` while keeping `pending_focus_moves` aligned with the server's
@@ -1706,7 +1727,7 @@ impl AppCore {
     }
 
     /// Show `pane` (in `session`) in this window, switching session when needed.
-    pub fn focus_agent_pane(&mut self, session: &str, pane: PaneId) {
+    pub fn focus_pane_in(&mut self, session: &str, pane: PaneId) {
         self.mouse_drag = None;
         self.copy_mode = None;
         // Focus first so the session arrives already showing the target pane.
@@ -1764,7 +1785,7 @@ impl AppCore {
                     self.request_redraw();
                 }
                 self.agent_seen.remove(&pane);
-                self.focus_recency.remove(&pane);
+                self.focus_history.forget(pane);
                 self.pane_progress.remove(&pane);
                 self.close_agent_notice(pane);
             }
@@ -1907,7 +1928,7 @@ impl AppCore {
                         });
                     }
                 } else {
-                    self.focus_agent_pane(&notice.session_name, notice.pane);
+                    self.focus_pane_in(&notice.session_name, notice.pane);
                     self.raise_window(token);
                 }
             }
@@ -2090,14 +2111,16 @@ impl AppCore {
                 ..
             } => {
                 if session_name != self.session_name {
+                    // Select first so the session arrives already showing the tab: the pane it
+                    // showed before must not flash by, or count as the last one focused.
+                    let _ = self.client.send(&ClientMsg::SelectTabById {
+                        session: Some(session_name.clone()),
+                        tab: tab_id,
+                    });
                     let _ = self.client.send(&ClientMsg::SwitchSession {
-                        session: session_name.clone(),
+                        session: session_name,
                         create_if_missing: false,
                         viewport,
-                    });
-                    let _ = self.client.send(&ClientMsg::SelectTabById {
-                        session: Some(session_name),
-                        tab: tab_id,
                     });
                 } else {
                     let _ = self.client.send(&ClientMsg::SelectTabById {
@@ -2638,11 +2661,8 @@ impl AppCore {
             }
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
-                if self.focused_pane != Some(layout.focused_pane) {
-                    self.focus_seq += 1;
-                    self.focus_recency
-                        .insert(layout.focused_pane, self.focus_seq);
-                }
+                self.focus_history
+                    .record(layout.focused_pane, &layout.session_name);
                 self.focused_pane = Some(layout.focused_pane);
                 self.attention_tabs.remove(&layout.active_tab);
                 let live_tabs: HashSet<TabId> = layout.tabs.iter().map(|t| t.id).collect();
@@ -3152,9 +3172,9 @@ impl AppCore {
             .find(|pane| pane.id == p.source)
             .and_then(|pane| pane.cwd.clone());
         let choice = if p.notes.is_some() {
-            agent_send::choose_notes_target(overview, p.source, &self.focus_recency)
+            agent_send::choose_notes_target(overview, p.source, &self.focus_history)
         } else {
-            agent_send::choose_target(overview, p.source, &self.focus_recency)
+            agent_send::choose_target(overview, p.source, &self.focus_history)
         };
         match choice {
             agent_send::TargetChoice::One(target) => self.deliver_agent_send(target),
@@ -5005,6 +5025,7 @@ impl AppCore {
                     passthrough,
                 });
             }
+            LocalAction::LastPane if action == WireKeyAction::Press => self.focus_last_pane(),
             LocalAction::ResizeDir(dir) => {
                 let _ = self.client.send(&ClientMsg::ResizePane {
                     session: None,

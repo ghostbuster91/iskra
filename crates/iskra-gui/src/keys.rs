@@ -39,6 +39,8 @@ pub enum LocalAction {
     ClosePane,
     ToggleZoom,
     FocusDir(Direction),
+    /// Focus the pane focused before this one, in any tab or session.
+    LastPane,
     ResizeDir(Direction),
     TogglePopup,
     FontIncrease,
@@ -122,6 +124,7 @@ impl LocalAction {
             | Self::StartRenameTab
             | Self::Split(_)
             | Self::ToggleZoom
+            | Self::LastPane
             | Self::TogglePopup
             | Self::StartFlash
             | Self::StartSearch
@@ -185,6 +188,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::ClosePane => Some(LocalAction::ClosePane),
         ConfigAction::ToggleZoom => Some(LocalAction::ToggleZoom),
         ConfigAction::FocusDir(dir) => Some(LocalAction::FocusDir(dir)),
+        ConfigAction::LastPane => Some(LocalAction::LastPane),
         ConfigAction::ResizeDir(dir) => Some(LocalAction::ResizeDir(dir)),
         ConfigAction::TogglePopup => Some(LocalAction::TogglePopup),
         ConfigAction::FontIncrease => Some(LocalAction::FontIncrease),
@@ -619,6 +623,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
             "n" => return Some(LocalAction::NextTab),
             "p" => return Some(LocalAction::PrevTab),
             "x" => return Some(LocalAction::ClosePane),
+            ";" => return Some(LocalAction::LastPane),
             "z" => return Some(LocalAction::ToggleZoom),
             "," => return Some(LocalAction::StartRenameTab),
             "d" => return Some(LocalAction::Detach),
@@ -740,6 +745,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
         (Key::KeyB, true) => Some(LocalAction::FocusSidebar),
         (Key::KeyA, false) => Some(LocalAction::NextAttention),
         (Key::KeyW, false) => Some(LocalAction::SessionSwitcher),
+        (Key::Semicolon, false) => Some(LocalAction::LastPane),
         (Key::Semicolon, true) => Some(LocalAction::CommandPalette),
         (Key::Digit7, true) => Some(LocalAction::CloseTab),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),

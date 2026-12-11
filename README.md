@@ -273,6 +273,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `z` | Zoom / Unzoom Pane |
 | `f`, `P` | Toggle Floating Popup |
 | `h` / `j` / `k` / `l` | Focus Pane Left / Down / Up / Right |
+| `;` | Focus the Last Pane, in any tab or session (again to come back) |
 | `H` / `J` / `K` / `L`, `Ctrl`/`Alt`+arrows | Resize Pane |
 | `S` | Swap Pane With… (label every pane in the tab, press one or click it; swaps immediately with 2 panes) |
 | `=`, `E` | Equalize Pane Sizes in the Tab |
