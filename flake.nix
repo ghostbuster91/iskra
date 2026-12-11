@@ -408,6 +408,7 @@
                 nativeBuildInputs = [
                   pkgs.zsh
                   pkgs.git
+                  pkg
                 ];
               }
               ''

@@ -133,8 +133,9 @@ p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading t
 
 [contrib/shell/site-functions/_iskra](../contrib/shell/site-functions/_iskra) completes `iskra`
 commands, and for `iskra wt` also the options, worktree handles (with their branch) and branch
-names. `iskra wt remove <Tab>` and `merge` leave out the main checkout, which they refuse. The Nix
-package installs it in `share/zsh/site-functions`, so it works wherever the package is in your
+names. `iskra wt remove <Tab>` and `merge` leave out the main checkout, which they refuse.
+`iskra daemons stop <Tab>` offers the running daemons it can stop, with their session count, and
+`old` when one of them is older than the current daemon. The Nix package installs it in `share/zsh/site-functions`, so it works wherever the package is in your
 profile. Without Nix, put it on `fpath` before `compinit`:
 
 ```zsh
@@ -142,7 +143,8 @@ fpath=(/path/to/iskra/contrib/shell/site-functions $fpath)
 autoload -Uz compinit && compinit
 ```
 
-`zsh -f contrib/shell/test-completion.zsh` checks it in a real zsh (also part of `nix flake check`).
+`zsh -f contrib/shell/test-completion.zsh` checks it in a real zsh against daemons of its
+own (also part of `nix flake check`).
 
 ---
 

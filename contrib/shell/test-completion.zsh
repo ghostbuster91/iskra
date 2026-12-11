@@ -1,6 +1,7 @@
 #!/usr/bin/env zsh
 # Presses Tab in a real interactive zsh and checks what `_iskra` puts on the command line.
-# Usage: zsh -f contrib/shell/test-completion.zsh [site-functions dir]   (needs git)
+# Usage: zsh -f contrib/shell/test-completion.zsh [site-functions dir]
+# Needs git, and `iskra` and `iskra-server` on PATH; it starts its own daemons.
 emulate -L zsh
 setopt err_exit no_unset
 zmodload zsh/zpty
@@ -8,7 +9,8 @@ zmodload zsh/zpty
 functions_dir=${1:-${0:A:h}/site-functions}
 functions_dir=${functions_dir:A}
 tmp=$(mktemp -d)
-trap 'zpty -d sh 2>/dev/null || true; rm -rf $tmp' EXIT
+typeset -a servers=()
+trap 'zpty -d sh 2>/dev/null || true; (( $#servers )) && kill $servers; rm -rf $tmp' EXIT
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_{AUTHOR,COMMITTER}_NAME=t GIT_{AUTHOR,COMMITTER}_EMAIL=t@t
@@ -16,6 +18,22 @@ git init -q -b main $tmp/shop
 git -C $tmp/shop commit -q --allow-empty -m init
 git -C $tmp/shop worktree add -q -b feat/auth $tmp/wt/feat-auth
 git -C $tmp/shop worktree add -q -b fix/cart $tmp/wt/shop-cart
+
+# One daemon the CLI talks to (v50), one older and one newer, and the socket file of a dead one.
+export HOME=$tmp/home XDG_RUNTIME_DIR=$tmp/run XDG_STATE_HOME=$tmp/state
+export ISKRA_SOCKET=$tmp/run/iskra/server-v50.sock
+mkdir -p $HOME $tmp/run/iskra
+: > $tmp/run/iskra/server-v34.sock
+for v in 45 50 51; do
+  iskra-server --socket $tmp/run/iskra/server-v$v.sock --config $tmp/none.toml 2>$tmp/server-v$v.log &
+  servers+=($!)
+done
+typeset -F SECONDS
+typeset -F up_by=$(( SECONDS + 20 ))
+until [[ $(iskra daemons --json) == *'"state":"live"'*'"state":"current"'*'"state":"live"'* ]]; do
+  (( SECONDS < up_by )) || { print -ru2 "daemons did not start: $(iskra daemons --json)"; exit 1 }
+  sleep 0.05
+done
 
 export TERM=dumb
 zpty sh zsh -f -i
@@ -30,7 +48,6 @@ expect() {
   done
   REPLY=$out
 }
-typeset -F SECONDS
 # Ctrl+X Ctrl+L prints the command line in brackets and clears it.
 send "PS1=; unsetopt zle_bracketed_paste 2>/dev/null; fpath=(${(q)functions_dir} \$fpath)
 autoload -Uz compinit && compinit -u -d ${(q)tmp}/zcompdump
@@ -61,4 +78,11 @@ check 'iskra wt remove s' 'iskra wt remove shop-cart '
 check 'iskra wt path s' 'iskra wt path shop'
 check 'iskra wt remove --k' 'iskra wt remove --keep-branch '
 check 'iskra wt merge --into fe' 'iskra wt merge --into feat/auth '
+check 'iskra daemons s' 'iskra daemons stop '
+check 'iskra daemons stop v4' 'iskra daemons stop v45 '
+# v50 is the current daemon, which `stop` refuses.
+check 'iskra daemons stop v5' 'iskra daemons stop v51 '
+# Nothing runs behind the v34 socket file.
+check 'iskra daemons stop v3' 'iskra daemons stop v3'
+check 'iskra daemons stop --yes o' 'iskra daemons stop --yes old '
 exit $failed

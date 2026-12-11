@@ -44,7 +44,7 @@ mod tests {
     }
 
     /// Verbs whose first argument is a subcommand that has its own usage line.
-    const NESTED: &[&str] = &["wt"];
+    const NESTED: &[&str] = &["wt", "daemons"];
 
     fn is_word(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
@@ -268,12 +268,22 @@ mod tests {
             .collect();
         assert_eq!(verbs, documented(USAGE, 0));
 
-        let subcommands: BTreeSet<String> = zsh_array("subcommands")
-            .lines()
-            .filter_map(|l| l.trim().trim_start_matches(['\'', '"']).split_once(':'))
-            .map(|(name, _)| name.to_string())
+        let subcommands = |name| -> BTreeSet<String> {
+            zsh_array(name)
+                .lines()
+                .filter_map(|l| l.trim().trim_start_matches(['\'', '"']).split_once(':'))
+                .map(|(name, _)| name.to_string())
+                .collect()
+        };
+        assert_eq!(subcommands("subcommands"), documented(WT_USAGE, 1));
+
+        let daemons: BTreeSet<String> = usage_entries(USAGE)
+            .into_iter()
+            .filter(|e| e.path.first().is_some_and(|v| v == "daemons"))
+            .filter_map(|e| e.path.get(1).cloned())
+            .filter(|v| is_word(v))
             .collect();
-        assert_eq!(subcommands, documented(WT_USAGE, 1));
+        assert_eq!(subcommands("daemons_subcommands"), daemons);
     }
 
     #[test]

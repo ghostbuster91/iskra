@@ -1,10 +1,12 @@
 #compdef iskra
 
-# zsh completion for the `iskra` CLI: every verb by name, and `iskra wt` in full, worktree handles
-# included. The directory has to be on `fpath` before `compinit` runs; the Nix package installs it
-# in share/zsh/site-functions, which is there already.
+# zsh completion for the `iskra` CLI: every verb by name, `iskra wt` in full, worktree handles
+# included, and `iskra daemons` with the daemons it can stop. The directory has to be on `fpath`
+# before `compinit` runs; the Nix package installs it in share/zsh/site-functions, which is there
+# already.
 #
-# Handles come from git, like `iskra wt` itself finds them, so completing never waits on the daemon.
+# Handles come from git, like `iskra wt` itself finds them, so completing them never waits on the
+# daemon.
 
 # `handle:branch` for each worktree, into `reply`. With `linked`, leave out the main checkout,
 # which `iskra wt remove` and `merge` refuse.
@@ -120,6 +122,64 @@ _iskra_wt() {
   esac
 }
 
+# What `iskra daemons stop` accepts: every running daemon but the one this CLI talks to, which it
+# refuses, and `old` when one of them is older than that.
+_iskra_stoppable_daemons() {
+  local json record version state sessions MATCH
+  # In variables, because quotes written inside the `${(s:...:)}` flag are dropped.
+  local record_sep='{"version":' session_sep='"tabs":'
+  local -i current=0 oldest=0 MBEGIN MEND
+  local -a daemons parts match mbegin mend
+  json=$(_call_program daemons iskra daemons --json 2>/dev/null)
+  # Quotes inside JSON strings are escaped, so these keys match only as keys.
+  for record in "${(@)${(@ps:$record_sep:)json}[2,-1]}"; do
+    version=${record%%,*}
+    [[ $record =~ '"state":"([a-z]+)"' ]] || continue
+    state=$match[1]
+    case $state in
+      dead) continue ;;
+      current) current=version; continue ;;
+    esac
+    sessions=$state
+    if [[ $record != *'"sessions":null'* ]]; then
+      parts=("${(@ps:$session_sep:)record}")
+      sessions="$(( $#parts - 1 )) session(s)"
+    fi
+    daemons+=("v$version:$sessions")
+    (( oldest == 0 || version < oldest )) && oldest=version
+  done
+  if (( oldest && (current == 0 || oldest < current) )); then
+    daemons+=('old:every older daemon')
+  fi
+  _describe -t daemons daemon daemons
+}
+
+_iskra_daemons() {
+  local curcontext=$curcontext state state_descr line
+  local -A opt_args
+  _arguments -C '--json[print JSON]' '1: :->subcommand' '*:: :->args' && return
+
+  case $state in
+    subcommand)
+      local -a daemons_subcommands=(
+        'stop:stop an older daemon and end its sessions'
+        'prune:remove socket files of daemons that are gone'
+      )
+      _describe -t commands 'daemons subcommand' daemons_subcommands
+      ;;
+    args)
+      curcontext="${curcontext%:*}-$words[1]:"
+      case $words[1] in
+        stop)
+          _arguments \
+            '(-y --yes)'{-y,--yes}"[don't ask first]" \
+            '1:daemon:_iskra_stoppable_daemons'
+          ;;
+      esac
+      ;;
+  esac
+}
+
 _iskra() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
@@ -127,7 +187,7 @@ _iskra() {
 
   case $state in
     verb)
-      # `skill::tests` checks this list, and the `wt` one above, against the CLI's usage text.
+      # `skill::tests` checks this list, and the subcommand ones above, against the CLI's usage text.
       local -a verbs=(
         attach remote ensure-server ls layout status set-status set-agent-session set-turn editor
         fork review handoff attention wait events input pick ui new-session resize-session new-tab
@@ -141,6 +201,7 @@ _iskra() {
       curcontext="${curcontext%:*}-$words[1]:"
       case $words[1] in
         wt) _iskra_wt ;;
+        daemons) _iskra_daemons ;;
         *) _default ;;
       esac
       ;;
