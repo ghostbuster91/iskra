@@ -511,7 +511,7 @@ default_layout = "dev"
 merge_strategy = "rebase"
 copy_files = [".env"]
 symlink_files = ["node_modules"]
-post_create = ["direnv allow"]
+post_create = ["npm install"]
 
 [layouts.dev]
 panes = [
@@ -532,6 +532,11 @@ dir = "~/workspace/.worktrees/{project}__worktrees"
 
 Worktrees that already exist stay where they are, and the other `iskra wt` verbs still find them,
 because they ask git.
+
+If you use direnv, a new worktree's `.envrc` is allowed for you when the checkout it was made from has
+the same `.envrc` at its root and you have allowed it there. If the two differ, or you never allowed the
+original, direnv asks as usual. This covers everything that makes a worktree: `wt add`, `fork --wt`,
+`handoff --wt`.
 
 Then manage isolated git worktrees paired with `iskra` tabs:
 

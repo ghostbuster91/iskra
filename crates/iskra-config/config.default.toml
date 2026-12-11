@@ -176,7 +176,7 @@ merge_strategy = "rebase"
 # default_layout = "dev"
 # copy_files = [".env"]
 # symlink_files = ["node_modules"]
-# post_create = ["direnv allow"]
+# post_create = ["npm install"]
 
 # Named commands, run from a key bound to "run:<name>" or from the command palette. Each runs in
 # a new pane that starts in the focused pane's directory and closes when the command exits.

@@ -3,6 +3,7 @@
 
 mod agent;
 mod daemons;
+mod direnv;
 mod editor;
 mod handoff;
 mod harness;

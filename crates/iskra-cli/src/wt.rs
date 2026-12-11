@@ -904,6 +904,13 @@ fn create_worktree_with(
         if !opts.no_file_ops {
             apply_file_ops(main_root, &wt_path, &cfg)?;
         }
+        // After the file ops, which may be what brings `.envrc` here, and before the hooks, which
+        // may need its environment. Failing only means the user has to allow it by hand.
+        if let Ok(src_root) = git_output(cwd, &["rev-parse", "--show-toplevel"])
+            && let Err(e) = crate::direnv::carry_permission(Path::new(&src_root), &wt_path)
+        {
+            eprintln!("iskra: {e}");
+        }
         if !opts.no_hooks {
             run_post_create_hooks(&wt_path, &cfg)?;
         }

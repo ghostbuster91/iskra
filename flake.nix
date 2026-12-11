@@ -85,8 +85,12 @@
 
             inherit (libs) buildInputs;
 
-            # `iskra-cli` tests build throwaway git repos and worktrees (fork / review).
-            nativeCheckInputs = [ pkgs.git ];
+            # `iskra-cli` tests build throwaway git repos and worktrees (fork / review), and carry
+            # direnv permissions between them.
+            nativeCheckInputs = [
+              pkgs.git
+              pkgs.direnv
+            ];
 
             # The GUI's headless scenarios and text-shaping tests need a font, and the sandbox
             # has none. Pin one so they run here with the same cell metrics on every machine.
@@ -449,6 +453,7 @@
               pkgs.pkg-config
               pkgs.clang
               pkgs.git
+              pkgs.direnv
               pkgs.vtebench
               pkgs.notcurses
             ]
