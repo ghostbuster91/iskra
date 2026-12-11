@@ -39,6 +39,8 @@ pub const DEFAULT_WINDOW_WIDTH: u32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 680;
 pub const DEFAULT_SCROLLBACK_LINES: usize = 100_000;
 pub const DEFAULT_SIDEBAR_WIDTH_COLS: u16 = 28;
+pub const MIN_SIDEBAR_WIDTH_COLS: u16 = 16;
+pub const MAX_SIDEBAR_WIDTH_COLS: u16 = 60;
 pub const DEFAULT_GRAPHICS_STORAGE_LIMIT_MB: u64 = 320;
 /// Upper bound for `graphics.storage_limit_mb` (16 GiB).
 pub const MAX_GRAPHICS_STORAGE_LIMIT_MB: u64 = 16 * 1024;
@@ -1424,7 +1426,9 @@ fn parse_sidebar_section(
                 None => warnings.push("`sidebar.enabled` must be a boolean".to_string()),
             },
             "width_cols" => match v.as_i64() {
-                Some(w) if w >= 16 => out.width_cols = w.clamp(16, 60) as u16,
+                Some(w) if w >= i64::from(MIN_SIDEBAR_WIDTH_COLS) => {
+                    out.width_cols = w.min(i64::from(MAX_SIDEBAR_WIDTH_COLS)) as u16
+                }
                 _ => warnings.push("`sidebar.width_cols` must be an integer >= 16".to_string()),
             },
             other => warnings.push(format!("unknown key `sidebar.{other}`")),

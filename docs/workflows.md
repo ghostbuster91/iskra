@@ -149,7 +149,7 @@ autoload -Uz compinit && compinit
 ## 2. Collapsible GPU Agent Sidebar & Live Session Switcher
 
 - **Toggle Sidebar:** `Ctrl+b b` or `Ctrl+Shift+B` (cleanly resizes the tiled viewport so panes never overlap; configurable via `[sidebar]` in `~/.config/iskra/config.toml`).
-- **Focus Sidebar (`Ctrl+b B` or `Alt+Left` from leftmost pane):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` to close tab, `Ctrl+b x` to hide the sidebar, `Alt+Right`/`Esc`/`h` to return to the terminal.
+- **Focus Sidebar (`Ctrl+b B` or `Alt+Left` from leftmost pane):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` to close tab, `M` to ask the selected tab's agent to merge its worktree (`iskra wt finish`; `Ctrl+b M` does the same here, and acts on the focused pane when the sidebar has no focus), `Ctrl+←` / `Ctrl+→` to resize the sidebar (kept until iskra restarts or `[sidebar] width_cols` changes), `Ctrl+b x` to hide the sidebar, `Alt+Right`/`Esc`/`h` to return to the terminal.
 - **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
 - **Closing a session's last tab** (or `iskra kill-session` on the session a window shows) moves the window to the most recently attached session that is left, skipping `--hidden` ones. The window closes only when no session is left to go to.
 - **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◆` waiting, `✓` done, `!` error), matching accent underlines, and how long the agent has been in that state (`◆ 3m`).
@@ -792,7 +792,8 @@ passthrough = ["nvim"]   # matched against the process name; Nix's `.nvim-wrappe
 
 The leader bindings (`Ctrl+b ←`, …) stay iskra's. Neovim then moves between its own splits and hands
 over at its edge: `smart-splits-iskra.lua` with `keys = "arrows"` maps `Alt+Arrows` to move and
-`Ctrl+Arrows` to resize, calling `iskra focus` / `iskra resize` when there is no split left that way.
+`Ctrl+Arrows` to resize, calling `iskra focus` / `iskra resize` when there is no split left that way. `iskra focus left` from
+the leftmost pane focuses the sidebar when it is open, as `Alt+Left` there does.
 If you already map those keys with `smart-splits.nvim`, call `.setup({ keymaps = false })` instead:
 it only registers the `at_edge` hand-over. Without such a mapping, a listed Neovim keeps the keys and
 focus can't leave it with them.

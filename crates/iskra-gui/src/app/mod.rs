@@ -30,7 +30,7 @@ mod headless;
 #[cfg(test)]
 mod scenarios;
 
-use crate::agent_cli::{AgentCliDone, AgentCliOutcome};
+use crate::agent_cli::{AgentCliDone, AgentCliKind, AgentCliOutcome};
 use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
@@ -178,6 +178,8 @@ pub fn unix_now_ms() -> u64 {
 }
 
 pub const FONT_ZOOM_STEP_PT: f32 = 1.0;
+/// Columns one resize key press adds to or takes from the focused sidebar.
+const SIDEBAR_RESIZE_STEP_COLS: i16 = 2;
 
 /// A desktop notification shown for an agent, kept until clicked, closed, or stale.
 #[derive(Debug, Clone)]
@@ -946,7 +948,10 @@ impl AppCore {
                     preview.shown = self.config.theme.name.clone();
                 }
                 self.spawn_theme_catalog_refresh();
-                self.sidebar.width_cols = self.config.sidebar.width_cols;
+                // Any other edit keeps the width set with the resize keys.
+                if sidebar_width_changed {
+                    self.sidebar.width_cols = self.config.sidebar.width_cols;
+                }
                 self.chrome_colors = self.config.chrome_colors();
                 self.keys.set_config(self.config.keys.clone());
 
@@ -1576,6 +1581,50 @@ impl AppCore {
         self.mouse_drag = None;
         self.send_resize();
         self.request_redraw();
+    }
+
+    /// Focus moved left past the leftmost pane: the open sidebar is what is there.
+    fn focus_sidebar_past_edge(&mut self) {
+        if self.sidebar.open
+            && !self.sidebar.captures_keys()
+            && self.modal.is_none()
+            && !self.has_floating_popup()
+        {
+            self.sidebar.focus_dock(&self.session_name);
+            self.request_redraw();
+        }
+    }
+
+    /// Ask the agent of the tab selected in the sidebar to merge its worktree. A session row
+    /// names no worktree, and must not stand for the pane the focus came from.
+    fn merge_selected_worktree(&mut self) {
+        match self.sidebar.selected_agent_pane(&self.session_name) {
+            Some(pane) => self.effects.push(PlatformEffect::RunAgentCli {
+                kind: AgentCliKind::FinishWorktree,
+                pane,
+            }),
+            None => self.show_toast(
+                AgentCliKind::FinishWorktree.title(),
+                "select a tab, not a session",
+                Duration::from_millis(1800),
+            ),
+        }
+    }
+
+    /// Resize the focused sidebar: its right edge follows `dir`, as a pane's border does.
+    fn resize_sidebar(&mut self, dir: Direction) {
+        let delta = match dir {
+            Direction::Left => -SIDEBAR_RESIZE_STEP_COLS,
+            Direction::Right => SIDEBAR_RESIZE_STEP_COLS,
+            Direction::Up | Direction::Down => return,
+        };
+        let (pw, _) = self.physical_size();
+        let cell_w = self.text.metrics().width;
+        if self.sidebar.resize_by(delta, cell_w, pw as f32) {
+            self.mouse_drag = None;
+            self.send_resize();
+            self.request_redraw();
+        }
     }
 
     /// Focus the agent after the current one in the server's attention order (wrapping),
@@ -2448,14 +2497,13 @@ impl AppCore {
             ServerMsg::FocusMoved {
                 moved, forwarded, ..
             } => {
-                if self.pending_focus_moves.pop_front().unwrap_or(false)
-                    && !moved
-                    && !forwarded
-                    && self.sidebar.open
-                    && !self.has_floating_popup()
-                {
-                    self.sidebar.focus_dock(&self.session_name);
-                    self.request_redraw();
+                if self.pending_focus_moves.pop_front().unwrap_or(false) && !moved && !forwarded {
+                    self.focus_sidebar_past_edge();
+                }
+            }
+            ServerMsg::FocusEdge { dir } => {
+                if dir == Direction::Left {
+                    self.focus_sidebar_past_edge();
                 }
             }
             ServerMsg::OverviewUpdate(mut overview) => {
@@ -4071,6 +4119,12 @@ impl AppCore {
                     focus: true,
                 });
             }
+            SidebarCommand::MergeWorktree => {
+                // A held key must not ask twice.
+                if action == WireKeyAction::Press {
+                    self.merge_selected_worktree();
+                }
+            }
             SidebarCommand::CloseTab { session, tab } => {
                 let _ = self.client.send(&ClientMsg::CloseTab {
                     session: Some(session),
@@ -4714,6 +4768,11 @@ impl AppCore {
                     let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
                 }
             }
+            LocalAction::AgentCli(AgentCliKind::FinishWorktree)
+                if action == WireKeyAction::Press && sidebar_focused =>
+            {
+                self.merge_selected_worktree();
+            }
             LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
                     self.effects
@@ -4872,7 +4931,9 @@ impl AppCore {
                 }
             }
             LocalAction::ResizeDir(dir) => {
-                if !sidebar_focused {
+                if sidebar_focused {
+                    self.resize_sidebar(dir);
+                } else {
                     let _ = self.client.send(&ClientMsg::ResizePane {
                         session: None,
                         pane: self.focused_pane,

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1775,6 +1775,12 @@ pub enum ServerMsg {
         pane: PaneId,
         /// The request's passthrough key went to `pane` instead; focus was not moved.
         forwarded: bool,
+    },
+    /// Sent to the window used last on a session when someone else (`iskra focus`, which Neovim
+    /// runs at its last split) asked to move focus in `dir` and no pane is there, so the window
+    /// can focus its own chrome on that side.
+    FocusEdge {
+        dir: Direction,
     },
     CapturedText {
         pane: PaneId,

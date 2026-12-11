@@ -199,6 +199,7 @@ impl ServerMsg {
             Self::Sessions { .. } => "Sessions",
             Self::PaneCreated { .. } => "PaneCreated",
             Self::FocusMoved { .. } => "FocusMoved",
+            Self::FocusEdge { .. } => "FocusEdge",
             Self::CapturedText { .. } => "CapturedText",
             Self::WaitResult { .. } => "WaitResult",
             Self::SendRefused { .. } => "SendRefused",

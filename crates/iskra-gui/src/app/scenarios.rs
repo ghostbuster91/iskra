@@ -1,7 +1,7 @@
 //! End-to-end scenarios: a user flow through PTY → server → IPC → GUI logic, asserted on what the
 //! GUI decoded and on the platform effects it asked for.
 
-use iskra_proto::{PaneId, TabId, WireAgentState};
+use iskra_proto::{ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState};
 
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
@@ -541,6 +541,145 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
         (core.focused_pane == Some(right)).then_some(())
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn focus_moves_left_into_the_sidebar_from_the_window_and_from_neovims_edge() {
+    let mut h =
+        Harness::start("focus_moves_left_into_the_sidebar_from_the_window_and_from_neovims_edge");
+    let pane = h.core().focused_pane.expect("attached");
+    // What `iskra focus left` sends; Neovim runs it at its leftmost split.
+    let focus_left = ClientMsg::FocusDirection {
+        session: Some("main".to_string()),
+        dir: Direction::Left,
+        passthrough: None,
+    };
+    let at_edge = ServerMsg::FocusMoved {
+        moved: false,
+        pane,
+        forwarded: false,
+    };
+
+    h.key("ctrl+b");
+    h.key("b");
+    h.wait_until("the sidebar to list the session", |core, _| {
+        (core.sidebar.open && !core.sidebar.overview.is_empty()).then_some(())
+    });
+    assert!(!h.core().sidebar.focused);
+
+    h.key("alt+left");
+    h.wait_until("Alt+Left to focus the sidebar", |core, _| {
+        core.sidebar.focused.then_some(())
+    });
+    h.key("alt+right");
+    h.wait_until("Alt+Right to go back to the pane", |core, _| {
+        (!core.sidebar.focused).then_some(())
+    });
+
+    assert_eq!(h.cli_request(&focus_left), at_edge);
+    h.wait_until("the CLI's focus to reach the sidebar", |core, _| {
+        core.sidebar.focused.then_some(())
+    });
+}
+
+#[test]
+fn resize_keys_change_the_focused_sidebars_width_and_a_config_edit_keeps_it() {
+    let mut h =
+        Harness::start("resize_keys_change_the_focused_sidebars_width_and_a_config_edit_keeps_it");
+    let pane_cols = |core: &crate::app::AppCore| Some(core.layout.as_ref()?.panes.first()?.cols);
+    h.key("ctrl+b");
+    h.key("B");
+    h.wait_until("the sidebar to take focus", |core, _| {
+        (core.sidebar.focused && !core.sidebar.overview.is_empty()).then_some(())
+    });
+    let width = h.core().sidebar.width_cols;
+    // The pane has made room for the sidebar once its edge is where the sidebar ends.
+    let room = |core: &crate::app::AppCore| {
+        let viewport = core.layout.as_ref()?.viewport;
+        (viewport == core.viewport())
+            .then(|| pane_cols(core))
+            .flatten()
+    };
+    let before = h.wait_until("the pane to make room", |core, _| room(core));
+
+    h.key("ctrl+left");
+    h.key("ctrl+left");
+    assert_eq!(h.core().sidebar.width_cols, width - 4);
+    h.wait_until("the pane to get the freed columns", |core, _| {
+        (room(core)? == before + 4).then_some(())
+    });
+    h.key("ctrl+right");
+    assert_eq!(h.core().sidebar.width_cols, width - 2);
+    h.wait_until("the pane to give two back", |core, _| {
+        (room(core)? == before + 2).then_some(())
+    });
+    assert!(h.core().sidebar.focused, "resizing keeps the focus");
+
+    // Only a change of the configured width replaces the one set by hand.
+    h.edit_config("[notifications]\nagents = false\n");
+    assert_eq!(h.core().sidebar.width_cols, width - 2);
+    h.edit_config("[sidebar]\nwidth_cols = 20\n");
+    assert_eq!(h.core().sidebar.width_cols, 20);
+}
+
+#[test]
+fn merge_keys_in_the_sidebar_act_on_the_selected_tab() {
+    let mut h = Harness::start("merge_keys_in_the_sidebar_act_on_the_selected_tab");
+    // The fork's tab: an agent on the left, and a shell that has the focus on the right.
+    let agent = h.core().focused_pane.expect("attached");
+    become_agent(&mut h, "idle");
+    h.key("ctrl+b");
+    h.key("%");
+    h.wait_until("a shell beside the agent", |core, _| {
+        core.focused_pane.filter(|p| *p != agent)
+    });
+    // Another tab is the one on screen.
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("a second tab", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.tabs.len() == 2 && layout.panes.len() == 1).then_some(())
+    });
+
+    h.key("ctrl+b");
+    h.key("B");
+    h.wait_until("the sidebar to list both tabs", |core, _| {
+        let rows = core.sidebar.visible_rows(&core.session_name);
+        (core.sidebar.focused && rows.len() == 3).then_some(())
+    });
+    // Opening the dock picked a row before there were any: go to the fork's, below the session's.
+    while h.core().sidebar.selected_idx != 1 {
+        h.key("k");
+    }
+    let merges = |effects: &[PlatformEffect]| {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEffect::RunAgentCli { kind, pane } => Some((*kind, *pane)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let ask = (AgentCliKind::FinishWorktree, agent);
+    h.key("M");
+    h.wait_until("M to ask the fork's agent to merge", |_, effects| {
+        (merges(effects) == [ask]).then_some(())
+    });
+    // The leader binding follows the selection too, not the pane the focus came from.
+    h.key("ctrl+b");
+    h.key("M");
+    h.wait_until("Ctrl+b M to ask the same agent", |_, effects| {
+        (merges(effects) == [ask, ask]).then_some(())
+    });
+
+    // A session row names no worktree: neither key falls back to another pane.
+    h.key("k");
+    h.key("M");
+    h.key("ctrl+b");
+    h.key("M");
+    wait_toast(&mut h, "Merge worktree");
+    assert_eq!(merges(h.effects()), [ask, ask]);
+    assert!(h.core().sidebar.focused, "the sidebar keeps the focus");
 }
 
 #[test]

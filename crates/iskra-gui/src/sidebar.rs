@@ -4,6 +4,7 @@
 //! Zero I/O, zero PTYs — every interaction emits a typed `SidebarCommand`.
 
 use crate::input::InputMods;
+use iskra_config::{MAX_SIDEBAR_WIDTH_COLS, MIN_SIDEBAR_WIDTH_COLS};
 use iskra_proto::{PaneId, SessionOverview, TabId, WireAgentState, WireAgentStatus};
 use iskra_vt::Key;
 
@@ -42,6 +43,8 @@ pub enum SidebarRow {
         process: Option<String>,
         /// Pane in this tab whose agent is `waiting` for the user (reply target).
         waiting_pane: Option<PaneId>,
+        /// Pane an action on this tab's worktree runs for (see [`tab_agent_pane`]).
+        agent_pane: PaneId,
     },
 }
 
@@ -96,6 +99,8 @@ pub enum SidebarCommand {
         session: String,
         tab: TabId,
     },
+    /// Ask the agent of the selected tab to merge its worktree.
+    MergeWorktree,
     /// Encode the key being handled and send it to this waiting agent's pane, verified against
     /// the observed `state_since_ms` so a late keystroke never answers a newer prompt.
     ReplyKey {
@@ -219,6 +224,21 @@ fn tab_waiting_pane(t: &iskra_proto::TabOverview) -> Option<PaneId> {
     tab_waiting_target(t).map(|(p, _)| p)
 }
 
+/// The tab's agent pane: the active pane if it runs an agent, else the first that does, else the
+/// active pane.
+fn tab_agent_pane(t: &iskra_proto::TabOverview) -> PaneId {
+    let mut agents = t
+        .panes
+        .iter()
+        .filter(|p| p.agent_session.is_some() || p.agent.is_some())
+        .map(|p| p.id);
+    let first = agents.clone().next();
+    agents
+        .find(|id| *id == t.active_pane)
+        .or(first)
+        .unwrap_or(t.active_pane)
+}
+
 fn tab_matches_filter(t: &iskra_proto::TabOverview, sess_matches: bool, needle: &str) -> bool {
     if sess_matches || needle.is_empty() {
         return true;
@@ -264,7 +284,7 @@ impl SidebarState {
             open,
             focused: false,
             switcher_open: false,
-            width_cols: width_cols.clamp(16, 60),
+            width_cols: width_cols.clamp(MIN_SIDEBAR_WIDTH_COLS, MAX_SIDEBAR_WIDTH_COLS),
             overview: Vec::new(),
             selected_idx: 0,
             filter: String::new(),
@@ -328,6 +348,14 @@ impl SidebarState {
             .map(|(p, _)| p)
     }
 
+    /// The pane an action on the selected tab's worktree runs for; `None` on a session row.
+    pub fn selected_agent_pane(&self, current_session: &str) -> Option<PaneId> {
+        match self.visible_rows(current_session).get(self.selected_idx)? {
+            SidebarRow::Tab { agent_pane, .. } => Some(*agent_pane),
+            SidebarRow::Session { .. } => None,
+        }
+    }
+
     /// Drop reply mode and the preview once they no longer match the selected waiting pane.
     pub fn sync_reply_target(&mut self, current_session: &str) {
         let target = self.selected_waiting_target(current_session);
@@ -352,8 +380,27 @@ impl SidebarState {
             return 0.0;
         }
         let wanted = (self.width_cols as f32 * cell_width).round();
-        let max_w = (viewport_w * 0.42).floor().max(cell_width * 12.0);
-        wanted.clamp(cell_width * 12.0, max_w)
+        wanted.clamp(
+            cell_width * 12.0,
+            Self::max_width_px(cell_width, viewport_w),
+        )
+    }
+
+    fn max_width_px(cell_width: f32, viewport_w: f32) -> f32 {
+        (viewport_w * 0.42).floor().max(cell_width * 12.0)
+    }
+
+    /// Widen or narrow the dock by `delta` columns, starting from the width on screen: a window
+    /// too narrow for `width_cols` shows less. Returns whether `width_cols` changed.
+    pub fn resize_by(&mut self, delta: i16, cell_width: f32, viewport_w: f32) -> bool {
+        let fits = (Self::max_width_px(cell_width, viewport_w) / cell_width).floor() as u16;
+        let max = fits.clamp(MIN_SIDEBAR_WIDTH_COLS, MAX_SIDEBAR_WIDTH_COLS);
+        let next = self
+            .width_cols
+            .min(max)
+            .saturating_add_signed(delta)
+            .clamp(MIN_SIDEBAR_WIDTH_COLS, max);
+        std::mem::replace(&mut self.width_cols, next) != next
     }
 
     pub fn set_overview(&mut self, overview: Vec<SessionOverview>, current_session: &str) {
@@ -439,6 +486,7 @@ impl SidebarState {
                         agent: t.agent.clone(),
                         process: tab_process(t).map(str::to_string),
                         waiting_pane: tab_waiting_pane(t),
+                        agent_pane: tab_agent_pane(t),
                     });
                 }
             }
@@ -693,6 +741,9 @@ impl SidebarState {
                     .map(|r| r.session_name().to_string())
                     .unwrap_or_else(|| current_session.to_string());
                 SidebarCommand::NewTab { session: sess }
+            }
+            Key::KeyM if mods.shift && !mods.ctrl && !mods.alt && !mods.logo => {
+                SidebarCommand::MergeWorktree
             }
             Key::KeyX => {
                 if let Some(SidebarRow::Tab {

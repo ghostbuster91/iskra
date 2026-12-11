@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use iskra_config::Config;
-use iskra_proto::{PaneId, WireKeyAction};
+use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction};
 use iskra_server::testing::{TestServer, WAIT_TIMEOUT};
 use iskra_vt::Key;
 
@@ -166,6 +167,15 @@ impl Harness {
 
     pub fn core(&self) -> &AppCore {
         &self.state.core
+    }
+
+    /// Ask the server something from outside this window, as the `iskra` CLI does.
+    pub fn cli_request(&self, msg: &ClientMsg) -> ServerMsg {
+        let mut conn = self.server.connect();
+        write_frame_blocking(&mut conn, msg).expect("send the CLI request");
+        read_frame_blocking(&mut conn)
+            .expect("read the CLI reply")
+            .expect("a reply to the CLI request")
     }
 
     pub fn effects(&self) -> &[PlatformEffect] {

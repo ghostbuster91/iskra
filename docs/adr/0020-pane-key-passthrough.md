@@ -33,6 +33,8 @@ Two facts constrain where the decision is made:
   not treat it as "no pane that way" (which would focus the sidebar).
 - Leader bindings and CLI requests (`iskra focus`, `iskra resize`) never pass through: they are
   how the editor hands focus back to iskra at its edge.
+- When such a CLI request finds no pane that way, the server tells the window used last on the
+  session (`ServerMsg::FocusEdge`, v38), which focuses the sidebar if it is open on that side.
 
 `PROTOCOL_VERSION` 33 → 34.
 

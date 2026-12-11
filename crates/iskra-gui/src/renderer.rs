@@ -2669,7 +2669,7 @@ impl GpuRenderer {
 
                     // Subtle footer legend.
                     let hint = if chrome.sidebar.focused {
-                        "j/k · Enter · Tab:agent · /:find · Esc"
+                        "j/k · Enter · M:merge · /:find · Tab:agent · Esc"
                     } else {
                         "b:toggle · B:focus · w:switch"
                     };

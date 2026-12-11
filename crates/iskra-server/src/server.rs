@@ -2080,6 +2080,7 @@ impl ServerState {
                     );
                     return true;
                 }
+                let mut at_edge = false;
                 let (prev, next, moved, unzoomed) = {
                     let Some(s) = self.sessions.get_mut(&sid) else {
                         return true;
@@ -2097,6 +2098,7 @@ impl ServerState {
                             tab.active_pane = neighbor;
                             (cur, neighbor, true, was_zoomed)
                         } else {
+                            at_edge = true;
                             (cur, cur, false, false)
                         }
                     }
@@ -2110,6 +2112,18 @@ impl ServerState {
                         self.emit_layout_changed(sid, tab_id);
                     }
                     self.broadcast_layout_and_frames(sid, unzoomed);
+                }
+                // A window learns of the edge from its own reply; a CLI request has to be
+                // passed on to the window showing the session.
+                let from_window = self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|c| c.attached_session.is_some());
+                if at_edge
+                    && !from_window
+                    && let Some(window) = self.most_recent_client(Some(sid))
+                {
+                    self.send_to_client(window, &ServerMsg::FocusEdge { dir });
                 }
                 self.send_to_client(
                     client_id,
