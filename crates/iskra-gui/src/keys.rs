@@ -46,6 +46,8 @@ pub enum LocalAction {
     FontReset,
     ReloadConfig,
     EnterCopyMode,
+    /// Enter copy mode and move its cursor one step this way.
+    EnterCopyModeMoving(Direction),
     StartFlash,
     StartSearch,
     StartHints,
@@ -106,6 +108,8 @@ impl LocalAction {
             | Self::JumpPrompt(_)
             | Self::YankLastOutput
             | Self::SelectLastOutput
+            | Self::EnterCopyMode
+            | Self::EnterCopyModeMoving(_)
             | Self::SwapPane(_)
             | Self::SwapPick => Ignored,
 
@@ -118,7 +122,6 @@ impl LocalAction {
             | Self::Split(_)
             | Self::ToggleZoom
             | Self::TogglePopup
-            | Self::EnterCopyMode
             | Self::StartFlash
             | Self::StartSearch
             | Self::StartHints
@@ -595,12 +598,12 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
         };
     }
 
-    // Arrows after `Ctrl+b` move pane focus.
+    // Arrows after `Ctrl+b` start copy mode already moving that way.
     match key {
-        Key::ArrowLeft => return Some(LocalAction::FocusDir(Direction::Left)),
-        Key::ArrowRight => return Some(LocalAction::FocusDir(Direction::Right)),
-        Key::ArrowUp => return Some(LocalAction::FocusDir(Direction::Up)),
-        Key::ArrowDown => return Some(LocalAction::FocusDir(Direction::Down)),
+        Key::ArrowLeft => return Some(LocalAction::EnterCopyModeMoving(Direction::Left)),
+        Key::ArrowRight => return Some(LocalAction::EnterCopyModeMoving(Direction::Right)),
+        Key::ArrowUp => return Some(LocalAction::EnterCopyModeMoving(Direction::Up)),
+        Key::ArrowDown => return Some(LocalAction::EnterCopyModeMoving(Direction::Down)),
         _ => {}
     }
 
@@ -1131,10 +1134,16 @@ mod tests {
                 expected: LocalAction::TogglePopup,
             },
             Case {
+                key: Key::KeyH,
+                utf8: Some("h"),
+                mods: InputMods::default(),
+                expected: LocalAction::FocusDir(Direction::Left),
+            },
+            Case {
                 key: Key::ArrowLeft,
                 utf8: None,
                 mods: InputMods::default(),
-                expected: LocalAction::FocusDir(Direction::Left),
+                expected: LocalAction::EnterCopyModeMoving(Direction::Left),
             },
             Case {
                 key: Key::ArrowRight,

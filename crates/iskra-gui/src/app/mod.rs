@@ -5049,6 +5049,19 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
+            LocalAction::EnterCopyModeMoving(dir) if action == WireKeyAction::Press => {
+                if let Some(pane) = self.focused_pane
+                    && let Some(frame) = self.frames.get(&pane)
+                {
+                    let sb = self.pane_scrollbar(pane, frame);
+                    let mut cm = CopyMode::enter(pane, frame, sb);
+                    let cmd = cm.step(dir, frame, sb);
+                    self.mouse_drag = None;
+                    self.copy_mode = Some(cm);
+                    self.request_redraw();
+                    self.execute_copy_command(pane, cmd);
+                }
+            }
             LocalAction::StartFlash if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)

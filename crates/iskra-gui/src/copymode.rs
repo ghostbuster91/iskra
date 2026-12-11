@@ -4,7 +4,7 @@
 //! cursor positions survive scrolling across arbitrary scrollback history.
 
 use iskra_config::FlashScope;
-use iskra_proto::{PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
+use iskra_proto::{Direction, PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
 use iskra_vt::{CellWidth, Frame, Key};
 
 use crate::flash::{
@@ -586,17 +586,10 @@ impl CopyMode {
                     scroll_bottom: true,
                 };
             }
-            Key::ArrowLeft => {
-                self.cursor.1 = self.cursor.1.saturating_sub(1);
-                return CopyCommand::Redraw;
-            }
-            Key::ArrowRight => {
-                let max_c = frame.cols.saturating_sub(1);
-                self.cursor.1 = (self.cursor.1 + 1).min(max_c);
-                return CopyCommand::Redraw;
-            }
-            Key::ArrowUp => return self.move_cursor_row(-1, frame, sb),
-            Key::ArrowDown => return self.move_cursor_row(1, frame, sb),
+            Key::ArrowLeft => return self.step(Direction::Left, frame, sb),
+            Key::ArrowRight => return self.step(Direction::Right, frame, sb),
+            Key::ArrowUp => return self.step(Direction::Up, frame, sb),
+            Key::ArrowDown => return self.step(Direction::Down, frame, sb),
             Key::PageUp => {
                 let rows = frame.rows.max(1) as isize;
                 return self.scroll_cursor_by(-rows, frame, sb);
@@ -1068,6 +1061,23 @@ impl CopyMode {
             None => {
                 self.visual = Some(VisualSelection::new(self.cursor, mode));
             }
+        }
+    }
+
+    /// Move the cursor one cell `dir`, as the arrow keys do.
+    pub fn step(&mut self, dir: Direction, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        match dir {
+            Direction::Left => {
+                self.cursor.1 = self.cursor.1.saturating_sub(1);
+                CopyCommand::Redraw
+            }
+            Direction::Right => {
+                let max_c = frame.cols.saturating_sub(1);
+                self.cursor.1 = (self.cursor.1 + 1).min(max_c);
+                CopyCommand::Redraw
+            }
+            Direction::Up => self.move_cursor_row(-1, frame, sb),
+            Direction::Down => self.move_cursor_row(1, frame, sb),
         }
     }
 

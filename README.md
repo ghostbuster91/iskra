@@ -272,7 +272,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `x` | Close Pane |
 | `z` | Zoom / Unzoom Pane |
 | `f`, `P` | Toggle Floating Popup |
-| `h` / `j` / `k` / `l`, arrows | Focus Pane Left / Down / Up / Right |
+| `h` / `j` / `k` / `l` | Focus Pane Left / Down / Up / Right |
 | `H` / `J` / `K` / `L`, `Ctrl`/`Alt`+arrows | Resize Pane |
 | `S` | Swap Pane With… (label every pane in the tab, press one or click it; swaps immediately with 2 panes) |
 | `=`, `E` | Equalize Pane Sizes in the Tab |
@@ -287,6 +287,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `b` / `B` | Toggle / Focus Sidebar |
 | `:` | Command Palette |
 | `[` | Vi Copy Mode |
+| Arrows | Vi Copy Mode, moving the cursor one step that way (bind `"left" = "focus_left"` etc. under `[keys.leader_bindings]` to focus panes instead) |
 | `/` | Search Scrollback |
 | `s` | Flash Jump Labels |
 | `u` | Hints |

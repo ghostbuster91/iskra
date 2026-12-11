@@ -4091,7 +4091,7 @@ impl HelpOverlayContent {
                     "Jump to tab slot (Alt creates if missing)",
                 ),
                 (
-                    format!("{leader} [ / {leader} s"),
+                    format!("{leader} [ ←↓↑→ / {leader} s"),
                     "Copy mode / Flash jump (Ctrl+Shift+Space)",
                 ),
                 (

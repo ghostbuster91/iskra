@@ -161,8 +161,7 @@ fn wait_toast(h: &mut Harness, title: &str) {
 
 /// Move focus to the pane on that side (`"left"` or `"right"`) and wait for it.
 fn focus_pane(h: &mut Harness, side: &str, pane: PaneId) {
-    h.key("ctrl+b");
-    h.key(side);
+    h.key(&format!("alt+{side}"));
     h.wait_until(&format!("focus on the {side} pane"), |core, _| {
         (core.focused_pane == Some(pane)).then_some(())
     });
@@ -478,7 +477,7 @@ fn the_leader_key_splits_the_pane_and_moves_focus_back() {
     h.wait_line("in-the-split");
 
     h.key("ctrl+b");
-    h.key("left");
+    h.key("h");
     h.wait_until("focus back on the first pane", |core, _| {
         (core.focused_pane == Some(first)).then_some(())
     });
@@ -531,7 +530,7 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
 
     // The leader binding stays iskra's own.
     h.key("ctrl+b");
-    h.key("left");
+    h.key("h");
     h.wait_until("focus on the shell pane", |core, _| {
         (core.focused_pane == Some(left)).then_some(())
     });
@@ -995,6 +994,76 @@ fn copy_mode_yanks_a_line_from_the_keyboard() {
     });
     h.wait_until("copy mode to close after the yank", |core, _| {
         core.copy_mode.is_none().then_some(())
+    });
+}
+
+#[test]
+fn the_leader_key_then_an_arrow_enters_copy_mode_moving_that_way() {
+    let mut h = Harness::start("the_leader_key_then_an_arrow_enters_copy_mode_moving_that_way");
+    // Split, so that a focus move would show, and put the cursor away from every edge.
+    h.key("ctrl+b");
+    h.key("%");
+    let pane = h.wait_until("a second pane with focus", |core, _| {
+        (core.layout.as_ref()?.panes.len() == 2).then_some(())?;
+        core.focused_pane
+    });
+    h.type_text("printf 'one\\ntwo\\nthree\\033[A'; read x\n");
+    h.wait_line("three");
+
+    for (key, rows, cols) in [
+        ("left", 0, -1),
+        ("right", 0, 1),
+        ("up", -1, 0),
+        ("down", 1, 0),
+    ] {
+        let at = h.wait_until("the cursor after the second line", |core, _| {
+            let frame = core.frames.get(&pane)?;
+            let cursor = frame.cursor?;
+            let offset = core.pane_scrollbar(pane, frame).offset;
+            (cursor.x == 5).then_some((offset + u64::from(cursor.y), cursor.x))
+        });
+        h.key("ctrl+b");
+        h.key(key);
+        let cm = h.core().copy_mode.as_ref().expect("copy mode");
+        assert_eq!(cm.pane, pane, "{key}");
+        let want = (
+            at.0.saturating_add_signed(rows),
+            at.1.saturating_add_signed(cols),
+        );
+        assert_eq!(cm.cursor, want, "{key}");
+        h.key("escape");
+        assert!(h.core().copy_mode.is_none(), "{key}: Escape leaves");
+    }
+    assert_eq!(h.core().focused_pane, Some(pane), "focus stays");
+}
+
+#[test]
+fn copy_mode_keys_do_nothing_while_the_sidebar_has_the_focus() {
+    let mut h = Harness::start("copy_mode_keys_do_nothing_while_the_sidebar_has_the_focus");
+    h.key("ctrl+b");
+    h.key("B");
+    h.wait_until("the sidebar to take the focus", |core, _| {
+        core.sidebar.dock_focused().then_some(())
+    });
+    for keys in [
+        &["ctrl+b", "["][..],
+        &["ctrl+b", "left"],
+        &["ctrl+b", "right"],
+        &["ctrl+b", "up"],
+        &["ctrl+b", "down"],
+        &["ctrl+shift+x"],
+    ] {
+        for key in keys {
+            h.key(key);
+        }
+        assert!(h.core().copy_mode.is_none(), "{keys:?}");
+        assert!(h.core().sidebar.dock_focused(), "{keys:?}");
+    }
+
+    // Picked from the palette it is meant for the pane.
+    run_from_palette(&mut h, "vi copy mode", "Copy: Enter Vi Copy Mode");
+    h.wait_until("copy mode in the pane", |core, _| {
+        (core.copy_mode.is_some() && !core.sidebar.dock_focused()).then_some(())
     });
 }
 
