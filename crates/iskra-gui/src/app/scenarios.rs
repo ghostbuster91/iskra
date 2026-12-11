@@ -565,20 +565,20 @@ fn focus_moves_left_into_the_sidebar_from_the_window_and_from_neovims_edge() {
     h.wait_until("the sidebar to list the session", |core, _| {
         (core.sidebar.open && !core.sidebar.overview.is_empty()).then_some(())
     });
-    assert!(!h.core().sidebar.focused);
+    assert!(!h.core().sidebar.dock_focused());
 
     h.key("alt+left");
     h.wait_until("Alt+Left to focus the sidebar", |core, _| {
-        core.sidebar.focused.then_some(())
+        core.sidebar.dock_focused().then_some(())
     });
     h.key("alt+right");
     h.wait_until("Alt+Right to go back to the pane", |core, _| {
-        (!core.sidebar.focused).then_some(())
+        (!core.sidebar.dock_focused()).then_some(())
     });
 
     assert_eq!(h.cli_request(&focus_left), at_edge);
     h.wait_until("the CLI's focus to reach the sidebar", |core, _| {
-        core.sidebar.focused.then_some(())
+        core.sidebar.dock_focused().then_some(())
     });
 }
 
@@ -590,7 +590,7 @@ fn resize_keys_change_the_focused_sidebars_width_and_a_config_edit_keeps_it() {
     h.key("ctrl+b");
     h.key("B");
     h.wait_until("the sidebar to take focus", |core, _| {
-        (core.sidebar.focused && !core.sidebar.overview.is_empty()).then_some(())
+        (core.sidebar.dock_focused() && !core.sidebar.overview.is_empty()).then_some(())
     });
     let width = h.core().sidebar.width_cols;
     // The pane has made room for the sidebar once its edge is where the sidebar ends.
@@ -613,7 +613,7 @@ fn resize_keys_change_the_focused_sidebars_width_and_a_config_edit_keeps_it() {
     h.wait_until("the pane to give two back", |core, _| {
         (room(core)? == before + 2).then_some(())
     });
-    assert!(h.core().sidebar.focused, "resizing keeps the focus");
+    assert!(h.core().sidebar.dock_focused(), "resizing keeps the focus");
 
     // Only a change of the configured width replaces the one set by hand.
     h.edit_config("[notifications]\nagents = false\n");
@@ -623,8 +623,8 @@ fn resize_keys_change_the_focused_sidebars_width_and_a_config_edit_keeps_it() {
 }
 
 #[test]
-fn merge_keys_in_the_sidebar_act_on_the_selected_tab() {
-    let mut h = Harness::start("merge_keys_in_the_sidebar_act_on_the_selected_tab");
+fn agent_keys_in_the_sidebar_act_on_the_selected_tab() {
+    let mut h = Harness::start("agent_keys_in_the_sidebar_act_on_the_selected_tab");
     // The fork's tab: an agent on the left, and a shell that has the focus on the right.
     let agent = h.core().focused_pane.expect("attached");
     become_agent(&mut h, "idle");
@@ -645,13 +645,13 @@ fn merge_keys_in_the_sidebar_act_on_the_selected_tab() {
     h.key("B");
     h.wait_until("the sidebar to list both tabs", |core, _| {
         let rows = core.sidebar.visible_rows(&core.session_name);
-        (core.sidebar.focused && rows.len() == 3).then_some(())
+        (core.sidebar.dock_focused() && rows.len() == 3).then_some(())
     });
     // Opening the dock picked a row before there were any: go to the fork's, below the session's.
     while h.core().sidebar.selected_idx != 1 {
         h.key("k");
     }
-    let merges = |effects: &[PlatformEffect]| {
+    let runs = |effects: &[PlatformEffect]| {
         effects
             .iter()
             .filter_map(|e| match e {
@@ -663,13 +663,20 @@ fn merge_keys_in_the_sidebar_act_on_the_selected_tab() {
     let ask = (AgentCliKind::FinishWorktree, agent);
     h.key("M");
     h.wait_until("M to ask the fork's agent to merge", |_, effects| {
-        (merges(effects) == [ask]).then_some(())
+        (runs(effects) == [ask]).then_some(())
     });
     // The leader binding follows the selection too, not the pane the focus came from.
     h.key("ctrl+b");
     h.key("M");
     h.wait_until("Ctrl+b M to ask the same agent", |_, effects| {
-        (merges(effects) == [ask, ask]).then_some(())
+        (runs(effects) == [ask, ask]).then_some(())
+    });
+    // So do the other agent actions.
+    h.key("ctrl+b");
+    h.key("V");
+    let asked = [ask, ask, (AgentCliKind::Review, agent)];
+    h.wait_until("Ctrl+b V to ask for a review of it", |_, effects| {
+        (runs(effects) == asked).then_some(())
     });
 
     // A session row names no worktree: neither key falls back to another pane.
@@ -678,8 +685,11 @@ fn merge_keys_in_the_sidebar_act_on_the_selected_tab() {
     h.key("ctrl+b");
     h.key("M");
     wait_toast(&mut h, "Merge worktree");
-    assert_eq!(merges(h.effects()), [ask, ask]);
-    assert!(h.core().sidebar.focused, "the sidebar keeps the focus");
+    assert_eq!(runs(h.effects()), asked);
+    assert!(
+        h.core().sidebar.dock_focused(),
+        "the sidebar keeps the focus"
+    );
 }
 
 #[test]

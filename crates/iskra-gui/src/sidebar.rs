@@ -262,10 +262,21 @@ fn tab_matches_filter(t: &iskra_proto::TabOverview, sess_matches: bool, needle: 
         })
 }
 
+/// What the keyboard talks to, below modal prompts and overlays. Which pane `Pane` means is the
+/// server's to say (`AppCore::focused_pane`); it keeps that pane while the sidebar has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFocus {
+    Pane,
+    /// The docked sidebar, which is then open.
+    Sidebar,
+    /// The modal session/workspace switcher.
+    Switcher,
+}
+
 pub struct SidebarState {
     pub open: bool,
-    pub focused: bool,
-    pub switcher_open: bool,
+    /// Changed only by [`Self::focus_dock`], [`Self::open_switcher`] and [`Self::focus_pane`].
+    focus: KeyFocus,
     pub width_cols: u16,
     pub overview: Vec<SessionOverview>,
     pub selected_idx: usize,
@@ -282,8 +293,7 @@ impl SidebarState {
     pub fn new(open: bool, width_cols: u16) -> Self {
         Self {
             open,
-            focused: false,
-            switcher_open: false,
+            focus: KeyFocus::Pane,
             width_cols: width_cols.clamp(MIN_SIDEBAR_WIDTH_COLS, MAX_SIDEBAR_WIDTH_COLS),
             overview: Vec::new(),
             selected_idx: 0,
@@ -300,7 +310,7 @@ impl SidebarState {
     /// Walks `self.overview` without allocating `SidebarRow`s because the event loop checks this
     /// on every tick while the dock is focused.
     pub fn selected_waiting_target(&self, _current_session: &str) -> Option<(PaneId, u64)> {
-        if !self.open || !self.focused || self.switcher_open {
+        if !self.dock_focused() {
             return None;
         }
         let trimmed = self.filter.trim();
@@ -368,11 +378,19 @@ impl SidebarState {
     }
 
     pub fn needs_subscription(&self) -> bool {
-        self.open || self.switcher_open
+        self.open || self.switcher_open()
     }
 
     pub fn captures_keys(&self) -> bool {
-        self.switcher_open || (self.open && self.focused)
+        self.focus != KeyFocus::Pane
+    }
+
+    pub fn dock_focused(&self) -> bool {
+        self.focus == KeyFocus::Sidebar
+    }
+
+    pub fn switcher_open(&self) -> bool {
+        self.focus == KeyFocus::Switcher
     }
 
     pub fn width_px(&self, cell_width: f32, viewport_w: f32) -> f32 {
@@ -415,8 +433,7 @@ impl SidebarState {
     }
 
     pub fn open_switcher(&mut self, current_session: &str) {
-        self.switcher_open = true;
-        self.focused = false;
+        self.focus = KeyFocus::Switcher;
         self.replying = None;
         self.preview = None;
         self.filter.clear();
@@ -424,16 +441,9 @@ impl SidebarState {
         self.select_current(current_session);
     }
 
-    pub fn close_switcher(&mut self) {
-        self.switcher_open = false;
-        self.filter.clear();
-        self.filtering = false;
-    }
-
     pub fn focus_dock(&mut self, current_session: &str) {
         self.open = true;
-        self.focused = true;
-        self.switcher_open = false;
+        self.focus = KeyFocus::Sidebar;
         self.replying = None;
         self.preview = None;
         self.filter.clear();
@@ -441,8 +451,9 @@ impl SidebarState {
         self.select_current(current_session);
     }
 
-    pub fn unfocus_dock(&mut self) {
-        self.focused = false;
+    /// Give the keyboard back to the pane, closing the switcher if it is open.
+    pub fn focus_pane(&mut self) {
+        self.focus = KeyFocus::Pane;
         self.filtering = false;
         self.replying = None;
         self.preview = None;
@@ -535,10 +546,10 @@ impl SidebarState {
         let len = rows.len();
 
         // Modal Session/Workspace Switcher (`Ctrl+b w` / `Ctrl+Shift+S`).
-        if self.switcher_open {
+        if self.switcher_open() {
             match key {
                 Key::Escape => {
-                    self.close_switcher();
+                    self.focus_pane();
                     return SidebarCommand::CloseSwitcher;
                 }
                 Key::ArrowDown => {
@@ -568,11 +579,11 @@ impl SidebarState {
                 Key::Enter | Key::NumpadEnter => {
                     if let Some(row) = rows.get(self.selected_idx) {
                         let target = row.target();
-                        self.close_switcher();
+                        self.focus_pane();
                         return SidebarCommand::SelectTarget(target);
                     }
                     let new_name = self.filter.trim().to_string();
-                    self.close_switcher();
+                    self.focus_pane();
                     if !new_name.is_empty() {
                         return SidebarCommand::CreateSession(new_name);
                     }
@@ -681,11 +692,11 @@ impl SidebarState {
 
         match key {
             Key::Escape | Key::KeyQ | Key::KeyH | Key::ArrowLeft => {
-                self.unfocus_dock();
+                self.focus_pane();
                 SidebarCommand::Unfocus
             }
             Key::KeyB if !mods.ctrl && !mods.alt => {
-                self.unfocus_dock();
+                self.focus_pane();
                 SidebarCommand::ToggleDock
             }
             Key::KeyJ | Key::ArrowDown => {
@@ -728,10 +739,10 @@ impl SidebarState {
             Key::Enter | Key::NumpadEnter | Key::Space | Key::KeyL | Key::ArrowRight => {
                 if let Some(row) = rows.get(self.selected_idx) {
                     let target = row.target();
-                    self.unfocus_dock();
+                    self.focus_pane();
                     SidebarCommand::SelectTarget(target)
                 } else {
-                    self.unfocus_dock();
+                    self.focus_pane();
                     SidebarCommand::Unfocus
                 }
             }
@@ -955,7 +966,7 @@ mod tests {
             SidebarCommand::Redraw
         );
         assert_eq!(sb.replying, None);
-        assert!(sb.focused, "Escape leaves reply mode, not the dock");
+        assert!(sb.dock_focused(), "Escape leaves reply mode, not the dock");
 
         // A newer prompt (`state_since_ms` changed) also exits reply mode so keystrokes don't
         // bleed into a different prompt.

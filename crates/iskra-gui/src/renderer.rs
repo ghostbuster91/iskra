@@ -2413,7 +2413,7 @@ impl GpuRenderer {
                         bar_y,
                         colors.sidebar_bg,
                     ));
-                    let border_color = if chrome.sidebar.focused {
+                    let border_color = if chrome.sidebar.dock_focused() {
                         colors.active_border
                     } else {
                         colors.sidebar_border
@@ -2421,7 +2421,11 @@ impl GpuRenderer {
                     self.instances.push(Instance::solid(
                         (sidebar_w - 1.5).max(0.0),
                         0.0,
-                        if chrome.sidebar.focused { 2.0 } else { 1.0 },
+                        if chrome.sidebar.dock_focused() {
+                            2.0
+                        } else {
+                            1.0
+                        },
                         bar_y,
                         border_color,
                     ));
@@ -2432,7 +2436,7 @@ impl GpuRenderer {
 
                     // Header line: WORKSPACES + live agent counts.
                     let (working, waiting, done, error) = chrome.sidebar.agent_summary_counts();
-                    let mut header = if chrome.sidebar.focused {
+                    let mut header = if chrome.sidebar.dock_focused() {
                         "WORKSPACES *".to_string()
                     } else {
                         "WORKSPACES".to_string()
@@ -2490,7 +2494,7 @@ impl GpuRenderer {
                         .preview
                         .as_ref()
                         .map(|(_, lines)| lines)
-                        .filter(|_| chrome.sidebar.focused);
+                        .filter(|_| chrome.sidebar.dock_focused());
                     let preview_h =
                         preview.map_or(0.0, |lines| (lines.len() as f32 + 1.0) * m.height + 14.0);
                     let preview_y = (bar_y - footer_h - preview_h).max(y);
@@ -2501,7 +2505,7 @@ impl GpuRenderer {
                             break;
                         }
                         let is_selected =
-                            chrome.sidebar.focused && idx == chrome.sidebar.selected_idx;
+                            chrome.sidebar.dock_focused() && idx == chrome.sidebar.selected_idx;
                         match row {
                             SidebarRow::Session {
                                 name,
@@ -2668,7 +2672,7 @@ impl GpuRenderer {
                     }
 
                     // Subtle footer legend.
-                    let hint = if chrome.sidebar.focused {
+                    let hint = if chrome.sidebar.dock_focused() {
                         "j/k · Enter · M:merge · /:find · Tab:agent · Esc"
                     } else {
                         "b:toggle · B:focus · w:switch"
@@ -3202,7 +3206,7 @@ impl GpuRenderer {
             }
 
             // 4c. Modal fuzzy Session / Workspace Switcher (`Ctrl+b w` / `Ctrl+Shift+S`).
-            if chrome.sidebar.switcher_open {
+            if chrome.sidebar.switcher_open() {
                 self.instances
                     .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
 

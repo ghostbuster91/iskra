@@ -39,7 +39,8 @@ use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind
 use crate::images::ImageAssembler;
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::keys::{
-    KeyDispatcher, KeyDisposition, LocalAction, is_modifier_key, to_wire_key_event, translate_mods,
+    KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, is_modifier_key,
+    to_wire_key_event, translate_mods,
 };
 use crate::notes::{self, ReplyNote};
 use crate::notify::{Notification, NotifierEvent, Urgency};
@@ -1456,7 +1457,7 @@ impl AppCore {
                 if self.modal.is_none()
                     && !self.show_overlay
                     && self.pane_pick.is_none()
-                    && !self.sidebar.switcher_open
+                    && !self.sidebar.switcher_open()
                     && self.pane_hit_at_physical(x, scene_y).is_some()
                 {
                     if self.hovered_link.is_some() {
@@ -1493,7 +1494,7 @@ impl AppCore {
             || self.show_overlay
             || self.modal.is_some()
             || self.pane_pick.is_some()
-            || self.sidebar.switcher_open
+            || self.sidebar.switcher_open()
             || self.mouse_drag.is_some()
             || self.mouse_captured_pane.is_some()
         {
@@ -1575,7 +1576,7 @@ impl AppCore {
     pub fn toggle_sidebar(&mut self) {
         self.sidebar.open = !self.sidebar.open;
         if !self.sidebar.open {
-            self.sidebar.unfocus_dock();
+            self.sidebar.focus_pane();
         }
         self.sync_overview_subscription();
         self.mouse_drag = None;
@@ -1595,16 +1596,15 @@ impl AppCore {
         }
     }
 
-    /// Ask the agent of the tab selected in the sidebar to merge its worktree. A session row
-    /// names no worktree, and must not stand for the pane the focus came from.
-    fn merge_selected_worktree(&mut self) {
+    /// Run `kind` for the agent of the tab selected in the sidebar. A session row names no tab,
+    /// and must not stand for the pane the focus came from.
+    fn run_agent_cli_on_selected_tab(&mut self, kind: AgentCliKind) {
         match self.sidebar.selected_agent_pane(&self.session_name) {
-            Some(pane) => self.effects.push(PlatformEffect::RunAgentCli {
-                kind: AgentCliKind::FinishWorktree,
-                pane,
-            }),
+            Some(pane) => self
+                .effects
+                .push(PlatformEffect::RunAgentCli { kind, pane }),
             None => self.show_toast(
-                AgentCliKind::FinishWorktree.title(),
+                kind.title(),
                 "select a tab, not a session",
                 Duration::from_millis(1800),
             ),
@@ -2475,13 +2475,8 @@ impl AppCore {
                 self.pane_pick = None;
                 self.agent_send = None;
                 self.copy_mode = None;
-                if self.sidebar.focused {
-                    self.sidebar.unfocus_dock();
-                }
-                if self.sidebar.switcher_open {
-                    self.sidebar.close_switcher();
-                    self.sync_overview_subscription();
-                }
+                self.sidebar.focus_pane();
+                self.sync_overview_subscription();
                 self.mouse_drag = None;
                 self.mouse_captured_pane = None;
                 self.pointer_buttons_down = 0;
@@ -2813,13 +2808,8 @@ impl AppCore {
                             self.show_overlay = false;
                             self.rename_tab = None;
                             self.pane_pick = None;
-                            if self.sidebar.focused {
-                                self.sidebar.unfocus_dock();
-                            }
-                            if self.sidebar.switcher_open {
-                                self.sidebar.close_switcher();
-                                self.sync_overview_subscription();
-                            }
+                            self.sidebar.focus_pane();
+                            self.sync_overview_subscription();
                             self.mouse_drag = None;
                             self.copy_mode = Some(CopyMode::enter(pane, &frame, sb));
                         }
@@ -3130,13 +3120,8 @@ impl AppCore {
                 self.show_overlay = false;
                 self.rename_tab = None;
                 self.pane_pick = None;
-                if self.sidebar.focused {
-                    self.sidebar.unfocus_dock();
-                }
-                if self.sidebar.switcher_open {
-                    self.sidebar.close_switcher();
-                    self.sync_overview_subscription();
-                }
+                self.sidebar.focus_pane();
+                self.sync_overview_subscription();
                 self.modal = Some(UiModal::agent_target_picker(&candidates));
                 self.request_redraw();
             }
@@ -4122,7 +4107,7 @@ impl AppCore {
             SidebarCommand::MergeWorktree => {
                 // A held key must not ask twice.
                 if action == WireKeyAction::Press {
-                    self.merge_selected_worktree();
+                    self.run_agent_cli_on_selected_tab(AgentCliKind::FinishWorktree);
                 }
             }
             SidebarCommand::CloseTab { session, tab } => {
@@ -4634,11 +4619,13 @@ impl AppCore {
             self.handle_pane_pick_key(&event, action);
             return;
         }
-        if self.sidebar.switcher_open {
+        if self.sidebar.switcher_open() {
             self.handle_sidebar_key(&event, action);
             return;
         }
-        if self.sidebar.focused && (self.sidebar.replying.is_some() || self.sidebar.filtering) {
+        if self.sidebar.dock_focused()
+            && (self.sidebar.replying.is_some() || self.sidebar.filtering)
+        {
             self.handle_sidebar_key(&event, action);
             return;
         }
@@ -4718,13 +4705,43 @@ impl AppCore {
         self.dispatch_action(local, action, None);
     }
 
+    /// The actions with a meaning of their own while the sidebar has the focus
+    /// ([`WithSidebarFocus::OnSidebar`]).
+    fn dispatch_on_sidebar(&mut self, local: LocalAction, action: WireKeyAction) {
+        match local {
+            LocalAction::ResizeDir(dir) => self.resize_sidebar(dir),
+            LocalAction::FocusDir(Direction::Right) if action == WireKeyAction::Press => {
+                self.sidebar.focus_pane();
+                self.request_redraw();
+            }
+            LocalAction::ClosePane if action == WireKeyAction::Press => self.toggle_sidebar(),
+            LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
+                self.run_agent_cli_on_selected_tab(kind);
+            }
+            _ => {}
+        }
+    }
+
     fn dispatch_action(
         &mut self,
         local: LocalAction,
         action: WireKeyAction,
         passthrough: Option<WirePassthrough>,
     ) {
-        let sidebar_focused = self.sidebar.open && self.sidebar.focused;
+        if self.sidebar.dock_focused() {
+            match local.with_sidebar_focus() {
+                WithSidebarFocus::Ignored => return,
+                WithSidebarFocus::OnSidebar => {
+                    self.dispatch_on_sidebar(local, action);
+                    return;
+                }
+                WithSidebarFocus::LeavesSidebar if action == WireKeyAction::Press => {
+                    self.sidebar.focus_pane();
+                    self.request_redraw();
+                }
+                WithSidebarFocus::LeavesSidebar | WithSidebarFocus::Unchanged => {}
+            }
+        }
         match local {
             LocalAction::ToggleOverlay if action == WireKeyAction::Press => {
                 self.show_overlay = !self.show_overlay;
@@ -4734,14 +4751,10 @@ impl AppCore {
                 self.request_redraw();
             }
             LocalAction::CopySelection if action == WireKeyAction::Press => {
-                if !sidebar_focused {
-                    self.copy_selection_to_clipboard();
-                }
+                self.copy_selection_to_clipboard();
             }
             LocalAction::PasteClipboard if action == WireKeyAction::Press => {
-                if !sidebar_focused {
-                    self.paste_from_clipboard();
-                }
+                self.paste_from_clipboard();
             }
             LocalAction::Detach if action == WireKeyAction::Press => {
                 self.detach_requested = true;
@@ -4749,29 +4762,24 @@ impl AppCore {
                 self.exit = true;
             }
             LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
-                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                if let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
                 }
             }
             LocalAction::ScrollTop if action == WireKeyAction::Press => {
-                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                if let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::ScrollTop { pane });
                 }
             }
             LocalAction::ScrollBottom if action == WireKeyAction::Press => {
-                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                if let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
                 }
             }
             LocalAction::JumpPrompt(delta) => {
-                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                if let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
                 }
-            }
-            LocalAction::AgentCli(AgentCliKind::FinishWorktree)
-                if action == WireKeyAction::Press && sidebar_focused =>
-            {
-                self.merge_selected_worktree();
             }
             LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
@@ -4794,7 +4802,7 @@ impl AppCore {
                 self.clear_reply_notes(self.focused_pane);
             }
             LocalAction::YankLastOutput if action == WireKeyAction::Press => {
-                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                if let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::QueryCommandOutput {
                         pane,
                         at_row: None,
@@ -4804,7 +4812,7 @@ impl AppCore {
                 }
             }
             LocalAction::SelectLastOutput if action == WireKeyAction::Press => {
-                if !sidebar_focused && let Some(pane) = self.focused_pane {
+                if let Some(pane) = self.focused_pane {
                     let _ = self.client.send(&ClientMsg::QueryCommandOutput {
                         pane,
                         at_row: None,
@@ -4815,9 +4823,6 @@ impl AppCore {
             }
             LocalAction::OutputHistory if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    if sidebar_focused {
-                        self.sidebar.unfocus_dock();
-                    }
                     self.mouse_drag = None;
                     self.request(
                         WireRequest::ListCommandOutputs { pane },
@@ -4826,10 +4831,6 @@ impl AppCore {
                 }
             }
             LocalAction::NewTab if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 let _ = self.client.send(&ClientMsg::NewTab {
                     session: None,
                     name: None,
@@ -4839,27 +4840,15 @@ impl AppCore {
                 });
             }
             LocalAction::NextTab if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 self.select_relative_tab(1);
             }
             LocalAction::PrevTab if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 self.select_relative_tab(-1);
             }
             LocalAction::SelectTab {
                 index,
                 create_if_missing,
             } if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 let _ = self.client.send(&ClientMsg::SelectTab {
                     session: None,
                     index,
@@ -4867,10 +4856,6 @@ impl AppCore {
                 });
             }
             LocalAction::Split(axis) if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 let _ = self.client.send(&ClientMsg::SplitPane {
                     session: None,
                     pane: None,
@@ -4882,26 +4867,15 @@ impl AppCore {
                 });
             }
             LocalAction::ClosePane if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.toggle_sidebar();
-                } else {
-                    let _ = self.client.send(&ClientMsg::ClosePane {
-                        session: None,
-                        pane: self.focused_pane,
-                    });
-                }
+                let _ = self.client.send(&ClientMsg::ClosePane {
+                    session: None,
+                    pane: self.focused_pane,
+                });
             }
             LocalAction::ToggleZoom if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
             }
             LocalAction::StartRenameTab if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 if let Some(layout) = self.layout.as_ref() {
                     let cur_name = layout
                         .tabs
@@ -4914,40 +4888,25 @@ impl AppCore {
                 }
             }
             LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    if dir == Direction::Right {
-                        self.sidebar.unfocus_dock();
-                        self.request_redraw();
-                    }
-                } else {
-                    let try_sidebar =
-                        dir == Direction::Left && self.sidebar.open && !self.has_floating_popup();
-                    self.pending_focus_moves.push_back(try_sidebar);
-                    let _ = self.client.send(&ClientMsg::FocusDirection {
-                        session: None,
-                        dir,
-                        passthrough,
-                    });
-                }
+                let try_sidebar =
+                    dir == Direction::Left && self.sidebar.open && !self.has_floating_popup();
+                self.pending_focus_moves.push_back(try_sidebar);
+                let _ = self.client.send(&ClientMsg::FocusDirection {
+                    session: None,
+                    dir,
+                    passthrough,
+                });
             }
             LocalAction::ResizeDir(dir) => {
-                if sidebar_focused {
-                    self.resize_sidebar(dir);
-                } else {
-                    let _ = self.client.send(&ClientMsg::ResizePane {
-                        session: None,
-                        pane: self.focused_pane,
-                        dir,
-                        delta: 0.05,
-                        passthrough,
-                    });
-                }
+                let _ = self.client.send(&ClientMsg::ResizePane {
+                    session: None,
+                    pane: self.focused_pane,
+                    dir,
+                    delta: 0.05,
+                    passthrough,
+                });
             }
             LocalAction::TogglePopup if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 if self.has_floating_popup() {
                     let _ = self.client.send(&ClientMsg::ClosePopup { session: None });
                 } else {
@@ -4973,9 +4932,6 @@ impl AppCore {
                 self.reload_config(true);
             }
             LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
                 {
@@ -4986,9 +4942,6 @@ impl AppCore {
                 }
             }
             LocalAction::StartFlash if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
                 {
@@ -5002,9 +4955,6 @@ impl AppCore {
                 }
             }
             LocalAction::StartSearch if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
                 {
@@ -5015,9 +4965,6 @@ impl AppCore {
                 }
             }
             LocalAction::StartHints if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 if let Some(pane) = self.focused_pane
                     && let Some(frame) = self.frames.get(&pane)
                 {
@@ -5049,10 +4996,6 @@ impl AppCore {
                 self.toggle_sidebar();
             }
             LocalAction::NextAttention if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 self.attention_jump_pending = true;
                 let _ = self.client.send(&ClientMsg::QueryAttention);
             }
@@ -5074,9 +5017,6 @@ impl AppCore {
                 self.request_redraw();
             }
             LocalAction::CommandPalette if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 self.mouse_drag = None;
                 let leader = self.keys.leader_label();
                 self.modal = Some(UiModal::command_palette(
@@ -5087,23 +5027,16 @@ impl AppCore {
                 self.request_redraw();
             }
             LocalAction::ToastHistory if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                }
                 self.mouse_drag = None;
                 self.open_toast_history();
             }
             LocalAction::CloseTab if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 let _ = self.client.send(&ClientMsg::CloseTab {
                     session: None,
                     tab: None,
                 });
             }
-            LocalAction::SwapPick if action == WireKeyAction::Press && !sidebar_focused => {
+            LocalAction::SwapPick if action == WireKeyAction::Press => {
                 self.start_pane_pick();
             }
             LocalAction::Equalize if action == WireKeyAction::Press => {
@@ -5112,7 +5045,7 @@ impl AppCore {
                     tab: None,
                 });
             }
-            LocalAction::SwapPane(dir) if action == WireKeyAction::Press && !sidebar_focused => {
+            LocalAction::SwapPane(dir) if action == WireKeyAction::Press => {
                 let _ = self.client.send(&ClientMsg::SwapPane {
                     session: None,
                     pane: self.focused_pane,
@@ -5120,10 +5053,6 @@ impl AppCore {
                 });
             }
             LocalAction::RunCommand(index) if action == WireKeyAction::Press => {
-                if sidebar_focused {
-                    self.sidebar.unfocus_dock();
-                    self.request_redraw();
-                }
                 self.run_named_command(index);
             }
             _ => {}
@@ -5245,12 +5174,12 @@ impl AppCore {
                     }
                     return;
                 }
-                if self.sidebar.switcher_open {
+                if self.sidebar.switcher_open() {
                     if matches!(
                         button,
                         PointerButton::Left | PointerButton::Right | PointerButton::Middle
                     ) {
-                        self.sidebar.close_switcher();
+                        self.sidebar.focus_pane();
                         self.sync_overview_subscription();
                         self.request_redraw();
                     }
@@ -5280,7 +5209,7 @@ impl AppCore {
                 {
                     self.mouse_drag = None;
                     self.copy_mode = None;
-                    self.sidebar.unfocus_dock();
+                    self.sidebar.focus_pane();
                     let _ = self.client.send(&ClientMsg::SelectTab {
                         session: None,
                         index: hit.index,
@@ -5298,12 +5227,12 @@ impl AppCore {
                         .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
                         .map(|h| h.target.clone())
                 {
-                    self.sidebar.unfocus_dock();
+                    self.sidebar.focus_pane();
                     self.execute_sidebar_target(target);
                     return;
                 }
-                if self.sidebar.focused {
-                    self.sidebar.unfocus_dock();
+                if self.sidebar.dock_focused() {
+                    self.sidebar.focus_pane();
                     self.request_redraw();
                 }
 
@@ -5444,7 +5373,7 @@ impl AppCore {
                 self.refresh_hovered_link();
             }
             PointerKind::Motion => {
-                if self.show_overlay || self.modal.is_some() || self.sidebar.switcher_open {
+                if self.show_overlay || self.modal.is_some() || self.sidebar.switcher_open() {
                     return;
                 }
                 self.refresh_hovered_link();
@@ -5594,7 +5523,7 @@ impl AppCore {
                     }
                     return;
                 }
-                if self.sidebar.switcher_open {
+                if self.sidebar.switcher_open() {
                     if v_steps != 0 {
                         let len = self.sidebar.visible_rows(&self.session_name).len();
                         if len > 0 {

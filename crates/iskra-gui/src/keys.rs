@@ -76,6 +76,77 @@ pub enum LocalAction {
     RunCommand(usize),
 }
 
+/// What an action does while the sidebar has the keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithSidebarFocus {
+    /// Nothing: it is about a pane's content, and no pane has the focus.
+    Ignored,
+    /// The focus goes back to the pane, then it runs there.
+    LeavesSidebar,
+    /// The same as from a pane, and the sidebar keeps the focus.
+    Unchanged,
+    /// Something of its own, about the sidebar or its selected row.
+    OnSidebar,
+}
+
+impl LocalAction {
+    /// Every action is listed, with no catch-all, so that a new one has to choose.
+    pub fn with_sidebar_focus(self) -> WithSidebarFocus {
+        use WithSidebarFocus::{Ignored, LeavesSidebar, OnSidebar, Unchanged};
+        match self {
+            Self::CopySelection
+            | Self::PasteClipboard
+            | Self::ScrollUp(_)
+            | Self::ScrollDown(_)
+            | Self::ScrollTop
+            | Self::ScrollBottom
+            | Self::JumpPrompt(_)
+            | Self::YankLastOutput
+            | Self::SelectLastOutput
+            | Self::SwapPane(_)
+            | Self::SwapPick => Ignored,
+
+            Self::OutputHistory
+            | Self::NewTab
+            | Self::NextTab
+            | Self::PrevTab
+            | Self::SelectTab { .. }
+            | Self::StartRenameTab
+            | Self::CloseTab
+            | Self::Split(_)
+            | Self::ToggleZoom
+            | Self::TogglePopup
+            | Self::EnterCopyMode
+            | Self::StartFlash
+            | Self::StartSearch
+            | Self::StartHints
+            | Self::NextAttention
+            | Self::CommandPalette
+            | Self::ToastHistory
+            | Self::RunCommand(_) => LeavesSidebar,
+
+            Self::ToggleOverlay
+            | Self::Detach
+            | Self::FontIncrease
+            | Self::FontDecrease
+            | Self::FontReset
+            | Self::ReloadConfig
+            | Self::ToggleSidebar
+            | Self::FocusSidebar
+            | Self::SessionSwitcher
+            | Self::SendLastOutputToAgent
+            | Self::SendReplyNotes
+            | Self::ReviewReplyNotes
+            | Self::ClearReplyNotes
+            | Self::Equalize => Unchanged,
+
+            Self::FocusDir(_) | Self::ResizeDir(_) | Self::ClosePane | Self::AgentCli(_) => {
+                OnSidebar
+            }
+        }
+    }
+}
+
 fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
     match act {
         ConfigAction::None => None,
