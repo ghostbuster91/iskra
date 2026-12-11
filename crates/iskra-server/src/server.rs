@@ -8673,6 +8673,7 @@ mod tests {
                     initial_value: String::new(),
                     confirm_label: None,
                     password: false,
+                    required: false,
                 },
             },
         )
@@ -8719,6 +8720,7 @@ mod tests {
                     initial_value: "feat/".to_string(),
                     confirm_label: Some("Create".to_string()),
                     password: false,
+                    required: false,
                 },
             },
         )
@@ -8737,6 +8739,7 @@ mod tests {
                     initial_value: String::new(),
                     confirm_label: None,
                     password: false,
+                    required: false,
                 },
             },
         )
@@ -8795,6 +8798,7 @@ mod tests {
                     initial_value: String::new(),
                     confirm_label: None,
                     password: false,
+                    required: false,
                 },
             },
         )

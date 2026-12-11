@@ -1,7 +1,10 @@
 //! End-to-end scenarios: a user flow through PTY → server → IPC → GUI logic, asserted on what the
 //! GUI decoded and on the platform effects it asked for.
 
-use iskra_proto::{ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState};
+use iskra_proto::{
+    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireUiPromptKind,
+    WireUiPromptResult,
+};
 
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
@@ -2030,6 +2033,81 @@ fn an_agent_pane_can_ask_for_a_new_worktree_instead_of_a_fork() {
         (runs(effects, new) == 3).then_some(())
     });
     assert_eq!(runs(h.effects(), AgentCliKind::ForkWorktree), 0);
+}
+
+#[test]
+fn ctrl_u_clears_a_prefilled_prompt_wherever_the_cursor_is() {
+    let mut h = Harness::start("ctrl_u_clears_a_prefilled_prompt_wherever_the_cursor_is");
+    let prompt = |h: &Harness| match &h.core().modal.as_ref().expect("a prompt").kind {
+        ModalKind::Input(st) => (st.field.value.clone(), st.footer()),
+        ModalKind::Pick(_) => panic!("expected a text prompt"),
+    };
+    run_from_palette(&mut h, "rename tab", "Tab: Rename Tab");
+    h.wait_until("the rename prompt", |core, _| {
+        matches!(core.modal.as_ref()?.origin, ModalOrigin::RenameTab(_)).then_some(())
+    });
+    let (suggested, footer) = prompt(&h);
+    assert!(!suggested.is_empty());
+    assert!(footer.contains("Ctrl+U clear"), "{footer}");
+
+    h.key("left");
+    h.key("ctrl+u");
+    let (cleared, footer) = prompt(&h);
+    assert_eq!(cleared, "");
+    assert!(!footer.contains("Ctrl+U"), "{footer}");
+
+    h.type_text("mine\n");
+    h.wait_until("the tab renamed to what was typed", |core, _| {
+        let layout = core.layout.as_ref()?;
+        layout.tabs.iter().any(|t| t.name == "mine").then_some(())
+    });
+}
+
+#[test]
+fn a_prompt_that_needs_an_answer_stays_open_when_confirmed_blank() {
+    let mut h = Harness::start("a_prompt_that_needs_an_answer_stays_open_when_confirmed_blank");
+    // What `iskra fork --wt --ask` sends for the branch name.
+    let mut cli = h.cli_send(&ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: "New worktree: branch".to_string(),
+            placeholder: Some("branch name".to_string()),
+            initial_value: "wt/repo-1".to_string(),
+            confirm_label: None,
+            password: false,
+            required: true,
+        },
+    });
+    h.wait_until("the prompt", |core, _| core.modal.as_ref().map(|_| ()));
+    let footer = |h: &Harness| match &h.core().modal.as_ref().expect("the prompt").kind {
+        ModalKind::Input(st) => st.footer(),
+        ModalKind::Pick(_) => panic!("expected a text prompt"),
+    };
+
+    h.key("ctrl+u");
+    h.key("enter");
+    assert!(footer(&h).contains("Cannot be empty"), "{}", footer(&h));
+    h.type_text(" \n");
+    assert!(footer(&h).contains("Cannot be empty"), "{}", footer(&h));
+
+    h.key("ctrl+u");
+    h.type_text("mine");
+    assert!(footer(&h).contains("Enter confirm"), "{}", footer(&h));
+    h.key("enter");
+    h.wait_until("the prompt to close", |core, _| {
+        core.modal.is_none().then_some(())
+    });
+    let reply = Harness::cli_reply(&mut cli);
+    let ServerMsg::UiPromptResponse { result, .. } = reply else {
+        panic!("expected the answer, got {reply:?}");
+    };
+    assert_eq!(
+        result,
+        WireUiPromptResult::Submitted {
+            values: vec!["mine".to_string()],
+            indices: Vec::new(),
+        }
+    );
 }
 
 #[test]

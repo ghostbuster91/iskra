@@ -86,6 +86,7 @@ pub(crate) fn ask_text(
     title: &str,
     placeholder: Option<&str>,
     initial: &str,
+    required: bool,
 ) -> Result<String, CliError> {
     let values = ask_ui(
         socket,
@@ -96,9 +97,28 @@ pub(crate) fn ask_text(
             initial_value: initial.to_string(),
             confirm_label: None,
             password: false,
+            required,
         },
     )?;
     Ok(values.into_iter().next().unwrap_or_default())
+}
+
+/// Ask for a new worktree's branch, prefilled with `suggested`. The prompt stays open until it has
+/// a name; should a blank one come back all the same, it is an error, never the suggestion the user
+/// cleared.
+fn ask_branch(
+    socket: &Path,
+    session: &str,
+    title: &str,
+    suggested: &str,
+) -> Result<String, CliError> {
+    let asked = ask_text(socket, session, title, Some("branch name"), suggested, true)?;
+    match asked.trim() {
+        "" => Err("the branch name is empty; no worktree was created"
+            .to_string()
+            .into()),
+        b => Ok(b.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1008,24 +1028,21 @@ pub fn fork_into_worktree(
     fork_argv(&adapter, src, Some("probe"))?;
 
     let src_cwd = src.cwd().map(str::to_string);
-    let asked;
     let branch = match opts.branch {
-        Some(b) => Some(b),
+        Some(b) => Some(b.to_string()),
         None if opts.ask => {
             let root = source_root(src.pane, src_cwd.as_deref())?;
             let default = wt::next_free_branch(&root, "fork")?;
-            asked = ask_text(
+            Some(ask_branch(
                 socket,
                 &src.session_name,
                 &format!("Fork %{} into a new worktree: branch", src.pane.0),
-                Some("branch name"),
                 &default,
-            )?;
-            Some(asked.trim()).filter(|b| !b.is_empty())
+            )?)
         }
         None => None,
     };
-    let b = branch_worktree(src.pane, src_cwd.as_deref(), branch, opts.carry)?;
+    let b = branch_worktree(src.pane, src_cwd.as_deref(), branch.as_deref(), opts.carry)?;
     if let Ok(git_dir) = git_str(&b.created.path, &["rev-parse", "--absolute-git-dir"]) {
         let _ = std::fs::write(
             Path::new(&git_dir).join(LINEAGE_FILE),
@@ -1109,17 +1126,12 @@ pub(crate) fn new_worktree_from_pane(
         None => {
             let default = wt::next_free_branch(&source_root(src.pane, src_cwd)?, "wt")?;
             if opts.ask {
-                let asked = ask_text(
+                ask_branch(
                     socket,
                     &src.session_name,
                     &format!("New worktree from %{}: branch", src.pane.0),
-                    Some("branch name"),
                     &default,
-                )?;
-                match asked.trim() {
-                    "" => default,
-                    b => b.to_string(),
-                }
+                )?
             } else {
                 default
             }
@@ -1665,6 +1677,107 @@ review = ["sh", "{prompt}"]
             panic!("expected PaneCreated, got {reply:?}");
         };
         (repo, pane)
+    }
+
+    #[test]
+    fn an_empty_answer_to_the_branch_prompt_creates_no_worktree() {
+        use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+
+        let server = iskra_server::testing::TestServer::start();
+        let (repo, pane) = shell_pane_in_repo(&server);
+        let src = resolve_source_pane(server.socket(), Some(&format!("%{}", pane.0)))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(src.cwd().map(Path::new), Some(repo.as_path()));
+        let agent = SourceAgent {
+            pane,
+            session_name: src.session_name.clone(),
+            pane_cwd: src.pane_cwd.clone(),
+            session: WireAgentSession {
+                app: "claude-code".into(),
+                id: "abc-1".into(),
+                transcript: None,
+                cwd: None,
+            },
+        };
+
+        // A window that answers both prompts with nothing but a space.
+        let mut gui = server.connect();
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("s".into()),
+                viewport: iskra_proto::WireViewport::for_grid(80, 24, 10, 20),
+            },
+        )
+        .unwrap();
+        // Attached once the server has answered.
+        read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap();
+        let window = std::thread::spawn(move || {
+            let mut suggested = Vec::new();
+            while suggested.len() < 2 {
+                let msg = read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap();
+                let Some(ServerMsg::UiPromptRequest { id, prompt }) = msg else {
+                    assert!(msg.is_some(), "the server closed the window's connection");
+                    continue;
+                };
+                let WireUiPromptKind::Input {
+                    initial_value,
+                    required: true,
+                    ..
+                } = prompt
+                else {
+                    panic!("expected a text prompt that needs an answer, got {prompt:?}");
+                };
+                suggested.push(initial_value);
+                let result = WireUiPromptResult::Submitted {
+                    values: vec![" ".into()],
+                    indices: Vec::new(),
+                };
+                write_frame_blocking(&mut gui, &ClientMsg::RespondUiPrompt { id, result }).unwrap();
+            }
+            suggested
+        });
+
+        let new = new_worktree_from_pane(
+            server.socket(),
+            &src,
+            &NewWtOpts {
+                branch: None,
+                ask: true,
+                layout: None,
+                session: None,
+                prompt: None,
+                focus: true,
+                agent: Some("cat"),
+            },
+        );
+        let fork = fork_into_worktree(
+            server.socket(),
+            &agent,
+            &ForkWtOpts {
+                branch: None,
+                ask: true,
+                layout: None,
+                session: None,
+                carry: true,
+                prompt: None,
+                focus: true,
+            },
+        );
+        for err in [new.err(), fork.err()] {
+            let err = err.expect("an empty branch name to be refused");
+            assert_eq!(err.code, 1);
+            assert!(
+                err.message.contains("branch name is empty"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(window.join().unwrap(), ["wt/repo-1", "fork/repo-1"]);
+        assert_eq!(
+            git_str(&repo, &["branch", "--format=%(refname:short)"]).unwrap(),
+            "main"
+        );
     }
 
     #[test]

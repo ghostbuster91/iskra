@@ -208,12 +208,12 @@ impl TextField {
         }
     }
 
-    pub fn kill_to_start(&mut self) -> bool {
-        if self.cursor == 0 {
+    /// Drop the whole text, wherever the cursor is.
+    pub fn clear(&mut self) -> bool {
+        if self.value.is_empty() {
             return false;
         }
-        let end = self.byte_index_for_char(self.cursor);
-        self.value.drain(0..end);
+        self.value.clear();
         self.cursor = 0;
         true
     }
@@ -359,6 +359,30 @@ pub struct InputModalState {
     pub field: TextField,
     pub confirm_label: Option<String>,
     pub password: bool,
+    /// A blank answer is refused instead of submitted.
+    pub required: bool,
+    /// A blank answer was just refused; the footer says so until the text changes.
+    pub refused: bool,
+}
+
+impl InputModalState {
+    /// The keys worth naming under the field: clearing it once it has text, pasting while empty.
+    pub fn footer(&self) -> String {
+        if self.refused {
+            return "Cannot be empty · Ctrl+V paste · Esc cancel".to_string();
+        }
+        let confirm = self
+            .confirm_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("confirm");
+        let edit = if self.field.value.is_empty() {
+            "Ctrl+V paste"
+        } else {
+            "Ctrl+U clear"
+        };
+        format!("Enter {confirm} · {edit} · Esc cancel")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -481,12 +505,15 @@ impl UiModal {
                 initial_value,
                 confirm_label,
                 password,
+                required,
             } => ModalKind::Input(InputModalState {
                 title,
                 placeholder,
                 field: TextField::new(initial_value),
                 confirm_label,
                 password,
+                required,
+                refused: false,
             }),
             WireUiPromptKind::Pick {
                 title,
@@ -607,6 +634,8 @@ impl UiModal {
                 field: TextField::default(),
                 confirm_label: Some("Add note".to_string()),
                 password: false,
+                required: false,
+                refused: false,
             }),
         }
     }
@@ -721,6 +750,8 @@ impl UiModal {
                 field: TextField::default(),
                 confirm_label: Some("Create & switch".to_string()),
                 password: false,
+                required: false,
+                refused: false,
             }),
         }
     }
@@ -734,6 +765,8 @@ impl UiModal {
                 field: TextField::new(current_name),
                 confirm_label: Some("Rename".to_string()),
                 password: false,
+                required: false,
+                refused: false,
             }),
         }
     }
@@ -747,6 +780,8 @@ impl UiModal {
                 field: TextField::default(),
                 confirm_label: Some("Run".to_string()),
                 password: false,
+                required: false,
+                refused: false,
             }),
         }
     }
@@ -778,7 +813,11 @@ impl UiModal {
         // Take the first line for single-line modal prompts.
         let first_line = text.lines().next().unwrap_or("");
         match &mut self.kind {
-            ModalKind::Input(st) => st.field.insert_str(first_line, 512),
+            ModalKind::Input(st) => {
+                let changed = st.field.insert_str(first_line, 512);
+                st.refused &= !changed;
+                changed
+            }
             ModalKind::Pick(st) => {
                 let changed = st.field.insert_str(first_line, 128);
                 if changed {
@@ -841,6 +880,10 @@ impl UiModal {
         match &mut self.kind {
             ModalKind::Input(st) => {
                 if matches!(key, Key::Enter | Key::NumpadEnter) {
+                    if st.required && st.field.value.trim().is_empty() {
+                        st.refused = true;
+                        return ModalOutcome::Redraw;
+                    }
                     return ModalOutcome::Submitted {
                         origin: self.origin.clone(),
                         values: vec![st.field.value.clone()],
@@ -848,6 +891,7 @@ impl UiModal {
                     };
                 }
                 if handle_text_field_key(&mut st.field, key, utf8, mods, 512) {
+                    st.refused = false;
                     ModalOutcome::Redraw
                 } else {
                     ModalOutcome::None
@@ -966,7 +1010,7 @@ fn handle_text_field_key(
         return match key {
             Key::KeyA => field.home(),
             Key::KeyE => field.end(),
-            Key::KeyU => field.kill_to_start(),
+            Key::KeyU => field.clear(),
             Key::KeyK => field.kill_to_end(),
             Key::KeyW => field.delete_word_back(),
             Key::KeyH => field.backspace(),
@@ -1422,6 +1466,7 @@ mod tests {
                 initial_value: "feat/".to_string(),
                 confirm_label: Some("Create".to_string()),
                 password: false,
+                required: false,
             },
         );
         assert_eq!(

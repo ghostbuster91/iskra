@@ -161,6 +161,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Prompt jumps in copy mode** (v37) | Copy mode `{` / `}` move the cursor to the prompt or agent turn above or below, on screen or not, instead of only scrolling the view (`WireRequest::FindPrompt`), so `Y`, `O` and `a` act on the block jumped to. |
 | **Sidebar keys** (v38) | `iskra focus left` past the leftmost pane (what Neovim runs at its last split) reaches the sidebar: the server tells the window used last with `ServerMsg::FocusEdge`. The resize keys set the focused sidebar's width, and `M` on a tab asks its agent to merge the worktree. `KeyFocus` says whether a pane, the sidebar or the switcher has the keyboard, and `LocalAction::with_sidebar_focus` what each action does with the sidebar focused; the agent, send-output and notes actions run for the selected tab. |
 | **Notes on the server** (v39) | Reply notes moved from each GUI's memory to the pane in `iskra-server` (`WireRequest::AddNote` / `DropNotes`). The server gives them their ids and sends every window the pane's whole list when it changes, and the lists there are when a window attaches (`ServerMsg::PaneNotes`); the GUI only keeps a copy. |
+| **Prompts that need an answer** (v40) | `WireUiPromptKind::Input` has `required`: the GUI keeps such a prompt open and says why when it is confirmed blank. The branch prompt of `iskra fork --wt --ask` sets it. |
 
 ## Roadmap
 

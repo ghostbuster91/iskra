@@ -541,6 +541,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
                 "Task for the receiving agent (optional)",
                 Some("continue the work from where it stands"),
                 "",
+                false,
             )?;
             task = Some(t).filter(|t| !t.trim().is_empty());
         }

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 39;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1234,6 +1234,8 @@ pub enum WireUiPromptKind {
         initial_value: String,
         confirm_label: Option<String>,
         password: bool,
+        /// Keep the prompt open when confirmed blank, instead of submitting that.
+        required: bool,
     },
     /// Fuzzy searchable choice picker modal (`rex.ui.pick` equivalent).
     Pick {

@@ -3505,17 +3505,15 @@ impl GpuRenderer {
                             ));
                         }
 
-                        let confirm = st
-                            .confirm_label
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("confirm");
-                        let footer = format!("Enter {confirm} · Ctrl+V paste · Esc cancel");
                         text.shape_label(
-                            &Self::truncate_chars(&footer, max_cols),
+                            &Self::truncate_chars(&st.footer(), max_cols),
                             (card_x + 16.0, card_y + card_h - m.height - 8.0),
                             false,
-                            colors.overlay_muted_fg,
+                            if st.refused {
+                                colors.status_error
+                            } else {
+                                colors.overlay_muted_fg
+                            },
                             &mut modal_glyphs,
                         );
                     }

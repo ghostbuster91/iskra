@@ -603,7 +603,9 @@ iskra handoff --wt --to-agent codex          # into a new worktree
 In the GUI: `Ctrl+b F` fork, `Ctrl+b W` fork into a worktree (asks for the branch), `Ctrl+b A` new
 worktree (asks too, never forks), `Ctrl+b V` review, `Ctrl+b X` hand off (picker), `Ctrl+b M` merge the
 focused worktree (`wt finish`), also in the command palette. They act on the focused pane; errors appear
-as a toast.
+as a toast. The branch prompt is filled in with a free name: `Enter` takes it, `Ctrl+U` clears it
+(as in any text prompt) so you can type your own. With no name the
+prompt says so and stays open; `Esc` cancels.
 
 `Ctrl+b W` (`fork_agent_worktree`) runs `iskra fork --wt --ask --or-new`: on an
 agent pane it forks the conversation into the worktree; on a pane with no agent (a shell, an editor)

@@ -957,6 +957,7 @@ fn run_ui_input(socket: &Path, args: &[String]) {
         initial_value,
         confirm_label,
         password,
+        required: false,
     };
     match rpc_with_timeout(
         socket,

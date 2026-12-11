@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -171,9 +172,19 @@ impl Harness {
 
     /// Ask the server something from outside this window, as the `iskra` CLI does.
     pub fn cli_request(&self, msg: &ClientMsg) -> ServerMsg {
+        Self::cli_reply(&mut self.cli_send(msg))
+    }
+
+    /// Like [`Self::cli_request`], for a request this window has to answer first: read the
+    /// answer with [`Self::cli_reply`] afterwards.
+    pub fn cli_send(&self, msg: &ClientMsg) -> UnixStream {
         let mut conn = self.server.connect();
         write_frame_blocking(&mut conn, msg).expect("send the CLI request");
-        read_frame_blocking(&mut conn)
+        conn
+    }
+
+    pub fn cli_reply(conn: &mut UnixStream) -> ServerMsg {
+        read_frame_blocking(conn)
             .expect("read the CLI reply")
             .expect("a reply to the CLI request")
     }
