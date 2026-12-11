@@ -1198,6 +1198,11 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::ToggleSidebar),
     );
     push(
+        "Sidebar: Close Agent Sidebar".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::CloseSidebar),
+    );
+    push(
         "Sidebar: Focus Agent Sidebar".to_string(),
         l("B"),
         PaletteAction::Local(LocalAction::FocusSidebar),

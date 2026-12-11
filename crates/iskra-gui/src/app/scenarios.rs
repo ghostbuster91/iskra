@@ -711,6 +711,36 @@ fn agent_keys_in_the_sidebar_act_on_the_selected_tab() {
 }
 
 #[test]
+fn close_sidebar_closes_it_and_never_opens_it() {
+    let mut h = Harness::start("close_sidebar_closes_it_and_never_opens_it");
+    h.edit_config("[keys.leader_bindings]\nq = \"close_sidebar\"\n");
+
+    // From the sidebar: it closes and the pane has the keyboard again.
+    h.key("ctrl+b");
+    h.key("B");
+    assert!(h.core().sidebar.open && h.core().sidebar.dock_focused());
+    h.key("ctrl+b");
+    h.key("q");
+    assert!(!h.core().sidebar.open && !h.core().sidebar.captures_keys());
+
+    // Already closed: it stays closed.
+    h.key("ctrl+b");
+    h.key("q");
+    assert!(!h.core().sidebar.open);
+
+    // From a pane, by name.
+    h.key("ctrl+b");
+    h.key("b");
+    assert!(h.core().sidebar.open && !h.core().sidebar.dock_focused());
+    run_from_palette(&mut h, "close agent sidebar", "Sidebar: Close");
+    h.wait_until("the sidebar to close", |core, _| {
+        (!core.sidebar.open).then_some(())
+    });
+    h.type_text("echo back-in-$((40+2))\n");
+    h.wait_line("back-in-42");
+}
+
+#[test]
 fn close_keys_in_the_sidebar_close_the_selected_tab_or_session() {
     let mut h = Harness::start("close_keys_in_the_sidebar_close_the_selected_tab_or_session");
     let rows = |core: &super::AppCore| {

@@ -5116,6 +5116,11 @@ impl AppCore {
             LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
                 self.toggle_sidebar();
             }
+            LocalAction::CloseSidebar if action == WireKeyAction::Press => {
+                if self.sidebar.open {
+                    self.toggle_sidebar();
+                }
+            }
             LocalAction::NextAttention if action == WireKeyAction::Press => {
                 self.attention_jump_pending = true;
                 let _ = self.client.send(&ClientMsg::QueryAttention);

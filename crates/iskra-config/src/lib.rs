@@ -534,6 +534,7 @@ pub enum ConfigAction {
     StartSearch,
     StartHints,
     ToggleSidebar,
+    CloseSidebar,
     FocusSidebar,
     NextAttention,
     /// Send the focused pane's last OSC 133 command output to an agent (Slice 7A.1).
@@ -1041,6 +1042,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "search_scrollback" | "search" | "start_search" => Ok(ConfigAction::StartSearch),
         "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
         "toggle_sidebar" | "sidebar" => Ok(ConfigAction::ToggleSidebar),
+        "close_sidebar" => Ok(ConfigAction::CloseSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
         "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
         "send_last_output" | "send_last_output_to_agent" => Ok(ConfigAction::SendLastOutputToAgent),

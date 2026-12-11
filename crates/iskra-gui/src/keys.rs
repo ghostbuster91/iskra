@@ -52,6 +52,7 @@ pub enum LocalAction {
     StartSearch,
     StartHints,
     ToggleSidebar,
+    CloseSidebar,
     FocusSidebar,
     /// Focus the next agent that needs the user (`waiting` > `error` > `done`).
     NextAttention,
@@ -136,6 +137,7 @@ impl LocalAction {
             | Self::FontReset
             | Self::ReloadConfig
             | Self::ToggleSidebar
+            | Self::CloseSidebar
             | Self::FocusSidebar
             | Self::SessionSwitcher
             | Self::CommandPalette
@@ -194,6 +196,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::StartSearch => Some(LocalAction::StartSearch),
         ConfigAction::StartHints => Some(LocalAction::StartHints),
         ConfigAction::ToggleSidebar => Some(LocalAction::ToggleSidebar),
+        ConfigAction::CloseSidebar => Some(LocalAction::CloseSidebar),
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
         ConfigAction::NextAttention => Some(LocalAction::NextAttention),
         ConfigAction::SendLastOutputToAgent => Some(LocalAction::SendLastOutputToAgent),
