@@ -152,6 +152,8 @@ impl WireRequest {
             Self::ListCommandOutputs { .. } => "ListCommandOutputs",
             Self::ExtractCommandOutput { .. } => "ExtractCommandOutput",
             Self::FindPrompt { .. } => "FindPrompt",
+            Self::AddNote { .. } => "AddNote",
+            Self::DropNotes { .. } => "DropNotes",
         }
     }
 }
@@ -200,6 +202,7 @@ impl ServerMsg {
             Self::PaneCreated { .. } => "PaneCreated",
             Self::FocusMoved { .. } => "FocusMoved",
             Self::FocusEdge { .. } => "FocusEdge",
+            Self::PaneNotes { .. } => "PaneNotes",
             Self::CapturedText { .. } => "CapturedText",
             Self::WaitResult { .. } => "WaitResult",
             Self::SendRefused { .. } => "SendRefused",

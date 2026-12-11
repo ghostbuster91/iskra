@@ -1216,7 +1216,9 @@ fn notes_on_an_agent_reply_go_back_to_it_in_one_paste() {
         ("claim-beta".to_string(), "rename it".to_string()),
         ("claim-alpha".to_string(), "yes".to_string()),
     ];
-    assert_eq!(noted(h.core()), expected);
+    h.wait_until("the server to have both notes", |core, _| {
+        (noted(core) == expected).then_some(())
+    });
     assert!(
         h.core().copy_mode.is_some(),
         "copy mode stays open for more notes"
@@ -1293,13 +1295,13 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     h.type_text("c");
     h.wait_until("the second note prompt", |core, _| note_prompt(core));
     h.type_text("second\n");
-    assert_eq!(
-        noted(h.core()),
-        vec![
-            ("alpha-one".to_string(), "first".to_string()),
-            ("gamma-three".to_string(), "second".to_string()),
-        ]
-    );
+    let both = vec![
+        ("alpha-one".to_string(), "first".to_string()),
+        ("gamma-three".to_string(), "second".to_string()),
+    ];
+    h.wait_until("the server to have both notes", |core, _| {
+        (noted(core) == both).then_some(())
+    });
 
     // Review: filter down to the second note and drop it; the first stays.
     h.type_text("q");
@@ -1320,6 +1322,42 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
         noted(h.core()),
         vec![("alpha-one".to_string(), "first".to_string())]
     );
+}
+
+#[test]
+fn notes_belong_to_the_pane_and_are_the_same_in_every_window() {
+    let mut h = Harness::start("notes_belong_to_the_pane_and_are_the_same_in_every_window");
+    let pane = h.core().focused_pane.expect("attached");
+    h.type_text("echo note-me\n");
+    h.wait_line("note-me");
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.type_text("kVc");
+    h.wait_until("the note prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ReplyNote).then_some(())
+    });
+    h.type_text("remember\n");
+    h.wait_until("the note", |core, _| {
+        core.reply_notes.get(&pane).map(|_| ())
+    });
+
+    // A window opened later has it, and still does once the window that took it has closed.
+    let mut second = h.attach_another("notes_belong_to_the_pane_second_window");
+    drop(h);
+    let mut third = second.attach_another("notes_belong_to_the_pane_third_window");
+    for window in [&mut second, &mut third] {
+        window.wait_until("the note in another window", |core, _| {
+            let notes = core.reply_notes.get(&pane)?;
+            (notes.len() == 1 && notes[0].quote == "note-me" && notes[0].note == "remember")
+                .then_some(())
+        });
+    }
+
+    // Dropping it in one window drops it in the other.
+    run_from_palette(&mut second, "clear notes", "Agent: Clear Notes");
+    third.wait_until("the note gone in the other window", |core, _| {
+        core.reply_notes.is_empty().then_some(())
+    });
 }
 
 #[test]
@@ -1345,6 +1383,9 @@ fn copy_mode_notes_a_scrollback_spanning_selection() {
         (modal.origin == ModalOrigin::ReplyNote).then_some(())
     });
     h.type_text("spans scrollback\n");
+    h.wait_until("the note to be stored", |core, _| {
+        (core.reply_notes.contains_key(&pane) && core.pending_requests.is_empty()).then_some(())
+    });
     let notes = h
         .core()
         .reply_notes
@@ -1359,7 +1400,7 @@ fn copy_mode_notes_a_scrollback_spanning_selection() {
     assert_eq!(notes[0].note, "spans scrollback");
     assert!(
         h.core().pending_requests.is_empty(),
-        "completed ExtractRange request leaves pending_requests"
+        "completed requests leave pending_requests"
     );
 }
 

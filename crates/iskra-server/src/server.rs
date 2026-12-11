@@ -27,9 +27,9 @@ use iskra_proto::{
     PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
     SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
-    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireOpenOutcome, WirePassthrough,
-    WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult,
-    WireViewport,
+    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireNote, WireOpenOutcome,
+    WirePassthrough, WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind,
+    WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -184,6 +184,8 @@ struct Pane {
     turns: Option<Box<PaneTurns>>,
     /// The past command outputs a client listed last (`WireRequest::ListCommandOutputs`).
     listed_outputs: Option<ListedOutputs>,
+    /// Notes the user took on this pane's text, oldest first; every window shows the same ones.
+    notes: Vec<WireNote>,
     scrolled_up: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
@@ -363,6 +365,9 @@ const MAX_EVENT_SUBSCRIBER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on queued outbound bytes for any attached/control client before disconnecting it so
 /// a wedged client cannot grow daemon memory unboundedly.
 const MAX_CLIENT_OUTBOUND_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Most quote and note text one pane keeps: the whole list goes to every window on a change, and
+/// has to fit a frame.
+const MAX_PANE_NOTES_BYTES: usize = 1024 * 1024;
 /// Snapshot of same-tab candidate panes and source-pane cwd metadata (zero `/proc` or socket I/O).
 struct SameTabEditors {
     source_osc7_cwd: Option<String>,
@@ -434,6 +439,8 @@ struct ClientConn {
     writer: FrameWriter,
     handshaked: bool,
     attached_session: Option<SessionId>,
+    /// Attached at least once, so it is a window and is sent `ServerMsg::PaneNotes`.
+    follows_notes: bool,
     window_focused: bool,
     last_focus_seq: u64,
     subscribed_overview: bool,
@@ -488,6 +495,7 @@ struct ServerState {
     ui_prompts: Vec<PendingUiPrompt>,
     next_ui_prompt_id: u64,
     next_focus_seq: u64,
+    next_note_id: u64,
     next_attach_seq: u64,
     event_subscriber_count: usize,
     next_event_seq: u64,
@@ -587,6 +595,7 @@ impl ServerState {
             ui_prompts: Vec::new(),
             next_ui_prompt_id: 1,
             next_focus_seq: 1,
+            next_note_id: 1,
             next_attach_seq: 1,
             event_subscriber_count: 0,
             next_event_seq: 1,
@@ -655,6 +664,7 @@ impl ServerState {
                 writer: FrameWriter::new(),
                 handshaked: false,
                 attached_session: None,
+                follows_notes: false,
                 window_focused: true,
                 last_focus_seq: 0,
                 subscribed_overview: false,
@@ -1340,6 +1350,7 @@ impl ServerState {
                         pane: focused_pane,
                     },
                 );
+                self.send_all_notes_once(client_id);
                 // To every attached client, not only this one: its size may have resized the
                 // session under the others.
                 self.broadcast_layout_and_frames(session_id, true);
@@ -3042,6 +3053,42 @@ impl ServerState {
         true
     }
 
+    /// Tell every window the notes `pane` has now.
+    fn broadcast_notes(&mut self, pane: PaneId) {
+        let Some(notes) = self.panes.get(&pane).map(|p| p.notes.clone()) else {
+            return;
+        };
+        let windows: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| c.follows_notes.then_some(cid))
+            .collect();
+        let msg = ServerMsg::PaneNotes { pane, notes };
+        for cid in windows {
+            self.send_to_client(cid, &msg);
+        }
+    }
+
+    /// Send a newly attached window the notes there are. It hears of changes from then on.
+    fn send_all_notes_once(&mut self, client_id: ClientId) {
+        match self.clients.get_mut(&client_id) {
+            Some(c) if !c.follows_notes => c.follows_notes = true,
+            _ => return,
+        }
+        let noted: Vec<ServerMsg> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| !p.notes.is_empty())
+            .map(|(&pane, p)| ServerMsg::PaneNotes {
+                pane,
+                notes: p.notes.clone(),
+            })
+            .collect();
+        for msg in noted {
+            self.send_to_client(client_id, &msg);
+        }
+    }
+
     /// The answer to a request, shared by both bare messages and `ClientMsg::Request`.
     fn answer_request(&mut self, request: WireRequest) -> WireReply {
         let not_found = |pane: PaneId| WireReply::Error {
@@ -3120,6 +3167,33 @@ impl ServerState {
                 },
                 None => not_found(pane),
             },
+            WireRequest::AddNote { pane, quote, note } => {
+                let id = self.next_note_id;
+                let Some(p) = self.panes.get_mut(&pane) else {
+                    return not_found(pane);
+                };
+                let held: usize = p.notes.iter().map(|n| n.quote.len() + n.note.len()).sum();
+                if held + quote.len() + note.len() > MAX_PANE_NOTES_BYTES {
+                    return WireReply::Error {
+                        message: "the notes on this pane would be over 1 MiB".to_string(),
+                    };
+                }
+                p.notes.push(WireNote { id, quote, note });
+                self.next_note_id += 1;
+                self.broadcast_notes(pane);
+                WireReply::Ok
+            }
+            WireRequest::DropNotes { pane, ids } => {
+                let Some(p) = self.panes.get_mut(&pane) else {
+                    return not_found(pane);
+                };
+                let before = p.notes.len();
+                p.notes.retain(|n| !ids.contains(&n.id));
+                if p.notes.len() != before {
+                    self.broadcast_notes(pane);
+                }
+                WireReply::Ok
+            }
             WireRequest::ListCommandOutputs { pane } => match self.panes.get_mut(&pane) {
                 Some(p) => outputs::list(pane, &mut p.terminal, p.cols, &mut p.listed_outputs),
                 None => not_found(pane),
@@ -3304,6 +3378,7 @@ impl ServerState {
                 agent_session: None,
                 turns: None,
                 listed_outputs: None,
+                notes: Vec::new(),
                 scrolled_up: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,

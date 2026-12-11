@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 38;
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1675,6 +1675,27 @@ pub enum WireRequest {
         from_row: u64,
         delta: isize,
     },
+    /// Add a note to the pane. Answered with `Ok`, after the [`ServerMsg::PaneNotes`] that
+    /// includes it.
+    AddNote {
+        pane: PaneId,
+        quote: String,
+        note: String,
+    },
+    /// Drop these notes from the pane; ids it doesn't have are ignored. Answered as `AddNote`.
+    DropNotes { pane: PaneId, ids: Vec<u64> },
+}
+
+/// A note the user took on a pane's text, kept by the server with the pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireNote {
+    /// Given by the server and never reused, so a send or a review drops exactly the notes it
+    /// showed, even when the list changed in between.
+    pub id: u64,
+    /// The quoted text.
+    pub quote: String,
+    /// What the user wrote about it.
+    pub note: String,
 }
 
 /// One command in a [`WireReply::CommandOutputs`].
@@ -1781,6 +1802,12 @@ pub enum ServerMsg {
     /// can focus its own chrome on that side.
     FocusEdge {
         dir: Direction,
+    },
+    /// Every note on `pane`, oldest first: sent to each window when they change, and for the panes
+    /// that have any when a window attaches.
+    PaneNotes {
+        pane: PaneId,
+        notes: Vec<WireNote>,
     },
     CapturedText {
         pane: PaneId,

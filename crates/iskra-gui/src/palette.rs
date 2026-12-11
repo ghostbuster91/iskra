@@ -612,7 +612,7 @@ impl UiModal {
     }
 
     /// Multi-select over `pane`'s notes; the submitted ones are dropped. Values are note ids.
-    pub fn review_notes_picker(pane: PaneId, notes: &[crate::notes::ReplyNote]) -> Self {
+    pub fn review_notes_picker(pane: PaneId, notes: &[iskra_proto::WireNote]) -> Self {
         let options = notes
             .iter()
             .enumerate()

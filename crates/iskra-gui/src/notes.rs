@@ -1,15 +1,7 @@
 //! Notes on agent replies: quote part of a pane's text in copy mode (`c`), write a note on it,
-//! and send every note back to the agent in one paste (`C`). iskra's take on rex-annotate.
+//! and send every note back to the agent in one paste (`C`). The server keeps them. iskra's take on rex-annotate.
 
-/// One note: the quoted text and what the user wrote about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplyNote {
-    /// Stable for the note's life, so a send or a review drops exactly the notes it showed, even
-    /// when the list changed in between.
-    pub id: u64,
-    pub quote: String,
-    pub note: String,
-}
+use iskra_proto::WireNote;
 
 /// Typed shorthands for the common verdicts, so a note is one key and Enter.
 pub const VERDICT_HINT: &str = "y yes · n no · ? explain this to me · ~ not sure — or type a note";
@@ -43,7 +35,7 @@ pub fn clean_quote(text: &str) -> String {
 
 /// The body sent after the `Notes on your reply:` header. It opens with a blank line so the list
 /// reads apart from the header, then numbers each note, quoting the text with `> `.
-pub fn format_notes(notes: &[ReplyNote]) -> String {
+pub fn format_notes(notes: &[WireNote]) -> String {
     let mut out = String::new();
     for (i, n) in notes.iter().enumerate() {
         out.push('\n');
@@ -79,8 +71,8 @@ pub fn preview(quote: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    fn note(quote: &str, note: &str) -> ReplyNote {
-        ReplyNote {
+    fn note(quote: &str, note: &str) -> WireNote {
+        WireNote {
             id: 0,
             quote: quote.to_string(),
             note: note.to_string(),

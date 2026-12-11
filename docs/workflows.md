@@ -392,7 +392,8 @@ answer back in one paste.
   `Tab` and press `Enter` to drop them; `Enter` alone drops the highlighted one, and `Esc` keeps them
   all. `Agent: Clear Notes` (`clear_notes`) drops every note on the pane.
 
-Notes live in the GUI, per pane, and go away when the pane exits. Palette actions use the focused
+Notes belong to the pane and live on the server: every window shows the same ones, they survive
+closing the window, and they go away when the pane exits. A pane keeps up to 1 MiB of them. Palette actions use the focused
 pane's notes, or the only pane that has any.
 
 ---

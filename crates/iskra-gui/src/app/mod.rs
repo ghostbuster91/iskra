@@ -20,7 +20,7 @@ use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
     WireBlockedKind, WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction,
-    WireMouseButton, WireMouseEvent, WireOpenOutcome, WirePassthrough, WirePlacement,
+    WireMouseButton, WireMouseEvent, WireNote, WireOpenOutcome, WirePassthrough, WirePlacement,
     WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult,
     WireViewport,
 };
@@ -43,7 +43,7 @@ use crate::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, is_modifier_key,
     to_wire_key_event, translate_mods,
 };
-use crate::notes::{self, ReplyNote};
+use crate::notes;
 use crate::notify::{Notification, NotifierEvent, Urgency};
 use crate::palette::{ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal};
 use crate::pane_geom::{PaneGeom, local_viewport};
@@ -115,6 +115,10 @@ pub enum PendingRequest {
         from: u64,
         delta: isize,
     },
+    /// A note typed for `pane`.
+    AddNote { pane: PaneId },
+    /// Notes dropped from a pane.
+    DropNotes { pane: PaneId },
     /// A paste into an agent pane.
     AgentSend {
         target: agent_send::AgentCandidate,
@@ -350,9 +354,9 @@ pub struct AppCore {
     /// Requests sent as `ClientMsg::Request`, by id, until their `ServerMsg::Reply` arrives.
     pub pending_requests: HashMap<RequestId, PendingRequest>,
     pub next_request_id: u64,
-    /// Notes taken in copy mode, per pane whose text they quote (sent with copy mode `C`).
-    pub reply_notes: HashMap<PaneId, Vec<ReplyNote>>,
-    pub next_note_id: u64,
+    /// Notes taken in copy mode, per pane whose text they quote (sent with copy mode `C`): a copy
+    /// of the server's, kept current by `ServerMsg::PaneNotes`. Panes without notes have no entry.
+    pub reply_notes: HashMap<PaneId, Vec<WireNote>>,
     /// The quote waiting for its note while the note prompt is open.
     pub pending_note: Option<(PaneId, String)>,
     /// Panes whose notes are on their way to an agent (payload being built or paste unanswered).
@@ -615,7 +619,6 @@ impl AppCore {
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
-            next_note_id: 0,
             copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
@@ -1736,6 +1739,8 @@ impl AppCore {
                     PendingRequest::Extract { pane: p, .. }
                     | PendingRequest::ListOutputs { pane: p }
                     | PendingRequest::CopyOutput { pane: p }
+                    | PendingRequest::AddNote { pane: p }
+                    | PendingRequest::DropNotes { pane: p }
                     | PendingRequest::PromptJump { pane: p, .. } => *p != pane,
                     PendingRequest::AgentSend { .. } => true,
                 });
@@ -2536,6 +2541,14 @@ impl AppCore {
                     self.focus_sidebar_past_edge();
                 }
             }
+            ServerMsg::PaneNotes { pane, notes } => {
+                if notes.is_empty() {
+                    self.reply_notes.remove(&pane);
+                } else {
+                    self.reply_notes.insert(pane, notes);
+                }
+                self.request_redraw();
+            }
             ServerMsg::FocusEdge { dir } => {
                 if dir == Direction::Left {
                     self.focus_sidebar_past_edge();
@@ -3319,6 +3332,9 @@ impl AppCore {
                     self.finish_prompt_jump(pane, delta, row);
                 }
             }
+            PendingRequest::AddNote { pane } => self.finish_add_note(pane, reply),
+            // The notes left come as `ServerMsg::PaneNotes`.
+            PendingRequest::DropNotes { .. } => {}
             PendingRequest::ListOutputs { pane } => self.open_output_history(pane, reply),
             PendingRequest::CopyOutput { .. } => match reply {
                 WireReply::ExtractedText { text, .. } => self.finish_yank(text, false),
@@ -3419,13 +3435,8 @@ impl AppCore {
         }
         match reply {
             WireReply::Ok => {
-                if let Some(n) = notes
-                    && let Some(list) = self.reply_notes.get_mut(&n.source)
-                {
-                    list.retain(|note| !n.ids.contains(&note.id));
-                    if list.is_empty() {
-                        self.reply_notes.remove(&n.source);
-                    }
+                if let Some(n) = notes {
+                    self.drop_notes(n.source, n.ids);
                 }
                 self.show_toast(
                     "Sent to agent",
@@ -3502,7 +3513,7 @@ impl AppCore {
         self.request_redraw();
     }
 
-    /// Store the note typed for the pending quote.
+    /// Hand the note typed for the pending quote to the server, which keeps it with the pane.
     pub fn add_note(&mut self, typed: &str) {
         let Some((pane, quote)) = self.pending_note.take() else {
             return;
@@ -3510,11 +3521,18 @@ impl AppCore {
         let Some(note) = notes::expand_verdict(typed) else {
             return;
         };
-        let id = self.next_note_id;
-        self.next_note_id += 1;
-        let list = self.reply_notes.entry(pane).or_default();
-        list.push(ReplyNote { id, quote, note });
-        let what = match list.len() {
+        self.request(
+            WireRequest::AddNote { pane, quote, note },
+            PendingRequest::AddNote { pane },
+        );
+    }
+
+    fn finish_add_note(&mut self, pane: PaneId, reply: WireReply) {
+        if let WireReply::Error { message } = reply {
+            self.show_toast("Note not added", message, Duration::from_millis(2600));
+            return;
+        }
+        let what = match self.reply_notes.get(&pane).map_or(0, Vec::len) {
             1 => "1 note".to_string(),
             n => format!("{n} notes"),
         };
@@ -3523,6 +3541,21 @@ impl AppCore {
             format!("{what} on this pane · C sends them to the agent"),
             Duration::from_millis(1600),
         );
+    }
+
+    /// Drop notes from `pane` on the server, and here at once so they can't be sent twice.
+    fn drop_notes(&mut self, pane: PaneId, ids: Vec<u64>) {
+        if let Some(list) = self.reply_notes.get_mut(&pane) {
+            list.retain(|n| !ids.contains(&n.id));
+            if list.is_empty() {
+                self.reply_notes.remove(&pane);
+            }
+        }
+        self.request(
+            WireRequest::DropNotes { pane, ids },
+            PendingRequest::DropNotes { pane },
+        );
+        self.request_redraw();
     }
 
     /// The pane whose notes an action on `hint` means: `hint` itself when it has notes, otherwise
@@ -3614,14 +3647,15 @@ impl AppCore {
 
     pub fn clear_reply_notes(&mut self, source: Option<PaneId>) {
         if let Some(pane) = source
-            && let Some(list) = self.reply_notes.remove(&pane)
+            && let Some(list) = self.reply_notes.get(&pane)
         {
+            let ids: Vec<u64> = list.iter().map(|n| n.id).collect();
             self.show_toast(
                 "Notes cleared",
-                format!("dropped {}", list.len()),
+                format!("dropped {}", ids.len()),
                 Duration::from_millis(1400),
             );
-            self.request_redraw();
+            self.drop_notes(pane, ids);
         }
     }
 
@@ -4504,14 +4538,8 @@ impl AppCore {
                         }
                     }
                     ModalOrigin::ReviewNotes(pane) => {
-                        let drop: HashSet<u64> =
-                            values.iter().filter_map(|v| v.parse().ok()).collect();
-                        if let Some(list) = self.reply_notes.get_mut(&pane) {
-                            list.retain(|n| !drop.contains(&n.id));
-                            if list.is_empty() {
-                                self.reply_notes.remove(&pane);
-                            }
-                        }
+                        let ids = values.iter().filter_map(|v| v.parse().ok()).collect();
+                        self.drop_notes(pane, ids);
                     }
                     ModalOrigin::SwitchTheme => {
                         // Keep the original palette as rollback in case an uncached external theme
