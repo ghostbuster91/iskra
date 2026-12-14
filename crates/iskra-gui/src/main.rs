@@ -99,6 +99,8 @@ struct App {
     /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
     agent_cli_tx: loop_channel::Sender<AgentCliDone>,
     activation: Option<ActivationState>,
+    /// Whether a `wl_surface.frame` callback is already in flight on `self.window`.
+    frame_callback_pending: bool,
 }
 
 /// The Wayland side of `App`: carries out what the GUI logic queued in `effects`.
@@ -122,10 +124,11 @@ impl App {
     /// the next frame. The request rides on the commit that presents the draw, and its answer
     /// (`CompositorHandler::frame`) is what steps the shader's animation, in step with the
     /// display and not at all while the window is hidden.
-    fn request_frame_callback(&self) {
-        if self.core.wants_frame_callback() {
+    fn request_frame_callback(&mut self) {
+        if self.core.wants_frame_callback() && !self.frame_callback_pending {
             let surface = self.window.wl_surface();
             surface.frame(&self.qh, surface.clone());
+            self.frame_callback_pending = true;
         }
     }
 
@@ -387,10 +390,13 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        self.core.on_frame_callback();
+        if surface == self.window.wl_surface() {
+            self.frame_callback_pending = false;
+            self.core.on_frame_callback();
+        }
     }
 
     fn surface_enter(
@@ -1206,6 +1212,7 @@ fn main() -> std::process::ExitCode {
         },
         agent_cli_tx,
         activation,
+        frame_callback_pending: false,
     };
     let mut last_log_check = Instant::now();
     while !app.core.exit {

@@ -2499,8 +2499,22 @@ impl GpuRenderer {
                         preview.map_or(0.0, |lines| (lines.len() as f32 + 1.0) * m.height + 14.0);
                     let preview_y = (bar_y - footer_h - preview_h).max(y);
                     let max_y = preview_y.max(y);
+                    let visible_cap = ((max_y - y) / row_h).floor().max(0.0) as usize;
+                    let first_row = if chrome.sidebar.dock_focused()
+                        && visible_cap > 0
+                        && rows.len() > visible_cap
+                    {
+                        let sel = chrome.sidebar.selected_idx.min(rows.len() - 1);
+                        if sel >= visible_cap {
+                            (sel + 1 - visible_cap).min(rows.len() - visible_cap)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
 
-                    for (idx, row) in rows.iter().enumerate() {
+                    for (idx, row) in rows.iter().enumerate().skip(first_row) {
                         if y + row_h > max_y {
                             break;
                         }

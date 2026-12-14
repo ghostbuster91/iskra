@@ -1949,6 +1949,11 @@ impl Terminal {
         self.turn_marks.clear();
     }
 
+    /// Whether the terminal is currently displaying the alternate screen buffer.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.active_screen() != ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY
+    }
+
     fn active_screen(&self) -> c_int {
         let mut screen: c_int = ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY;
         unsafe {
@@ -2086,10 +2091,11 @@ impl Terminal {
             ffi::ghostty_grid_ref_hyperlink_uri(&gref, buf.as_mut_ptr(), buf.len(), &mut out_len)
         };
         if res == ffi::GHOSTTY_SUCCESS {
-            if out_len == 0 {
+            let n = out_len.min(buf.len());
+            if n == 0 {
                 None
             } else {
-                Some(String::from_utf8_lossy(&buf[..out_len]).into_owned())
+                Some(String::from_utf8_lossy(&buf[..n]).into_owned())
             }
         } else if res == ffi::GHOSTTY_OUT_OF_SPACE && out_len > 0 {
             let mut dyn_buf = vec![0u8; out_len];
@@ -2102,8 +2108,9 @@ impl Terminal {
                     &mut written,
                 )
             };
-            if res2 == ffi::GHOSTTY_SUCCESS && written > 0 {
-                Some(String::from_utf8_lossy(&dyn_buf[..written]).into_owned())
+            let n = written.min(dyn_buf.len());
+            if res2 == ffi::GHOSTTY_SUCCESS && n > 0 {
+                Some(String::from_utf8_lossy(&dyn_buf[..n]).into_owned())
             } else {
                 None
             }
@@ -2506,15 +2513,15 @@ impl Terminal {
     pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        {
+        let res = unsafe {
+            ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px)
+        };
+        if res == ffi::GHOSTTY_SUCCESS {
             let cb = self.callbacks_mut();
             cb.cols = cols;
             cb.rows = rows;
             cb.cell_width_px = cell_width_px;
             cb.cell_height_px = cell_height_px;
-        }
-        unsafe {
-            ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_width_px, cell_height_px);
         }
     }
 
@@ -2694,7 +2701,7 @@ impl Terminal {
                     };
                     if gres == ffi::GHOSTTY_SUCCESS && len > 0 {
                         let mut s = String::new();
-                        for &cp in &cp_buf[..len] {
+                        for &cp in &cp_buf[..len.min(cp_buf.len())] {
                             if let Some(ch) = char::from_u32(cp) {
                                 s.push(ch);
                             }
@@ -2713,7 +2720,7 @@ impl Terminal {
                         };
                         if gres2 == ffi::GHOSTTY_SUCCESS && len2 > 0 {
                             let mut s = String::new();
-                            for &cp in &dyn_cp[..len2] {
+                            for &cp in &dyn_cp[..len2.min(dyn_cp.len())] {
                                 if let Some(ch) = char::from_u32(cp) {
                                     s.push(ch);
                                 }
@@ -3013,7 +3020,7 @@ impl Terminal {
                 &mut written,
             );
             if res == ffi::GHOSTTY_SUCCESS {
-                out.extend_from_slice(&buf[..written]);
+                out.extend_from_slice(&buf[..written.min(buf.len())]);
             } else if res == ffi::GHOSTTY_OUT_OF_SPACE && written > 0 {
                 out.resize(written, 0);
                 let res2 = ffi::ghostty_key_encoder_encode(
@@ -3212,7 +3219,7 @@ impl Terminal {
                 &mut written,
             );
             if res == ffi::GHOSTTY_SUCCESS && written > 0 {
-                out.extend_from_slice(&buf[..written]);
+                out.extend_from_slice(&buf[..written.min(buf.len())]);
             }
         }
     }
@@ -3690,7 +3697,7 @@ impl Terminal {
                                 (&mut gbuf as *mut ffi::GhosttyBuffer).cast(),
                             );
                             if gres == ffi::GHOSTTY_SUCCESS && gbuf.len > 0 {
-                                CellText::from_utf8_bytes(&utf8_buf[..gbuf.len])
+                                CellText::from_utf8_bytes(&utf8_buf[..gbuf.len.min(utf8_buf.len())])
                             } else if gres == ffi::GHOSTTY_OUT_OF_SPACE && gbuf.len > 0 {
                                 let mut dyn_buf = vec![0u8; gbuf.len];
                                 let mut gbuf2 = ffi::GhosttyBuffer {
@@ -3704,7 +3711,9 @@ impl Terminal {
                                     (&mut gbuf2 as *mut ffi::GhosttyBuffer).cast(),
                                 ) == ffi::GHOSTTY_SUCCESS
                                 {
-                                    CellText::from_utf8_bytes(&dyn_buf[..gbuf2.len])
+                                    CellText::from_utf8_bytes(
+                                        &dyn_buf[..gbuf2.len.min(dyn_buf.len())],
+                                    )
                                 } else {
                                     CellText::empty()
                                 }

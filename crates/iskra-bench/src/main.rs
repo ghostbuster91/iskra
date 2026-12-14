@@ -1360,6 +1360,7 @@ fn run_external_in_iskra(
     let mut total_dirty_rows: u64 = 0;
     let mut total_wire_runs: u64 = 0;
     let mut total_client_us: f64 = 0.0;
+    let mut failed = false;
 
     loop {
         match read_frame_blocking::<_, ServerMsg>(&mut stream) {
@@ -1398,11 +1399,13 @@ fn run_external_in_iskra(
             Ok(Some(ServerMsg::SessionClosed { .. })) | Ok(None) => break,
             Ok(Some(ServerMsg::Error { message })) => {
                 eprintln!("iskra-bench: server error: {message}");
+                failed = true;
                 break;
             }
             Ok(Some(_)) => {}
             Err(e) => {
                 eprintln!("iskra-bench: IPC read ended: {e}");
+                failed = true;
                 break;
             }
         }
@@ -1459,7 +1462,11 @@ fn run_external_in_iskra(
             println!("{line}");
         }
     }
-    ExitCode::SUCCESS
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn main() -> ExitCode {

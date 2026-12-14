@@ -66,7 +66,7 @@ pub fn gui_log_path() -> Option<PathBuf> {
 /// Open `path` for appending, private to the user, creating its directory. A file that has
 /// outgrown [`MAX_LOG_BYTES`] is first moved to `<path>.old`, replacing the previous one.
 pub fn open(path: &Path) -> io::Result<File> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {

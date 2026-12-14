@@ -217,10 +217,10 @@ mod tests {
             ],
         )];
         let mut rec = FocusHistory::default();
-        rec.record(PaneId(2), "main");
-        rec.record(PaneId(3), "main");
+        rec.record(PaneId(2), SessionId(1), "main");
+        rec.record(PaneId(3), SessionId(1), "main");
         assert_eq!(pane_of(&choose_target(&ov, PaneId(1), &rec)), Some(3));
-        rec.record(PaneId(2), "main");
+        rec.record(PaneId(2), SessionId(1), "main");
         assert_eq!(pane_of(&choose_target(&ov, PaneId(1), &rec)), Some(2));
     }
 
@@ -252,7 +252,7 @@ mod tests {
             )],
         )];
         let mut rec = FocusHistory::default();
-        rec.record(PaneId(3), "main");
+        rec.record(PaneId(3), SessionId(1), "main");
         assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(1), &rec)), Some(1));
         // Notes on a plain pane's text go to an agent the way command output does.
         assert_eq!(pane_of(&choose_notes_target(&ov, PaneId(2), &rec)), Some(3));

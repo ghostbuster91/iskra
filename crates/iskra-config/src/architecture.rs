@@ -119,8 +119,21 @@ fn lock_graph() -> Graph {
             let name = name.trim_matches('"').to_string();
             graph.entry(name.clone()).or_default();
             current = Some(name);
-        } else if line.starts_with("dependencies = [") {
-            in_deps = !line.ends_with(']');
+        } else if let Some(rest) = line.strip_prefix("dependencies = [") {
+            if let Some(inline) = rest.strip_suffix(']') {
+                if let Some(pkg) = &current {
+                    for entry in inline.split(',') {
+                        let dep = entry.trim().trim_matches('"');
+                        if !dep.is_empty() {
+                            let dep = dep.split(' ').next().unwrap_or(dep).to_string();
+                            graph.entry(pkg.clone()).or_default().insert(dep);
+                        }
+                    }
+                }
+                in_deps = false;
+            } else {
+                in_deps = true;
+            }
         } else if in_deps && line == "]" {
             in_deps = false;
         } else if in_deps && let Some(pkg) = &current {

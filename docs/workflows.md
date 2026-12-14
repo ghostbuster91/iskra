@@ -33,18 +33,19 @@ Two zero-polling ways to report status:
 
 **Claude Code: install the plugin** ([§4.6](#46-claude-code-plugin--hooks)). It registers these hooks, the
 session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wrapper
-[contrib/hooks/agent-status.sh](../contrib/hooks/agent-status.sh) can be wired by hand in
+[contrib/claude-plugin/hooks/agent-status.sh](../contrib/claude-plugin/hooks/agent-status.sh) can be wired by hand in
 `~/.claude/settings.json`:
 
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh working" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] }],
     "Notification": [
-      { "matcher": "permission_prompt",  "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh waiting \"needs approval\" permission" }] },
-      { "matcher": "elicitation_dialog", "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh waiting \"needs input\" question" }] }
+      { "matcher": "permission_prompt",  "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs approval\" permission" }] },
+      { "matcher": "elicitation_dialog", "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs input\" question" }] }
     ],
-    "Stop":             [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/hooks/agent-status.sh done" }] }]
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh done" }] }]
   }
 }
 ```
@@ -156,9 +157,9 @@ own (also part of `nix flake check`).
 - **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
 - **Back to the last pane (`Ctrl+b ;`, action `last_pane`):** Focuses the pane this window focused before the current one, switching tab and session when it is elsewhere; press it again to come back. Panes that have closed are skipped. A popup keeps the focus until it is closed, so from a popup it does not reach the panes of the same session.
 - **Closing a session's last tab** (or `iskra kill-session` on the session a window shows) moves the window to the most recently attached session that is left, skipping `--hidden` ones. The window closes only when no session is left to go to.
-- **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◆` waiting, `✓` done, `!` error), matching accent underlines, and how long the agent has been in that state (`◆ 3m`).
+- **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◌` stalled, `◆` waiting, `✓` done, `!` error), matching accent underlines, and how long the agent has been in that state (`◆ 3m`).
 - **Time in state:** Sidebar rows and tab pills show `12s` / `4m` / `2h05m` / `3d` since the agent *entered* its current state. Re-reporting the same state with a new `msg=` keeps the timer; changing state resets it (`state_since_ms` on the wire, `AGE` in `iskra status`).
-- **Jump to the next agent needing you (`Ctrl+b a` or `Ctrl+Shift+A`, action `next_attention`):** Cycles through agents across all sessions in urgency order — `waiting` first, then `error`, then `done`, longest-waiting first within each — switching session, tab and pane in one step. Repeating the key moves on to the next one.
+- **Jump to the next agent needing you (`Ctrl+b a` or `Ctrl+Shift+A`, action `next_attention`):** Cycles through agents across all sessions in urgency order — `waiting` first, then `error`, then `stalled`, then `done`, longest-waiting first within each — switching session, tab and pane in one step. Repeating the key moves on to the next one.
 - **Desktop notifications you can act on (`[notifications]`):** When an agent enters `waiting`, `error` or `done` while the iskra window is unfocused, iskra sends a notification over the freedesktop `org.freedesktop.Notifications` D-Bus interface (GNOME, KDE Plasma, mako, dunst, swaync, xfce4-notifyd, …). Clicking it or pressing **Show** switches to that agent's session, tab and pane and raises the window: with the daemon's xdg-activation token where it sends one (GNOME, KDE), otherwise with a token iskra requests itself, which the compositor treats as focus or "demands attention". A `kind=permission` prompt also gets an **Approve** button that sends the key from `[notifications.approve_keys]` for the agent's `app=` (`claude-code`/`claude` → `1`, `codex` → `y` by default; `"*"` sets a fallback, `"none"` removes the button). The key is only delivered if the agent is still waiting. A notification is withdrawn as soon as the agent leaves that state. Daemons without action support get plain notifications; with no notification service, nothing is shown. OSC 9/777 notifications use the same D-Bus path (no `notify-send` needed).
 - **Answer a waiting agent from the sidebar:** With the sidebar focused on a tab whose agent is `waiting`, the bottom of the sidebar shows the last lines of its screen (refreshed every second). Press `1`–`9` or `y` to send that key straight to the agent, or `r` to forward every key until `Esc`. Keys are only delivered while the agent is still `waiting`; otherwise the GUI shows "Reply not sent".
 
@@ -231,7 +232,7 @@ iskra events --json --filter status.changed | while IFS= read -r ev; do
 done
 ```
 
-Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), and `config` (`config.reloaded`).
+Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), and `config` (`config.reloaded`).
 
 ---
 
@@ -299,8 +300,7 @@ Hand a failing test or build to the agent in the same tab without copy-paste. It
 integration in the source pane, and an agent that reports an `app=` status (see §1).
 
 - **Copy Mode `a`:** sends the command output block under the cursor.
-- **Palette → `Agent: Send Last Command Output`:** sends the focused pane's last block. Bind it with
-  `"<keys>" = "send_last_output"` in `[keys]`.
+- **Palette → `Agent: Send Last Command Output / Agent Reply`:** sends the focused pane's last block. Bind it with `"<keys>" = "send_last_output"` under `[keys.direct]` or `[keys.leader_bindings]`.
 - **Hint action `SEND`:** cycle hints with `Tab` to `SEND` to paste a hinted path, URL or SHA into the
   agent.
 - **CLI:** `iskra send <agent> --from-last-output <pane>`.
@@ -380,8 +380,8 @@ answer back in one paste.
   drops it. Shorthands for the usual verdicts: `y` → *yes*, `n` → *no*, `?` → *explain this to me*,
   `~` → *not sure*. Anything else is kept as written. Copy mode stays open for the next note, and its
   status bar shows the count (`· 2 notes (C sends)`).
-- **Send:** copy mode `C`, or palette `Agent: Send Notes` (bind with `"<keys>" = "send_notes"` in
-  `[keys]`). Notes on an agent pane's own text go back to that agent. Notes on a plain pane go to an
+- **Send:** copy mode `C`, or palette `Agent: Send Notes` (bind with `"<keys>" = "send_notes"` under
+  `[keys.direct]` or `[keys.leader_bindings]`). Notes on an agent pane's own text go back to that agent. Notes on a plain pane go to an
   agent the way §3.7 picks one. They arrive as one bracketed paste without Enter, so you can add a line
   before submitting:
 

@@ -148,7 +148,11 @@ _iskra_stoppable_daemons() {
     daemons+=("v$version:$sessions")
     (( oldest == 0 || version < oldest )) && oldest=version
   done
-  if (( oldest && (current == 0 || oldest < current) )); then
+  if (( oldest && current == 0 )); then
+    local banner=$(_call_program daemons iskra 2>/dev/null)
+    [[ $banner =~ 'proto v([0-9]+)' ]] && current=$match[1]
+  fi
+  if (( oldest && current && oldest < current )); then
     daemons+=('old:every older daemon')
   fi
   _describe -t daemons daemon daemons

@@ -295,6 +295,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     if opts.detach && (opts.close || !opts.command.is_empty()) {
         return Err("--detach takes no command and can't be combined with --close".to_string());
     }
+    if opts.close && !opts.command.is_empty() {
+        return Err("--close takes no command".to_string());
+    }
     Ok(opts)
 }
 
@@ -339,6 +342,12 @@ pub(crate) fn main(args: &[String]) -> ! {
             "export {ENV_REMOTE_CONTROL}={}",
             remote::shell_quote(&t.control.display().to_string())
         );
+        println!("export {ENV_SSH}={}", remote::shell_quote(&t.ssh));
+        println!(
+            "export {ENV_REMOTE_BIN}={}",
+            remote::shell_quote(&t.remote_bin)
+        );
+        println!("unset ISKRA_PANE ISKRA_TAB ISKRA_SESSION");
         eprintln!(
             "# connected to {}; close with: iskra remote {} --close",
             t.host, t.host

@@ -825,7 +825,7 @@ impl Osc7501Scanner {
                     while pos < len {
                         let b = bytes[pos];
                         if matches!(b, 0x07 | 0x1b | 0x18 | 0x1a)
-                            || (b == 0x9c && !self.is_utf8_continuation(bytes, pos))
+                            || (matches!(b, 0x9c | 0x9d) && !self.is_utf8_continuation(bytes, pos))
                         {
                             break;
                         }
@@ -861,6 +861,11 @@ impl Osc7501Scanner {
                             self.reset();
                         } else if b == 0x1b {
                             self.phase = Osc7501Phase::PayloadEsc;
+                        } else if b == 0x9d {
+                            // New 8-bit OSC started without terminating the previous one.
+                            self.reset();
+                            self.phase = Osc7501Phase::OscStart;
+                            self.seq_bytes = 1;
                         } else {
                             // ECMA-48 CAN (0x18) / SUB (0x1a) aborts an in-progress OSC sequence.
                             self.reset();

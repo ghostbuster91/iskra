@@ -285,6 +285,12 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `w` | Session Switcher |
 | `d` | Detach |
 | `a` | Jump to Next Agent Needing Attention |
+| `F` | Fork Agent Session in a Split |
+| `W` | Fork Agent into a New Worktree (or open a fresh worktree when the pane has no agent) |
+| `A` | Open a New Worktree Without Forking the Agent |
+| `V` | Review Changes in a Separate Agent Split |
+| `X` | Hand Off Agent Session to Another Agent |
+| `M` | Merge / Finish Current Worktree (`iskra wt finish`) |
 | `b` / `B` | Toggle / Focus Sidebar |
 | `:` | Command Palette |
 | `[` | Vi Copy Mode |

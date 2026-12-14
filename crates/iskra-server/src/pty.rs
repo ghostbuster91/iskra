@@ -185,7 +185,7 @@ impl Pty {
         let master = Rc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
         // Dropping the write end here leaves the child's copy as the only one.
         let starting = exec_pipe
-            .zip(cfg.cwd)
+            .zip(cfg.cwd.filter(|c| std::path::Path::new(c).is_absolute()))
             .map(|((exec_pipe, _write_end), cwd)| Starting {
                 exec_pipe,
                 cwd: cwd.to_string(),

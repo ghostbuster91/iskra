@@ -198,14 +198,22 @@ impl FlashSession {
 
     /// Recompute targets and labels against the panes' current viewports.
     pub fn recompute(&mut self, views: &[FlashView<'_>]) {
-        self.label_prefix = None;
+        let prev_prefix = self.label_prefix;
         self.panes = views.iter().map(|v| v.pane).collect();
         match self.mode {
             FlashMode::Search => {
+                self.label_prefix = None;
                 self.targets = compute_search_targets(views, &self.query);
             }
             FlashMode::Hints { .. } => {
                 self.targets = compute_hint_targets(views);
+                // Keep an in-progress first character of a 2-char hint label across background
+                // frame updates in sibling panes as long as targets with that prefix remain.
+                self.label_prefix = prev_prefix.filter(|p| {
+                    self.targets
+                        .iter()
+                        .any(|t| t.label.len() > 1 && t.label.starts_with(*p))
+                });
             }
         }
     }

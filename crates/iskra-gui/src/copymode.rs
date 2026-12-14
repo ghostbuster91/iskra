@@ -1367,10 +1367,15 @@ impl CopyMode {
         let Some(chars) = self.row_chars(frame, sb) else {
             return;
         };
+        if chars.is_empty() {
+            return;
+        }
+        // If the cursor sits on a trailing wide char's `SpacerTail`, treat it as being on that
+        // last character rather than wrapping to column 0.
         let cur_idx = chars
             .iter()
             .position(|&(c, _)| c >= self.cursor.1)
-            .unwrap_or(0);
+            .unwrap_or(chars.len() - 1);
         match kind {
             FindKind::ForwardTo | FindKind::ForwardTill => {
                 let start = if kind == FindKind::ForwardTill {

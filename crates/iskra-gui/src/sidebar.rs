@@ -546,19 +546,25 @@ impl SidebarState {
     /// Count panes currently in `Working`, `Waiting`, `Done`, or `Error` states across all sessions.
     pub fn agent_summary_counts(&self) -> (usize, usize, usize, usize) {
         let (mut working, mut waiting, mut done, mut error) = (0, 0, 0, 0);
+        let mut count_agent = |agent: Option<&WireAgentStatus>| {
+            if let Some(st) = agent {
+                match st.state {
+                    WireAgentState::Working => working += 1,
+                    WireAgentState::Waiting => waiting += 1,
+                    WireAgentState::Done => done += 1,
+                    WireAgentState::Error => error += 1,
+                    WireAgentState::Idle => {}
+                }
+            }
+        };
         for s in &self.overview {
             for t in &s.tabs {
                 for p in &t.panes {
-                    if let Some(ref st) = p.agent {
-                        match st.state {
-                            WireAgentState::Working => working += 1,
-                            WireAgentState::Waiting => waiting += 1,
-                            WireAgentState::Done => done += 1,
-                            WireAgentState::Error => error += 1,
-                            WireAgentState::Idle => {}
-                        }
-                    }
+                    count_agent(p.agent.as_ref());
                 }
+            }
+            if let Some(ref fl) = s.floating {
+                count_agent(fl.agent.as_ref());
             }
         }
         (working, waiting, done, error)
@@ -694,6 +700,9 @@ impl SidebarState {
             if key == Key::Escape {
                 self.replying = None;
                 return SidebarCommand::Redraw;
+            }
+            if crate::keys::is_modifier_key(key) {
+                return SidebarCommand::None;
             }
             return SidebarCommand::ReplyKey {
                 pane,

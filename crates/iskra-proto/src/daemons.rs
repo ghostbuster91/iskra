@@ -82,14 +82,22 @@ pub fn probe_others(dir: &Path, current: &Path, timeout: Duration) -> Vec<Daemon
 }
 
 fn socket_files(dir: &Path) -> Vec<(u32, PathBuf)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let euid = unsafe { libc::geteuid() };
     let mut found: Vec<(u32, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
             let version = parse_socket_file_name(e.file_name().to_str()?)?;
-            Some((version, e.path()))
+            let path = e.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_socket() || meta.uid() != euid {
+                return None;
+            }
+            Some((version, path))
         })
         .collect();
     found.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
@@ -122,10 +130,15 @@ pub fn probe(socket: &Path, version: u32, timeout: Duration) -> DaemonState {
         }
         Err(_) => return DaemonState::Unresponsive { pid: None },
     };
-    let pid = peer_pid(&stream);
+    let Some(pid) = peer_pid(&stream) else {
+        return DaemonState::Unresponsive { pid: None };
+    };
     match ask(&mut stream, version, timeout) {
-        Ok(sessions) => DaemonState::Live { pid, sessions },
-        Err(_) => DaemonState::Unresponsive { pid },
+        Ok(sessions) => DaemonState::Live {
+            pid: Some(pid),
+            sessions,
+        },
+        Err(_) => DaemonState::Unresponsive { pid: Some(pid) },
     }
 }
 
@@ -178,7 +191,9 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
             &mut len,
         )
     };
-    (rc == 0 && cred.pid > 0).then(|| cred.pid.unsigned_abs())
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let euid = unsafe { libc::geteuid() };
+    (rc == 0 && cred.pid > 0 && cred.uid == euid).then(|| cred.pid.unsigned_abs())
 }
 
 /// Daemons other than the one at `current` that still hold sessions, worth telling the user about.

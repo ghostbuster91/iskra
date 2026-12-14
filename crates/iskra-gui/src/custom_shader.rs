@@ -232,6 +232,8 @@ pub struct CustomShader {
     epoch: Instant,
     last_frame: Option<Instant>,
     pane: Option<PaneId>,
+    /// Whether `current_cursor` has been initialized for the current pane/run.
+    cursor_seeded: bool,
     focused: bool,
     window_focused: bool,
     cursor_changed_at: Option<Instant>,
@@ -260,6 +262,7 @@ impl CustomShader {
             epoch: now,
             last_frame: None,
             pane: None,
+            cursor_seeded: false,
             focused: false,
             window_focused: false,
             cursor_changed_at: None,
@@ -323,6 +326,9 @@ impl CustomShader {
         let moved_pane = self.pane != Some(scene.pane);
         let restart = first || (moved_pane && matches!(scene.target, ShaderTarget::Pane(_)));
         self.pane = Some(scene.pane);
+        if restart {
+            self.cursor_seeded = false;
+        }
         if scene.focused && (restart || !self.focused) {
             self.focused_at = Some(now);
         }
@@ -339,10 +345,11 @@ impl CustomShader {
             let [x, y, w, h] = cursor.rect;
             let rect = [x, y + h, w, h];
             let color = [cursor.color[0], cursor.color[1], cursor.color[2], 1.0];
-            if restart {
+            if !self.cursor_seeded {
                 g.previous_cursor = rect;
                 g.previous_cursor_color = color;
                 g.previous_cursor_style = cursor.style;
+                self.cursor_seeded = true;
             } else if rect != g.current_cursor || color != g.current_cursor_color {
                 g.previous_cursor = g.current_cursor;
                 g.previous_cursor_color = g.current_cursor_color;
@@ -735,6 +742,14 @@ mod tests {
         assert_eq!(g.cursor_visible, 0);
         assert_eq!(g.current_cursor, [100.0, 60.0, 10.0, 20.0]);
         assert!(!s.animating());
+
+        // Starting with a hidden cursor (or switching panes while hidden) must not glide from
+        // (0, 0) or the previous pane when the cursor first appears.
+        let mut s2 = shader(500, t0);
+        s2.frame(t0, &hidden);
+        let g2 = *s2.frame(t0 + Duration::from_millis(16), &scene(1, 100.0));
+        assert_eq!(g2.previous_cursor, g2.current_cursor);
+        assert!(g2.time_cursor_change < 0.0);
     }
 
     #[test]

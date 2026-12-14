@@ -46,6 +46,10 @@ fn is_iskra_server(pid: u32) -> bool {
 
 /// Stderr note for `iskra status` / `iskra ls`: sessions left on other daemons, if any.
 pub fn print_others_note(current: &Path) {
+    // Under `iskra remote`, `current` is a forwarded remote socket; local daemons are unrelated.
+    if iskra_proto::remote::RemoteTarget::from_env().is_some() {
+        return;
+    }
     let probes = probe_others(&default_socket_dir(), current, PROBE_TIMEOUT);
     if let Some(summary) = others_summary(&probes, current) {
         eprintln!("note: {summary}; see `iskra daemons`");
@@ -54,15 +58,50 @@ pub fn print_others_note(current: &Path) {
 
 pub fn run(args: &[String], current: &Path) {
     match args.first().map(String::as_str) {
-        None | Some("ls" | "list" | "--json") => list(args.iter().any(|a| a == "--json"), current),
+        None | Some("ls" | "list" | "--json") => {
+            let mut json = false;
+            let rest = match args.first().map(String::as_str) {
+                Some("ls" | "list") => &args[1..],
+                _ => args,
+            };
+            for a in rest {
+                match a.as_str() {
+                    "--json" => json = true,
+                    other => {
+                        crate::fail(format!("unknown argument `{other}` for `iskra daemons ls`"))
+                    }
+                }
+            }
+            list(json, current);
+        }
         Some("stop") => {
-            let yes = args.iter().any(|a| a == "--yes" || a == "-y");
-            let Some(target) = args.iter().skip(1).find(|a| !a.starts_with('-')) else {
+            let mut yes = false;
+            let mut target: Option<&str> = None;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--yes" | "-y" => yes = true,
+                    s if s.starts_with('-') => {
+                        crate::fail(format!("unknown option `{s}` for `iskra daemons stop`"))
+                    }
+                    s if target.is_none() => target = Some(s),
+                    s => crate::fail(format!(
+                        "unexpected argument `{s}` for `iskra daemons stop`"
+                    )),
+                }
+            }
+            let Some(target) = target else {
                 crate::fail("usage: iskra daemons stop <vN|old> [--yes]");
             };
             stop(target, yes, current);
         }
-        Some("prune") => prune(current),
+        Some("prune") => {
+            if let Some(extra) = args.get(1) {
+                crate::fail(format!(
+                    "unexpected argument `{extra}` for `iskra daemons prune`"
+                ));
+            }
+            prune(current);
+        }
         Some(other) => crate::fail(format!(
             "unknown `iskra daemons` command `{other}` (expected ls, stop or prune)"
         )),

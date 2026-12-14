@@ -401,9 +401,14 @@ pub fn exec_lua(
     lua: &str,
     args: &[MsgpackArg<'_>],
 ) -> io::Result<()> {
+    let msg = try_exec_lua_notification(lua, args).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "msgpack payload exceeds u32 length limit",
+        )
+    })?;
     let mut stream = connect_nonblocking(socket)?;
     verify_peer_cred(&stream, allowed_pids)?;
-    let msg = exec_lua_notification(lua, args);
     let written = loop {
         match stream.write(&msg) {
             Ok(n) => break n,
@@ -467,35 +472,44 @@ pub fn reveal_file(
     )
 }
 
-/// msgpack-rpc notification `[2, "nvim_exec_lua", [lua, [args...]]]`.
-pub fn exec_lua_notification(lua: &str, args: &[MsgpackArg<'_>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(lua.len() + 64);
+/// msgpack-rpc notification `[2, "nvim_exec_lua", [lua, [args...]]]`, or `None` if any string
+/// or the argument slice exceeds msgpack's `u32` length limit.
+pub fn try_exec_lua_notification(lua: &str, args: &[MsgpackArg<'_>]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(lua.len().saturating_add(64));
     out.push(0x93);
     put_uint(&mut out, 2);
-    put_str(&mut out, "nvim_exec_lua");
+    put_str(&mut out, "nvim_exec_lua")?;
     out.push(0x92);
-    put_str(&mut out, lua);
-    put_array_len(&mut out, args.len());
+    put_str(&mut out, lua)?;
+    put_array_len(&mut out, args.len())?;
     for arg in args {
         match *arg {
-            MsgpackArg::Str(s) => put_str(&mut out, s),
+            MsgpackArg::Str(s) => put_str(&mut out, s)?,
             MsgpackArg::Uint(v) => put_uint(&mut out, v),
             MsgpackArg::Bool(b) => out.push(if b { 0xc3 } else { 0xc2 }),
         }
     }
-    out
+    Some(out)
 }
 
-fn put_array_len(out: &mut Vec<u8>, len: usize) {
+/// msgpack-rpc notification `[2, "nvim_exec_lua", [lua, [args...]]]`.
+/// Returns an empty `Vec` if any string or the argument slice exceeds msgpack's `u32` length limit.
+pub fn exec_lua_notification(lua: &str, args: &[MsgpackArg<'_>]) -> Vec<u8> {
+    try_exec_lua_notification(lua, args).unwrap_or_default()
+}
+
+fn put_array_len(out: &mut Vec<u8>, len: usize) -> Option<()> {
     if len < 16 {
         out.push(0x90 | len as u8);
     } else if len < 0x1_0000 {
         out.push(0xdc);
         out.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
+        let len = u32::try_from(len).ok()?;
         out.push(0xdd);
-        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
     }
+    Some(())
 }
 
 fn put_uint(out: &mut Vec<u8>, v: u32) {
@@ -507,7 +521,7 @@ fn put_uint(out: &mut Vec<u8>, v: u32) {
     }
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
+fn put_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
     let len = s.len();
     if len < 32 {
         out.push(0xa0 | len as u8);
@@ -517,10 +531,12 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
         out.push(0xda);
         out.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
+        let len = u32::try_from(len).ok()?;
         out.push(0xdb);
-        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
     }
     out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
 /// Resolve a file path (`~/...`, absolute, or relative to `cwd`) and reject special files

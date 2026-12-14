@@ -171,6 +171,9 @@ pub fn expand_path(raw: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<St
             return Err(format!("unterminated `${{` in `{raw}`"));
         }
         if name.is_empty() {
+            if braced {
+                return Err(format!("empty `${{}}` in `{raw}`"));
+            }
             out.push('$');
             continue;
         }

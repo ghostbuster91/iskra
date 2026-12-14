@@ -255,6 +255,12 @@ fn worktree_parent(
             c => parent.push(c),
         }
     }
+    if !parent
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(invalid("must name a directory"));
+    }
     Ok(parent)
 }
 
@@ -595,10 +601,11 @@ pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), crate::agent::CliErr
         Some("merge") => Ok(cmd_wt_merge(socket, &cwd, &args[1..])?),
         Some("finish") => Ok(cmd_wt_finish(socket, &cwd, &args[1..])?),
         Some("path") => Ok(cmd_wt_path(&cwd, &args[1..])?),
-        _ => {
+        None | Some("-h" | "--help" | "help") => {
             wt_usage();
             Ok(())
         }
+        Some(other) => Err(format!("unknown `iskra wt` subcommand `{other}`").into()),
     }
 }
 
@@ -1864,7 +1871,15 @@ branch refs/heads/feat/auth
         ] {
             assert_eq!(parent(dir).as_deref(), Ok(Path::new(want)), "{dir:?}");
         }
-        for bad in ["/", ".", "~/{branch}", "$NOPE/wt", "~other/wt", "a\0b"] {
+        for bad in [
+            "/",
+            ".",
+            "~/../..",
+            "~/{branch}",
+            "$NOPE/wt",
+            "~other/wt",
+            "a\0b",
+        ] {
             assert!(parent(bad).is_err(), "{bad:?}");
         }
     }

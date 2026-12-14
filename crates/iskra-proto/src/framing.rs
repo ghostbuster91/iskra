@@ -66,10 +66,20 @@ pub fn encode_frame<T: Serialize>(msg: &T, out: &mut Vec<u8>) -> io::Result<()> 
 /// Blocking read of one framed message (handy for short-lived CLI requests and tests).
 pub fn read_frame_blocking<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<Option<T>> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let mut got = 0usize;
+    while got < len_buf.len() {
+        match reader.read(&mut len_buf[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated frame header",
+                ));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_LEN {
@@ -78,8 +88,15 @@ pub fn read_frame_blocking<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::
             "incoming frame exceeds MAX_FRAME_LEN",
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+    // Grow incrementally rather than pre-allocating up to `MAX_FRAME_LEN` from an untrusted header.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    reader.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() < len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated frame payload",
+        ));
+    }
     let msg = postcard::from_bytes(&payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some(msg))

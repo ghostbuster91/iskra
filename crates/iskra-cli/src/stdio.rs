@@ -61,12 +61,16 @@ fn connect_or_spawn_server(socket_path: &Path, auto_spawn: bool) -> Result<UnixS
 /// SSH disconnection and never keeps the SSH channel open after `iskra stdio` exits.
 fn spawn_detached_server(socket_path: &Path) -> Result<Child, String> {
     let bin = find_sibling_binary("iskra-server");
+    let stderr = match iskra_proto::logs::open_server_log(socket_path) {
+        Some((file, _)) => Stdio::from(file),
+        None => Stdio::null(),
+    };
     let mut cmd = Command::new(&bin);
     cmd.arg("--socket")
         .arg(socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     // SAFETY: `setsid` is async-signal-safe and detaches the server from the SSH session so
     // SIGHUP on disconnect does not terminate persistent multiplexer sessions.
     unsafe {

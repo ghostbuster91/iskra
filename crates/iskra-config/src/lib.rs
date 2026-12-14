@@ -164,10 +164,8 @@ impl ShaderConfig {
     /// directory of the config file that named it.
     pub fn resolved_path(&self, config_path: &Path, home: Option<&Path>) -> Option<PathBuf> {
         let path = self.path.as_deref()?;
-        if let Some(rest) = path.strip_prefix("~/")
-            && let Some(home) = home
-        {
-            return Some(home.join(rest));
+        if let Some(rest) = path.strip_prefix("~/") {
+            return home.map(|h| h.join(rest));
         }
         let path = Path::new(path);
         if path.is_absolute() {
@@ -881,13 +879,21 @@ pub fn parse_key_chord(spec: &str) -> Result<KeyChord, String> {
         return Err("empty key binding".to_string());
     }
 
-    // Handle trailing `+` key (e.g. `ctrl++` or `ctrl+shift++`).
-    let (prefix_part, trailing_plus) = if trimmed == "+" {
-        ("", true)
+    // Handle trailing `+` keys (`+`, `ctrl++`, `numpad+`, `ctrl+numpad+`).
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let (prefix_part, forced_key) = if trimmed == "+" {
+        ("", Some("equal"))
     } else if let Some(prefix) = trimmed.strip_suffix("++") {
-        (prefix, true)
+        (prefix, Some("equal"))
+    } else if lower_trimmed == "numpad+" {
+        ("", Some("numpad_add"))
+    } else if lower_trimmed.ends_with("+numpad+") {
+        (
+            &trimmed[..trimmed.len() - "+numpad+".len()],
+            Some("numpad_add"),
+        )
     } else {
-        (trimmed, false)
+        (trimmed, None)
     };
 
     let mut mods = ModSpec::default();
@@ -901,7 +907,7 @@ pub fn parse_key_chord(spec: &str) -> Result<KeyChord, String> {
             if token.is_empty() {
                 return Err(format!("invalid key binding `{spec}`"));
             }
-            if !trailing_plus && idx == last_idx {
+            if forced_key.is_none() && idx == last_idx {
                 key = Some(normalize_key_token(&token));
             } else {
                 match token.as_str() {
@@ -915,8 +921,8 @@ pub fn parse_key_chord(spec: &str) -> Result<KeyChord, String> {
         }
     }
 
-    if trailing_plus {
-        key = Some("equal".to_string());
+    if let Some(k) = forced_key {
+        key = Some(k.to_string());
     }
 
     let key = key.ok_or_else(|| format!("missing key in `{spec}`"))?;
@@ -1201,8 +1207,9 @@ fn parse_theme_section(
         }
         match file_val.as_str() {
             Some(raw) => {
-                let loaded = agents::expand_path(raw, &|k| std::env::var(k).ok())
-                    .and_then(|p| theme_file::load_theme_file(std::path::Path::new(&p)));
+                let loaded =
+                    agents::expand_path(raw, &|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                        .and_then(|p| theme_file::load_theme_file(std::path::Path::new(&p)));
                 match loaded {
                     Ok(theme) => *out = theme,
                     Err(e) => warnings.push(format!("`theme.file`: {e}")),
@@ -1767,9 +1774,20 @@ fn parse_commands_section(
             match k.as_str() {
                 "run" => match v {
                     toml::Value::String(line) => argv = split_shell_words(line),
-                    toml::Value::Array(_) => {
+                    toml::Value::Array(arr) => {
                         let key = format!("commands.{name}.run");
-                        argv = parse_string_array(&key, v, warnings).unwrap_or_default();
+                        let mut parsed = Vec::with_capacity(arr.len());
+                        let mut ok = true;
+                        for (idx, item) in arr.iter().enumerate() {
+                            match item.as_str() {
+                                Some(s) => parsed.push(s.to_string()),
+                                None => {
+                                    warnings.push(format!("`{key}[{idx}]` must be a string"));
+                                    ok = false;
+                                }
+                            }
+                        }
+                        argv = if ok { parsed } else { Vec::new() };
                     }
                     _ => warnings.push(format!(
                         "`commands.{name}.run` must be a string or an array of strings"
@@ -1791,7 +1809,7 @@ fn parse_commands_section(
                 other => warnings.push(format!("unknown key `commands.{name}.{other}`")),
             }
         }
-        if argv.is_empty() {
+        if argv.first().is_none_or(|prog| prog.is_empty()) {
             warnings.push(format!("`commands.{name}` needs a non-empty `run`"));
             continue;
         }
@@ -1809,27 +1827,39 @@ fn parse_commands_section(
 pub fn split_shell_words(cmd: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
+    let mut in_word = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = cmd.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => {
+                in_single = !in_single;
+                in_word = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                in_word = true;
+            }
             '\\' if !in_single => {
+                in_word = true;
                 if let Some(next) = chars.next() {
                     cur.push(next);
                 }
             }
             c if c.is_whitespace() && !in_single && !in_double => {
-                if !cur.is_empty() {
+                if in_word {
                     args.push(std::mem::take(&mut cur));
+                    in_word = false;
                 }
             }
-            c => cur.push(c),
+            c => {
+                cur.push(c);
+                in_word = true;
+            }
         }
     }
-    if !cur.is_empty() {
+    if in_word {
         args.push(cur);
     }
     args
@@ -2147,6 +2177,11 @@ leader = "ctrl+a"
         let plus = parse_key_chord("ctrl++").unwrap();
         assert!(plus.mods.ctrl && !plus.mods.shift);
         assert_eq!(plus.key, "equal");
+
+        let kp = parse_key_chord("ctrl+numpad+").unwrap();
+        assert!(kp.mods.ctrl && !kp.mods.shift);
+        assert_eq!(kp.key, "numpad_add");
+        assert_eq!(parse_key_chord("numpad+").unwrap().key, "numpad_add");
     }
 
     #[test]
@@ -2332,6 +2367,10 @@ runs = "htop"
         assert_eq!(
             split_shell_words("claude --model 'sonnet 4' \"--flag=a b\""),
             vec!["claude", "--model", "sonnet 4", "--flag=a b"]
+        );
+        assert_eq!(
+            split_shell_words("git commit -m \"\" ''"),
+            vec!["git", "commit", "-m", "", ""]
         );
     }
 }

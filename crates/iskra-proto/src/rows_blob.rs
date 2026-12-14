@@ -405,6 +405,17 @@ impl<'a> Iterator for RowRunsIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        let item = self.next_inner();
+        if item.is_none() {
+            self.rest = &[];
+        }
+        item
+    }
+}
+
+impl<'a> RowRunsIter<'a> {
+    #[inline]
+    fn next_inner(&mut self) -> Option<BorrowedRun<'a>> {
         let op = self.take_u8()?;
         match op {
             OP_BLANK_U8 => {

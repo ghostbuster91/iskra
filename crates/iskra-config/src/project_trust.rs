@@ -143,7 +143,12 @@ pub(crate) fn read_trusted_project_config_with_store(
 ) -> Result<Option<String>, String> {
     let canon = match canonical_leaf_location(path) {
         Ok(c) => c,
-        Err(_) if std::fs::symlink_metadata(path).is_err() => return Ok(None),
+        Err(_)
+            if std::fs::symlink_metadata(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(e),
     };
     let Some((_, contents)) =

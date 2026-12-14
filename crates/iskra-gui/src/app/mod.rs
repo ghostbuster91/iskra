@@ -2591,6 +2591,9 @@ impl AppCore {
                 // Hidden (test-harness) sessions stay out of the sidebar and session switcher,
                 // unless this window is attached to one to watch it.
                 overview.retain(|s| !s.hidden || s.name == self.session_name);
+                for s in &overview {
+                    self.focus_history.rename_session(s.id, &s.name);
+                }
                 self.resolve_agent_send(&overview);
                 self.sidebar.set_overview(overview, &self.session_name);
                 self.refresh_reply_preview(true);
@@ -2671,8 +2674,11 @@ impl AppCore {
             }
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
-                self.focus_history
-                    .record(layout.focused_pane, &layout.session_name);
+                self.focus_history.record(
+                    layout.focused_pane,
+                    layout.session,
+                    &layout.session_name,
+                );
                 self.focused_pane = Some(layout.focused_pane);
                 self.attention_tabs.remove(&layout.active_tab);
                 let live_tabs: HashSet<TabId> = layout.tabs.iter().map(|t| t.id).collect();
@@ -2725,8 +2731,16 @@ impl AppCore {
                             && self.mouse_drag.is_none_or(|d| d.pane != cm.pane)
                             && self.copy_mode_focus_pending != Some(cm.pane)))
                 {
+                    let stale = cm.pane;
                     self.copy_mode = None;
+                    self.pending_requests.retain(
+                        |_, r| !matches!(r, PendingRequest::Extract { pane, .. } if *pane == stale),
+                    );
                 }
+                // Drop any extract requests targeting panes that are no longer visible (e.g. tab switch).
+                self.pending_requests.retain(|_, r| {
+                    !matches!(r, PendingRequest::Extract { pane, .. } if !visible_ids.contains(&pane.0))
+                });
                 self.hovered_link = None;
                 self.last_link_query = None;
                 let has_popup = layout.panes.iter().any(|p| p.floating);
@@ -3350,13 +3364,25 @@ impl AppCore {
         };
         match pending {
             PendingRequest::Extract { pane, purpose } => {
-                // Anything but the text means the pane is gone: nothing to yank or quote.
                 if let WireReply::ExtractedText { text, .. } = reply {
                     match purpose {
-                        ExtractFor::Yank(exit_cm) => self.finish_yank(text, exit_cm),
-                        ExtractFor::Note => self.begin_note(pane, &text),
+                        ExtractFor::Yank(exit_cm) => {
+                            let still_cm_pane =
+                                self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
+                            self.finish_yank(text, exit_cm && still_cm_pane);
+                        }
+                        ExtractFor::Note => {
+                            if self.frames.contains_key(&pane) {
+                                self.begin_note(pane, &text);
+                            }
+                        }
                         ExtractFor::PasteBack(dest) => self.paste_back(dest, &text),
                     }
+                } else if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane)
+                    && cm.visual.is_some()
+                {
+                    cm.visual = None;
+                    self.request_redraw();
                 }
             }
             PendingRequest::AgentSend { target, notes } => {
@@ -5377,6 +5403,7 @@ impl AppCore {
                         index: hit.index,
                         create_if_missing: false,
                     });
+                    self.request_redraw();
                     return;
                 }
 

@@ -10,7 +10,7 @@ allowed-tools: Read, Bash, Glob, Grep
 Forms:
 
 - `<target> [goal…]`: supervise the agent in an existing pane (`42`, `%42`, a tab name, or
-  `session:tab`). Without a goal, take the task from its first turn (`iskra capture <target> --last-turn`
+  `session:tab`). Without a goal, infer the task from its recent reply (`iskra capture <target> --last-turn`
   and its screen) and confirm it with the user in one line before you start.
 - `--wt <branch> <task…>`: start a new agent on `<task>` in a new worktree, then supervise it.
 - `--max-nudges N`: how many times you may send the worker an instruction in total (default 3).
@@ -124,6 +124,7 @@ iskra send 42 "Continue with the remaining step: wire the parser into src/main.r
   still be sitting in its input box.
 - A stalled worker is still `working`, so `--status working` returns at once and proves nothing.
   After a stall nudge, wait as the table says. When that wait times out, read `iskra status --json`:
+  `quiet_since_ms: null` means the worker resumed reporting and is actively working (keep waiting);
   the same `quiet_since_ms` as before the nudge means the worker hasn't reported since, so the
   nudge didn't land: **hand off**. A different `quiet_since_ms` is a new stall: check the screen
   again.

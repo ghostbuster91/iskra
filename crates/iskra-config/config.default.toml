@@ -107,7 +107,7 @@ agent_states = ["waiting", "error", "done"]
 
 [notifications.approve_keys]
 # Key the "Approve" button sends, by OSC 7501 `app=` (e.g. AGENT_APP for
-# contrib/hooks/agent-status.sh). "*" applies to any app; "none" removes the button.
+# contrib/claude-plugin/hooks/agent-status.sh). "*" applies to any app; "none" removes the button.
 claude-code = "1"
 claude = "1"
 codex = "y"

@@ -23,6 +23,9 @@ pub enum OpenTarget {
 /// The line that takes a shell to `dir`, Enter included, or `None` for a path that cannot be
 /// typed safely: a control character in it would act as a key at the prompt.
 pub fn cd_command(dir: &Path) -> Option<String> {
+    if !dir.is_absolute() {
+        return None;
+    }
     let dir = dir.to_str()?;
     if dir.chars().any(char::is_control) {
         return None;

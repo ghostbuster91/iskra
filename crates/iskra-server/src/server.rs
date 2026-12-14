@@ -829,6 +829,9 @@ impl ServerState {
         session_id: SessionId,
         viewport: Option<WireViewport>,
     ) {
+        if !self.clients.contains_key(&client_id) {
+            return;
+        }
         let Some((session_name, tab_id, focused_pane)) = self
             .sessions
             .get(&session_id)
@@ -843,7 +846,7 @@ impl ServerState {
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.attached_session = Some(session_id);
             client.in_flight_frame = None;
-            client.images.clear();
+            client.images.retain_panes(&client.watched);
         }
         self.mark_session_attached(session_id);
         if prev_session != Some(session_id) {
@@ -876,6 +879,7 @@ impl ServerState {
                 pane: focused_pane,
             },
         );
+        self.send_all_notes_once(client_id);
         // To every attached client, not only this one: its size may have resized the
         // session under the others.
         self.broadcast_layout_and_frames(session_id, true);
@@ -1316,8 +1320,9 @@ impl ServerState {
                     .and_then(|c| c.attached_session);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
-                    // The GUI drops all textures on `Attached`; resend on demand.
-                    client.images.clear();
+                    client.in_flight_frame = None;
+                    // The GUI drops session textures on `Attached`; preserve watched panes.
+                    client.images.retain_panes(&client.watched);
                 }
                 self.mark_session_attached(session_id);
                 self.bump_client_focus_seq(client_id, true);
@@ -2230,8 +2235,12 @@ impl ServerState {
                     );
                     return true;
                 };
-                let target = pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
+                let target = pane.unwrap_or_else(|| self.sessions[&sid].focused_pane());
                 if self.pass_key_through(target, passthrough.as_ref()) {
+                    self.send_to_client(client_id, &ServerMsg::Ok);
+                    return true;
+                }
+                if pane.is_none() && self.sessions[&sid].floating.is_some() {
                     self.send_to_client(client_id, &ServerMsg::Ok);
                     return true;
                 }
@@ -2644,7 +2653,6 @@ impl ServerState {
                     self.transition_focus(sid, Some(prev), next);
                     self.apply_session_layout_sizes(sid);
                     self.broadcast_layout_and_frames(sid, true);
-                    self.broadcast_overview_if_needed();
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 } else {
                     self.send_to_client(
@@ -2715,7 +2723,6 @@ impl ServerState {
                     });
                 }
                 self.broadcast_layout_and_frames(sid, false);
-                self.broadcast_overview_if_needed();
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
             ClientMsg::SwapPane { session, pane, dir } => {
@@ -2754,8 +2761,9 @@ impl ServerState {
                     self.emit_layout_changed(sid, tab_id);
                     if is_active {
                         self.broadcast_layout_and_frames(sid, true);
+                    } else {
+                        self.broadcast_overview_if_needed();
                     }
-                    self.broadcast_overview_if_needed();
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
@@ -2786,9 +2794,9 @@ impl ServerState {
                 };
                 let tab_id = tab.id;
                 if tab.tree.swap(a, b) {
+                    self.apply_tab_layout_sizes(sid, tab_idx);
                     self.emit_layout_changed(sid, tab_id);
                     if is_active_tab {
-                        self.apply_session_layout_sizes(sid);
                         self.broadcast_layout_and_frames(sid, true);
                     } else {
                         self.broadcast_overview_if_needed();
@@ -2826,9 +2834,9 @@ impl ServerState {
                 let t = &mut s.tabs[tab_idx];
                 let tab_id = t.id;
                 if t.tree.equalize() {
+                    self.apply_tab_layout_sizes(sid, tab_idx);
                     self.emit_layout_changed(sid, tab_id);
                     if is_active_tab {
-                        self.apply_session_layout_sizes(sid);
                         self.broadcast_layout_and_frames(sid, true);
                     } else {
                         self.broadcast_overview_if_needed();
@@ -3024,10 +3032,19 @@ impl ServerState {
                     );
                     return true;
                 }
+                let still_shown_via_session = !enabled
+                    && self.panes.get(&pane).is_some_and(|p| {
+                        let shown = self.is_pane_visible(p.session_id, pane);
+                        self.clients
+                            .get(&client_id)
+                            .is_some_and(|c| c.attached_session == Some(p.session_id) && shown)
+                    });
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.watched.retain(|p| *p != pane);
                     if enabled {
                         client.watched.push(pane);
+                    } else if !still_shown_via_session {
+                        let _ = client.images.forget_pane(pane);
                     }
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
@@ -3892,8 +3909,17 @@ impl ServerState {
         }) else {
             return;
         };
+        let is_active_tab = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.active_tab_idx == tab_idx);
         for (pid, (cols, rows), cw, ch) in sizes {
-            self.resize_pane(pid, cols, rows, cw, ch);
+            if self.resize_pane(pid, cols, rows, cw, ch)
+                && !is_active_tab
+                && self.clients.values().any(|c| c.watched.contains(&pid))
+            {
+                self.send_full_frame_to_viewers(pid);
+            }
         }
     }
 
@@ -3904,7 +3930,7 @@ impl ServerState {
         rows: u16,
         cell_width_px: u32,
         cell_height_px: u32,
-    ) {
+    ) -> bool {
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             let cols = cols.max(1);
             let rows = rows.max(1);
@@ -3913,7 +3939,7 @@ impl ServerState {
                 && pane.cell_width_px == cell_width_px
                 && pane.cell_height_px == cell_height_px
             {
-                return;
+                return false;
             }
             pane.cols = cols;
             pane.rows = rows;
@@ -3930,7 +3956,9 @@ impl ServerState {
             for report in pane.terminal.take_pty_writes() {
                 pane.pty.queue_write(&report);
             }
+            return true;
         }
+        false
     }
 
     fn handle_pty_readable(&mut self, pane_id: PaneId) -> bool {
@@ -4305,7 +4333,6 @@ impl ServerState {
         });
         self.arm_stall_timer(pane_id);
         self.broadcast_layout_and_frames(sid, false);
-        self.broadcast_overview_if_needed();
         self.resolve_waiters();
     }
 
@@ -4373,7 +4400,6 @@ impl ServerState {
             });
         }
         self.broadcast_layout_and_frames(sid, false);
-        self.broadcast_overview_if_needed();
         self.resolve_waiters();
         TimeoutAction::Drop
     }
@@ -4445,7 +4471,7 @@ impl ServerState {
         }
         if !sessions.is_empty() {
             for sid in sessions {
-                self.broadcast_layout_and_frames(sid, false);
+                self.broadcast_session_layout_and_frames(sid, false);
             }
             self.broadcast_overview_if_needed();
         }
@@ -4742,7 +4768,7 @@ impl ServerState {
         let Some(command) = crate::nvim::cd_command(dir) else {
             return WireOpenOutcome::NotOpened;
         };
-        if !p.shell_reads_keys() {
+        if !p.shell_reads_keys() || p.terminal.is_alternate_screen() {
             return WireOpenOutcome::ShellBusy;
         }
         if !p.pty.queue_write(command.as_bytes()) {
@@ -5134,7 +5160,16 @@ impl ServerState {
                 &pane.kitty,
                 &pane.terminal,
                 &mut client.writer,
-                |writer| writer.flush_nonblocking(&mut &*stream),
+                |writer| {
+                    writer.flush_nonblocking(&mut &*stream)?;
+                    if writer.pending_bytes() > MAX_CLIENT_OUTBOUND_BUFFER_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "outbound buffer exceeded limit during kitty image sync",
+                        ));
+                    }
+                    Ok(())
+                },
             ) {
                 Ok(s) => stats = s,
                 Err(e) => sync_failed = Some(format!("kitty sync failed: {e}")),
@@ -5283,6 +5318,14 @@ impl ServerState {
 
     fn broadcast_layout_and_frames(&mut self, session_id: SessionId, force_full_frames: bool) {
         self.broadcast_overview_if_needed();
+        self.broadcast_session_layout_and_frames(session_id, force_full_frames);
+    }
+
+    fn broadcast_session_layout_and_frames(
+        &mut self,
+        session_id: SessionId,
+        force_full_frames: bool,
+    ) {
         let clients: Vec<ClientId> = self
             .clients
             .iter()
@@ -5387,6 +5430,20 @@ impl ServerState {
         let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
         };
+        if !pane.notes.is_empty() {
+            let msg = ServerMsg::PaneNotes {
+                pane: pane_id,
+                notes: Vec::new(),
+            };
+            let followers: Vec<ClientId> = self
+                .clients
+                .iter()
+                .filter_map(|(&cid, c)| c.follows_notes.then_some(cid))
+                .collect();
+            for cid in followers {
+                self.send_to_client(cid, &msg);
+            }
+        }
         let client_ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for cid in client_ids {
             let dropped = self
@@ -5549,7 +5606,6 @@ impl ServerState {
                 self.apply_session_layout_sizes(sid);
             }
             self.broadcast_layout_and_frames(sid, visible_layout_changed);
-            self.broadcast_overview_if_needed();
         }
         self.resolve_waiters();
     }
@@ -5580,12 +5636,40 @@ impl ServerState {
             remaining_panes.push((None, fl.pane_id, true));
         }
         for (tab_id, pid, floating) in remaining_panes {
+            let client_ids: Vec<ClientId> = self.clients.keys().copied().collect();
+            for cid in client_ids {
+                let dropped = self
+                    .clients
+                    .get_mut(&cid)
+                    .map(|c| c.images.forget_pane(pid))
+                    .unwrap_or_default();
+                for image_id in dropped {
+                    self.send_to_client(
+                        cid,
+                        &ServerMsg::ImageDrop {
+                            pane: pid,
+                            image_id,
+                        },
+                    );
+                }
+            }
             self.end_watches(pid);
             self.dirty_panes.remove(&pid);
-            for client in self.clients.values_mut() {
-                let _ = client.images.forget_pane(pid);
-            }
             let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
+                if !pane.notes.is_empty() {
+                    let msg = ServerMsg::PaneNotes {
+                        pane: pid,
+                        notes: Vec::new(),
+                    };
+                    let followers: Vec<ClientId> = self
+                        .clients
+                        .iter()
+                        .filter_map(|(&cid, c)| c.follows_notes.then_some(cid))
+                        .collect();
+                    for cid in followers {
+                        self.send_to_client(cid, &msg);
+                    }
+                }
                 if let Some(token) = pane.pty_token {
                     self.loop_handle.remove(token);
                 }
@@ -5777,11 +5861,18 @@ impl ServerState {
     }
 
     fn next_dispatch_timeout(&self, now: Instant) -> Duration {
+        let has_pending_pty_writes = self.panes.values().any(|p| p.pty.has_pending_writes());
         let has_sync_deferred = self.panes.values().any(|p| p.sync_deferred_since.is_some());
         if self.dirty_panes.is_empty() && !has_sync_deferred {
-            return Duration::from_millis(50);
+            return if has_pending_pty_writes {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(50)
+            };
         }
-        let mut timeout = if has_sync_deferred {
+        let mut timeout = if has_pending_pty_writes {
+            Duration::from_millis(1)
+        } else if has_sync_deferred {
             Duration::from_millis(4)
         } else {
             Duration::from_millis(50)

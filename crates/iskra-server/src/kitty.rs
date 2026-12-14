@@ -155,6 +155,11 @@ impl ClientImages {
         self.sent.clear();
     }
 
+    /// Keep delivery records only for `keep` (e.g. watched panes across a session switch).
+    pub fn retain_panes(&mut self, keep: &[PaneId]) {
+        self.sent.retain(|p, _| keep.contains(p));
+    }
+
     /// Forget a pane entirely; returns the image ids the client should drop.
     pub fn forget_pane(&mut self, pane: PaneId) -> Vec<u32> {
         self.sent

@@ -394,6 +394,9 @@ impl<'a> Parser<'a> {
             .strip_prefix("0x")
             .or_else(|| cleaned.strip_prefix("0X"))
         {
+            if hex.starts_with(['+', '-']) {
+                return Err(self.err(format!("invalid hex integer `{raw}`")));
+            }
             let v = i64::from_str_radix(hex, 16)
                 .map_err(|_| self.err(format!("invalid hex integer `{raw}`")))?;
             return Ok(Value::Integer(v));

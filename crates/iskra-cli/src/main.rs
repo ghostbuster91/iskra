@@ -1439,7 +1439,10 @@ fn main() {
                     }
                     "--id" => {
                         i += 1;
-                        record_id = args.get(i).cloned();
+                        let val = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --id"));
+                        record_id = Some(val.clone());
                     }
                     "--kind" | "-k" => {
                         i += 1;
@@ -1469,17 +1472,24 @@ fn main() {
                     }
                     "--app" | "-a" => {
                         i += 1;
-                        app = args.get(i).cloned();
+                        let val = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --app"));
+                        app = Some(val.clone());
                     }
                     "--title" | "-t" => {
                         i += 1;
-                        title = args.get(i).cloned();
+                        let val = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --title"));
+                        title = Some(val.clone());
                     }
                     "--message" | "-m" => {
                         i += 1;
-                        if let Some(m) = args.get(i) {
-                            message = m.clone();
-                        }
+                        let val = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after --message"));
+                        message = val.clone();
                     }
                     other if !other.starts_with('-') && state_arg.is_none() => {
                         state_arg = Some(other.to_string());
@@ -2230,10 +2240,18 @@ fn main() {
                 .get(1)
                 .unwrap_or_else(|| fail("usage: iskra resize <left|right|up|down> [delta]"));
             let dir = parse_direction(dir_str).unwrap_or_else(|e| fail(e));
-            let delta = args
-                .get(2)
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.05);
+            let delta = match args.get(2) {
+                Some(raw) => raw
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or_else(|| {
+                        fail(format!(
+                            "invalid resize delta `{raw}` (expected a finite number)"
+                        ))
+                    }),
+                None => 0.05,
+            };
             match rpc(
                 &socket,
                 ClientMsg::ResizePane {
@@ -2880,7 +2898,7 @@ fn main() {
                 .args(["--session", session])
                 .status()
                 .unwrap_or_else(|e| fail(format!("failed to launch {}: {e}", gui.display())));
-            std::process::exit(status.code().unwrap_or(0));
+            std::process::exit(status.code().unwrap_or(1));
         }
         Some("remote") => remote::main(&args[1..]),
         Some("ensure-server") => remote::ensure_server_main(),
@@ -2895,10 +2913,15 @@ fn main() {
                 .args(&args[1..])
                 .status()
                 .unwrap_or_else(|e| fail(format!("failed to launch {}: {e}", srv.display())));
-            std::process::exit(status.code().unwrap_or(0));
+            std::process::exit(status.code().unwrap_or(1));
         }
-        _ => {
+        None | Some("-h" | "--help" | "help") => {
             usage();
+        }
+        Some(other) => {
+            fail(format!(
+                "unknown command `{other}` (run `iskra --help` for usage)"
+            ));
         }
     }
 }

@@ -264,6 +264,7 @@
                 pkgs.coreutils
                 pkgs.diffutils
                 pkgs.gnugrep
+                pkgs.gnused
                 pkgs.openssh
               ]
             }:$PATH
