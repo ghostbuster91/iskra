@@ -1844,36 +1844,53 @@ impl Terminal {
         self.report_size_if_in_band_resize_was_set();
     }
 
-    /// An app that sets mode 2048 is told the size at once, as the mode asks: it may have
-    /// stopped listening for SIGWINCH and will not ask again. `libghostty-vt` reports on
-    /// resize only, so the first report is written here, in the same form. Setting the mode
-    /// again while it is on reports nothing.
+    fn format_in_band_size_report(rows: u32, cols: u32, cell_h: u32, cell_w: u32) -> Vec<u8> {
+        format!(
+            "\x1b[48;{rows};{cols};{};{}t",
+            rows.saturating_mul(cell_h),
+            cols.saturating_mul(cell_w),
+        )
+        .into_bytes()
+    }
+
+    /// Reconcile `self.in_band_resize` with `libghostty-vt` after `parse` (e.g. after DECSTR
+    /// soft reset) and emit a size report if `libghostty-vt` enabled mode 2048 via a sequence the
+    /// pre-parse scanner did not recognize.
     fn report_size_if_in_band_resize_was_set(&mut self) {
         let on = self.mode_enabled(ffi::GHOSTTY_MODE_IN_BAND_RESIZE);
         if on && !self.in_band_resize {
             let cb = self.callbacks_mut();
-            let (rows, cols) = (u32::from(cb.rows), u32::from(cb.cols));
-            let report = format!(
-                "\x1b[48;{rows};{cols};{};{}t",
-                rows.saturating_mul(cb.cell_height_px),
-                cols.saturating_mul(cb.cell_width_px),
+            let report = Self::format_in_band_size_report(
+                u32::from(cb.rows),
+                u32::from(cb.cols),
+                cb.cell_height_px,
+                cb.cell_width_px,
             );
-            cb.pty_writes.push(report.into_bytes());
+            cb.pty_writes.push(report);
         }
         self.in_band_resize = on;
     }
 
     fn parse(&mut self, bytes: &[u8]) {
-        // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c, and CSI ? 2026 l
-        // BEFORE `ghostty_terminal_vt_write` so a capability probe (`OSC 7501;? ST`) followed by
-        // a DA1 query (`CSI c`) in the same write emits the OSC 7501 reply first.
+        // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c, CSI ? 2026 l, and
+        // CSI ? 2048 h/l BEFORE `ghostty_terminal_vt_write` so capability probes (`OSC 7501;? ST`
+        // or `CSI ? 2048 h`) followed by a DA1 query (`CSI c`) in the same write emit their replies
+        // before DA1, and same-chunk off/on mode-2048 toggles are not lost.
         {
             let cb = unsafe { &mut *self.callbacks.as_ref().get() };
+            let (rows, cols, cell_h, cell_w) = (
+                u32::from(cb.rows),
+                u32::from(cb.cols),
+                cb.cell_height_px,
+                cb.cell_width_px,
+            );
             if self.osc7501.feed(
                 bytes,
                 &mut cb.events,
                 &mut cb.pty_writes,
                 &mut self.turn_marks,
+                &mut self.in_band_resize,
+                || Self::format_in_band_size_report(rows, cols, cell_h, cell_w),
             ) {
                 self.saw_dec2026_end = true;
             }
@@ -3982,6 +3999,38 @@ mod tests {
         term.resize(80, 24, 10, 20);
         assert_eq!(replies(&mut term), b"");
         term.vt_write(b"\x1b[?2048h");
+        assert_eq!(replies(&mut term), b"\x1b[48;24;80;480;800t");
+
+        // Same-chunk off -> on toggle emits a fresh report.
+        term.vt_write(b"\x1b[?2048l\x1b[?2048h");
+        assert_eq!(replies(&mut term), b"\x1b[48;24;80;480;800t");
+
+        // Startup probe (`CSI ? 2048 h` + DA1 `CSI c`) replies with the size report before DA1.
+        term.vt_write(b"\x1b[?2048l");
+        let _ = replies(&mut term);
+        term.vt_write(b"\x1b[?1004;2048h\x1b[c");
+        let writes = term.take_pty_writes();
+        assert!(writes.len() >= 2, "expected size report + DA1: {writes:?}");
+        assert_eq!(writes[0], b"\x1b[48;24;80;480;800t");
+        assert!(
+            writes[1].starts_with(b"\x1b[?"),
+            "expected DA1 after size report: {writes:?}"
+        );
+
+        // DECRQM (`CSI ? 2048 $ p`) must not spuriously emit a size report.
+        term.vt_write(b"\x1b[?2048l");
+        let _ = replies(&mut term);
+        term.vt_write(b"\x1b[?2048$p");
+        let decrqm = replies(&mut term);
+        assert!(
+            !decrqm.windows(b"\x1b[48;".len()).any(|w| w == b"\x1b[48;"),
+            "DECRQM must not emit an in-band size report: {decrqm:?}"
+        );
+
+        // Chunk-split `CSI ? 2048 h` still emits the initial report.
+        term.vt_write(b"\x1b[?20");
+        assert_eq!(replies(&mut term), b"");
+        term.vt_write(b"48h");
         assert_eq!(replies(&mut term), b"\x1b[48;24;80;480;800t");
     }
 

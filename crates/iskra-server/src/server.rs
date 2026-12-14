@@ -368,6 +368,9 @@ const MAX_CLIENT_OUTBOUND_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Most quote and note text one pane keeps: the whole list goes to every window on a change, and
 /// has to fit a frame.
 const MAX_PANE_NOTES_BYTES: usize = 1024 * 1024;
+/// Most individual notes one pane keeps, bounding both RAM and serialized `PaneNotes` overhead
+/// even for tiny or empty notes.
+const MAX_PANE_NOTES_COUNT: usize = 1024;
 /// Snapshot of same-tab candidate panes and source-pane cwd metadata (zero `/proc` or socket I/O).
 struct SameTabEditors {
     source_osc7_cwd: Option<String>,
@@ -3172,6 +3175,13 @@ impl ServerState {
                 let Some(p) = self.panes.get_mut(&pane) else {
                     return not_found(pane);
                 };
+                if p.notes.len() >= MAX_PANE_NOTES_COUNT {
+                    return WireReply::Error {
+                        message: format!(
+                            "this pane already has the maximum of {MAX_PANE_NOTES_COUNT} notes"
+                        ),
+                    };
+                }
                 let held: usize = p.notes.iter().map(|n| n.quote.len() + n.note.len()).sum();
                 if held + quote.len() + note.len() > MAX_PANE_NOTES_BYTES {
                     return WireReply::Error {
@@ -5402,6 +5412,9 @@ impl ServerState {
         if let Some(token) = pane.pty_token {
             self.loop_handle.remove(token);
         }
+        if let Some(token) = pane.stall_timer {
+            self.loop_handle.remove(token);
+        }
         let sid = pane.session_id;
         let Some((prev_focused, prev_active_tab_id)) = self
             .sessions
@@ -5450,6 +5463,34 @@ impl ServerState {
             }
         }
 
+        if session_empty {
+            // Pull the session out of `self.sessions` BEFORE emitting any events: writing to a
+            // dead subscriber calls `disconnect_client` -> `build_overview()`, which assumes every
+            // session in `self.sessions` still has at least one tab.
+            let removed_session = self.sessions.remove(&sid);
+            let session_meta = removed_session
+                .as_ref()
+                .map(|s| (s.id, s.name.clone(), s.hidden));
+            self.emit_event_raw(session_meta.clone(), || WireEventKind::PaneExited {
+                tab: pane.tab_id,
+                pane: pane_id,
+                floating: was_floating,
+                exit_code: exit_status.and_then(|e| e.exit_code),
+                signal: exit_status.and_then(|e| e.signal),
+            });
+            if let Some((tid, slot, name)) = closed_tab {
+                self.emit_event_raw(session_meta, || WireEventKind::TabClosed {
+                    tab: tid,
+                    slot,
+                    name,
+                });
+            }
+            if let Some(session) = removed_session {
+                self.finish_remove_session(session);
+            }
+            return;
+        }
+
         self.emit_session_event(sid, || WireEventKind::PaneExited {
             tab: pane.tab_id,
             pane: pane_id,
@@ -5465,9 +5506,7 @@ impl ServerState {
             });
         }
 
-        if session_empty {
-            self.remove_session(sid);
-        } else if let Some(next_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) {
+        if let Some(next_focused) = self.sessions.get(&sid).map(|s| s.focused_pane()) {
             let active_tab_changed = self.sessions[&sid].active_tab().id != prev_active_tab_id;
             let visible_layout_changed = was_floating
                 || active_tab_changed
@@ -5519,6 +5558,11 @@ impl ServerState {
         let Some(session) = self.sessions.remove(&session_id) else {
             return;
         };
+        self.finish_remove_session(session);
+    }
+
+    fn finish_remove_session(&mut self, session: Session) {
+        let session_id = session.id;
         let session_name = session.name;
         let session_hidden = session.hidden;
         let session_viewport = (!session.size_pinned).then_some(session.viewport);
@@ -5543,6 +5587,9 @@ impl ServerState {
             }
             let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
                 if let Some(token) = pane.pty_token {
+                    self.loop_handle.remove(token);
+                }
+                if let Some(token) = pane.stall_timer {
                     self.loop_handle.remove(token);
                 }
                 let st = pane.pty.try_reap();
@@ -5743,10 +5790,11 @@ impl ServerState {
             let Some(pane) = self.panes.get(pid) else {
                 continue;
             };
-            // Account for the 50 ms `in_flight_frame` watchdog on attached clients so a deferred
-            // dirty pane (including `immediate_flush_requested`) never oversleeps past it.
+            let shown = self.is_pane_visible(pane.session_id, *pid);
+            // Account for the 50 ms `in_flight_frame` watchdog on every viewer (attached or
+            // `WatchPane`, ADR-0015) so a deferred dirty pane never oversleeps past it.
             for c in self.clients.values() {
-                if c.attached_session == Some(pane.session_id)
+                if c.views(*pid, pane.session_id, shown)
                     && let Some((_, sent_at)) = c.in_flight_frame
                 {
                     let watchdog_rem = Duration::from_millis(50)
@@ -10085,5 +10133,187 @@ mod tests {
             let cwd = session.tabs[0].panes[0].cwd.as_deref();
             assert_eq!(cwd, Some(dir.as_str()), "session {name}");
         }
+    }
+
+    #[test]
+    fn last_pane_exit_with_dead_event_subscriber_keeps_daemon_alive() {
+        let srv = TestServer::start();
+        let mut gui = srv.connect();
+        assert!(matches!(
+            rpc(
+                &mut gui,
+                &ClientMsg::Attach {
+                    session: Some("ephemeral".to_string()),
+                    viewport: WireViewport::for_grid(80, 24, 10, 20),
+                },
+            ),
+            ServerMsg::Attached { .. }
+        ));
+        // Subscribe to overview so `disconnect_client` calls `broadcast_overview_if_needed()`.
+        write_frame_blocking(&mut gui, &ClientMsg::SubscribeOverview { enabled: true }).unwrap();
+        loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::OverviewUpdate(_)) => break,
+                Some(_) => {}
+                None => panic!("gui disconnected"),
+            }
+        }
+
+        // A second attached event subscriber that shuts down its read side right before the last
+        // pane exits, forcing `send_to_client` -> `disconnect_client` during `PaneExited`.
+        let mut sub = srv.connect();
+        assert!(matches!(
+            rpc(
+                &mut sub,
+                &ClientMsg::Attach {
+                    session: Some("ephemeral".to_string()),
+                    viewport: WireViewport::for_grid(80, 24, 10, 20),
+                },
+            ),
+            ServerMsg::Attached { .. }
+        ));
+        write_frame_blocking(
+            &mut sub,
+            &ClientMsg::SubscribeEvents {
+                enabled: true,
+                filters: Vec::new(),
+                session: None,
+            },
+        )
+        .unwrap();
+        // Close the read side (and drop later) without closing the socket yet so the peer write
+        // fails with EPIPE inside `emit_event_raw`.
+        sub.shutdown(std::net::Shutdown::Read).unwrap();
+        drop(sub);
+
+        let mut ctl = srv.connect();
+        let ServerMsg::PaneCreated { pane, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "keeper".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            },
+        ) else {
+            panic!("expected PaneCreated");
+        };
+        let _ = pane;
+
+        // Close the sole pane of `ephemeral` and confirm the daemon stays healthy.
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::ClosePane {
+                    session: Some("ephemeral".to_string()),
+                    pane: None,
+                },
+            ),
+            ServerMsg::Ok
+        );
+        let ServerMsg::Sessions(sessions) = rpc(&mut ctl, &ClientMsg::ListSessions) else {
+            panic!("daemon failed after last-pane exit");
+        };
+        assert!(sessions.iter().any(|s| s.name == "keeper"));
+    }
+
+    #[test]
+    fn pty_child_gets_default_sigpipe() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        // If SIGPIPE were SIG_IGN (inherited from Rust's runtime), the inner shell would ignore
+        // `kill -PIPE $$` and exit 0 instead of dying with signal 13 (shell status 141).
+        let ServerMsg::PaneCreated { pane, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "sigpipe".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sh -c 'kill -PIPE $$'; printf 'SIGPIPE_RC=%d\\n' \"$?\"; sleep 5".to_string(),
+                ],
+                pinned: false,
+                hidden: false,
+            },
+        ) else {
+            panic!("expected PaneCreated");
+        };
+        let mut mirror = PaneMirror::new(srv.connect(), pane);
+        mirror.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(mirror.reply("watch reply"), ServerMsg::Ok);
+        mirror.pump_until("sigpipe exit status", |m| m.shows("SIGPIPE_RC=141"));
+    }
+
+    #[test]
+    fn pane_notes_enforce_count_cap() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let ServerMsg::PaneCreated { pane, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "notes".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            },
+        ) else {
+            panic!("expected PaneCreated");
+        };
+        for i in 0..MAX_PANE_NOTES_COUNT {
+            let reply = rpc(
+                &mut ctl,
+                &ClientMsg::Request {
+                    id: iskra_proto::RequestId(i as u64 + 1),
+                    request: WireRequest::AddNote {
+                        pane,
+                        quote: String::new(),
+                        note: String::new(),
+                    },
+                },
+            );
+            assert!(
+                matches!(
+                    reply,
+                    ServerMsg::Reply {
+                        reply: WireReply::Ok,
+                        ..
+                    }
+                ),
+                "note {i} failed: {reply:?}"
+            );
+        }
+        let over = rpc(
+            &mut ctl,
+            &ClientMsg::Request {
+                id: iskra_proto::RequestId(MAX_PANE_NOTES_COUNT as u64 + 1),
+                request: WireRequest::AddNote {
+                    pane,
+                    quote: String::new(),
+                    note: String::new(),
+                },
+            },
+        );
+        assert!(
+            matches!(
+                over,
+                ServerMsg::Reply {
+                    reply: WireReply::Error { .. },
+                    ..
+                }
+            ),
+            "expected count-cap error, got {over:?}"
+        );
     }
 }

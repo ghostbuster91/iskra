@@ -1730,6 +1730,10 @@ impl AppCore {
     pub fn focus_pane_in(&mut self, session: &str, pane: PaneId) {
         self.mouse_drag = None;
         self.copy_mode = None;
+        if self.sidebar.captures_keys() {
+            self.sidebar.focus_pane();
+            self.sync_overview_subscription();
+        }
         // Focus first so the session arrives already showing the target pane.
         self.send_focus_pane(pane);
         if session != self.session_name {
@@ -2011,6 +2015,12 @@ impl AppCore {
                 due.saturating_duration_since(Instant::now())
                     .max(Duration::from_millis(1)),
             );
+        }
+        // If a frame is still pending after the previous draw (e.g. a failed swapchain present
+        // set `needs_redraw = true` without committing), wake promptly to retry so `FrameAck`
+        // backpressure and custom shader animations never stall indefinitely.
+        if self.will_draw() {
+            clamp(Duration::from_millis(8));
         }
         timeout
     }
@@ -2719,6 +2729,11 @@ impl AppCore {
                 }
                 self.hovered_link = None;
                 self.last_link_query = None;
+                let has_popup = layout.panes.iter().any(|p| p.floating);
+                if has_popup && (self.sidebar.dock_focused() || !self.has_floating_popup()) {
+                    self.sidebar.focus_pane();
+                    self.sync_overview_subscription();
+                }
                 self.pane_pick = self
                     .pane_pick
                     .as_ref()

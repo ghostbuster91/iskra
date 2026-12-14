@@ -389,9 +389,9 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
 }
 
 /// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;D`, `ESC c` (RIS),
-/// and `CSI ? 2026 l` (synchronized output end). All protocols share one SIMD `memchr2` pass over
-/// PTY output so non-escape bytes and unrelated escapes (`CSI`, `APC` / Kitty graphics) are skipped
-/// without per-byte state transitions.
+/// `CSI ? 2026 l` (synchronized output end), and `CSI ? 2048 h/l` (in-band resize reporting).
+/// All protocols share one SIMD `memchr2` pass over PTY output so non-escape bytes and unrelated
+/// escapes (`CSI`, `APC` / Kitty graphics) are skipped without per-byte state transitions.
 ///
 /// Supports 7-bit (`ESC ]` .. `ESC \` / `BEL`) and 8-bit (`0x9D` .. `0x9C`) framing across
 /// arbitrary `vt_write` chunk boundaries.
@@ -403,6 +403,12 @@ pub(crate) struct Osc7501Scanner {
     /// Byte count of the sequence currently being scanned (from initiator through payload).
     seq_bytes: usize,
     overflowed: bool,
+    /// State for `CSI ? <p1>;<p2>... h/l` DEC private mode parsing.
+    dec_param: u16,
+    dec_has_digit: bool,
+    dec_param_overflow: bool,
+    dec_has_2026: bool,
+    dec_has_2048: bool,
     /// Last up to 3 bytes from the previous `feed` chunk so `0x9D`/`0x9C` UTF-8 continuation bytes
     /// (e.g. `”` = `E2 80 9D`, `“` = `E2 80 9C`) are never mistaken for 8-bit C1 controls across
     /// chunk boundaries.
@@ -433,8 +439,10 @@ enum Osc7501Phase {
     #[default]
     Ground,
     SawEsc,
-    /// Matched `ESC [`, matching `"?2026l"` at index `0..6`.
-    Dec2026(u8),
+    /// Matched `ESC [`, waiting for `'?'` to enter DEC private mode parsing.
+    CsiStart,
+    /// Matched `ESC [ ?`, collecting `;`-separated numeric mode numbers until `h` or `l`.
+    DecPrivate,
     /// Matched `ESC ]` or `0x9d`, waiting for first prefix byte (`'7'` or `'1'`).
     OscStart,
     /// Matched `'7'`, matching `"7501;"` / `"7502;"` at index `1..5`.
@@ -452,7 +460,30 @@ enum Osc7501Phase {
 impl Osc7501Scanner {
     const PREFIX_7501: &'static [u8] = b"7501;";
     const PREFIX_133D: &'static [u8] = b"133;D";
-    const DEC2026_END: &'static [u8] = b"?2026l";
+
+    #[inline]
+    fn start_dec_private(&mut self) {
+        self.phase = Osc7501Phase::DecPrivate;
+        self.dec_param = 0;
+        self.dec_has_digit = false;
+        self.dec_param_overflow = false;
+        self.dec_has_2026 = false;
+        self.dec_has_2048 = false;
+    }
+
+    #[inline]
+    fn finish_dec_param(&mut self) {
+        if !self.dec_param_overflow && self.dec_has_digit {
+            if self.dec_param == 2026 {
+                self.dec_has_2026 = true;
+            } else if self.dec_param == 2048 {
+                self.dec_has_2048 = true;
+            }
+        }
+        self.dec_param = 0;
+        self.dec_has_digit = false;
+        self.dec_param_overflow = false;
+    }
 
     #[inline]
     fn reset(&mut self) {
@@ -525,12 +556,18 @@ impl Osc7501Scanner {
 
     /// Scan `bytes` in a single pass. Returns `true` if `CSI ? 2026 l` (synchronized output end)
     /// was observed in this chunk.
+    ///
+    /// Also tracks `CSI ? 2048 h/l` (and `ESC c` reset) in `in_band_resize`, invoking
+    /// `make_size_report` on each off→on transition so a `\x1b[?2048h\x1b[c` startup probe
+    /// emits its initial size report *before* the DA1 reply produced by `libghostty-vt`.
     pub(crate) fn feed(
         &mut self,
         bytes: &[u8],
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
         turn_marks: &mut Vec<TurnMarkAt>,
+        in_band_resize: &mut bool,
+        mut make_size_report: impl FnMut() -> Vec<u8>,
     ) -> bool {
         let mut saw_dec2026_end = false;
         let len = bytes.len();
@@ -551,22 +588,13 @@ impl Osc7501Scanner {
                                     // not DEC private modes (`ESC [ ? ...`).
                                     if pos + 2 < len {
                                         if bytes[pos + 2] == b'?' {
-                                            if pos + 8 <= len
-                                                && &bytes[pos + 2..pos + 8] == Self::DEC2026_END
-                                            {
-                                                saw_dec2026_end = true;
-                                                pos += 8;
-                                            } else if pos + 8 <= len {
-                                                pos += 3;
-                                            } else {
-                                                self.phase = Osc7501Phase::Dec2026(1);
-                                                pos += 3;
-                                            }
+                                            self.start_dec_private();
+                                            pos += 3;
                                         } else {
                                             pos += 2;
                                         }
                                     } else {
-                                        self.phase = Osc7501Phase::Dec2026(0);
+                                        self.phase = Osc7501Phase::CsiStart;
                                         pos += 2;
                                     }
                                 }
@@ -576,7 +604,9 @@ impl Osc7501Scanner {
                                     pos += 2;
                                 }
                                 b'c' => {
-                                    // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502 turn.
+                                    // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502
+                                    // turn and clears DEC private modes including mode 2048.
+                                    *in_band_resize = false;
                                     out.push(TerminalEvent::TerminalReset);
                                     pos += 2;
                                 }
@@ -612,12 +642,13 @@ impl Osc7501Scanner {
                     let b = bytes[pos];
                     pos += 1;
                     match b {
-                        b'[' => self.phase = Osc7501Phase::Dec2026(0),
+                        b'[' => self.phase = Osc7501Phase::CsiStart,
                         b']' => {
                             self.phase = Osc7501Phase::OscStart;
                             self.seq_bytes = 2;
                         }
                         b'c' => {
+                            *in_band_resize = false;
                             out.push(TerminalEvent::TerminalReset);
                             self.phase = Osc7501Phase::Ground;
                         }
@@ -629,24 +660,61 @@ impl Osc7501Scanner {
                         _ => self.phase = Osc7501Phase::Ground,
                     }
                 }
-                Osc7501Phase::Dec2026(idx) => {
+                Osc7501Phase::CsiStart => {
                     let b = bytes[pos];
                     pos += 1;
-                    if b == Self::DEC2026_END[idx as usize] {
-                        let next = idx + 1;
-                        if next as usize == Self::DEC2026_END.len() {
-                            saw_dec2026_end = true;
-                            self.phase = Osc7501Phase::Ground;
-                        } else {
-                            self.phase = Osc7501Phase::Dec2026(next);
+                    match b {
+                        b'?' => self.start_dec_private(),
+                        0x1b => self.phase = Osc7501Phase::SawEsc,
+                        0x9d => {
+                            self.phase = Osc7501Phase::OscStart;
+                            self.seq_bytes = 1;
                         }
-                    } else if b == 0x1b {
-                        self.phase = Osc7501Phase::SawEsc;
-                    } else if b == 0x9d {
-                        self.phase = Osc7501Phase::OscStart;
-                        self.seq_bytes = 1;
-                    } else {
-                        self.phase = Osc7501Phase::Ground;
+                        _ => self.phase = Osc7501Phase::Ground,
+                    }
+                }
+                Osc7501Phase::DecPrivate => {
+                    let b = bytes[pos];
+                    pos += 1;
+                    match b {
+                        b'0'..=b'9' => {
+                            self.dec_has_digit = true;
+                            if !self.dec_param_overflow {
+                                match self
+                                    .dec_param
+                                    .checked_mul(10)
+                                    .and_then(|v| v.checked_add(u16::from(b - b'0')))
+                                {
+                                    Some(v) => self.dec_param = v,
+                                    None => self.dec_param_overflow = true,
+                                }
+                            }
+                        }
+                        b';' => self.finish_dec_param(),
+                        b'h' => {
+                            self.finish_dec_param();
+                            if self.dec_has_2048 && !*in_band_resize {
+                                *in_band_resize = true;
+                                pty_writes.push(make_size_report());
+                            }
+                            self.phase = Osc7501Phase::Ground;
+                        }
+                        b'l' => {
+                            self.finish_dec_param();
+                            if self.dec_has_2026 {
+                                saw_dec2026_end = true;
+                            }
+                            if self.dec_has_2048 {
+                                *in_band_resize = false;
+                            }
+                            self.phase = Osc7501Phase::Ground;
+                        }
+                        0x1b => self.phase = Osc7501Phase::SawEsc,
+                        0x9d => {
+                            self.phase = Osc7501Phase::OscStart;
+                            self.seq_bytes = 1;
+                        }
+                        _ => self.phase = Osc7501Phase::Ground,
                     }
                 }
                 Osc7501Phase::OscStart => {
@@ -813,8 +881,9 @@ impl Osc7501Scanner {
                         self.phase = Osc7501Phase::OscStart;
                     } else if b == b'[' {
                         self.reset();
-                        self.phase = Osc7501Phase::Dec2026(0);
+                        self.phase = Osc7501Phase::CsiStart;
                     } else if b == b'c' {
+                        *in_band_resize = false;
                         out.push(TerminalEvent::TerminalReset);
                         self.reset();
                     } else if b == 0x1b {
@@ -993,9 +1062,25 @@ mod tests {
         let mut events = Vec::new();
         let mut pty_writes = Vec::new();
 
+        let mut in_band = false;
+
         // Probe split across chunks.
-        scanner.feed(b"\x1b]75", &mut events, &mut pty_writes, &mut Vec::new());
-        scanner.feed(b"01;?\x1b\\", &mut events, &mut pty_writes, &mut Vec::new());
+        scanner.feed(
+            b"\x1b]75",
+            &mut events,
+            &mut pty_writes,
+            &mut Vec::new(),
+            &mut in_band,
+            Vec::new,
+        );
+        scanner.feed(
+            b"01;?\x1b\\",
+            &mut events,
+            &mut pty_writes,
+            &mut Vec::new(),
+            &mut in_band,
+            Vec::new,
+        );
         assert!(events.is_empty());
         assert_eq!(pty_writes, vec![PROBE_RESPONSE.to_vec()]);
 
@@ -1003,7 +1088,14 @@ mod tests {
         let mut huge = Vec::from(&b"\x1b]7501;state=working:ext="[..]);
         huge.extend(std::iter::repeat_n(b'a', 4100));
         huge.extend_from_slice(b"\x1b\\");
-        scanner.feed(&huge, &mut events, &mut pty_writes, &mut Vec::new());
+        scanner.feed(
+            &huge,
+            &mut events,
+            &mut pty_writes,
+            &mut Vec::new(),
+            &mut in_band,
+            Vec::new,
+        );
         assert!(events.is_empty());
 
         // Subsequent valid sequence parses cleanly.
@@ -1012,6 +1104,8 @@ mod tests {
             &mut events,
             &mut pty_writes,
             &mut Vec::new(),
+            &mut in_band,
+            Vec::new,
         );
         assert_eq!(
             events,

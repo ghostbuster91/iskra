@@ -44,6 +44,7 @@ impl RemoteTarget {
     pub fn control_args(&self, op: &[&str]) -> Vec<String> {
         let mut argv = vec!["-S".to_string(), self.control.display().to_string()];
         argv.extend(op.iter().map(|s| s.to_string()));
+        argv.push("--".to_string());
         argv.push(self.host.clone());
         argv
     }
@@ -60,8 +61,8 @@ impl RemoteTarget {
             "-o".to_string(),
             "ControlMaster=no".to_string(),
             "-T".to_string(),
-            self.host.clone(),
             "--".to_string(),
+            self.host.clone(),
             words.join(" "),
         ]
     }
@@ -200,8 +201,8 @@ mod tests {
                 "-o",
                 "ControlMaster=no",
                 "-T",
-                "box",
                 "--",
+                "box",
                 "iskra layout-apply 'dev env' --session main",
             ]
         );
@@ -212,6 +213,7 @@ mod tests {
                 "/run/user/1/iskra/remote/box.ctl",
                 "-O",
                 "check",
+                "--",
                 "box"
             ]
         );

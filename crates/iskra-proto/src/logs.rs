@@ -18,7 +18,7 @@ use std::backtrace::Backtrace;
 use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -113,14 +113,35 @@ pub fn redirect_unwatched_stderr(path: Option<PathBuf>) -> Option<StderrLog> {
     }
     let path = path?;
     let file = open(&path).ok()?;
-    point_stderr_at(&file).then_some(StderrLog { path })
+    point_stderr_at(file).then_some(StderrLog { path })
 }
 
-/// Make descriptor 2 a duplicate of `file`, which stays open after `file` is dropped.
-fn point_stderr_at(file: &File) -> bool {
-    // SAFETY: `file` is an open descriptor; `dup2` atomically replaces descriptor 2 with a
-    // duplicate of it.
-    unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) == libc::STDERR_FILENO }
+/// Move `file` onto descriptor 2 so `stderr` stays open on it after this call returns.
+///
+/// If descriptor 2 was closed before `file` was opened, Linux allocates descriptor 2 to `file`
+/// itself; `dup2(2, 2)` is a no-op and dropping `file` would close it again. Taking ownership
+/// avoids that and clears `FD_CLOEXEC` so children inherit `stderr` just as `dup2` guarantees.
+fn point_stderr_at(file: File) -> bool {
+    let fd = file.as_raw_fd();
+    if fd == libc::STDERR_FILENO {
+        // SAFETY: `fd` is an open descriptor owned by `file`.
+        let ok = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) != -1 };
+        if ok {
+            let _ = file.into_raw_fd();
+        }
+        return ok;
+    }
+    loop {
+        // SAFETY: `file` is an open descriptor; `dup2` atomically replaces descriptor 2 with a
+        // duplicate of it (with `FD_CLOEXEC` cleared).
+        let rc = unsafe { libc::dup2(fd, libc::STDERR_FILENO) };
+        if rc == libc::STDERR_FILENO {
+            return true;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 /// What descriptor 2 is open on. `None` when it is closed.
@@ -175,7 +196,7 @@ impl StderrLog {
         let Ok(file) = open(&self.path) else {
             return;
         };
-        if point_stderr_at(&file) {
+        if point_stderr_at(file) {
             let _ = writeln!(
                 io::stderr(),
                 "--- log continued {} pid {}; earlier lines are in {}.old ---",
@@ -416,7 +437,7 @@ mod tests {
         assert!(StderrLog::at(path.clone()).is_none());
 
         // As the starter does it: the log is this process's `stderr` from now on.
-        assert!(point_stderr_at(&open(&path).unwrap()));
+        assert!(point_stderr_at(open(&path).unwrap()));
         let log = StderrLog::at(path.clone()).expect("stderr is the log");
 
         say("first");
@@ -477,5 +498,39 @@ mod tests {
             "{current:?}"
         );
         assert_eq!(current[1], "back in the log");
+    }
+
+    const CLOSED_STDERR_ENV: &str = "ISKRA_LOGS_TEST_CLOSED_STDERR_DIR";
+
+    /// Not a test of its own: started by [`redirect_unwatched_stderr_works_when_stderr_is_closed`].
+    #[test]
+    fn closed_stderr_child() {
+        let Some(dir) = std::env::var_os(CLOSED_STDERR_ENV).map(PathBuf::from) else {
+            return;
+        };
+        // Simulate a launcher that closed fd 2 before exec.
+        unsafe {
+            libc::close(libc::STDERR_FILENO);
+        }
+        let path = dir.join("gui.log");
+        let log = redirect_unwatched_stderr(Some(path.clone())).expect("redirected closed stderr");
+        assert_eq!(log.path(), path.as_path());
+        writeln!(io::stderr(), "after closed stderr").unwrap();
+        let flags = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFD) };
+        assert_ne!(flags, -1);
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "stderr must not be cloexec");
+    }
+
+    #[test]
+    fn redirect_unwatched_stderr_works_when_stderr_is_closed() {
+        let tmp = TempDir::new("closed-stderr");
+        let status = run_child(
+            "logs::tests::closed_stderr_child",
+            CLOSED_STDERR_ENV,
+            &tmp.0,
+        );
+        assert!(status.success(), "the child failed an assertion");
+        let content = std::fs::read_to_string(tmp.0.join("gui.log")).unwrap();
+        assert_eq!(content, "after closed stderr\n");
     }
 }

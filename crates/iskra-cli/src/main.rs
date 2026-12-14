@@ -1427,10 +1427,15 @@ fn main() {
                 match args[i].as_str() {
                     "--pane" | "-p" => {
                         i += 1;
-                        pane = args
+                        let raw = args
                             .get(i)
-                            .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
-                            .map(PaneId);
+                            .unwrap_or_else(|| fail("missing value after --pane"));
+                        let id = raw
+                            .strip_prefix('%')
+                            .unwrap_or(raw)
+                            .parse::<u64>()
+                            .unwrap_or_else(|_| fail(format!("invalid pane id `{raw}`")));
+                        pane = Some(PaneId(id));
                     }
                     "--id" => {
                         i += 1;
@@ -2246,11 +2251,27 @@ fn main() {
             }
         }
         Some("close-pane") => {
-            let pane = args
-                .get(1)
-                .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
-                .map(PaneId)
-                .or_else(env_pane);
+            if args.len() > 2 {
+                fail(format!(
+                    "unexpected argument `{}` for `iskra close-pane`",
+                    args[2]
+                ));
+            }
+            let pane = match args.get(1) {
+                Some(raw) => {
+                    let id = raw
+                        .strip_prefix('%')
+                        .unwrap_or(raw)
+                        .parse::<u64>()
+                        .unwrap_or_else(|_| {
+                            fail(format!(
+                                "invalid pane id `{raw}` (usage: iskra close-pane [%N])"
+                            ))
+                        });
+                    Some(PaneId(id))
+                }
+                None => env_pane(),
+            };
             match rpc(
                 &socket,
                 ClientMsg::ClosePane {

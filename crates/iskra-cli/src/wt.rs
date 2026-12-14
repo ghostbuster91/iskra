@@ -1878,9 +1878,10 @@ branch refs/heads/feat/auth
             let repo = root.join(name);
             std::fs::create_dir_all(&repo).unwrap();
             git_output(&repo, &["init", "-q", "-b", "main"]).unwrap();
-            // The Nix build sandbox has no git identity.
+            // The Nix build sandbox has no git identity; local hosts may have commit signing on.
             git_output(&repo, &["config", "user.name", "t"]).unwrap();
             git_output(&repo, &["config", "user.email", "t@t"]).unwrap();
+            git_output(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
             git_output(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]).unwrap();
             repo
         };

@@ -51,53 +51,34 @@ mod tests {
         let mut events = Vec::new();
         let mut pty_writes = Vec::new();
         let mut turn_marks = Vec::new();
+        let mut in_band = false;
+        let mut feed = |chunk: &[u8]| {
+            scanner.feed(
+                chunk,
+                &mut events,
+                &mut pty_writes,
+                &mut turn_marks,
+                &mut in_band,
+                Vec::new,
+            )
+        };
 
         // Bare `133;D` with BEL.
-        scanner.feed(
-            b"\x1b]133;D\x07",
-            &mut events,
-            &mut pty_writes,
-            &mut turn_marks,
-        );
+        feed(b"\x1b]133;D\x07");
         // Split across chunks with exit code 0 and ST.
-        scanner.feed(b"\x1b]13", &mut events, &mut pty_writes, &mut turn_marks);
-        scanner.feed(
-            b"3;D;0\x1b\\",
-            &mut events,
-            &mut pty_writes,
-            &mut turn_marks,
-        );
+        feed(b"\x1b]13");
+        feed(b"3;D;0\x1b\\");
         // Non-zero exit code with extra key=value metadata.
-        scanner.feed(
-            b"\x1b]133;D;127;aid=99\x07",
-            &mut events,
-            &mut pty_writes,
-            &mut turn_marks,
-        );
+        feed(b"\x1b]133;D;127;aid=99\x07");
         // 8-bit OSC/ST framing with err= parameter.
-        scanner.feed(
-            b"\x9d133;D;;err=2\x9c",
-            &mut events,
-            &mut pty_writes,
-            &mut turn_marks,
-        );
+        feed(b"\x9d133;D;;err=2\x9c");
         // Non-D OSC 133 marks and malformed `133;DX` must be ignored.
-        scanner.feed(
-            b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;DX;0\x07",
-            &mut events,
-            &mut pty_writes,
-            &mut turn_marks,
-        );
+        feed(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;DX;0\x07");
         // Aborted via CAN (0x18) followed by a valid sequence.
-        scanner.feed(
-            b"\x1b]133;D;9\x18\x1b]133;D;42\x07",
-            &mut events,
-            &mut pty_writes,
-            &mut turn_marks,
-        );
+        feed(b"\x1b]133;D;9\x18\x1b]133;D;42\x07");
         // DEC 2026 end split across chunks.
-        assert!(!scanner.feed(b"\x1b[?20", &mut events, &mut pty_writes, &mut turn_marks));
-        assert!(scanner.feed(b"26l", &mut events, &mut pty_writes, &mut turn_marks));
+        assert!(!feed(b"\x1b[?20"));
+        assert!(feed(b"26l"));
 
         assert_eq!(
             events,

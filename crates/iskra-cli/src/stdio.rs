@@ -328,7 +328,7 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
 
         let mut pfds = [
             libc::pollfd {
-                fd: if in_eof { -1 } else { in_fd },
+                fd: if in_events == 0 { -1 } else { in_fd },
                 events: in_events,
                 revents: 0,
             },
@@ -338,7 +338,7 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
                 revents: 0,
             },
             libc::pollfd {
-                fd: sock_fd,
+                fd: if sock_events == 0 { -1 } else { sock_fd },
                 events: sock_events,
                 revents: 0,
             },
@@ -370,8 +370,12 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
 
         // 2. Socket fd: flush client->server, then read server->client and immediately flush.
         let sock_rev = pfds[2].revents;
-        if (sock_rev & libc::POLLOUT) != 0
+        if (sock_rev & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if !in_to_sock.is_empty()
             && !sock_write_shutdown
+            && (sock_rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
             && let Err(e) = in_to_sock.write_to(sock_fd)
         {
             if is_peer_closed(&e) {
@@ -401,6 +405,9 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
 
         // 3. Input fd: read client->server and immediately flush.
         let in_rev = pfds[0].revents;
+        if (in_rev & libc::POLLNVAL) != 0 {
+            in_eof = true;
+        }
         if !in_eof
             && !in_to_sock.is_full()
             && (in_rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0

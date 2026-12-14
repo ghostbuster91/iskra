@@ -276,6 +276,9 @@ pub struct SidebarState {
     pub width_cols: u16,
     pub overview: Vec<SessionOverview>,
     pub selected_idx: usize,
+    /// `focus_dock`/`open_switcher` was called before a fresh `OverviewUpdate` arrived; jump to
+    /// the active tab on the next non-empty overview unless the user already moved the cursor.
+    pending_select_current: bool,
     pub filter: String,
     pub filtering: bool,
     /// Pane (and its observed `state_since_ms`) receiving every key (`r` on a waiting agent)
@@ -293,6 +296,7 @@ impl SidebarState {
             width_cols: width_cols.clamp(MIN_SIDEBAR_WIDTH_COLS, MAX_SIDEBAR_WIDTH_COLS),
             overview: Vec::new(),
             selected_idx: 0,
+            pending_select_current: false,
             filter: String::new(),
             filtering: false,
             replying: None,
@@ -428,45 +432,63 @@ impl SidebarState {
     }
 
     pub fn set_overview(&mut self, overview: Vec<SessionOverview>, current_session: &str) {
+        let prev_target = self
+            .visible_rows(current_session)
+            .get(self.selected_idx)
+            .map(SidebarRow::target);
         self.overview = overview;
-        let len = self.visible_rows(current_session).len();
-        if len == 0 {
+        let rows = self.visible_rows(current_session);
+        if self.pending_select_current && !rows.is_empty() {
+            let _ = self.select_current(current_session);
+            self.pending_select_current = false;
+        } else if let Some(prev) = prev_target
+            && let Some(pos) = rows
+                .iter()
+                .position(|r| same_row_identity(&r.target(), &prev))
+        {
+            self.selected_idx = pos;
+        } else if rows.is_empty() {
             self.selected_idx = 0;
-        } else if self.selected_idx >= len {
-            self.selected_idx = len - 1;
+        } else if self.selected_idx >= rows.len() {
+            self.selected_idx = rows.len() - 1;
         }
         self.sync_reply_target(current_session);
     }
 
     pub fn open_switcher(&mut self, current_session: &str) {
+        let was_subscribed = self.needs_subscription();
         self.focus = KeyFocus::Switcher;
         self.replying = None;
         self.preview = None;
         self.filter.clear();
         self.filtering = true;
-        self.select_current(current_session);
+        let found = self.select_current(current_session);
+        self.pending_select_current = !was_subscribed || !found;
     }
 
     pub fn focus_dock(&mut self, current_session: &str) {
+        let was_subscribed = self.needs_subscription();
         self.open = true;
         self.focus = KeyFocus::Sidebar;
         self.replying = None;
         self.preview = None;
         self.filter.clear();
         self.filtering = false;
-        self.select_current(current_session);
+        let found = self.select_current(current_session);
+        self.pending_select_current = !was_subscribed || !found;
     }
 
     /// Give the keyboard back to the pane, closing the switcher if it is open.
     pub fn focus_pane(&mut self) {
         self.focus = KeyFocus::Pane;
+        self.pending_select_current = false;
         self.filtering = false;
         self.replying = None;
         self.preview = None;
         self.filter.clear();
     }
 
-    fn select_current(&mut self, current_session: &str) {
+    fn select_current(&mut self, current_session: &str) -> bool {
         let rows = self.visible_rows(current_session);
         if let Some(pos) = rows.iter().position(|r| {
             matches!(
@@ -478,8 +500,10 @@ impl SidebarState {
             )
         }) {
             self.selected_idx = pos;
+            true
         } else {
             self.selected_idx = 0;
+            false
         }
     }
 
@@ -560,24 +584,28 @@ impl SidebarState {
                 Key::ArrowDown => {
                     if len > 0 {
                         self.selected_idx = (self.selected_idx + 1) % len;
+                        self.pending_select_current = false;
                     }
                     return SidebarCommand::Redraw;
                 }
                 Key::ArrowUp => {
                     if len > 0 {
                         self.selected_idx = (self.selected_idx + len - 1) % len;
+                        self.pending_select_current = false;
                     }
                     return SidebarCommand::Redraw;
                 }
                 Key::KeyN | Key::KeyJ if mods.ctrl => {
                     if len > 0 {
                         self.selected_idx = (self.selected_idx + 1) % len;
+                        self.pending_select_current = false;
                     }
                     return SidebarCommand::Redraw;
                 }
                 Key::KeyP | Key::KeyK if mods.ctrl => {
                     if len > 0 {
                         self.selected_idx = (self.selected_idx + len - 1) % len;
+                        self.pending_select_current = false;
                     }
                     return SidebarCommand::Redraw;
                 }
@@ -597,6 +625,7 @@ impl SidebarState {
                 Key::Backspace => {
                     self.filter.pop();
                     self.selected_idx = 0;
+                    self.pending_select_current = false;
                     return SidebarCommand::Redraw;
                 }
                 _ => {
@@ -611,6 +640,7 @@ impl SidebarState {
                             }
                         }
                         self.selected_idx = 0;
+                        self.pending_select_current = false;
                         return SidebarCommand::Redraw;
                     }
                     return SidebarCommand::None;
@@ -625,6 +655,7 @@ impl SidebarState {
                     self.filtering = false;
                     self.filter.clear();
                     self.selected_idx = 0;
+                    self.pending_select_current = false;
                     return SidebarCommand::Redraw;
                 }
                 Key::Enter | Key::NumpadEnter => {
@@ -634,6 +665,7 @@ impl SidebarState {
                 Key::Backspace => {
                     self.filter.pop();
                     self.selected_idx = 0;
+                    self.pending_select_current = false;
                     return SidebarCommand::Redraw;
                 }
                 _ => {
@@ -648,6 +680,7 @@ impl SidebarState {
                             }
                         }
                         self.selected_idx = 0;
+                        self.pending_select_current = false;
                         return SidebarCommand::Redraw;
                     }
                     return SidebarCommand::None;
@@ -655,6 +688,7 @@ impl SidebarState {
             }
         }
 
+        let no_mods = !mods.ctrl && !mods.alt && !mods.logo && !mods.shift;
         let waiting_target = self.selected_waiting_target(current_session);
         if let Some((pane, state_since_ms)) = self.replying {
             if key == Key::Escape {
@@ -667,9 +701,7 @@ impl SidebarState {
             };
         }
         if let Some((pane, state_since_ms)) = waiting_target
-            && !mods.ctrl
-            && !mods.alt
-            && !mods.logo
+            && no_mods
         {
             match key {
                 Key::Digit1
@@ -695,28 +727,42 @@ impl SidebarState {
             }
         }
 
+        if !mods.ctrl && !mods.alt && !mods.logo && utf8 == Some("/") {
+            self.filtering = true;
+            self.filter.clear();
+            self.selected_idx = 0;
+            self.pending_select_current = false;
+            return SidebarCommand::Redraw;
+        }
+
         match key {
-            Key::Escape | Key::KeyQ | Key::KeyH | Key::ArrowLeft => {
+            Key::Escape if !mods.ctrl && !mods.alt && !mods.logo => {
                 self.focus_pane();
                 SidebarCommand::Unfocus
             }
-            Key::KeyB if !mods.ctrl && !mods.alt => {
+            Key::KeyQ | Key::KeyH | Key::ArrowLeft if no_mods => {
+                self.focus_pane();
+                SidebarCommand::Unfocus
+            }
+            Key::KeyB if no_mods => {
                 self.focus_pane();
                 SidebarCommand::ToggleDock
             }
-            Key::KeyJ | Key::ArrowDown => {
+            Key::KeyJ | Key::ArrowDown if no_mods => {
                 if len > 0 {
                     self.selected_idx = (self.selected_idx + 1) % len;
+                    self.pending_select_current = false;
                 }
                 SidebarCommand::Redraw
             }
-            Key::KeyK | Key::ArrowUp => {
+            Key::KeyK | Key::ArrowUp if no_mods => {
                 if len > 0 {
                     self.selected_idx = (self.selected_idx + len - 1) % len;
+                    self.pending_select_current = false;
                 }
                 SidebarCommand::Redraw
             }
-            Key::Tab => {
+            Key::Tab if no_mods => {
                 // Jump to next tab with a non-idle agent status (Waiting/Error/Done/Working).
                 if len > 0 {
                     for offset in 1..=len {
@@ -729,19 +775,21 @@ impl SidebarState {
                             } if st.state != WireAgentState::Idle
                         ) {
                             self.selected_idx = idx;
+                            self.pending_select_current = false;
                             break;
                         }
                     }
                 }
                 SidebarCommand::Redraw
             }
-            Key::Slash => {
+            Key::Slash if no_mods => {
                 self.filtering = true;
                 self.filter.clear();
                 self.selected_idx = 0;
+                self.pending_select_current = false;
                 SidebarCommand::Redraw
             }
-            Key::Enter | Key::NumpadEnter | Key::Space | Key::KeyL | Key::ArrowRight => {
+            Key::Enter | Key::NumpadEnter | Key::Space | Key::KeyL | Key::ArrowRight if no_mods => {
                 if let Some(row) = rows.get(self.selected_idx) {
                     let target = row.target();
                     self.focus_pane();
@@ -751,7 +799,7 @@ impl SidebarState {
                     SidebarCommand::Unfocus
                 }
             }
-            Key::KeyN => {
+            Key::KeyN if no_mods => {
                 let sess = rows
                     .get(self.selected_idx)
                     .map(|r| r.session_name().to_string())
@@ -761,9 +809,17 @@ impl SidebarState {
             Key::KeyM if mods.shift && !mods.ctrl && !mods.alt && !mods.logo => {
                 SidebarCommand::MergeWorktree
             }
-            Key::KeyX => SidebarCommand::CloseRow,
+            Key::KeyX if no_mods => SidebarCommand::CloseRow,
             _ => SidebarCommand::None,
         }
+    }
+}
+
+fn same_row_identity(a: &SidebarTarget, b: &SidebarTarget) -> bool {
+    match (a, b) {
+        (SidebarTarget::Session { name: a }, SidebarTarget::Session { name: b }) => a == b,
+        (SidebarTarget::Tab { tab_id: a, .. }, SidebarTarget::Tab { tab_id: b, .. }) => a == b,
+        _ => false,
     }
 }
 
@@ -1035,5 +1091,119 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn opening_closed_sidebar_selects_active_tab_on_overview_and_preserves_target_across_updates() {
+        let mut sb = SidebarState::new(false, 28);
+        // Opened before any overview arrives (as happens when `overview_subscribed` was false).
+        sb.focus_dock("iskra");
+        assert_eq!(sb.selected_idx, 0);
+
+        // First overview lands on the current tab (`TabId(1)`), not row 0 (the session header).
+        let ov = sample_overview();
+        sb.set_overview(ov.clone(), "iskra");
+        assert!(matches!(
+            sb.selected_row("iskra"),
+            Some(SidebarRow::Tab {
+                tab_id: TabId(1),
+                is_current: true,
+                ..
+            })
+        ));
+
+        // Move down to `TabId(2)`, then remove `TabId(1)` above it: selection stays on `TabId(2)`.
+        let plain = InputMods::default();
+        sb.handle_key(Key::KeyJ, Some("j"), &plain, "iskra");
+        assert!(matches!(
+            sb.selected_row("iskra"),
+            Some(SidebarRow::Tab {
+                tab_id: TabId(2),
+                ..
+            })
+        ));
+        let mut shrunk = ov;
+        shrunk[0].tabs.remove(0);
+        sb.set_overview(shrunk, "iskra");
+        assert!(matches!(
+            sb.selected_row("iskra"),
+            Some(SidebarRow::Tab {
+                tab_id: TabId(2),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn docked_sidebar_rejects_modified_chords_for_plain_actions() {
+        let mut sb = SidebarState::new(true, 28);
+        sb.set_overview(sample_overview(), "iskra");
+        sb.focus_dock("iskra");
+        let plain = InputMods::default();
+        // Move to waiting tab (`TabId(2)`).
+        sb.handle_key(Key::KeyJ, Some("j"), &plain, "iskra");
+        assert_eq!(sb.selected_waiting_pane("iskra"), Some(PaneId(2)));
+
+        let shift = InputMods {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = InputMods {
+            ctrl: true,
+            ..Default::default()
+        };
+        let alt = InputMods {
+            alt: true,
+            ..Default::default()
+        };
+        let logo = InputMods {
+            logo: true,
+            ..Default::default()
+        };
+
+        for m in [&shift, &ctrl, &alt, &logo] {
+            assert_eq!(
+                sb.handle_key(Key::KeyX, None, m, "iskra"),
+                SidebarCommand::None
+            );
+            assert_eq!(
+                sb.handle_key(Key::KeyB, None, m, "iskra"),
+                SidebarCommand::None
+            );
+            assert_eq!(
+                sb.handle_key(Key::KeyN, None, m, "iskra"),
+                SidebarCommand::None
+            );
+            assert_eq!(
+                sb.handle_key(Key::KeyQ, None, m, "iskra"),
+                SidebarCommand::None
+            );
+            assert_eq!(
+                sb.handle_key(Key::Digit1, Some("!"), m, "iskra"),
+                SidebarCommand::None
+            );
+            assert_eq!(
+                sb.handle_key(Key::KeyY, Some("Y"), m, "iskra"),
+                SidebarCommand::None
+            );
+            assert_eq!(
+                sb.handle_key(Key::KeyR, Some("R"), m, "iskra"),
+                SidebarCommand::None
+            );
+        }
+        assert_eq!(
+            sb.handle_key(Key::Slash, Some("?"), &shift, "iskra"),
+            SidebarCommand::None
+        );
+        assert!(!sb.filtering);
+        // Plain `x` still closes the row, and `Shift+M` still triggers merge.
+        assert_eq!(
+            sb.handle_key(Key::KeyX, Some("x"), &plain, "iskra"),
+            SidebarCommand::CloseRow
+        );
+        assert_eq!(
+            sb.handle_key(Key::KeyM, Some("M"), &shift, "iskra"),
+            SidebarCommand::MergeWorktree
+        );
     }
 }

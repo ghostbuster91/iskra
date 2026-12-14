@@ -88,6 +88,7 @@ impl Tunnel {
                 .args(["-o", "ControlPersist=no"])
                 .args(["-o", "StreamLocalBindUnlink=yes"])
                 .args(["-o", "ExitOnForwardFailure=yes"])
+                .arg("--")
                 .arg(&host)
                 .stdout(Stdio::null())
                 .status()
@@ -398,8 +399,9 @@ while [ $# -gt 0 ]; do
     -o) shift 2 ;;
     -M) master=1; shift ;;
     -f|-N|-T) shift ;;
+    --) shift; shift; break ;;
     -*) echo "fake ssh: unexpected option $1" >&2; exit 255 ;;
-    *) shift; [ "$1" = "--" ] && shift; break ;;
+    *) shift; break ;;
   esac
 done
 case "$op" in
