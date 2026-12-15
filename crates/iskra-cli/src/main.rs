@@ -2917,9 +2917,14 @@ fn main() {
                     fail(format!("failed to write {}: {e}", path.display()));
                 }
                 println!("wrote {}", path.display());
-                let lua_path = path.with_file_name("config.lua");
-                if let Some(warning) = shadowed_config_warning(&lua_path) {
-                    eprintln!("note: {warning}");
+                let is_default_name = path
+                    .file_name()
+                    .is_some_and(|n| n == "config.lua" || n == "config.toml");
+                if is_default_name && std::env::var("ISKRA_CONFIG").map_or(true, |v| v.is_empty()) {
+                    let lua_path = path.with_file_name("config.lua");
+                    if let Some(warning) = shadowed_config_warning(&lua_path) {
+                        eprintln!("note: {warning}");
+                    }
                 }
             }
             Some("validate") => {

@@ -14,6 +14,8 @@ use crate::sandbox::describe;
 
 /// Deepest nesting of tables read; no setting is nearly this deep.
 const MAX_DEPTH: usize = 32;
+/// Most values read from one config tree, so a shared-table DAG cannot expand exponentially.
+const MAX_VALUES: usize = 65_536;
 
 /// Read the table a config returned.
 pub(crate) fn config_tree(table: &mlua::Table, warnings: &mut Vec<String>) -> Table {
@@ -21,6 +23,8 @@ pub(crate) fn config_tree(table: &mlua::Table, warnings: &mut Vec<String>) -> Ta
         warnings,
         path: Vec::new(),
         open: Vec::new(),
+        visited: 0,
+        limit_warned: false,
     };
     match reader.table(table) {
         Some(Value::Table(tree)) => tree,
@@ -46,9 +50,26 @@ struct Reader<'a> {
     path: Vec<Segment>,
     /// The tables being read, outermost first, to catch one that contains itself.
     open: Vec<*const c_void>,
+    /// Total values visited so far across the tree.
+    visited: usize,
+    /// Whether the total value limit has already been reported.
+    limit_warned: bool,
 }
 
 impl Reader<'_> {
+    fn visit(&mut self) -> bool {
+        if self.visited >= MAX_VALUES {
+            if !self.limit_warned {
+                self.limit_warned = true;
+                self.warn(format!(
+                    "config expands to more than {MAX_VALUES} values; remaining entries ignored"
+                ));
+            }
+            return false;
+        }
+        self.visited += 1;
+        true
+    }
     fn warn(&mut self, message: impl std::fmt::Display) {
         let warning = if self.path.is_empty() {
             message.to_string()
@@ -86,6 +107,9 @@ impl Reader<'_> {
     }
 
     fn value(&mut self, value: &mlua::Value) -> Option<Value> {
+        if !self.visit() {
+            return None;
+        }
         match value {
             mlua::Value::Boolean(b) => Some(Value::Bool(*b)),
             mlua::Value::Integer(i) => Some(Value::Integer(*i)),
@@ -153,6 +177,9 @@ impl Reader<'_> {
             named.sort_by(|(a, _), (b, _)| a.cmp(b));
             let mut out = Table::new();
             for (key, value) in named {
+                if self.limit_warned {
+                    break;
+                }
                 self.path.push(Segment::Key(key.clone()));
                 if let Some(value) = self.value(value) {
                     out.insert(key, value);
@@ -184,8 +211,11 @@ impl Reader<'_> {
                 }
             }
         }
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(MAX_VALUES));
         for (i, value) in items.into_iter().enumerate() {
+            if self.limit_warned {
+                break;
+            }
             let Some(value) = value else {
                 continue;
             };

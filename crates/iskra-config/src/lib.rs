@@ -994,7 +994,7 @@ fn config_path_from(
 
 /// A warning for a `config.lua` that hides a `config.toml` beside it, which is then never read.
 pub fn shadowed_config_warning(path: &Path) -> Option<String> {
-    if path.file_name()? != "config.lua" {
+    if path.file_name()? != "config.lua" || !path.is_file() {
         return None;
     }
     let toml = path.with_file_name("config.toml");
@@ -2555,12 +2555,20 @@ runs = "htop"
     #[test]
     fn a_config_lua_beside_a_config_toml_says_the_toml_is_ignored() {
         let dir = std::env::temp_dir().join(format!("iskra-shadow-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lua = dir.join("config.lua");
         assert_eq!(shadowed_config_warning(&lua), None);
+        // Only config.toml exists: a missing config.lua does not shadow it.
         std::fs::write(dir.join("config.toml"), "").unwrap();
+        assert_eq!(shadowed_config_warning(&lua), None);
+        // Both exist: now config.lua shadows config.toml.
+        std::fs::write(&lua, "return {}\n").unwrap();
         let warning = shadowed_config_warning(&lua).expect("a warning");
         assert!(warning.contains("config.toml is ignored"), "{warning}");
+        // Only config.lua exists: nothing shadowed.
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
+        assert_eq!(shadowed_config_warning(&lua), None);
         assert_eq!(shadowed_config_warning(&dir.join("other.lua")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

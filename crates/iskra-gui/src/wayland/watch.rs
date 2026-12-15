@@ -34,13 +34,21 @@ impl ConfigWatcher {
         Ok((!watcher.watches.is_empty()).then_some(watcher))
     }
 
-    /// Watch exactly `files` from now on: each one's parent directory, and, if the file is a
-    /// symlink into another directory (Nix/dotfiles), its target's directory too. Files whose
-    /// directory does not exist are skipped.
+    /// Watch exactly `files` from now on: each one's parent directory (or, when a subdirectory
+    /// does not exist yet, the nearest existing ancestor for that subdirectory's name), and if
+    /// the file is a symlink into another directory (Nix/dotfiles), its target's directory too.
+    ///
+    /// A failure on one path does not skip the rest or leak watches; the first error is returned
+    /// after updating the active watch set.
     pub fn watch(&mut self, files: &[PathBuf]) -> io::Result<()> {
         let mut watches = Vec::with_capacity(files.len() * 2);
+        let mut first_err = None;
         for file in files {
-            self.add_file(file, &mut watches)?;
+            if let Err(err) = self.add_file(file, &mut watches)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
         let kept: HashSet<libc::c_int> = watches.iter().map(|(wd, _)| *wd).collect();
         let dropped: HashSet<libc::c_int> = self
@@ -53,21 +61,39 @@ impl ConfigWatcher {
             unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
         }
         self.watches = watches;
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// The watches for one file. Watching a directory twice gives back the same descriptor.
     fn add_file(&self, file: &Path, watches: &mut Vec<(libc::c_int, Vec<u8>)>) -> io::Result<()> {
-        let Some(file_name) = file.file_name() else {
-            return Ok(());
+        let mut target = file;
+        let (parent, watch_name, missing_ancestor) = loop {
+            let Some(name) = target.file_name() else {
+                return Ok(());
+            };
+            let parent = match target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if parent.is_dir() {
+                let missing = target != file;
+                if missing && parent == Path::new("/") {
+                    return Ok(());
+                }
+                break (parent, name, missing);
+            }
+            // Stop if `parent` exists as a non-directory (e.g. `/dev/null/...`) or we cannot walk higher.
+            if std::fs::symlink_metadata(parent).is_ok()
+                || parent == target
+                || parent == Path::new(".")
+            {
+                return Ok(());
+            }
+            target = parent;
         };
-        let parent = match file.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if !parent.is_dir() {
-            return Ok(());
-        }
         let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
         let add_watch = |dir: &Path| -> io::Result<libc::c_int> {
             let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
@@ -80,22 +106,32 @@ impl ConfigWatcher {
                 Ok(wd)
             }
         };
+        let push_unique =
+            |watches: &mut Vec<(libc::c_int, Vec<u8>)>, wd: libc::c_int, name: &OsStr| {
+                let bytes = name.as_bytes();
+                if !watches.iter().any(|(existing_wd, existing)| {
+                    *existing_wd == wd && existing.as_slice() == bytes
+                }) {
+                    watches.push((wd, bytes.to_vec()));
+                }
+            };
 
         let wd = add_watch(parent)?;
-        watches.push((wd, file_name.as_bytes().to_vec()));
+        push_unique(watches, wd, watch_name);
 
         // Follow symlinks (e.g. Nix/dotfiles) so editing the target file also triggers hot reload.
-        if let Ok(canon) = std::fs::canonicalize(file)
+        if !missing_ancestor
+            && let Ok(canon) = std::fs::canonicalize(file)
             && let (Some(canon_parent), Some(canon_name)) = (canon.parent(), canon.file_name())
             && canon_parent.is_dir()
         {
             let parent_canon = std::fs::canonicalize(parent).ok();
             if parent_canon.as_deref() != Some(canon_parent) {
                 if let Ok(target_wd) = add_watch(canon_parent) {
-                    watches.push((target_wd, canon_name.as_bytes().to_vec()));
+                    push_unique(watches, target_wd, canon_name);
                 }
-            } else if canon_name.as_bytes() != file_name.as_bytes() {
-                watches.push((wd, canon_name.as_bytes().to_vec()));
+            } else if canon_name.as_bytes() != watch_name.as_bytes() {
+                push_unique(watches, wd, canon_name);
             }
         }
         Ok(())
@@ -216,6 +252,27 @@ mod tests {
         std::fs::write(&keys, "return { leader = 'ctrl+a' }").unwrap();
         assert!(watcher.drain_matches());
         std::fs::write(&config, "return {}").unwrap();
+        assert!(watcher.drain_matches());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creating_a_missing_module_subdirectory_triggers_reload() {
+        let dir = temp_dir("missing-subdir");
+        let config = dir.join("config.lua");
+        let missing_module = dir.join("lua/flash.lua");
+        let mut watcher = ConfigWatcher::new(&[config.clone(), missing_module.clone()])
+            .unwrap()
+            .unwrap();
+
+        // Creating the `lua/` subdirectory itself triggers a match so reload can upgrade the watch.
+        std::fs::create_dir_all(dir.join("lua")).unwrap();
+        assert!(watcher.drain_matches());
+
+        // Re-arming watches now watches `lua/flash.lua` directly.
+        watcher.watch(&[config, missing_module.clone()]).unwrap();
+        std::fs::write(&missing_module, "return { scope = 'pane' }\n").unwrap();
         assert!(watcher.drain_matches());
 
         let _ = std::fs::remove_dir_all(&dir);

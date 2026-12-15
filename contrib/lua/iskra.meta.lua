@@ -151,7 +151,7 @@
 
 ---@class iskra.Command
 ---@field run string|string[] A command line, or an argv list.
----@field in? "popup"|"split_horizontal"|"split_vertical"|"tab"
+---@field ["in"]? "popup"|"split_horizontal"|"split_vertical"|"tab"
 
 ---@class iskra.Theme
 ---@field name string

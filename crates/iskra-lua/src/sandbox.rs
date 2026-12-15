@@ -313,8 +313,6 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
         "sidebar",
         "copy_mode",
         "flash",
-        "notifications",
-        "agents",
         "graphics",
         "shader",
         "worktree",
@@ -330,6 +328,12 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
     keys.set("direct", lua.create_table()?)?;
     keys.set("leader_bindings", lua.create_table()?)?;
     cfg.set("keys", keys)?;
+    let notifications = lua.create_table()?;
+    notifications.set("approve_keys", lua.create_table()?)?;
+    cfg.set("notifications", notifications)?;
+    let agents = lua.create_table()?;
+    agents.set("adapters", lua.create_table()?)?;
+    cfg.set("agents", agents)?;
     Ok(cfg)
 }
 

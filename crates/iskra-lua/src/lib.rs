@@ -455,6 +455,8 @@ return {
                  local cfg = iskra.config()\n\
                  cfg.font.size = 15\n\
                  cfg.theme.chrome.active_border = nord.palette[5]\n\
+                 cfg.notifications.approve_keys.claude = 'y'\n\
+                 cfg.agents.adapters['claude-code'] = { bin = 'claude' }\n\
                  cfg.window.padding = #nord.palette\n\
                  cfg.shader.path = iskra.config_dir .. '/glow.glsl'\n\
                  return cfg",
@@ -476,9 +478,32 @@ return {
     }
 
     #[test]
+    fn a_shared_table_dag_stops_at_the_value_limit() {
+        let dir = Dir::new("dag");
+        let loaded = dir
+            .load(
+                "local t = { a = 1 }\n\
+                 for i = 1, 30 do t = { l = t, r = t } end\n\
+                 return { font = { size = 14 }, dag = t }\n",
+            )
+            .unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("remaining entries ignored")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
     fn config_lua_beside_config_toml_warns_that_the_toml_is_ignored() {
         let dir = Dir::new("shadow");
         dir.write("config.toml", "[font]\nsize = 20\n");
+        // Missing config.lua beside config.toml must not claim config.toml is shadowed.
+        let missing = load_config_file(&dir.0.join("config.lua")).unwrap();
+        assert!(missing.warnings.is_empty(), "{:?}", missing.warnings);
         let loaded = dir.load("return { font = { size = 13 } }").unwrap();
         assert_eq!(loaded.config.font.size, 13.0);
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
