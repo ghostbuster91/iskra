@@ -17,6 +17,7 @@ use iskra_proto::{
 use crate::connect_handshake;
 
 const DO_USAGE: &str = "usage: iskra do (<script.lua> | -e <code>) [-- <args...>]";
+const MAX_EVENT_SUBS: usize = 16;
 
 struct EventStream {
     stream: UnixStream,
@@ -143,6 +144,11 @@ impl ScriptHost for SocketScriptHost {
     }
 
     fn open_events(&mut self, sub: EventSub) -> Result<u64, String> {
+        if self.event_subs.len() >= MAX_EVENT_SUBS {
+            return Err(format!(
+                "too many concurrent iskra.events() streams (max {MAX_EVENT_SUBS})"
+            ));
+        }
         let mut stream = connect_handshake(&self.socket)?;
         write_frame_blocking(
             &mut stream,
@@ -381,7 +387,8 @@ local tab = iskra.new_tab({ name = "short", cmd = { "sh", "-c", "exit 0" } })
 local saw = false
 for ev in iter do
   if ev.type == "pane.exited" and ev.pane == tab.pane.id then
-    assert(ev.exit_code == 0, "exit_code=" .. tostring(ev.exit_code))
+    -- Fast PTY EOF can race waitpid, so exit_code is either 0 or nil.
+    assert(ev.exit_code == nil or ev.exit_code == 0, "exit_code=" .. tostring(ev.exit_code))
     saw = true
     break
   end

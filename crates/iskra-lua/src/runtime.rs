@@ -45,6 +45,14 @@ const NEW_SESSION_GRID: (u16, u16) = (80, 24);
 const MAX_PICK_ITEMS: usize = 10_000;
 /// Most arguments a `cmd` option may carry.
 const MAX_COMMAND_ARGS: usize = 1_024;
+/// Most concurrent `iskra.on` handlers in one Lua state.
+const MAX_EVENT_HANDLERS: usize = 128;
+/// Most filters in a single `iskra.on` or `iskra.events` list.
+const MAX_EVENT_FILTERS: usize = 64;
+/// Most target panes in a single `iskra.wait` call.
+const MAX_WAIT_PANES: usize = 256;
+/// Upper bound on `timeout` seconds passed to `iskra.wait` / `iskra.events`.
+const MAX_TIMEOUT_SECS: f64 = 86_400.0;
 
 /// One run of an action. The GUI numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,7 +151,7 @@ impl EventFilter {
 #[derive(Debug, Clone)]
 pub(crate) struct EventHandlerSpec {
     pub id: u64,
-    pub filter: EventFilter,
+    pub filters: Vec<EventFilter>,
 }
 
 /// Request from `iskra.wait(...)` in `iskra do` scripts.
@@ -312,11 +320,13 @@ impl LuaRuntime {
     pub fn server_event_filters(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
         for h in self.shared.handlers.borrow().iter() {
-            if let EventFilter::Server(filter) = &h.filter {
-                if filter == "*" {
-                    return vec!["*".to_string()];
+            for f in &h.filters {
+                if let EventFilter::Server(filter) = f {
+                    if filter == "*" {
+                        return vec!["*".to_string()];
+                    }
+                    set.insert(filter.clone());
                 }
-                set.insert(filter.clone());
             }
         }
         set.into_iter().collect()
@@ -333,13 +343,18 @@ impl LuaRuntime {
         *self.shared.window_session.borrow_mut() = session;
     }
 
+    /// Current GUI window session `(id, name)`, if known.
+    pub fn window_session(&self) -> Option<(u64, String)> {
+        self.shared.window_session.borrow().clone()
+    }
+
     /// Handler IDs (in registration order) matching a server event name such as `"status.changed"`.
     pub fn matching_server_handlers(&self, event_name: &str) -> Vec<u64> {
         self.shared
             .handlers
             .borrow()
             .iter()
-            .filter(|h| h.filter.matches_server(event_name))
+            .filter(|h| h.filters.iter().any(|f| f.matches_server(event_name)))
             .map(|h| h.id)
             .collect()
     }
@@ -351,7 +366,7 @@ impl LuaRuntime {
             .handlers
             .borrow()
             .iter()
-            .filter(|h| h.filter.matches_local(event_name))
+            .filter(|h| h.filters.iter().any(|f| f.matches_local(event_name)))
             .map(|h| h.id)
             .collect()
     }
@@ -625,7 +640,7 @@ fn register_action(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
     Ok(())
 }
 
-/// `iskra.on(filter, fn)` -> handler id.
+/// `iskra.on(filter, fn)` -> handler id. `filter` is a string or a non-empty list of strings.
 fn register_handler(lua: &Lua, shared: &Shared, filter: Value, func: Value) -> Result<u64, String> {
     if shared.script_mode {
         return Err(
@@ -633,17 +648,52 @@ fn register_handler(lua: &Lua, shared: &Shared, filter: Value, func: Value) -> R
                 .into(),
         );
     }
-    let Value::String(raw_filter) = filter else {
-        return Err("iskra.on: the first argument is an event filter string".into());
-    };
-    let raw = raw_filter.to_string_lossy();
-    let Some(parsed) = EventFilter::parse(&raw) else {
+    if shared.handlers.borrow().len() >= MAX_EVENT_HANDLERS {
         return Err(format!(
-            "iskra.on: unknown event filter `{raw}` (use a server event/category like \
-             \"status.changed\", \"pane.*\", or a local event like \"session.attached\", \
-             \"window.focused\", \"window.unfocused\")"
+            "iskra.on: cannot register more than {MAX_EVENT_HANDLERS} active event handlers"
         ));
+    }
+    let parse_one = |raw: &str| -> Result<EventFilter, String> {
+        EventFilter::parse(raw).ok_or_else(|| {
+            format!(
+                "iskra.on: unknown event filter `{raw}` (use a server event/category like \
+                 \"status.changed\", \"pane.*\", or a local event like \"session.attached\", \
+                 \"window.focused\", \"window.unfocused\")"
+            )
+        })
     };
+    let mut filters = Vec::new();
+    match filter {
+        Value::String(raw_filter) => {
+            filters.push(parse_one(&raw_filter.to_string_lossy())?);
+        }
+        Value::Table(tbl) => {
+            for item in tbl.sequence_values::<Value>() {
+                if filters.len() >= MAX_EVENT_FILTERS {
+                    return Err(format!(
+                        "iskra.on: filter list has more than {MAX_EVENT_FILTERS} entries"
+                    ));
+                }
+                let item = item.map_err(|e| describe(&e))?;
+                let Value::String(s) = item else {
+                    return Err("iskra.on: filter list entries must be strings".into());
+                };
+                let parsed = parse_one(&s.to_string_lossy())?;
+                if !filters.contains(&parsed) {
+                    filters.push(parsed);
+                }
+            }
+            if filters.is_empty() {
+                return Err("iskra.on: filter list must not be empty".into());
+            }
+        }
+        _ => {
+            return Err(
+                "iskra.on: the first argument must be an event filter string or list of strings"
+                    .into(),
+            );
+        }
+    }
     let Value::Function(func) = func else {
         return Err(format!(
             "iskra.on: the second argument must be a function, got {}",
@@ -659,7 +709,7 @@ fn register_handler(lua: &Lua, shared: &Shared, filter: Value, func: Value) -> R
     shared
         .handlers
         .borrow_mut()
-        .push(EventHandlerSpec { id, filter: parsed });
+        .push(EventHandlerSpec { id, filters });
     shared.handlers_changed.set(true);
     Ok(id)
 }
@@ -1077,7 +1127,7 @@ fn build_popup(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
     ))
 }
 
-fn build_set_theme(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
+fn build_set_theme(_shared: &Shared, args: MultiValue) -> Result<Pending, String> {
     let mut args = args.into_iter();
     let theme = match args.next() {
         None | Some(Value::Nil) => None,
@@ -1093,9 +1143,7 @@ fn build_set_theme(shared: &Shared, args: MultiValue) -> Result<Pending, String>
         }
     };
     let opts = Opts::new(table_arg(args.next(), "options")?, &["session"])?;
-    let session = opts
-        .string("session")?
-        .or_else(|| shared.default_session.clone());
+    let session = opts.string("session")?;
     Ok(server(
         WireRequest::SetTheme { session, theme },
         Answer::Nothing,
@@ -1108,6 +1156,18 @@ fn palette_to_wire(p: &ThemePalette) -> WireTheme {
         background: p.background,
         cursor: p.cursor,
         ansi_16: p.ansi_16,
+    }
+}
+
+fn parse_timeout(opts: &Opts) -> Result<Option<Duration>, String> {
+    match opts.number("timeout")? {
+        None => Ok(None),
+        Some(secs) if secs.is_finite() && secs > 0.0 && secs <= MAX_TIMEOUT_SECS => {
+            Ok(Some(Duration::from_secs_f64(secs)))
+        }
+        Some(_) => Err(format!(
+            "`timeout` must be a finite number of seconds between 0 and {MAX_TIMEOUT_SECS}"
+        )),
     }
 }
 
@@ -1129,13 +1189,19 @@ fn build_wait(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
                 targets.push(PaneId(id));
             } else {
                 for item in t.sequence_values::<Value>() {
+                    if targets.len() >= MAX_WAIT_PANES {
+                        return Err(format!("`panes` has more than {MAX_WAIT_PANES} entries"));
+                    }
                     let item = item.map_err(|e| describe(&e))?;
                     let id = positive_id(&item)
                         .or_else(|| handle_id(Some(item)))
                         .ok_or_else(|| {
                             "`panes` entries must be pane handles or positive ids".to_string()
                         })?;
-                    targets.push(PaneId(id));
+                    let pid = PaneId(id);
+                    if !targets.contains(&pid) {
+                        targets.push(pid);
+                    }
                 }
             }
         }
@@ -1150,14 +1216,17 @@ fn build_wait(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
     if targets.is_empty() {
         return Err("`panes` must name at least one pane".into());
     }
+    let stalled = opts.bool("stalled")?.unwrap_or(false);
     let mut states = Vec::new();
     match opts.get("states") {
         None => {
-            states.extend([
-                WireAgentState::Waiting,
-                WireAgentState::Done,
-                WireAgentState::Error,
-            ]);
+            if !stalled {
+                states.extend([
+                    WireAgentState::Waiting,
+                    WireAgentState::Done,
+                    WireAgentState::Error,
+                ]);
+            }
         }
         Some(Value::String(s)) => {
             let raw = s.to_string_lossy();
@@ -1166,7 +1235,10 @@ fn build_wait(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
             states.push(st);
         }
         Some(Value::Table(t)) => {
-            for item in t.sequence_values::<Value>() {
+            for (count, item) in t.sequence_values::<Value>().enumerate() {
+                if count >= 32 {
+                    return Err("`states` has too many entries".into());
+                }
                 let item = item.map_err(|e| describe(&e))?;
                 let Value::String(s) = item else {
                     return Err("`states` entries must be state names".into());
@@ -1186,13 +1258,11 @@ fn build_wait(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
             ));
         }
     }
-    let stalled = opts.bool("stalled")?.unwrap_or(false);
+    if states.is_empty() && !stalled {
+        return Err("`states` must name at least one state unless `stalled = true`".into());
+    }
     let any = opts.bool("any")?.unwrap_or(true);
-    let timeout = match opts.number("timeout")? {
-        None => None,
-        Some(secs) if secs > 0.0 => Some(Duration::from_secs_f64(secs)),
-        Some(_) => return Err("`timeout` must be a positive number of seconds".into()),
-    };
+    let timeout = parse_timeout(&opts)?;
     Ok(Pending {
         request: HostRequest::Wait(WaitRequest {
             targets,
@@ -1213,7 +1283,8 @@ fn build_open_events(shared: &Shared, args: MultiValue) -> Result<Pending, Strin
         table_arg(args.into_iter().next(), "options")?,
         &["filter", "filters", "session", "timeout"],
     )?;
-    let mut filters = Vec::new();
+    let mut filters = BTreeSet::new();
+    let mut wildcard = false;
     for key in ["filter", "filters"] {
         match opts.get(key) {
             None => {}
@@ -1221,10 +1292,17 @@ fn build_open_events(shared: &Shared, args: MultiValue) -> Result<Pending, Strin
                 let raw = s.to_string_lossy();
                 let norm = WireEventKind::normalize_filter(&raw)
                     .ok_or_else(|| format!("unknown event filter `{raw}`"))?;
-                filters.push(norm);
+                if norm == "*" {
+                    wildcard = true;
+                } else {
+                    filters.insert(norm);
+                }
             }
             Some(Value::Table(t)) => {
-                for item in t.sequence_values::<Value>() {
+                for (count, item) in t.sequence_values::<Value>().enumerate() {
+                    if count >= MAX_EVENT_FILTERS {
+                        return Err(format!("`{key}` has more than {MAX_EVENT_FILTERS} entries"));
+                    }
                     let item = item.map_err(|e| describe(&e))?;
                     let Value::String(s) = item else {
                         return Err(format!("`{key}` entries must be strings"));
@@ -1232,7 +1310,11 @@ fn build_open_events(shared: &Shared, args: MultiValue) -> Result<Pending, Strin
                     let raw = s.to_string_lossy();
                     let norm = WireEventKind::normalize_filter(&raw)
                         .ok_or_else(|| format!("unknown event filter `{raw}`"))?;
-                    filters.push(norm);
+                    if norm == "*" {
+                        wildcard = true;
+                    } else {
+                        filters.insert(norm);
+                    }
                 }
             }
             Some(other) => {
@@ -1243,11 +1325,12 @@ fn build_open_events(shared: &Shared, args: MultiValue) -> Result<Pending, Strin
             }
         }
     }
-    let timeout = match opts.number("timeout")? {
-        None => None,
-        Some(secs) if secs > 0.0 => Some(Duration::from_secs_f64(secs)),
-        Some(_) => return Err("`timeout` must be a positive number of seconds".into()),
+    let filters = if wildcard {
+        vec!["*".to_string()]
+    } else {
+        filters.into_iter().collect()
     };
+    let timeout = parse_timeout(&opts)?;
     Ok(Pending {
         request: HostRequest::OpenEvents(EventSub {
             session: opts.string("session")?,

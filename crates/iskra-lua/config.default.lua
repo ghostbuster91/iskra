@@ -160,3 +160,23 @@ return {
     -- },
   },
 }
+
+-- Optional: register custom workspace actions (bind with "lua:<name>" or run from the palette)
+-- and reactive event handlers. See share/iskra/lua/iskra.meta.lua for the full API.
+--
+-- iskra.action("agent-workspace", {
+--   title = "Workspace: Agent + Shell",
+--   run = function(ctx)
+--     local tab = iskra.new_tab({ name = "work", cwd = ctx.cwd })
+--     tab.pane:split("horizontal", { ratio = 0.6, env = { AGENT_PANE = tab.pane.id } })
+--   end,
+-- })
+--
+-- iskra.on("status.changed", function(ev)
+--   if ev.session ~= iskra.window.session_id() then return end
+--   if ev.state == "waiting" then
+--     iskra.window.set_chrome({ active_border = "#e0af68" })
+--   elseif ev.state == "working" or ev.state == "done" then
+--     iskra.window.reset_chrome()
+--   end
+-- end)

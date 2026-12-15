@@ -3129,3 +3129,66 @@ return {}
     h.type_text("echo after-storm\n");
     h.wait_line("after-storm");
 }
+
+#[test]
+fn lua_session_theme_override_transitions_to_global_and_resets() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("sess-nord", function()
+  iskra.window.set_theme("nord", { scope = "session" })
+end)
+iskra.action("global-gruvbox", function()
+  iskra.window.set_theme("gruvbox")
+end)
+iskra.action("reset", function()
+  iskra.window.reset_theme()
+end)
+return {
+  theme = { name = "kanagawa" },
+  keys = { leader_bindings = { s = "lua:sess-nord", g = "lua:global-gruvbox", r = "lua:reset" } },
+}
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "lua_session_theme_override_transitions_to_global_and_resets",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let pane = h.core().focused_pane.expect("focused pane");
+    let bg = |name: &str| {
+        let c = iskra_config::theme_file::resolve_theme(name)
+            .unwrap()
+            .background;
+        iskra_vt::Rgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    };
+
+    h.key("ctrl+b");
+    h.key("s");
+    h.wait_until("session override sets pane to nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+
+    // Switching from a session-scoped theme to a global theme clears the session override first,
+    // so the pane updates to gruvbox rather than staying stuck on nord.
+    h.key("ctrl+b");
+    h.key("g");
+    h.wait_until("global theme replaces session override", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("gruvbox")).then_some(())
+    });
+
+    // Session override followed by reset_theme restores the config's kanagawa palette.
+    h.key("ctrl+b");
+    h.key("s");
+    h.wait_until("session override sets pane to nord again", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("r");
+    h.wait_until("reset restores kanagawa", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("kanagawa")).then_some(())
+    });
+}

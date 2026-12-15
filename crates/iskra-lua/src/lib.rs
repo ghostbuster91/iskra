@@ -1279,7 +1279,7 @@ return {}
             fn open_events(&mut self, _: EventSub) -> Result<u64, String> {
                 Ok(1)
             }
-            fn next_event(&mut self, _: u64) -> Result<Option<WireEvent>, String> {
+            fn next_event(&mut self, _: u64) -> Result<Option<iskra_proto::WireEvent>, String> {
                 Ok(self.events.pop_front())
             }
         }
@@ -1352,6 +1352,134 @@ assert(seen == 1)
         .unwrap_err();
         assert!(err.contains("only available inside iskra-gui"), "{err}");
         let _ = WireAgentState::Done;
+    }
+
+    #[test]
+    fn event_filter_lists_handler_cap_and_script_validation_guardrails() {
+        let dir = Dir::new("guardrails");
+        // Filter list in `iskra.on` matches every listed event.
+        let path = dir.write(
+            "config.lua",
+            r#"
+local iskra = require("iskra")
+iskra.on({ "status.changed", "status.stalled", "window.focused" }, function(ev)
+  iskra.window.toast(ev.type)
+end)
+return {}
+"#,
+        );
+        let loaded = load_config_file(&path).unwrap();
+        let rt = loaded.runtime.unwrap();
+        assert_eq!(
+            rt.server_event_filters(),
+            vec!["status.changed".to_string(), "status.stalled".to_string()]
+        );
+        assert_eq!(rt.matching_server_handlers("status.changed").len(), 1);
+        assert_eq!(rt.matching_server_handlers("status.stalled").len(), 1);
+        assert_eq!(rt.matching_local_handlers("window.focused").len(), 1);
+
+        // Registering past the handler cap errors cleanly instead of growing unboundedly.
+        let too_many = dir.write(
+            "many.lua",
+            r#"
+local iskra = require("iskra")
+for _ = 1, 200 do
+  iskra.on("pane.exited", function() end)
+end
+return {}
+"#,
+        );
+        let err = load_config_file(&too_many).unwrap_err();
+        assert!(err.message.contains("active event handlers"), "{err:?}");
+
+        // Non-finite / huge timeouts never panic `Duration::from_secs_f64`; `stalled = true`
+        // without `states` leaves `states` empty; `iskra.set_theme("nord")` defaults to global.
+        struct InspectHost {
+            last_wait: Option<WaitRequest>,
+            last_req: Option<WireRequest>,
+        }
+        impl ScriptHost for InspectHost {
+            fn request(&mut self, request: WireRequest) -> Result<WireReply, String> {
+                self.last_req = Some(request);
+                Ok(WireReply::Ok)
+            }
+            fn prompt(&mut self, _: WireUiPromptKind) -> Result<WireUiPromptResult, String> {
+                Err("unexpected prompt".to_string())
+            }
+            fn wait(&mut self, wait: WaitRequest) -> Result<WaitOutcome, String> {
+                self.last_wait = Some(wait);
+                Ok(WaitOutcome::TimedOut)
+            }
+            fn open_events(&mut self, _: EventSub) -> Result<u64, String> {
+                Ok(1)
+            }
+            fn next_event(&mut self, _: u64) -> Result<Option<iskra_proto::WireEvent>, String> {
+                Ok(None)
+            }
+        }
+        let mut host = InspectHost {
+            last_wait: None,
+            last_req: None,
+        };
+        let err = run_script(
+            b"require('iskra').wait({ panes = { 1 }, timeout = math.huge })",
+            "inf.lua",
+            &dir.0,
+            &[],
+            ScriptEnv::default(),
+            &mut host,
+        )
+        .unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
+
+        let err = run_script(
+            b"require('iskra').wait({ panes = { 1 }, timeout = 1e30 })",
+            "huge.lua",
+            &dir.0,
+            &[],
+            ScriptEnv::default(),
+            &mut host,
+        )
+        .unwrap_err();
+        assert!(err.contains("finite number of seconds"), "{err}");
+
+        let err = run_script(
+            b"require('iskra').events({ timeout = 0 / 0 })",
+            "nan.lua",
+            &dir.0,
+            &[],
+            ScriptEnv::default(),
+            &mut host,
+        )
+        .unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
+
+        run_script(
+            b"local iskra = require('iskra'); iskra.wait({ panes = 7, stalled = true }); iskra.set_theme('nord')",
+            "ok.lua",
+            &dir.0,
+            &[],
+            ScriptEnv {
+                session: Some("dev".to_string()),
+                tab: None,
+                pane: None,
+            },
+            &mut host,
+        )
+        .unwrap();
+        let w = host.last_wait.unwrap();
+        assert!(w.stalled && w.states.is_empty(), "{w:?}");
+        assert!(
+            matches!(
+                host.last_req,
+                Some(WireRequest::SetTheme {
+                    session: None,
+                    theme: Some(_)
+                })
+            ),
+            "{:?}",
+            host.last_req
+        );
     }
 
     #[test]

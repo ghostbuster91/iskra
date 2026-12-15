@@ -3499,6 +3499,9 @@ impl ServerState {
 
     fn apply_theme_to_session(&mut self, session_id: SessionId, theme: Option<Theme>) {
         if let Some(session) = self.sessions.get_mut(&session_id) {
+            if session.theme_override.is_none() && theme.is_none() {
+                return;
+            }
             session.theme_override = theme;
         } else {
             return;

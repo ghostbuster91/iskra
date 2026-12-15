@@ -2829,11 +2829,16 @@ fn main() {
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
         Some("do") => lua_do::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("theme") => {
+            const THEME_USAGE: &str = "usage: iskra theme (<name>|reset|list) [--session S] | iskra theme import <file> [--name N] [--force]";
             let mut target: Option<&str> = None;
             let mut session: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "-h" | "--help" => {
+                        println!("{THEME_USAGE}");
+                        return;
+                    }
                     "--session" | "-s" => {
                         session = Some(
                             args.get(i + 1)
@@ -2850,10 +2855,18 @@ fn main() {
                         target = Some(other);
                         i += 1;
                     }
-                    other => fail(format!("unexpected argument `{other}` for `iskra theme`")),
+                    other => fail(format!(
+                        "unexpected argument `{other}` for `iskra theme`\n{THEME_USAGE}"
+                    )),
                 }
             }
-            let target = target.unwrap_or("list");
+            let target = match target {
+                Some(t) => t,
+                None if session.is_some() => {
+                    fail(format!("missing theme name (or `reset`)\n{THEME_USAGE}"))
+                }
+                None => "list",
+            };
             if target == "list" || target == "--list" {
                 print_themes();
             } else if target == "reset" {

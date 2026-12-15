@@ -139,8 +139,11 @@ pub enum PendingRequest {
 pub struct WindowOverride {
     /// The theme the config gave, while an action shows another.
     pub theme_base: Option<ThemePalette>,
-    /// Whether the active theme override was applied globally or only to the attached session.
-    pub theme_scope: ThemeScope,
+    /// Whether this window changed the daemon's global theme since `theme_base` was captured.
+    pub theme_global_dirty: bool,
+    /// Session name if the active theme override was applied with `scope = "session"`;
+    /// `None` when no per-session override is held.
+    pub theme_session: Option<String>,
     /// Laid over the config's `[theme.chrome]`.
     pub chrome: ChromeOverrides,
     /// The shader file in place of the config's (`Some(None)`: none).
@@ -4582,7 +4585,21 @@ impl AppCore {
     pub fn commit_theme(&mut self, palette: ThemePalette) {
         // A theme picked by hand is the one `iskra.window.reset_theme` returns to from now on.
         self.window_override.theme_base = None;
-        self.window_override.theme_scope = ThemeScope::Global;
+        self.window_override.theme_global_dirty = false;
+        if let Some(prev) = self.window_override.theme_session.take()
+            && prev != self.session_name
+        {
+            let _ = self.client.send(&ClientMsg::SetTheme {
+                session: Some(prev),
+                theme: None,
+            });
+        }
+        // Clear any per-session override on the attached session so the global pick reaches its
+        // panes too (no-op on the server when no override exists).
+        let _ = self.client.send(&ClientMsg::SetTheme {
+            session: Some(self.session_name.clone()),
+            theme: None,
+        });
         self.apply_local_theme(palette);
         let _ = self.client.send(&ClientMsg::SetTheme {
             session: None,
@@ -5629,10 +5646,15 @@ impl AppCore {
     /// The config loaded again: its new Lua state replaces the old one, whose runs end, and
     /// what actions changed about the window goes back to the config's.
     fn replace_lua(&mut self, runtime: Option<LuaRuntime>) {
+        let prev_session = self
+            .layout
+            .as_ref()
+            .map(|l| (l.session.0, l.session_name.clone()))
+            .or_else(|| self.lua.as_ref().and_then(LuaRuntime::window_session));
         if let Some(rt) = runtime.as_ref()
-            && let Some(layout) = self.layout.as_ref()
+            && let Some(sess) = prev_session
         {
-            rt.set_window_session(Some((layout.session.0, layout.session_name.clone())));
+            rt.set_window_session(Some(sess));
         }
         self.lua = runtime;
         self.lua_generation += 1;
@@ -5645,9 +5667,10 @@ impl AppCore {
         ) {
             self.modal = None;
         }
-        // If a Lua action set a per-session theme override, clear it on reload.
+        // If a Lua action set a per-session theme override on the attached session, clear it on
+        // reload so the config's palette comes back on its panes.
         if self.window_override.theme_base.is_some()
-            && self.window_override.theme_scope == ThemeScope::Session
+            && self.window_override.theme_session.as_deref() == Some(self.session_name.as_str())
         {
             let _ = self.client.send(&ClientMsg::SetTheme {
                 session: Some(self.session_name.clone()),
@@ -5775,15 +5798,28 @@ impl AppCore {
                         .clone();
                     self.window_override.theme_base = Some(base);
                 }
-                self.window_override.theme_scope = scope;
                 if let Some(preview) = self.theme_preview.as_mut() {
                     preview.original = palette.clone();
                     preview.shown = palette.name.clone();
                 }
                 self.apply_local_theme(palette);
                 let session = match scope {
-                    ThemeScope::Global => None,
-                    ThemeScope::Session => Some(self.session_name.clone()),
+                    ThemeScope::Global => {
+                        // Clear any earlier per-session override set by this window so the
+                        // global theme actually applies to its panes.
+                        if let Some(prev) = self.window_override.theme_session.take() {
+                            let _ = self.client.send(&ClientMsg::SetTheme {
+                                session: Some(prev),
+                                theme: None,
+                            });
+                        }
+                        self.window_override.theme_global_dirty = true;
+                        None
+                    }
+                    ThemeScope::Session => {
+                        self.window_override.theme_session = Some(self.session_name.clone());
+                        Some(self.session_name.clone())
+                    }
                 };
                 let _ = self.client.send(&ClientMsg::SetTheme {
                     session,
@@ -5793,23 +5829,27 @@ impl AppCore {
             }
             WindowCommand::ResetTheme => {
                 if let Some(base) = self.window_override.theme_base.take() {
-                    let scope = std::mem::take(&mut self.window_override.theme_scope);
+                    let prev_session = self.window_override.theme_session.take();
+                    let global_dirty = std::mem::take(&mut self.window_override.theme_global_dirty);
                     if let Some(preview) = self.theme_preview.as_mut() {
                         preview.original = base.clone();
                         preview.shown = base.name.clone();
                     }
                     self.apply_local_theme(base);
-                    let msg = match scope {
-                        ThemeScope::Global => ClientMsg::SetTheme {
+                    if let Some(s) = prev_session
+                        && s == self.session_name
+                    {
+                        let _ = self.client.send(&ClientMsg::SetTheme {
+                            session: Some(s),
+                            theme: None,
+                        });
+                    }
+                    if global_dirty {
+                        let _ = self.client.send(&ClientMsg::SetTheme {
                             session: None,
                             theme: Some(self.config.wire_theme()),
-                        },
-                        ThemeScope::Session => ClientMsg::SetTheme {
-                            session: Some(self.session_name.clone()),
-                            theme: None,
-                        },
-                    };
-                    let _ = self.client.send(&msg);
+                        });
+                    }
                     self.request_redraw();
                 }
             }
