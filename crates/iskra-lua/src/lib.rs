@@ -8,6 +8,9 @@
 //!
 //! Only `iskra-gui` and `iskra` link this crate. The daemon never runs Lua: a client that
 //! evaluated a config sends the daemon its part with `ClientMsg::ApplyServerConfig`.
+//!
+//! A config can also register actions (`iskra.action`): the state it ran in then lives on as a
+//! [`LuaRuntime`], which the GUI uses to run them (ADR-0023).
 
 // A Lua error in a user's config must end as a message, never as a panic in the GUI.
 #![deny(
@@ -20,6 +23,7 @@
 )]
 
 mod convert;
+mod runtime;
 mod sandbox;
 
 use std::fmt;
@@ -27,20 +31,32 @@ use std::path::{Path, PathBuf};
 
 use iskra_config::{Config, ConfigFormat, shadowed_config_warning};
 
-/// Most memory one evaluation of a config may hold.
+pub use runtime::{
+    ActionContext, HostRequest, LuaRuntime, PaneInfo, Resume, Step, TaskId, WindowCommand,
+};
+
+/// Most memory a config and its actions may hold.
 pub const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 /// Most Lua VM instructions one evaluation of a config may run: well under a second, and far
 /// more than any config needs.
 pub const INSTRUCTION_BUDGET: u64 = 10_000_000;
+/// Most Lua VM instructions an action may run between two waits (its start, each answer from
+/// the daemon or the user): a few milliseconds of the GUI's loop.
+pub const STEP_BUDGET: u64 = 1_000_000;
+/// Most runs of actions that may wait for an answer at once.
+pub const MAX_WAITING_ACTIONS: usize = 16;
 
 /// A config that loaded, possibly with warnings about settings that were left at defaults.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct LoadedConfig {
     pub config: Config,
     pub warnings: Vec<String>,
     /// The files the config was read from, to watch for changes: the config file first, then
     /// every module it `require`d.
     pub files: Vec<PathBuf>,
+    /// The Lua state of a `config.lua` that registered actions, to run them; `None` for a
+    /// `config.toml` or a `config.lua` that registered none.
+    pub runtime: Option<LuaRuntime>,
 }
 
 /// A config that could not be loaded at all.
@@ -70,6 +86,7 @@ pub fn load_config_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
                 config,
                 warnings,
                 files: vec![path.to_path_buf()],
+                runtime: None,
             },
             Err(message) => {
                 return Err(ConfigError {
@@ -96,6 +113,7 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
                 config: Config::default(),
                 warnings: Vec::new(),
                 files: vec![path.to_path_buf()],
+                runtime: None,
             });
         }
         Err(e) => {
@@ -116,10 +134,18 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
     let mut files = vec![path.to_path_buf()];
     files.extend(evaluated.modules);
     match evaluated.result {
-        Ok((tree, mut warnings)) => {
-            let (config, schema_warnings) = Config::from_table(&tree);
+        Ok(sandbox::Ran {
+            lua,
+            shared,
+            tree,
+            mut warnings,
+        }) => {
+            let runtime = LuaRuntime::new(lua, shared);
+            let actions = runtime.actions();
+            let (config, schema_warnings) = Config::from_table_with_actions(&tree, actions);
             warnings.extend(schema_warnings);
             Ok(LoadedConfig {
+                runtime: (!config.lua_actions.is_empty()).then_some(runtime),
                 config,
                 warnings,
                 files,
@@ -406,6 +432,7 @@ return {
             .load(
                 "assert(io == nil and os.execute == nil and os.exit == nil and os.remove == nil)\n\
                  assert(dofile == nil and loadfile == nil and debug == nil and package == nil)\n\
+                 assert(coroutine == nil, 'only the action API yields')\n\
                  assert(os.getenv('HOME') == require('iskra').env('HOME'))\n\
                  assert(load(string.dump(function() return 1 end)) == nil, 'bytecode is refused')\n\
                  assert(load('return 1 + 1')() == 2, 'text chunks load')\n\
@@ -508,6 +535,525 @@ return {
         assert_eq!(loaded.config.font.size, 13.0);
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
         assert!(loaded.warnings[0].contains("config.toml is ignored"));
+    }
+
+    use iskra_config::{ConfigAction, NamedLuaAction};
+    use iskra_proto::{
+        PaneId, SessionId, SplitAxis, TabId, WireReply, WireRequest, WireUiPromptKind,
+        WireUiPromptResult,
+    };
+    use std::time::Duration;
+
+    /// A loaded config's runtime, and a run of one of its actions driven as the GUI drives it.
+    struct Run {
+        runtime: LuaRuntime,
+        task: TaskId,
+        step: Step,
+    }
+
+    impl Run {
+        fn start(dir: &Dir, lua: &str, action: &str) -> Self {
+            let loaded = dir.load(lua).unwrap();
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            let mut runtime = loaded.runtime.expect("the config registered actions");
+            let ctx = ActionContext {
+                session: Some((1, "main".to_string())),
+                tab: Some((2, 1, "src".to_string())),
+                pane: Some(PaneInfo {
+                    id: 3,
+                    title: "zsh".to_string(),
+                    cwd: Some("/work/repo".to_string()),
+                    foreground: Some("zsh".to_string()),
+                    agent: None,
+                }),
+            };
+            let task = TaskId(1);
+            let step = runtime.start(task, action, &ctx);
+            Self {
+                runtime,
+                task,
+                step,
+            }
+        }
+
+        /// The request the action waits on now.
+        fn request(&self) -> WireRequest {
+            match &self.step {
+                Step::Waiting(HostRequest::Server(request)) => request.clone(),
+                other => panic!("expected a request to the server, got {other:?}"),
+            }
+        }
+
+        fn reply(&mut self, reply: WireReply) {
+            self.step = self.runtime.resume(self.task, Resume::Reply(reply));
+        }
+
+        fn created(&mut self, tab: u64, pane: u64) {
+            self.reply(WireReply::PaneCreated {
+                session: SessionId(1),
+                tab: TabId(tab),
+                pane: PaneId(pane),
+            });
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn an_action_builds_a_workspace_one_answered_request_at_a_time() {
+        let dir = Dir::new("workspace");
+        let lua = r#"
+local iskra = require("iskra")
+iskra.action("agent-workspace", {
+  title = "Workspace: agent + review",
+  run = function(ctx)
+    local tab = iskra.new_tab({ name = "work", cwd = ctx.cwd })
+    local agent = tab.pane
+    local review = agent:split("horizontal", {
+      ratio = 0.6, cmd = "codex --full-auto", env = { AGENT_PANE = agent.id },
+    })
+    local logs = review:split("vertical", { cmd = { "docker", "compose", "logs", "-f" } })
+    assert(agent:send("claude\n"))
+    agent:focus()
+    iskra.window.toast("Workspace ready", string.format("%d %d %d", agent.id, review.id, logs.id))
+  end,
+})
+return { keys = { leader_bindings = { W = "lua:agent-workspace" } } }
+"#;
+        let mut run = Run::start(&dir, lua, "agent-workspace");
+        assert_eq!(
+            run.request(),
+            WireRequest::NewTab {
+                session: None,
+                name: Some("work".to_string()),
+                cwd: Some("/work/repo".to_string()),
+                command: None,
+                env: Vec::new(),
+                focus: true,
+            }
+        );
+        run.created(10, 11);
+        assert_eq!(
+            run.request(),
+            WireRequest::SplitPane {
+                session: None,
+                pane: Some(PaneId(11)),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.6,
+                cwd: None,
+                command: Some(vec!["codex".to_string(), "--full-auto".to_string()]),
+                env: env(&[("AGENT_PANE", "11")]),
+                focus: false,
+            }
+        );
+        run.created(10, 12);
+        let WireRequest::SplitPane {
+            pane: Some(PaneId(12)),
+            axis: SplitAxis::Vertical,
+            command: Some(command),
+            ..
+        } = run.request()
+        else {
+            panic!("expected the review pane split: {:?}", run.request());
+        };
+        assert_eq!(command, ["docker", "compose", "logs", "-f"]);
+        run.created(10, 13);
+        assert!(matches!(
+            run.request(),
+            WireRequest::SendText { pane: PaneId(11), ref text, bracketed: false, .. }
+                if text == "claude\n"
+        ));
+        run.reply(WireReply::Ok);
+        assert_eq!(run.request(), WireRequest::FocusPane { pane: PaneId(11) });
+        run.reply(WireReply::Ok);
+        assert_eq!(run.step, Step::Finished);
+        assert_eq!(
+            run.runtime.take_commands(),
+            vec![WindowCommand::Toast {
+                title: "Workspace ready".to_string(),
+                body: "11 12 13".to_string(),
+                duration: Duration::from_secs(3),
+            }]
+        );
+        assert_eq!(run.runtime.waiting(), 0);
+    }
+
+    #[test]
+    fn a_config_registers_actions_that_keys_and_the_palette_name() {
+        let dir = Dir::new("register");
+        let loaded = dir
+            .load(
+                "local iskra = require('iskra')\n\
+                 iskra.action('tint', function() end)\n\
+                 iskra.action('ws', { title = 'Workspace', run = function() end })\n\
+                 return { keys = { direct = { ['ctrl+shift+w'] = 'lua:ws' } } }",
+            )
+            .unwrap();
+        assert_eq!(
+            loaded.config.lua_actions,
+            vec![
+                NamedLuaAction {
+                    name: "tint".to_string(),
+                    title: None
+                },
+                NamedLuaAction {
+                    name: "ws".to_string(),
+                    title: Some("Workspace".to_string())
+                },
+            ]
+        );
+        assert_eq!(loaded.config.keys.direct[0].1, ConfigAction::LuaAction(1));
+        assert!(loaded.runtime.is_some());
+
+        // No actions, no state kept.
+        assert!(dir.load("return {}").unwrap().runtime.is_none());
+
+        let err = dir
+            .load(
+                "local iskra = require('iskra')\n\
+                 iskra.action('a', function() end)\n\
+                 iskra.action('a', function() end)\n\
+                 return {}",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.message,
+            "config.lua:3: iskra.action: `a` is registered twice"
+        );
+        let err = dir
+            .load("require('iskra').action('a', { run = function() end, titel = 'x' })\nreturn {}")
+            .unwrap_err();
+        assert!(
+            err.message.contains("unknown option `titel`"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn what_waits_or_changes_the_window_runs_only_in_an_action() {
+        let dir = Dir::new("load-time");
+        let err = dir
+            .load("local iskra = require('iskra')\niskra.new_tab({})\nreturn {}")
+            .unwrap_err();
+        assert!(
+            err.message
+                .starts_with("config.lua:2: iskra.new_tab can only be called while an action runs"),
+            "{}",
+            err.message
+        );
+        let err = dir
+            .load("local iskra = require('iskra')\niskra.window.set_chrome({})\nreturn {}")
+            .unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "config.lua:2: iskra.window.set_chrome can only be called while an action runs"
+            ),
+            "{}",
+            err.message
+        );
+        // A callback that cannot be suspended cannot wait either.
+        let lua = "local iskra = require('iskra')\n\
+                   iskra.action('a', function()\n\
+                     table.sort({ 1, 2 }, function(x, y) iskra.overview() return x < y end)\n\
+                   end)\nreturn {}";
+        let run = Run::start(&dir, lua, "a");
+        assert!(
+            matches!(&run.step, Step::Failed(m) if m.contains("iskra.overview can only be called")),
+            "{:?}",
+            run.step
+        );
+    }
+
+    #[test]
+    fn a_failure_ends_the_run_with_the_line_that_caused_it() {
+        let dir = Dir::new("failures");
+        let lua = "local iskra = require('iskra')\n\
+                   iskra.action('bad-axis', function(ctx)\n\
+                     ctx.pane:split('sideways')\n\
+                   end)\n\
+                   iskra.action('typo', function(ctx)\n\
+                     ctx.pane:split('vertical', { comand = 'htop' })\n\
+                   end)\n\
+                   iskra.action('refused', function(ctx)\n\
+                     local ok, why = ctx.pane:send('y', { unless_waiting = true })\n\
+                     assert(not ok and why == 'agent_waiting')\n\
+                     ctx.pane:focus()\n\
+                   end)\n\
+                   iskra.action('reserved', function()\n\
+                     iskra.new_tab({ env = { ISKRA_PANE = '1' } })\n\
+                   end)\n\
+                   return {}";
+        let run = Run::start(&dir, lua, "bad-axis");
+        assert!(
+            matches!(&run.step, Step::Failed(m) if m.starts_with("config.lua:3: pane:split: the axis is")),
+            "{:?}",
+            run.step
+        );
+        let run = Run::start(&dir, lua, "typo");
+        assert!(
+            matches!(&run.step, Step::Failed(m) if m.starts_with("config.lua:6: pane:split: unknown option `comand`")),
+            "{:?}",
+            run.step
+        );
+        let run = Run::start(&dir, lua, "reserved");
+        assert!(
+            matches!(&run.step, Step::Failed(m) if m.contains("`ISKRA_PANE` is set by iskra")),
+            "{:?}",
+            run.step
+        );
+        let mut run = Run::start(&dir, lua, "refused");
+        run.reply(WireReply::SendRefused {
+            pane: PaneId(3),
+            reason: "agent_waiting".to_string(),
+        });
+        assert_eq!(run.request(), WireRequest::FocusPane { pane: PaneId(3) });
+        // The daemon's error is raised where the action waited.
+        run.reply(WireReply::Error {
+            message: "pane 3 not found".to_string(),
+        });
+        assert_eq!(
+            run.step,
+            Step::Failed("config.lua:11: pane:focus: pane 3 not found".to_string())
+        );
+    }
+
+    #[test]
+    fn an_endless_loop_in_an_action_ends_and_the_next_run_has_a_fresh_budget() {
+        let dir = Dir::new("action-loop");
+        let lua = "local iskra = require('iskra')\n\
+                   iskra.action('spin', function()\n\
+                     while true do pcall(function() while true do end end) end\n\
+                   end)\n\
+                   iskra.action('work', function(ctx)\n\
+                     for _ = 1, 3 do\n\
+                       local n = 0\n\
+                       for i = 1, 50000 do n = n + i end\n\
+                       ctx.pane:capture({ lines = 5 })\n\
+                     end\n\
+                   end)\n\
+                   return {}";
+        let mut run = Run::start(&dir, lua, "spin");
+        assert!(
+            matches!(&run.step, Step::Failed(m) if m.contains("the action ran too long")),
+            "{:?}",
+            run.step
+        );
+        // Each wait for the daemon starts a new budget: work spread over steps runs to its end.
+        run.step = run.runtime.start(
+            TaskId(2),
+            "work",
+            &ActionContext {
+                pane: Some(PaneInfo {
+                    id: 3,
+                    ..PaneInfo::default()
+                }),
+                ..ActionContext::default()
+            },
+        );
+        run.task = TaskId(2);
+        for _ in 0..3 {
+            assert_eq!(
+                run.request(),
+                WireRequest::CapturePane {
+                    pane: PaneId(3),
+                    lines: Some(5)
+                }
+            );
+            run.reply(WireReply::CapturedText {
+                pane: PaneId(3),
+                text: String::new(),
+            });
+        }
+        assert_eq!(run.step, Step::Finished);
+    }
+
+    #[test]
+    fn an_action_asks_the_user_and_reads_nil_when_they_cancel() {
+        let dir = Dir::new("prompt");
+        let lua = r##"
+local iskra = require("iskra")
+iskra.action("name-tab", function(ctx)
+  local name = iskra.ui.input({ prompt = "Tab name", default = ctx.tab.name, required = true })
+  if not name then return end
+  local branch, index = iskra.ui.pick({
+    prompt = "Branch", items = { "main", { value = "dev", label = "Development", detail = "daily" } },
+  })
+  ctx.tab:rename(name .. "@" .. branch .. "#" .. index)
+end)
+return {}
+"##;
+        let mut run = Run::start(&dir, lua, "name-tab");
+        assert_eq!(
+            run.step,
+            Step::Waiting(HostRequest::Prompt(WireUiPromptKind::Input {
+                title: "Tab name".to_string(),
+                placeholder: None,
+                initial_value: "src".to_string(),
+                confirm_label: None,
+                password: false,
+                required: true,
+            }))
+        );
+        run.step = run.runtime.resume(
+            run.task,
+            Resume::Prompt(WireUiPromptResult::Cancelled {
+                reason: "escape".to_string(),
+            }),
+        );
+        assert_eq!(run.step, Step::Finished, "a cancelled prompt is nil");
+
+        let mut run = Run::start(&dir, lua, "name-tab");
+        run.step = run.runtime.resume(
+            run.task,
+            Resume::Prompt(WireUiPromptResult::Submitted {
+                values: vec!["api".to_string()],
+                indices: Vec::new(),
+            }),
+        );
+        let Step::Waiting(HostRequest::Prompt(WireUiPromptKind::Pick { options, .. })) = &run.step
+        else {
+            panic!("expected the pick: {:?}", run.step);
+        };
+        assert_eq!(options[1].label, "Development");
+        assert_eq!(options[1].value, "dev");
+        run.step = run.runtime.resume(
+            run.task,
+            Resume::Prompt(WireUiPromptResult::Submitted {
+                values: vec!["dev".to_string()],
+                indices: vec![1],
+            }),
+        );
+        assert_eq!(
+            run.request(),
+            WireRequest::RenameTab {
+                tab: TabId(2),
+                name: "api@dev#2".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn window_colors_are_read_like_the_config_and_wrong_ones_fail() {
+        let dir = Dir::new("window");
+        let lua = r##"
+local iskra = require("iskra")
+iskra.action("alert", function()
+  iskra.window.set_chrome({ active_border = "#ff0055", inactive_dim_alpha = 0.2 })
+  iskra.window.set_theme("nord")
+  iskra.window.set_theme({ name = "nord", background = "#000000" })
+  iskra.window.set_shader("crt.glsl")
+  iskra.action_run("toggle_sidebar")
+  iskra.window.reset_chrome()
+end)
+iskra.action("typo", function() iskra.window.set_chrome({ active_bordr = "#ff0055" }) end)
+iskra.action("not-a-color", function() iskra.window.set_chrome({ accent = "red" }) end)
+return {}
+"##;
+        let mut run = Run::start(&dir, lua, "alert");
+        assert_eq!(run.step, Step::Finished);
+        let commands = run.runtime.take_commands();
+        let WindowCommand::SetChrome(chrome) = &commands[0] else {
+            panic!("{commands:?}");
+        };
+        assert_eq!(
+            chrome
+                .active_border
+                .map(iskra_config::format_hex_rgb)
+                .as_deref(),
+            Some("#ff0055")
+        );
+        assert_eq!(chrome.inactive_dim_alpha, Some(0.2));
+        assert_eq!(chrome.accent, None);
+        let nord = ThemePalette::nord();
+        assert_eq!(commands[1], WindowCommand::SetTheme(nord.clone()));
+        let WindowCommand::SetTheme(dark) = &commands[2] else {
+            panic!("{commands:?}");
+        };
+        assert_eq!(dark.ansi_16, nord.ansi_16);
+        assert_eq!(iskra_config::format_hex_rgb(dark.background), "#000000");
+        assert_eq!(
+            commands[3..],
+            [
+                WindowCommand::SetShader(Some("crt.glsl".to_string())),
+                WindowCommand::Run(ConfigAction::ToggleSidebar),
+                WindowCommand::ResetChrome,
+            ]
+        );
+
+        for action in ["typo", "not-a-color"] {
+            let run = Run::start(&dir, lua, action);
+            assert!(
+                matches!(&run.step, Step::Failed(m) if m.contains("iskra.window.set_chrome: ")),
+                "{action}: {:?}",
+                run.step
+            );
+        }
+    }
+
+    #[test]
+    fn the_overview_hands_back_panes_an_action_can_address() {
+        use iskra_proto::{PaneOverview, SessionOverview, TabOverview};
+        let dir = Dir::new("overview");
+        let lua = r#"
+local iskra = require("iskra")
+iskra.action("find-logs", function()
+  for _, session in ipairs(iskra.overview()) do
+    for _, tab in ipairs(session.tabs) do
+      for _, pane in ipairs(tab.panes) do
+        if pane.foreground == "docker" then pane:send("q") end
+      end
+    end
+  end
+end)
+return {}
+"#;
+        let mut run = Run::start(&dir, lua, "find-logs");
+        assert_eq!(run.request(), WireRequest::GetOverview);
+        let pane = |id: u64, process: &str| PaneOverview {
+            id: PaneId(id),
+            title: String::new(),
+            cwd: None,
+            process: Some(process.to_string()),
+            focused: false,
+            floating: false,
+            agent: None,
+            statuses: Vec::new(),
+            agent_session: None,
+        };
+        run.reply(WireReply::Overview(vec![SessionOverview {
+            id: SessionId(1),
+            name: "main".to_string(),
+            active_tab: TabId(2),
+            focused_pane: PaneId(3),
+            cols: 80,
+            rows: 24,
+            attached_clients: 1,
+            hidden: false,
+            tabs: vec![TabOverview {
+                id: TabId(2),
+                index: 1,
+                name: "src".to_string(),
+                active: true,
+                zoomed: false,
+                active_pane: PaneId(3),
+                agent: None,
+                panes: vec![pane(3, "zsh"), pane(4, "docker")],
+            }],
+            floating: None,
+        }]));
+        assert!(matches!(
+            run.request(),
+            WireRequest::SendText {
+                pane: PaneId(4),
+                ..
+            }
+        ));
     }
 
     #[test]

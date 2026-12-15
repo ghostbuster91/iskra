@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 iskra-config.workspace = true
+# The requests a config's actions make of the daemon (ADR-0023).
+iskra-proto.workspace = true
 # Lua 5.4 built from source and linked in, so every build runs the same Lua (ADR-0022).
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 

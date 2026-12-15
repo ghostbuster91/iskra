@@ -2646,3 +2646,303 @@ fn a_lua_config_reaches_the_server_through_the_gui() {
         (core.config.font.size == 18.0).then_some(())
     });
 }
+
+/// The ids in a toast body like `agent=4 review=5`, by name.
+fn ids_in(body: &str) -> std::collections::HashMap<String, PaneId> {
+    body.split_whitespace()
+        .filter_map(|pair| {
+            let (name, id) = pair.split_once('=')?;
+            Some((name.to_string(), PaneId(id.parse().ok()?)))
+        })
+        .collect()
+}
+
+/// Wait for a toast titled `title`, and return its body.
+fn wait_toast_body(h: &mut Harness, title: &str) -> String {
+    h.wait_until(&format!("a {title:?} toast"), |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == title).then(|| toast.body.clone())
+    })
+}
+
+#[test]
+fn a_lua_action_builds_a_four_pane_workspace_whose_panes_know_each_other() {
+    let config = r#"
+local iskra = require("iskra")
+local ws -- the panes of the last workspace, for the action that reports on it
+
+iskra.action("agent-workspace", {
+  title = "Workspace: Agent + Review + Logs",
+  run = function(ctx)
+    local tab = iskra.new_tab({ name = "agents", cwd = ctx.cwd })
+    local agent = tab.pane
+    local review = agent:split("horizontal", {
+      cmd = { "sh", "-c", "echo review-of=$AGENT_PANE; exec cat" },
+      env = { AGENT_PANE = agent.id },
+    })
+    local logs = review:split("vertical", {
+      ratio = 0.6,
+      cmd = { "sh", "-c", "echo logs-for=$AGENT_PANE,$REVIEW_PANE; exec cat" },
+      env = { AGENT_PANE = agent.id, REVIEW_PANE = review.id },
+    })
+    local shell = agent:split("vertical", { ratio = 0.7 })
+    review:send("ping\n")
+    agent:focus()
+    ws = { agent = agent, review = review, logs = logs, shell = shell }
+    iskra.window.toast("Workspace ready", string.format(
+      "agent=%d review=%d logs=%d shell=%d", agent.id, review.id, logs.id, shell.id))
+  end,
+})
+
+iskra.action("report", function()
+  iskra.window.toast("Review pane", ws.review:capture({ lines = 5 }))
+end)
+
+return { keys = { leader_bindings = { W = "lua:agent-workspace", R = "lua:report" } } }
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_builds_a_four_pane_workspace_whose_panes_know_each_other",
+        config,
+        &[],
+    );
+    let first = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("W");
+    let ids = ids_in(&wait_toast_body(&mut h, "Workspace ready"));
+    let (agent, review, logs, shell) = (ids["agent"], ids["review"], ids["logs"], ids["shell"]);
+
+    // One new tab holds the four panes, and the first pane, its agent, has the focus.
+    h.wait_until("the workspace tab with four panes", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let tab = layout.tabs.iter().find(|t| t.id == layout.active_tab)?;
+        let mut shown: Vec<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
+        shown.sort_unstable();
+        let mut want = vec![agent.0, review.0, logs.0, shell.0];
+        want.sort_unstable();
+        (tab.name == "agents" && shown == want && core.focused_pane == Some(agent)).then_some(())
+    });
+    assert!(!ids.values().any(|&p| p == first), "all four are new panes");
+
+    // Each program was started knowing its siblings' ids.
+    h.wait_pane(review, "the review pane's env", |text| {
+        text.contains(&format!("review-of={}", agent.0))
+    });
+    h.wait_pane(logs, "the logs pane's env", |text| {
+        text.contains(&format!("logs-for={},{}", agent.0, review.0))
+    });
+    // What the action sent reached the review pane's `cat` (echoed, then printed back).
+    h.wait_pane(review, "the text sent to the review pane", |text| {
+        text.lines().filter(|l| l.trim() == "ping").count() == 2
+    });
+
+    // A second action reads that pane through the handle the first one kept.
+    h.key("ctrl+b");
+    h.key("R");
+    let captured = wait_toast_body(&mut h, "Review pane");
+    assert!(
+        captured.contains(&format!("review-of={}", agent.0)) && captured.contains("ping"),
+        "{captured}"
+    );
+}
+
+#[test]
+fn a_lua_action_from_the_palette_asks_for_a_name_and_opens_that_tab() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("named-tab", {
+  title = "Tab: Open a Named Tab",
+  run = function(ctx)
+    local name = iskra.ui.input({ prompt = "Tab name", default = "work", required = true })
+    if not name then
+      iskra.window.toast("No tab", "cancelled")
+      return
+    end
+    iskra.new_tab({ name = name, cwd = ctx.cwd })
+  end,
+})
+return {}
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_from_the_palette_asks_for_a_name_and_opens_that_tab",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let lua_prompt = |core: &super::AppCore| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+    };
+
+    run_from_palette(&mut h, "named tab", "Tab: Open a Named Tab");
+    h.wait_until("the action's prompt", |core, _| {
+        lua_prompt(core).then_some(())
+    });
+    h.key("ctrl+u");
+    h.type_text("api-review");
+    h.key("enter");
+    h.wait_until("the tab named as typed", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let tab = layout.tabs.iter().find(|t| t.id == layout.active_tab)?;
+        (tab.name == "api-review" && layout.tabs.len() == 2).then_some(())
+    });
+    assert!(h.core().modal.is_none());
+
+    // Escape answers nil: the action ends without a tab.
+    run_from_palette(&mut h, "named tab", "Tab: Open a Named Tab");
+    h.wait_until("the action's prompt again", |core, _| {
+        lua_prompt(core).then_some(())
+    });
+    h.key("escape");
+    assert_eq!(wait_toast_body(&mut h, "No tab"), "cancelled");
+    assert_eq!(h.core().layout.as_ref().map(|l| l.tabs.len()), Some(2));
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+
+    // A prompt from `iskra input` takes the action's place, which reads nil, never hangs.
+    run_from_palette(&mut h, "named tab", "Tab: Open a Named Tab");
+    h.wait_until("the action's prompt a third time", |core, _| {
+        lua_prompt(core).then_some(())
+    });
+    let mut cli = h.cli_send(&ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: "From the CLI".to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: false,
+            required: false,
+        },
+    });
+    h.wait_until("the CLI's prompt in its place", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Remote(_))
+        )
+        .then_some(())
+    });
+    h.wait_until("the action to end", |core, _| {
+        (core.lua.as_ref()?.waiting() == 0 && core.lua_prompts.is_empty()).then_some(())
+    });
+    h.key("escape");
+    assert!(matches!(
+        Harness::cli_reply(&mut cli),
+        ServerMsg::UiPromptResponse {
+            result: WireUiPromptResult::Cancelled { .. },
+            ..
+        }
+    ));
+    assert_eq!(h.core().layout.as_ref().map(|l| l.tabs.len()), Some(2));
+}
+
+#[test]
+fn a_lua_action_recolors_the_window_until_reset_or_reload() {
+    let config = r##"
+local iskra = require("iskra")
+iskra.action("alert", function()
+  iskra.window.set_chrome({ active_border = "#ff0055" })
+  iskra.window.set_theme("nord")
+end)
+iskra.action("calm", function()
+  iskra.window.reset_chrome()
+  iskra.window.reset_theme()
+end)
+return { keys = { leader_bindings = { a = "lua:alert", z = "lua:calm" } } }
+"##;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_recolors_the_window_until_reset_or_reload",
+        config,
+        &[],
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    let config_border = h.core().chrome_colors.active_border;
+    let bg = |name: &str| {
+        let theme = iskra_config::ThemePalette::by_name(name).expect("built-in theme");
+        iskra_vt::Rgb::new(theme.background.r, theme.background.g, theme.background.b)
+    };
+    let alert_border = |core: &super::AppCore| {
+        let red = iskra_config::ChromeOverrides {
+            active_border: Some(iskra_proto::WireRgb {
+                r: 0xff,
+                g: 0x00,
+                b: 0x55,
+            }),
+            ..Default::default()
+        };
+        core.config.theme.derive_chrome(&red).active_border
+    };
+
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the alert border", |core, _| {
+        (core.chrome_colors.active_border == alert_border(core)).then_some(())
+    });
+    assert_ne!(h.core().chrome_colors.active_border, config_border);
+    assert_eq!(h.core().config.theme.name, "nord");
+    // The theme reaches the daemon too: the pane's own colors change.
+    h.wait_until("the pane in nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+
+    h.key("ctrl+b");
+    h.key("z");
+    h.wait_until("the config's colors back", |core, _| {
+        (core.chrome_colors.active_border == config_border && core.config.theme.name == "kanagawa")
+            .then_some(())
+    });
+    h.wait_until("the pane in kanagawa", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("kanagawa")).then_some(())
+    });
+
+    // A reload drops what actions changed.
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the alert border again", |core, _| {
+        (core.chrome_colors.active_border == alert_border(core)).then_some(())
+    });
+    assert!(h.write_config_file("config.lua", config));
+    assert_eq!(h.core().chrome_colors.active_border, config_border);
+    assert_eq!(h.core().config.theme.name, "kanagawa");
+}
+
+#[test]
+fn a_failing_or_endless_lua_action_is_reported_and_the_window_carries_on() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("broken", function(ctx)
+  local missing = nil
+  return missing.field
+end)
+iskra.action("spin", function()
+  while true do pcall(function() while true do end end) end
+end)
+return { keys = { leader_bindings = { b = "lua:broken", s = "lua:spin" } } }
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_failing_or_endless_lua_action_is_reported_and_the_window_carries_on",
+        config,
+        &[],
+    );
+    h.key("ctrl+b");
+    h.key("b");
+    let error = wait_toast_body(&mut h, "Lua error");
+    assert!(
+        error.starts_with("config.lua:5: attempt to index"),
+        "{error}"
+    );
+
+    h.key("ctrl+b");
+    h.key("s");
+    let error = h.wait_until("the endless loop's error", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Lua error" && toast.body.contains("ran too long"))
+            .then(|| toast.body.clone())
+    });
+    assert!(error.starts_with("config.lua:8:"), "{error}");
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+
+    // The keyboard still reaches the shell.
+    h.type_text("echo still-typing\n");
+    h.wait_line("still-typing");
+}

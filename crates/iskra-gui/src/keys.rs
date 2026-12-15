@@ -79,6 +79,8 @@ pub enum LocalAction {
     Equalize,
     /// Run the `[commands.*]` entry at this index of the loaded config's `commands`.
     RunCommand(usize),
+    /// Run the Lua action at this index of the loaded config's `lua_actions` (ADR-0023).
+    RunLuaAction(usize),
 }
 
 /// What an action does while the sidebar has the keyboard focus.
@@ -131,7 +133,8 @@ impl LocalAction {
             | Self::StartHints
             | Self::NextAttention
             | Self::ToastHistory
-            | Self::RunCommand(_) => LeavesSidebar,
+            | Self::RunCommand(_)
+            | Self::RunLuaAction(_) => LeavesSidebar,
 
             Self::ToggleOverlay
             | Self::Detach
@@ -158,7 +161,7 @@ impl LocalAction {
     }
 }
 
-fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
+pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
     match act {
         ConfigAction::None => None,
         ConfigAction::ToggleOverlay => Some(LocalAction::ToggleOverlay),
@@ -221,6 +224,7 @@ fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::SwapPick => Some(LocalAction::SwapPick),
         ConfigAction::Equalize => Some(LocalAction::Equalize),
         ConfigAction::RunCommand(index) => Some(LocalAction::RunCommand(index)),
+        ConfigAction::LuaAction(index) => Some(LocalAction::RunLuaAction(index)),
     }
 }
 

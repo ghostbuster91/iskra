@@ -29,7 +29,7 @@ use iskra_proto::{
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
     WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireNote, WireOpenOutcome,
     WirePassthrough, WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult, WireViewport,
+    WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -272,8 +272,31 @@ struct FloatingPane {
 struct SessionSpawn {
     cwd: Option<String>,
     command: Option<Vec<String>>,
+    /// Added to its first pane's environment (checked with `check_pane_env`).
+    env: Vec<(String, String)>,
     pinned: bool,
     hidden: bool,
+}
+
+/// What a new pane runs and where. Missing parts are the defaults: the directory of the pane it
+/// is opened from (or the daemon's), the configured shell, no added environment.
+#[derive(Clone, Copy, Default)]
+struct PaneSpawn<'a> {
+    cwd: Option<&'a str>,
+    command: Option<&'a [String]>,
+    /// Checked with `check_pane_env`; iskra's own `ISKRA_*` variables are set after it.
+    env: &'a [(String, String)],
+}
+
+/// What a request leaves to do once its answer has been sent: the answer goes first, as it
+/// always has for the bare messages.
+enum AfterReply {
+    Nothing,
+    Layout {
+        session: SessionId,
+        full_frames: bool,
+    },
+    Overview,
 }
 
 struct Session {
@@ -1533,36 +1556,37 @@ impl ServerState {
                 end_row,
                 end_col,
                 mode,
-            } => {
-                let reply = self.answer_request(WireRequest::ExtractRange {
+            } => self.answer_bare(
+                client_id,
+                WireRequest::ExtractRange {
                     pane,
                     start_row,
                     start_col,
                     end_row,
                     end_col,
                     mode,
-                });
-                self.send_to_client(client_id, &reply.into_server_msg());
-            }
+                },
+            ),
             ClientMsg::SendText {
                 pane,
                 text,
                 refuse_if_waiting,
                 bracketed,
                 require_bracketed,
-            } => {
-                let reply = self.answer_request(WireRequest::SendText {
+            } => self.answer_bare(
+                client_id,
+                WireRequest::SendText {
                     pane,
                     text,
                     refuse_if_waiting,
                     bracketed,
                     require_bracketed,
-                });
-                self.send_to_client(client_id, &reply.into_server_msg());
-            }
+                },
+            ),
             ClientMsg::Request { id, request } => {
-                let reply = self.answer_request(request);
+                let (reply, after) = self.answer_request(client_id, request);
                 self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
+                self.finish_request(after);
             }
             ClientMsg::JumpPrompt { pane, delta } => {
                 let moved = if let Some(p) = self.panes.get_mut(&pane) {
@@ -1757,107 +1781,36 @@ impl ServerState {
                 command,
                 pinned,
                 hidden,
-            } => {
-                if let Err(message) = validate_session_name(&name) {
-                    self.send_to_client(client_id, &ServerMsg::Error { message });
-                    return true;
-                }
-                if self.sessions.values().any(|s| s.name == name) {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: format!(
-                                "session `{}` already exists",
-                                iskra_proto::truncate_for_error(&name, 64)
-                            ),
-                        },
-                    );
-                    return true;
-                }
-                let spawn = SessionSpawn {
+            } => self.answer_bare(
+                client_id,
+                WireRequest::NewSession {
+                    name,
+                    cols,
+                    rows,
                     cwd,
-                    command: (!command.is_empty()).then_some(command),
+                    command,
+                    env: Vec::new(),
                     pinned,
                     hidden,
-                };
-                // Client-less sessions have no cell metrics; 8×16 px keeps pixel-size
-                // reports (`CSI 14 t`, kitty graphics) plausible.
-                let (cols, rows) = clamp_term_size(cols, rows);
-                let viewport = WireViewport::for_grid(cols, rows, 8, 16);
-                match self.create_session_with(name, viewport, spawn) {
-                    Ok(sid) => {
-                        let s = &self.sessions[&sid];
-                        let (tab, pane) = (s.active_tab().id, s.focused_pane());
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::PaneCreated {
-                                session: sid,
-                                tab,
-                                pane,
-                            },
-                        );
-                        self.broadcast_overview_if_needed();
-                    }
-                    Err(e) => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::Error {
-                                message: format!("failed to spawn session: {e}"),
-                            },
-                        );
-                    }
-                }
-            }
+                },
+            ),
             ClientMsg::NewTab {
                 session,
                 name,
                 cwd,
                 command,
                 focus,
-            } => {
-                if let Some(ref tab_name) = name
-                    && !is_valid_tab_name(tab_name)
-                {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "invalid tab name (max 256 bytes, no control characters)"
-                                .to_string(),
-                        },
-                    );
-                    return true;
-                }
-                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "no matching session".to_string(),
-                        },
-                    );
-                    return true;
-                };
-                match self.add_tab(sid, None, name, cwd.as_deref(), command.as_deref(), focus) {
-                    Ok((tab_id, pane_id)) => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::PaneCreated {
-                                session: sid,
-                                tab: tab_id,
-                                pane: pane_id,
-                            },
-                        );
-                        self.broadcast_layout_and_frames(sid, true);
-                    }
-                    Err(e) => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::Error {
-                                message: format!("failed to create tab: {e}"),
-                            },
-                        );
-                    }
-                }
-            }
+            } => self.answer_bare(
+                client_id,
+                WireRequest::NewTab {
+                    session,
+                    name,
+                    cwd,
+                    command,
+                    env: Vec::new(),
+                    focus,
+                },
+            ),
             ClientMsg::SelectTab {
                 session,
                 index,
@@ -1908,7 +1861,7 @@ impl ServerState {
                     self.broadcast_layout_and_frames(sid, true);
                     self.send_to_client(client_id, &ServerMsg::Ok);
                 } else if create_if_missing {
-                    match self.add_tab(sid, Some(index), None, None, None, true) {
+                    match self.add_tab(sid, Some(index), None, PaneSpawn::default(), true) {
                         Ok((tab_id, pane_id)) => {
                             self.send_to_client(
                                 client_id,
@@ -1939,42 +1892,7 @@ impl ServerState {
                 }
             }
             ClientMsg::RenameTab { tab, name } => {
-                if !is_valid_tab_name(&name) {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "invalid tab name (max 256 bytes, no control characters)"
-                                .to_string(),
-                        },
-                    );
-                    return true;
-                }
-                let mut found = None;
-                for s in self.sessions.values_mut() {
-                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
-                        t.name = name.clone();
-                        t.custom_name = true;
-                        found = Some((s.id, t.slot));
-                        break;
-                    }
-                }
-                if let Some((sid, slot)) = found {
-                    self.emit_session_event(sid, || WireEventKind::TabRenamed {
-                        tab,
-                        slot,
-                        name,
-                        custom: true,
-                    });
-                    self.broadcast_layout_and_frames(sid, false);
-                    self.send_to_client(client_id, &ServerMsg::Ok);
-                } else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: format!("tab {} not found", tab.0),
-                        },
-                    );
-                }
+                self.answer_bare(client_id, WireRequest::RenameTab { tab, name });
             }
             ClientMsg::SplitPane {
                 session,
@@ -1984,76 +1902,21 @@ impl ServerState {
                 cwd,
                 command,
                 focus,
-            } => {
-                if !ratio.is_finite() {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "invalid split ratio: must be finite".to_string(),
-                        },
-                    );
-                    return true;
-                }
-                let target_sid = pane
-                    .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
-                    .or_else(|| self.resolve_session(client_id, session.as_deref()));
-                let Some(sid) = target_sid else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "no matching session".to_string(),
-                        },
-                    );
-                    return true;
-                };
-                let target_pane =
-                    pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
-                match self.split_pane(
-                    sid,
-                    target_pane,
+            } => self.answer_bare(
+                client_id,
+                WireRequest::SplitPane {
+                    session,
+                    pane,
                     axis,
                     ratio,
-                    cwd.as_deref(),
-                    command.as_deref(),
+                    cwd,
+                    command,
+                    env: Vec::new(),
                     focus,
-                ) {
-                    Ok((tab_id, new_pane)) => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::PaneCreated {
-                                session: sid,
-                                tab: tab_id,
-                                pane: new_pane,
-                            },
-                        );
-                        self.broadcast_layout_and_frames(sid, true);
-                    }
-                    Err(e) => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::Error {
-                                message: format!("failed to split pane: {e}"),
-                            },
-                        );
-                    }
-                }
-            }
+                },
+            ),
             ClientMsg::ClosePane { session, pane } => {
-                let target_pane = pane.or_else(|| {
-                    self.resolve_session(client_id, session.as_deref())
-                        .map(|sid| self.sessions[&sid].focused_pane())
-                });
-                if let Some(pid) = target_pane {
-                    self.handle_pane_exited(pid);
-                    self.send_to_client(client_id, &ServerMsg::Ok);
-                } else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "no pane to close".to_string(),
-                        },
-                    );
-                }
+                self.answer_bare(client_id, WireRequest::ClosePane { session, pane });
             }
             ClientMsg::ToggleZoom { session } => {
                 let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
@@ -2163,60 +2026,17 @@ impl ServerState {
                     },
                 );
             }
-            ClientMsg::FocusPane { pane } => {
-                let Some(sid) = self.panes.get(&pane).map(|p| p.session_id) else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: format!("pane {} not found", pane.0),
-                        },
-                    );
-                    return true;
-                };
-                let prev = self.sessions[&sid].focused_pane();
-                let prev_tab = self.sessions[&sid].active_tab().id;
-                let mut found = false;
-                if let Some(s) = self.sessions.get_mut(&sid) {
-                    if let Some((idx, tab)) = s
-                        .tabs
-                        .iter_mut()
-                        .enumerate()
-                        .find(|(_, t)| t.tree.contains(pane))
-                    {
-                        tab.active_pane = pane;
-                        s.active_tab_idx = idx;
-                        found = true;
-                    } else if s.floating.as_ref().is_some_and(|f| f.pane_id == pane) {
-                        found = true;
-                    }
-                }
-                if found {
-                    self.sync_active_tab_name(sid);
-                    let (new_tab_id, new_slot, new_name, next) = {
-                        let s = &self.sessions[&sid];
-                        let t = s.active_tab();
-                        (t.id, t.slot, t.name.clone(), s.focused_pane())
-                    };
-                    if new_tab_id != prev_tab {
-                        self.emit_session_event(sid, || WireEventKind::TabSelected {
-                            tab: new_tab_id,
-                            slot: new_slot,
-                            name: new_name,
-                        });
-                    }
-                    self.transition_focus(sid, Some(prev), next);
-                    self.apply_session_layout_sizes(sid);
-                    self.broadcast_layout_and_frames(sid, true);
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::FocusMoved {
-                            moved: prev != next,
-                            pane: next,
-                            forwarded: false,
-                        },
-                    );
-                }
-            }
+            ClientMsg::FocusPane { pane } => match self.focus_pane(pane) {
+                Ok((prev, next)) => self.send_to_client(
+                    client_id,
+                    &ServerMsg::FocusMoved {
+                        moved: prev != next,
+                        pane: next,
+                        forwarded: false,
+                    },
+                ),
+                Err(message) => self.send_to_client(client_id, &ServerMsg::Error { message }),
+            },
             ClientMsg::ResizePane {
                 session,
                 pane,
@@ -2281,53 +2101,19 @@ impl ServerState {
                 height_pct,
                 cwd,
                 command,
-            } => {
-                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "no matching session".to_string(),
-                        },
-                    );
-                    return true;
-                };
-                match self.open_popup(
-                    sid,
+            } => self.answer_bare(
+                client_id,
+                WireRequest::OpenPopup {
+                    session,
                     width_pct,
                     height_pct,
-                    cwd.as_deref(),
-                    command.as_deref(),
-                ) {
-                    Ok(pane_id) => {
-                        let tab_id = self.sessions[&sid].active_tab().id;
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::PaneCreated {
-                                session: sid,
-                                tab: tab_id,
-                                pane: pane_id,
-                            },
-                        );
-                        self.broadcast_layout_and_frames(sid, true);
-                    }
-                    Err(e) => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::Error {
-                                message: format!("failed to open popup: {e}"),
-                            },
-                        );
-                    }
-                }
-            }
+                    cwd,
+                    command,
+                    env: Vec::new(),
+                },
+            ),
             ClientMsg::ClosePopup { session } => {
-                if let Some(sid) = self.resolve_session(client_id, session.as_deref())
-                    && let Some(popup_pane) =
-                        self.sessions[&sid].floating.as_ref().map(|f| f.pane_id)
-                {
-                    self.handle_pane_exited(popup_pane);
-                }
-                self.send_to_client(client_id, &ServerMsg::Ok);
+                self.answer_bare(client_id, WireRequest::ClosePopup { session });
             }
             ClientMsg::SwitchSession {
                 session,
@@ -2378,10 +2164,7 @@ impl ServerState {
 
                 self.switch_client_session(client_id, session_id, Some(viewport));
             }
-            ClientMsg::GetOverview => {
-                let overview = self.build_overview();
-                self.send_to_client(client_id, &ServerMsg::OverviewUpdate(overview));
-            }
+            ClientMsg::GetOverview => self.answer_bare(client_id, WireRequest::GetOverview),
             ClientMsg::SubscribeOverview { enabled } => {
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.subscribed_overview = enabled;
@@ -2601,33 +2384,7 @@ impl ServerState {
                 }
             }
             ClientMsg::CloseTab { session, tab } => {
-                let target = if let Some(tid) = tab {
-                    self.sessions.iter().find_map(|(&sid, s)| {
-                        s.tabs
-                            .iter()
-                            .find(|t| t.id == tid)
-                            .map(|t| (sid, t.tree.panes()))
-                    })
-                } else if let Some(sid) = self.resolve_session(client_id, session.as_deref()) {
-                    self.sessions
-                        .get(&sid)
-                        .map(|s| (sid, s.active_tab().tree.panes()))
-                } else {
-                    None
-                };
-                if let Some((_sid, pane_ids)) = target {
-                    for pid in pane_ids {
-                        self.handle_pane_exited(pid);
-                    }
-                    self.send_to_client(client_id, &ServerMsg::Ok);
-                } else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: "no matching tab to close".to_string(),
-                        },
-                    );
-                }
+                self.answer_bare(client_id, WireRequest::CloseTab { session, tab });
             }
             ClientMsg::SelectTabById { session, tab } => {
                 let target = self.sessions.iter().find_map(|(&sid, s)| {
@@ -2934,17 +2691,7 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
             ClientMsg::CapturePane { pane, lines } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    let text = p.terminal.capture_plain_lines(lines);
-                    self.send_to_client(client_id, &ServerMsg::CapturedText { pane, text });
-                } else {
-                    self.send_to_client(
-                        client_id,
-                        &ServerMsg::Error {
-                            message: format!("pane {} not found", pane.0),
-                        },
-                    );
-                }
+                self.answer_bare(client_id, WireRequest::CapturePane { pane, lines });
             }
             ClientMsg::SetTheme { theme } => {
                 let vt_theme = wire_theme_to_vt(&theme);
@@ -3103,12 +2850,377 @@ impl ServerState {
         }
     }
 
-    /// The answer to a request, shared by both bare messages and `ClientMsg::Request`.
-    fn answer_request(&mut self, request: WireRequest) -> WireReply {
+    /// Answer a bare message that does what `request` does, with the matching bare reply.
+    fn answer_bare(&mut self, client_id: ClientId, request: WireRequest) {
+        let (reply, after) = self.answer_request(client_id, request);
+        self.send_to_client(client_id, &reply.into_server_msg());
+        self.finish_request(after);
+    }
+
+    fn finish_request(&mut self, after: AfterReply) {
+        match after {
+            AfterReply::Nothing => {}
+            AfterReply::Layout {
+                session,
+                full_frames,
+            } => self.broadcast_layout_and_frames(session, full_frames),
+            AfterReply::Overview => self.broadcast_overview_if_needed(),
+        }
+    }
+
+    /// The answer to a request, shared by both bare messages and `ClientMsg::Request`, and what
+    /// is left to do once it has been sent (see [`AfterReply`]).
+    fn answer_request(
+        &mut self,
+        client_id: ClientId,
+        request: WireRequest,
+    ) -> (WireReply, AfterReply) {
+        let error = |message: String| (WireReply::Error { message }, AfterReply::Nothing);
+        let no_session = || error("no matching session".to_string());
+        match request {
+            WireRequest::NewSession {
+                name,
+                cols,
+                rows,
+                cwd,
+                command,
+                env,
+                pinned,
+                hidden,
+            } => {
+                if let Err(message) =
+                    validate_session_name(&name).and_then(|()| check_pane_env(&env))
+                {
+                    return error(message);
+                }
+                if self.sessions.values().any(|s| s.name == name) {
+                    return error(format!(
+                        "session `{}` already exists",
+                        iskra_proto::truncate_for_error(&name, 64)
+                    ));
+                }
+                let spawn = SessionSpawn {
+                    cwd,
+                    command: (!command.is_empty()).then_some(command),
+                    env,
+                    pinned,
+                    hidden,
+                };
+                // Client-less sessions have no cell metrics; 8×16 px keeps pixel-size
+                // reports (`CSI 14 t`, kitty graphics) plausible.
+                let (cols, rows) = clamp_term_size(cols, rows);
+                let viewport = WireViewport::for_grid(cols, rows, 8, 16);
+                match self.create_session_with(name, viewport, spawn) {
+                    Ok(sid) => {
+                        let s = &self.sessions[&sid];
+                        let reply = WireReply::PaneCreated {
+                            session: sid,
+                            tab: s.active_tab().id,
+                            pane: s.focused_pane(),
+                        };
+                        (reply, AfterReply::Overview)
+                    }
+                    Err(e) => error(format!("failed to spawn session: {e}")),
+                }
+            }
+            WireRequest::NewTab {
+                session,
+                name,
+                cwd,
+                command,
+                env,
+                focus,
+            } => {
+                if let Some(ref tab_name) = name
+                    && !is_valid_tab_name(tab_name)
+                {
+                    return error(
+                        "invalid tab name (max 256 bytes, no control characters)".to_string(),
+                    );
+                }
+                if let Err(message) = check_pane_env(&env) {
+                    return error(message);
+                }
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    return no_session();
+                };
+                let opened = self.add_tab(
+                    sid,
+                    None,
+                    name,
+                    PaneSpawn {
+                        cwd: cwd.as_deref(),
+                        command: command.as_deref(),
+                        env: &env,
+                    },
+                    focus,
+                );
+                match opened {
+                    Ok((tab, pane)) => (
+                        WireReply::PaneCreated {
+                            session: sid,
+                            tab,
+                            pane,
+                        },
+                        AfterReply::Layout {
+                            session: sid,
+                            full_frames: true,
+                        },
+                    ),
+                    Err(e) => error(format!("failed to create tab: {e}")),
+                }
+            }
+            WireRequest::RenameTab { tab, name } => {
+                if !is_valid_tab_name(&name) {
+                    return error(
+                        "invalid tab name (max 256 bytes, no control characters)".to_string(),
+                    );
+                }
+                let mut found = None;
+                for s in self.sessions.values_mut() {
+                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.name = name.clone();
+                        t.custom_name = true;
+                        found = Some((s.id, t.slot));
+                        break;
+                    }
+                }
+                let Some((sid, slot)) = found else {
+                    return error(format!("tab {} not found", tab.0));
+                };
+                self.emit_session_event(sid, || WireEventKind::TabRenamed {
+                    tab,
+                    slot,
+                    name,
+                    custom: true,
+                });
+                (
+                    WireReply::Ok,
+                    AfterReply::Layout {
+                        session: sid,
+                        full_frames: false,
+                    },
+                )
+            }
+            WireRequest::CloseTab { session, tab } => {
+                let target = if let Some(tid) = tab {
+                    self.sessions
+                        .values()
+                        .find_map(|s| s.tabs.iter().find(|t| t.id == tid).map(|t| t.tree.panes()))
+                } else if let Some(sid) = self.resolve_session(client_id, session.as_deref()) {
+                    self.sessions.get(&sid).map(|s| s.active_tab().tree.panes())
+                } else {
+                    None
+                };
+                let Some(pane_ids) = target else {
+                    return error("no matching tab to close".to_string());
+                };
+                for pid in pane_ids {
+                    self.handle_pane_exited(pid);
+                }
+                (WireReply::Ok, AfterReply::Nothing)
+            }
+            WireRequest::SplitPane {
+                session,
+                pane,
+                axis,
+                ratio,
+                cwd,
+                command,
+                env,
+                focus,
+            } => {
+                if !ratio.is_finite() {
+                    return error("invalid split ratio: must be finite".to_string());
+                }
+                if let Err(message) = check_pane_env(&env) {
+                    return error(message);
+                }
+                let target_sid = pane
+                    .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
+                    .or_else(|| self.resolve_session(client_id, session.as_deref()));
+                let Some(sid) = target_sid else {
+                    return no_session();
+                };
+                let target_pane =
+                    pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
+                let split = self.split_pane(
+                    sid,
+                    target_pane,
+                    axis,
+                    ratio,
+                    PaneSpawn {
+                        cwd: cwd.as_deref(),
+                        command: command.as_deref(),
+                        env: &env,
+                    },
+                    focus,
+                );
+                match split {
+                    Ok((tab, new_pane)) => (
+                        WireReply::PaneCreated {
+                            session: sid,
+                            tab,
+                            pane: new_pane,
+                        },
+                        AfterReply::Layout {
+                            session: sid,
+                            full_frames: true,
+                        },
+                    ),
+                    Err(e) => error(format!("failed to split pane: {e}")),
+                }
+            }
+            WireRequest::ClosePane { session, pane } => {
+                let target_pane = pane.or_else(|| {
+                    self.resolve_session(client_id, session.as_deref())
+                        .map(|sid| self.sessions[&sid].focused_pane())
+                });
+                let Some(pid) = target_pane else {
+                    return error("no pane to close".to_string());
+                };
+                self.handle_pane_exited(pid);
+                (WireReply::Ok, AfterReply::Nothing)
+            }
+            WireRequest::FocusPane { pane } => match self.focus_pane(pane) {
+                Ok(_) => (WireReply::Ok, AfterReply::Nothing),
+                Err(message) => error(message),
+            },
+            WireRequest::OpenPopup {
+                session,
+                width_pct,
+                height_pct,
+                cwd,
+                command,
+                env,
+            } => {
+                if let Err(message) = check_pane_env(&env) {
+                    return error(message);
+                }
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    return no_session();
+                };
+                let opened = self.open_popup(
+                    sid,
+                    width_pct,
+                    height_pct,
+                    PaneSpawn {
+                        cwd: cwd.as_deref(),
+                        command: command.as_deref(),
+                        env: &env,
+                    },
+                );
+                match opened {
+                    Ok(pane) => (
+                        WireReply::PaneCreated {
+                            session: sid,
+                            tab: self.sessions[&sid].active_tab().id,
+                            pane,
+                        },
+                        AfterReply::Layout {
+                            session: sid,
+                            full_frames: true,
+                        },
+                    ),
+                    Err(e) => error(format!("failed to open popup: {e}")),
+                }
+            }
+            WireRequest::ClosePopup { session } => {
+                if let Some(sid) = self.resolve_session(client_id, session.as_deref())
+                    && let Some(popup_pane) =
+                        self.sessions[&sid].floating.as_ref().map(|f| f.pane_id)
+                {
+                    self.handle_pane_exited(popup_pane);
+                }
+                (WireReply::Ok, AfterReply::Nothing)
+            }
+            WireRequest::CapturePane { pane, lines } => match self.panes.get_mut(&pane) {
+                Some(p) => {
+                    let text = p.terminal.capture_plain_lines(lines);
+                    (WireReply::CapturedText { pane, text }, AfterReply::Nothing)
+                }
+                None => error(format!("pane {} not found", pane.0)),
+            },
+            WireRequest::GetOverview => (
+                WireReply::Overview(self.build_overview()),
+                AfterReply::Nothing,
+            ),
+            pane_request @ (WireRequest::ExtractRange { .. }
+            | WireRequest::SendText { .. }
+            | WireRequest::ListCommandOutputs { .. }
+            | WireRequest::ExtractCommandOutput { .. }
+            | WireRequest::FindPrompt { .. }
+            | WireRequest::AddNote { .. }
+            | WireRequest::DropNotes { .. }) => {
+                (self.answer_pane_request(pane_request), AfterReply::Nothing)
+            }
+        }
+    }
+
+    /// Focus `pane`, selecting its tab, and show the session's windows. Returns the panes
+    /// focused before and after.
+    fn focus_pane(&mut self, pane: PaneId) -> Result<(PaneId, PaneId), String> {
+        let Some(sid) = self.panes.get(&pane).map(|p| p.session_id) else {
+            return Err(format!("pane {} not found", pane.0));
+        };
+        let prev = self.sessions[&sid].focused_pane();
+        let prev_tab = self.sessions[&sid].active_tab().id;
+        let mut found = false;
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            if let Some((idx, tab)) = s
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, t)| t.tree.contains(pane))
+            {
+                tab.active_pane = pane;
+                s.active_tab_idx = idx;
+                found = true;
+            } else if s.floating.as_ref().is_some_and(|f| f.pane_id == pane) {
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("pane {} is in no tab", pane.0));
+        }
+        self.sync_active_tab_name(sid);
+        let (new_tab_id, new_slot, new_name, next) = {
+            let s = &self.sessions[&sid];
+            let t = s.active_tab();
+            (t.id, t.slot, t.name.clone(), s.focused_pane())
+        };
+        if new_tab_id != prev_tab {
+            self.emit_session_event(sid, || WireEventKind::TabSelected {
+                tab: new_tab_id,
+                slot: new_slot,
+                name: new_name,
+            });
+        }
+        self.transition_focus(sid, Some(prev), next);
+        self.apply_session_layout_sizes(sid);
+        self.broadcast_layout_and_frames(sid, true);
+        Ok((prev, next))
+    }
+
+    /// The answer to a request about one pane's content.
+    fn answer_pane_request(&mut self, request: WireRequest) -> WireReply {
         let not_found = |pane: PaneId| WireReply::Error {
             message: format!("pane {} not found", pane.0),
         };
         match request {
+            WireRequest::NewSession { .. }
+            | WireRequest::NewTab { .. }
+            | WireRequest::RenameTab { .. }
+            | WireRequest::CloseTab { .. }
+            | WireRequest::SplitPane { .. }
+            | WireRequest::ClosePane { .. }
+            | WireRequest::FocusPane { .. }
+            | WireRequest::OpenPopup { .. }
+            | WireRequest::ClosePopup { .. }
+            | WireRequest::CapturePane { .. }
+            | WireRequest::GetOverview => WireReply::Error {
+                message: "not a request about a pane's content".to_string(),
+            },
             WireRequest::ExtractRange {
                 pane,
                 start_row,
@@ -3360,9 +3472,9 @@ impl ServerState {
         rows: u16,
         cell_width_px: u32,
         cell_height_px: u32,
-        cwd: Option<&str>,
-        command: Option<&[String]>,
+        spawn: PaneSpawn<'_>,
     ) -> io::Result<PaneId> {
+        let PaneSpawn { cwd, command, env } = spawn;
         if self.panes.len() >= MAX_PANES {
             return Err(io::Error::other(format!(
                 "pane limit ({MAX_PANES}) reached"
@@ -3396,14 +3508,19 @@ impl ServerState {
             ),
         };
 
-        let mut env = vec![
+        // The request's variables first: iskra's own are set after them, so they always win.
+        let mut env: Vec<(&str, String)> = env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect();
+        env.extend([
             (
                 "ISKRA_SOCKET",
                 self.socket_path.to_string_lossy().into_owned(),
             ),
             ("ISKRA_SESSION", session_name.to_string()),
             ("ISKRA_PANE", pane_id.0.to_string()),
-        ];
+        ]);
         if let Some(tid) = tab_id {
             env.push(("ISKRA_TAB", tid.0.to_string()));
         }
@@ -3564,8 +3681,11 @@ impl ServerState {
             rows,
             cell_width_px,
             cell_height_px,
-            spawn.cwd.as_deref(),
-            spawn.command.as_deref(),
+            PaneSpawn {
+                cwd: spawn.cwd.as_deref(),
+                command: spawn.command.as_deref(),
+                env: &spawn.env,
+            },
         )?;
 
         let initial_name = self
@@ -3625,10 +3745,10 @@ impl ServerState {
         session_id: SessionId,
         slot: Option<usize>,
         name: Option<String>,
-        cwd: Option<&str>,
-        command: Option<&[String]>,
+        spawn: PaneSpawn<'_>,
         focus: bool,
     ) -> io::Result<(TabId, PaneId)> {
+        let cwd = spawn.cwd;
         let (sname, cols, rows, cw, ch, target_slot, prev_focused) = {
             let s = &self.sessions[&session_id];
             let target_slot = slot.unwrap_or_else(|| s.lowest_free_slot()).max(1);
@@ -3661,8 +3781,10 @@ impl ServerState {
             rows,
             cw,
             ch,
-            effective_cwd,
-            command,
+            PaneSpawn {
+                cwd: effective_cwd,
+                ..spawn
+            },
         )?;
         let explicit_name = name.filter(|n| !n.trim().is_empty());
         let (tab_name, custom_name) = match explicit_name {
@@ -3728,17 +3850,16 @@ impl ServerState {
         Ok((tab_id, pane_id))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn split_pane(
         &mut self,
         session_id: SessionId,
         target_pane: PaneId,
         axis: SplitAxis,
         ratio: f32,
-        cwd: Option<&str>,
-        command: Option<&[String]>,
+        spawn: PaneSpawn<'_>,
         focus: bool,
     ) -> io::Result<(TabId, PaneId)> {
+        let cwd = spawn.cwd;
         let (sname, tab_idx, tab_id, cols, rows, cw, ch, prev_focused, prev_active_tab_id) = {
             let s = &self.sessions[&session_id];
             let (idx, tab) = s
@@ -3786,8 +3907,10 @@ impl ServerState {
             rows,
             cw,
             ch,
-            effective_cwd,
-            command,
+            PaneSpawn {
+                cwd: effective_cwd,
+                ..spawn
+            },
         )?;
 
         let tab_switched = {
@@ -3836,9 +3959,9 @@ impl ServerState {
         session_id: SessionId,
         width_pct: u8,
         height_pct: u8,
-        cwd: Option<&str>,
-        command: Option<&[String]>,
+        spawn: PaneSpawn<'_>,
     ) -> io::Result<PaneId> {
+        let cwd = spawn.cwd;
         // Close any existing floating popup first.
         if let Some(old_popup) = self.sessions[&session_id]
             .floating
@@ -3874,8 +3997,10 @@ impl ServerState {
             popup_grid.1,
             cw,
             ch,
-            effective_cwd,
-            command,
+            PaneSpawn {
+                cwd: effective_cwd,
+                ..spawn
+            },
         )?;
 
         let popup_cwd_owned = effective_cwd
@@ -10511,5 +10636,128 @@ mod tests {
             ),
             "expected count-cap error, got {over:?}"
         );
+    }
+
+    #[test]
+    fn mux_requests_answer_by_id_and_give_new_panes_their_env() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut next_id = 0;
+        let mut request = |ctl: &mut UnixStream, request: WireRequest| {
+            next_id += 1;
+            let id = iskra_proto::RequestId(next_id);
+            match rpc(ctl, &ClientMsg::Request { id, request }) {
+                ServerMsg::Reply { id: got, reply } if got == id => reply,
+                other => panic!("expected the reply to request {}, got {other:?}", id.0),
+            }
+        };
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        let WireReply::PaneCreated {
+            session,
+            tab,
+            pane: first,
+        } = request(
+            &mut ctl,
+            WireRequest::NewSession {
+                name: "work".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                env: env(&[("ROLE", "first")]),
+                pinned: false,
+                hidden: false,
+            },
+        )
+        else {
+            panic!("expected PaneCreated");
+        };
+        // A sibling is told the first pane's id before its program starts.
+        let WireReply::PaneCreated {
+            session: split_session,
+            tab: split_tab,
+            pane: second,
+        } = request(
+            &mut ctl,
+            WireRequest::SplitPane {
+                session: None,
+                pane: Some(first),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: Some(vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "echo \"peer=$PEER_PANE role=$ROLE me=$ISKRA_PANE\"; exec cat".to_string(),
+                ]),
+                env: env(&[("PEER_PANE", &first.0.to_string()), ("ROLE", "second")]),
+                focus: false,
+            },
+        )
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!((split_session, split_tab), (session, tab));
+        srv.wait_capture_contains(
+            second,
+            &format!("peer={} role=second me={}", first.0, second.0),
+        );
+
+        // iskra's own variables cannot be given; nothing is started.
+        let refused = request(
+            &mut ctl,
+            WireRequest::NewTab {
+                session: Some("work".to_string()),
+                name: None,
+                cwd: None,
+                command: None,
+                env: env(&[("ISKRA_PANE", "1")]),
+                focus: false,
+            },
+        );
+        assert!(
+            matches!(&refused, WireReply::Error { message } if message.contains("set by iskra")),
+            "{refused:?}"
+        );
+
+        assert_eq!(
+            request(&mut ctl, WireRequest::FocusPane { pane: second }),
+            WireReply::Ok
+        );
+        let WireReply::Overview(overview) = request(&mut ctl, WireRequest::GetOverview) else {
+            panic!("expected Overview");
+        };
+        let work = overview.iter().find(|s| s.id == session).expect("session");
+        assert_eq!(work.tabs.len(), 1, "the refused tab was never made");
+        assert_eq!(work.focused_pane, second);
+
+        let WireReply::CapturedText { text, .. } = request(
+            &mut ctl,
+            WireRequest::CapturePane {
+                pane: second,
+                lines: None,
+            },
+        ) else {
+            panic!("expected CapturedText");
+        };
+        assert!(text.contains("role=second"), "{text}");
+        assert_eq!(
+            request(
+                &mut ctl,
+                WireRequest::ClosePane {
+                    session: None,
+                    pane: Some(second),
+                }
+            ),
+            WireReply::Ok
+        );
+        let missing = request(&mut ctl, WireRequest::FocusPane { pane: second });
+        assert!(matches!(missing, WireReply::Error { .. }), "{missing:?}");
     }
 }

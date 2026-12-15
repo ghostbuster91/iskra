@@ -15,6 +15,22 @@ local iskra = require("iskra")
 -- For example, a bigger font on one machine:
 --   size = iskra.hostname == "my-laptop" and 13.0 or 12.0,
 
+-- Actions: Lua run from a key bound to "lua:<name>" (see `keys` below) or from the command
+-- palette. They open tabs and panes, type into them, ask with the palette's prompts and change
+-- the window's colors, without ever blocking the window. For example:
+--
+-- iskra.action("review", {
+--   title = "Workspace: Agent + Reviewer",
+--   run = function(ctx)
+--     local agent = iskra.new_tab({ name = "review", cwd = ctx.cwd }).pane
+--     agent:split("horizontal", { cmd = "codex", env = { AGENT_PANE = agent.id } })
+--     agent:send("claude\n")
+--     agent:focus()
+--   end,
+-- })
+--
+-- and `leader_bindings = { R = "lua:review" }`.
+
 return {
   font = {
     -- Leave unset to auto-select JetBrains Mono Nerd Font / monospace.

@@ -28,6 +28,22 @@ pub struct ChromeOverrides {
     pub inactive_dim_alpha: Option<f32>,
 }
 
+impl ChromeOverrides {
+    /// These overrides with every color `top` sets replaced by `top`'s.
+    pub fn layered_with(&self, top: &ChromeOverrides) -> ChromeOverrides {
+        ChromeOverrides {
+            tab_bar_bg: top.tab_bar_bg.or(self.tab_bar_bg),
+            tab_bar_border: top.tab_bar_border.or(self.tab_bar_border),
+            active_border: top.active_border.or(self.active_border),
+            inactive_border: top.inactive_border.or(self.inactive_border),
+            accent: top.accent.or(self.accent),
+            leader_bg: top.leader_bg.or(self.leader_bg),
+            selection_bg: top.selection_bg.or(self.selection_bg),
+            inactive_dim_alpha: top.inactive_dim_alpha.or(self.inactive_dim_alpha),
+        }
+    }
+}
+
 /// Resolved RGBA (`0.0..=1.0`) palette for all native GPU chrome elements in `iskra-gui`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChromeColors {

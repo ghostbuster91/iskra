@@ -1,9 +1,18 @@
 # Lua Plan (2/3) — Custom Workspace Actions, Coroutine RPC Bridge & Dynamic Window Colors
 
-- **Status:** Draft plan
+- **Status:** Implemented (protocol v43, [ADR-0023](../adr/0023-lua-actions-as-coroutines-in-the-gui.md))
 - **Date:** 2026-12-15
 - **Depends on:** [Part 1 — Declarative `config.lua`](lua-01-static-config.md)
-- **Wire changes:** Bumps `PROTOCOL_VERSION` (`41 → 42`) to extend `WireRequest` / `WireReply` (ADR-0018) with mux creation/query verbs and optional `env` on pane spawn.
+- **Wire changes:** Bumps `PROTOCOL_VERSION` (`42 → 43`; Part 1 took 42) to extend `WireRequest` / `WireReply` (ADR-0018) with mux creation/query verbs and optional `env` on pane spawn.
+
+> **As built**, where it differs from the draft below:
+> - The yield is in a small Lua prelude (`crates/iskra-lua/src/api.lua`) over request builders in Rust: mlua 0.12 yields from Rust only with its async feature. User code has no `coroutine` library, so every yield of an action is a request. A request builder returns the request or `nil, message`, and the prelude raises it at the caller's line.
+> - `ConfigAction::LuaAction(usize)` / `LocalAction::RunLuaAction(usize)` are indices into `Config::lua_actions` (as `run:` bindings are into `commands`), resolved by `Config::from_table_with_actions`; a `config.toml` gets a warning for `lua:` bindings.
+> - The instruction budget is a global hook reset per step: 1 M instructions from a start or an answer to the next wait (`STEP_BUDGET`). At most 16 runs wait at once (`MAX_WAITING_ACTIONS`). A config that registers no actions keeps no Lua state.
+> - `iskra.window.set_theme` also sends the theme to the daemon (no `sync` option): terminal colors are the daemon's, and per-session themes are Part 3. `reset_shader` was added beside `set_shader(path_or_nil)`; `nil` means no shader.
+> - Option names: `cmd` (text split like a `[commands]` `run`, or an argv list), `env`, `cwd`, `focus` (splits default false, new tabs true), `ratio`; `pane:send(text, { paste, unless_waiting })` returns `false, reason` when refused; `iskra.ui.input { prompt, default, placeholder, password, required }`; `iskra.ui.pick { prompt, items, query, multi, allow_custom }` returns `value, index` (1-based). Misspelled options are errors. `iskra.window.toast(title, body, { seconds })`. `ctx.branch` is not provided (it would need git on the GUI's loop).
+> - `iskra.new_session`, `iskra.pane(id)`, `tab:rename`/`tab:close` and `iskra.close_popup` were added so every new `WireRequest` is reachable from Lua.
+> - Env names must not be empty or hold `=`/NUL, and the four `ISKRA_*` pane variables are refused (`check_pane_env`), not overridden.
 
 ---
 

@@ -36,7 +36,7 @@ iskra-gui = { path = "crates/iskra-gui" }
 iskra-proto = ["libc", "postcard", "serde"]
 iskra-config = ["iskra-proto"]
 # Lua for `config.lua`, evaluated by the GUI and CLI only: the daemon never runs it (ADR-0022).
-iskra-lua = ["iskra-config", "mlua"]
+iskra-lua = ["iskra-config", "iskra-proto", "mlua"]
 iskra-nvim = ["libc"]
 iskra-vt = ["memchr", "pkg-config", "png"]
 iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc"]

@@ -383,6 +383,16 @@ pub struct NamedCommand {
     pub target: CommandTarget,
 }
 
+/// An action a `config.lua` registered with `iskra.action(name, ...)`. Only its name and title
+/// are config: the function it runs stays in the GUI's Lua state. A key runs it with the action
+/// `"lua:<name>"`, and the command palette lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedLuaAction {
+    pub name: String,
+    /// Shown in the command palette instead of `Lua: <name>`.
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeConfig {
     /// Directory new worktrees go in, with `~`, `$VAR` and `{project}` still unexpanded. A
@@ -599,6 +609,9 @@ pub enum ConfigAction {
     /// Run a `[commands.<name>]` entry (`"run:<name>"`): its index in [`Config::commands`] of
     /// the config this binding was parsed with.
     RunCommand(usize),
+    /// Run an action a `config.lua` registered with `iskra.action` (`"lua:<name>"`): its index
+    /// in [`Config::lua_actions`] of the config this binding was parsed with.
+    LuaAction(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -652,6 +665,8 @@ pub struct Config {
     pub layouts: BTreeMap<String, LayoutSpec>,
     /// `[commands.*]`, sorted by name.
     pub commands: Vec<NamedCommand>,
+    /// The actions a `config.lua` registered, in the order it did; none for a `config.toml`.
+    pub lua_actions: Vec<NamedLuaAction>,
 }
 
 impl Default for Config {
@@ -673,6 +688,7 @@ impl Default for Config {
             worktree: WorktreeConfig::default(),
             layouts: BTreeMap::new(),
             commands: Vec::new(),
+            lua_actions: Vec::new(),
         }
     }
 }
@@ -711,7 +727,19 @@ impl Config {
     /// Validate a config tree, whatever file format it was read from, into a `Config` alongside
     /// any non-fatal warnings. Settings that are wrong are left at their defaults.
     pub fn from_table(root: &Table) -> (Self, Vec<String>) {
-        let mut cfg = Self::default();
+        Self::from_table_with_actions(root, Vec::new())
+    }
+
+    /// [`Self::from_table`] for a `config.lua` that registered `lua_actions`, which its key
+    /// bindings may name (`"lua:<name>"`).
+    pub fn from_table_with_actions(
+        root: &Table,
+        lua_actions: Vec<NamedLuaAction>,
+    ) -> (Self, Vec<String>) {
+        let mut cfg = Self {
+            lua_actions,
+            ..Self::default()
+        };
         let mut warnings = Vec::new();
 
         // Bindings name these (`"run:<name>"`), so they are read before `[keys]`.
@@ -763,7 +791,13 @@ impl Config {
                         warnings.push("`keys` must be a table".to_string());
                         continue;
                     };
-                    parse_keys_section(tbl, &mut cfg.keys, &cfg.commands, &mut warnings);
+                    parse_keys_section(
+                        tbl,
+                        &mut cfg.keys,
+                        &cfg.commands,
+                        &cfg.lua_actions,
+                        &mut warnings,
+                    );
                 }
                 "sidebar" => {
                     let Some(tbl) = value.as_table() else {
@@ -1457,23 +1491,45 @@ fn parse_chrome_section(
     }
 }
 
-/// A binding's action: a built-in action name, or `run:<name>` for a `[commands.<name>]` entry.
-fn parse_binding_action(spec: &str, commands: &[NamedCommand]) -> Result<ConfigAction, String> {
-    let Some(name) = spec.trim().strip_prefix("run:") else {
-        return parse_action(spec);
-    };
-    let name = name.trim();
-    commands
-        .iter()
-        .position(|c| c.name == name)
-        .map(ConfigAction::RunCommand)
-        .ok_or_else(|| format!("unknown command `{name}`; define it under `[commands.{name}]`"))
+/// A binding's action: a built-in action name, `run:<name>` for a `[commands.<name>]` entry, or
+/// `lua:<name>` for an action a `config.lua` registered.
+fn parse_binding_action(
+    spec: &str,
+    commands: &[NamedCommand],
+    lua_actions: &[NamedLuaAction],
+) -> Result<ConfigAction, String> {
+    let spec = spec.trim();
+    if let Some(name) = spec.strip_prefix("run:") {
+        let name = name.trim();
+        return commands
+            .iter()
+            .position(|c| c.name == name)
+            .map(ConfigAction::RunCommand)
+            .ok_or_else(|| {
+                format!("unknown command `{name}`; define it under `[commands.{name}]`")
+            });
+    }
+    if let Some(name) = spec.strip_prefix("lua:") {
+        let name = name.trim();
+        return lua_actions
+            .iter()
+            .position(|a| a.name == name)
+            .map(ConfigAction::LuaAction)
+            .ok_or_else(|| {
+                format!(
+                    "unknown Lua action `{name}`; register it in config.lua with \
+                     `iskra.action(\"{name}\", ...)`"
+                )
+            });
+    }
+    parse_action(spec)
 }
 
 fn parse_keys_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut KeysConfig,
     commands: &[NamedCommand],
+    lua_actions: &[NamedLuaAction],
     warnings: &mut Vec<String>,
 ) {
     for (k, v) in tbl {
@@ -1505,7 +1561,7 @@ fn parse_keys_section(
                         };
                         match (
                             parse_key_chord(bind_str),
-                            parse_binding_action(act_str, commands),
+                            parse_binding_action(act_str, commands, lua_actions),
                         ) {
                             (Ok(chord), Ok(act)) => out.direct.push((chord, act)),
                             (Err(e), _) => warnings.push(format!("`keys.direct`: {e}")),
@@ -1526,7 +1582,7 @@ fn parse_keys_section(
                             ));
                             continue;
                         };
-                        match parse_binding_action(act_str, commands) {
+                        match parse_binding_action(act_str, commands, lua_actions) {
                             Ok(act) => out.leader_bindings.push((bind_str.clone(), act)),
                             Err(e) => {
                                 warnings
@@ -2463,6 +2519,47 @@ in = "split_vertical"
         assert_eq!(log.argv, ["sh", "-c", "git log | less"]);
         assert_eq!(log.target, CommandTarget::Split(SplitAxis::Vertical));
         assert!(bound("x").is_none(), "a binding to an unknown command");
+    }
+
+    #[test]
+    fn a_key_runs_a_lua_action_only_a_config_lua_registered() {
+        let toml = r#"
+[keys.direct]
+"ctrl+shift+w" = "lua:workspace"
+
+[keys.leader_bindings]
+W = "lua:workspace"
+x = "lua:missing"
+"#;
+        let root = toml::parse(toml).expect("parse");
+        let actions = vec![
+            NamedLuaAction {
+                name: "tint".to_string(),
+                title: None,
+            },
+            NamedLuaAction {
+                name: "workspace".to_string(),
+                title: Some("Workspace".to_string()),
+            },
+        ];
+        let (cfg, warnings) = Config::from_table_with_actions(&root, actions);
+        assert_eq!(cfg.keys.direct[0].1, ConfigAction::LuaAction(1));
+        assert_eq!(
+            cfg.keys.leader_bindings,
+            vec![("W".to_string(), ConfigAction::LuaAction(1))]
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                "`keys.leader_bindings.\"x\"`: unknown Lua action `missing`; register it in \
+                 config.lua with `iskra.action(\"missing\", ...)`"
+            ]
+        );
+
+        // A config.toml registers none.
+        let (cfg, warnings) = Config::parse_toml(toml).expect("parse");
+        assert!(cfg.keys.direct.is_empty() && cfg.lua_actions.is_empty());
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
     }
 
     #[test]

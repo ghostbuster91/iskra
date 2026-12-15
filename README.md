@@ -48,10 +48,10 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 | Interface drawn by | GPU (native widgets) | text cells | native toolkit | GPU + cells | GPU + cells | — |
 | Kitty keyboard / graphics under mux | ✅ / ✅ | partial / passthrough | ✅ / ✅ (no mux) | ✅ / ✅ | ✅ / ✅ (no mux) | ✅ / ❌ |
 | Agent status, attention queue, actionable notifications | ✅ (`OSC 7501`) | via plugins/scripts | ❌ | via Lua | ❌ | ❌ |
-| Extensibility | CLI `--json` + event stream + TOML | CLI / plugins (WASM in Zellij) | config file | embedded Lua | Python kittens + remote control | config file |
+| Extensibility | CLI `--json` + event stream + TOML or Lua config with actions | CLI / plugins (WASM in Zellij) | config file | embedded Lua | Python kittens + remote control | config file |
 | Platforms | Linux, Wayland only | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
 
-The closest relatives are WezTerm (built-in multiplexer, but cross-platform and extended with embedded Lua) and [Superlogical Rex](https://www.superlogical.com/rex/docs/) (persistent server, native client, `libghostty`, `OSC 7501`, but macOS-first with multi-user and resume features `iskra` deliberately skips). `iskra` is extended only from outside the process, so user code can never stall the render or PTY loop. More in [docs/primitives.md](docs/primitives.md#2-how-iskra-differs-from-superlogical-rex).
+The closest relatives are WezTerm (built-in multiplexer, but cross-platform and extended with embedded Lua) and [Superlogical Rex](https://www.superlogical.com/rex/docs/) (persistent server, native client, `libghostty`, `OSC 7501`, but macOS-first with multi-user and resume features `iskra` deliberately skips). The daemon runs no user code, and Lua actions run in the GUI in bounded steps that never wait on I/O, so user code can never stall the render or PTY loop. More in [docs/primitives.md](docs/primitives.md#2-how-iskra-differs-from-superlogical-rex).
 
 ## Installing
 
@@ -260,6 +260,35 @@ return {
 ```
 
 `iskra config init --lua` writes a commented starter ([`crates/iskra-lua/config.default.lua`](crates/iskra-lua/config.default.lua)). Saving the config or any module it requires reloads it; an error shows a toast with the file and line and keeps the last config that worked. The config runs in a sandbox (no `io`, no `os.execute`, 16 MiB, a bounded number of instructions), and only the GUI and CLI run it, never the daemon. For completion in your editor, point lua-language-server at `share/iskra/lua/iskra.meta.lua` from the package ([`contrib/lua/iskra.meta.lua`](contrib/lua/iskra.meta.lua)). A project's `.iskra.toml` stays TOML.
+
+#### Actions
+
+A `config.lua` can also register actions: Lua functions a key bound to `"lua:<name>"` runs, and that the command palette lists. An action creates tabs and panes, starts programs with variables of their own, types into panes, reads them, asks you with the palette's prompts, and changes the window's colors:
+
+```lua
+local iskra = require("iskra")
+
+iskra.action("agent-workspace", {
+  title = "Workspace: Agent + Review + Logs",
+  run = function(ctx)
+    local name = iskra.ui.input({ prompt = "Tab name", default = "work", required = true })
+    if not name then return end                      -- Esc
+    local agent = iskra.new_tab({ name = name, cwd = ctx.cwd }).pane
+    local review = agent:split("horizontal", { cmd = "codex", env = { AGENT_PANE = agent.id } })
+    review:split("vertical", { ratio = 0.6, cmd = { "docker", "compose", "logs", "-f" } })
+    agent:send("claude\n")
+    agent:focus()
+  end,
+})
+
+iskra.action("alert", function()
+  iskra.window.set_chrome({ active_border = "#e46876" })   -- until reset_chrome() or a reload
+end)
+
+return { keys = { leader_bindings = { W = "lua:agent-workspace" } } }
+```
+
+An action never blocks the window: whenever it waits for the daemon or for you, the window keeps drawing. A step of an action between two waits is limited like the config is, and a failure shows a "Lua error" toast with the file and line ([ADR-0023](docs/adr/0023-lua-actions-as-coroutines-in-the-gui.md); the whole API is in `iskra.meta.lua`).
 
 ## Keyboard Shortcuts
 

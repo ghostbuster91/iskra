@@ -1,6 +1,6 @@
 //! The Lua state a config runs in: a fresh one per evaluation, with a memory cap, an instruction
 //! budget, no way to run programs or write files, and `require` confined to the config's
-//! directory.
+//! directory. A state whose config loaded lives on for the config's actions (`runtime.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -9,14 +9,80 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use iskra_config::theme_file::{resolve_theme, theme_catalog};
-use iskra_config::{ThemePalette, format_hex_rgb, value};
+use iskra_config::{NamedLuaAction, ThemePalette, format_hex_rgb, value};
 use mlua::chunk::ChunkMode;
 use mlua::{
     Error, Function, HookTriggers, Lua, LuaOptions, LuaString, MultiValue, StdLib, Table, Value,
     VmState,
 };
 
-use crate::{INSTRUCTION_BUDGET, MEMORY_LIMIT_BYTES, convert};
+use crate::runtime::{self, WindowCommand};
+use crate::{INSTRUCTION_BUDGET, MEMORY_LIMIT_BYTES, STEP_BUDGET, convert};
+
+/// What runs in the state, for the instruction budget and its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Running {
+    /// The config file and the modules it requires.
+    Config,
+    /// One step of an action: from its start or a resume to its next wait or its end.
+    Action,
+}
+
+/// The instruction budget of what runs now, counted by the state's hook.
+pub(crate) struct Budget {
+    used: Cell<u64>,
+    running: Cell<Running>,
+    exhausted: Cell<bool>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            used: Cell::new(0),
+            running: Cell::new(Running::Config),
+            exhausted: Cell::new(false),
+        }
+    }
+
+    /// Give `running` a full budget.
+    pub(crate) fn start(&self, running: Running) {
+        self.used.set(0);
+        self.running.set(running);
+        self.exhausted.set(false);
+    }
+
+    fn limit(&self) -> u64 {
+        match self.running.get() {
+            Running::Config => INSTRUCTION_BUDGET,
+            Running::Action => STEP_BUDGET,
+        }
+    }
+}
+
+/// What the state's Rust functions share with whoever runs it.
+pub(crate) struct Shared {
+    pub budget: Budget,
+    /// The config is being evaluated: actions are registered then, and only then.
+    pub loading: Cell<bool>,
+    /// An action is running: the window can be changed then, and only then.
+    pub in_action: Cell<bool>,
+    /// The actions registered, in order.
+    pub actions: RefCell<Vec<NamedLuaAction>>,
+    /// What actions asked of the window, for the GUI to carry out after the step.
+    pub commands: RefCell<Vec<WindowCommand>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            budget: Budget::new(),
+            loading: Cell::new(true),
+            in_action: Cell::new(false),
+            actions: RefCell::new(Vec::new()),
+            commands: RefCell::new(Vec::new()),
+        }
+    }
+}
 
 /// How often the budget hook runs, in VM instructions.
 const HOOK_INTERVAL: u32 = 10_000;
@@ -46,10 +112,19 @@ struct Tracked {
     missing: Vec<PathBuf>,
 }
 
+/// A config that ran: its state, kept for its actions, and the table it returned.
+pub(crate) struct Ran {
+    pub lua: Lua,
+    pub shared: Rc<Shared>,
+    /// The returned table as a config tree.
+    pub tree: value::Table,
+    /// Values that could not be settings.
+    pub warnings: Vec<String>,
+}
+
 pub(crate) struct Evaluated {
-    /// The returned table as a config tree, with warnings about values that could not be
-    /// settings; or why the config did not run.
-    pub result: Result<(value::Table, Vec<String>), String>,
+    /// The config that ran, or why it did not.
+    pub result: Result<Ran, String>,
     /// Every module `require`d, in the order they were read.
     pub modules: Vec<PathBuf>,
     pub missing: Vec<PathBuf>,
@@ -72,14 +147,18 @@ fn run(
     chunk_name: &str,
     dir: &Path,
     tracked: &Rc<RefCell<Tracked>>,
-) -> Result<(value::Table, Vec<String>), String> {
-    let lua = new_state(dir, tracked).map_err(|e| format!("cannot start Lua: {}", describe(&e)))?;
+) -> Result<Ran, String> {
+    let shared = Rc::new(Shared::new());
+    let lua = new_state(dir, tracked, &shared)
+        .map_err(|e| format!("cannot start Lua: {}", describe(&e)))?;
+    shared.budget.start(Running::Config);
     let returned: Value = lua
         .load(source)
         .set_name(format!("@{chunk_name}"))
         .set_mode(ChunkMode::Text)
         .call(())
         .map_err(|e| describe(&e))?;
+    shared.loading.set(false);
     let Value::Table(table) = returned else {
         return Err(format!(
             "{chunk_name} must return a table of settings, like `return {{ font = {{ size = 13 }} }}` \
@@ -89,40 +168,65 @@ fn run(
     };
     let mut warnings = Vec::new();
     let tree = convert::config_tree(&table, &mut warnings);
-    Ok((tree, warnings))
+    Ok(Ran {
+        lua,
+        shared,
+        tree,
+        warnings,
+    })
 }
 
-fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>) -> mlua::Result<Lua> {
+fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) -> mlua::Result<Lua> {
     let lua = Lua::new_with(
-        StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::OS,
+        StdLib::TABLE
+            | StdLib::STRING
+            | StdLib::MATH
+            | StdLib::UTF8
+            | StdLib::OS
+            | StdLib::COROUTINE,
         LuaOptions::default(),
     )?;
     lua.set_memory_limit(MEMORY_LIMIT_BYTES)?;
 
-    let exhausted = Rc::new(Cell::new(false));
-    let used = Cell::new(0u64);
-    let hook_exhausted = Rc::clone(&exhausted);
-    lua.set_hook(
+    // Global, so the coroutines actions run in are counted too.
+    let hook_shared = Rc::clone(shared);
+    lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
         move |_, debug| {
-            used.set(used.get().saturating_add(u64::from(HOOK_INTERVAL)));
-            if used.get() <= INSTRUCTION_BUDGET {
+            let budget = &hook_shared.budget;
+            budget
+                .used
+                .set(budget.used.get().saturating_add(u64::from(HOOK_INTERVAL)));
+            let limit = budget.limit();
+            if budget.used.get() <= limit {
                 return Ok(VmState::Continue);
             }
-            hook_exhausted.set(true);
+            budget.exhausted.set(true);
             let source = debug.source();
             let at = match (source.short_src.as_deref(), debug.current_line()) {
                 (Some(src), Some(line)) => format!("{src}:{line}: "),
                 _ => String::new(),
             };
-            Err(Error::runtime(format!(
-                "{at}the config ran too long (more than {INSTRUCTION_BUDGET} Lua instructions); \
-                 is there an endless loop?"
-            )))
+            let message = match budget.running.get() {
+                Running::Config => format!(
+                    "{at}the config ran too long (more than {limit} Lua instructions); is there \
+                     an endless loop?"
+                ),
+                Running::Action => format!(
+                    "{at}the action ran too long (more than {limit} Lua instructions without \
+                     waiting for iskra); is there an endless loop?"
+                ),
+            };
+            Err(Error::runtime(message))
         },
     )?;
 
     let globals = lua.globals();
+    // Only the action API yields: an action's every yield is a request to the GUI.
+    let coroutine: Table = globals.get("coroutine")?;
+    let yield_fn: Function = coroutine.get("yield")?;
+    let isyieldable: Function = coroutine.get("isyieldable")?;
+    globals.set("coroutine", Value::Nil)?;
     // Of `os`, what cannot run programs, touch files or end the process.
     let os: Table = globals.get("os")?;
     let safe_os = lua.create_table()?;
@@ -135,13 +239,16 @@ fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>) -> mlua::Result<Lua> {
     globals.set("loadfile", Value::Nil)?;
     globals.set("print", lua.create_function(print)?)?;
 
-    let is_exhausted = lua.create_function(move |_, ()| Ok(exhausted.get()))?;
+    let exhausted_shared = Rc::clone(shared);
+    let is_exhausted =
+        lua.create_function(move |_, ()| Ok(exhausted_shared.budget.exhausted.get()))?;
     lua.load(PRELUDE)
         .set_name("=prelude")
         .set_mode(ChunkMode::Text)
         .call::<()>(is_exhausted)?;
 
     let iskra = iskra_module(&lua, dir)?;
+    runtime::install(&lua, &iskra, shared, yield_fn, isyieldable)?;
     install_require(&lua, dir, iskra, tracked)?;
     Ok(lua)
 }
@@ -247,7 +354,7 @@ fn module_file(name: &str) -> Result<PathBuf, String> {
 
 /// An error raised by a Rust function, located at the Lua line that called it (as Lua's own
 /// `luaL_error` does).
-fn located(lua: &Lua, message: impl Display) -> Error {
+pub(crate) fn located(lua: &Lua, message: impl Display) -> Error {
     let at = lua.inspect_stack(1, |debug| {
         let src = debug.source().short_src.map(|s| s.into_owned());
         (src, debug.current_line())
@@ -338,7 +445,7 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
 }
 
 /// A theme as Lua sees it: `#rrggbb` strings, `palette` holding the 16 ANSI colors.
-fn theme_table(lua: &Lua, theme: &ThemePalette) -> mlua::Result<Table> {
+pub(crate) fn theme_table(lua: &Lua, theme: &ThemePalette) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("name", theme.name.as_str())?;
     t.set("foreground", format_hex_rgb(theme.foreground))?;
@@ -355,10 +462,15 @@ pub(crate) fn describe(err: &Error) -> String {
     match err {
         Error::CallbackError { cause, .. } => describe(cause),
         Error::WithContext { context, cause } => format!("{context}: {}", describe(cause)),
-        Error::RuntimeError(message) => message.clone(),
+        // An error in a coroutine (an action) comes with Lua's traceback; the message has the
+        // file and line already.
+        Error::RuntimeError(message) => message
+            .split_once("\nstack traceback:")
+            .map_or(message.as_str(), |(head, _)| head)
+            .to_string(),
         Error::SyntaxError { message, .. } => message.clone(),
         Error::MemoryError(_) => format!(
-            "the config used more than {} MiB of memory",
+            "Lua ran out of memory: a config and its actions may hold {} MiB of memory",
             MEMORY_LIMIT_BYTES >> 20
         ),
         other => other.to_string(),

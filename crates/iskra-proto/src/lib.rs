@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 43;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,6 +256,37 @@ pub fn truncate_for_error(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", &s[..end])
+}
+
+/// The variables iskra sets in every pane's environment, which a request's `env` cannot give.
+pub const PANE_ENV_RESERVED: [&str; 4] =
+    ["ISKRA_SOCKET", "ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"];
+/// Most variables one request may add to a pane's environment.
+pub const MAX_PANE_ENV: usize = 256;
+
+/// Check the `env` of a request that starts a pane (see [`WireRequest`]).
+pub fn check_pane_env(env: &[(String, String)]) -> Result<(), String> {
+    if env.len() > MAX_PANE_ENV {
+        return Err(format!(
+            "too many environment variables ({}; at most {MAX_PANE_ENV})",
+            env.len()
+        ));
+    }
+    for (name, value) in env {
+        let shown = truncate_for_error(name, 64);
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(format!(
+                "invalid environment variable name `{shown}` (empty, or has `=` or NUL)"
+            ));
+        }
+        if value.contains('\0') {
+            return Err(format!("environment variable `{shown}` holds a NUL byte"));
+        }
+        if PANE_ENV_RESERVED.contains(&name.as_str()) {
+            return Err(format!("`{shown}` is set by iskra and cannot be given"));
+        }
+    }
+    Ok(())
 }
 
 /// Metadata of a completed agent turn (Agent Turn Protocol, `OSC 7502`, or `iskra set-turn`).
@@ -1677,7 +1708,13 @@ pub enum ClientMsg {
 /// Non-recursive by construction (unlike wrapping `Box<ClientMsg>`), so unsupported requests are
 /// unrepresentable on the wire and nested `Request` frames cannot overflow the daemon's stack
 /// during `postcard` deserialization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The multiplexer verbs here (`NewSession` … `GetOverview`) do what the `ClientMsg` of the same
+/// name does, answered as one reply: a client running scripts (`config.lua` actions) has many in
+/// flight among frames and layouts and pairs each answer with its request. Those that start a
+/// pane also take `env`, set in its program's environment: names are not empty and hold no `=`
+/// or NUL, values hold no NUL, and the `ISKRA_*` variables iskra sets itself cannot be given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WireRequest {
     ExtractRange {
         pane: PaneId,
@@ -1718,6 +1755,68 @@ pub enum WireRequest {
     },
     /// Drop these notes from the pane; ids it doesn't have are ignored. Answered as `AddNote`.
     DropNotes { pane: PaneId, ids: Vec<u64> },
+    /// A client-less session, as [`ClientMsg::NewSession`]. Answered with
+    /// [`WireReply::PaneCreated`].
+    NewSession {
+        name: String,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        pinned: bool,
+        hidden: bool,
+    },
+    /// As [`ClientMsg::NewTab`]. Answered with [`WireReply::PaneCreated`].
+    NewTab {
+        session: Option<String>,
+        name: Option<String>,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
+        focus: bool,
+    },
+    /// Answered with `Ok`.
+    RenameTab { tab: TabId, name: String },
+    /// Close a tab and every pane in it (`tab: None`: the session's active tab). Answered with
+    /// `Ok`.
+    CloseTab {
+        session: Option<String>,
+        tab: Option<TabId>,
+    },
+    /// As [`ClientMsg::SplitPane`]. Answered with [`WireReply::PaneCreated`].
+    SplitPane {
+        session: Option<String>,
+        pane: Option<PaneId>,
+        axis: SplitAxis,
+        ratio: f32,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
+        focus: bool,
+    },
+    /// Answered with `Ok`.
+    ClosePane {
+        session: Option<String>,
+        pane: Option<PaneId>,
+    },
+    /// Focus `pane`, selecting its tab. Answered with `Ok`.
+    FocusPane { pane: PaneId },
+    /// As [`ClientMsg::OpenPopup`]. Answered with [`WireReply::PaneCreated`].
+    OpenPopup {
+        session: Option<String>,
+        width_pct: u8,
+        height_pct: u8,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
+    },
+    /// Answered with `Ok`, also when no popup is open.
+    ClosePopup { session: Option<String> },
+    /// As [`ClientMsg::CapturePane`]. Answered with [`WireReply::CapturedText`].
+    CapturePane { pane: PaneId, lines: Option<usize> },
+    /// Answered with [`WireReply::Overview`].
+    GetOverview,
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -1781,6 +1880,17 @@ pub enum WireReply {
         pane: PaneId,
         row: Option<u64>,
     },
+    /// The pane a `NewSession`, `NewTab`, `SplitPane` or `OpenPopup` started.
+    PaneCreated {
+        session: SessionId,
+        tab: TabId,
+        pane: PaneId,
+    },
+    CapturedText {
+        pane: PaneId,
+        text: String,
+    },
+    Overview(Vec<SessionOverview>),
 }
 
 impl WireReply {
@@ -1791,6 +1901,11 @@ impl WireReply {
             Self::Error { message } => ServerMsg::Error { message },
             Self::SendRefused { pane, reason } => ServerMsg::SendRefused { pane, reason },
             Self::ExtractedText { pane, text } => ServerMsg::ExtractedText { pane, text },
+            Self::PaneCreated { session, tab, pane } => {
+                ServerMsg::PaneCreated { session, tab, pane }
+            }
+            Self::CapturedText { pane, text } => ServerMsg::CapturedText { pane, text },
+            Self::Overview(overview) => ServerMsg::OverviewUpdate(overview),
             // Only a wrapped request asks for these.
             Self::CommandOutputs { .. } | Self::PromptRow { .. } => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
@@ -2427,6 +2542,105 @@ mod tests {
         let mut slice = wire.as_slice();
         reader.read_available(&mut slice).unwrap();
         assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(reply));
+    }
+
+    #[test]
+    fn roundtrips_mux_requests_with_their_env_and_replies() {
+        let env = vec![("REVIEW_PANE".to_string(), "7".to_string())];
+        let requests = [
+            WireRequest::NewTab {
+                session: None,
+                name: Some("work".to_string()),
+                cwd: Some("/tmp".to_string()),
+                command: Some(vec!["codex".to_string()]),
+                env: env.clone(),
+                focus: true,
+            },
+            WireRequest::SplitPane {
+                session: None,
+                pane: Some(PaneId(3)),
+                axis: SplitAxis::Vertical,
+                ratio: 0.6,
+                cwd: None,
+                command: None,
+                env,
+                focus: false,
+            },
+            WireRequest::CapturePane {
+                pane: PaneId(3),
+                lines: Some(20),
+            },
+            WireRequest::GetOverview,
+        ];
+        let replies = [
+            WireReply::PaneCreated {
+                session: SessionId(1),
+                tab: TabId(2),
+                pane: PaneId(3),
+            },
+            WireReply::CapturedText {
+                pane: PaneId(3),
+                text: "hello\n".to_string(),
+            },
+            WireReply::Overview(Vec::new()),
+        ];
+        let mut wire = Vec::new();
+        for (i, request) in requests.iter().enumerate() {
+            let msg = ClientMsg::Request {
+                id: RequestId(i as u64),
+                request: request.clone(),
+            };
+            encode_frame(&msg, &mut wire).unwrap();
+        }
+        for (i, reply) in replies.iter().enumerate() {
+            let msg = ServerMsg::Reply {
+                id: RequestId(i as u64),
+                reply: reply.clone(),
+            };
+            encode_frame(&msg, &mut wire).unwrap();
+        }
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        for (i, request) in requests.into_iter().enumerate() {
+            assert_eq!(
+                reader.next_message::<ClientMsg>().unwrap(),
+                Some(ClientMsg::Request {
+                    id: RequestId(i as u64),
+                    request
+                })
+            );
+        }
+        for (i, reply) in replies.into_iter().enumerate() {
+            assert_eq!(
+                reader.next_message::<ServerMsg>().unwrap(),
+                Some(ServerMsg::Reply {
+                    id: RequestId(i as u64),
+                    reply
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn pane_env_refuses_what_a_child_or_iskra_would_misread() {
+        let env = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+        assert_eq!(check_pane_env(&env("REVIEW_PANE", "7")), Ok(()));
+        assert_eq!(check_pane_env(&env("EMPTY", "")), Ok(()));
+        for (name, value) in [("", "x"), ("A=B", "x"), ("A\0", "x"), ("A", "x\0y")] {
+            assert!(
+                check_pane_env(&env(name, value)).is_err(),
+                "{name:?}={value:?}"
+            );
+        }
+        for reserved in PANE_ENV_RESERVED {
+            let err = check_pane_env(&env(reserved, "1")).unwrap_err();
+            assert!(err.contains("set by iskra"), "{err}");
+        }
+        let many: Vec<(String, String)> = (0..=MAX_PANE_ENV)
+            .map(|i| (format!("V{i}"), String::new()))
+            .collect();
+        assert!(check_pane_env(&many).is_err());
     }
 
     #[test]

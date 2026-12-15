@@ -999,17 +999,19 @@ fn main() -> std::process::ExitCode {
     }
 
     let (session_name, socket_path, config_path, explicit_config) = parse_args();
-    let (config, config_files, initial_toast) = match iskra_lua::load_config_file(&config_path) {
+    let (config, lua, config_files, initial_toast) = match iskra_lua::load_config_file(&config_path)
+    {
         Ok(loaded) => {
             for w in &loaded.warnings {
                 eprintln!("iskra-gui config warning ({}): {w}", config_path.display());
             }
-            (loaded.config, loaded.files, None)
+            (loaded.config, loaded.runtime, loaded.files, None)
         }
         Err(err) => {
             eprintln!("iskra-gui config error ({}): {err}", config_path.display());
             (
                 Config::default(),
+                None,
                 err.files,
                 Some(Toast {
                     title: "Config error".to_string(),
@@ -1110,6 +1112,7 @@ fn main() -> std::process::ExitCode {
     });
     let core = AppCore::start(AppInit {
         config,
+        lua,
         config_path: config_path.clone(),
         config_files: config_files.clone(),
         send_server_config,

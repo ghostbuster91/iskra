@@ -93,14 +93,14 @@ impl Harness {
     fn attach(name: &str, server: Rc<TestServer>, config_path: Option<PathBuf>) -> Self {
         let client = ServerClient::connect(server.socket()).expect("connect GUI client");
         // A `config.lua` is sent to the server, which never reads one (ADR-0022).
-        let (config, config_path, config_files, send_server_config) = match config_path {
+        let (config, lua, config_path, config_files, send_server_config) = match config_path {
             Some(path) => {
                 let loaded = iskra_lua::load_config_file(&path).expect("load the GUI config");
-                (loaded.config, path, loaded.files, true)
+                (loaded.config, loaded.runtime, path, loaded.files, true)
             }
             None => {
                 let path = server.dir().join(format!("{name}.toml"));
-                (Config::default(), path.clone(), vec![path], false)
+                (Config::default(), None, path.clone(), vec![path], false)
             }
         };
 
@@ -125,6 +125,7 @@ impl Harness {
 
         let mut core = AppCore::start(AppInit {
             config,
+            lua,
             config_path,
             config_files: config_files.clone(),
             send_server_config,
