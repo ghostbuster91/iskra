@@ -207,7 +207,7 @@ iskra events --json --filter status,pane.exited
 Config lives at `~/.config/iskra/config.toml` (override with `$ISKRA_CONFIG` or `--config`) and is reloaded live when you save it. Every key is optional, so a missing file means all defaults.
 
 ```sh
-iskra config init                         # write the commented default config (--force to overwrite)
+iskra config init                         # write the commented default config (--force to overwrite; --lua for config.lua)
 iskra config validate                     # check it for unknown keys and bad values
 iskra config path                         # print where iskra looks for it
 iskra theme list                          # list built-in, imported and Ghostty themes
@@ -243,6 +243,23 @@ scope = "window"                          # flash jump and hints label every vis
 [notifications]
 agents = true                             # notify when an agent needs you
 ```
+
+### Lua
+
+The same settings can be written in Lua as `~/.config/iskra/config.lua`, which takes the place of `config.toml` when both exist. It returns a table shaped like the TOML file, and can use variables, conditions and modules:
+
+```lua
+local iskra = require("iskra")
+local nord = iskra.themes.resolve("nord")
+
+return {
+  font = { size = iskra.hostname == "laptop" and 13 or 12 },
+  theme = { name = "nord", chrome = { active_border = nord.palette[5] } },
+  keys = require("keys"),                   -- keys.lua or lua/keys.lua beside config.lua
+}
+```
+
+`iskra config init --lua` writes a commented starter ([`crates/iskra-lua/config.default.lua`](crates/iskra-lua/config.default.lua)). Saving the config or any module it requires reloads it; an error shows a toast with the file and line and keeps the last config that worked. The config runs in a sandbox (no `io`, no `os.execute`, 16 MiB, a bounded number of instructions), and only the GUI and CLI run it, never the daemon. For completion in your editor, point lua-language-server at `share/iskra/lua/iskra.meta.lua` from the package ([`contrib/lua/iskra.meta.lua`](contrib/lua/iskra.meta.lua)). A project's `.iskra.toml` stays TOML.
 
 ## Keyboard Shortcuts
 

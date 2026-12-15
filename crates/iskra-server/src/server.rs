@@ -18,7 +18,7 @@ use calloop::channel as loop_channel;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
-use iskra_config::Config;
+use iskra_config::{Config, ConfigFormat, ServerSettings};
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs::{self, StderrLog};
@@ -561,6 +561,16 @@ impl ServerState {
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
         let cfg = match &config_path {
+            // The daemon never runs Lua (ADR-0022): the client that evaluates it sends its
+            // settings with `ApplyServerConfig`.
+            Some(path) if ConfigFormat::of(path) == ConfigFormat::Lua => {
+                eprintln!(
+                    "iskra-server: {} is evaluated by iskra-gui and `iskra`, which send its \
+                     settings here; defaults apply until then",
+                    path.display()
+                );
+                Config::default()
+            }
             Some(path) => match Config::load_from_path(path) {
                 Ok((c, warnings)) => {
                     for w in warnings {
@@ -2951,37 +2961,21 @@ impl ServerState {
                         for w in warnings {
                             eprintln!("iskra-server config warning ({}): {w}", path.display());
                         }
-                        self.scrollback_lines = cfg.terminal.scrollback_lines;
-                        self.config_shell = cfg.terminal.shell.clone();
-                        self.set_stall_after(cfg.agents.stall_after);
-                        let graphics = graphics_options(&cfg.graphics);
-                        let graphics_changed = graphics != self.graphics;
-                        self.graphics = graphics;
-                        for pane in self.panes.values_mut() {
-                            pane.terminal.set_scrollback_lines(self.scrollback_lines);
-                            if graphics_changed {
-                                pane.terminal.set_kitty_graphics(&graphics);
-                            }
-                        }
-                        self.apply_theme_to_all_panes(wire_theme_to_vt(&cfg.wire_theme()));
-                        let viewing: Vec<ClientId> = self
-                            .clients
-                            .iter()
-                            .filter_map(|(&cid, c)| {
-                                (c.attached_session.is_some() || !c.watched.is_empty())
-                                    .then_some(cid)
-                            })
-                            .collect();
-                        for cid in viewing {
-                            self.send_to_client(cid, &ServerMsg::ConfigReloaded);
-                        }
-                        self.emit_event_raw(None, || WireEventKind::ConfigReloaded);
+                        self.apply_server_settings(cfg.server_settings());
+                        self.announce_config_reloaded();
                         self.send_to_client(client_id, &ServerMsg::Ok);
                     }
                     Err(message) => {
                         self.send_to_client(client_id, &ServerMsg::Error { message });
                     }
                 }
+            }
+            ClientMsg::ApplyServerConfig { config, announce } => {
+                self.apply_server_settings(ServerSettings::from_wire(&config));
+                if announce {
+                    self.announce_config_reloaded();
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
             }
             ClientMsg::RequestUiPrompt { session, prompt } => {
                 let Some(gui_id) = self.pick_ui_prompt_gui(session.as_deref()) else {
@@ -3295,6 +3289,52 @@ impl ServerState {
             self.write_key(pane, &pt.key);
         }
         wants_key
+    }
+
+    /// Take a config's daemon settings, from the daemon's own file or from a client.
+    fn apply_server_settings(&mut self, settings: ServerSettings) {
+        let ServerSettings {
+            theme,
+            scrollback_lines,
+            shell,
+            graphics,
+            stall_after,
+        } = settings;
+        self.config_shell = shell;
+        self.set_stall_after(stall_after);
+        let graphics = graphics_options(&graphics);
+        let graphics_changed = graphics != self.graphics;
+        let scrollback_changed = scrollback_lines != self.scrollback_lines;
+        self.graphics = graphics;
+        self.scrollback_lines = scrollback_lines;
+        if graphics_changed || scrollback_changed {
+            for pane in self.panes.values_mut() {
+                if scrollback_changed {
+                    pane.terminal.set_scrollback_lines(scrollback_lines);
+                }
+                if graphics_changed {
+                    pane.terminal.set_kitty_graphics(&graphics);
+                }
+            }
+        }
+        if let Some(theme) = theme {
+            self.apply_theme_to_all_panes(wire_theme_to_vt(&theme));
+        }
+    }
+
+    /// Tell the clients showing panes to reload their own config, and event subscribers.
+    fn announce_config_reloaded(&mut self) {
+        let viewing: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, c)| {
+                (c.attached_session.is_some() || !c.watched.is_empty()).then_some(cid)
+            })
+            .collect();
+        for cid in viewing {
+            self.send_to_client(cid, &ServerMsg::ConfigReloaded);
+        }
+        self.emit_event_raw(None, || WireEventKind::ConfigReloaded);
     }
 
     fn apply_theme_to_all_panes(&mut self, theme: Theme) {
@@ -7737,6 +7777,71 @@ mod tests {
                 }
                 Some(_) => {}
                 None => panic!("server disconnected unexpectedly"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_lua_config_reaches_the_daemon_only_through_a_client() {
+        let srv = TestServer::start_with_lua_config("return { theme = { name = \"nord\" } }");
+        let mut gui = srv.connect();
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("lua".to_string()),
+                viewport: WireViewport::for_grid(60, 16, 10, 20),
+            },
+        )
+        .unwrap();
+        // Read until a frame in `bg`, returning whether `ConfigReloaded` came before it.
+        let wait_bg = |gui: &mut UnixStream, bg: iskra_proto::WireRgb| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut reloaded = false;
+            loop {
+                assert!(Instant::now() < deadline, "timed out waiting for {bg:?}");
+                match read_frame_blocking::<_, ServerMsg>(gui).unwrap() {
+                    Some(ServerMsg::FrameUpdate(upd)) if upd.default_bg == bg => return reloaded,
+                    Some(ServerMsg::ConfigReloaded) => reloaded = true,
+                    Some(_) => {}
+                    None => panic!("server disconnected"),
+                }
+            }
+        };
+        // The daemon never runs the file: it starts with the default theme.
+        wait_bg(&mut gui, iskra_config::ThemePalette::kanagawa().background);
+
+        let mut ctl = srv.connect();
+        assert!(
+            matches!(
+                rpc(&mut ctl, &ClientMsg::ReloadConfig),
+                ServerMsg::Error { message } if message.contains("Lua config")
+            ),
+            "a Lua config cannot be reloaded by the daemon"
+        );
+
+        let (nord, _) = iskra_config::Config::parse_toml("[theme]\nname = \"nord\"\n").unwrap();
+        let apply = |cfg: &iskra_config::Config, announce: bool| ClientMsg::ApplyServerConfig {
+            config: cfg.server_settings().to_wire(),
+            announce,
+        };
+        assert_eq!(rpc(&mut ctl, &apply(&nord, false)), ServerMsg::Ok);
+        assert!(!wait_bg(&mut gui, nord.theme.background));
+
+        let (tokyo, _) =
+            iskra_config::Config::parse_toml("[theme]\nname = \"tokyo-night\"\n").unwrap();
+        assert_eq!(rpc(&mut ctl, &apply(&tokyo, true)), ServerMsg::Ok);
+        assert!(
+            !wait_bg(&mut gui, tokyo.theme.background),
+            "the earlier, unannounced apply told nobody to reload"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ConfigReloaded"
+            );
+            if let Some(ServerMsg::ConfigReloaded) = read_frame_blocking(&mut gui).unwrap() {
+                break;
             }
         }
     }

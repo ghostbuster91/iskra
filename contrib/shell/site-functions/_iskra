@@ -184,6 +184,34 @@ _iskra_daemons() {
   esac
 }
 
+_iskra_config() {
+  local curcontext=$curcontext state state_descr line
+  local -A opt_args
+  _arguments -C '1: :->subcommand' '*:: :->args' && return
+
+  case $state in
+    subcommand)
+      local -a config_subcommands=(
+        'path:print the config file iskra reads'
+        'init:write a commented starter config'
+        'validate:check a config for unknown keys and bad values'
+        'themes:list the themes'
+      )
+      _describe -t commands 'config subcommand' config_subcommands
+      ;;
+    args)
+      case $words[1] in
+        init)
+          _arguments \
+            '--lua[write config.lua instead of config.toml]' \
+            '(-f --force)'{-f,--force}'[overwrite an existing file]'
+          ;;
+        validate) _arguments '1:config file:_files -g "*.(toml|lua)"' ;;
+      esac
+      ;;
+  esac
+}
+
 _iskra() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
@@ -206,6 +234,7 @@ _iskra() {
       case $words[1] in
         wt) _iskra_wt ;;
         daemons) _iskra_daemons ;;
+        config) _iskra_config ;;
         *) _default ;;
       esac
       ;;

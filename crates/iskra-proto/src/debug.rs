@@ -118,6 +118,7 @@ impl ClientMsg {
             Self::WatchPane { .. } => "WatchPane",
             Self::ResizeSession { .. } => "ResizeSession",
             Self::Request { .. } => "Request",
+            Self::ApplyServerConfig { .. } => "ApplyServerConfig",
         }
     }
 

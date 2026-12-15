@@ -39,6 +39,8 @@ pub struct Harness {
     /// What a paste would deliver; set by `SetClipboard` effects.
     clipboard: String,
     last_toast: Option<String>,
+    /// The config files the platform watches, as the GUI last asked (`WatchConfigFiles`).
+    watched_config_files: Vec<PathBuf>,
     next_notification_id: u32,
     /// Panes whose shell has shown its first prompt (see [`Self::wait_for_shell`]).
     shells_ready: HashSet<PaneId>,
@@ -63,17 +65,44 @@ impl Harness {
     fn start_with_server(name: &str, server: TestServer) -> Self {
         // Returns once the socket accepts connections.
         drop(server.connect());
-        Self::attach(name, Rc::new(server))
+        Self::attach(name, Rc::new(server), None)
+    }
+
+    /// [`Self::start`] for a user whose config is a `config.lua` holding `lua`, with `modules`
+    /// (`(path relative to its directory, contents)`) beside it. The GUI loads it as iskra-gui's
+    /// `main` does; the server is told to use the same file, as a daemon the GUI starts is, and
+    /// so starts with the defaults until the GUI sends it the settings (ADR-0022).
+    pub fn start_with_lua_config(name: &str, lua: &str, modules: &[(&str, &str)]) -> Self {
+        let server = TestServer::start_with_lua_config(lua);
+        for (rel, contents) in modules {
+            write_file(&server.dir().join(rel), contents);
+        }
+        drop(server.connect());
+        let config_path = server.lua_config_path();
+        Self::attach(name, Rc::new(server), Some(config_path))
     }
 
     /// A second GUI on this one's server and session, as a second window would be. It has
     /// its own transcript, `name`, and its own config file.
     pub fn attach_another(&self, name: &str) -> Self {
-        Self::attach(name, Rc::clone(&self.server))
+        Self::attach(name, Rc::clone(&self.server), None)
     }
 
-    fn attach(name: &str, server: Rc<TestServer>) -> Self {
+    /// Attach a GUI. With `config_path` its config is read from that file, as `main` does;
+    /// without, it has the defaults and an empty `<name>.toml` for [`Self::edit_config`].
+    fn attach(name: &str, server: Rc<TestServer>, config_path: Option<PathBuf>) -> Self {
         let client = ServerClient::connect(server.socket()).expect("connect GUI client");
+        // A `config.lua` is sent to the server, which never reads one (ADR-0022).
+        let (config, config_path, config_files, send_server_config) = match config_path {
+            Some(path) => {
+                let loaded = iskra_lua::load_config_file(&path).expect("load the GUI config");
+                (loaded.config, path, loaded.files, true)
+            }
+            None => {
+                let path = server.dir().join(format!("{name}.toml"));
+                (Config::default(), path.clone(), vec![path], false)
+            }
+        };
 
         let event_loop: EventLoop<'static, State> = EventLoop::try_new().expect("event loop");
         let handle = event_loop.handle();
@@ -95,9 +124,10 @@ impl Harness {
             .expect("theme channel");
 
         let mut core = AppCore::start(AppInit {
-            config: Config::default(),
-            config_path: server.dir().join(format!("{name}.toml")),
-            explicit_config: false,
+            config,
+            config_path,
+            config_files: config_files.clone(),
+            send_server_config,
             client,
             session_name: "main".to_string(),
             remote_host: None,
@@ -142,6 +172,7 @@ impl Harness {
             effects: Vec::new(),
             clipboard: String::new(),
             last_toast: None,
+            watched_config_files: config_files,
             next_notification_id: 1,
             shells_ready: HashSet::new(),
             event_loop,
@@ -226,6 +257,9 @@ impl Harness {
                     PlatformEffect::RequestPaste(target) => {
                         let text = self.clipboard.clone();
                         self.state.core.on_paste(*target, text);
+                    }
+                    PlatformEffect::WatchConfigFiles(files) => {
+                        self.watched_config_files = files.clone();
                     }
                     PlatformEffect::Notify(notification) => {
                         if let Some(tag) = notification.tag {
@@ -315,6 +349,36 @@ impl Harness {
         std::fs::write(&self.state.core.config_path, toml).expect("write GUI config");
         self.state.core.reload_config(true);
         self.pump();
+    }
+
+    /// Write `contents` to `rel` in the config's directory. If the platform watches that file
+    /// (the GUI's last `WatchConfigFiles`), reload as the Wayland shell's watcher then does.
+    /// Returns whether it did.
+    pub fn write_config_file(&mut self, rel: &str, contents: &str) -> bool {
+        let path = self
+            .state
+            .core
+            .config_path
+            .parent()
+            .expect("config directory")
+            .join(rel);
+        let watched = self.watched_config_files.contains(&path);
+        let _ = writeln!(
+            self.transcript,
+            "config file {rel} ({}) <<\n{contents}",
+            if watched { "watched" } else { "not watched" }
+        );
+        write_file(&path, contents);
+        if watched {
+            self.state.core.reload_config(true);
+            self.pump();
+        }
+        watched
+    }
+
+    /// The config files the platform watches.
+    pub fn watched_config_files(&self) -> &[PathBuf] {
+        &self.watched_config_files
     }
 
     /// Wait until some row of the focused pane, trimmed, equals `line`.
@@ -523,6 +587,13 @@ impl Drop for Harness {
             let _ = std::fs::write(dir.join("transcript.txt"), &self.transcript);
         }
     }
+}
+
+fn write_file(path: &std::path::Path, contents: &str) {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).expect("create the config directory");
+    }
+    std::fs::write(path, contents).expect("write a config file");
 }
 
 fn server_log_path(server: &TestServer) -> PathBuf {

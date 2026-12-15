@@ -1,0 +1,146 @@
+-- iskra configuration (`~/.config/iskra/config.lua`)
+--
+-- The same settings as config.toml, in Lua: return a table shaped like the TOML file. Lua adds
+-- variables, conditions and modules: `require("name")` loads `name.lua` or `lua/name.lua` from
+-- this directory. Edits to this file and to the modules it requires are hot-reloaded by
+-- `iskra-gui` (or via `iskra reload-config` / `Ctrl+Shift+R`).
+--
+-- Editor completion: point lua-language-server at share/iskra/lua/iskra.meta.lua from the iskra
+-- package (contrib/lua/ in the source).
+
+local iskra = require("iskra")
+
+-- `iskra.hostname`, `iskra.env("NAME")` and `iskra.config_dir` tell where the config runs;
+-- `iskra.themes.list()` names every theme and `iskra.themes.resolve(name)` gives its colors.
+-- For example, a bigger font on one machine:
+--   size = iskra.hostname == "my-laptop" and 13.0 or 12.0,
+
+return {
+  font = {
+    -- Leave unset to auto-select JetBrains Mono Nerd Font / monospace.
+    -- family = "JetBrains Mono Nerd Font",
+    size = 12.0,
+    line_height = 1.25,
+  },
+
+  window = {
+    -- Space between each pane's edge and its text, on every side (logical px).
+    padding = 6.0,
+    width = 1000,
+    height = 680,
+    -- Window title bar (drawn by iskra on compositors without server-side decorations).
+    titlebar = true,
+  },
+
+  terminal = {
+    -- Rows of scrollback per pane; 0 keeps none.
+    scrollback_lines = 100000,
+    -- shell = "/run/current-system/sw/bin/zsh",
+  },
+
+  theme = {
+    -- Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
+    -- catppuccin-mocha, catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord.
+    -- `name` also finds Ghostty / iTerm2 themes; `iskra theme list` shows everything.
+    name = "kanagawa",
+    -- file = "~/Downloads/Dracula.itermcolors",
+    -- Optional color overrides on top of the selected theme:
+    -- foreground = "#dcd7ba",
+    -- color4 = "#7e9cd8",
+    chrome = {
+      -- All GPU chrome colors are derived from the theme; override any of them:
+      -- active_border = iskra.themes.resolve("kanagawa").palette[5],
+      -- inactive_dim_alpha = 0.22,
+    },
+  },
+
+  keys = {
+    -- Prefix key for tmux-style multiplexing ("ctrl+b", "ctrl+a", "ctrl+space", or "none").
+    leader = "ctrl+b",
+    -- Programs that get the direct pane focus/resize keys instead of iskra (see workflows.md §5).
+    -- passthrough = { "nvim" },
+    direct = {
+      -- ["ctrl+shift+r"] = "reload_config",
+      -- ["shift+page_up"] = "scroll_up",
+      -- ["ctrl+shift+p"] = "command_palette",
+    },
+    leader_bindings = {
+      -- ["g"] = "run:lazygit",
+      -- [";"] = "last_pane",
+    },
+  },
+
+  sidebar = {
+    enabled = false,
+    width_cols = 28,
+  },
+
+  copy_mode = {
+    exit_on_mouse_copy = false,
+  },
+
+  flash = {
+    -- "window" (every visible pane) or "pane" (the focused one).
+    scope = "window",
+  },
+
+  notifications = {
+    -- Desktop notification when an agent needs you while the iskra window is unfocused.
+    agents = true,
+    agent_states = { "waiting", "error", "done" },
+    -- Key the "Approve" button sends, by OSC 7501 `app=`; "none" removes the button.
+    approve_keys = {
+      ["claude-code"] = "1",
+      claude = "1",
+      codex = "y",
+    },
+  },
+
+  agents = {
+    send_inline_max_bytes = 16384,
+    -- context_dir = "~/.cache/iskra/context",
+    -- reviewer = "codex",
+    handoff_turns = 6,
+    handoff_max_bytes = 8192,
+    -- "90s", "10m", "1h", or "off".
+    stall_after = "10m",
+  },
+
+  graphics = {
+    enabled = true,
+    storage_limit_mb = 320,
+    allow_file = true,
+    allow_temp_file = true,
+    allow_shared_mem = true,
+  },
+
+  shader = {
+    -- path = "shaders/lantern-cursor.glsl",
+    scope = "pane",
+    animation = "cursor",
+    animation_secs = 2.0,
+  },
+
+  worktree = {
+    dir = "../{project}__worktrees",
+    default_agent = "claude",
+    merge_strategy = "rebase",
+    -- copy_files = { ".env" },
+  },
+
+  -- Named commands, run from a key bound to "run:<name>" or from the command palette.
+  commands = {
+    -- lazygit = { run = "lazygit" },
+    -- log = { run = { "sh", "-c", "git log --oneline | less" }, ["in"] = "split_vertical" },
+  },
+
+  -- Layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`.
+  layouts = {
+    -- dev = {
+    --   panes = {
+    --     { command = "nvim", focus = true },
+    --     { split = "horizontal", ratio = 0.55, command = "<agent>" },
+    --   },
+    -- },
+  },
+}

@@ -26,8 +26,8 @@ use iskra_config::theme_file::{
     user_themes_dir,
 };
 use iskra_config::{
-    Config, LayoutSpec, ThemePalette, default_config_path, default_config_toml, format_hex_rgb,
-    split_shell_words,
+    Config, ConfigFormat, LayoutSpec, ThemePalette, default_config_dir, default_config_path,
+    default_config_toml, format_hex_rgb, shadowed_config_warning, split_shell_words,
 };
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
@@ -84,6 +84,56 @@ pub(crate) fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
         Some(ServerMsg::Error { message }) => Err(message),
         other => Err(format!("unexpected handshake response: {other:?}")),
     }
+}
+
+/// The user's config, `config.lua` or `config.toml` ([`default_config_path`]).
+pub(crate) fn load_user_config() -> Result<(Config, Vec<String>), String> {
+    let path = default_config_path();
+    iskra_lua::load_config_file(&path)
+        .map(|loaded| (loaded.config, loaded.warnings))
+        .map_err(|e| format!("{}: {}", path.display(), e.message))
+}
+
+/// The daemon never runs a `config.lua` (ADR-0022): after starting one, send it the settings.
+pub(crate) fn send_lua_server_config(socket: &Path) {
+    let path = default_config_path();
+    if ConfigFormat::of(&path) != ConfigFormat::Lua {
+        return;
+    }
+    let sent = iskra_lua::load_config_file(&path)
+        .map_err(|e| format!("{}: {}", path.display(), e.message))
+        .and_then(|loaded| {
+            rpc(
+                socket,
+                ClientMsg::ApplyServerConfig {
+                    config: loaded.config.server_settings().to_wire(),
+                    announce: false,
+                },
+            )
+        });
+    if let Err(e) = sent {
+        eprintln!("iskra: the new iskra-server keeps its default settings: {e}");
+    }
+}
+
+/// Where `iskra config init` writes: `$ISKRA_CONFIG` in the format its extension names, else
+/// `config.lua` (with `--lua`) or `config.toml` in the config directory.
+fn config_init_path(lua: bool) -> Result<PathBuf, String> {
+    if let Ok(path) = std::env::var("ISKRA_CONFIG")
+        && !path.is_empty()
+    {
+        let path = PathBuf::from(path);
+        if lua && ConfigFormat::of(&path) != ConfigFormat::Lua {
+            return Err(format!(
+                "--lua writes a .lua file, but $ISKRA_CONFIG names {}",
+                path.display()
+            ));
+        }
+        return Ok(path);
+    }
+    let dir = default_config_dir()
+        .ok_or_else(|| "neither $XDG_CONFIG_HOME nor $HOME is set".to_string())?;
+    Ok(dir.join(if lua { "config.lua" } else { "config.toml" }))
 }
 
 pub(crate) fn rpc(socket: &Path, msg: ClientMsg) -> Result<ServerMsg, String> {
@@ -505,7 +555,7 @@ fn last_output_payload(
         },
         None => iskra_config::agents::ContextKind::Output,
     };
-    let (cfg, _) = Config::load_from_path(&default_config_path()).unwrap_or_else(|e| fail(e));
+    let (cfg, _) = load_user_config().unwrap_or_else(|e| fail(e));
     iskra_config::agents::build_context_payload(
         &cfg.agents,
         src.0,
@@ -570,7 +620,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra theme <name|list>                  Switch active theme live or list all themes\n  \
            iskra theme import <file> [--name N] [--force]  Add a Ghostty / iTerm2 (.itermcolors) theme\n  \
            iskra reload-config                      Reload config on server and attached GUIs\n  \
-           iskra config <path|init|validate|themes> Manage ~/.config/iskra/config.toml\n  \
+           iskra config <path|init [--lua]|validate|themes> Manage ~/.config/iskra/config.toml or config.lua\n  \
            iskra trust [path]                       Trust a project-local .iskra.toml (by SHA-256 digest)\n  \
            iskra untrust [path]                     Revoke trust for a project-local .iskra.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
@@ -2713,8 +2763,7 @@ fn main() {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| ".".to_string())
             });
-            let (mut cfg, _) =
-                Config::load_from_path(&default_config_path()).unwrap_or_else(|e| fail(e));
+            let (mut cfg, _) = load_user_config().unwrap_or_else(|e| fail(e));
             cfg.apply_project_override_trusted(&PathBuf::from(&cur_dir).join(".iskra.toml"))
                 .unwrap_or_else(|e| fail(e));
             let layout = cfg.layouts.get(&layout_name).cloned().unwrap_or_else(|| {
@@ -2813,12 +2862,30 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
-        Some("reload-config") => match rpc(&socket, ClientMsg::ReloadConfig) {
-            Ok(ServerMsg::Ok) => println!("config reloaded"),
-            Ok(ServerMsg::Error { message }) => fail(message),
-            Ok(other) => fail(format!("unexpected reply: {other:?}")),
-            Err(e) => fail(e),
-        },
+        Some("reload-config") => {
+            let path = default_config_path();
+            // The daemon reads a config.toml itself; a config.lua is evaluated here and its
+            // settings sent, with the GUIs told to reload theirs (ADR-0022).
+            let msg = if ConfigFormat::of(&path) == ConfigFormat::Lua {
+                let loaded = iskra_lua::load_config_file(&path)
+                    .unwrap_or_else(|e| fail(format!("{}: {}", path.display(), e.message)));
+                for w in &loaded.warnings {
+                    eprintln!("warning: {w}");
+                }
+                ClientMsg::ApplyServerConfig {
+                    config: loaded.config.server_settings().to_wire(),
+                    announce: true,
+                }
+            } else {
+                ClientMsg::ReloadConfig
+            };
+            match rpc(&socket, msg) {
+                Ok(ServerMsg::Ok) => println!("config reloaded"),
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
         Some("config") => match args.get(1).map(String::as_str) {
             Some("path") => {
                 println!("{}", default_config_path().display());
@@ -2827,8 +2894,10 @@ fn main() {
                 print_themes();
             }
             Some("init") => {
-                let force = args.iter().skip(2).any(|a| a == "--force" || a == "-f");
-                let path = default_config_path();
+                let flags = &args[2..];
+                let force = flags.iter().any(|a| a == "--force" || a == "-f");
+                let lua = flags.iter().any(|a| a == "--lua");
+                let path = config_init_path(lua).unwrap_or_else(|e| fail(e));
                 if path.exists() && !force {
                     fail(format!(
                         "{} already exists (pass --force to overwrite)",
@@ -2840,18 +2909,30 @@ fn main() {
                 {
                     fail(format!("failed to create {}: {e}", parent.display()));
                 }
-                if let Err(e) = std::fs::write(&path, default_config_toml()) {
+                let contents = match ConfigFormat::of(&path) {
+                    ConfigFormat::Lua => iskra_lua::default_config_lua().to_string(),
+                    ConfigFormat::Toml => default_config_toml(),
+                };
+                if let Err(e) = std::fs::write(&path, contents) {
                     fail(format!("failed to write {}: {e}", path.display()));
                 }
                 println!("wrote {}", path.display());
+                let lua_path = path.with_file_name("config.lua");
+                if let Some(warning) = shadowed_config_warning(&lua_path) {
+                    eprintln!("note: {warning}");
+                }
             }
             Some("validate") => {
                 let path = args
                     .get(2)
                     .map(PathBuf::from)
                     .unwrap_or_else(default_config_path);
-                match Config::load_from_path(&path) {
-                    Ok((cfg, warnings)) => {
+                match iskra_lua::load_config_file(&path) {
+                    Ok(iskra_lua::LoadedConfig {
+                        config: cfg,
+                        warnings,
+                        ..
+                    }) => {
                         for w in &warnings {
                             eprintln!("warning: {w}");
                         }
@@ -2875,7 +2956,7 @@ fn main() {
                 }
             }
             _ => {
-                fail("usage: iskra config <path|init [--force]|validate [path]|themes>");
+                fail("usage: iskra config <path|init [--lua] [--force]|validate [path]|themes>");
             }
         },
         Some("daemons") => daemons::run(&args[1..], &socket),

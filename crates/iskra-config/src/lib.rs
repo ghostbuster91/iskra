@@ -19,13 +19,18 @@ pub mod project_trust;
 pub mod theme;
 pub mod theme_file;
 pub mod toml;
+pub mod value;
 
 pub use agents::AgentsConfig;
+pub use value::{Table, Value};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use iskra_proto::{Direction, SplitAxis, WireAgentState, WireRgb, WireTheme};
+use iskra_proto::{
+    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireRgb, WireServerConfig, WireTheme,
+};
 pub use theme::{
     BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, ThemePalette, format_hex_rgb, parse_hex_rgb,
 };
@@ -38,6 +43,8 @@ pub const DEFAULT_PADDING_LOGICAL: f32 = 6.0;
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 680;
 pub const DEFAULT_SCROLLBACK_LINES: usize = 100_000;
+/// Upper bound for `terminal.scrollback_lines`.
+pub const MAX_SCROLLBACK_LINES: usize = 10_000_000;
 pub const DEFAULT_SIDEBAR_WIDTH_COLS: u16 = 28;
 pub const MIN_SIDEBAR_WIDTH_COLS: u16 = 16;
 pub const MAX_SIDEBAR_WIDTH_COLS: u16 = 60;
@@ -185,6 +192,27 @@ impl GraphicsConfig {
             self.storage_limit_mb * 1024 * 1024
         } else {
             0
+        }
+    }
+
+    pub fn to_wire(&self) -> WireGraphicsConfig {
+        WireGraphicsConfig {
+            enabled: self.enabled,
+            storage_limit_mb: self.storage_limit_mb,
+            allow_file: self.allow_file,
+            allow_temp_file: self.allow_temp_file,
+            allow_shared_mem: self.allow_shared_mem,
+        }
+    }
+
+    /// The settings a client sent, held to the same limits as `[graphics]` in a file.
+    pub fn from_wire(wire: &WireGraphicsConfig) -> Self {
+        Self {
+            enabled: wire.enabled,
+            storage_limit_mb: wire.storage_limit_mb.min(MAX_GRAPHICS_STORAGE_LIMIT_MB),
+            allow_file: wire.allow_file,
+            allow_temp_file: wire.allow_temp_file,
+            allow_shared_mem: wire.allow_shared_mem,
         }
     }
 }
@@ -663,9 +691,26 @@ impl Config {
         }
     }
 
+    /// What the daemon takes from this config (see [`ServerSettings`]).
+    pub fn server_settings(&self) -> ServerSettings {
+        ServerSettings {
+            theme: Some(self.wire_theme()),
+            scrollback_lines: self.terminal.scrollback_lines,
+            shell: self.terminal.shell.clone(),
+            graphics: self.graphics,
+            stall_after: self.agents.stall_after,
+        }
+    }
+
     /// Parse TOML text into a validated `Config` alongside any non-fatal warnings.
     pub fn parse_toml(input: &str) -> Result<(Self, Vec<String>), String> {
         let root = toml::parse(input).map_err(|e| format!("TOML syntax error: {e}"))?;
+        Ok(Self::from_table(&root))
+    }
+
+    /// Validate a config tree, whatever file format it was read from, into a `Config` alongside
+    /// any non-fatal warnings. Settings that are wrong are left at their defaults.
+    pub fn from_table(root: &Table) -> (Self, Vec<String>) {
         let mut cfg = Self::default();
         let mut warnings = Vec::new();
 
@@ -677,7 +722,7 @@ impl Config {
             }
         }
 
-        for (section, value) in &root {
+        for (section, value) in root {
             match section.as_str() {
                 "commands" => {}
                 "font" => {
@@ -789,11 +834,20 @@ impl Config {
             }
         }
 
-        Ok((cfg, warnings))
+        (cfg, warnings)
     }
 
-    /// Load `Config` from `path`. If the file does not exist, returns `(Config::default(), vec![])`.
+    /// Load a `config.toml` from `path`. If the file does not exist, returns
+    /// `(Config::default(), vec![])`. A `config.lua` is an error here: only clients run Lua
+    /// (`iskra_lua::load_config_file` reads both formats).
     pub fn load_from_path(path: &Path) -> Result<(Self, Vec<String>), String> {
+        if ConfigFormat::of(path) == ConfigFormat::Lua {
+            return Err(format!(
+                "{} is a Lua config, which iskra-gui and `iskra` evaluate; the daemon gets its \
+                 settings from them",
+                path.display()
+            ));
+        }
         match std::fs::read_to_string(path) {
             Ok(contents) => Self::parse_toml(&contents),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), Vec::new())),
@@ -829,41 +883,128 @@ impl Config {
         }
         Ok(warnings)
     }
-    /// Load the global config from [`default_config_path`], returning defaults when no config
-    /// environment variable (`ISKRA_CONFIG`, `XDG_CONFIG_HOME`, `HOME`) is set.
-    pub fn load_default() -> Result<(Self, Vec<String>), String> {
-        match try_default_config_path() {
-            Some(path) => Self::load_from_path(&path),
-            None => Ok((Self::default(), Vec::new())),
+}
+
+/// What the daemon takes from a config: colors for terminal color queries, the scrollback limit,
+/// the shell new panes run, Kitty graphics and the agent stall timeout. A client that evaluated a
+/// `config.lua` sends it as `ClientMsg::ApplyServerConfig`, so the daemon never runs Lua
+/// (ADR-0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettings {
+    /// `None` leaves the panes' colors as they are.
+    pub theme: Option<WireTheme>,
+    pub scrollback_lines: usize,
+    pub shell: Option<String>,
+    pub graphics: GraphicsConfig,
+    pub stall_after: Option<Duration>,
+}
+
+impl ServerSettings {
+    pub fn to_wire(&self) -> WireServerConfig {
+        WireServerConfig {
+            theme: self.theme.clone(),
+            scrollback_lines: self.scrollback_lines as u64,
+            shell: self.shell.clone(),
+            graphics: self.graphics.to_wire(),
+            stall_after_ms: self
+                .stall_after
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    /// The settings a client sent, held to the limits a config file has.
+    pub fn from_wire(wire: &WireServerConfig) -> Self {
+        Self {
+            theme: wire.theme.clone(),
+            scrollback_lines: usize::try_from(wire.scrollback_lines)
+                .unwrap_or(MAX_SCROLLBACK_LINES)
+                .min(MAX_SCROLLBACK_LINES),
+            shell: wire
+                .shell
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            graphics: GraphicsConfig::from_wire(&wire.graphics),
+            stall_after: wire
+                .stall_after_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
         }
     }
 }
 
-/// Resolve the default config file path (`$ISKRA_CONFIG`, else `$XDG_CONFIG_HOME/iskra/config.toml`,
-/// else `$HOME/.config/iskra/config.toml`). Returns `None` if none of those environment variables
-/// are set, so callers never accidentally load an untrusted `./iskra.toml` from CWD.
+/// The language a config file is written in, told by its extension: `.lua` is Lua, anything else
+/// TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Toml,
+    Lua,
+}
+
+impl ConfigFormat {
+    pub fn of(path: &Path) -> Self {
+        match path.extension() {
+            Some(ext) if ext == "lua" => Self::Lua,
+            _ => Self::Toml,
+        }
+    }
+}
+
+/// The directory the user's config lives in: `$XDG_CONFIG_HOME/iskra`, else
+/// `$HOME/.config/iskra`.
+pub fn default_config_dir() -> Option<PathBuf> {
+    config_dir_from(&process_env)
+}
+
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn config_dir_from(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|config| config.join("iskra"))
+}
+
+/// Resolve the default config file path: `$ISKRA_CONFIG`, else `config.lua` in
+/// [`default_config_dir`] when there is one, else `config.toml` there. Returns `None` if none of
+/// `ISKRA_CONFIG`, `XDG_CONFIG_HOME` and `HOME` is set, so callers never accidentally load an
+/// untrusted `./iskra.toml` from CWD.
 pub fn try_default_config_path() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("ISKRA_CONFIG")
-        && !path.is_empty()
-    {
+    config_path_from(&process_env, &|p| p.is_file())
+}
+
+fn config_path_from(
+    env: &dyn Fn(&str) -> Option<String>,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(path) = env("ISKRA_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("iskra").join("config.toml"));
+    let dir = config_dir_from(env)?;
+    let lua = dir.join("config.lua");
+    Some(if is_file(&lua) {
+        lua
+    } else {
+        dir.join("config.toml")
+    })
+}
+
+/// A warning for a `config.lua` that hides a `config.toml` beside it, which is then never read.
+pub fn shadowed_config_warning(path: &Path) -> Option<String> {
+    if path.file_name()? != "config.lua" {
+        return None;
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("iskra")
-                .join("config.toml"),
-        );
-    }
-    None
+    let toml = path.with_file_name("config.toml");
+    toml.is_file().then(|| {
+        format!(
+            "{} is ignored: {} takes its place (remove one of them)",
+            toml.display(),
+            path.display()
+        )
+    })
 }
 
 /// Resolve the default config file path, or a non-existent path under `/dev/null` when
@@ -1148,7 +1289,11 @@ fn parse_terminal_section(
     for (k, v) in tbl {
         match k.as_str() {
             "scrollback_lines" => match v.as_i64() {
-                Some(n) if n >= 0 => out.scrollback_lines = (n as usize).min(10_000_000),
+                Some(n) if n >= 0 => {
+                    out.scrollback_lines = usize::try_from(n)
+                        .unwrap_or(MAX_SCROLLBACK_LINES)
+                        .min(MAX_SCROLLBACK_LINES);
+                }
                 _ => warnings
                     .push("`terminal.scrollback_lines` must be a non-negative integer".to_string()),
             },
@@ -2360,6 +2505,99 @@ runs = "htop"
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(cfg.commands.is_empty());
         assert!(cfg.keys.direct.is_empty());
+    }
+
+    #[test]
+    fn the_config_file_is_config_lua_when_there_is_one_else_config_toml() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let lua_exists = |p: &Path| p == Path::new("/x/iskra/config.lua");
+        let nothing = |_: &Path| false;
+
+        let xdg = env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")]);
+        assert_eq!(
+            config_path_from(&xdg, &lua_exists),
+            Some(PathBuf::from("/x/iskra/config.lua"))
+        );
+        assert_eq!(
+            config_path_from(&xdg, &nothing),
+            Some(PathBuf::from("/x/iskra/config.toml")),
+            "with neither file, `iskra config init` writes config.toml"
+        );
+        assert_eq!(
+            config_path_from(&env(&[("HOME", "/h")]), &nothing),
+            Some(PathBuf::from("/h/.config/iskra/config.toml"))
+        );
+        // `$ISKRA_CONFIG` names the file, in either format.
+        let named = env(&[("ISKRA_CONFIG", "/etc/my.toml"), ("XDG_CONFIG_HOME", "/x")]);
+        assert_eq!(
+            config_path_from(&named, &lua_exists),
+            Some(PathBuf::from("/etc/my.toml"))
+        );
+        assert_eq!(config_path_from(&env(&[]), &lua_exists), None);
+
+        assert_eq!(
+            ConfigFormat::of(Path::new("/a/config.lua")),
+            ConfigFormat::Lua
+        );
+        assert_eq!(
+            ConfigFormat::of(Path::new("/a/config.toml")),
+            ConfigFormat::Toml
+        );
+        assert_eq!(ConfigFormat::of(Path::new("/a/config")), ConfigFormat::Toml);
+    }
+
+    #[test]
+    fn a_config_lua_beside_a_config_toml_says_the_toml_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("iskra-shadow-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lua = dir.join("config.lua");
+        assert_eq!(shadowed_config_warning(&lua), None);
+        std::fs::write(dir.join("config.toml"), "").unwrap();
+        let warning = shadowed_config_warning(&lua).expect("a warning");
+        assert!(warning.contains("config.toml is ignored"), "{warning}");
+        assert_eq!(shadowed_config_warning(&dir.join("other.lua")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_daemon_cannot_load_a_lua_config() {
+        let err = Config::load_from_path(Path::new("/nonexistent/config.lua")).unwrap_err();
+        assert!(err.contains("Lua config"), "{err}");
+    }
+
+    #[test]
+    fn server_settings_cross_the_wire_unchanged_and_within_limits() {
+        let (cfg, warnings) = Config::parse_toml(
+            "[theme]\nname = \"nord\"\n[terminal]\nscrollback_lines = 500\nshell = \"/bin/zsh\"\n\
+             [graphics]\nallow_file = false\n[agents]\nstall_after = \"90s\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let settings = cfg.server_settings();
+        assert_eq!(settings.theme, Some(cfg.wire_theme()));
+        assert_eq!(ServerSettings::from_wire(&settings.to_wire()), settings);
+
+        let mut wire = settings.to_wire();
+        wire.scrollback_lines = u64::MAX;
+        wire.graphics.storage_limit_mb = u64::MAX;
+        wire.shell = Some("  ".to_string());
+        wire.stall_after_ms = Some(0);
+        wire.theme = None;
+        let clamped = ServerSettings::from_wire(&wire);
+        assert_eq!(clamped.scrollback_lines, MAX_SCROLLBACK_LINES);
+        assert_eq!(
+            clamped.graphics.storage_limit_mb,
+            MAX_GRAPHICS_STORAGE_LIMIT_MB
+        );
+        assert_eq!(clamped.shell, None);
+        assert_eq!(clamped.stall_after, None, "0 turns stall detection off");
+        assert_eq!(clamped.theme, None);
     }
 
     #[test]

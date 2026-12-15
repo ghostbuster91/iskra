@@ -2515,3 +2515,134 @@ fn a_server_that_goes_away_is_reported_with_its_log() {
         "the notification names the daemon's log: {notification:?}"
     );
 }
+
+#[test]
+fn a_lua_config_and_the_modules_it_requires_hot_reload() {
+    let config = "local theme = require('theme_local')\n\
+                  return {\n\
+                    theme = theme,\n\
+                    keys = { direct = { ['ctrl+shift+y'] = 'toggle_sidebar' } },\n\
+                  }\n";
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_config_and_the_modules_it_requires_hot_reload",
+        config,
+        &[("lua/theme_local.lua", "return { name = 'nord' }\n")],
+    );
+    let dir = h
+        .core()
+        .config_path
+        .parent()
+        .expect("config directory")
+        .to_path_buf();
+    assert_eq!(h.core().config.theme.name, "nord");
+    assert_eq!(
+        h.watched_config_files(),
+        [dir.join("config.lua"), dir.join("lua/theme_local.lua")]
+    );
+    h.key("ctrl+shift+y");
+    h.wait_until("the key bound in Lua to open the sidebar", |core, _| {
+        core.sidebar.open.then_some(())
+    });
+
+    // Editing a required module reloads the config.
+    assert!(h.write_config_file("lua/theme_local.lua", "return { name = 'rose-pine' }\n"));
+    h.wait_until("the module's new theme", |core, _| {
+        (core.config.theme.name == "rose-pine").then_some(())
+    });
+    assert_eq!(
+        h.core().toast.as_ref().map(|t| t.title.as_str()),
+        Some("Config reloaded")
+    );
+
+    // A module is watched from the reload that first requires it.
+    assert!(
+        !h.write_config_file("lua/font.lua", "return { size = 15 }\n"),
+        "nothing requires it yet"
+    );
+    let with_font = config.replace("theme = theme,", "theme = theme, font = require('font'),");
+    assert!(h.write_config_file("config.lua", &with_font));
+    assert_eq!(h.core().config.font.size, 15.0);
+    assert!(h.watched_config_files().contains(&dir.join("lua/font.lua")));
+    assert!(h.write_config_file("lua/font.lua", "return { size = 16 }\n"));
+    assert_eq!(h.core().config.font.size, 16.0);
+
+    // A broken module leaves the working config in place and says where the error is; fixing
+    // the file loads it again.
+    assert!(h.write_config_file("lua/theme_local.lua", "return { name = \n"));
+    let toast = h.wait_until("the config error toast", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Config error").then(|| toast.body.clone())
+    });
+    assert!(toast.starts_with("lua/theme_local.lua:"), "{toast}");
+    assert_eq!(h.core().config.theme.name, "rose-pine");
+    assert!(h.write_config_file(
+        "lua/theme_local.lua",
+        "return { name = 'kanagawa-dragon' }\n"
+    ));
+    assert_eq!(h.core().config.theme.name, "kanagawa-dragon");
+
+    // So does a module that is required before it exists, once it is created.
+    let with_flash =
+        with_font.replace("theme = theme,", "theme = theme, flash = require('flash'),");
+    assert!(h.write_config_file("config.lua", &with_flash));
+    let toast = h.wait_until("the missing-module toast", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Config error").then(|| toast.body.clone())
+    });
+    assert!(toast.contains("module `flash` not found"), "{toast}");
+    assert!(h.write_config_file("lua/flash.lua", "return { scope = 'pane' }\n"));
+    assert_eq!(h.core().config.flash.scope, iskra_config::FlashScope::Pane);
+}
+
+#[test]
+fn a_lua_config_reaches_the_server_through_the_gui() {
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_config_reaches_the_server_through_the_gui",
+        "return { theme = { name = 'nord' }, terminal = { scrollback_lines = 0 } }\n",
+        &[],
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    let bg = |name: &str| {
+        let theme = iskra_config::ThemePalette::by_name(name).expect("built-in theme");
+        iskra_vt::Rgb::new(theme.background.r, theme.background.g, theme.background.b)
+    };
+    // The server never reads a config.lua, yet its frames have the file's colors...
+    h.wait_until("the server's frames in nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+    // ...and the session's first pane was made with its scrollback: none.
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    let (total, rows) = h.wait_until("the pane's scrollbar", |core, _| {
+        let scrollbar = core.pane_scrollbars.get(&pane)?;
+        Some((scrollbar.total, core.frames.get(&pane)?.rows))
+    });
+    assert_eq!(total, u64::from(rows), "no scrollback kept");
+
+    // A reload sends the changed settings.
+    assert!(h.write_config_file(
+        "config.lua",
+        "return { theme = { name = 'rose-pine' }, terminal = { scrollback_lines = 0 } }\n",
+    ));
+    h.wait_until("the server's frames in rose-pine", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("rose-pine")).then_some(())
+    });
+
+    // `iskra reload-config` evaluates the file itself and has the server announce it: this
+    // window reloads its own config then.
+    let config_path = h.core().config_path.clone();
+    std::fs::write(
+        &config_path,
+        "return { theme = { name = 'rose-pine' }, font = { size = 18 } }\n",
+    )
+    .expect("edit config.lua");
+    let loaded = iskra_lua::load_config_file(&config_path).expect("load config.lua");
+    let reply = h.cli_request(&ClientMsg::ApplyServerConfig {
+        config: loaded.config.server_settings().to_wire(),
+        announce: true,
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("the window to reload its config", |core, _| {
+        (core.config.font.size == 18.0).then_some(())
+    });
+}

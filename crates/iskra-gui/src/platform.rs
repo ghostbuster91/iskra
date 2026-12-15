@@ -3,6 +3,8 @@
 //! The GUI logic never calls the window system. It queues [`PlatformEffect`]s, and whoever owns
 //! the window (the Wayland shell, or a test) carries them out and reports back.
 
+use std::path::PathBuf;
+
 pub use cursor_icon::CursorIcon;
 use iskra_proto::PaneId;
 
@@ -37,6 +39,9 @@ pub enum PlatformEffect {
         session: String,
         cwd: Option<String>,
     },
+    /// Watch these files, and only these, for changes, and reload the config when one changes:
+    /// a `config.lua` and the modules it requires, which change as the config is edited.
+    WatchConfigFiles(Vec<PathBuf>),
 }
 
 /// A request to the window manager about our window.

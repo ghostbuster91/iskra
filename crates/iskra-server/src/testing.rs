@@ -43,10 +43,17 @@ impl TestServer {
 
     /// Start a server whose config file ([`Self::config_path`]) holds `toml`.
     pub fn start_with_config(toml: &str) -> Self {
-        Self::spawn(Some(toml))
+        Self::spawn(Some(("config.toml", toml)))
     }
 
-    fn spawn(config: Option<&str>) -> Self {
+    /// Start a server told to use a `config.lua` holding `lua`, as a daemon iskra-gui starts
+    /// for a Lua user is. It never evaluates it: it starts with the defaults, and a client sends
+    /// the settings (ADR-0022).
+    pub fn start_with_lua_config(lua: &str) -> Self {
+        Self::spawn(Some(("config.lua", lua)))
+    }
+
+    fn spawn(config: Option<(&str, &str)>) -> Self {
         let n = NEXT_SERVER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("iskra-test-{}-{n}", std::process::id()));
         // Left over from an earlier process that had the same pid.
@@ -57,14 +64,15 @@ impl TestServer {
             .unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
         // Named like a real daemon's socket so `iskra_proto::daemons` finds it in `dir`.
         let socket = dir.join(iskra_proto::daemons::socket_file_name(PROTOCOL_VERSION));
-        let config_path = dir.join("config.toml");
-        if let Some(toml) = config {
-            std::fs::write(&config_path, toml).expect("write test config");
-        }
+        let config_path = config.map(|(file, contents)| {
+            let path = dir.join(file);
+            std::fs::write(&path, contents).expect("write test config");
+            path
+        });
 
         let options = ServerOptions {
             shell_override: Some("/bin/sh".to_string()),
-            config_path: config.map(|_| config_path),
+            config_path,
             runtime_dir: Some(dir.clone()),
             home: Some(dir.clone()),
             stderr_log: None,
@@ -99,6 +107,11 @@ impl TestServer {
     /// `ClientMsg::ReloadConfig` to change it live.
     pub fn config_path(&self) -> PathBuf {
         self.dir.join("config.toml")
+    }
+
+    /// Where [`Self::start_with_lua_config`] wrote the config.
+    pub fn lua_config_path(&self) -> PathBuf {
+        self.dir.join("config.lua")
     }
 
     /// Ask the server to stop without waiting for it, so a test can watch its clients lose

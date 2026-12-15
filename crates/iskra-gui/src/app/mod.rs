@@ -16,6 +16,7 @@ use iskra_config::{
     BUILTIN_THEME_NAMES, ChromeColors, CommandTarget, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT,
     ShaderScope, ThemePalette, split_shell_words,
 };
+use iskra_lua::{ConfigError, LoadedConfig};
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
@@ -306,6 +307,9 @@ pub struct AppCore {
     pub titlebar_pressed: Option<TitlebarButton>,
     pub last_titlebar_click: Option<(Instant, f32, f32)>,
     pub config_path: PathBuf,
+    /// The files the config was read from (a `config.lua` and the modules it requires), which
+    /// the platform watches for changes: see `PlatformEffect::WatchConfigFiles`.
+    pub config_files: Vec<PathBuf>,
     pub config: Config,
     pub chrome_colors: ChromeColors,
     pub font_size_offset_pt: f32,
@@ -448,8 +452,12 @@ pub struct AppCore {
 pub struct AppInit {
     pub config: Config,
     pub config_path: PathBuf,
-    /// The config file was named explicitly, so its theme is pushed to the server.
-    pub explicit_config: bool,
+    /// What [`AppCore::config_files`] starts as: the files `config` was read from.
+    pub config_files: Vec<PathBuf>,
+    /// Send the config's daemon settings to the server on attach, because the server may not
+    /// have read this file (it was named explicitly) or cannot (a `config.lua`, ADR-0022).
+    /// Never for a config that failed to load, whose defaults would replace good settings.
+    pub send_server_config: bool,
     /// A fresh connection; `start` performs the handshake on it.
     pub client: ServerClient,
     pub session_name: String,
@@ -464,6 +472,25 @@ pub struct AppInit {
     /// [`AppCore::handle_agent_send_prepared`] and [`AppCore::handle_theme_worker_event`].
     pub agent_send_tx: calloop::channel::Sender<AgentSendPrepared>,
     pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
+}
+
+/// The message that hands the server a config's daemon settings, with its colors when `theme`
+/// (ADR-0022). A server on another host (`iskra remote`) reads the config there: it gets the
+/// colors only, and nothing when they did not change.
+fn server_config_msg(config: &Config, theme: bool, remote: bool) -> Option<ClientMsg> {
+    if remote {
+        return theme.then(|| ClientMsg::SetTheme {
+            theme: config.wire_theme(),
+        });
+    }
+    let mut settings = config.server_settings();
+    if !theme {
+        settings.theme = None;
+    }
+    Some(ClientMsg::ApplyServerConfig {
+        config: settings.to_wire(),
+        announce: false,
+    })
 }
 
 fn env_flag(name: &str) -> bool {
@@ -488,7 +515,8 @@ impl AppCore {
         let AppInit {
             config,
             config_path,
-            explicit_config,
+            config_files,
+            send_server_config,
             mut client,
             session_name,
             remote_host,
@@ -523,6 +551,12 @@ impl AppCore {
         client.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
         })?;
+        // Before `Attach`, so a session's first pane already runs the config's shell.
+        if send_server_config
+            && let Some(msg) = server_config_msg(&config, true, remote_host.is_some())
+        {
+            let _ = client.send(&msg);
+        }
         client.send(&ClientMsg::Attach {
             session: Some(session_name.clone()),
             viewport: init_viewport,
@@ -533,11 +567,6 @@ impl AppCore {
             session: None,
             filters: vec!["status.changed".to_string(), "pane.exited".to_string()],
         });
-        if explicit_config {
-            let _ = client.send(&ClientMsg::SetTheme {
-                theme: config.wire_theme(),
-            });
-        }
 
         let (init_cols, init_rows) = init_viewport.grid(init_viewport.bounds());
         let fallback_frame = Frame::blank(
@@ -567,6 +596,7 @@ impl AppCore {
             titlebar_pressed: None,
             last_titlebar_click: None,
             config_path,
+            config_files,
             chrome_colors: config.chrome_colors(),
             font_size_offset_pt: 0.0,
             renderer: None,
@@ -912,9 +942,25 @@ impl AppCore {
         self.show_toast("Font", body, Duration::from_millis(1400));
     }
 
-    pub fn reload_config(&mut self, sync_theme_to_server: bool) {
-        match Config::load_from_path(&self.config_path) {
-            Ok((new_cfg, warnings)) => {
+    /// Watch `files` for changes from now on, unless that is what is watched already.
+    fn watch_config_files(&mut self, files: Vec<PathBuf>) {
+        if files != self.config_files {
+            self.config_files = files.clone();
+            self.effects.push(PlatformEffect::WatchConfigFiles(files));
+        }
+    }
+
+    /// Read the config file again and apply it. With `sync_server`, its daemon settings go to
+    /// the server too (the colors only when they changed); a reload the server announced
+    /// (`ConfigReloaded`) has them there already.
+    pub fn reload_config(&mut self, sync_server: bool) {
+        match iskra_lua::load_config_file(&self.config_path) {
+            Ok(LoadedConfig {
+                config: new_cfg,
+                warnings,
+                files,
+            }) => {
+                self.watch_config_files(files);
                 for w in &warnings {
                     eprintln!(
                         "iskra-gui config warning ({}): {w}",
@@ -990,10 +1036,11 @@ impl AppCore {
                     self.mouse_drag = None;
                     self.send_resize();
                 }
-                if sync_theme_to_server && theme_changed {
-                    let _ = self.client.send(&ClientMsg::SetTheme {
-                        theme: self.config.wire_theme(),
-                    });
+                if sync_server
+                    && let Some(msg) =
+                        server_config_msg(&self.config, theme_changed, self.remote_host.is_some())
+                {
+                    let _ = self.client.send(&msg);
                 }
                 let warn_note = if warnings.is_empty() {
                     String::new()
@@ -1013,12 +1060,21 @@ impl AppCore {
                 // The shader file may have changed even when its path did not.
                 self.load_custom_shader();
             }
-            Err(err) => {
+            Err(ConfigError { message, files }) => {
+                // The config stays as it was. Fixing any file it read, or creating a module
+                // it looked for, loads it again.
+                let mut watched = self.config_files.clone();
+                for file in files {
+                    if !watched.contains(&file) {
+                        watched.push(file);
+                    }
+                }
+                self.watch_config_files(watched);
                 eprintln!(
-                    "iskra-gui config error ({}): {err}",
+                    "iskra-gui config error ({}): {message}",
                     self.config_path.display()
                 );
-                self.show_toast("Config error", err, Duration::from_secs(4));
+                self.show_toast("Config error", message, Duration::from_secs(4));
             }
         }
     }

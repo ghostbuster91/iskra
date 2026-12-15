@@ -1,46 +1,79 @@
 //! Lightweight Linux `inotify` config-file watcher integrated directly into `calloop`.
 //!
-//! Watches the config file's parent directory for `IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE`
-//! so atomic editor saves (`vim`/`nvim` write-temp-and-rename) trigger hot reload reliably.
+//! Watches each config file's parent directory for `IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE`
+//! so atomic editor saves (`vim`/`nvim` write-temp-and-rename) trigger hot reload reliably. A
+//! `config.lua` brings the modules it requires, so the set of files can change on every reload
+//! ([`ConfigWatcher::watch`]).
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct ConfigWatcher {
     fd: OwnedFd,
+    /// Watched directory and the file name in it, one entry per file.
     watches: Vec<(libc::c_int, Vec<u8>)>,
 }
 
 impl ConfigWatcher {
-    /// Start watching `config_path`'s parent directory (and, if `config_path` is a symlink into
-    /// another directory, its canonical target's parent too) if it currently exists.
-    pub fn new(config_path: &Path) -> io::Result<Option<Self>> {
-        let Some(file_name) = config_path.file_name() else {
-            return Ok(None);
-        };
-        let parent = match config_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if !parent.is_dir() {
-            return Ok(None);
-        }
-
+    /// Start watching `files` (see [`Self::watch`]). `None` when none of their directories
+    /// exists.
+    pub fn new(files: &[PathBuf]) -> io::Result<Option<Self>> {
         let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
+        let mut watcher = Self {
+            fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
+            watches: Vec::new(),
+        };
+        watcher.watch(files)?;
+        Ok((!watcher.watches.is_empty()).then_some(watcher))
+    }
 
+    /// Watch exactly `files` from now on: each one's parent directory, and, if the file is a
+    /// symlink into another directory (Nix/dotfiles), its target's directory too. Files whose
+    /// directory does not exist are skipped.
+    pub fn watch(&mut self, files: &[PathBuf]) -> io::Result<()> {
+        let mut watches = Vec::with_capacity(files.len() * 2);
+        for file in files {
+            self.add_file(file, &mut watches)?;
+        }
+        let kept: HashSet<libc::c_int> = watches.iter().map(|(wd, _)| *wd).collect();
+        let dropped: HashSet<libc::c_int> = self
+            .watches
+            .iter()
+            .map(|(wd, _)| *wd)
+            .filter(|wd| !kept.contains(wd))
+            .collect();
+        for wd in dropped {
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+        }
+        self.watches = watches;
+        Ok(())
+    }
+
+    /// The watches for one file. Watching a directory twice gives back the same descriptor.
+    fn add_file(&self, file: &Path, watches: &mut Vec<(libc::c_int, Vec<u8>)>) -> io::Result<()> {
+        let Some(file_name) = file.file_name() else {
+            return Ok(());
+        };
+        let parent = match file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if !parent.is_dir() {
+            return Ok(());
+        }
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
         let add_watch = |dir: &Path| -> io::Result<libc::c_int> {
             let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in config path")
             })?;
-            let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_dir.as_ptr(), mask) };
+            let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c_dir.as_ptr(), mask) };
             if wd < 0 {
                 Err(io::Error::last_os_error())
             } else {
@@ -48,12 +81,11 @@ impl ConfigWatcher {
             }
         };
 
-        let mut watches = Vec::with_capacity(2);
         let wd = add_watch(parent)?;
         watches.push((wd, file_name.as_bytes().to_vec()));
 
         // Follow symlinks (e.g. Nix/dotfiles) so editing the target file also triggers hot reload.
-        if let Ok(canon) = std::fs::canonicalize(config_path)
+        if let Ok(canon) = std::fs::canonicalize(file)
             && let (Some(canon_parent), Some(canon_name)) = (canon.parent(), canon.file_name())
             && canon_parent.is_dir()
         {
@@ -66,8 +98,7 @@ impl ConfigWatcher {
                 watches.push((wd, canon_name.as_bytes().to_vec()));
             }
         }
-
-        Ok(Some(Self { fd, watches }))
+        Ok(())
     }
 
     /// Drain all queued `inotify` events and return `true` if any touched a watched filename
@@ -126,10 +157,9 @@ impl AsRawFd for ConfigWatcher {
 mod tests {
     use super::*;
 
-    #[test]
-    fn detects_atomic_rename_and_direct_write() {
+    fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "iskra-watch-test-{}-{}",
+            "iskra-watch-test-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -137,8 +167,16 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_atomic_rename_and_direct_write() {
+        let dir = temp_dir("rename");
         let cfg_path = dir.join("config.toml");
-        let watcher = ConfigWatcher::new(&cfg_path).unwrap().unwrap();
+        let watcher = ConfigWatcher::new(std::slice::from_ref(&cfg_path))
+            .unwrap()
+            .unwrap();
 
         // Direct write
         std::fs::write(&cfg_path, "[font]\nsize = 13.0\n").unwrap();
@@ -150,6 +188,34 @@ mod tests {
         std::fs::write(&tmp, "[font]\nsize = 14.0\n").unwrap();
         assert!(!watcher.drain_matches());
         std::fs::rename(&tmp, &cfg_path).unwrap();
+        assert!(watcher.drain_matches());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_watched_files_follow_what_the_config_requires() {
+        let dir = temp_dir("modules");
+        std::fs::create_dir_all(dir.join("lua")).unwrap();
+        let config = dir.join("config.lua");
+        let theme = dir.join("lua/theme.lua");
+        let keys = dir.join("keys.lua");
+        let mut watcher = ConfigWatcher::new(&[config.clone(), theme.clone()])
+            .unwrap()
+            .unwrap();
+
+        std::fs::write(&theme, "return {}").unwrap();
+        assert!(watcher.drain_matches(), "a module in a subdirectory");
+        std::fs::write(&keys, "return {}").unwrap();
+        assert!(!watcher.drain_matches(), "not required yet");
+
+        // The config stops requiring the theme and requires the keys instead.
+        watcher.watch(&[config.clone(), keys.clone()]).unwrap();
+        std::fs::write(&theme, "return { name = 'nord' }").unwrap();
+        assert!(!watcher.drain_matches(), "no longer required");
+        std::fs::write(&keys, "return { leader = 'ctrl+a' }").unwrap();
+        assert!(watcher.drain_matches());
+        std::fs::write(&config, "return {}").unwrap();
         assert!(watcher.drain_matches());
 
         let _ = std::fs::remove_dir_all(&dir);

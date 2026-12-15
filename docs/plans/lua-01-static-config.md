@@ -1,8 +1,17 @@
 # Lua Plan (1/3) — Declarative `config.lua` & `iskra-lua` Crate
 
-- **Status:** Draft plan
+- **Status:** Implemented (protocol v42, [ADR-0022](../adr/0022-client-side-lua-config.md))
 - **Date:** 2026-12-15
 - **Builds on:** `PROTOCOL_VERSION = 41`, ADR-0001 (single-parse client–server), ADR-0005 (event stream), ADR-0017 (enforced crate boundaries & panic-free daemon), ADR-0018 (request IDs).
+
+> **As built**, where it differs from the draft below:
+> - Lua is `mlua` 0.12 with `lua54` + `vendored` (no new Nix input). `iskra-lua` depends on `iskra-config` and `mlua` only.
+> - Budget: 10 M VM instructions and 16 MiB per evaluation; `pcall`/`xpcall` re-raise the budget error so a caught endless loop still ends.
+> - Values that cannot be settings (functions, cycles, mixed tables) are dropped with a warning, like other wrong settings, rather than failing the load. A whole-number float becomes an integer; an empty table reads as an empty array or table.
+> - `require("iskra")` also has `iskra.hostname`. `print` writes to `stderr`.
+> - `ClientMsg::ApplyServerConfig { config: WireServerConfig, announce }`: `theme` is optional (a reload sends it only when it changed), and `announce` makes the daemon broadcast `ConfigReloaded` as `ReloadConfig` does (used by `iskra reload-config`). It is sent before `Attach`. Attached remotely, the GUI keeps sending only `SetTheme`. The daemon side is `iskra_config::ServerSettings`.
+> - The GUI asks the platform to watch the config's files with `PlatformEffect::WatchConfigFiles`; on a failed load it also watches the modules it looked for in vain, so creating one reloads.
+> - `iskra ensure-server` and `iskra stdio` send the settings to a daemon they start (the only CLI paths that start one).
 - **Series:**
   1. **Part 1 (this file):** Declarative `config.lua`, `iskra-lua` crate, daemon config isolation, multi-file hot reload, CLI & LuaLS types.
   2. **[Part 2](lua-02-actions-and-window-api.md):** Custom workspace actions (`iskra.action`), coroutine RPC bridge (`WireRequest` + spawn `env`), and dynamic window/chrome colors (`iskra.window`).

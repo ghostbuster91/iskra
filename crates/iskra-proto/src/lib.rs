@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 42;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -557,6 +557,30 @@ pub struct WireTheme {
     pub background: WireRgb,
     pub cursor: WireRgb,
     pub ansi_16: [WireRgb; 16],
+}
+
+/// `[graphics]` of a config: Kitty graphics protocol settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGraphicsConfig {
+    pub enabled: bool,
+    pub storage_limit_mb: u64,
+    pub allow_file: bool,
+    pub allow_temp_file: bool,
+    pub allow_shared_mem: bool,
+}
+
+/// The settings of a config the daemon applies, sent by a client that read the config itself
+/// (a `config.lua`, which the daemon never runs; ADR-0022).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireServerConfig {
+    /// Colors for every pane and for terminal color queries; `None` leaves them as they are.
+    pub theme: Option<WireTheme>,
+    pub scrollback_lines: u64,
+    /// The shell new panes run; `None` is the user's login shell.
+    pub shell: Option<String>,
+    pub graphics: WireGraphicsConfig,
+    /// `[agents] stall_after`; `None` turns stall detection off.
+    pub stall_after_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1637,6 +1661,14 @@ pub enum ClientMsg {
     Request {
         id: RequestId,
         request: WireRequest,
+    },
+    /// Apply a config's daemon settings (ADR-0022): what `ReloadConfig` does with the daemon's
+    /// own config file, from a config the client read. With `announce`, the daemon then also
+    /// tells the clients showing panes `ConfigReloaded` and emits `config.reloaded`, as
+    /// `ReloadConfig` does. Replies `Ok`.
+    ApplyServerConfig {
+        config: WireServerConfig,
+        announce: bool,
     },
 }
 

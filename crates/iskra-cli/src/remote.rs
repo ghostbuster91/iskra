@@ -241,7 +241,10 @@ fn ensure_server(socket: &Path, server_bin: &Path) -> Result<EnsuredServer, Stri
         Some(status) => Err(format!(
             "iskra-server exited with {status} before listening{log_hint}"
         )),
-        None if up => Ok(ensured),
+        None if up => {
+            crate::send_lua_server_config(socket);
+            Ok(ensured)
+        }
         None => Err(format!(
             "iskra-server didn't start listening on {}{log_hint}",
             socket.display()

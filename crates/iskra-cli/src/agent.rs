@@ -9,10 +9,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use iskra_config::Config;
 use iskra_config::agent_adapters::{
     AgentAdapter, canonical_app, expand_argv, known_apps, resolve_adapter,
 };
-use iskra_config::{Config, default_config_path};
 use iskra_proto::{
     ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, WireAgentSession,
     WireUiPromptKind, WireUiPromptResult,
@@ -363,7 +363,7 @@ pub(crate) fn load_config() -> Result<Config, String> {
     if cfg!(test) {
         return Ok(Config::default());
     }
-    let (cfg, warnings) = Config::load_from_path(&default_config_path())?;
+    let (cfg, warnings) = crate::load_user_config()?;
     for w in warnings {
         eprintln!("iskra config warning: {w}");
     }

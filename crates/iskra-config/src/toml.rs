@@ -4,20 +4,9 @@
 //! booleans, integers, floats, multiline arrays, inline tables, and `#` comments with
 //! 1-based line diagnostics.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    String(String),
-    Integer(i64),
-    Float(f64),
-    Bool(bool),
-    Array(Vec<Value>),
-    Table(Table),
-}
-
-pub type Table = BTreeMap<String, Value>;
+pub use crate::value::{Table, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -32,51 +21,6 @@ impl fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
-
-impl Value {
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::Integer(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Float(v) => Some(*v),
-            Self::Integer(v) => Some(*v as f64),
-            _ => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    pub fn as_array(&self) -> Option<&[Value]> {
-        match self {
-            Self::Array(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_table(&self) -> Option<&Table> {
-        match self {
-            Self::Table(v) => Some(v),
-            _ => None,
-        }
-    }
-}
 
 pub fn parse(input: &str) -> Result<Table, ParseError> {
     let mut parser = Parser::new(input);

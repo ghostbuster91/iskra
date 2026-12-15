@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 iskra-config.workspace = true
+iskra-lua.workspace = true
 iskra-nvim.workspace = true
 iskra-proto.workspace = true
 libc = "0.2"
