@@ -38,6 +38,11 @@ const TAB_KEY: &str = "iskra.Tab";
 
 /// Size of a session `iskra.new_session` starts; a window showing it resizes it.
 const NEW_SESSION_GRID: (u16, u16) = (80, 24);
+/// Most items `iskra.ui.pick` reads from `items`, so a metamethod table cannot grow Rust memory
+/// without bound.
+const MAX_PICK_ITEMS: usize = 10_000;
+/// Most arguments a `cmd` option may carry.
+const MAX_COMMAND_ARGS: usize = 1_024;
 
 /// One run of an action. The GUI numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -737,6 +742,9 @@ fn build_pick(args: MultiValue) -> Result<Pending, String> {
     };
     let mut options = Vec::new();
     for (i, item) in items.sequence_values::<Value>().enumerate() {
+        if i >= MAX_PICK_ITEMS {
+            return Err(format!("`items` has more than {MAX_PICK_ITEMS} entries"));
+        }
         let item = item.map_err(|e| describe(&e))?;
         let option = match item {
             Value::String(s) => {
@@ -902,13 +910,21 @@ impl Opts {
         let argv = match self.get(key) {
             None => return Ok(None),
             Some(Value::String(s)) => split_shell_words(&s.to_string_lossy()),
-            Some(Value::Table(t)) => t
-                .sequence_values::<Value>()
-                .map(|v| match v {
-                    Ok(Value::String(s)) => Ok(s.to_string_lossy()),
-                    _ => Err(format!("`{key}` is a list of words")),
-                })
-                .collect::<Result<_, _>>()?,
+            Some(Value::Table(t)) => {
+                let mut argv = Vec::new();
+                for v in t.sequence_values::<Value>() {
+                    if argv.len() >= MAX_COMMAND_ARGS {
+                        return Err(format!(
+                            "`{key}` has more than {MAX_COMMAND_ARGS} arguments"
+                        ));
+                    }
+                    match v {
+                        Ok(Value::String(s)) => argv.push(s.to_string_lossy()),
+                        _ => return Err(format!("`{key}` is a list of words")),
+                    }
+                }
+                argv
+            }
             Some(other) => {
                 return Err(format!(
                     "`{key}` is text or a list of words, not {}",
@@ -916,6 +932,11 @@ impl Opts {
                 ));
             }
         };
+        if argv.len() > MAX_COMMAND_ARGS {
+            return Err(format!(
+                "`{key}` has more than {MAX_COMMAND_ARGS} arguments"
+            ));
+        }
         if argv.is_empty() {
             return Err(format!("`{key}` names no program"));
         }

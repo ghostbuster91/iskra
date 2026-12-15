@@ -1057,6 +1057,70 @@ return {}
     }
 
     #[test]
+    fn an_action_can_require_cached_modules_but_not_load_new_ones_from_disk() {
+        let dir = Dir::new("lazy-require");
+        dir.write("helper.lua", "return { msg = 'ok' }\n");
+        dir.write("later.lua", "return { msg = 'late' }\n");
+        let lua = r#"
+local iskra = require("iskra")
+local _ = require("helper")
+iskra.action("cached", function()
+  local h = require("helper")
+  assert(require("iskra") == iskra)
+  iskra.window.toast("cached", h.msg)
+end)
+iskra.action("uncached", function()
+  require("later")
+end)
+return {}
+"#;
+        let mut run = Run::start(&dir, lua, "cached");
+        assert_eq!(run.step, Step::Finished);
+        assert!(matches!(
+            run.runtime.take_commands().as_slice(),
+            [WindowCommand::Toast { body, .. }] if body == "ok"
+        ));
+
+        let run = Run::start(&dir, lua, "uncached");
+        assert!(
+            matches!(&run.step, Step::Failed(m) if m.contains("must be required while the config loads")),
+            "{:?}",
+            run.step
+        );
+    }
+
+    #[test]
+    fn oversized_pick_items_and_command_args_fail_cleanly() {
+        let dir = Dir::new("caps");
+        let lua = r#"
+local iskra = require("iskra")
+local many_items = {}
+for i = 1, 10001 do many_items[i] = "x" end
+local many_args = {}
+for i = 1, 1025 do many_args[i] = "x" end
+iskra.action("huge-pick", function()
+  iskra.ui.pick({ items = many_items })
+end)
+iskra.action("huge-cmd", function()
+  iskra.new_tab({ cmd = many_args })
+end)
+return {}
+"#;
+        let pick = Run::start(&dir, lua, "huge-pick");
+        assert!(
+            matches!(&pick.step, Step::Failed(m) if m.contains("has more than")),
+            "{:?}",
+            pick.step
+        );
+        let cmd = Run::start(&dir, lua, "huge-cmd");
+        assert!(
+            matches!(&cmd.step, Step::Failed(m) if m.contains("has more than")),
+            "{:?}",
+            cmd.step
+        );
+    }
+
+    #[test]
     fn config_toml_loads_as_before() {
         let dir = Dir::new("toml");
         let path = dir.write("config.toml", "[font]\nsize = 13\n");

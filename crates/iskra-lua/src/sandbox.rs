@@ -249,7 +249,7 @@ fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) ->
 
     let iskra = iskra_module(&lua, dir)?;
     runtime::install(&lua, &iskra, shared, yield_fn, isyieldable)?;
-    install_require(&lua, dir, iskra, tracked)?;
+    install_require(&lua, dir, iskra, tracked, shared)?;
     Ok(lua)
 }
 
@@ -269,6 +269,7 @@ fn install_require(
     dir: &Path,
     iskra: Table,
     tracked: &Rc<RefCell<Tracked>>,
+    shared: &Rc<Shared>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
     let loaded = lua.create_table()?;
@@ -279,10 +280,19 @@ fn install_require(
     let loading: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     let dir = dir.to_path_buf();
     let tracked = Rc::clone(tracked);
+    let shared = Rc::clone(shared);
     let require = lua.create_function(move |lua, name: String| {
         let cached: Value = loaded.raw_get(name.as_str())?;
         if !cached.is_nil() {
             return Ok(cached);
+        }
+        if !shared.loading.get() {
+            return Err(located(
+                lua,
+                format!(
+                    "module `{name}` must be required while the config loads, not while an action runs"
+                ),
+            ));
         }
         let file = module_file(&name).map_err(|e| located(lua, e))?;
         if loading.borrow().contains(&name) {

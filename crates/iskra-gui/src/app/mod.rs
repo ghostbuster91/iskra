@@ -5434,10 +5434,10 @@ impl AppCore {
             .unwrap_or_default();
         for command in commands {
             self.apply_window_command(command);
-        }
-        // A command reloaded the config: the run belonged to the state that went with it.
-        if self.lua_generation != generation {
-            return;
+            // A command reloaded the config: stop running commands from the replaced state.
+            if self.lua_generation != generation {
+                return;
+            }
         }
         match step {
             Step::Finished => {}
@@ -5470,9 +5470,6 @@ impl AppCore {
     /// Show a prompt someone waits on (`iskra input`/`pick`, a Lua action) over whatever the
     /// window was doing; a modal it replaces is answered as cancelled.
     fn open_prompt(&mut self, modal: UiModal) {
-        if let Some(prev) = self.modal.take() {
-            self.modal_dropped(prev.origin, "replaced");
-        }
         self.show_overlay = false;
         self.rename_tab = None;
         self.pane_pick = None;
@@ -5483,8 +5480,13 @@ impl AppCore {
         self.mouse_drag = None;
         self.mouse_captured_pane = None;
         self.pointer_buttons_down = 0;
-        self.modal = Some(modal);
+        // Install the new modal before notifying the replaced one, because cancelling a Lua
+        // prompt resumes its action synchronously (and may reload the config or open another).
+        let prev = self.modal.replace(modal);
         self.request_redraw();
+        if let Some(prev) = prev {
+            self.modal_dropped(prev.origin, "replaced");
+        }
     }
 
     /// Resume a run of an action with the answer it waited for.
@@ -5566,7 +5568,16 @@ impl AppCore {
             } => self.show_toast(title, body, duration),
             WindowCommand::SetTheme(palette) => {
                 if self.window_override.theme_base.is_none() {
-                    self.window_override.theme_base = Some(self.config.theme.clone());
+                    let base = self
+                        .theme_preview
+                        .as_ref()
+                        .map_or(&self.config.theme, |p| &p.original)
+                        .clone();
+                    self.window_override.theme_base = Some(base);
+                }
+                if let Some(preview) = self.theme_preview.as_mut() {
+                    preview.original = palette.clone();
+                    preview.shown = palette.name.clone();
                 }
                 self.apply_local_theme(palette);
                 let _ = self.client.send(&ClientMsg::SetTheme {
@@ -5576,6 +5587,10 @@ impl AppCore {
             }
             WindowCommand::ResetTheme => {
                 if let Some(base) = self.window_override.theme_base.take() {
+                    if let Some(preview) = self.theme_preview.as_mut() {
+                        preview.original = base.clone();
+                        preview.shown = base.name.clone();
+                    }
                     self.apply_local_theme(base);
                     let _ = self.client.send(&ClientMsg::SetTheme {
                         theme: self.config.wire_theme(),

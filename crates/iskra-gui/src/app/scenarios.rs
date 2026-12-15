@@ -2946,3 +2946,88 @@ return { keys = { leader_bindings = { b = "lua:broken", s = "lua:spin" } } }
     h.type_text("echo still-typing\n");
     h.wait_line("still-typing");
 }
+
+#[test]
+fn a_lua_action_reload_stops_stale_commands_and_handles_replaced_prompts() {
+    let config = r##"
+local iskra = require("iskra")
+iskra.action("reload-then-tint", function()
+  iskra.action_run("reload_config")
+  iskra.window.set_chrome({ active_border = "#ff0055" })
+  iskra.window.set_theme("nord")
+end)
+iskra.action("prompt-then-fallback", function()
+  local answer = iskra.ui.input({ prompt = "First" })
+  if not answer then
+    local fallback = iskra.ui.input({ prompt = "Fallback" })
+    if not fallback then
+      iskra.window.toast("Fallback", "cancelled")
+    end
+  end
+end)
+return { keys = { leader_bindings = { x = "lua:reload-then-tint", p = "lua:prompt-then-fallback" } } }
+"##;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_reload_stops_stale_commands_and_handles_replaced_prompts",
+        config,
+        &[],
+    );
+    let config_border = h.core().chrome_colors.active_border;
+
+    // Commands queued after `reload_config` in the same step do not overwrite the reloaded config.
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("config reloaded toast", |core, _| {
+        (core.toast.as_ref()?.title == "Config reloaded").then_some(())
+    });
+    assert_eq!(h.core().chrome_colors.active_border, config_border);
+    assert_eq!(h.core().config.theme.name, "kanagawa");
+
+    // Replacing a Lua prompt whose cancel branch opens a follow-up prompt installs the follow-up
+    // prompt cleanly and cancels the incoming prompt instead of clobbering the follow-up.
+    h.key("ctrl+b");
+    h.key("p");
+    h.wait_until("first Lua prompt", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+        .then_some(())
+    });
+    let mut cli = h.cli_send(&ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: "From CLI".to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: false,
+            required: false,
+        },
+    });
+    // Pump until the CLI prompt is received, cancels the first Lua prompt, and is replaced by the
+    // Lua action's fallback prompt.
+    h.wait_until("fallback Lua prompt replaces CLI prompt", |core, _| {
+        let modal = core.modal.as_ref()?;
+        matches!(modal.origin, ModalOrigin::Lua(_))
+            .then(|| {
+                matches!(
+                    &modal.kind,
+                    crate::palette::ModalKind::Input(input) if input.title == "Fallback"
+                )
+            })
+            .filter(|&ok| ok)
+            .map(|_| ())
+    });
+    assert!(matches!(
+        Harness::cli_reply(&mut cli),
+        ServerMsg::UiPromptResponse {
+            result: WireUiPromptResult::Cancelled { .. },
+            ..
+        }
+    ));
+    h.key("escape");
+    assert_eq!(wait_toast_body(&mut h, "Fallback"), "cancelled");
+    assert!(h.core().modal.is_none());
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+}
