@@ -4,18 +4,30 @@ A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in
 
 > **Status:** pre-release (`0.0.0`), Linux + Wayland only, used daily by its author. The wire protocol changes often; the client and daemon check `PROTOCOL_VERSION`, so a new client never talks to an old daemon.
 
+![iskra workspace with Neovim, coding agent, and shell splits](docs/screenshots/workspace.png)
+
 ## Features
 
 - A terminal and `tmux` in one program: sessions, tabs with stable slot numbers, split trees, zoom and a floating popup layer, owned by a per-user daemon, so closing the window never kills your shells
 - Every byte parsed exactly once ([ADR-0001](docs/adr/0001-single-parse-client-server.md)): Kitty keyboard, Kitty graphics, OSC 7/8/9/52/133/777, DEC 2026 and focus events work without passthrough hacks
 - GPU-drawn chrome: tabs, agent sidebar, popups, command palette, fuzzy pickers, Vi copy mode, `flash.nvim`-style jump labels and regex hints (URLs, `path:line:col`, Nix store paths, git SHAs, …)
-- Agent-aware: `working` / `waiting` / `done` / `error` via the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([setup](docs/workflows.md)) or `iskra set-status`, an attention queue, and desktop notifications with **Show** / **Approve** buttons
-- Scriptable from outside the process: every operation is a CLI verb with `--json` output, and `iskra events --json` streams every state change ([ADR-0005](docs/adr/0005-event-stream-and-foundational-primitives.md))
+- Agent-aware: `working` / `waiting` / `stalled` / `done` / `error` via the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([setup](docs/workflows.md)) or `iskra set-status`, an attention queue, desktop notifications with **Show** / **Approve** buttons, inline reply notes (`c` / `C` in copy mode), and command output / agent reply history (`OSC 133` / `OSC 7502`)
+- Scriptable from outside the process: every operation is a CLI verb with `--json` output, `iskra events --json` streams every state change ([ADR-0005](docs/adr/0005-event-stream-and-foundational-primitives.md)), and named `[commands]` can be bound to keys or launched from the command palette
 - Remote attach: `iskra remote <host>` runs the GUI against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go ([ADR-0014](docs/adr/0014-remote-attach-over-ssh.md))
 - `iskra wt` git worktree management, and Neovim follow mode (`iskra-follow.lua`), `smart-splits.nvim`, and `claudecode.nvim` shims in [`contrib/nvim`](contrib/nvim)
 - TOML config with live reload, runtime font scaling, and 10 built-in themes plus any Ghostty or iTerm2 (`.itermcolors`) theme
 - Ghostty-compatible shaders (`[shader] path`), run over the focused pane or the whole window and idle between keystrokes unless you ask otherwise; [Lantern Cursor](contrib/shaders) ships with it ([ADR-0019](docs/adr/0019-custom-shader-pass.md))
 - Fast by design: zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md))
+
+## Screenshots
+
+| Window-wide Flash Jump | Window-wide Regex Hints |
+| :---: | :---: |
+| ![Window-wide Flash Jump labels across all visible splits](docs/screenshots/flash.png) | ![Window-wide Regex Hints highlighting paths and URLs across splits](docs/screenshots/hints.png) |
+| **Kitty Graphics inside Splits** | **Command Palette** |
+| ![Kitty graphics rendered natively inside a split with tab status pill](docs/screenshots/kitty-graphics.png) | ![GPU Command Palette with fuzzy search and keybinding hints](docs/screenshots/command-palette.png) |
+| **Notification History** | **Agent Sidebar** |
+| ![Notification History modal overlay](docs/screenshots/notification-history.png) | ![Agent Sidebar showing live workspace status and elapsed timer](docs/screenshots/sidebar.png) |
 
 ## Why
 
@@ -98,7 +110,7 @@ nix develop          # or: direnv allow
 cargo build --release --workspace
 ```
 
-The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs.
+The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs. Nix is the primary supported build environment; building without Nix requires Rust (edition 2024), `pkg-config`, `libghostty-vt`, and development libraries for Wayland, `xkbcommon`, Vulkan, Fontconfig, FreeType, and HarfBuzz.
 
 ## Running
 
@@ -143,7 +155,7 @@ Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --las
 - **NixOS:** the module above sources it when `programs.zsh.enable` is on, or by hand: `programs.zsh.interactiveShellInit = "source ${inputs.iskra}/contrib/shell/iskra.plugin.zsh";`
 - **Non-Nix (`.zshrc`):** `source /path/to/iskra/contrib/shell/iskra.plugin.zsh`
 
-Tab completion for the `iskra` CLI (commands, `iskra wt` options, worktree and branch names) comes with the Nix package. Without it, add `fpath=(/path/to/iskra/contrib/shell/site-functions $fpath)` to `.zshrc` before `compinit`.
+Tab completion for the `iskra` CLI (commands, `iskra wt` options, worktree and branch names, and `iskra daemons`) comes with the Nix package. Without it, add `fpath=(/path/to/iskra/contrib/shell/site-functions $fpath)` to `.zshrc` before `compinit`.
 
 ### Claude Code plugin & hooks
 
@@ -170,7 +182,7 @@ Drop-in Lua shims in [`contrib/nvim/`](contrib/nvim): `iskra-follow.lua` (`:Iskr
 
 ### Custom shaders
 
-A shader written for Ghostty's `custom-shader` runs over the focused pane. Copy [`contrib/shaders/lantern-cursor.glsl`](contrib/shaders) (a gliding cursor with a trail, glow and embers) next to your config and name it:
+A shader written for Ghostty's `custom-shader` runs over the focused pane. Copy [`contrib/shaders/lantern-cursor.glsl`](contrib/shaders/lantern-cursor.glsl) (a gliding cursor with a trail, glow and embers) next to your config and name it:
 
 ```toml
 [shader]
@@ -256,7 +268,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `Ctrl+Shift+X` | Vi Copy Mode |
 | `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
 | `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope |
-| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) or Agent Turn (OSC 7502) |
 | `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down 10 lines (`"scroll_up:<lines>"` / `"scroll_down:<lines>"` for another amount) |
 | `Shift+Home` / `Shift+End` | Jump to the Top / Bottom of Scrollback |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
@@ -309,7 +321,6 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 - [docs/primitives.md](docs/primitives.md): design philosophy and the Rex comparison
 - [docs/performance.md](docs/performance.md): optimizations and invariants that must not regress
 - [docs/adr/](docs/adr/README.md): architecture decision records
-- [docs/plans/](docs/plans/): upcoming work
 
 ## Development
 
@@ -317,6 +328,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 nix flake check                           # build, tests, fmt, clippy
+nix run .#e2e-wayland                     # Wayland smoke test under headless sway
 nix run .#bench -- --check baseline.json  # perf regression gate
 ```
 

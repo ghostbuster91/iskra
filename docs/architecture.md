@@ -8,7 +8,6 @@ This document is the map: the design goals, how the processes and crates fit tog
 - [docs/performance.md](performance.md): every latency and throughput optimization, and the invariants that must not regress
 - [docs/primitives.md](primitives.md): the foundational-primitives philosophy and the comparison with Rex
 - [docs/workflows.md](workflows.md): agent status, the sidebar, `iskra wt`, Neovim and the CLI, from the user's side
-- [docs/plans/](plans/): plans for upcoming slices
 
 ## Goals
 
@@ -58,12 +57,12 @@ This document is the map: the design goals, how the processes and crates fit tog
 | **`iskra-proto`** | The wire contract shared by server, GUI and CLI: `ClientMsg` / `ServerMsg`, the `Wire*` types, length-prefixed `postcard` framing, the socket path and the event-type table. |
 | **`iskra-vt`** | Safe wrapper over the `libghostty-vt` C library, found through `pkg-config` ([ADR-0002](adr/0002-rust-and-libghostty-vt-c-abi.md)). Exposes a `!Send`/`!Sync` `Terminal` with incremental dirty-row snapshots, key/mouse/focus/paste encoders, scrollback search and extraction, Kitty graphics storage, and `iskra`'s own OSC 133 and OSC 7501 handling. |
 | **`iskra-server`** | The daemon described above: PTYs, terminals, layout ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)), agent status and the event bus ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)). |
-| **`iskra-gui`** | The Wayland client: SCTK + xkbcommon input, `wgpu` rendering (`Mailbox`, frame latency 2), content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md)) and desktop notifications. The library half (`app::AppCore`, the renderer, shaping and all chrome logic) is free of window-system code and asks for platform work through `platform::PlatformEffect`; the binary half (`main.rs`, `wayland/`) is the Wayland shell that drives it ([plan](plans/slice-9-headless-e2e.md)). |
+| **`iskra-gui`** | The Wayland client: SCTK + xkbcommon input, `wgpu` rendering (`Mailbox`, frame latency 2), content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md)) and desktop notifications. The library half (`app::AppCore`, the renderer, shaping and all chrome logic) is free of window-system code and asks for platform work through `platform::PlatformEffect`; the binary half (`main.rs`, `wayland/`) is the Wayland shell that drives it. |
 | **`iskra-config`** | Hand-written, zero-dependency TOML parser; built-in themes, Ghostty and iTerm2 theme import, and chrome palette derivation; keybinding and leader specs; agent adapter and context-file settings. |
 | **`iskra-nvim`** | Zero-dependency Neovim socket discovery (`/proc` + `$XDG_RUNTIME_DIR/nvim.<pid>.<n>`), `SO_PEERCRED` verification, and non-blocking msgpack-rpc `nvim_exec_lua` notifications shared by `iskra-server` (`OpenInEditor`) and `iskra-cli` (`editor reveal`). |
 | **`iskra-cli`** | The `iskra` binary: multiplexer verbs, `status` / `wait` / `send` / `capture`, `events --json`, `input` / `pick`, `set-status`, config and theme management, agent `fork` / `review` / `handoff`, and `iskra wt` worktree automation. Git logic lives only here, never in the daemon. |
 | **`iskra-bench`** | Headless benchmarks over the real server, VT, IPC and shaping code, with a JSON regression gate (`nix run .#bench -- --check BASELINE`). |
-| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland` ([plan](plans/slice-9-headless-e2e.md), 9G). Installed to `libexec/iskra`, not `bin`. |
+| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland`. Installed to `libexec/iskra`, not `bin`. |
 
 ## Layout model
 
@@ -136,7 +135,7 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **7G.2** (v19) | Headless, pinned, hidden sessions and `iskra wait --screen-contains` for testing TUIs from scripts. |
 | **7A.1** (v20) | Sending the last command's output to an agent as one bracketed paste, or as a context file when it is large. |
 | **Theme import** | Ghostty and iTerm2 theme files, `iskra theme import`, and every theme in the palette picker with live preview. No wire change. |
-| **8** (v21) | Agent session interop: per-pane agent session ids, config-driven agent adapters, `iskra fork` (into a split, tab, popup or new worktree), `iskra review` by a second agent, `iskra handoff`, merging forks back with `iskra wt finish` / `/iskra:merge`, and the Claude Code plugin ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md), [plan](plans/slice-8-agent-session-interop.md)). |
+| **8** (v21) | Agent session interop: per-pane agent session ids, config-driven agent adapters, `iskra fork` (into a split, tab, popup or new worktree), `iskra review` by a second agent, `iskra handoff`, merging forks back with `iskra wt finish` / `/iskra:merge`, and the Claude Code plugin ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md)). |
 | **7A.3** (v23) | Agent turns: the Agent Turn Protocol ([`OSC 7502`](protocols/agent-turn-protocol.md)) and its `iskra set-turn` side channel (the Claude Code plugin reports turns from its hooks). Turn starts are tracked rows that prompt jumps stop at, and copy mode `y`/`o`/`a`, yank-last-output and send-to-agent pick a turn's clean reply text the way they pick OSC 133 output. Also `iskra capture --last-turn`, `iskra send --from-last-turn` and the `agent.turn_finished` event ([ADR-0010](adr/0010-agent-replies-in-band-as-content.md)). |
 | **Pane rearranging** (v22) | Swapping the focused pane with any pane in its tab through a label picker (`Ctrl+b S`, `ClientMsg::SwapPanes`, `iskra swap <pane_id>`) and equalizing a tab's split ratios (`Ctrl+b =` / `E`, `ClientMsg::EqualizePanes`, `iskra equalize`). |
 | **Title bar** | A GPU-drawn client-side title bar (move, resize edges, minimize/maximize/close, window menu) on compositors without server-side decorations such as GNOME; `window.titlebar = false` hides it ([ADR-0012](adr/0012-client-side-title-bar.md)). No wire change. |
@@ -164,19 +163,6 @@ Work is done in slices, each a vertical feature merged as a whole. The protocol 
 | **Prompts that need an answer** (v40) | `WireUiPromptKind::Input` has `required`: the GUI keeps such a prompt open and says why when it is confirmed blank. The branch prompt of `iskra fork --wt --ask` sets it. |
 | **Agent replies in the output history** (v41) | `output_history` lists the pane's completed agent turns among its commands, ordered by the rows they started on (`WirePastOutput`). A reply is picked by its turn's id and copied from the kept text, so it survives scrollback and resizes. |
 | **Last pane** | `last_pane` (`Ctrl+b ;`) goes back and forth between the two panes focused last, across tabs and sessions. Each window keeps its own order (`iskra-gui::focus_history`), which also picks the agent that output is sent to. No wire change. |
-
-## Roadmap
-
-**Slice 7, the agent workflow loop** ([plan](plans/slice-7-agent-workflow-loop.md)), is partly done: 7A (sending output and agent replies to agents, the `iskra` skill, the Agent Turn Protocol), 7B.0 (the JSON parser), 7D.1 (stall detection), 7E.1 (Neovim follow mode), and 7G.2 are in. Still to come:
-
-- **7B**: permission prompts and questions as a request/response protocol, answered from the sidebar (and optionally Neovim diff review).
-- **7C**: pane annotations, a prompt queue delivered one item per `done`, a review popup and a live diffstat.
-- **7D**: a "while you were away" digest and a cost/context meter (7D.1 stall detection is in; its
-  hook-less heuristic and loop hint are not).
-- **7F**: per-worktree environment and ports, a sandbox per layout pane, focus-aware CPU weight and parked agents.
-- **7G.1**: turn recording and replay (exploratory).
-
-**Open from Slice 8:** discovering Codex sessions and their fork flags, and how session ids behave across `/compact`.
 
 ## Acknowledgments
 

@@ -4,7 +4,7 @@ This file provides guidance to ai agents when working with code in this reposito
 
 ## What this is
 
-`iskra` is a native Linux (Wayland-only) GPU terminal emulator with a built-in persistent multiplexer, written in Rust (edition 2024) on top of the `libghostty-vt` C library. Deep-dive docs live in `docs/`: `architecture.md` (crate map, slice history), `performance.md` (optimizations + invariants not to regress), `workflows.md` (agent status, sidebar, `iskra wt`, Neovim), `primitives.md`, `docs/plans/` (upcoming slice plans), and `docs/adr/` (architecture decisions).
+`iskra` is a native Linux (Wayland-only) GPU terminal emulator with a built-in persistent multiplexer, written in Rust (edition 2024) on top of the `libghostty-vt` C library. Deep-dive docs live in `docs/`: `architecture.md` (crate map, slice history), `performance.md` (optimizations + invariants not to regress), `workflows.md` (agent status, sidebar, `iskra wt`, Neovim), `primitives.md`, and `docs/adr/` (architecture decisions).
 
 ## Environment & commands
 
