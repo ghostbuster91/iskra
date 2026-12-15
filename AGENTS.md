@@ -24,6 +24,8 @@ cargo run -p iskra-cli -- <verb>             # `iskra` CLI binary
 
 Tests are inline `#[cfg(test)]` modules inside source files; there are no separate `tests/` dirs.
 
+CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-linux, and pushes what `main` and `v*` tags build to the `iskra` Cachix cache. It does not run `e2e-wayland` or the bench gate.
+
 ## Testing
 
 - Prove user-visible behaviour end to end. A feature that crosses PTY → server → IPC → GUI gets a headless scenario in `crates/iskra-gui/src/app/scenarios.rs`, written with the feature. The harness (`app/headless.rs`) runs a real server and PTY against the real `AppCore` with no window: drive it with `key("ctrl+shift+h")` / `type_text(..)`, wait with `wait_until` / `wait_line`, and assert on GUI state and on the `PlatformEffect`s it asked for. Server-only behaviour uses `iskra_server::testing::TestServer`.

@@ -1,0 +1,57 @@
+# Tests every push and pull request with `nix flake check` (cargo test, fmt, clippy, the NixOS
+# module and zsh completion checks) on both Linux systems the flake supports. Builds from `main`
+# and from `v*` tags are pushed to the Cachix cache below; pull requests only pull from it.
+#
+# Setup: create the cache on cachix.org and add a write token as the `CACHIX_AUTH_TOKEN`
+# repository secret. Without the secret the workflow still runs, pulling only.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  nix:
+    name: nix (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Adds the cache as a substituter, and pushes every path built in this job (daemon mode)
+      # unless `skipPush` is set.
+      - uses: cachix/cachix-action@v18
+        with:
+          name: iskra
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          skipPush: ${{ github.event_name == 'pull_request' }}
+
+      - name: Test
+        run: nix flake check --print-build-logs --keep-going
+
+      # `flake check` builds the `iskra` package as a check; this adds the outputs users install
+      # that no check builds, so they reach the cache too.
+      - name: Build packages
+        run: nix build --print-build-logs --no-link .#iskra .#cli .#claude-plugin

@@ -68,16 +68,35 @@ nix run .#cli -- config init     # the `iskra` CLI
 
 Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, a desktop entry, and the integrations under `$out/share/`. (`packages.<system>.cli` exposes just the `iskra` CLI from the same build, and `packages.<system>.claude-plugin` the Claude Code plugin directory.)
 
+### Binary cache
+
+CI builds `main` and release tags for x86_64-linux and aarch64-linux and pushes them to the `iskra` Cachix cache. Add it, and Nix downloads iskra instead of compiling it and running its tests:
+
+```nix
+# NixOS
+nix.settings = {
+  substituters = [ "https://iskra.cachix.org" ];
+  trusted-public-keys = [ "iskra.cachix.org-1:o4ChzxpPp/If0vwEeQ2CfDnEU9Wn6VLSZDupGpfygiw=" ];
+};
+```
+
+```sh
+# Other systems: /etc/nix/nix.conf (or `cachix use iskra`)
+extra-substituters = https://iskra.cachix.org
+extra-trusted-public-keys = iskra.cachix.org-1:o4ChzxpPp/If0vwEeQ2CfDnEU9Wn6VLSZDupGpfygiw=
+```
+
+Running the flake itself (`nix run`, `nix build`) offers the cache for that one command; accept it when asked, or pass `--accept-flake-config`. Nix only uses it if your user is in `trusted-users`.
+
+The cache only holds iskra built with the nixpkgs pinned in its own `flake.lock`, so don't make the flake's `nixpkgs` input follow yours (see [NixOS](#nixos)).
+
 ### NixOS
 
 The flake's NixOS module installs iskra and wires up the integrations:
 
 ```nix
 # flake.nix
-inputs.iskra = {
-  url = "git+ssh://forgejo@git.typesafebrew.dev:2222/kasper/iskra.git";
-  inputs.nixpkgs.follows = "nixpkgs"; # only on nixos-unstable: iskra needs `libghostty-vt`
-};
+inputs.iskra.url = "git+ssh://forgejo@git.typesafebrew.dev:2222/kasper/iskra.git";
 
 # configuration.nix (with `inputs` in specialArgs)
 imports = [ inputs.iskra.nixosModules.default ];
@@ -89,7 +108,11 @@ programs.iskra = {
 };
 ```
 
-It installs the package (with its desktop entry), enables `hardware.graphics`, and sources the zsh integration. It writes nothing outside the store: point Nix-managed configs at the package instead, e.g. with Home Manager:
+It installs the package (with its desktop entry), enables `hardware.graphics`, and sources the zsh integration.
+
+iskra is built with the nixpkgs in its own `flake.lock`, the build the [binary cache](#binary-cache) holds. The price is a second nixpkgs, with iskra's own glibc and libraries. `inputs.iskra.inputs.nixpkgs.follows = "nixpkgs"` builds it with yours instead (nixos-unstable only, as iskra needs `libghostty-vt`), compiled and tested on your machine because the cache has no build to match. Switch to that if `iskra-gui` can't load your GPU drivers: they come from your nixpkgs, and once it moves to a newer glibc than iskra's lock has, the drivers need symbols iskra's glibc lacks.
+
+The module writes nothing outside the store: point Nix-managed configs at the package instead, e.g. with Home Manager:
 
 ```nix
 programs.neovim.extraLuaConfig = let nvim = "${osConfig.programs.iskra.package}/share/iskra/nvim"; in ''

@@ -3,6 +3,15 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
+  # CI pushes `main` and release tags here (.github/workflows/ci.yml). Nix asks before using it,
+  # and only for commands run on this flake, not for systems that take it as an input.
+  nixConfig = {
+    extra-substituters = [ "https://iskra.cachix.org" ];
+    extra-trusted-public-keys = [
+      "iskra.cachix.org-1:o4ChzxpPp/If0vwEeQ2CfDnEU9Wn6VLSZDupGpfygiw="
+    ];
+  };
+
   outputs =
     { self, nixpkgs }:
     let
