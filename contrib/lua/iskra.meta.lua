@@ -1,0 +1,485 @@
+---@meta iskra
+-- Type definitions of iskra's `config.lua` for lua-language-server (LuaLS): completion and type
+-- checks for the table the config returns and for `require("iskra")`, its actions included.
+-- Point LuaLS at this file, e.g. in `~/.config/iskra/.luarc.json`:
+--
+--   { "workspace.library": ["/run/current-system/sw/share/iskra/lua"] }
+--
+-- (the iskra package installs it to `share/iskra/lua/iskra.meta.lua`). Annotate the returned
+-- table with `---@type iskra.Config`. The settings are the ones of `config.toml`; see the
+-- starter written by `iskra config init --lua` for what each does.
+
+---@class iskra.Config
+---@field font? iskra.FontConfig
+---@field window? iskra.WindowConfig
+---@field terminal? iskra.TerminalConfig
+---@field theme? iskra.ThemeConfig
+---@field keys? iskra.KeysConfig
+---@field sidebar? iskra.SidebarConfig
+---@field copy_mode? iskra.CopyModeConfig
+---@field flash? iskra.FlashConfig
+---@field notifications? iskra.NotificationsConfig
+---@field agents? iskra.AgentsConfig
+---@field graphics? iskra.GraphicsConfig
+---@field shader? iskra.ShaderConfig
+---@field worktree? iskra.WorktreeConfig
+---@field layouts? table<string, iskra.Layout> Layouts for `iskra layout-apply <name>`.
+---@field commands? table<string, iskra.Command> Commands a key bound to `"run:<name>"` runs.
+
+---@class iskra.FontConfig
+---@field family? string Unset: JetBrains Mono Nerd Font, else monospace.
+---@field size? number Points, 6 to 48.
+---@field line_height? number 0.9 to 2.5.
+
+---@class iskra.WindowConfig
+---@field padding? number Logical px around each pane's text, 0 to 64.
+---@field width? integer At least 240.
+---@field height? integer At least 160.
+---@field titlebar? boolean
+
+---@class iskra.TerminalConfig
+---@field scrollback_lines? integer Rows kept per pane; 0 keeps none.
+---@field shell? string Unset: the login shell.
+
+---@alias iskra.Color string `#rrggbb`
+
+---@class iskra.ThemeConfig
+---@field name? string A built-in, Ghostty or iTerm2 theme (`iskra theme list`).
+---@field file? string A Ghostty theme or `.itermcolors` file, instead of `name`.
+---@field foreground? iskra.Color
+---@field background? iskra.Color
+---@field cursor? iskra.Color
+---@field palette? iskra.Color[] Up to 16 ANSI colors.
+---@field color0? iskra.Color
+---@field color1? iskra.Color
+---@field color2? iskra.Color
+---@field color3? iskra.Color
+---@field color4? iskra.Color
+---@field color5? iskra.Color
+---@field color6? iskra.Color
+---@field color7? iskra.Color
+---@field color8? iskra.Color
+---@field color9? iskra.Color
+---@field color10? iskra.Color
+---@field color11? iskra.Color
+---@field color12? iskra.Color
+---@field color13? iskra.Color
+---@field color14? iskra.Color
+---@field color15? iskra.Color
+---@field chrome? iskra.ChromeConfig
+
+---@class iskra.ChromeConfig
+---@field tab_bar_bg? iskra.Color
+---@field tab_bar_border? iskra.Color
+---@field active_border? iskra.Color
+---@field inactive_border? iskra.Color
+---@field accent? iskra.Color
+---@field leader_bg? iskra.Color
+---@field selection_bg? iskra.Color
+---@field inactive_dim_alpha? number 0 to 0.65.
+
+---@class iskra.KeysConfig
+---@field leader? string A chord like `"ctrl+b"`, or `"none"`.
+---@field direct? table<string, string> Chord to action (`"none"` unbinds; `"lua:<name>"` runs an `iskra.action`).
+---@field leader_bindings? table<string, string> Key after the leader to action (`"lua:<name>"` too).
+---@field passthrough? string[] Programs that get the pane focus/resize keys.
+
+---@class iskra.SidebarConfig
+---@field enabled? boolean
+---@field width_cols? integer 16 to 60.
+
+---@class iskra.CopyModeConfig
+---@field exit_on_mouse_copy? boolean
+
+---@class iskra.FlashConfig
+---@field scope? "window"|"pane"
+
+---@class iskra.NotificationsConfig
+---@field agents? boolean
+---@field agent_states? ("waiting"|"error"|"done")[]
+---@field approve_keys? table<string, string> By OSC 7501 `app=`; `"*"` for any, `"none"` for no button.
+
+---@class iskra.AgentsConfig
+---@field send_inline_max_bytes? integer
+---@field context_dir? string
+---@field reviewer? string
+---@field review_prompt? string
+---@field handoff_turns? integer 1 to 50.
+---@field handoff_max_bytes? integer 512 to 262144.
+---@field stall_after? string|integer `"90s"`, `"10m"`, `"1h"`, `"off"`, or seconds.
+---@field adapters? table<string, iskra.AgentAdapter>
+
+---@class iskra.AgentAdapter
+---@field bin? string
+---@field fork? string[]
+---@field prompt? string[]
+---@field review? string[]
+
+---@class iskra.GraphicsConfig
+---@field enabled? boolean
+---@field storage_limit_mb? integer
+---@field allow_file? boolean
+---@field allow_temp_file? boolean
+---@field allow_shared_mem? boolean
+
+---@class iskra.ShaderConfig
+---@field path? string A GLSL file; relative to the config's directory.
+---@field scope? "pane"|"window"
+---@field animation? "cursor"|"focused"|"always"
+---@field animation_secs? number
+---@field max_fps? integer 0 follows the display.
+
+---@class iskra.WorktreeConfig
+---@field dir? string
+---@field base_branch? string
+---@field default_agent? string
+---@field default_layout? string
+---@field merge_strategy? "merge"|"rebase"|"squash"
+---@field copy_files? string[]
+---@field symlink_files? string[]
+---@field post_create? string[]
+
+---@class iskra.Layout
+---@field panes iskra.LayoutPane[]
+
+---@class iskra.LayoutPane
+---@field split? "horizontal"|"vertical"|"h"|"v"
+---@field target? integer 0-based index of an earlier pane to split.
+---@field ratio? number 0.1 to 0.9.
+---@field command? string `"<agent>"` is the configured agent.
+---@field focus? boolean
+
+---@class iskra.Command
+---@field run string|string[] A command line, or an argv list.
+---@field ["in"]? "popup"|"split_horizontal"|"split_vertical"|"tab"
+
+---@class iskra.Theme
+---@field name string
+---@field foreground iskra.Color
+---@field background iskra.Color
+---@field cursor iskra.Color
+---@field palette iskra.Color[] The 16 ANSI colors; `palette[1]` is color0.
+
+---`require("iskra")`: what a config or `iskra do` script can ask about where it runs.
+---@class iskra
+---@field config_dir string The directory of this config file (or script directory in `iskra do`); modules load from it and its `lua/`.
+---@field hostname? string This machine's host name.
+---@field session? string Inherited `ISKRA_SESSION` when running under `iskra do`.
+---@field tab? integer Inherited `ISKRA_TAB` when running under `iskra do`.
+---@field pane_id? integer Inherited `ISKRA_PANE` when running under `iskra do`.
+local iskra = {}
+
+---An environment variable, or `nil` when it is not set.
+---@param name string
+---@return string?
+function iskra.env(name) end
+
+---A config with every section present and empty, to fill in: `cfg.font.size = 13`.
+---@return iskra.Config
+function iskra.config() end
+
+iskra.themes = {}
+
+---The name of every theme `theme.name` can be.
+---@return string[]
+function iskra.themes.list() end
+
+---A theme's colors. Raises an error for an unknown theme.
+---@param name string
+---@return iskra.Theme
+function iskra.themes.resolve(name) end
+
+-- Actions (ADR-0023). `iskra.action` registers one while the config loads; a key bound to
+-- `"lua:<name>"`, or the command palette, runs it in the GUI. The functions below that create,
+-- address or ask wait for the daemon or the user without blocking the window, and can only be
+-- called while an action runs. One step of an action (up to its next wait) may run a million
+-- Lua instructions; a failure is shown as a "Lua error" toast.
+
+---@class iskra.ActionSpec
+---@field title? string Shown in the command palette instead of `Lua: <name>`.
+---@field run fun(ctx: iskra.ActionContext)
+
+---@class iskra.ActionContext Where the action was started.
+---@field session? { id: integer, name: string }
+---@field tab? iskra.Tab The window's active tab, with `slot` and `name`.
+---@field pane? iskra.Pane The focused pane, with what is known about it.
+---@field cwd? string The focused pane's directory.
+
+---@class iskra.AgentStatus
+---@field state "idle"|"working"|"waiting"|"done"|"error"
+---@field app? string
+---@field title? string
+---@field message string
+
+---@alias iskra.Cmd string|string[] A program: words split like a `[commands]` `run`, or an argv list.
+
+---@class iskra.SpawnOptions
+---@field cwd? string Unset: the directory of the pane it is opened from.
+---@field cmd? iskra.Cmd Unset: the configured shell.
+---@field env? table<string, string|number> Added to the program's environment; `ISKRA_*` cannot be given.
+
+---@class iskra.Pane
+---@field id integer
+---@field title? string Filled in `ctx.pane` and in `iskra.overview()`.
+---@field cwd? string
+---@field foreground? string The program in the foreground.
+---@field focused? boolean
+---@field agent? iskra.AgentStatus
+local Pane = {}
+
+---@class iskra.SplitOptions: iskra.SpawnOptions
+---@field ratio? number The share this pane keeps, 0 to 1 (default 0.5).
+---@field focus? boolean Default false.
+
+---Split this pane: `"horizontal"` puts the new one beside it, `"vertical"` below it.
+---@param axis "horizontal"|"vertical"
+---@param opts? iskra.SplitOptions
+---@return iskra.Pane
+function Pane:split(axis, opts) end
+
+---Type `text` into the pane (`"\n"` is Enter). With `paste`, send it as one bracketed paste
+---when the program asked for those. With `unless_waiting`, refuse while its agent waits.
+---@param text string
+---@param opts? { paste?: boolean, unless_waiting?: boolean }
+---@return boolean sent
+---@return string? reason Why it was refused.
+function Pane:send(text, opts) end
+
+---The pane's text: the screen, or its last `lines` lines with scrollback.
+---@param opts? { lines?: integer }
+---@return string
+function Pane:capture(opts) end
+
+---Focus the pane, selecting its tab.
+function Pane:focus() end
+
+function Pane:close() end
+
+---@class iskra.Tab
+---@field id integer
+---@field session? integer
+---@field pane? iskra.Pane Its first pane (a new tab), or its active one (the overview).
+---@field slot? integer
+---@field name? string
+---@field active? boolean
+---@field panes? iskra.Pane[] In `iskra.overview()`.
+local Tab = {}
+
+---@param name string
+function Tab:rename(name) end
+
+function Tab:close() end
+
+---@class iskra.Session
+---@field id integer
+---@field name string
+---@field attached integer Windows showing it.
+---@field tabs iskra.Tab[]
+---@field popup? iskra.Pane
+
+---Register an action.
+---@param name string Letters, digits, `_`, `-` and `.`.
+---@param spec fun(ctx: iskra.ActionContext)|iskra.ActionSpec
+function iskra.action(name, spec) end
+
+---A handle on the pane with this id.
+---@param id integer
+---@return iskra.Pane
+function iskra.pane(id) end
+
+---Run a built-in action, as a key bound to it would (`"toggle_sidebar"`, `"equalize"`, ...).
+---@param name string
+function iskra.action_run(name) end
+
+---@class iskra.NewTabOptions: iskra.SpawnOptions
+---@field name? string
+---@field session? string Unset: the window's session.
+---@field focus? boolean Default true.
+
+---@param opts? iskra.NewTabOptions
+---@return iskra.Tab
+function iskra.new_tab(opts) end
+
+---A session of its own, running until closed; the window stays where it is.
+---@param opts { name: string, cwd?: string, cmd?: iskra.Cmd, env?: table<string, string|number> }
+---@return { id: integer, name: string, tab: iskra.Tab, pane: iskra.Pane }
+function iskra.new_session(opts) end
+
+---Open the floating popup (replacing an open one).
+---@param opts? { width?: integer, height?: integer, cwd?: string, cmd?: iskra.Cmd, env?: table<string, string|number> } Width and height in percent of the window (85 and 80).
+---@return iskra.Pane
+function iskra.popup(opts) end
+
+function iskra.close_popup() end
+
+---Every session, its tabs and their panes.
+---@return iskra.Session[]
+function iskra.overview() end
+
+iskra.ui = {}
+
+---Ask for text. `nil` when the user cancels.
+---@param opts? { prompt?: string, default?: string, placeholder?: string, password?: boolean, required?: boolean }
+---@return string?
+function iskra.ui.input(opts) end
+
+---@alias iskra.PickItem string|{ value?: string, label?: string, detail?: string }
+
+---Ask the user to pick from `items`: the value and its 1-based index, both lists with `multi`;
+---`nil` when the user cancels.
+---@param opts { items: iskra.PickItem[], prompt?: string, placeholder?: string, query?: string, multi?: boolean, allow_custom?: boolean }
+---@return string|string[]|nil value
+---@return integer|integer[]|nil index
+function iskra.ui.pick(opts) end
+
+-- The window the action runs for. These never wait; a config reload undoes them.
+iskra.window = {}
+
+---@param title string
+---@param body? string
+---@param opts? { seconds?: number }
+function iskra.window.toast(title, body, opts) end
+
+---Show a theme: a name, or colors as in `theme = { ... }` (`name` is the one to start from).
+---By default (`scope = "global"`), terminal colors update globally across sessions without an
+---override; pass `{ scope = "session" }` to override only this window's session.
+---@param theme string|iskra.ThemeConfig
+---@param opts? { scope?: "global"|"session" }
+function iskra.window.set_theme(theme, opts) end
+
+---Back to the config's theme (clears a session override if one was set with `scope = "session"`).
+function iskra.window.reset_theme() end
+
+---The id of the session this window is attached to, or `nil` before attach.
+---@return integer?
+function iskra.window.session_id() end
+
+---The name of the session this window is attached to, or `nil` before attach.
+---@return string?
+function iskra.window.session_name() end
+
+---Lay chrome colors over the config's `theme.chrome`, like `{ active_border = "#e46876" }`.
+---@param chrome iskra.ChromeConfig
+function iskra.window.set_chrome(chrome) end
+
+function iskra.window.reset_chrome() end
+
+---Use another shader file (as `shader.path`), or none with `nil`.
+---@param path string?
+function iskra.window.set_shader(path) end
+
+function iskra.window.reset_shader() end
+
+-- Reactive events (ADR-0024). Register handlers in `config.lua` with `iskra.on(filter, fn)`.
+-- Server events (`status.changed`, `pane.exited`, `tab.*`, ...) subscribe on the daemon only when
+-- registered; client-local events (`session.attached`, `window.focused`, `window.unfocused`) fire
+-- locally with no server subscription. Each invocation runs as a coroutine under the same budget
+-- as an action.
+
+---@alias iskra.EventFilter
+---| "session.attached"
+---| "window.focused"
+---| "window.unfocused"
+---| "session.*"
+---| "session.created"
+---| "session.closed"
+---| "client.*"
+---| "client.attached"
+---| "client.detached"
+---| "tab.*"
+---| "tab.created"
+---| "tab.closed"
+---| "tab.selected"
+---| "tab.renamed"
+---| "tab.moved"
+---| "pane.*"
+---| "pane.created"
+---| "pane.exited"
+---| "pane.focused"
+---| "pane.title_changed"
+---| "pane.pwd_changed"
+---| "pane.bell"
+---| "pane.notification"
+---| "pane.progress"
+---| "pane.command_finished"
+---| "layout.changed"
+---| "status.*"
+---| "status.changed"
+---| "status.stalled"
+---| "agent.*"
+---| "agent.turn_finished"
+---| "config.reloaded"
+---| string
+
+---@class iskra.Event
+---@field type string Exact event name, e.g. `"status.changed"`, `"pane.exited"`, `"session.attached"`.
+---@field seq? integer Monotonic server event sequence number (server events only).
+---@field timestamp_ms? integer Server event timestamp in epoch ms (server events only).
+---@field session? integer Session id.
+---@field session_name? string Session name.
+---@field session_hidden? boolean
+---@field tab? integer Tab id (tab/pane/layout/status events).
+---@field slot? integer 1-based tab slot.
+---@field name? string Tab name.
+---@field pane? integer Pane id.
+---@field previous_pane? integer Previously focused pane id (`pane.focused`).
+---@field floating? boolean
+---@field cwd? string
+---@field title? string
+---@field body? string
+---@field exit_code? integer
+---@field signal? integer
+---@field zoomed? boolean
+---@field pane_count? integer
+---@field cleared? boolean (`status.changed`)
+---@field record_id? string (`status.changed`)
+---@field state? "idle"|"working"|"waiting"|"done"|"error"|"none"|"normal"|"indeterminate"|"paused"
+---@field app? string
+---@field message? string
+---@field progress? integer
+---@field kind? "permission"|"question"|"auth"
+---@field stalled? boolean
+---@field quiet_since_ms? integer
+---@field status? iskra.AgentStatus
+---@field effective? iskra.AgentStatus
+
+---Register an event handler for one event name, a category glob (`"pane.*"`), or a list of filters.
+---Returns a handler id that can be passed to `iskra.off(id)`.
+---@param filter iskra.EventFilter|iskra.EventFilter[]
+---@param fn fun(ev: iskra.Event)
+---@return integer id
+function iskra.on(filter, fn) end
+
+---Unregister a handler previously registered with `iskra.on`.
+---@param id integer
+---@return boolean removed
+function iskra.off(id) end
+
+---Set (or reset with `nil`) a terminal theme on the daemon, globally or for a named session.
+---@param theme string|iskra.ThemeConfig|nil
+---@param opts? { session?: string }
+function iskra.set_theme(theme, opts) end
+
+-- `iskra do` script-only primitives (synchronous over the CLI's socket connection).
+
+---@class iskra.WaitMatch: iskra.AgentStatus
+---@field pane integer
+---@field stalled boolean
+---@field quiet_since_ms? integer
+
+---@class iskra.WaitResult
+---@field timed_out boolean
+---@field matched iskra.WaitMatch[]
+---@field gone integer[]
+
+---Block an `iskra do` script until one or more panes enter a target agent state (or `stalled`).
+---@param opts { panes: iskra.Pane|integer|(iskra.Pane|integer)[], states?: string|string[], stalled?: boolean, any?: boolean, timeout?: number }
+---@return iskra.WaitResult
+function iskra.wait(opts) end
+
+---Iterate live server events in an `iskra do` script: `for ev in iskra.events({ filter = "pane.exited", timeout = 10 }) do ... end`.
+---@param opts? { filter?: iskra.EventFilter|iskra.EventFilter[], session?: string, timeout?: number }
+---@return fun(): iskra.Event?
+function iskra.events(opts) end
+
+return iskra

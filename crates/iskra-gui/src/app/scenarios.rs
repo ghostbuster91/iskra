@@ -2552,3 +2552,680 @@ fn a_server_that_goes_away_is_reported_with_its_log() {
         "the notification names the daemon's log: {notification:?}"
     );
 }
+
+#[test]
+fn a_lua_config_and_the_modules_it_requires_hot_reload() {
+    let config = "local theme = require('theme_local')\n\
+                  return {\n\
+                    theme = theme,\n\
+                    keys = { direct = { ['ctrl+shift+y'] = 'toggle_sidebar' } },\n\
+                  }\n";
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_config_and_the_modules_it_requires_hot_reload",
+        config,
+        &[("lua/theme_local.lua", "return { name = 'nord' }\n")],
+    );
+    let dir = h
+        .core()
+        .config_path
+        .parent()
+        .expect("config directory")
+        .to_path_buf();
+    assert_eq!(h.core().config.theme.name, "nord");
+    assert_eq!(
+        h.watched_config_files(),
+        [dir.join("config.lua"), dir.join("lua/theme_local.lua")]
+    );
+    h.key("ctrl+shift+y");
+    h.wait_until("the key bound in Lua to open the sidebar", |core, _| {
+        core.sidebar.open.then_some(())
+    });
+
+    // Editing a required module reloads the config.
+    assert!(h.write_config_file("lua/theme_local.lua", "return { name = 'rose-pine' }\n"));
+    h.wait_until("the module's new theme", |core, _| {
+        (core.config.theme.name == "rose-pine").then_some(())
+    });
+    assert_eq!(
+        h.core().toast.as_ref().map(|t| t.title.as_str()),
+        Some("Config reloaded")
+    );
+
+    // A module is watched from the reload that first requires it.
+    assert!(
+        !h.write_config_file("lua/font.lua", "return { size = 15 }\n"),
+        "nothing requires it yet"
+    );
+    let with_font = config.replace("theme = theme,", "theme = theme, font = require('font'),");
+    assert!(h.write_config_file("config.lua", &with_font));
+    assert_eq!(h.core().config.font.size, 15.0);
+    assert!(h.watched_config_files().contains(&dir.join("lua/font.lua")));
+    assert!(h.write_config_file("lua/font.lua", "return { size = 16 }\n"));
+    assert_eq!(h.core().config.font.size, 16.0);
+
+    // A broken module leaves the working config in place and says where the error is; fixing
+    // the file loads it again.
+    assert!(h.write_config_file("lua/theme_local.lua", "return { name = \n"));
+    let toast = h.wait_until("the config error toast", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Config error").then(|| toast.body.clone())
+    });
+    assert!(toast.starts_with("lua/theme_local.lua:"), "{toast}");
+    assert_eq!(h.core().config.theme.name, "rose-pine");
+    assert!(h.write_config_file(
+        "lua/theme_local.lua",
+        "return { name = 'kanagawa-dragon' }\n"
+    ));
+    assert_eq!(h.core().config.theme.name, "kanagawa-dragon");
+
+    // So does a module that is required before it exists, once it is created.
+    let with_flash =
+        with_font.replace("theme = theme,", "theme = theme, flash = require('flash'),");
+    assert!(h.write_config_file("config.lua", &with_flash));
+    let toast = h.wait_until("the missing-module toast", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Config error").then(|| toast.body.clone())
+    });
+    assert!(toast.contains("module `flash` not found"), "{toast}");
+    assert!(h.write_config_file("lua/flash.lua", "return { scope = 'pane' }\n"));
+    assert_eq!(h.core().config.flash.scope, iskra_config::FlashScope::Pane);
+}
+
+#[test]
+fn a_lua_config_reaches_the_server_through_the_gui() {
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_config_reaches_the_server_through_the_gui",
+        "return { theme = { name = 'nord' }, terminal = { scrollback_lines = 0 } }\n",
+        &[],
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    let bg = |name: &str| {
+        let theme = iskra_config::ThemePalette::by_name(name).expect("built-in theme");
+        iskra_vt::Rgb::new(theme.background.r, theme.background.g, theme.background.b)
+    };
+    // The server never reads a config.lua, yet its frames have the file's colors...
+    h.wait_until("the server's frames in nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+    // ...and the session's first pane was made with its scrollback: none.
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    let (total, rows) = h.wait_until("the pane's scrollbar", |core, _| {
+        let scrollbar = core.pane_scrollbars.get(&pane)?;
+        Some((scrollbar.total, core.frames.get(&pane)?.rows))
+    });
+    assert_eq!(total, u64::from(rows), "no scrollback kept");
+
+    // A reload sends the changed settings.
+    assert!(h.write_config_file(
+        "config.lua",
+        "return { theme = { name = 'rose-pine' }, terminal = { scrollback_lines = 0 } }\n",
+    ));
+    h.wait_until("the server's frames in rose-pine", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("rose-pine")).then_some(())
+    });
+
+    // `iskra reload-config` evaluates the file itself and has the server announce it: this
+    // window reloads its own config then.
+    let config_path = h.core().config_path.clone();
+    std::fs::write(
+        &config_path,
+        "return { theme = { name = 'rose-pine' }, font = { size = 18 } }\n",
+    )
+    .expect("edit config.lua");
+    let loaded = iskra_lua::load_config_file(&config_path).expect("load config.lua");
+    let reply = h.cli_request(&ClientMsg::ApplyServerConfig {
+        config: loaded.config.server_settings().to_wire(),
+        announce: true,
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("the window to reload its config", |core, _| {
+        (core.config.font.size == 18.0).then_some(())
+    });
+}
+
+/// The ids in a toast body like `agent=4 review=5`, by name.
+fn ids_in(body: &str) -> std::collections::HashMap<String, PaneId> {
+    body.split_whitespace()
+        .filter_map(|pair| {
+            let (name, id) = pair.split_once('=')?;
+            Some((name.to_string(), PaneId(id.parse().ok()?)))
+        })
+        .collect()
+}
+
+/// Wait for a toast titled `title`, and return its body.
+fn wait_toast_body(h: &mut Harness, title: &str) -> String {
+    h.wait_until(&format!("a {title:?} toast"), |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == title).then(|| toast.body.clone())
+    })
+}
+
+#[test]
+fn a_lua_action_builds_a_four_pane_workspace_whose_panes_know_each_other() {
+    let config = r#"
+local iskra = require("iskra")
+local ws -- the panes of the last workspace, for the action that reports on it
+
+iskra.action("agent-workspace", {
+  title = "Workspace: Agent + Review + Logs",
+  run = function(ctx)
+    local tab = iskra.new_tab({ name = "agents", cwd = ctx.cwd })
+    local agent = tab.pane
+    local review = agent:split("horizontal", {
+      cmd = { "sh", "-c", "echo review-of=$AGENT_PANE; exec cat" },
+      env = { AGENT_PANE = agent.id },
+    })
+    local logs = review:split("vertical", {
+      ratio = 0.6,
+      cmd = { "sh", "-c", "echo logs-for=$AGENT_PANE,$REVIEW_PANE; exec cat" },
+      env = { AGENT_PANE = agent.id, REVIEW_PANE = review.id },
+    })
+    local shell = agent:split("vertical", { ratio = 0.7 })
+    review:send("ping\n")
+    agent:focus()
+    ws = { agent = agent, review = review, logs = logs, shell = shell }
+    iskra.window.toast("Workspace ready", string.format(
+      "agent=%d review=%d logs=%d shell=%d", agent.id, review.id, logs.id, shell.id))
+  end,
+})
+
+iskra.action("report", function()
+  iskra.window.toast("Review pane", ws.review:capture({ lines = 5 }))
+end)
+
+return { keys = { leader_bindings = { W = "lua:agent-workspace", R = "lua:report" } } }
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_builds_a_four_pane_workspace_whose_panes_know_each_other",
+        config,
+        &[],
+    );
+    let first = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("W");
+    let ids = ids_in(&wait_toast_body(&mut h, "Workspace ready"));
+    let (agent, review, logs, shell) = (ids["agent"], ids["review"], ids["logs"], ids["shell"]);
+
+    // One new tab holds the four panes, and the first pane, its agent, has the focus.
+    h.wait_until("the workspace tab with four panes", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let tab = layout.tabs.iter().find(|t| t.id == layout.active_tab)?;
+        let mut shown: Vec<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
+        shown.sort_unstable();
+        let mut want = vec![agent.0, review.0, logs.0, shell.0];
+        want.sort_unstable();
+        (tab.name == "agents" && shown == want && core.focused_pane == Some(agent)).then_some(())
+    });
+    assert!(!ids.values().any(|&p| p == first), "all four are new panes");
+
+    // Each program was started knowing its siblings' ids.
+    h.wait_pane(review, "the review pane's env", |text| {
+        text.contains(&format!("review-of={}", agent.0))
+    });
+    h.wait_pane(logs, "the logs pane's env", |text| {
+        text.contains(&format!("logs-for={},{}", agent.0, review.0))
+    });
+    // What the action sent reached the review pane's `cat` (echoed, then printed back).
+    h.wait_pane(review, "the text sent to the review pane", |text| {
+        text.lines().filter(|l| l.trim() == "ping").count() == 2
+    });
+
+    // A second action reads that pane through the handle the first one kept.
+    h.key("ctrl+b");
+    h.key("R");
+    let captured = wait_toast_body(&mut h, "Review pane");
+    assert!(
+        captured.contains(&format!("review-of={}", agent.0)) && captured.contains("ping"),
+        "{captured}"
+    );
+}
+
+#[test]
+fn a_lua_action_from_the_palette_asks_for_a_name_and_opens_that_tab() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("named-tab", {
+  title = "Tab: Open a Named Tab",
+  run = function(ctx)
+    local name = iskra.ui.input({ prompt = "Tab name", default = "work", required = true })
+    if not name then
+      iskra.window.toast("No tab", "cancelled")
+      return
+    end
+    iskra.new_tab({ name = name, cwd = ctx.cwd })
+  end,
+})
+return {}
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_from_the_palette_asks_for_a_name_and_opens_that_tab",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let lua_prompt = |core: &super::AppCore| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+    };
+
+    run_from_palette(&mut h, "named tab", "Tab: Open a Named Tab");
+    h.wait_until("the action's prompt", |core, _| {
+        lua_prompt(core).then_some(())
+    });
+    h.key("ctrl+u");
+    h.type_text("api-review");
+    h.key("enter");
+    h.wait_until("the tab named as typed", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let tab = layout.tabs.iter().find(|t| t.id == layout.active_tab)?;
+        (tab.name == "api-review" && layout.tabs.len() == 2).then_some(())
+    });
+    assert!(h.core().modal.is_none());
+
+    // Escape answers nil: the action ends without a tab.
+    run_from_palette(&mut h, "named tab", "Tab: Open a Named Tab");
+    h.wait_until("the action's prompt again", |core, _| {
+        lua_prompt(core).then_some(())
+    });
+    h.key("escape");
+    assert_eq!(wait_toast_body(&mut h, "No tab"), "cancelled");
+    assert_eq!(h.core().layout.as_ref().map(|l| l.tabs.len()), Some(2));
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+
+    // A prompt from `iskra input` takes the action's place, which reads nil, never hangs.
+    run_from_palette(&mut h, "named tab", "Tab: Open a Named Tab");
+    h.wait_until("the action's prompt a third time", |core, _| {
+        lua_prompt(core).then_some(())
+    });
+    let mut cli = h.cli_send(&ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: "From the CLI".to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: false,
+            required: false,
+        },
+    });
+    h.wait_until("the CLI's prompt in its place", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Remote(_))
+        )
+        .then_some(())
+    });
+    h.wait_until("the action to end", |core, _| {
+        (core.lua.as_ref()?.waiting() == 0 && core.lua_prompts.is_empty()).then_some(())
+    });
+    h.key("escape");
+    assert!(matches!(
+        Harness::cli_reply(&mut cli),
+        ServerMsg::UiPromptResponse {
+            result: WireUiPromptResult::Cancelled { .. },
+            ..
+        }
+    ));
+    assert_eq!(h.core().layout.as_ref().map(|l| l.tabs.len()), Some(2));
+}
+
+#[test]
+fn a_lua_action_recolors_the_window_until_reset_or_reload() {
+    let config = r##"
+local iskra = require("iskra")
+iskra.action("alert", function()
+  iskra.window.set_chrome({ active_border = "#ff0055" })
+  iskra.window.set_theme("nord")
+end)
+iskra.action("calm", function()
+  iskra.window.reset_chrome()
+  iskra.window.reset_theme()
+end)
+return { keys = { leader_bindings = { a = "lua:alert", z = "lua:calm" } } }
+"##;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_recolors_the_window_until_reset_or_reload",
+        config,
+        &[],
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    let config_border = h.core().chrome_colors.active_border;
+    let bg = |name: &str| {
+        let theme = iskra_config::ThemePalette::by_name(name).expect("built-in theme");
+        iskra_vt::Rgb::new(theme.background.r, theme.background.g, theme.background.b)
+    };
+    let alert_border = |core: &super::AppCore| {
+        let red = iskra_config::ChromeOverrides {
+            active_border: Some(iskra_proto::WireRgb {
+                r: 0xff,
+                g: 0x00,
+                b: 0x55,
+            }),
+            ..Default::default()
+        };
+        core.config.theme.derive_chrome(&red).active_border
+    };
+
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the alert border", |core, _| {
+        (core.chrome_colors.active_border == alert_border(core)).then_some(())
+    });
+    assert_ne!(h.core().chrome_colors.active_border, config_border);
+    assert_eq!(h.core().config.theme.name, "nord");
+    // The theme reaches the daemon too: the pane's own colors change.
+    h.wait_until("the pane in nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+
+    h.key("ctrl+b");
+    h.key("z");
+    h.wait_until("the config's colors back", |core, _| {
+        (core.chrome_colors.active_border == config_border && core.config.theme.name == "kanagawa")
+            .then_some(())
+    });
+    h.wait_until("the pane in kanagawa", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("kanagawa")).then_some(())
+    });
+
+    // A reload drops what actions changed.
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the alert border again", |core, _| {
+        (core.chrome_colors.active_border == alert_border(core)).then_some(())
+    });
+    assert!(h.write_config_file("config.lua", config));
+    assert_eq!(h.core().chrome_colors.active_border, config_border);
+    assert_eq!(h.core().config.theme.name, "kanagawa");
+}
+
+#[test]
+fn a_failing_or_endless_lua_action_is_reported_and_the_window_carries_on() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("broken", function(ctx)
+  local missing = nil
+  return missing.field
+end)
+iskra.action("spin", function()
+  while true do pcall(function() while true do end end) end
+end)
+return { keys = { leader_bindings = { b = "lua:broken", s = "lua:spin" } } }
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_failing_or_endless_lua_action_is_reported_and_the_window_carries_on",
+        config,
+        &[],
+    );
+    h.key("ctrl+b");
+    h.key("b");
+    let error = wait_toast_body(&mut h, "Lua error");
+    assert!(
+        error.starts_with("config.lua:5: attempt to index"),
+        "{error}"
+    );
+
+    h.key("ctrl+b");
+    h.key("s");
+    let error = h.wait_until("the endless loop's error", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Lua error" && toast.body.contains("ran too long"))
+            .then(|| toast.body.clone())
+    });
+    assert!(error.starts_with("config.lua:8:"), "{error}");
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+
+    // The keyboard still reaches the shell.
+    h.type_text("echo still-typing\n");
+    h.wait_line("still-typing");
+}
+
+#[test]
+fn a_lua_action_reload_stops_stale_commands_and_handles_replaced_prompts() {
+    let config = r##"
+local iskra = require("iskra")
+iskra.action("reload-then-tint", function()
+  iskra.action_run("reload_config")
+  iskra.window.set_chrome({ active_border = "#ff0055" })
+  iskra.window.set_theme("nord")
+end)
+iskra.action("prompt-then-fallback", function()
+  local answer = iskra.ui.input({ prompt = "First" })
+  if not answer then
+    local fallback = iskra.ui.input({ prompt = "Fallback" })
+    if not fallback then
+      iskra.window.toast("Fallback", "cancelled")
+    end
+  end
+end)
+return { keys = { leader_bindings = { x = "lua:reload-then-tint", p = "lua:prompt-then-fallback" } } }
+"##;
+    let mut h = Harness::start_with_lua_config(
+        "a_lua_action_reload_stops_stale_commands_and_handles_replaced_prompts",
+        config,
+        &[],
+    );
+    let config_border = h.core().chrome_colors.active_border;
+
+    // Commands queued after `reload_config` in the same step do not overwrite the reloaded config.
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("config reloaded toast", |core, _| {
+        (core.toast.as_ref()?.title == "Config reloaded").then_some(())
+    });
+    assert_eq!(h.core().chrome_colors.active_border, config_border);
+    assert_eq!(h.core().config.theme.name, "kanagawa");
+
+    // Replacing a Lua prompt whose cancel branch opens a follow-up prompt installs the follow-up
+    // prompt cleanly and cancels the incoming prompt instead of clobbering the follow-up.
+    h.key("ctrl+b");
+    h.key("p");
+    h.wait_until("first Lua prompt", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+        .then_some(())
+    });
+    let mut cli = h.cli_send(&ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: "From CLI".to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: false,
+            required: false,
+        },
+    });
+    // Pump until the CLI prompt is received, cancels the first Lua prompt, and is replaced by the
+    // Lua action's fallback prompt.
+    h.wait_until("fallback Lua prompt replaces CLI prompt", |core, _| {
+        let modal = core.modal.as_ref()?;
+        matches!(modal.origin, ModalOrigin::Lua(_))
+            .then(|| {
+                matches!(
+                    &modal.kind,
+                    crate::palette::ModalKind::Input(input) if input.title == "Fallback"
+                )
+            })
+            .filter(|&ok| ok)
+            .map(|_| ())
+    });
+    assert!(matches!(
+        Harness::cli_reply(&mut cli),
+        ServerMsg::UiPromptResponse {
+            result: WireUiPromptResult::Cancelled { .. },
+            ..
+        }
+    ));
+    h.key("escape");
+    assert_eq!(wait_toast_body(&mut h, "Fallback"), "cancelled");
+    assert!(h.core().modal.is_none());
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+}
+
+#[test]
+fn lua_on_status_changed_tints_chrome_and_session_attached_fires() {
+    let config = r##"
+local iskra = require("iskra")
+iskra.on("session.attached", function(ev)
+  iskra.window.toast("Attached", ev.session_name)
+end)
+iskra.on("status.changed", function(ev)
+  if ev.session ~= iskra.window.session_id() then return end
+  if ev.state == "waiting" then
+    iskra.window.set_chrome({ active_border = "#e0af68" })
+  elseif ev.state == "working" or ev.state == "done" then
+    iskra.window.reset_chrome()
+  end
+end)
+return {}
+"##;
+    let mut h = Harness::start_with_lua_config(
+        "lua_on_status_changed_tints_chrome_and_session_attached_fires",
+        config,
+        &[],
+    );
+    assert_eq!(wait_toast_body(&mut h, "Attached"), "main");
+    let config_border = h.core().chrome_colors.active_border;
+    let amber_border = {
+        let amber = iskra_config::ChromeOverrides {
+            active_border: Some(iskra_proto::WireRgb {
+                r: 0xe0,
+                g: 0xaf,
+                b: 0x68,
+            }),
+            ..Default::default()
+        };
+        h.core().config.theme.derive_chrome(&amber).active_border
+    };
+
+    h.wait_prompt();
+    h.type_text("printf '\\033]7501;state=blocked:kind=permission:app=claude-code\\033\\\\'\n");
+    h.wait_until("active border turns amber on waiting", |core, _| {
+        (core.chrome_colors.active_border == amber_border).then_some(())
+    });
+
+    h.type_text("printf '\\033]7501;state=working:app=claude-code\\033\\\\'\n");
+    h.wait_until("active border resets on working", |core, _| {
+        (core.chrome_colors.active_border == config_border).then_some(())
+    });
+}
+
+#[test]
+fn lua_no_handlers_keeps_baseline_event_subscription() {
+    let h = Harness::start_with_lua_config(
+        "lua_no_handlers_keeps_baseline_event_subscription",
+        "return { font = { size = 13 } }\n",
+        &[],
+    );
+    assert!(
+        h.core().lua.is_none(),
+        "no persistent Lua state without actions or handlers"
+    );
+    assert_eq!(
+        h.core().subscribed_event_filters,
+        vec!["pane.exited".to_string(), "status.changed".to_string()]
+    );
+}
+
+#[test]
+fn lua_event_storm_is_bounded_without_hanging() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.on("tab.renamed", function(ev)
+  local tabs = iskra.overview()[1].tabs
+  for _, t in ipairs(tabs) do
+    if t.id == ev.tab then
+      t:rename("storm-" .. tostring(ev.seq))
+    end
+  end
+end)
+return {}
+"#;
+    let mut h =
+        Harness::start_with_lua_config("lua_event_storm_is_bounded_without_hanging", config, &[]);
+    h.wait_prompt();
+    let tab = h.core().layout.as_ref().expect("layout").active_tab;
+    assert_eq!(
+        h.cli_request(&ClientMsg::RenameTab {
+            tab,
+            name: "kick".to_string(),
+        }),
+        ServerMsg::Ok
+    );
+    h.wait_until("storm guardrail toast", |core, _| {
+        (core.toast.as_ref()?.title == "Lua events busy").then_some(())
+    });
+    // The window stays responsive to normal keyboard input.
+    h.type_text("echo after-storm\n");
+    h.wait_line("after-storm");
+}
+
+#[test]
+fn lua_session_theme_override_transitions_to_global_and_resets() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("sess-nord", function()
+  iskra.window.set_theme("nord", { scope = "session" })
+end)
+iskra.action("global-gruvbox", function()
+  iskra.window.set_theme("gruvbox")
+end)
+iskra.action("reset", function()
+  iskra.window.reset_theme()
+end)
+return {
+  theme = { name = "kanagawa" },
+  keys = { leader_bindings = { s = "lua:sess-nord", g = "lua:global-gruvbox", r = "lua:reset" } },
+}
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "lua_session_theme_override_transitions_to_global_and_resets",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let pane = h.core().focused_pane.expect("focused pane");
+    let bg = |name: &str| {
+        let c = iskra_config::theme_file::resolve_theme(name)
+            .unwrap()
+            .background;
+        iskra_vt::Rgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    };
+
+    h.key("ctrl+b");
+    h.key("s");
+    h.wait_until("session override sets pane to nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+
+    // Switching from a session-scoped theme to a global theme clears the session override first,
+    // so the pane updates to gruvbox rather than staying stuck on nord.
+    h.key("ctrl+b");
+    h.key("g");
+    h.wait_until("global theme replaces session override", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("gruvbox")).then_some(())
+    });
+
+    // Session override followed by reset_theme restores the config's kanagawa palette.
+    h.key("ctrl+b");
+    h.key("s");
+    h.wait_until("session override sets pane to nord again", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("r");
+    h.wait_until("reset restores kanagawa", |core, _| {
+        (core.frames.get(&pane)?.default_bg == bg("kanagawa")).then_some(())
+    });
+}

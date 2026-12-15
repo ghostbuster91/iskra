@@ -24,6 +24,9 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0019](0019-custom-shader-pass.md) | Ghostty-Compatible Custom Shaders over the Focused Pane | Accepted |
 | [0020](0020-pane-key-passthrough.md) | Pane Focus/Resize Keys Pass Through to Listed Programs, Decided on the Server | Accepted |
 | [0021](0021-log-files-and-crash-reports.md) | Log Files and Crash Reports | Accepted |
+| [0022](0022-client-side-lua-config.md) | Lua Config Runs in the Clients, Never in the Daemon | Accepted |
+| [0023](0023-lua-actions-as-coroutines-in-the-gui.md) | Lua Actions Run as Coroutines in the GUI, Paired with Replies by Request Id | Accepted |
+| [0024](0024-lua-event-handlers-session-themes-and-do.md) | Reactive Lua Event Handlers, Per-Session Themes, and `iskra do` | Accepted |
 
 Numbers 0007–0009 are unused.
 

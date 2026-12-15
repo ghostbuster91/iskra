@@ -184,6 +184,41 @@ _iskra_daemons() {
   esac
 }
 
+_iskra_config() {
+  local curcontext=$curcontext state state_descr line
+  local -A opt_args
+  _arguments -C '1: :->subcommand' '*:: :->args' && return
+
+  case $state in
+    subcommand)
+      local -a config_subcommands=(
+        'path:print the config file iskra reads'
+        'init:write a commented starter config'
+        'validate:check a config for unknown keys and bad values'
+        'themes:list the themes'
+      )
+      _describe -t commands 'config subcommand' config_subcommands
+      ;;
+    args)
+      case $words[1] in
+        init)
+          _arguments \
+            '--lua[write config.lua instead of config.toml]' \
+            '(-f --force)'{-f,--force}'[overwrite an existing file]'
+          ;;
+        validate) _arguments '1:config file:_files -g "*.(toml|lua)"' ;;
+      esac
+      ;;
+  esac
+}
+
+_iskra_do() {
+  _arguments \
+    '(-e --eval)'{-e,--eval}'[evaluate inline Lua code]:code: ' \
+    '1:Lua script:_files -g "*.lua"' \
+    '*:script argument:_default'
+}
+
 _iskra() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
@@ -196,7 +231,7 @@ _iskra() {
         attach remote ensure-server ls layout status set-status set-agent-session set-turn editor
         fork review handoff attention wait events input pick ui new-session resize-session new-tab
         select-tab rename-tab close-tab move-tab split swap equalize zoom focus resize close-pane
-        popup close-popup send send-keys capture layout-apply wt skill theme reload-config config
+        popup close-popup send send-keys capture layout-apply wt skill theme do reload-config config
         trust untrust kill-session daemons stdio server
       )
       _describe -t commands 'iskra command' verbs
@@ -206,6 +241,8 @@ _iskra() {
       case $words[1] in
         wt) _iskra_wt ;;
         daemons) _iskra_daemons ;;
+        config) _iskra_config ;;
+        do) _iskra_do ;;
         *) _default ;;
       esac
       ;;

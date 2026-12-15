@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/iskra-proto",
     "crates/iskra-config",
+    "crates/iskra-lua",
     "crates/iskra-nvim",
     "crates/iskra-vt",
     "crates/iskra-server",
@@ -21,6 +22,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 iskra-proto = { path = "crates/iskra-proto" }
 iskra-config = { path = "crates/iskra-config" }
+iskra-lua = { path = "crates/iskra-lua" }
 iskra-nvim = { path = "crates/iskra-nvim" }
 iskra-vt = { path = "crates/iskra-vt" }
 iskra-server = { path = "crates/iskra-server" }
@@ -33,6 +35,8 @@ iskra-gui = { path = "crates/iskra-gui" }
 [workspace.metadata.architecture.allowed-dependencies]
 iskra-proto = ["libc", "postcard", "serde"]
 iskra-config = ["iskra-proto"]
+# Lua for `config.lua`, evaluated by the GUI and CLI only: the daemon never runs it (ADR-0022).
+iskra-lua = ["iskra-config", "iskra-proto", "mlua"]
 iskra-nvim = ["libc"]
 iskra-vt = ["memchr", "pkg-config", "png"]
 iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc"]
@@ -42,6 +46,7 @@ iskra-gui = [
     "cosmic-text",
     "cursor-icon",
     "iskra-config",
+    "iskra-lua",
     "iskra-proto",
     "iskra-vt",
     "libc",
@@ -53,7 +58,7 @@ iskra-gui = [
     "zbus",
 ]
 # Git worktree automation lives here and nowhere else; the CLI never links the daemon or VT.
-iskra-cli = ["iskra-config", "iskra-nvim", "iskra-proto", "libc"]
+iskra-cli = ["iskra-config", "iskra-lua", "iskra-nvim", "iskra-proto", "libc"]
 iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt"]
 iskra-wlinput = ["wayland-client", "wayland-protocols-misc", "wayland-protocols-wlr", "xkbcommon"]
 
@@ -69,7 +74,9 @@ iskra-gui = ["iskra-server"]
 iskra-server = [
     "iskra-cli",
     "iskra-gui",
+    "iskra-lua",
     "cosmic-text",
+    "mlua*",
     "smithay-*",
     "wayland-*",
     "wgpu*",
@@ -77,7 +84,7 @@ iskra-server = [
     "zbus*",
 ]
 iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "wayland-*", "wgpu*"]
-iskra-proto = ["iskra-*"]
+iskra-proto = ["iskra-*", "mlua*"]
 
 [workspace.lints.clippy]
 all = "warn"

@@ -124,6 +124,9 @@
                 install -Dm644 "$f" "$out/share/iskra/nvim/$(basename "$f")"
               done
 
+              # lua-language-server types for `config.lua` (ADR-0022).
+              install -Dm644 contrib/lua/iskra.meta.lua "$out/share/iskra/lua/iskra.meta.lua"
+
               # Custom shaders that run as shipped (`[shader] path`, ADR-0019), with their licences.
               for f in contrib/shaders/*; do
                 install -Dm644 "$f" "$out/share/iskra/shaders/$(basename "$f")"

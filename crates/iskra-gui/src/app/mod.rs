@@ -13,8 +13,12 @@ use std::time::{Duration, Instant};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
-    BUILTIN_THEME_NAMES, ChromeColors, CommandTarget, Config, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT,
-    ShaderScope, ThemePalette, split_shell_words,
+    BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, CommandTarget, Config, MAX_FONT_SIZE_PT,
+    MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope, ThemePalette, split_shell_words,
+};
+use iskra_lua::{
+    ActionContext, ConfigError, HostRequest, LoadedConfig, LocalEvent, LuaRuntime,
+    MAX_WAITING_ACTIONS, PaneInfo, Resume, Step, TaskId, ThemeScope, WindowCommand,
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
@@ -41,8 +45,8 @@ use crate::focus_history::FocusHistory;
 use crate::images::ImageAssembler;
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::keys::{
-    KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, is_modifier_key,
-    to_wire_key_event, translate_mods,
+    KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, config_action_to_local,
+    is_modifier_key, to_wire_key_event, translate_mods,
 };
 use crate::notes;
 use crate::notify::{Notification, NotifierEvent, Urgency};
@@ -125,6 +129,25 @@ pub enum PendingRequest {
         target: agent_send::AgentCandidate,
         notes: Option<NotesSend>,
     },
+    /// A run of a Lua action waits for this answer (ADR-0023).
+    Lua(TaskId),
+}
+
+/// What Lua actions changed about this window's look (`iskra.window.*`), over the config's.
+/// A config reload clears it.
+#[derive(Debug, Default)]
+pub struct WindowOverride {
+    /// The theme the config gave, while an action shows another.
+    pub theme_base: Option<ThemePalette>,
+    /// Whether this window changed the daemon's global theme since `theme_base` was captured.
+    pub theme_global_dirty: bool,
+    /// Session name if the active theme override was applied with `scope = "session"`;
+    /// `None` when no per-session override is held.
+    pub theme_session: Option<String>,
+    /// Laid over the config's `[theme.chrome]`.
+    pub chrome: ChromeOverrides,
+    /// The shader file in place of the config's (`Some(None)`: none).
+    pub shader: Option<Option<String>>,
 }
 
 /// Summary and body for an agent notification, e.g. "claude-code wants permission" /
@@ -306,7 +329,26 @@ pub struct AppCore {
     pub titlebar_pressed: Option<TitlebarButton>,
     pub last_titlebar_click: Option<(Instant, f32, f32)>,
     pub config_path: PathBuf,
+    /// The files the config was read from (a `config.lua` and the modules it requires), which
+    /// the platform watches for changes: see `PlatformEffect::WatchConfigFiles`.
+    pub config_files: Vec<PathBuf>,
     pub config: Config,
+    /// The Lua state of a `config.lua` that registered actions, which runs them (ADR-0023).
+    pub lua: Option<LuaRuntime>,
+    /// Counts config reloads, each of which replaces `lua`: a run of an action belongs to the
+    /// state it started in.
+    pub lua_generation: u64,
+    pub next_lua_task: u64,
+    /// Runs of actions waiting for the answer to a prompt they opened; only one can be the
+    /// open modal.
+    pub lua_prompts: Vec<TaskId>,
+    /// Server-side event filters currently subscribed via `ClientMsg::SubscribeEvents`.
+    pub subscribed_event_filters: Vec<String>,
+    /// Sliding 1-second window `(start, count)` bounding Lua event handler bursts.
+    lua_event_burst: (Instant, u32),
+    /// When the rate-limited `"Lua events busy"` toast was last shown.
+    lua_event_busy_toast_at: Option<Instant>,
+    pub window_override: WindowOverride,
     pub chrome_colors: ChromeColors,
     pub font_size_offset_pt: f32,
     pub renderer: Option<GpuRenderer>,
@@ -447,9 +489,15 @@ pub struct AppCore {
 /// What [`AppCore::start`] needs from whoever hosts it.
 pub struct AppInit {
     pub config: Config,
+    /// The Lua state `config` was evaluated in, when it registered actions.
+    pub lua: Option<LuaRuntime>,
     pub config_path: PathBuf,
-    /// The config file was named explicitly, so its theme is pushed to the server.
-    pub explicit_config: bool,
+    /// What [`AppCore::config_files`] starts as: the files `config` was read from.
+    pub config_files: Vec<PathBuf>,
+    /// Send the config's daemon settings to the server on attach, because the server may not
+    /// have read this file (it was named explicitly) or cannot (a `config.lua`, ADR-0022).
+    /// Never for a config that failed to load, whose defaults would replace good settings.
+    pub send_server_config: bool,
     /// A fresh connection; `start` performs the handshake on it.
     pub client: ServerClient,
     pub session_name: String,
@@ -464,6 +512,42 @@ pub struct AppInit {
     /// [`AppCore::handle_agent_send_prepared`] and [`AppCore::handle_theme_worker_event`].
     pub agent_send_tx: calloop::channel::Sender<AgentSendPrepared>,
     pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
+}
+
+/// The message that hands the server a config's daemon settings, with its colors when `theme`
+/// (ADR-0022). A server on another host (`iskra remote`) reads the config there: it gets the
+/// colors only, and nothing when they did not change.
+fn server_config_msg(config: &Config, theme: bool, remote: bool) -> Option<ClientMsg> {
+    if remote {
+        return theme.then(|| ClientMsg::SetTheme {
+            session: None,
+            theme: Some(config.wire_theme()),
+        });
+    }
+    let mut settings = config.server_settings();
+    if !theme {
+        settings.theme = None;
+    }
+    Some(ClientMsg::ApplyServerConfig {
+        config: settings.to_wire(),
+        announce: false,
+    })
+}
+
+/// Server event filters the GUI subscribes to: its own baseline (`status.changed`, `pane.exited`)
+/// plus any extra filters registered by `iskra.on(...)` in `config.lua`.
+fn compute_event_filters(lua: Option<&LuaRuntime>) -> Vec<String> {
+    let mut set =
+        std::collections::BTreeSet::from(["pane.exited".to_string(), "status.changed".to_string()]);
+    if let Some(lua) = lua {
+        for filter in lua.server_event_filters() {
+            if filter == "*" {
+                return vec!["*".to_string()];
+            }
+            set.insert(filter);
+        }
+    }
+    set.into_iter().collect()
 }
 
 fn env_flag(name: &str) -> bool {
@@ -487,8 +571,10 @@ impl AppCore {
     pub fn start(init: AppInit) -> io::Result<Self> {
         let AppInit {
             config,
+            lua,
             config_path,
-            explicit_config,
+            config_files,
+            send_server_config,
             mut client,
             session_name,
             remote_host,
@@ -523,21 +609,24 @@ impl AppCore {
         client.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
         })?;
+        // Before `Attach`, so a session's first pane already runs the config's shell.
+        if send_server_config
+            && let Some(msg) = server_config_msg(&config, true, remote_host.is_some())
+        {
+            let _ = client.send(&msg);
+        }
         client.send(&ClientMsg::Attach {
             session: Some(session_name.clone()),
             viewport: init_viewport,
         })?;
-        // Agent status changes across every session drive desktop notifications.
+        // Agent status changes across every session drive desktop notifications, plus any extra
+        // filters registered by `iskra.on(...)` in `config.lua`.
+        let subscribed_event_filters = compute_event_filters(lua.as_ref());
         let _ = client.send(&ClientMsg::SubscribeEvents {
             enabled: true,
             session: None,
-            filters: vec!["status.changed".to_string(), "pane.exited".to_string()],
+            filters: subscribed_event_filters.clone(),
         });
-        if explicit_config {
-            let _ = client.send(&ClientMsg::SetTheme {
-                theme: config.wire_theme(),
-            });
-        }
 
         let (init_cols, init_rows) = init_viewport.grid(init_viewport.bounds());
         let fallback_frame = Frame::blank(
@@ -567,6 +656,15 @@ impl AppCore {
             titlebar_pressed: None,
             last_titlebar_click: None,
             config_path,
+            config_files,
+            lua,
+            lua_generation: 0,
+            next_lua_task: 0,
+            lua_prompts: Vec::new(),
+            subscribed_event_filters,
+            lua_event_burst: (Instant::now(), 0),
+            lua_event_busy_toast_at: None,
+            window_override: WindowOverride::default(),
             chrome_colors: config.chrome_colors(),
             font_size_offset_pt: 0.0,
             renderer: None,
@@ -670,6 +768,7 @@ impl AppCore {
 
     /// The window gained or lost keyboard focus.
     pub fn on_focus(&mut self, focused: bool) {
+        let changed = self.focused != focused;
         self.focused = focused;
         if !focused {
             self.keys.cancel_leader();
@@ -677,6 +776,22 @@ impl AppCore {
         }
         let _ = self.client.send(&ClientMsg::WindowFocus { focused });
         self.request_redraw();
+        if changed {
+            let session = self.layout.as_ref().map(|l| l.session.0);
+            let session_name = self.session_name.clone();
+            let ev = if focused {
+                LocalEvent::WindowFocused {
+                    session,
+                    session_name,
+                }
+            } else {
+                LocalEvent::WindowUnfocused {
+                    session,
+                    session_name,
+                }
+            };
+            self.dispatch_lua_local_event(&ev);
+        }
     }
 
     pub fn on_modifiers(&mut self, mods: InputMods) {
@@ -742,6 +857,7 @@ impl AppCore {
             self.shader_frame_pending = true;
         }
         self.tick_agent_clock();
+        self.sync_lua_prompts();
     }
 
     /// The server socket is readable: handle everything it sent. Returns `false` once the
@@ -912,9 +1028,27 @@ impl AppCore {
         self.show_toast("Font", body, Duration::from_millis(1400));
     }
 
-    pub fn reload_config(&mut self, sync_theme_to_server: bool) {
-        match Config::load_from_path(&self.config_path) {
-            Ok((new_cfg, warnings)) => {
+    /// Watch `files` for changes from now on, unless that is what is watched already.
+    fn watch_config_files(&mut self, files: Vec<PathBuf>) {
+        if files != self.config_files {
+            self.config_files = files.clone();
+            self.effects.push(PlatformEffect::WatchConfigFiles(files));
+        }
+    }
+
+    /// Read the config file again and apply it. With `sync_server`, its daemon settings go to
+    /// the server too (the colors only when they changed); a reload the server announced
+    /// (`ConfigReloaded`) has them there already.
+    pub fn reload_config(&mut self, sync_server: bool) {
+        match iskra_lua::load_config_file(&self.config_path) {
+            Ok(LoadedConfig {
+                config: new_cfg,
+                warnings,
+                files,
+                runtime,
+            }) => {
+                self.watch_config_files(files);
+                self.replace_lua(runtime);
                 for w in &warnings {
                     eprintln!(
                         "iskra-gui config warning ({}): {w}",
@@ -959,7 +1093,7 @@ impl AppCore {
                 if sidebar_width_changed {
                     self.sidebar.width_cols = self.config.sidebar.width_cols;
                 }
-                self.chrome_colors = self.config.chrome_colors();
+                self.refresh_chrome_colors();
                 self.keys.set_config(self.config.keys.clone());
 
                 let fg = Rgb::new(
@@ -990,10 +1124,11 @@ impl AppCore {
                     self.mouse_drag = None;
                     self.send_resize();
                 }
-                if sync_theme_to_server && theme_changed {
-                    let _ = self.client.send(&ClientMsg::SetTheme {
-                        theme: self.config.wire_theme(),
-                    });
+                if sync_server
+                    && let Some(msg) =
+                        server_config_msg(&self.config, theme_changed, self.remote_host.is_some())
+                {
+                    let _ = self.client.send(&msg);
                 }
                 let warn_note = if warnings.is_empty() {
                     String::new()
@@ -1013,12 +1148,21 @@ impl AppCore {
                 // The shader file may have changed even when its path did not.
                 self.load_custom_shader();
             }
-            Err(err) => {
+            Err(ConfigError { message, files }) => {
+                // The config stays as it was. Fixing any file it read, or creating a module
+                // it looked for, loads it again.
+                let mut watched = self.config_files.clone();
+                for file in files {
+                    if !watched.contains(&file) {
+                        watched.push(file);
+                    }
+                }
+                self.watch_config_files(watched);
                 eprintln!(
-                    "iskra-gui config error ({}): {err}",
+                    "iskra-gui config error ({}): {message}",
                     self.config_path.display()
                 );
-                self.show_toast("Config error", err, Duration::from_secs(4));
+                self.show_toast("Config error", message, Duration::from_secs(4));
             }
         }
     }
@@ -1030,21 +1174,22 @@ impl AppCore {
         self.shader_frame_pending = false;
         self.shader_frame_due = None;
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let path = self
-            .config
-            .shader
-            .resolved_path(&self.config_path, home.as_deref());
+        // A Lua action may have put another file in the config's place.
+        let shader = match &self.window_override.shader {
+            Some(path) => ShaderConfig {
+                path: path.clone(),
+                ..self.config.shader.clone()
+            },
+            None => self.config.shader.clone(),
+        };
+        let path = shader.resolved_path(&self.config_path, home.as_deref());
         if let Some(path) = path {
             let compiled = std::fs::read_to_string(&path)
                 .map_err(|e| format!("cannot read file: {e}"))
                 .and_then(|source| custom_shader::compile(&source));
             match compiled {
                 Ok(module) => {
-                    self.custom_shader = Some(CustomShader::new(
-                        module,
-                        &self.config.shader,
-                        Instant::now(),
-                    ));
+                    self.custom_shader = Some(CustomShader::new(module, &shader, Instant::now()));
                 }
                 Err(err) => self.report_shader_error(&path.display().to_string(), &err),
             }
@@ -1748,16 +1893,17 @@ impl AppCore {
     }
 
     pub fn handle_server_event(&mut self, ev: WireEvent) {
-        match ev.kind {
+        match &ev.kind {
             // Hidden (test-harness) sessions never notify.
             WireEventKind::ProgramStatusChanged { .. } if ev.session_hidden => {}
             WireEventKind::ProgramStatusChanged {
                 pane, effective, ..
             } => {
-                let session = ev.session_name.unwrap_or_default();
-                self.on_agent_status(pane, session, effective.map(|b| *b));
+                let session = ev.session_name.clone().unwrap_or_default();
+                self.on_agent_status(*pane, session, effective.as_deref().cloned());
             }
             WireEventKind::PaneExited { pane, .. } => {
+                let pane = *pane;
                 self.reply_notes.remove(&pane);
                 self.notes_sending.remove(&pane);
                 self.pending_requests.retain(|_, r| match r {
@@ -1767,7 +1913,8 @@ impl AppCore {
                     | PendingRequest::AddNote { pane: p }
                     | PendingRequest::DropNotes { pane: p }
                     | PendingRequest::PromptJump { pane: p, .. } => *p != pane,
-                    PendingRequest::AgentSend { .. } => true,
+                    // The action hears of it from the daemon.
+                    PendingRequest::AgentSend { .. } | PendingRequest::Lua(_) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
@@ -1794,6 +1941,9 @@ impl AppCore {
                 self.close_agent_notice(pane);
             }
             _ => {}
+        }
+        if !ev.session_hidden {
+            self.dispatch_lua_server_event(&ev);
         }
     }
 
@@ -2538,28 +2688,7 @@ impl AppCore {
             | ServerMsg::WatchEnded { .. }
             | ServerMsg::UiPromptResponse { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
-                if let Some(prev) = self.modal.take()
-                    && let Some(prev_id) = prev.remote_id()
-                {
-                    let _ = self.client.send(&ClientMsg::RespondUiPrompt {
-                        id: prev_id,
-                        result: WireUiPromptResult::Cancelled {
-                            reason: "replaced".to_string(),
-                        },
-                    });
-                }
-                self.show_overlay = false;
-                self.rename_tab = None;
-                self.pane_pick = None;
-                self.agent_send = None;
-                self.copy_mode = None;
-                self.sidebar.focus_pane();
-                self.sync_overview_subscription();
-                self.mouse_drag = None;
-                self.mouse_captured_pane = None;
-                self.pointer_buttons_down = 0;
-                self.modal = Some(UiModal::from_wire(id, prompt));
-                self.request_redraw();
+                self.open_prompt(UiModal::from_wire(id, prompt));
             }
             ServerMsg::UiPromptCancel { id } => {
                 if self.modal.as_ref().and_then(UiModal::remote_id) == Some(id) {
@@ -2639,14 +2768,19 @@ impl AppCore {
             }
             ServerMsg::SendRefused { reason, .. } => self.show_send_refused(&reason),
             ServerMsg::Attached {
-                session_name, pane, ..
+                session,
+                session_name,
+                pane,
+                ..
             } => {
-                self.session_name = session_name;
+                self.session_name = session_name.clone();
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
-                // Text asked for in the old session is no longer wanted; pastes still finish.
-                self.pending_requests
-                    .retain(|_, r| matches!(r, PendingRequest::AgentSend { .. }));
+                // Text asked for in the old session is no longer wanted; pastes and Lua actions
+                // still finish.
+                self.pending_requests.retain(|_, r| {
+                    matches!(r, PendingRequest::AgentSend { .. } | PendingRequest::Lua(_))
+                });
                 self.pending_hyperlink_hint = None;
                 self.mouse_drag = None;
                 self.mouse_captured_pane = None;
@@ -2671,9 +2805,19 @@ impl AppCore {
                 if self.configured {
                     self.send_resize();
                 }
+                if let Some(lua) = self.lua.as_ref() {
+                    lua.set_window_session(Some((session.0, session_name.clone())));
+                }
+                self.dispatch_lua_local_event(&LocalEvent::SessionAttached {
+                    session: Some(session.0),
+                    session_name,
+                });
             }
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
+                if let Some(lua) = self.lua.as_ref() {
+                    lua.set_window_session(Some((layout.session.0, layout.session_name.clone())));
+                }
                 self.focus_history.record(
                     layout.focused_pane,
                     layout.session,
@@ -3388,6 +3532,7 @@ impl AppCore {
             PendingRequest::AgentSend { target, notes } => {
                 self.finish_agent_paste(&target, notes, reply)
             }
+            PendingRequest::Lua(task) => self.resume_lua(task, Resume::Reply(reply)),
             PendingRequest::PromptJump { pane, delta, .. } => {
                 if let WireReply::PromptRow { row, .. } = reply {
                     self.finish_prompt_jump(pane, delta, row);
@@ -3511,7 +3656,10 @@ impl AppCore {
             }
             WireReply::ExtractedText { .. }
             | WireReply::CommandOutputs { .. }
-            | WireReply::PromptRow { .. } => {}
+            | WireReply::PromptRow { .. }
+            | WireReply::PaneCreated { .. }
+            | WireReply::CapturedText { .. }
+            | WireReply::Overview(_) => {}
         }
         self.request_redraw();
     }
@@ -4330,12 +4478,13 @@ impl AppCore {
                                 // rollback base so cancelling returns to the committed theme.
                                 preview.original = palette.clone();
                                 let _ = self.client.send(&ClientMsg::SetTheme {
-                                    theme: iskra_proto::WireTheme {
+                                    session: None,
+                                    theme: Some(iskra_proto::WireTheme {
                                         foreground: palette.foreground,
                                         background: palette.background,
                                         cursor: palette.cursor,
                                         ansi_16: palette.ansi_16,
-                                    },
+                                    }),
                                 });
                             } else {
                                 self.commit_theme(palette);
@@ -4419,7 +4568,7 @@ impl AppCore {
     /// Update this window's local chrome/preview theme without sending `ClientMsg::SetTheme`.
     pub fn apply_local_theme(&mut self, palette: ThemePalette) {
         self.config.theme = palette;
-        self.chrome_colors = self.config.chrome_colors();
+        self.refresh_chrome_colors();
         self.fallback_frame.default_fg = Rgb::new(
             self.config.theme.foreground.r,
             self.config.theme.foreground.g,
@@ -4434,9 +4583,27 @@ impl AppCore {
 
     /// Commit `palette` as the active theme locally and on the daemon (once).
     pub fn commit_theme(&mut self, palette: ThemePalette) {
+        // A theme picked by hand is the one `iskra.window.reset_theme` returns to from now on.
+        self.window_override.theme_base = None;
+        self.window_override.theme_global_dirty = false;
+        if let Some(prev) = self.window_override.theme_session.take()
+            && prev != self.session_name
+        {
+            let _ = self.client.send(&ClientMsg::SetTheme {
+                session: Some(prev),
+                theme: None,
+            });
+        }
+        // Clear any per-session override on the attached session so the global pick reaches its
+        // panes too (no-op on the server when no override exists).
+        let _ = self.client.send(&ClientMsg::SetTheme {
+            session: Some(self.session_name.clone()),
+            theme: None,
+        });
         self.apply_local_theme(palette);
         let _ = self.client.send(&ClientMsg::SetTheme {
-            theme: self.config.wire_theme(),
+            session: None,
+            theme: Some(self.config.wire_theme()),
         });
         let theme_name = self.config.theme.name.clone();
         self.show_toast("Theme", theme_name, Duration::from_millis(1600));
@@ -4469,14 +4636,7 @@ impl AppCore {
                 if origin == ModalOrigin::ReplyNote {
                     self.pending_note = None;
                 }
-                if let ModalOrigin::Remote(id) = origin {
-                    let _ = self.client.send(&ClientMsg::RespondUiPrompt {
-                        id,
-                        result: WireUiPromptResult::Cancelled {
-                            reason: reason.to_string(),
-                        },
-                    });
-                }
+                self.modal_dropped(origin, reason);
                 self.request_redraw();
             }
             ModalOutcome::Submitted {
@@ -4491,6 +4651,10 @@ impl AppCore {
                             id,
                             result: WireUiPromptResult::Submitted { values, indices },
                         });
+                    }
+                    ModalOrigin::Lua(task) => {
+                        let answer = WireUiPromptResult::Submitted { values, indices };
+                        self.answer_lua_prompt(task, answer);
                     }
                     ModalOrigin::CommandPalette(actions) => {
                         if let Some(act) = indices.first().and_then(|&i| actions.get(i)).cloned() {
@@ -4552,6 +4716,14 @@ impl AppCore {
                                         commands.iter().position(|c| c.name == name)
                                     {
                                         self.run_named_command(index);
+                                    }
+                                }
+                                PaletteAction::RunLuaAction(name) => {
+                                    // By name, as a command is.
+                                    let actions = &self.config.lua_actions;
+                                    if let Some(index) = actions.iter().position(|a| a.name == name)
+                                    {
+                                        self.run_lua_action(index);
                                     }
                                 }
                             }
@@ -5207,11 +5379,7 @@ impl AppCore {
             LocalAction::CommandPalette if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
                 let leader = self.keys.leader_label();
-                self.modal = Some(UiModal::command_palette(
-                    &leader,
-                    &self.config.layouts,
-                    &self.config.commands,
-                ));
+                self.modal = Some(UiModal::command_palette(&leader, &self.config));
                 self.request_redraw();
             }
             LocalAction::ToastHistory if action == WireKeyAction::Press => {
@@ -5242,6 +5410,9 @@ impl AppCore {
             }
             LocalAction::RunCommand(index) if action == WireKeyAction::Press => {
                 self.run_named_command(index);
+            }
+            LocalAction::RunLuaAction(index) if action == WireKeyAction::Press => {
+                self.run_lua_action(index);
             }
             _ => {}
         }
@@ -5280,6 +5451,443 @@ impl AppCore {
             },
         };
         let _ = self.client.send(&msg);
+    }
+
+    /// Start a run of the Lua action at `index` of the config's `lua_actions` (ADR-0023).
+    pub fn run_lua_action(&mut self, index: usize) {
+        let Some(name) = self.config.lua_actions.get(index).map(|a| a.name.clone()) else {
+            return;
+        };
+        let ctx = self.lua_action_context();
+        let task = TaskId(self.next_lua_task);
+        let step = match self.lua.as_mut() {
+            Some(lua) if lua.waiting() >= MAX_WAITING_ACTIONS => {
+                let body = format!("{MAX_WAITING_ACTIONS} are still waiting; `{name}` not started");
+                self.show_toast("Lua actions busy", body, Duration::from_secs(3));
+                return;
+            }
+            Some(lua) => lua.start(task, &name, &ctx),
+            None => return,
+        };
+        self.next_lua_task += 1;
+        self.lua_step(task, step);
+    }
+
+    /// Where an action starts: this window's session, active tab and focused pane.
+    fn lua_action_context(&self) -> ActionContext {
+        let Some(layout) = self.layout.as_ref() else {
+            return ActionContext::default();
+        };
+        let tab = layout
+            .tabs
+            .iter()
+            .find(|t| t.id == layout.active_tab)
+            .map(|t| (t.id.0, t.index, t.name.clone()));
+        let pane = layout
+            .panes
+            .iter()
+            .find(|p| p.pane == layout.focused_pane)
+            .map(|p| PaneInfo {
+                id: p.pane.0,
+                title: p.title.clone(),
+                cwd: p.cwd.clone(),
+                foreground: p.process.clone(),
+                agent: p.agent.clone(),
+            })
+            .or_else(|| {
+                Some(PaneInfo {
+                    id: layout.focused_pane.0,
+                    ..PaneInfo::default()
+                })
+            });
+        ActionContext {
+            session: Some((layout.session.0, layout.session_name.clone())),
+            tab,
+            pane,
+        }
+    }
+
+    /// A run of an action got to `step`: carry out what it asked of the window, then what it
+    /// waits for.
+    fn lua_step(&mut self, task: TaskId, step: Step) {
+        let generation = self.lua_generation;
+        let commands = self
+            .lua
+            .as_mut()
+            .map(LuaRuntime::take_commands)
+            .unwrap_or_default();
+        for command in commands {
+            self.apply_window_command(command);
+            // A command reloaded the config: stop running commands from the replaced state.
+            if self.lua_generation != generation {
+                return;
+            }
+        }
+        if self
+            .lua
+            .as_ref()
+            .is_some_and(LuaRuntime::take_handlers_changed)
+        {
+            self.sync_lua_event_subscriptions();
+        }
+        match step {
+            Step::Finished => {}
+            Step::Failed(message) => {
+                eprintln!("iskra-gui: Lua error: {message}");
+                self.show_toast("Lua error", message, Duration::from_secs(5));
+            }
+            Step::Waiting(HostRequest::Server(request)) => {
+                let id = RequestId(self.next_request_id);
+                self.next_request_id += 1;
+                match self.client.send(&ClientMsg::Request { id, request }) {
+                    Ok(()) => {
+                        self.pending_requests.insert(id, PendingRequest::Lua(task));
+                    }
+                    Err(err) => {
+                        if let Some(lua) = self.lua.as_mut() {
+                            lua.cancel(task);
+                        }
+                        self.show_toast("Lua error", err.to_string(), Duration::from_secs(5));
+                    }
+                }
+            }
+            Step::Waiting(HostRequest::Prompt(prompt)) => {
+                self.lua_prompts.push(task);
+                self.open_prompt(UiModal::prompt(ModalOrigin::Lua(task), prompt));
+            }
+            Step::Waiting(
+                HostRequest::Wait(_) | HostRequest::OpenEvents(_) | HostRequest::NextEvent { .. },
+            ) => {
+                if let Some(lua) = self.lua.as_mut() {
+                    lua.cancel(task);
+                }
+                self.show_toast(
+                    "Lua error",
+                    "wait() and events() are only available in `iskra do` scripts".to_owned(),
+                    Duration::from_secs(5),
+                );
+            }
+        }
+    }
+
+    /// Show a prompt someone waits on (`iskra input`/`pick`, a Lua action) over whatever the
+    /// window was doing; a modal it replaces is answered as cancelled.
+    fn open_prompt(&mut self, modal: UiModal) {
+        self.show_overlay = false;
+        self.rename_tab = None;
+        self.pane_pick = None;
+        self.agent_send = None;
+        self.copy_mode = None;
+        self.sidebar.focus_pane();
+        self.sync_overview_subscription();
+        self.mouse_drag = None;
+        self.mouse_captured_pane = None;
+        self.pointer_buttons_down = 0;
+        // Install the new modal before notifying the replaced one, because cancelling a Lua
+        // prompt resumes its action synchronously (and may reload the config or open another).
+        let prev = self.modal.replace(modal);
+        self.request_redraw();
+        if let Some(prev) = prev {
+            self.modal_dropped(prev.origin, "replaced");
+        }
+    }
+
+    /// Resume a run of an action with the answer it waited for.
+    fn resume_lua(&mut self, task: TaskId, resume: Resume) {
+        if let Some(step) = self.lua.as_mut().map(|lua| lua.resume(task, resume)) {
+            self.lua_step(task, step);
+        }
+    }
+
+    /// A modal closed without an answer (`reason`): tell whoever waits on it.
+    fn modal_dropped(&mut self, origin: ModalOrigin, reason: &str) {
+        let cancelled = WireUiPromptResult::Cancelled {
+            reason: reason.to_string(),
+        };
+        match origin {
+            ModalOrigin::Remote(id) => {
+                let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                    id,
+                    result: cancelled,
+                });
+            }
+            ModalOrigin::Lua(task) => self.answer_lua_prompt(task, cancelled),
+            _ => {}
+        }
+    }
+
+    /// Resume `task` with the answer to its prompt, if it still waits for one.
+    fn answer_lua_prompt(&mut self, task: TaskId, answer: WireUiPromptResult) {
+        let before = self.lua_prompts.len();
+        self.lua_prompts.retain(|&t| t != task);
+        if self.lua_prompts.len() != before {
+            self.resume_lua(task, Resume::Prompt(answer));
+        }
+    }
+
+    /// Lua actions' prompts that something else closed or replaced answer `nil`. Run once per
+    /// loop iteration.
+    fn sync_lua_prompts(&mut self) {
+        let shown = match self.modal.as_ref().map(|m| &m.origin) {
+            Some(ModalOrigin::Lua(task)) => Some(*task),
+            _ => None,
+        };
+        let closed: Vec<TaskId> = self
+            .lua_prompts
+            .iter()
+            .copied()
+            .filter(|&t| Some(t) != shown)
+            .collect();
+        for task in closed {
+            self.modal_dropped(ModalOrigin::Lua(task), "closed");
+        }
+    }
+
+    /// The config loaded again: its new Lua state replaces the old one, whose runs end, and
+    /// what actions changed about the window goes back to the config's.
+    fn replace_lua(&mut self, runtime: Option<LuaRuntime>) {
+        let prev_session = self
+            .layout
+            .as_ref()
+            .map(|l| (l.session.0, l.session_name.clone()))
+            .or_else(|| self.lua.as_ref().and_then(LuaRuntime::window_session));
+        if let Some(rt) = runtime.as_ref()
+            && let Some(sess) = prev_session
+        {
+            rt.set_window_session(Some(sess));
+        }
+        self.lua = runtime;
+        self.lua_generation += 1;
+        self.pending_requests
+            .retain(|_, r| !matches!(r, PendingRequest::Lua(_)));
+        self.lua_prompts.clear();
+        if matches!(
+            self.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        ) {
+            self.modal = None;
+        }
+        // If a Lua action set a per-session theme override on the attached session, clear it on
+        // reload so the config's palette comes back on its panes.
+        if self.window_override.theme_base.is_some()
+            && self.window_override.theme_session.as_deref() == Some(self.session_name.as_str())
+        {
+            let _ = self.client.send(&ClientMsg::SetTheme {
+                session: Some(self.session_name.clone()),
+                theme: None,
+            });
+        }
+        // The reload brings the config's theme, chrome and shader back.
+        self.window_override = WindowOverride::default();
+        self.sync_lua_event_subscriptions();
+    }
+
+    /// Keep the daemon's `SubscribeEvents` filters matched to our baseline plus `iskra.on(...)`.
+    fn sync_lua_event_subscriptions(&mut self) {
+        let desired = compute_event_filters(self.lua.as_ref());
+        if desired != self.subscribed_event_filters {
+            self.subscribed_event_filters = desired.clone();
+            let _ = self.client.send(&ClientMsg::SubscribeEvents {
+                enabled: true,
+                session: None,
+                filters: desired,
+            });
+        }
+    }
+
+    /// Guardrail against runaway event storms (e.g. `layout.changed` triggering `split()`).
+    fn allow_lua_event_dispatch(&mut self) -> bool {
+        const MAX_EVENTS_PER_SEC: u32 = 64;
+        let now = Instant::now();
+        if now.duration_since(self.lua_event_burst.0) >= Duration::from_secs(1) {
+            self.lua_event_burst = (now, 0);
+        }
+        let waiting = self.lua.as_ref().map_or(0, LuaRuntime::waiting);
+        if waiting >= MAX_WAITING_ACTIONS || self.lua_event_burst.1 >= MAX_EVENTS_PER_SEC {
+            let warn = self
+                .lua_event_busy_toast_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3));
+            if warn {
+                self.lua_event_busy_toast_at = Some(now);
+                self.show_toast(
+                    "Lua events busy",
+                    "Dropping excess Lua event handler runs (check for a feedback loop)",
+                    Duration::from_secs(3),
+                );
+            }
+            return false;
+        }
+        self.lua_event_burst.1 += 1;
+        true
+    }
+
+    /// Dispatch a server event to matching `iskra.on(...)` handlers.
+    fn dispatch_lua_server_event(&mut self, ev: &WireEvent) {
+        let Some(handlers) = self
+            .lua
+            .as_ref()
+            .map(|lua| lua.matching_server_handlers(ev.kind.event_name()))
+            .filter(|h| !h.is_empty())
+        else {
+            return;
+        };
+        let generation = self.lua_generation;
+        for handler_id in handlers {
+            if self.lua_generation != generation {
+                break;
+            }
+            if !self.allow_lua_event_dispatch() {
+                break;
+            }
+            let task = TaskId(self.next_lua_task);
+            self.next_lua_task += 1;
+            if let Some(step) = self
+                .lua
+                .as_mut()
+                .map(|lua| lua.start_server_event(task, handler_id, ev))
+            {
+                self.lua_step(task, step);
+            }
+        }
+    }
+
+    /// Dispatch a client-local event (`session.attached`, `window.focused`, `window.unfocused`).
+    fn dispatch_lua_local_event(&mut self, ev: &LocalEvent) {
+        let Some(handlers) = self
+            .lua
+            .as_ref()
+            .map(|lua| lua.matching_local_handlers(ev.event_name()))
+            .filter(|h| !h.is_empty())
+        else {
+            return;
+        };
+        let generation = self.lua_generation;
+        for handler_id in handlers {
+            if self.lua_generation != generation {
+                break;
+            }
+            if !self.allow_lua_event_dispatch() {
+                break;
+            }
+            let task = TaskId(self.next_lua_task);
+            self.next_lua_task += 1;
+            if let Some(step) = self
+                .lua
+                .as_mut()
+                .map(|lua| lua.start_local_event(task, handler_id, ev))
+            {
+                self.lua_step(task, step);
+            }
+        }
+    }
+
+    /// Carry out a change to the window a Lua action asked for (`iskra.window.*`).
+    fn apply_window_command(&mut self, command: WindowCommand) {
+        match command {
+            WindowCommand::Toast {
+                title,
+                body,
+                duration,
+            } => self.show_toast(title, body, duration),
+            WindowCommand::SetTheme { palette, scope } => {
+                if self.window_override.theme_base.is_none() {
+                    let base = self
+                        .theme_preview
+                        .as_ref()
+                        .map_or(&self.config.theme, |p| &p.original)
+                        .clone();
+                    self.window_override.theme_base = Some(base);
+                }
+                if let Some(preview) = self.theme_preview.as_mut() {
+                    preview.original = palette.clone();
+                    preview.shown = palette.name.clone();
+                }
+                self.apply_local_theme(palette);
+                let session = match scope {
+                    ThemeScope::Global => {
+                        // Clear any earlier per-session override set by this window so the
+                        // global theme actually applies to its panes.
+                        if let Some(prev) = self.window_override.theme_session.take() {
+                            let _ = self.client.send(&ClientMsg::SetTheme {
+                                session: Some(prev),
+                                theme: None,
+                            });
+                        }
+                        self.window_override.theme_global_dirty = true;
+                        None
+                    }
+                    ThemeScope::Session => {
+                        self.window_override.theme_session = Some(self.session_name.clone());
+                        Some(self.session_name.clone())
+                    }
+                };
+                let _ = self.client.send(&ClientMsg::SetTheme {
+                    session,
+                    theme: Some(self.config.wire_theme()),
+                });
+                self.request_redraw();
+            }
+            WindowCommand::ResetTheme => {
+                if let Some(base) = self.window_override.theme_base.take() {
+                    let prev_session = self.window_override.theme_session.take();
+                    let global_dirty = std::mem::take(&mut self.window_override.theme_global_dirty);
+                    if let Some(preview) = self.theme_preview.as_mut() {
+                        preview.original = base.clone();
+                        preview.shown = base.name.clone();
+                    }
+                    self.apply_local_theme(base);
+                    if let Some(s) = prev_session
+                        && s == self.session_name
+                    {
+                        let _ = self.client.send(&ClientMsg::SetTheme {
+                            session: Some(s),
+                            theme: None,
+                        });
+                    }
+                    if global_dirty {
+                        let _ = self.client.send(&ClientMsg::SetTheme {
+                            session: None,
+                            theme: Some(self.config.wire_theme()),
+                        });
+                    }
+                    self.request_redraw();
+                }
+            }
+            WindowCommand::SetChrome(chrome) => {
+                self.window_override.chrome = self.window_override.chrome.layered_with(&chrome);
+                self.refresh_chrome_colors();
+                self.request_redraw();
+            }
+            WindowCommand::ResetChrome => {
+                self.window_override.chrome = ChromeOverrides::default();
+                self.refresh_chrome_colors();
+                self.request_redraw();
+            }
+            WindowCommand::SetShader(path) => {
+                self.window_override.shader = Some(path);
+                self.load_custom_shader();
+            }
+            WindowCommand::ResetShader => {
+                if self.window_override.shader.take().is_some() {
+                    self.load_custom_shader();
+                }
+            }
+            WindowCommand::Run(action) => {
+                if let Some(local) = config_action_to_local(action) {
+                    self.dispatch_local_action(local, WireKeyAction::Press);
+                }
+            }
+        }
+    }
+
+    /// The chrome colors: the theme's, with the config's `[theme.chrome]` and then what Lua
+    /// actions set laid over them.
+    pub fn refresh_chrome_colors(&mut self) {
+        let overrides = self
+            .config
+            .chrome_overrides
+            .layered_with(&self.window_override.chrome);
+        self.chrome_colors = self.config.theme.derive_chrome(&overrides);
     }
 
     pub fn paste_into_modal(&mut self) {

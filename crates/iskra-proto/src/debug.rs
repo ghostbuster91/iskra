@@ -118,6 +118,7 @@ impl ClientMsg {
             Self::WatchPane { .. } => "WatchPane",
             Self::ResizeSession { .. } => "ResizeSession",
             Self::Request { .. } => "Request",
+            Self::ApplyServerConfig { .. } => "ApplyServerConfig",
         }
     }
 
@@ -154,6 +155,18 @@ impl WireRequest {
             Self::FindPrompt { .. } => "FindPrompt",
             Self::AddNote { .. } => "AddNote",
             Self::DropNotes { .. } => "DropNotes",
+            Self::NewSession { .. } => "NewSession",
+            Self::NewTab { .. } => "NewTab",
+            Self::RenameTab { .. } => "RenameTab",
+            Self::CloseTab { .. } => "CloseTab",
+            Self::SplitPane { .. } => "SplitPane",
+            Self::ClosePane { .. } => "ClosePane",
+            Self::FocusPane { .. } => "FocusPane",
+            Self::OpenPopup { .. } => "OpenPopup",
+            Self::ClosePopup { .. } => "ClosePopup",
+            Self::CapturePane { .. } => "CapturePane",
+            Self::GetOverview => "GetOverview",
+            Self::SetTheme { .. } => "SetTheme",
         }
     }
 }
@@ -169,6 +182,9 @@ impl WireReply {
             Self::ExtractedText { .. } => "ExtractedText",
             Self::CommandOutputs { .. } => "CommandOutputs",
             Self::PromptRow { .. } => "PromptRow",
+            Self::PaneCreated { .. } => "PaneCreated",
+            Self::CapturedText { .. } => "CapturedText",
+            Self::Overview(_) => "Overview",
         }
     }
 
@@ -177,10 +193,16 @@ impl WireReply {
         match self {
             Self::Error { message } => Some(format!("message={message:?}")),
             Self::SendRefused { reason, .. } => Some(format!("reason={reason:?}")),
+            Self::PaneCreated { session, tab, pane } => Some(format!(
+                "session={} tab={} pane={}",
+                session.0, tab.0, pane.0
+            )),
             Self::Ok
             | Self::ExtractedText { .. }
             | Self::CommandOutputs { .. }
-            | Self::PromptRow { .. } => None,
+            | Self::PromptRow { .. }
+            | Self::CapturedText { .. }
+            | Self::Overview(_) => None,
         }
     }
 }

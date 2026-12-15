@@ -3,10 +3,10 @@
 //!
 //! Pure state machine + fuzzy matcher + action catalog with zero I/O or Wayland dependencies.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
-use iskra_config::{LayoutSpec, NamedCommand, ThemePalette};
+use iskra_config::{Config, ConfigAction, KeysConfig, ThemePalette};
 use iskra_proto::{
     Direction, PaneId, SplitAxis, TabId, UiPromptId, WirePastOutput, WirePickOption,
     WireUiPromptKind,
@@ -59,6 +59,8 @@ pub enum PaletteAction {
     ApplyLayout(String),
     /// Run the `[commands.<name>]` entry with this name.
     RunCommand(String),
+    /// Run the Lua action with this name (ADR-0023).
+    RunLuaAction(String),
 }
 
 /// What owns an active `UiModal` so `iskra-gui` knows how to handle submission/cancellation.
@@ -85,6 +87,8 @@ pub enum ModalOrigin {
         list: u64,
     },
     Remote(UiPromptId),
+    /// Asked by a run of a Lua action, which waits for the answer (ADR-0023).
+    Lua(iskra_lua::TaskId),
 }
 
 /// Result of feeding a keyboard or mouse event into `UiModal`.
@@ -499,6 +503,11 @@ impl UiModal {
     }
 
     pub fn from_wire(id: UiPromptId, prompt: WireUiPromptKind) -> Self {
+        Self::prompt(ModalOrigin::Remote(id), prompt)
+    }
+
+    /// An `input` or `pick` prompt answered to `origin`.
+    pub fn prompt(origin: ModalOrigin, prompt: WireUiPromptKind) -> Self {
         let kind = match prompt {
             WireUiPromptKind::Input {
                 title,
@@ -532,18 +541,13 @@ impl UiModal {
                 multi,
             )),
         };
-        Self {
-            origin: ModalOrigin::Remote(id),
-            kind,
-        }
+        Self { origin, kind }
     }
 
-    pub fn command_palette(
-        leader: &str,
-        layouts: &BTreeMap<String, LayoutSpec>,
-        commands: &[NamedCommand],
-    ) -> Self {
-        let (options, actions) = build_command_palette_entries(leader, layouts, commands);
+    /// The command palette: the built-in actions, then the config's layouts, `[commands.*]`
+    /// and Lua actions.
+    pub fn command_palette(leader: &str, config: &Config) -> Self {
+        let (options, actions) = build_command_palette_entries(leader, config);
         Self {
             origin: ModalOrigin::CommandPalette(actions),
             kind: ModalKind::Pick(PickModalState::new(
@@ -1062,8 +1066,7 @@ fn handle_text_field_key(
 
 fn build_command_palette_entries(
     leader: &str,
-    layouts: &BTreeMap<String, LayoutSpec>,
-    commands: &[NamedCommand],
+    config: &Config,
 ) -> (Vec<WirePickOption>, Vec<PaletteAction>) {
     let mut options = Vec::new();
     let mut actions = Vec::new();
@@ -1391,8 +1394,8 @@ fn build_command_palette_entries(
     );
 
     // User-defined declarative layouts from config.toml
-    for name in layouts.keys() {
-        let pane_n = layouts[name].panes.len();
+    for (name, layout) in &config.layouts {
+        let pane_n = layout.panes.len();
         push(
             format!("Layout: Apply `{name}`"),
             Some(format!("{pane_n} pane(s)")),
@@ -1401,7 +1404,7 @@ fn build_command_palette_entries(
     }
 
     // User-defined `[commands.*]` from config.toml
-    for named in commands {
+    for named in &config.commands {
         push(
             format!("Command: Run `{}`", named.name),
             Some(named.argv.join(" ")),
@@ -1409,7 +1412,29 @@ fn build_command_palette_entries(
         );
     }
 
+    // Actions a config.lua registered with `iskra.action`
+    for (index, action) in config.lua_actions.iter().enumerate() {
+        push(
+            action
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("Lua: {}", action.name)),
+            Some(lua_action_shortcut(leader, &config.keys, index).unwrap_or_else(|| "Lua".into())),
+            PaletteAction::RunLuaAction(action.name.clone()),
+        );
+    }
+
     (options, actions)
+}
+
+/// The key bound to the Lua action at `index`, as the palette shows keys: a direct chord first.
+fn lua_action_shortcut(leader: &str, keys: &KeysConfig, index: usize) -> Option<String> {
+    let bound = ConfigAction::LuaAction(index);
+    if let Some((chord, _)) = keys.direct.iter().find(|(_, a)| *a == bound) {
+        return Some(chord.display_label());
+    }
+    let (key, _) = keys.leader_bindings.iter().find(|(_, a)| *a == bound)?;
+    (leader != "disabled").then(|| format!("{leader} {key}"))
 }
 
 #[cfg(test)]
@@ -1587,9 +1612,11 @@ mod tests {
 
     #[test]
     fn command_palette_includes_builtin_and_configured_layouts() {
-        let mut layouts = BTreeMap::new();
-        layouts.insert("dev".to_string(), LayoutSpec::default());
-        let mut pal = UiModal::command_palette("Ctrl+b", &layouts, &[]);
+        let mut config = Config::default();
+        config
+            .layouts
+            .insert("dev".to_string(), iskra_config::LayoutSpec::default());
+        let mut pal = UiModal::command_palette("Ctrl+b", &config);
         let mods = InputMods::default();
         assert_eq!(
             pal.handle_key(Key::KeyL, Some("layout dev"), &mods),
@@ -1609,6 +1636,48 @@ mod tests {
             }
             other => panic!("expected command palette submit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn command_palette_lists_lua_actions_by_title_with_their_key() {
+        let mut config = Config {
+            lua_actions: vec![
+                iskra_config::NamedLuaAction {
+                    name: "agent-workspace".to_string(),
+                    title: Some("Workspace: Agent + Review".to_string()),
+                },
+                iskra_config::NamedLuaAction {
+                    name: "tint".to_string(),
+                    title: None,
+                },
+            ],
+            ..Config::default()
+        };
+        config
+            .keys
+            .leader_bindings
+            .push(("W".to_string(), ConfigAction::LuaAction(0)));
+        let pal = UiModal::command_palette("Ctrl+b", &config);
+        let (ModalOrigin::CommandPalette(actions), ModalKind::Pick(pick)) =
+            (&pal.origin, &pal.kind)
+        else {
+            panic!("expected the command palette");
+        };
+        let row = |action: &PaletteAction| {
+            let i = actions.iter().position(|a| a == action).expect("listed");
+            (
+                pick.options[i].label.as_str(),
+                pick.options[i].detail.as_deref(),
+            )
+        };
+        assert_eq!(
+            row(&PaletteAction::RunLuaAction("agent-workspace".to_string())),
+            ("Workspace: Agent + Review", Some("Ctrl+b W"))
+        );
+        assert_eq!(
+            row(&PaletteAction::RunLuaAction("tint".to_string())),
+            ("Lua: tint", Some("Lua"))
+        );
     }
 
     #[test]

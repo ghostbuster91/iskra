@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iskra_config::{Config, default_config_path};
+use iskra_config::{Config, ConfigFormat, default_config_path};
 use iskra_gui::agent_cli::{self, AgentCliDone, CliRunner};
 use iskra_gui::app::{
     AgentSendPrepared, AppCore, AppInit, ThemeWorkerEvent, Toast, initial_window_title,
@@ -169,6 +169,13 @@ impl App {
                 agent_cli::spawn(&self.cli, kind, pane, move |done| {
                     let _ = tx.send(done);
                 });
+            }
+            PlatformEffect::WatchConfigFiles(files) => {
+                if let Some(watcher) = self.config_watcher.as_mut()
+                    && let Err(err) = watcher.watch(&files)
+                {
+                    eprintln!("iskra-gui: failed to watch the config's files: {err}");
+                }
             }
             PlatformEffect::ApplyLayout {
                 layout,
@@ -992,25 +999,33 @@ fn main() -> std::process::ExitCode {
     }
 
     let (session_name, socket_path, config_path, explicit_config) = parse_args();
-    let (config, initial_toast) = match Config::load_from_path(&config_path) {
-        Ok((cfg, warnings)) => {
-            for w in &warnings {
+    let (config, lua, config_files, initial_toast) = match iskra_lua::load_config_file(&config_path)
+    {
+        Ok(loaded) => {
+            for w in &loaded.warnings {
                 eprintln!("iskra-gui config warning ({}): {w}", config_path.display());
             }
-            (cfg, None)
+            (loaded.config, loaded.runtime, loaded.files, None)
         }
         Err(err) => {
             eprintln!("iskra-gui config error ({}): {err}", config_path.display());
             (
                 Config::default(),
+                None,
+                err.files,
                 Some(Toast {
                     title: "Config error".to_string(),
-                    body: err,
+                    body: err.message,
                     expires_at: Instant::now() + Duration::from_secs(5),
                 }),
             )
         }
     };
+    // The server may not have read this config (named explicitly) or cannot (a `config.lua`,
+    // ADR-0022). A config that failed to load is left out: its defaults would replace whatever
+    // the server has.
+    let send_server_config = initial_toast.is_none()
+        && (explicit_config || ConfigFormat::of(&config_path) == ConfigFormat::Lua);
 
     let conn = Connection::connect_to_env().expect("connect to Wayland display");
     let (globals, event_queue) = registry_queue_init(&conn).expect("init Wayland registry");
@@ -1097,8 +1112,10 @@ fn main() -> std::process::ExitCode {
     });
     let core = AppCore::start(AppInit {
         config,
+        lua,
         config_path: config_path.clone(),
-        explicit_config,
+        config_files: config_files.clone(),
+        send_server_config,
         client,
         session_name,
         remote_host: remote.as_ref().map(|r| r.host.clone()),
@@ -1113,7 +1130,7 @@ fn main() -> std::process::ExitCode {
     })
     .expect("attach to iskra-server");
 
-    let config_watcher = match ConfigWatcher::new(&config_path) {
+    let config_watcher = match ConfigWatcher::new(&config_files) {
         Ok(w) => w,
         Err(err) => {
             eprintln!(

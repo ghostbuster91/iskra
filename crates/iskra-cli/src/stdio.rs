@@ -52,7 +52,9 @@ fn connect_or_spawn_server(socket_path: &Path, auto_spawn: bool) -> Result<UnixS
         Err(e) if !auto_spawn => Err(format!("cannot connect to {}: {e}", socket_path.display())),
         Err(_) => {
             let mut child = spawn_detached_server(socket_path)?;
-            wait_for_server(socket_path, &mut child, Duration::from_secs(3))
+            let stream = wait_for_server(socket_path, &mut child, Duration::from_secs(3))?;
+            crate::send_lua_server_config(socket_path);
+            Ok(stream)
         }
     }
 }
