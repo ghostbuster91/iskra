@@ -9,6 +9,7 @@ mod handoff;
 mod harness;
 mod json;
 mod json_parse;
+mod lua_do;
 mod remote;
 mod skill;
 mod stdio;
@@ -617,8 +618,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
            iskra wt <add|list|open|close|remove|merge|finish|path> ...  Native git worktree manager\n  \
            iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
-           iskra theme <name|list>                  Switch active theme live or list all themes\n  \
+           iskra theme <name|reset|list> [--session S]  Switch active theme live (globally or per session), reset session override, or list themes\n  \
            iskra theme import <file> [--name N] [--force]  Add a Ghostty / iTerm2 (.itermcolors) theme\n  \
+           iskra do (<script.lua> | -e <code>) [-- <args...>]  Run a Lua script against the live daemon\n  \
            iskra reload-config                      Reload config on server and attached GUIs\n  \
            iskra config <path|init [--lua]|validate|themes> Manage ~/.config/iskra/config.toml or config.lua\n  \
            iskra trust [path]                       Trust a project-local .iskra.toml (by SHA-256 digest)\n  \
@@ -2825,12 +2827,54 @@ fn main() {
             }
         }
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
+        Some("do") => lua_do::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("theme") => {
-            let target = args.get(1).map(String::as_str).unwrap_or("list");
+            let mut target: Option<&str> = None;
+            let mut session: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--session" | "-s" => {
+                        session = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value for --session")),
+                        );
+                        i += 2;
+                    }
+                    "import" if target.is_none() => {
+                        import_theme(&args[i + 1..]);
+                        return;
+                    }
+                    other if target.is_none() => {
+                        target = Some(other);
+                        i += 1;
+                    }
+                    other => fail(format!("unexpected argument `{other}` for `iskra theme`")),
+                }
+            }
+            let target = target.unwrap_or("list");
             if target == "list" || target == "--list" {
                 print_themes();
-            } else if target == "import" {
-                import_theme(&args[2..]);
+            } else if target == "reset" {
+                match rpc(
+                    &socket,
+                    ClientMsg::SetTheme {
+                        session: session.clone(),
+                        theme: None,
+                    },
+                ) {
+                    Ok(ServerMsg::Ok) => {
+                        if let Some(s) = session {
+                            println!("theme=default session={s}");
+                        } else {
+                            println!("theme=default");
+                        }
+                    }
+                    Ok(ServerMsg::Error { message }) => fail(message),
+                    Ok(other) => fail(format!("unexpected reply: {other:?}")),
+                    Err(e) => fail(e),
+                }
             } else {
                 let palette = resolve_theme(target).unwrap_or_else(|e| fail(e));
                 let wire = WireTheme {
@@ -2839,8 +2883,20 @@ fn main() {
                     cursor: palette.cursor,
                     ansi_16: palette.ansi_16,
                 };
-                match rpc(&socket, ClientMsg::SetTheme { theme: wire }) {
-                    Ok(ServerMsg::Ok) => println!("theme={}", palette.name),
+                match rpc(
+                    &socket,
+                    ClientMsg::SetTheme {
+                        session: session.clone(),
+                        theme: Some(wire),
+                    },
+                ) {
+                    Ok(ServerMsg::Ok) => {
+                        if let Some(s) = session {
+                            println!("theme={} session={s}", palette.name);
+                        } else {
+                            println!("theme={}", palette.name);
+                        }
+                    }
                     Ok(ServerMsg::Error { message }) => fail(message),
                     Ok(other) => fail(format!("unexpected reply: {other:?}")),
                     Err(e) => fail(e),

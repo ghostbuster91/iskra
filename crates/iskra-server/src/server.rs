@@ -315,6 +315,9 @@ struct Session {
     /// When a client last attached or switched to it (`ServerState::next_attach_seq`; 0 = never).
     /// A client whose session closes moves to the most recently attached one left.
     last_attached: u64,
+    /// Per-session terminal palette override (`ClientMsg::SetTheme { session: Some(_), .. }`).
+    /// `None` inherits the daemon's global [`ServerState::theme`].
+    theme_override: Option<Theme>,
 }
 
 impl Session {
@@ -2693,10 +2696,8 @@ impl ServerState {
             ClientMsg::CapturePane { pane, lines } => {
                 self.answer_bare(client_id, WireRequest::CapturePane { pane, lines });
             }
-            ClientMsg::SetTheme { theme } => {
-                let vt_theme = wire_theme_to_vt(&theme);
-                self.apply_theme_to_all_panes(vt_theme);
-                self.send_to_client(client_id, &ServerMsg::Ok);
+            ClientMsg::SetTheme { session, theme } => {
+                self.answer_bare(client_id, WireRequest::SetTheme { session, theme });
             }
             ClientMsg::ReloadConfig => {
                 let path = self
@@ -3145,6 +3146,22 @@ impl ServerState {
                 WireReply::Overview(self.build_overview()),
                 AfterReply::Nothing,
             ),
+            WireRequest::SetTheme { session, theme } => match session {
+                Some(target) => {
+                    let Some(sid) = self.resolve_session(client_id, Some(&target)) else {
+                        return no_session();
+                    };
+                    self.apply_theme_to_session(sid, theme.map(|t| wire_theme_to_vt(&t)));
+                    (WireReply::Ok, AfterReply::Nothing)
+                }
+                None => {
+                    match theme {
+                        Some(t) => self.apply_theme_to_all_panes(wire_theme_to_vt(&t)),
+                        None => self.clear_all_session_theme_overrides(),
+                    }
+                    (WireReply::Ok, AfterReply::Nothing)
+                }
+            },
             pane_request @ (WireRequest::ExtractRange { .. }
             | WireRequest::SendText { .. }
             | WireRequest::ListCommandOutputs { .. }
@@ -3218,7 +3235,8 @@ impl ServerState {
             | WireRequest::OpenPopup { .. }
             | WireRequest::ClosePopup { .. }
             | WireRequest::CapturePane { .. }
-            | WireRequest::GetOverview => WireReply::Error {
+            | WireRequest::GetOverview
+            | WireRequest::SetTheme { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -3449,9 +3467,26 @@ impl ServerState {
         self.emit_event_raw(None, || WireEventKind::ConfigReloaded);
     }
 
+    fn session_theme(&self, session_id: SessionId) -> &Theme {
+        self.sessions
+            .get(&session_id)
+            .and_then(|s| s.theme_override.as_ref())
+            .unwrap_or(&self.theme)
+    }
+
     fn apply_theme_to_all_panes(&mut self, theme: Theme) {
         self.theme = theme;
-        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let pane_ids: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter_map(|(&pid, p)| {
+                let overridden = self
+                    .sessions
+                    .get(&p.session_id)
+                    .is_some_and(|s| s.theme_override.is_some());
+                (!overridden).then_some(pid)
+            })
+            .collect();
         for pid in &pane_ids {
             if let Some(pane) = self.panes.get_mut(pid) {
                 pane.terminal.set_theme(&self.theme);
@@ -3459,6 +3494,40 @@ impl ServerState {
         }
         for pid in pane_ids {
             self.broadcast_pane_frame(pid, FrameSnapshotMode::ForcedFull);
+        }
+    }
+
+    fn apply_theme_to_session(&mut self, session_id: SessionId, theme: Option<Theme>) {
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.theme_override = theme;
+        } else {
+            return;
+        }
+        let effective = self.session_theme(session_id).clone();
+        let pane_ids: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter_map(|(&pid, p)| (p.session_id == session_id).then_some(pid))
+            .collect();
+        for pid in &pane_ids {
+            if let Some(pane) = self.panes.get_mut(pid) {
+                pane.terminal.set_theme(&effective);
+            }
+        }
+        for pid in pane_ids {
+            self.broadcast_pane_frame(pid, FrameSnapshotMode::ForcedFull);
+        }
+    }
+
+    fn clear_all_session_theme_overrides(&mut self) {
+        let mut cleared = Vec::new();
+        for session in self.sessions.values_mut() {
+            if session.theme_override.take().is_some() {
+                cleared.push(session.id);
+            }
+        }
+        for sid in cleared {
+            self.apply_theme_to_session(sid, None);
         }
     }
 
@@ -3484,12 +3553,13 @@ impl ServerState {
         self.next_pane_id += 1;
 
         let (cols, rows) = clamp_term_size(cols, rows);
+        let theme = self.session_theme(session_id);
         let mut terminal = Terminal::new_with_config(
             cols,
             rows,
             cell_width_px,
             cell_height_px,
-            &self.theme,
+            theme,
             self.scrollback_lines,
         )
         .map_err(|rc| io::Error::other(format!("libghostty-vt init failed: {rc}")))?;
@@ -3722,6 +3792,7 @@ impl ServerState {
                 size_pinned: spawn.pinned,
                 hidden: spawn.hidden,
                 last_attached: 0,
+                theme_override: None,
             },
         );
         self.emit_session_event(session_id, || WireEventKind::SessionCreated);
@@ -7969,6 +8040,134 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn per_session_set_theme_isolates_sessions_and_osc11_replies() {
+        let srv = TestServer::start();
+        let attach = |name: &str| {
+            let mut gui = srv.connect();
+            write_frame_blocking(
+                &mut gui,
+                &ClientMsg::Attach {
+                    session: Some(name.to_string()),
+                    viewport: WireViewport::for_grid(60, 12, 10, 20),
+                },
+            )
+            .unwrap();
+            let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::Attached { pane, .. }) => pane,
+                other => panic!("expected Attached, got {other:?}"),
+            };
+            (gui, pane)
+        };
+        let wait_bg = |gui: &mut UnixStream, bg: iskra_proto::WireRgb| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(Instant::now() < deadline, "timed out waiting for {bg:?}");
+                if let Some(ServerMsg::FrameUpdate(upd)) = read_frame_blocking(gui).unwrap()
+                    && upd.default_bg == bg
+                {
+                    return;
+                }
+            }
+        };
+
+        let kanagawa = iskra_config::ThemePalette::kanagawa();
+        let nord = iskra_config::ThemePalette::nord();
+        let nord_wire = iskra_proto::WireTheme {
+            foreground: nord.foreground,
+            background: nord.background,
+            cursor: nord.cursor,
+            ansi_16: nord.ansi_16,
+        };
+
+        let (mut gui_a, pane_a) = attach("a");
+        let (mut gui_b, pane_b) = attach("b");
+        wait_bg(&mut gui_a, kanagawa.background);
+        wait_bg(&mut gui_b, kanagawa.background);
+
+        let mut ctl = srv.connect();
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::SetTheme {
+                    session: Some("a".to_string()),
+                    theme: Some(nord_wire),
+                }
+            ),
+            ServerMsg::Ok
+        );
+        wait_bg(&mut gui_a, nord.background);
+
+        // OSC 11 background queries reflect each session's own theme.
+        let query_osc11 = |ctl: &mut UnixStream, pane: PaneId, tag: &str| {
+            let cmd = format!(
+                "stty -echo raw; printf '\\033]11;?\\033\\\\'; dd bs=1 count=24 2>/dev/null | od -An -tx1; stty sane; printf '%s\\n' '{tag}'\n"
+            );
+            assert_eq!(
+                rpc(
+                    ctl,
+                    &ClientMsg::SendText {
+                        pane,
+                        text: cmd,
+                        refuse_if_waiting: false,
+                        bracketed: false,
+                        require_bracketed: false,
+                    }
+                ),
+                ServerMsg::Ok
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "timed out waiting for {tag}");
+                if let ServerMsg::CapturedText { text, .. } =
+                    rpc(ctl, &ClientMsg::CapturePane { pane, lines: None })
+                    && text.lines().any(|l| l.trim() == tag)
+                {
+                    return text;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        // Nord bg = #2e3440 -> "2e2e/3434/4040" (hex: 32 65 32 65 ...)
+        // Kanagawa bg = #1f1f28 -> "1f1f/1f1f/2828" (hex: 31 66 31 66 ...)
+        let out_a = query_osc11(&mut ctl, pane_a, "OSC11_A_DONE");
+        let out_b = query_osc11(&mut ctl, pane_b, "OSC11_B_DONE");
+        assert!(out_a.contains("32 65 32 65"), "session a not nord: {out_a}");
+        assert!(
+            out_b.contains("31 66 31 66"),
+            "session b not kanagawa: {out_b}"
+        );
+
+        // A new tab in session `a` inherits its override.
+        let ServerMsg::PaneCreated { pane: new_pane, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("a".to_string()),
+                name: None,
+                cwd: None,
+                command: None,
+                focus: true,
+            },
+        ) else {
+            panic!("expected PaneCreated");
+        };
+        assert_ne!(new_pane, pane_a);
+        wait_bg(&mut gui_a, nord.background);
+
+        // Clearing session `a`'s override returns it to the daemon's default theme.
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::SetTheme {
+                    session: Some("a".to_string()),
+                    theme: None,
+                }
+            ),
+            ServerMsg::Ok
+        );
+        wait_bg(&mut gui_a, kanagawa.background);
     }
 
     #[test]

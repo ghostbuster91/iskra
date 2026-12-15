@@ -54,6 +54,16 @@ iskra.new_tab = wait("iskra.new_tab", host.new_tab)
 iskra.popup = wait("iskra.popup", host.popup)
 iskra.close_popup = wait("iskra.close_popup", host.close_popup)
 iskra.overview = wait("iskra.overview", host.overview)
+iskra.set_theme = wait("iskra.set_theme", host.set_theme)
+iskra.wait = wait("iskra.wait", host.wait)
+local open_events = wait("iskra.events", host.open_events)
+local next_event = wait("iskra.events", host.next_event)
+iskra.events = function(opts)
+  local sub_id = open_events(opts)
+  return function()
+    return next_event(sub_id)
+  end
+end
 iskra.ui = {
   input = wait("iskra.ui.input", host.input),
   pick = wait("iskra.ui.pick", host.pick),

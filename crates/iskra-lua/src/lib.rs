@@ -25,6 +25,7 @@
 mod convert;
 mod runtime;
 mod sandbox;
+mod script;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -32,8 +33,10 @@ use std::path::{Path, PathBuf};
 use iskra_config::{Config, ConfigFormat, shadowed_config_warning};
 
 pub use runtime::{
-    ActionContext, HostRequest, LuaRuntime, PaneInfo, Resume, Step, TaskId, WindowCommand,
+    ActionContext, EventSub, HostRequest, LocalEvent, LuaRuntime, PaneInfo, Resume, Step, TaskId,
+    ThemeScope, WaitOutcome, WaitRequest, WindowCommand,
 };
+pub use script::{ScriptEnv, ScriptHost, run_script};
 
 /// Most memory a config and its actions may hold.
 pub const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -142,10 +145,11 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
         }) => {
             let runtime = LuaRuntime::new(lua, shared);
             let actions = runtime.actions();
+            let keep_runtime = !actions.is_empty() || runtime.has_handlers();
             let (config, schema_warnings) = Config::from_table_with_actions(&tree, actions);
             warnings.extend(schema_warnings);
             Ok(LoadedConfig {
-                runtime: (!config.lua_actions.is_empty()).then_some(runtime),
+                runtime: keep_runtime.then_some(runtime),
                 config,
                 warnings,
                 files,
@@ -971,8 +975,18 @@ return {}
         assert_eq!(chrome.inactive_dim_alpha, Some(0.2));
         assert_eq!(chrome.accent, None);
         let nord = ThemePalette::nord();
-        assert_eq!(commands[1], WindowCommand::SetTheme(nord.clone()));
-        let WindowCommand::SetTheme(dark) = &commands[2] else {
+        assert_eq!(
+            commands[1],
+            WindowCommand::SetTheme {
+                palette: nord.clone(),
+                scope: ThemeScope::Global,
+            }
+        );
+        let WindowCommand::SetTheme {
+            palette: dark,
+            scope: ThemeScope::Global,
+        } = &commands[2]
+        else {
             panic!("{commands:?}");
         };
         assert_eq!(dark.ansi_16, nord.ansi_16);
@@ -1118,6 +1132,226 @@ return {}
             "{:?}",
             cmd.step
         );
+    }
+
+    #[test]
+    fn event_handlers_filter_dispatch_and_unregister() {
+        use iskra_proto::{WireAgentState, WireAgentStatus, WireEvent, WireEventKind};
+
+        let dir = Dir::new("events");
+        let lua = r##"
+local iskra = require("iskra")
+local id1 = iskra.on("status.changed", function(ev)
+  if ev.session == iskra.window.session_id() and ev.state == "waiting" then
+    iskra.window.set_chrome({ active_border = "#e0af68" })
+  end
+end)
+local id2 = iskra.on("session.attached", function(ev)
+  if ev.session_name == "prod" then
+    iskra.window.set_theme("rose-pine", { scope = "session" })
+  else
+    iskra.window.reset_theme()
+  end
+end)
+iskra.action("drop-status", function()
+  assert(iskra.off(id1) == true)
+  assert(iskra.off(id1) == false)
+  assert(id2 > id1)
+end)
+return {}
+"##;
+        let loaded = dir.load(lua).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let mut rt = loaded.runtime.expect("runtime kept for handlers");
+        assert!(rt.has_handlers());
+        assert_eq!(rt.server_event_filters(), vec!["status.changed"]);
+        rt.set_window_session(Some((7, "prod".to_string())));
+
+        // Local event: session.attached -> rose-pine with session scope.
+        let local_ev = LocalEvent::SessionAttached {
+            session: Some(7),
+            session_name: "prod".to_string(),
+        };
+        let ids = rt.matching_local_handlers(local_ev.event_name());
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            rt.start_local_event(TaskId(1), ids[0], &local_ev),
+            Step::Finished
+        );
+        assert_eq!(
+            rt.take_commands(),
+            vec![WindowCommand::SetTheme {
+                palette: ThemePalette::by_name("rose-pine").unwrap(),
+                scope: ThemeScope::Session,
+            }]
+        );
+
+        // Server event: status.changed waiting on session 7 -> amber border.
+        let status = WireAgentStatus {
+            state: WireAgentState::Waiting,
+            kind: None,
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: None,
+            message: "confirm".to_string(),
+            id: None,
+            updated_at_ms: 1,
+            state_since_ms: 1,
+            quiet_since_ms: None,
+        };
+        let srv_ev = WireEvent {
+            seq: 1,
+            timestamp_ms: 1,
+            session: Some(SessionId(7)),
+            session_name: Some("prod".to_string()),
+            session_hidden: false,
+            kind: WireEventKind::ProgramStatusChanged {
+                tab: Some(TabId(2)),
+                pane: PaneId(5),
+                record_id: None,
+                cleared: false,
+                status: Some(Box::new(status.clone())),
+                effective: Some(Box::new(status)),
+            },
+        };
+        let srv_ids = rt.matching_server_handlers(srv_ev.kind.event_name());
+        assert_eq!(srv_ids.len(), 1);
+        assert_eq!(
+            rt.start_server_event(TaskId(2), srv_ids[0], &srv_ev),
+            Step::Finished
+        );
+        let cmds = rt.take_commands();
+        assert!(matches!(cmds.as_slice(), [WindowCommand::SetChrome(_)]));
+
+        // Unregistering removes the server filter.
+        let _ = rt.take_handlers_changed();
+        assert_eq!(
+            rt.start(TaskId(3), "drop-status", &ActionContext::default()),
+            Step::Finished
+        );
+        assert!(rt.take_handlers_changed());
+        assert!(rt.server_event_filters().is_empty());
+
+        // Unknown event filter fails cleanly.
+        let bad = dir
+            .load("require('iskra').on('bogus.event', function() end)\nreturn {}")
+            .unwrap_err();
+        assert!(
+            bad.message.contains("unknown event filter"),
+            "{}",
+            bad.message
+        );
+    }
+
+    #[test]
+    fn run_script_drives_host_and_iterates_events() {
+        use iskra_proto::{WireAgentState, WireEvent, WireEventKind};
+
+        struct FakeHost {
+            requests: Vec<WireRequest>,
+            events: std::collections::VecDeque<WireEvent>,
+        }
+        impl ScriptHost for FakeHost {
+            fn request(&mut self, request: WireRequest) -> Result<WireReply, String> {
+                self.requests.push(request.clone());
+                match request {
+                    WireRequest::NewTab { .. } => Ok(WireReply::PaneCreated {
+                        session: SessionId(1),
+                        tab: TabId(10),
+                        pane: PaneId(20),
+                    }),
+                    WireRequest::SplitPane { .. } => Ok(WireReply::PaneCreated {
+                        session: SessionId(1),
+                        tab: TabId(10),
+                        pane: PaneId(21),
+                    }),
+                    _ => Ok(WireReply::Ok),
+                }
+            }
+            fn prompt(&mut self, _: WireUiPromptKind) -> Result<WireUiPromptResult, String> {
+                Ok(WireUiPromptResult::Cancelled {
+                    reason: "unused".into(),
+                })
+            }
+            fn wait(&mut self, _: WaitRequest) -> Result<WaitOutcome, String> {
+                Ok(WaitOutcome::TimedOut)
+            }
+            fn open_events(&mut self, _: EventSub) -> Result<u64, String> {
+                Ok(1)
+            }
+            fn next_event(&mut self, _: u64) -> Result<Option<WireEvent>, String> {
+                Ok(self.events.pop_front())
+            }
+        }
+
+        let dir = Dir::new("script");
+        let mut host = FakeHost {
+            requests: Vec::new(),
+            events: std::collections::VecDeque::from([WireEvent {
+                seq: 1,
+                timestamp_ms: 10,
+                session: Some(SessionId(1)),
+                session_name: Some("dev".into()),
+                session_hidden: false,
+                kind: WireEventKind::PaneExited {
+                    tab: Some(TabId(10)),
+                    pane: PaneId(21),
+                    floating: false,
+                    exit_code: Some(0),
+                    signal: None,
+                },
+            }]),
+        };
+        let src = br#"
+local iskra = require("iskra")
+assert(arg[1] == "feat/x")
+assert(iskra.session == "dev")
+local tab = iskra.new_tab({ name = arg[1] })
+local p2 = tab.pane:split("horizontal", { env = { SIBLING = tab.pane.id } })
+local w = iskra.wait({ panes = { p2 }, states = { "done" }, timeout = 1 })
+assert(w.timed_out == true)
+local seen = 0
+for ev in iskra.events({ filter = { "pane.exited" } }) do
+  assert(ev.type == "pane.exited" and ev.pane == 21 and ev.exit_code == 0)
+  seen = seen + 1
+end
+assert(seen == 1)
+"#;
+        run_script(
+            src,
+            "ws.lua",
+            &dir.0,
+            &["feat/x".to_string()],
+            ScriptEnv {
+                session: Some("dev".to_string()),
+                tab: None,
+                pane: None,
+            },
+            &mut host,
+        )
+        .unwrap();
+        assert_eq!(host.requests.len(), 2);
+        assert!(matches!(
+            &host.requests[0],
+            WireRequest::NewTab {
+                session: Some(s),
+                name: Some(n),
+                ..
+            } if s == "dev" && n == "feat/x"
+        ));
+
+        // GUI-only APIs fail with a clear error in `iskra do`.
+        let err = run_script(
+            b"require('iskra').window.reset_chrome()",
+            "bad.lua",
+            &dir.0,
+            &[],
+            ScriptEnv::default(),
+            &mut host,
+        )
+        .unwrap_err();
+        assert!(err.contains("only available inside iskra-gui"), "{err}");
+        let _ = WireAgentState::Done;
     }
 
     #[test]

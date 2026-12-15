@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 43;
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1636,9 +1636,12 @@ pub enum ClientMsg {
         /// when `None`, return the current visible viewport.
         lines: Option<usize>,
     },
-    /// Apply a new terminal color theme live across all panes on the server.
+    /// Apply a new terminal color theme live across all panes on the server (`session: None`), or
+    /// only to one session (`session: Some(name_or_id)`). `theme: None` clears a session override
+    /// (or all session overrides when `session: None`) back to the daemon's default theme.
     SetTheme {
-        theme: WireTheme,
+        session: Option<String>,
+        theme: Option<WireTheme>,
     },
     /// Reload server configuration from disk and broadcast `ConfigReloaded` to attached clients.
     ReloadConfig,
@@ -1817,6 +1820,11 @@ pub enum WireRequest {
     CapturePane { pane: PaneId, lines: Option<usize> },
     /// Answered with [`WireReply::Overview`].
     GetOverview,
+    /// As [`ClientMsg::SetTheme`]. Answered with `Ok` or `Error`.
+    SetTheme {
+        session: Option<String>,
+        theme: Option<WireTheme>,
+    },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.

@@ -16,7 +16,7 @@ use mlua::{
     VmState,
 };
 
-use crate::runtime::{self, WindowCommand};
+use crate::runtime::{self, EventHandlerSpec, WindowCommand};
 use crate::{INSTRUCTION_BUDGET, MEMORY_LIMIT_BYTES, STEP_BUDGET, convert};
 
 /// What runs in the state, for the instruction budget and its message.
@@ -24,8 +24,10 @@ use crate::{INSTRUCTION_BUDGET, MEMORY_LIMIT_BYTES, STEP_BUDGET, convert};
 pub(crate) enum Running {
     /// The config file and the modules it requires.
     Config,
-    /// One step of an action: from its start or a resume to its next wait or its end.
+    /// One step of an action or event handler: from its start or a resume to its next wait or end.
     Action,
+    /// One step of an `iskra do` script.
+    Script,
 }
 
 /// The instruction budget of what runs now, counted by the state's hook.
@@ -53,7 +55,7 @@ impl Budget {
 
     fn limit(&self) -> u64 {
         match self.running.get() {
-            Running::Config => INSTRUCTION_BUDGET,
+            Running::Config | Running::Script => INSTRUCTION_BUDGET,
             Running::Action => STEP_BUDGET,
         }
     }
@@ -64,22 +66,46 @@ pub(crate) struct Shared {
     pub budget: Budget,
     /// The config is being evaluated: actions are registered then, and only then.
     pub loading: Cell<bool>,
-    /// An action is running: the window can be changed then, and only then.
+    /// An action or event handler is running: the window can be changed then, and only then.
     pub in_action: Cell<bool>,
+    /// Running as a standalone `iskra do` CLI script rather than `config.lua` inside `iskra-gui`.
+    pub script_mode: bool,
+    /// Default session inherited from `$ISKRA_SESSION` in `iskra do`.
+    pub default_session: Option<String>,
+    /// The GUI window's currently attached session `(id, name)` for `iskra.window.session_id()`.
+    pub window_session: RefCell<Option<(u64, String)>>,
     /// The actions registered, in order.
     pub actions: RefCell<Vec<NamedLuaAction>>,
+    /// Event handlers registered with `iskra.on`, in registration order.
+    pub handlers: RefCell<Vec<EventHandlerSpec>>,
+    pub next_handler_id: Cell<u64>,
+    pub handlers_changed: Cell<bool>,
     /// What actions asked of the window, for the GUI to carry out after the step.
     pub commands: RefCell<Vec<WindowCommand>>,
 }
 
 impl Shared {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             budget: Budget::new(),
             loading: Cell::new(true),
             in_action: Cell::new(false),
+            script_mode: false,
+            default_session: None,
+            window_session: RefCell::new(None),
             actions: RefCell::new(Vec::new()),
+            handlers: RefCell::new(Vec::new()),
+            next_handler_id: Cell::new(1),
+            handlers_changed: Cell::new(false),
             commands: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn new_script(default_session: Option<String>) -> Self {
+        Self {
+            script_mode: true,
+            default_session,
+            ..Self::new()
         }
     }
 }
@@ -107,7 +133,7 @@ end
 
 /// Files `require` read, and the ones it looked for in vain.
 #[derive(Default)]
-struct Tracked {
+pub(crate) struct Tracked {
     modules: Vec<PathBuf>,
     missing: Vec<PathBuf>,
 }
@@ -149,7 +175,7 @@ fn run(
     tracked: &Rc<RefCell<Tracked>>,
 ) -> Result<Ran, String> {
     let shared = Rc::new(Shared::new());
-    let lua = new_state(dir, tracked, &shared)
+    let lua = new_state(dir, Some(tracked), &shared)
         .map_err(|e| format!("cannot start Lua: {}", describe(&e)))?;
     shared.budget.start(Running::Config);
     let returned: Value = lua
@@ -176,7 +202,11 @@ fn run(
     })
 }
 
-fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) -> mlua::Result<Lua> {
+pub(crate) fn new_state(
+    dir: &Path,
+    tracked: Option<&Rc<RefCell<Tracked>>>,
+    shared: &Rc<Shared>,
+) -> mlua::Result<Lua> {
     let lua = Lua::new_with(
         StdLib::TABLE
             | StdLib::STRING
@@ -188,7 +218,7 @@ fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) ->
     )?;
     lua.set_memory_limit(MEMORY_LIMIT_BYTES)?;
 
-    // Global, so the coroutines actions run in are counted too.
+    // Global, so the coroutines actions and scripts run in are counted too.
     let hook_shared = Rc::clone(shared);
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
@@ -216,6 +246,10 @@ fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) ->
                     "{at}the action ran too long (more than {limit} Lua instructions without \
                      waiting for iskra); is there an endless loop?"
                 ),
+                Running::Script => format!(
+                    "{at}the script ran too long (more than {limit} Lua instructions without \
+                     waiting for iskra); is there an endless loop?"
+                ),
             };
             Err(Error::runtime(message))
         },
@@ -237,7 +271,11 @@ fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) ->
     // Files a config reads are `require`d, so that editing them reloads it.
     globals.set("dofile", Value::Nil)?;
     globals.set("loadfile", Value::Nil)?;
-    globals.set("print", lua.create_function(print)?)?;
+    let script_mode = shared.script_mode;
+    globals.set(
+        "print",
+        lua.create_function(move |lua, args| print(lua, args, script_mode))?,
+    )?;
 
     let exhausted_shared = Rc::clone(shared);
     let is_exhausted =
@@ -253,14 +291,19 @@ fn new_state(dir: &Path, tracked: &Rc<RefCell<Tracked>>, shared: &Rc<Shared>) ->
     Ok(lua)
 }
 
-/// `print` writes to the GUI's (or CLI's) `stderr`: the config has no terminal of its own.
-fn print(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+/// `print` writes to `stdout` in `iskra do`, and to `stderr` for `config.lua` (which has no
+/// terminal of its own).
+fn print(lua: &Lua, args: MultiValue, to_stdout: bool) -> mlua::Result<()> {
     let tostring: Function = lua.globals().get("tostring")?;
     let parts = args
         .into_iter()
         .map(|v| Ok(tostring.call::<LuaString>(v)?.to_string_lossy()))
         .collect::<mlua::Result<Vec<String>>>()?;
-    eprintln!("config.lua: {}", parts.join("\t"));
+    if to_stdout {
+        println!("{}", parts.join("\t"));
+    } else {
+        eprintln!("config.lua: {}", parts.join("\t"));
+    }
     Ok(())
 }
 
@@ -268,7 +311,7 @@ fn install_require(
     lua: &Lua,
     dir: &Path,
     iskra: Table,
-    tracked: &Rc<RefCell<Tracked>>,
+    tracked: Option<&Rc<RefCell<Tracked>>>,
     shared: &Rc<Shared>,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
@@ -279,7 +322,7 @@ fn install_require(
     }
     let loading: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     let dir = dir.to_path_buf();
-    let tracked = Rc::clone(tracked);
+    let tracked = tracked.map(Rc::clone);
     let shared = Rc::clone(shared);
     let require = lua.create_function(move |lua, name: String| {
         let cached: Value = loaded.raw_get(name.as_str())?;
@@ -308,10 +351,12 @@ fn install_require(
             Path::new("lua").join(&file).join("init.lua"),
         ];
         let Some(rel) = candidates.iter().find(|rel| dir.join(rel).is_file()) else {
-            tracked
-                .borrow_mut()
-                .missing
-                .extend(candidates.iter().map(|rel| dir.join(rel)));
+            if let Some(tracked) = &tracked {
+                tracked
+                    .borrow_mut()
+                    .missing
+                    .extend(candidates.iter().map(|rel| dir.join(rel)));
+            }
             let tried: Vec<String> = candidates.iter().map(|c| c.display().to_string()).collect();
             return Err(located(
                 lua,
@@ -323,7 +368,9 @@ fn install_require(
             ));
         };
         let path = dir.join(rel);
-        tracked.borrow_mut().modules.push(path.clone());
+        if let Some(tracked) = &tracked {
+            tracked.borrow_mut().modules.push(path.clone());
+        }
         let source = std::fs::read(&path)
             .map_err(|e| located(lua, format!("cannot read {}: {e}", path.display())))?;
         loading.borrow_mut().insert(name.clone());

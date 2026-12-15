@@ -160,10 +160,13 @@
 ---@field cursor iskra.Color
 ---@field palette iskra.Color[] The 16 ANSI colors; `palette[1]` is color0.
 
----`require("iskra")`: what a config can ask about where it runs.
+---`require("iskra")`: what a config or `iskra do` script can ask about where it runs.
 ---@class iskra
----@field config_dir string The directory of this config file; modules load from it and its `lua/`.
+---@field config_dir string The directory of this config file (or script directory in `iskra do`); modules load from it and its `lua/`.
 ---@field hostname? string This machine's host name.
+---@field session? string Inherited `ISKRA_SESSION` when running under `iskra do`.
+---@field tab? integer Inherited `ISKRA_TAB` when running under `iskra do`.
+---@field pane_id? integer Inherited `ISKRA_PANE` when running under `iskra do`.
 local iskra = {}
 
 ---An environment variable, or `nil` when it is not set.
@@ -338,12 +341,22 @@ iskra.window = {}
 function iskra.window.toast(title, body, opts) end
 
 ---Show a theme: a name, or colors as in `theme = { ... }` (`name` is the one to start from).
----Terminal colors are the daemon's, so every window's panes take it.
+---By default (`scope = "global"`), terminal colors update globally across sessions without an
+---override; pass `{ scope = "session" }` to override only this window's session.
 ---@param theme string|iskra.ThemeConfig
-function iskra.window.set_theme(theme) end
+---@param opts? { scope?: "global"|"session" }
+function iskra.window.set_theme(theme, opts) end
 
----Back to the config's theme.
+---Back to the config's theme (clears a session override if one was set with `scope = "session"`).
 function iskra.window.reset_theme() end
+
+---The id of the session this window is attached to, or `nil` before attach.
+---@return integer?
+function iskra.window.session_id() end
+
+---The name of the session this window is attached to, or `nil` before attach.
+---@return string?
+function iskra.window.session_name() end
 
 ---Lay chrome colors over the config's `theme.chrome`, like `{ active_border = "#e46876" }`.
 ---@param chrome iskra.ChromeConfig
@@ -356,5 +369,117 @@ function iskra.window.reset_chrome() end
 function iskra.window.set_shader(path) end
 
 function iskra.window.reset_shader() end
+
+-- Reactive events (ADR-0024). Register handlers in `config.lua` with `iskra.on(filter, fn)`.
+-- Server events (`status.changed`, `pane.exited`, `tab.*`, ...) subscribe on the daemon only when
+-- registered; client-local events (`session.attached`, `window.focused`, `window.unfocused`) fire
+-- locally with no server subscription. Each invocation runs as a coroutine under the same budget
+-- as an action.
+
+---@alias iskra.EventFilter
+---| "session.attached"
+---| "window.focused"
+---| "window.unfocused"
+---| "session.*"
+---| "session.created"
+---| "session.closed"
+---| "client.*"
+---| "client.attached"
+---| "client.detached"
+---| "tab.*"
+---| "tab.created"
+---| "tab.closed"
+---| "tab.selected"
+---| "tab.renamed"
+---| "tab.moved"
+---| "pane.*"
+---| "pane.created"
+---| "pane.exited"
+---| "pane.focused"
+---| "pane.title_changed"
+---| "pane.pwd_changed"
+---| "pane.bell"
+---| "pane.notification"
+---| "pane.progress"
+---| "pane.command_finished"
+---| "layout.changed"
+---| "status.*"
+---| "status.changed"
+---| "status.stalled"
+---| "agent.*"
+---| "agent.turn_finished"
+---| "config.reloaded"
+---| string
+
+---@class iskra.Event
+---@field type string Exact event name, e.g. `"status.changed"`, `"pane.exited"`, `"session.attached"`.
+---@field seq? integer Monotonic server event sequence number (server events only).
+---@field timestamp_ms? integer Server event timestamp in epoch ms (server events only).
+---@field session? integer Session id.
+---@field session_name? string Session name.
+---@field session_hidden? boolean
+---@field tab? integer Tab id (tab/pane/layout/status events).
+---@field slot? integer 1-based tab slot.
+---@field name? string Tab name.
+---@field pane? integer Pane id.
+---@field previous_pane? integer Previously focused pane id (`pane.focused`).
+---@field floating? boolean
+---@field cwd? string
+---@field title? string
+---@field body? string
+---@field exit_code? integer
+---@field signal? integer
+---@field zoomed? boolean
+---@field pane_count? integer
+---@field cleared? boolean (`status.changed`)
+---@field record_id? string (`status.changed`)
+---@field state? "idle"|"working"|"waiting"|"done"|"error"|"none"|"normal"|"indeterminate"|"paused"
+---@field app? string
+---@field message? string
+---@field progress? integer
+---@field kind? "permission"|"question"|"auth"
+---@field stalled? boolean
+---@field quiet_since_ms? integer
+---@field status? iskra.AgentStatus
+---@field effective? iskra.AgentStatus
+
+---Register an event handler for one event name, a category glob (`"pane.*"`), or a list of filters.
+---Returns a handler id that can be passed to `iskra.off(id)`.
+---@param filter iskra.EventFilter|iskra.EventFilter[]
+---@param fn fun(ev: iskra.Event)
+---@return integer id
+function iskra.on(filter, fn) end
+
+---Unregister a handler previously registered with `iskra.on`.
+---@param id integer
+---@return boolean removed
+function iskra.off(id) end
+
+---Set (or reset with `nil`) a terminal theme on the daemon, globally or for a named session.
+---@param theme string|iskra.ThemeConfig|nil
+---@param opts? { session?: string }
+function iskra.set_theme(theme, opts) end
+
+-- `iskra do` script-only primitives (synchronous over the CLI's socket connection).
+
+---@class iskra.WaitMatch: iskra.AgentStatus
+---@field pane integer
+---@field stalled boolean
+---@field quiet_since_ms? integer
+
+---@class iskra.WaitResult
+---@field timed_out boolean
+---@field matched iskra.WaitMatch[]
+---@field gone integer[]
+
+---Block an `iskra do` script until one or more panes enter a target agent state (or `stalled`).
+---@param opts { panes: iskra.Pane|integer|(iskra.Pane|integer)[], states?: string|string[], stalled?: boolean, any?: boolean, timeout?: number }
+---@return iskra.WaitResult
+function iskra.wait(opts) end
+
+---Iterate live server events in an `iskra do` script: `for ev in iskra.events({ filter = "pane.exited", timeout = 10 }) do ... end`.
+---@param opts? { filter?: iskra.EventFilter|iskra.EventFilter[], session?: string, timeout?: number }
+---@return fun(): iskra.Event?
+function iskra.events(opts) end
 
 return iskra

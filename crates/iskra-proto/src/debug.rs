@@ -166,6 +166,7 @@ impl WireRequest {
             Self::ClosePopup { .. } => "ClosePopup",
             Self::CapturePane { .. } => "CapturePane",
             Self::GetOverview => "GetOverview",
+            Self::SetTheme { .. } => "SetTheme",
         }
     }
 }

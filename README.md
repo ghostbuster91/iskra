@@ -290,6 +290,31 @@ return { keys = { leader_bindings = { W = "lua:agent-workspace" } } }
 
 An action never blocks the window: whenever it waits for the daemon or for you, the window keeps drawing. A step of an action between two waits is limited like the config is, and a failure shows a "Lua error" toast with the file and line ([ADR-0023](docs/adr/0023-lua-actions-as-coroutines-in-the-gui.md); the whole API is in `iskra.meta.lua`).
 
+#### Reactive events, per-session themes & `iskra do`
+
+`config.lua` can also react to daemon and window events with `iskra.on(filter, fn)` — tinting borders when an agent enters `waiting`, giving `prod-*` sessions their own palette (`iskra.window.set_theme("rose-pine", { scope = "session" })`), or toasting on non-zero exits — and standalone scripts can reuse the exact same `iskra` Lua API from the shell with `iskra do`:
+
+```lua
+local iskra = require("iskra")
+
+iskra.on("status.changed", function(ev)
+  if ev.session ~= iskra.window.session_id() then return end
+  if ev.state == "waiting" then
+    iskra.window.set_chrome({ active_border = "#e0af68" })
+  elseif ev.state == "working" or ev.state == "done" then
+    iskra.window.reset_chrome()
+  end
+end)
+```
+
+```bash
+iskra do ./scripts/dev-workspace.lua -- --branch feat/auth
+iskra do -e 'local iskra = require("iskra"); print(iskra.overview()[1].name)'
+iskra theme rose-pine --session prod
+```
+
+Event handlers run on the same bounded coroutine scheduler as actions and add no server subscriptions when unused ([ADR-0024](docs/adr/0024-lua-event-handlers-session-themes-and-do.md)).
+
 ## Keyboard Shortcuts
 
 Defaults follow `tmux`: a `Ctrl+b` leader for multiplexing, plus `Ctrl+Shift` chords for the GUI-only features. Everything else passes through to the shell or editor.

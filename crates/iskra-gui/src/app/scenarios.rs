@@ -3031,3 +3031,101 @@ return { keys = { leader_bindings = { x = "lua:reload-then-tint", p = "lua:promp
     assert!(h.core().modal.is_none());
     assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
 }
+
+#[test]
+fn lua_on_status_changed_tints_chrome_and_session_attached_fires() {
+    let config = r##"
+local iskra = require("iskra")
+iskra.on("session.attached", function(ev)
+  iskra.window.toast("Attached", ev.session_name)
+end)
+iskra.on("status.changed", function(ev)
+  if ev.session ~= iskra.window.session_id() then return end
+  if ev.state == "waiting" then
+    iskra.window.set_chrome({ active_border = "#e0af68" })
+  elseif ev.state == "working" or ev.state == "done" then
+    iskra.window.reset_chrome()
+  end
+end)
+return {}
+"##;
+    let mut h = Harness::start_with_lua_config(
+        "lua_on_status_changed_tints_chrome_and_session_attached_fires",
+        config,
+        &[],
+    );
+    assert_eq!(wait_toast_body(&mut h, "Attached"), "main");
+    let config_border = h.core().chrome_colors.active_border;
+    let amber_border = {
+        let amber = iskra_config::ChromeOverrides {
+            active_border: Some(iskra_proto::WireRgb {
+                r: 0xe0,
+                g: 0xaf,
+                b: 0x68,
+            }),
+            ..Default::default()
+        };
+        h.core().config.theme.derive_chrome(&amber).active_border
+    };
+
+    h.wait_prompt();
+    h.type_text("printf '\\033]7501;state=blocked:kind=permission:app=claude-code\\033\\\\'\n");
+    h.wait_until("active border turns amber on waiting", |core, _| {
+        (core.chrome_colors.active_border == amber_border).then_some(())
+    });
+
+    h.type_text("printf '\\033]7501;state=working:app=claude-code\\033\\\\'\n");
+    h.wait_until("active border resets on working", |core, _| {
+        (core.chrome_colors.active_border == config_border).then_some(())
+    });
+}
+
+#[test]
+fn lua_no_handlers_keeps_baseline_event_subscription() {
+    let h = Harness::start_with_lua_config(
+        "lua_no_handlers_keeps_baseline_event_subscription",
+        "return { font = { size = 13 } }\n",
+        &[],
+    );
+    assert!(
+        h.core().lua.is_none(),
+        "no persistent Lua state without actions or handlers"
+    );
+    assert_eq!(
+        h.core().subscribed_event_filters,
+        vec!["pane.exited".to_string(), "status.changed".to_string()]
+    );
+}
+
+#[test]
+fn lua_event_storm_is_bounded_without_hanging() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.on("tab.renamed", function(ev)
+  local tabs = iskra.overview()[1].tabs
+  for _, t in ipairs(tabs) do
+    if t.id == ev.tab then
+      t:rename("storm-" .. tostring(ev.seq))
+    end
+  end
+end)
+return {}
+"#;
+    let mut h =
+        Harness::start_with_lua_config("lua_event_storm_is_bounded_without_hanging", config, &[]);
+    h.wait_prompt();
+    let tab = h.core().layout.as_ref().expect("layout").active_tab;
+    assert_eq!(
+        h.cli_request(&ClientMsg::RenameTab {
+            tab,
+            name: "kick".to_string(),
+        }),
+        ServerMsg::Ok
+    );
+    h.wait_until("storm guardrail toast", |core, _| {
+        (core.toast.as_ref()?.title == "Lua events busy").then_some(())
+    });
+    // The window stays responsive to normal keyboard input.
+    h.type_text("echo after-storm\n");
+    h.wait_line("after-storm");
+}

@@ -1,9 +1,14 @@
 # Lua Plan (3/3) — Reactive Events (`iskra.on`), Per-Session Themes & `iskra do`
 
-- **Status:** Draft plan
+- **Status:** Implemented (protocol v44, [ADR-0024](../adr/0024-lua-event-handlers-session-themes-and-do.md))
 - **Date:** 2026-12-15
 - **Depends on:** [Part 1](lua-01-static-config.md) and [Part 2](lua-02-actions-and-window-api.md)
-- **Wire changes:** Optional bump (`42 → 43`, or folded into Part 2's bump) for per-session theme overrides (`SetTheme { session: Option<String>, theme }`).
+- **Wire changes:** Bumped `PROTOCOL_VERSION` (`43 → 44`) for per-session theme overrides (`ClientMsg::SetTheme { session: Option<String>, theme: Option<WireTheme> }` and `WireRequest::SetTheme`).
+
+> **As built:**
+> - `iskra.on(filter, fn)` / `iskra.off(id)` register server event filters (validated against `iskra-proto`'s `WireEventKind::ALL_NAMES` / `CATEGORIES`) and client-local window events (`session.attached`, `window.focused`, `window.unfocused`). `AppCore` unions them with its baseline `["pane.exited", "status.changed"]` notification/cleanup filters and caps dispatch at 16 in-flight coroutines and 64 events/sec (`"Lua events busy"` toast on storms).
+> - `Session::theme_override` isolates terminal palettes (and OSC 10/11/12/4 replies) per session via `iskra.window.set_theme(t, { scope = "session" })`, `iskra.set_theme(t, { session })`, and `iskra theme <name|reset> [--session S]`.
+> - `iskra do (<script.lua> | -e <code>) [-- <args...>]` drives `iskra_lua::run_script` synchronously over `SocketScriptHost` in `iskra-cli`, exposing `arg`, `iskra.session`/`tab`/`pane_id`, `iskra.wait`, and `for ev in iskra.events(...) do`.
 
 ---
 

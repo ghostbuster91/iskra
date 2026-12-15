@@ -11,7 +11,7 @@
 //! What only changes the window (`iskra.window.*`) never waits: it is queued as a
 //! [`WindowCommand`] for the GUI to carry out after the step.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -21,8 +21,9 @@ use iskra_config::{
     split_shell_words, value,
 };
 use iskra_proto::{
-    PaneId, PaneOverview, SessionOverview, SplitAxis, TabId, WireAgentStatus, WirePickOption,
-    WireReply, WireRequest, WireUiPromptKind, WireUiPromptResult, check_pane_env,
+    PaneId, PaneOverview, SessionOverview, SplitAxis, TabId, WireAgentState, WireAgentStatus,
+    WireEvent, WireEventKind, WirePickOption, WireReply, WireRequest, WireTheme, WireUiPromptKind,
+    WireUiPromptResult, check_pane_env,
 };
 use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
@@ -33,6 +34,7 @@ use crate::sandbox::{Running, Shared, describe, located};
 
 /// Registry keys of the Lua state.
 const ACTIONS_KEY: &str = "iskra.actions";
+const HANDLERS_KEY: &str = "iskra.handlers";
 const PANE_KEY: &str = "iskra.Pane";
 const TAB_KEY: &str = "iskra.Tab";
 
@@ -68,20 +70,133 @@ pub struct PaneInfo {
     pub agent: Option<WireAgentStatus>,
 }
 
-/// What a waiting action asks of the GUI.
+/// Whether `iskra.window.set_theme` updates the daemon globally or only the attached session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeScope {
+    #[default]
+    Global,
+    Session,
+}
+
+/// A client-local UI event emitted by `iskra-gui` (no daemon event subscription needed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalEvent {
+    SessionAttached {
+        session: Option<u64>,
+        session_name: String,
+    },
+    WindowFocused {
+        session: Option<u64>,
+        session_name: String,
+    },
+    WindowUnfocused {
+        session: Option<u64>,
+        session_name: String,
+    },
+}
+
+impl LocalEvent {
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::SessionAttached { .. } => "session.attached",
+            Self::WindowFocused { .. } => "window.focused",
+            Self::WindowUnfocused { .. } => "window.unfocused",
+        }
+    }
+}
+
+/// Normalized event filter registered by `iskra.on(filter, fn)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EventFilter {
+    /// Server-side filter validated by `WireEventKind::normalize_filter`.
+    Server(String),
+    /// Client-local UI event filter (`"session.attached"`, `"window.focused"`, `"window.unfocused"`,
+    /// or `"window"`).
+    Local(String),
+}
+
+impl EventFilter {
+    fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "session.attached" | "window.focused" | "window.unfocused" => Some(Self::Local(norm)),
+            "window" | "window.*" | "window." => Some(Self::Local("window".to_string())),
+            _ => WireEventKind::normalize_filter(&norm).map(Self::Server),
+        }
+    }
+
+    fn matches_server(&self, event_name: &str) -> bool {
+        match self {
+            Self::Server(f) => WireEventKind::matches_filter(event_name, f),
+            Self::Local(_) => false,
+        }
+    }
+
+    fn matches_local(&self, event_name: &str) -> bool {
+        match self {
+            Self::Local(f) => WireEventKind::matches_filter(event_name, f),
+            Self::Server(f) => f == "*" || (f == "session" && event_name == "session.attached"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EventHandlerSpec {
+    pub id: u64,
+    pub filter: EventFilter,
+}
+
+/// Request from `iskra.wait(...)` in `iskra do` scripts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitRequest {
+    pub targets: Vec<PaneId>,
+    pub states: Vec<WireAgentState>,
+    pub stalled: bool,
+    pub any: bool,
+    pub timeout: Option<Duration>,
+}
+
+/// Answer to [`WaitRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaitOutcome {
+    Matched {
+        matched: Vec<(PaneId, WireAgentStatus)>,
+        gone: Vec<PaneId>,
+    },
+    TimedOut,
+}
+
+/// Subscription opened by `iskra.events(...)` in `iskra do` scripts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventSub {
+    pub session: Option<String>,
+    pub filters: Vec<String>,
+    pub timeout: Option<Duration>,
+}
+
+/// What a waiting action or script asks of the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostRequest {
     /// Send this to the daemon as a `ClientMsg::Request`; resume with [`Resume::Reply`].
     Server(WireRequest),
     /// Show this prompt; resume with [`Resume::Prompt`].
     Prompt(WireUiPromptKind),
+    /// Event-driven wait on agent status (`iskra do` only); resume with [`Resume::Wait`].
+    Wait(WaitRequest),
+    /// Open a filtered event stream (`iskra do` only); resume with [`Resume::EventSub`].
+    OpenEvents(EventSub),
+    /// Read the next event from an open stream (`iskra do` only); resume with [`Resume::Event`].
+    NextEvent { sub_id: u64 },
 }
 
-/// The answer an action waited for.
+/// The answer an action or script waited for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resume {
     Reply(WireReply),
     Prompt(WireUiPromptResult),
+    Wait(WaitOutcome),
+    EventSub(u64),
+    Event(Option<WireEvent>),
 }
 
 /// Where a run of an action got to.
@@ -102,8 +217,11 @@ pub enum WindowCommand {
         body: String,
         duration: Duration,
     },
-    /// Show this theme, in the window and on the daemon's panes.
-    SetTheme(ThemePalette),
+    /// Show this theme, in the window and on the daemon (`Global` or `Session`).
+    SetTheme {
+        palette: ThemePalette,
+        scope: ThemeScope,
+    },
     /// Back to the config's theme.
     ResetTheme,
     /// Lay these chrome colors over the config's.
@@ -141,6 +259,9 @@ enum Answer {
     Pick {
         multi: bool,
     },
+    Wait,
+    EventSub,
+    Event,
 }
 
 /// A request an action yields: what to ask, and how to read the answer.
@@ -181,6 +302,60 @@ impl LuaRuntime {
         self.shared.actions.borrow().clone()
     }
 
+    /// Whether any `iskra.on(...)` event handler is registered.
+    pub fn has_handlers(&self) -> bool {
+        !self.shared.handlers.borrow().is_empty()
+    }
+
+    /// Normalized server-side event filters needed by registered `iskra.on(...)` handlers.
+    /// Empty when no handler listens for server events (so the daemon stays at zero overhead).
+    pub fn server_event_filters(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for h in self.shared.handlers.borrow().iter() {
+            if let EventFilter::Server(filter) = &h.filter {
+                if filter == "*" {
+                    return vec!["*".to_string()];
+                }
+                set.insert(filter.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns `true` if `iskra.on` / `iskra.off` changed the registered handlers since last check.
+    pub fn take_handlers_changed(&self) -> bool {
+        self.shared.handlers_changed.replace(false)
+    }
+
+    /// Update the GUI window's currently attached session for `iskra.window.session_id()` and
+    /// `iskra.window.session_name()`.
+    pub fn set_window_session(&self, session: Option<(u64, String)>) {
+        *self.shared.window_session.borrow_mut() = session;
+    }
+
+    /// Handler IDs (in registration order) matching a server event name such as `"status.changed"`.
+    pub fn matching_server_handlers(&self, event_name: &str) -> Vec<u64> {
+        self.shared
+            .handlers
+            .borrow()
+            .iter()
+            .filter(|h| h.filter.matches_server(event_name))
+            .map(|h| h.id)
+            .collect()
+    }
+
+    /// Handler IDs (in registration order) matching a client-local event name such as
+    /// `"session.attached"` or `"window.focused"`.
+    pub fn matching_local_handlers(&self, event_name: &str) -> Vec<u64> {
+        self.shared
+            .handlers
+            .borrow()
+            .iter()
+            .filter(|h| h.filter.matches_local(event_name))
+            .map(|h| h.id)
+            .collect()
+    }
+
     /// Runs waiting for an answer.
     pub fn waiting(&self) -> usize {
         self.waiting.len()
@@ -201,6 +376,60 @@ impl LuaRuntime {
         match started {
             Ok(Some((thread, args))) => self.step(task, thread, args),
             Ok(None) => Step::Failed(format!("no Lua action is named `{name}`")),
+            Err(e) => Step::Failed(describe(&e)),
+        }
+    }
+
+    /// Start one `iskra.on(...)` handler for a server event `ev`.
+    pub fn start_server_event(&mut self, task: TaskId, handler_id: u64, ev: &WireEvent) -> Step {
+        let started = (|| {
+            let handlers: Table = self.lua.named_registry_value(HANDLERS_KEY)?;
+            let Some(run) = handlers.get::<Option<Function>>(handler_id)? else {
+                return Ok(None);
+            };
+            let thread = self.lua.create_thread(run)?;
+            let table = server_event_table(&self.lua, ev)?;
+            Ok::<_, mlua::Error>(Some((thread, table.into_lua_multi(&self.lua)?)))
+        })();
+        match started {
+            Ok(Some((thread, args))) => self.step(task, thread, args),
+            Ok(None) => Step::Finished,
+            Err(e) => Step::Failed(describe(&e)),
+        }
+    }
+
+    /// Start one `iskra.on(...)` handler for a client-local event `ev`.
+    pub fn start_local_event(&mut self, task: TaskId, handler_id: u64, ev: &LocalEvent) -> Step {
+        let started = (|| {
+            let handlers: Table = self.lua.named_registry_value(HANDLERS_KEY)?;
+            let Some(run) = handlers.get::<Option<Function>>(handler_id)? else {
+                return Ok(None);
+            };
+            let thread = self.lua.create_thread(run)?;
+            let table = local_event_table(&self.lua, ev)?;
+            Ok::<_, mlua::Error>(Some((thread, table.into_lua_multi(&self.lua)?)))
+        })();
+        match started {
+            Ok(Some((thread, args))) => self.step(task, thread, args),
+            Ok(None) => Step::Finished,
+            Err(e) => Step::Failed(describe(&e)),
+        }
+    }
+
+    /// Start a standalone script chunk in `script_mode` (`iskra do`).
+    pub(crate) fn start_script(&mut self, task: TaskId, source: &[u8], chunk_name: &str) -> Step {
+        let started = (|| {
+            let func = self
+                .lua
+                .load(source)
+                .set_name(format!("@{chunk_name}"))
+                .set_mode(ChunkMode::Text)
+                .into_function()?;
+            let thread = self.lua.create_thread(func)?;
+            Ok::<_, mlua::Error>(thread)
+        })();
+        match started {
+            Ok(thread) => self.step(task, thread, MultiValue::new()),
             Err(e) => Step::Failed(describe(&e)),
         }
     }
@@ -229,7 +458,12 @@ impl LuaRuntime {
     }
 
     fn step(&mut self, task: TaskId, thread: Thread, args: MultiValue) -> Step {
-        self.shared.budget.start(Running::Action);
+        let mode = if self.shared.script_mode {
+            Running::Script
+        } else {
+            Running::Action
+        };
+        self.shared.budget.start(mode);
         self.shared.in_action.set(true);
         let resumed = thread.resume::<MultiValue>(args);
         self.shared.in_action.set(false);
@@ -262,6 +496,7 @@ pub(crate) fn install(
     isyieldable: Function,
 ) -> mlua::Result<()> {
     lua.set_named_registry_value(ACTIONS_KEY, lua.create_table()?)?;
+    lua.set_named_registry_value(HANDLERS_KEY, lua.create_table()?)?;
     let pane_meta = lua.create_table()?;
     let tab_meta = lua.create_table()?;
     lua.set_named_registry_value(PANE_KEY, &pane_meta)?;
@@ -272,6 +507,20 @@ pub(crate) fn install(
         "action",
         lua.create_function(move |lua, (name, spec): (Value, Value)| {
             register_action(lua, &reg, name, spec).map_err(|e| located(lua, e))
+        })?,
+    )?;
+    let on_shared = Rc::clone(shared);
+    iskra.set(
+        "on",
+        lua.create_function(move |lua, (filter, func): (Value, Value)| {
+            register_handler(lua, &on_shared, filter, func).map_err(|e| located(lua, e))
+        })?,
+    )?;
+    let off_shared = Rc::clone(shared);
+    iskra.set(
+        "off",
+        lua.create_function(move |lua, id: Value| {
+            unregister_handler(lua, &off_shared, id).map_err(|e| located(lua, e))
         })?,
     )?;
     iskra.set(
@@ -287,7 +536,7 @@ pub(crate) fn install(
     iskra.set(
         "action_run",
         lua.create_function(move |lua, name: Value| {
-            in_action(lua, &run, "iskra.action_run")?;
+            in_gui_action(lua, &run, "iskra.action_run")?;
             let action = match &name {
                 Value::String(s) => parse_action(&s.to_string_lossy()),
                 other => Err(format!(
@@ -302,7 +551,7 @@ pub(crate) fn install(
     )?;
     iskra.set("window", window_module(lua, shared)?)?;
 
-    let host = host_table(lua)?;
+    let host = host_table(lua, shared)?;
     lua.load(include_str!("api.lua"))
         .set_name("=iskra")
         .set_mode(ChunkMode::Text)
@@ -318,6 +567,9 @@ pub(crate) fn install(
 
 /// `iskra.action(name, fn)` or `iskra.action(name, { title = ..., run = fn })`.
 fn register_action(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Result<(), String> {
+    if shared.script_mode {
+        return Err("iskra.action: actions are for config.lua in iskra-gui, not `iskra do`".into());
+    }
     if !shared.loading.get() {
         return Err("iskra.action: actions are registered while the config loads".into());
     }
@@ -373,7 +625,75 @@ fn register_action(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
     Ok(())
 }
 
-fn in_action(lua: &Lua, shared: &Shared, what: &str) -> mlua::Result<()> {
+/// `iskra.on(filter, fn)` -> handler id.
+fn register_handler(lua: &Lua, shared: &Shared, filter: Value, func: Value) -> Result<u64, String> {
+    if shared.script_mode {
+        return Err(
+            "iskra.on: event handlers are for config.lua in iskra-gui; in `iskra do`, use iskra.events(...)"
+                .into(),
+        );
+    }
+    let Value::String(raw_filter) = filter else {
+        return Err("iskra.on: the first argument is an event filter string".into());
+    };
+    let raw = raw_filter.to_string_lossy();
+    let Some(parsed) = EventFilter::parse(&raw) else {
+        return Err(format!(
+            "iskra.on: unknown event filter `{raw}` (use a server event/category like \
+             \"status.changed\", \"pane.*\", or a local event like \"session.attached\", \
+             \"window.focused\", \"window.unfocused\")"
+        ));
+    };
+    let Value::Function(func) = func else {
+        return Err(format!(
+            "iskra.on: the second argument must be a function, got {}",
+            func.type_name()
+        ));
+    };
+    let id = shared.next_handler_id.get();
+    shared.next_handler_id.set(id.saturating_add(1));
+    let handlers: Table = lua
+        .named_registry_value(HANDLERS_KEY)
+        .map_err(|e| describe(&e))?;
+    handlers.set(id, func).map_err(|e| describe(&e))?;
+    shared
+        .handlers
+        .borrow_mut()
+        .push(EventHandlerSpec { id, filter: parsed });
+    shared.handlers_changed.set(true);
+    Ok(id)
+}
+
+/// `iskra.off(id)` -> whether a handler was removed.
+fn unregister_handler(lua: &Lua, shared: &Shared, id: Value) -> Result<bool, String> {
+    if shared.script_mode {
+        return Err("iskra.off: only available in config.lua inside iskra-gui".into());
+    }
+    let Some(id) = positive_id(&id) else {
+        return Err("iskra.off: expected a handler id returned by iskra.on".into());
+    };
+    let mut list = shared.handlers.borrow_mut();
+    let before = list.len();
+    list.retain(|h| h.id != id);
+    let removed = list.len() != before;
+    drop(list);
+    if removed {
+        let handlers: Table = lua
+            .named_registry_value(HANDLERS_KEY)
+            .map_err(|e| describe(&e))?;
+        handlers.set(id, Value::Nil).map_err(|e| describe(&e))?;
+        shared.handlers_changed.set(true);
+    }
+    Ok(removed)
+}
+
+fn in_gui_action(lua: &Lua, shared: &Shared, what: &str) -> mlua::Result<()> {
+    if shared.script_mode {
+        return Err(located(
+            lua,
+            format!("{what} is only available inside iskra-gui, not in `iskra do`"),
+        ));
+    }
     if shared.in_action.get() {
         Ok(())
     } else {
@@ -387,16 +707,40 @@ fn in_action(lua: &Lua, shared: &Shared, what: &str) -> mlua::Result<()> {
 /// Reads the arguments of an `iskra.window` function into what it asks of the window.
 type WindowFn = fn(MultiValue) -> Result<WindowCommand, String>;
 
-/// `iskra.window`: what an action changes about the window it runs for.
+/// `iskra.window`: what an action or event handler reads/changes about the window it runs for.
 fn window_module(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
     let window = lua.create_table()?;
+    let sid_shared = Rc::clone(shared);
+    window.set(
+        "session_id",
+        lua.create_function(move |lua, ()| {
+            in_gui_action(lua, &sid_shared, "iskra.window.session_id")?;
+            Ok(sid_shared
+                .window_session
+                .borrow()
+                .as_ref()
+                .map(|(id, _)| *id))
+        })?,
+    )?;
+    let sname_shared = Rc::clone(shared);
+    window.set(
+        "session_name",
+        lua.create_function(move |lua, ()| {
+            in_gui_action(lua, &sname_shared, "iskra.window.session_name")?;
+            Ok(sname_shared
+                .window_session
+                .borrow()
+                .as_ref()
+                .map(|(_, name)| name.clone()))
+        })?,
+    )?;
     let add = |name: &'static str, f: WindowFn| -> mlua::Result<()> {
         let shared = Rc::clone(shared);
         let what = format!("iskra.window.{name}");
         window.set(
             name,
             lua.create_function(move |lua, args: MultiValue| {
-                in_action(lua, &shared, &what)?;
+                in_gui_action(lua, &shared, &what)?;
                 let command = f(args).map_err(|e| located(lua, format!("{what}: {e}")))?;
                 shared.commands.borrow_mut().push(command);
                 Ok(())
@@ -425,12 +769,24 @@ fn window_module(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
             duration: Duration::from_secs_f64(seconds),
         })
     })?;
-    add("set_theme", |args| match args.into_iter().next() {
-        Some(Value::String(name)) => {
-            resolve_theme(&name.to_string_lossy()).map(WindowCommand::SetTheme)
-        }
-        Some(Value::Table(colors)) => theme_from_table(&colors).map(WindowCommand::SetTheme),
-        _ => Err("expected a theme name or a table of colors".into()),
+    add("set_theme", |args| {
+        let mut args = args.into_iter();
+        let palette = match args.next() {
+            Some(Value::String(name)) => resolve_theme(&name.to_string_lossy())?,
+            Some(Value::Table(colors)) => theme_from_table(&colors)?,
+            _ => return Err("expected a theme name or a table of colors".into()),
+        };
+        let opts = Opts::new(table_arg(args.next(), "options")?, &["scope"])?;
+        let scope = match opts.string("scope")?.as_deref() {
+            None | Some("global") => ThemeScope::Global,
+            Some("session") => ThemeScope::Session,
+            Some(other) => {
+                return Err(format!(
+                    "`scope` must be \"global\" or \"session\", got `{other}`"
+                ));
+            }
+        };
+        Ok(WindowCommand::SetTheme { palette, scope })
     })?;
     add("reset_theme", |_| Ok(WindowCommand::ResetTheme))?;
     add("set_chrome", |args| match args.into_iter().next() {
@@ -492,35 +848,37 @@ fn settings_tree(table: &Table) -> Result<value::Table, String> {
 }
 
 /// The request builders `api.lua` waits on. Each returns the request, or `nil, message`.
-fn host_table(lua: &Lua) -> mlua::Result<Table> {
+fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
     let host = lua.create_table()?;
-    let add = |name: &str, f: fn(MultiValue) -> Result<Pending, String>| -> mlua::Result<()> {
-        host.set(
-            name,
-            lua.create_function(move |lua, args: MultiValue| match f(args) {
-                Ok(pending) => Ok((Value::UserData(lua.create_userdata(pending)?), None)),
-                Err(problem) => Ok((Value::Nil, Some(problem))),
-            })?,
-        )
-    };
-    add("split", build_split)?;
-    add("send", build_send)?;
-    add("capture", build_capture)?;
-    add("focus", |args| {
+    let add =
+        |name: &str, f: fn(&Shared, MultiValue) -> Result<Pending, String>| -> mlua::Result<()> {
+            let shared = Rc::clone(shared);
+            host.set(
+                name,
+                lua.create_function(move |lua, args: MultiValue| match f(&shared, args) {
+                    Ok(pending) => Ok((Value::UserData(lua.create_userdata(pending)?), None)),
+                    Err(problem) => Ok((Value::Nil, Some(problem))),
+                })?,
+            )
+        };
+    add("split", |_, args| build_split(args))?;
+    add("send", |_, args| build_send(args))?;
+    add("capture", |_, args| build_capture(args))?;
+    add("focus", |_, args| {
         let pane = self_pane(&mut args.into_iter())?;
         Ok(server(WireRequest::FocusPane { pane }, Answer::Nothing))
     })?;
-    add("close", |args| {
+    add("close", |shared, args| {
         let pane = self_pane(&mut args.into_iter())?;
         Ok(server(
             WireRequest::ClosePane {
-                session: None,
+                session: shared.default_session.clone(),
                 pane: Some(pane),
             },
             Answer::Nothing,
         ))
     })?;
-    add("rename_tab", |args| {
+    add("rename_tab", |_, args| {
         let mut args = args.into_iter();
         let tab = self_tab(&mut args)?;
         let name = match args.next() {
@@ -532,30 +890,36 @@ fn host_table(lua: &Lua) -> mlua::Result<Table> {
             Answer::Nothing,
         ))
     })?;
-    add("close_tab", |args| {
+    add("close_tab", |shared, args| {
         let tab = self_tab(&mut args.into_iter())?;
         Ok(server(
             WireRequest::CloseTab {
-                session: None,
+                session: shared.default_session.clone(),
                 tab: Some(tab),
             },
             Answer::Nothing,
         ))
     })?;
-    add("new_session", build_new_session)?;
+    add("new_session", |_, args| build_new_session(args))?;
     add("new_tab", build_new_tab)?;
     add("popup", build_popup)?;
-    add("close_popup", |_| {
+    add("close_popup", |shared, _| {
         Ok(server(
-            WireRequest::ClosePopup { session: None },
+            WireRequest::ClosePopup {
+                session: shared.default_session.clone(),
+            },
             Answer::Nothing,
         ))
     })?;
-    add("overview", |_| {
+    add("overview", |_, _| {
         Ok(server(WireRequest::GetOverview, Answer::Overview))
     })?;
-    add("input", build_input)?;
-    add("pick", build_pick)?;
+    add("set_theme", build_set_theme)?;
+    add("wait", build_wait)?;
+    add("open_events", build_open_events)?;
+    add("next_event", build_next_event)?;
+    add("input", |_, args| build_input(args))?;
+    add("pick", |_, args| build_pick(args))?;
     Ok(host)
 }
 
@@ -664,14 +1028,17 @@ fn build_new_session(args: MultiValue) -> Result<Pending, String> {
     ))
 }
 
-fn build_new_tab(args: MultiValue) -> Result<Pending, String> {
+fn build_new_tab(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
     let opts = Opts::new(
         table_arg(args.into_iter().next(), "options")?,
         &["name", "session", "cwd", "cmd", "env", "focus"],
     )?;
+    let session = opts
+        .string("session")?
+        .or_else(|| shared.default_session.clone());
     Ok(server(
         WireRequest::NewTab {
-            session: opts.string("session")?,
+            session,
             name: opts.string("name")?,
             cwd: opts.string("cwd")?,
             command: opts.command("cmd")?,
@@ -682,10 +1049,10 @@ fn build_new_tab(args: MultiValue) -> Result<Pending, String> {
     ))
 }
 
-fn build_popup(args: MultiValue) -> Result<Pending, String> {
+fn build_popup(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
     let opts = Opts::new(
         table_arg(args.into_iter().next(), "options")?,
-        &["width", "height", "cwd", "cmd", "env"],
+        &["width", "height", "session", "cwd", "cmd", "env"],
     )?;
     let percent = |key: &str, default: u8| -> Result<u8, String> {
         match opts.integer(key)? {
@@ -694,9 +1061,12 @@ fn build_popup(args: MultiValue) -> Result<Pending, String> {
             Some(_) => Err(format!("`{key}` is a percentage of the window, 1 to 100")),
         }
     };
+    let session = opts
+        .string("session")?
+        .or_else(|| shared.default_session.clone());
     Ok(server(
         WireRequest::OpenPopup {
-            session: None,
+            session,
             width_pct: percent("width", 85)?,
             height_pct: percent("height", 80)?,
             cwd: opts.string("cwd")?,
@@ -705,6 +1075,200 @@ fn build_popup(args: MultiValue) -> Result<Pending, String> {
         },
         Answer::Pane,
     ))
+}
+
+fn build_set_theme(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let theme = match args.next() {
+        None | Some(Value::Nil) => None,
+        Some(Value::String(name)) => {
+            Some(palette_to_wire(&resolve_theme(&name.to_string_lossy())?))
+        }
+        Some(Value::Table(colors)) => Some(palette_to_wire(&theme_from_table(&colors)?)),
+        Some(other) => {
+            return Err(format!(
+                "expected a theme name, color table, or nil to reset; got {}",
+                other.type_name()
+            ));
+        }
+    };
+    let opts = Opts::new(table_arg(args.next(), "options")?, &["session"])?;
+    let session = opts
+        .string("session")?
+        .or_else(|| shared.default_session.clone());
+    Ok(server(
+        WireRequest::SetTheme { session, theme },
+        Answer::Nothing,
+    ))
+}
+
+fn palette_to_wire(p: &ThemePalette) -> WireTheme {
+    WireTheme {
+        foreground: p.foreground,
+        background: p.background,
+        cursor: p.cursor,
+        ansi_16: p.ansi_16,
+    }
+}
+
+fn build_wait(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
+    if !shared.script_mode {
+        return Err(
+            "only available in `iskra do`; inside config.lua use iskra.on(\"status.changed\", ...)"
+                .into(),
+        );
+    }
+    let opts = Opts::new(
+        table_arg(args.into_iter().next(), "options")?,
+        &["panes", "states", "stalled", "any", "timeout"],
+    )?;
+    let mut targets = Vec::new();
+    match opts.get("panes") {
+        Some(Value::Table(t)) => {
+            if let Some(id) = handle_id(Some(Value::Table(t.clone()))) {
+                targets.push(PaneId(id));
+            } else {
+                for item in t.sequence_values::<Value>() {
+                    let item = item.map_err(|e| describe(&e))?;
+                    let id = positive_id(&item)
+                        .or_else(|| handle_id(Some(item)))
+                        .ok_or_else(|| {
+                            "`panes` entries must be pane handles or positive ids".to_string()
+                        })?;
+                    targets.push(PaneId(id));
+                }
+            }
+        }
+        Some(other) => {
+            let id = positive_id(&other).ok_or_else(|| {
+                "`panes` must be a pane handle, pane id, or list of panes".to_string()
+            })?;
+            targets.push(PaneId(id));
+        }
+        None => return Err("`panes` is required".into()),
+    }
+    if targets.is_empty() {
+        return Err("`panes` must name at least one pane".into());
+    }
+    let mut states = Vec::new();
+    match opts.get("states") {
+        None => {
+            states.extend([
+                WireAgentState::Waiting,
+                WireAgentState::Done,
+                WireAgentState::Error,
+            ]);
+        }
+        Some(Value::String(s)) => {
+            let raw = s.to_string_lossy();
+            let st = WireAgentState::parse(&raw)
+                .ok_or_else(|| format!("unknown agent state `{raw}`"))?;
+            states.push(st);
+        }
+        Some(Value::Table(t)) => {
+            for item in t.sequence_values::<Value>() {
+                let item = item.map_err(|e| describe(&e))?;
+                let Value::String(s) = item else {
+                    return Err("`states` entries must be state names".into());
+                };
+                let raw = s.to_string_lossy();
+                let st = WireAgentState::parse(&raw)
+                    .ok_or_else(|| format!("unknown agent state `{raw}`"))?;
+                if !states.contains(&st) {
+                    states.push(st);
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "`states` must be a state name or list of names, got {}",
+                other.type_name()
+            ));
+        }
+    }
+    let stalled = opts.bool("stalled")?.unwrap_or(false);
+    let any = opts.bool("any")?.unwrap_or(true);
+    let timeout = match opts.number("timeout")? {
+        None => None,
+        Some(secs) if secs > 0.0 => Some(Duration::from_secs_f64(secs)),
+        Some(_) => return Err("`timeout` must be a positive number of seconds".into()),
+    };
+    Ok(Pending {
+        request: HostRequest::Wait(WaitRequest {
+            targets,
+            states,
+            stalled,
+            any,
+            timeout,
+        }),
+        answer: Answer::Wait,
+    })
+}
+
+fn build_open_events(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
+    if !shared.script_mode {
+        return Err("only available in `iskra do`; inside config.lua use iskra.on(...)".into());
+    }
+    let opts = Opts::new(
+        table_arg(args.into_iter().next(), "options")?,
+        &["filter", "filters", "session", "timeout"],
+    )?;
+    let mut filters = Vec::new();
+    for key in ["filter", "filters"] {
+        match opts.get(key) {
+            None => {}
+            Some(Value::String(s)) => {
+                let raw = s.to_string_lossy();
+                let norm = WireEventKind::normalize_filter(&raw)
+                    .ok_or_else(|| format!("unknown event filter `{raw}`"))?;
+                filters.push(norm);
+            }
+            Some(Value::Table(t)) => {
+                for item in t.sequence_values::<Value>() {
+                    let item = item.map_err(|e| describe(&e))?;
+                    let Value::String(s) = item else {
+                        return Err(format!("`{key}` entries must be strings"));
+                    };
+                    let raw = s.to_string_lossy();
+                    let norm = WireEventKind::normalize_filter(&raw)
+                        .ok_or_else(|| format!("unknown event filter `{raw}`"))?;
+                    filters.push(norm);
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "`{key}` must be a filter string or list of strings, got {}",
+                    other.type_name()
+                ));
+            }
+        }
+    }
+    let timeout = match opts.number("timeout")? {
+        None => None,
+        Some(secs) if secs > 0.0 => Some(Duration::from_secs_f64(secs)),
+        Some(_) => return Err("`timeout` must be a positive number of seconds".into()),
+    };
+    Ok(Pending {
+        request: HostRequest::OpenEvents(EventSub {
+            session: opts.string("session")?,
+            filters,
+            timeout,
+        }),
+        answer: Answer::EventSub,
+    })
+}
+
+fn build_next_event(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
+    if !shared.script_mode {
+        return Err("only available in `iskra do`".into());
+    }
+    let Some(sub_id) = args.into_iter().next().and_then(|v| positive_id(&v)) else {
+        return Err("invalid event subscription handle".into());
+    };
+    Ok(Pending {
+        request: HostRequest::NextEvent { sub_id },
+        answer: Answer::Event,
+    })
 }
 
 fn build_input(args: MultiValue) -> Result<Pending, String> {
@@ -1026,6 +1590,23 @@ fn answer_values(lua: &Lua, answer: &Answer, resume: Resume) -> mlua::Result<Mul
             }
             other => failed(format!("a prompt answered where {other:?} was expected")),
         },
+        Resume::Wait(outcome) => match answer {
+            Answer::Wait => (true, wait_outcome_table(lua, outcome)?).into_lua_multi(lua),
+            other => failed(format!("wait answered where {other:?} was expected")),
+        },
+        Resume::EventSub(sub_id) => match answer {
+            Answer::EventSub => (true, sub_id).into_lua_multi(lua),
+            other => failed(format!(
+                "event subscription answered where {other:?} was expected"
+            )),
+        },
+        Resume::Event(event) => match answer {
+            Answer::Event => match event {
+                Some(ev) => (true, server_event_table(lua, &ev)?).into_lua_multi(lua),
+                None => (true, Value::Nil).into_lua_multi(lua),
+            },
+            other => failed(format!("an event answered where {other:?} was expected")),
+        },
     }
 }
 
@@ -1137,4 +1718,338 @@ fn overview_table(lua: &Lua, sessions: &[SessionOverview]) -> mlua::Result<Table
         list.push(session)?;
     }
     Ok(list)
+}
+
+fn wait_outcome_table(lua: &Lua, outcome: WaitOutcome) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    match outcome {
+        WaitOutcome::TimedOut => {
+            t.set("timed_out", true)?;
+            t.set("matched", lua.create_table()?)?;
+            t.set("gone", lua.create_table()?)?;
+        }
+        WaitOutcome::Matched { matched, gone } => {
+            t.set("timed_out", false)?;
+            let matched_tbl = lua.create_table()?;
+            for (pid, st) in matched {
+                let row = agent_table(lua, &st)?;
+                row.set("pane", pid.0)?;
+                row.set("stalled", st.quiet_since_ms.is_some())?;
+                if let Some(q) = st.quiet_since_ms {
+                    row.set("quiet_since_ms", q)?;
+                }
+                matched_tbl.push(row)?;
+            }
+            let gone_tbl = lua.create_table()?;
+            for pid in gone {
+                gone_tbl.push(pid.0)?;
+            }
+            t.set("matched", matched_tbl)?;
+            t.set("gone", gone_tbl)?;
+        }
+    }
+    Ok(t)
+}
+
+fn detailed_agent_table(lua: &Lua, status: &WireAgentStatus) -> mlua::Result<Table> {
+    let t = agent_table(lua, status)?;
+    if let Some(kind) = status.kind {
+        t.set("kind", kind.as_str())?;
+    }
+    if let Some(progress) = status.progress {
+        t.set("progress", progress)?;
+    }
+    if let Some(id) = &status.id {
+        t.set("id", id.as_str())?;
+    }
+    t.set("updated_at_ms", status.updated_at_ms)?;
+    t.set("state_since_ms", status.state_since_ms)?;
+    if let Some(q) = status.quiet_since_ms {
+        t.set("quiet_since_ms", q)?;
+        t.set("stalled", true)?;
+    } else {
+        t.set("stalled", false)?;
+    }
+    Ok(t)
+}
+
+fn local_event_table(lua: &Lua, ev: &LocalEvent) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("type", ev.event_name())?;
+    let (session, session_name) = match ev {
+        LocalEvent::SessionAttached {
+            session,
+            session_name,
+        }
+        | LocalEvent::WindowFocused {
+            session,
+            session_name,
+        }
+        | LocalEvent::WindowUnfocused {
+            session,
+            session_name,
+        } => (*session, session_name.as_str()),
+    };
+    if let Some(sid) = session {
+        t.set("session", sid)?;
+    }
+    t.set("session_name", session_name)?;
+    Ok(t)
+}
+
+fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("type", ev.kind.event_name())?;
+    t.set("seq", ev.seq)?;
+    t.set("timestamp_ms", ev.timestamp_ms)?;
+    if let Some(sid) = ev.session {
+        t.set("session", sid.0)?;
+    }
+    if let Some(name) = &ev.session_name {
+        t.set("session_name", name.as_str())?;
+    }
+    t.set("session_hidden", ev.session_hidden)?;
+
+    match &ev.kind {
+        WireEventKind::SessionCreated
+        | WireEventKind::SessionClosed
+        | WireEventKind::ConfigReloaded => {}
+        WireEventKind::ClientAttached { attached_clients }
+        | WireEventKind::ClientDetached { attached_clients } => {
+            t.set("attached_clients", *attached_clients)?;
+        }
+        WireEventKind::TabCreated {
+            tab,
+            slot,
+            name,
+            pane,
+        } => {
+            t.set("tab", tab.0)?;
+            t.set("slot", *slot)?;
+            t.set("name", name.as_str())?;
+            t.set("pane", pane.0)?;
+        }
+        WireEventKind::TabClosed { tab, slot, name }
+        | WireEventKind::TabSelected { tab, slot, name } => {
+            t.set("tab", tab.0)?;
+            t.set("slot", *slot)?;
+            t.set("name", name.as_str())?;
+        }
+        WireEventKind::TabRenamed {
+            tab,
+            slot,
+            name,
+            custom,
+        } => {
+            t.set("tab", tab.0)?;
+            t.set("slot", *slot)?;
+            t.set("name", name.as_str())?;
+            t.set("custom", *custom)?;
+        }
+        WireEventKind::TabMoved {
+            tab,
+            old_slot,
+            new_slot,
+        } => {
+            t.set("tab", tab.0)?;
+            t.set("old_slot", *old_slot)?;
+            t.set("new_slot", *new_slot)?;
+        }
+        WireEventKind::PaneCreated {
+            tab,
+            pane,
+            floating,
+            cwd,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("floating", *floating)?;
+            t.set("cwd", cwd.as_deref())?;
+        }
+        WireEventKind::PaneExited {
+            tab,
+            pane,
+            floating,
+            exit_code,
+            signal,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("floating", *floating)?;
+            if let Some(code) = exit_code {
+                t.set("exit_code", *code)?;
+            }
+            if let Some(sig) = signal {
+                t.set("signal", *sig)?;
+            }
+        }
+        WireEventKind::PaneFocused {
+            tab,
+            pane,
+            previous_pane,
+            floating,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            if let Some(prev) = previous_pane {
+                t.set("previous_pane", prev.0)?;
+            }
+            t.set("floating", *floating)?;
+        }
+        WireEventKind::LayoutChanged {
+            tab,
+            zoomed,
+            pane_count,
+        } => {
+            t.set("tab", tab.0)?;
+            t.set("zoomed", *zoomed)?;
+            t.set("pane_count", *pane_count)?;
+        }
+        WireEventKind::PaneTitleChanged { tab, pane, title } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("title", title.as_str())?;
+        }
+        WireEventKind::PanePwdChanged { tab, pane, cwd } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("cwd", cwd.as_deref())?;
+        }
+        WireEventKind::PaneBell { tab, pane } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+        }
+        WireEventKind::PaneNotification {
+            tab,
+            pane,
+            title,
+            body,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("title", title.as_str())?;
+            t.set("body", body.as_str())?;
+        }
+        WireEventKind::PaneProgress {
+            tab,
+            pane,
+            state,
+            progress,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("state", state.as_str())?;
+            if let Some(p) = progress {
+                t.set("progress", *p)?;
+            }
+        }
+        WireEventKind::PaneCommandFinished {
+            tab,
+            pane,
+            exit_code,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            if let Some(code) = exit_code {
+                t.set("exit_code", *code)?;
+            }
+        }
+        WireEventKind::ProgramStatusChanged {
+            tab,
+            pane,
+            record_id,
+            cleared,
+            status,
+            effective,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("cleared", *cleared)?;
+            if let Some(id) = record_id {
+                t.set("record_id", id.as_str())?;
+            }
+            if let Some(st) = status {
+                t.set("status", detailed_agent_table(lua, st)?)?;
+            }
+            if let Some(eff) = effective {
+                t.set("effective", detailed_agent_table(lua, eff)?)?;
+            }
+            // Convenience top-level fields from `effective` (or `status` when cleared).
+            if let Some(primary) = effective.as_deref().or(status.as_deref()) {
+                t.set("state", primary.state.as_str())?;
+                t.set("app", primary.app.as_deref())?;
+                t.set("title", primary.title.as_deref())?;
+                t.set("message", primary.message.as_str())?;
+                if let Some(kind) = primary.kind {
+                    t.set("kind", kind.as_str())?;
+                }
+                if let Some(progress) = primary.progress {
+                    t.set("progress", progress)?;
+                }
+                t.set("stalled", primary.quiet_since_ms.is_some())?;
+            }
+        }
+        WireEventKind::ProgramStatusStalled { tab, pane, status } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            t.set("state", status.state.as_str())?;
+            t.set("app", status.app.as_deref())?;
+            t.set("title", status.title.as_deref())?;
+            t.set("message", status.message.as_str())?;
+            t.set("stalled", true)?;
+            if let Some(q) = status.quiet_since_ms {
+                t.set("quiet_since_ms", q)?;
+            }
+            t.set("status", detailed_agent_table(lua, status)?)?;
+        }
+        WireEventKind::AgentSessionChanged { tab, pane, session } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            if let Some(s) = session {
+                let st = lua.create_table()?;
+                st.set("app", s.app.as_str())?;
+                st.set("id", s.id.as_str())?;
+                st.set("transcript", s.transcript.as_deref())?;
+                st.set("cwd", s.cwd.as_deref())?;
+                t.set("agent_session", st)?;
+            }
+        }
+        WireEventKind::AgentTurnFinished { tab, pane, turn } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            let tt = lua.create_table()?;
+            tt.set("app", turn.app.as_deref())?;
+            tt.set("prompt", turn.prompt.as_deref())?;
+            tt.set("bytes", turn.bytes)?;
+            tt.set("truncated", turn.truncated)?;
+            t.set("turn", tt)?;
+        }
+    }
+    Ok(t)
 }
