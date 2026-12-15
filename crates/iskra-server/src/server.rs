@@ -5498,10 +5498,11 @@ impl ServerState {
                         closed_tab = Some((removed.id, removed.slot, removed.name));
                         if s.tabs.is_empty() {
                             session_empty = true;
-                        } else if tab_idx < s.active_tab_idx {
-                            s.active_tab_idx -= 1;
-                        } else if s.active_tab_idx >= s.tabs.len() {
-                            s.active_tab_idx = s.tabs.len() - 1;
+                        } else if tab_idx <= s.active_tab_idx {
+                            // A tab before the active one shifts it left. The active tab itself
+                            // gives way to the tab before it, or to the one after it when it
+                            // was the first.
+                            s.active_tab_idx = s.active_tab_idx.saturating_sub(1);
                         }
                     }
                     RemoveOutcome::Removed { next_focus } => {

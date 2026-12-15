@@ -1993,18 +1993,55 @@ fn a_window_shader_sees_the_cursor_across_panes_and_keeps_to_its_frame_rate() {
 }
 
 #[test]
-fn closing_a_sessions_last_tab_moves_the_window_to_another_session() {
-    let mut h = Harness::start("closing_a_sessions_last_tab_moves_the_window_to_another_session");
+fn closing_a_tab_lands_on_the_tab_before_it_then_after_it_then_on_another_session() {
+    let mut h = Harness::start(
+        "closing_a_tab_lands_on_the_tab_before_it_then_after_it_then_on_another_session",
+    );
     let main_pane = h.core().focused_pane.expect("attached");
     h.type_text("echo in-main\n");
     h.wait_line("in-main");
 
-    // A second session, made from the switcher.
+    // A second session, made from the switcher, with three tabs.
     h.key("ctrl+b");
     h.key("w");
     h.type_text("work\n");
     h.wait_until("the window on session work", |core, _| {
         (core.session_name == "work" && core.focused_pane != Some(main_pane)).then_some(())
+    });
+    for tabs in 2..=3 {
+        h.key("ctrl+b");
+        h.key("c");
+        h.wait_until("another tab", |core, _| {
+            (core.layout.as_ref()?.tabs.len() == tabs).then_some(())
+        });
+    }
+    let tabs = |core: &super::AppCore| {
+        let layout = core.layout.as_ref()?;
+        let ids = layout.tabs.iter().map(|t| t.id).collect::<Vec<TabId>>();
+        Some((ids, layout.active_tab))
+    };
+    let (ids, _) = tabs(h.core()).expect("layout");
+    let [first, middle, last] = ids[..] else {
+        panic!("three tabs, got {ids:?}");
+    };
+
+    // The middle tab closes: the window lands on the tab before it, not the one after.
+    h.key("ctrl+b");
+    h.key("p");
+    h.wait_until("the middle tab on screen", |core, _| {
+        (tabs(core)?.1 == middle).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("&");
+    h.wait_until("the first tab on screen", |core, _| {
+        (tabs(core)? == (vec![first, last], first)).then_some(())
+    });
+
+    // The first tab has none before it: the window lands on the one after it.
+    h.key("ctrl+b");
+    h.key("&");
+    h.wait_until("the last tab on screen", |core, _| {
+        (tabs(core)? == (vec![last], last)).then_some(())
     });
     h.type_text("echo in-work\n");
     h.wait_line("in-work");
