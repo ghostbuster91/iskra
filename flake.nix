@@ -85,6 +85,10 @@
 
             cargoLock.lockFile = ./Cargo.lock;
 
+            # Every crate's tests run, and every failure is in one log, not only the first
+            # crate's.
+            cargoTestFlags = [ "--no-fail-fast" ];
+
             nativeBuildInputs = [
               pkgs.pkg-config
             ]
