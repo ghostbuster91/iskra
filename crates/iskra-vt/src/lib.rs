@@ -1433,7 +1433,7 @@ extern "C" fn on_xtversion(
     _terminal: ffi::GhosttyTerminal,
     _userdata: *mut c_void,
 ) -> ffi::GhosttyString {
-    const VERSION: &[u8] = b"iskra 0.0.0";
+    const VERSION: &[u8] = concat!("iskra ", env!("CARGO_PKG_VERSION")).as_bytes();
     ffi::GhosttyString {
         ptr: VERSION.as_ptr(),
         len: VERSION.len(),
@@ -4048,10 +4048,11 @@ mod tests {
         let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
         term.vt_write(b"\x1b[>q");
         let writes = term.take_pty_writes();
+        let version = concat!("iskra ", env!("CARGO_PKG_VERSION")).as_bytes();
         assert!(
             writes
                 .iter()
-                .any(|w| w.windows(b"iskra 0.0.0".len()).any(|s| s == b"iskra 0.0.0")),
+                .any(|w| w.windows(version.len()).any(|s| s == version)),
             "expected XTVERSION response, got: {writes:?}"
         );
 

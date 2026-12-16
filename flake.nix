@@ -58,7 +58,7 @@
 
           iskra = pkgs.rustPlatform.buildRustPackage {
             pname = "iskra";
-            version = "0.0.0";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
             src = ./.;
 
             cargoLock.lockFile = ./Cargo.lock;
@@ -391,7 +391,7 @@
           # rather than only evaluating `packages`.
           iskra-package = pkg;
 
-          # The NixOS module wires up what it promises, and the store paths the README points
+          # The NixOS module wires up what it promises, and the store paths docs/install.md points
           # configs at exist.
           nixos-module =
             assert moduleConfig.hardware.graphics.enable;

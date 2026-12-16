@@ -1,0 +1,71 @@
+# Keyboard Shortcuts
+
+Defaults follow `tmux`: a `Ctrl+b` leader for multiplexing, plus `Ctrl+Shift` chords for the GUI-only features. Everything else passes through to the shell or editor.
+
+Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"`), and rebind or unbind anything under `[keys.direct]` and `[keys.leader_bindings]` in your config.
+
+While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is.
+
+## Direct
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+P` | Command Palette |
+| `Ctrl+Shift+S` | Session Switcher |
+| `Ctrl+Shift+A` | Jump to Next Agent Needing Attention |
+| `Ctrl+Shift+B` | Toggle Sidebar |
+| `Alt+1` - `Alt+9`, `Alt+0` | Go to Tab Slot 1 - 10 (creates it if empty) |
+| `Alt+Left/Right/Up/Down` | Focus Pane Left / Right / Up / Down |
+| `Ctrl+Left/Right/Up/Down` | Resize Pane |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste |
+| `Ctrl+Shift+F` | Search Scrollback |
+| `Ctrl+Shift+X` | Vi Copy Mode |
+| `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
+| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) or Agent Turn (OSC 7502) |
+| `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down 10 lines (`"scroll_up:<lines>"` / `"scroll_down:<lines>"` for another amount) |
+| `Shift+Home` / `Shift+End` | Jump to the Top / Bottom of Scrollback |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
+| `Ctrl+Shift+R` | Reload Config |
+| `Ctrl+Shift+O` | Toggle Diagnostic Overlay |
+
+## Leader Sequences (`Ctrl+b`, then key)
+
+| Key | Action |
+| --- | --- |
+| `%`, `\|`, `\` | Split Right |
+| `"`, `-` | Split Down |
+| `x` | Close Pane |
+| `z` | Zoom / Unzoom Pane |
+| `f`, `P` | Toggle Floating Popup |
+| `h` / `j` / `k` / `l` | Focus Pane Left / Down / Up / Right |
+| `;` | Focus the Last Pane, in any tab or session (again to come back) |
+| `H` / `J` / `K` / `L`, `Ctrl`/`Alt`+arrows | Resize Pane |
+| `S` | Swap Pane With… (label every pane in the tab, press one or click it; swaps immediately with 2 panes) |
+| `=`, `E` | Equalize Pane Sizes in the Tab |
+| `c` | New Tab |
+| `n` / `p` | Next / Previous Tab |
+| `1` - `9`, `0` | Go to Tab Slot 1 - 10 |
+| `,` | Rename Tab |
+| `&` | Close Tab |
+| `w` | Session Switcher |
+| `d` | Detach |
+| `a` | Jump to Next Agent Needing Attention |
+| `i` | Open Unified Inbox Modal (approvals, queued questions, agent mail, errors, finished turns) |
+| `F` | Fork Agent Session in a Split |
+| `W` | Fork Agent into a New Worktree (or open a fresh worktree when the pane has no agent) |
+| `A` | Open a New Worktree Without Forking the Agent |
+| `V` | Review Changes in a Separate Agent Split |
+| `X` | Hand Off Agent Session to Another Agent |
+| `M` | Merge / Finish Current Worktree (`iskra wt finish`) |
+| `b` / `B` | Toggle / Focus Sidebar |
+| `:` | Command Palette |
+| `[` | Vi Copy Mode |
+| Arrows | Vi Copy Mode, moving the cursor one step that way (bind `"left" = "focus_left"` etc. under `[keys.leader_bindings]` to focus panes instead) |
+| `/` | Search Scrollback |
+| `s` | Flash Jump Labels |
+| `u` | Hints |
+| `r` | Reload Config |
+| `?`, `o` | Toggle Diagnostic Overlay |
+| `Ctrl+b` | Send literal `Ctrl+b` to the terminal |
+

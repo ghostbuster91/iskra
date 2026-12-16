@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cosmic-text",
  "iskra-gui",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "iskra-config",
  "iskra-lua",
@@ -881,14 +881,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-config"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "iskra-proto",
 ]
 
 [[package]]
 name = "iskra-gui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "calloop",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-lua"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "iskra-config",
  "iskra-proto",
@@ -919,14 +919,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-nvim"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "iskra-proto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "postcard",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "calloop",
  "iskra-config",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-vt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "memchr",
  "pkg-config",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-wlinput"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "wayland-client",
  "wayland-protocols-misc",
