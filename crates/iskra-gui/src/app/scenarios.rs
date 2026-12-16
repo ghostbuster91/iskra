@@ -552,17 +552,11 @@ fn the_leader_key_splits_the_pane_and_moves_focus_back() {
 #[test]
 fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     let mut h = Harness::start("pane_keys_reach_a_passthrough_program_instead_of_moving_focus");
-    // `fakevim` stands in for Neovim: a script (so its process is named `fakevim` before it
-    // prints anything) running `cat -v`, which shows the keys it gets.
+    // `fakevim` stands in for Neovim: a shell under that name (so its process is named
+    // `fakevim` before it prints anything) running `cat -v`, which shows the keys it gets.
     let dir = std::env::temp_dir().join(format!("iskra-fakevim-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let fakevim = dir.join("fakevim");
-    std::fs::write(&fakevim, "#!/bin/sh\necho ready\ncat -v\n").expect("write fakevim");
-    std::fs::set_permissions(
-        &fakevim,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .expect("chmod fakevim");
+    let fakevim = iskra_server::testing::program_named(&dir, "fakevim");
     h.edit_config("[keys]\npassthrough = [\"fakevim\"]\n");
     let left = h.core().focused_pane.expect("attached");
     h.key("ctrl+b");
@@ -578,7 +572,10 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     };
     let before = widths(&h);
 
-    h.type_text(&format!("{}\n", fakevim.display()));
+    h.type_text(&format!(
+        "{} -c 'echo ready; cat -v; :'\n",
+        fakevim.display()
+    ));
     h.wait_line("ready");
 
     // Alt+Left and Ctrl+Left go to it instead of moving focus or resizing.

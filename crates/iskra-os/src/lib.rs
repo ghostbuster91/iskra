@@ -314,7 +314,64 @@ mod imp {
         path_from(bytes)
     }
 
+    /// The kernel's own name for a process is its binary's, whatever it was started as:
+    /// `sleep` from a multi-call binary is `coreutils`, and a program installed as a symlink
+    /// to a versioned file is that version. What it was started as is in its arguments.
     pub fn process_name(pid: i32) -> Option<String> {
+        argv0(pid)
+            .and_then(|argv0| invoked_name(&argv0))
+            .or_else(|| executable_name(pid))
+    }
+
+    /// `argv[0]` of `pid`, from `KERN_PROCARGS2`: the argument count, the executable's path,
+    /// padding, then the arguments, each NUL-terminated.
+    fn argv0(pid: i32) -> Option<String> {
+        let mut arg_max: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        // SAFETY: `arg_max` is valid for writes of `len` bytes, and `mib` names an integer.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&raw mut arg_max).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        // Zeroed pages are not touched until the kernel writes to them.
+        let mut buf = vec![0u8; usize::try_from(arg_max).ok()?];
+        let mut len = buf.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: `buf` is valid for writes of `len` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let (argc, rest) = buf.get(..len)?.split_first_chunk::<4>()?;
+        if i32::from_ne_bytes(*argc) < 1 {
+            return None;
+        }
+        let after_path = rest.get(rest.iter().position(|&b| b == 0)?..)?;
+        let args = after_path.get(after_path.iter().position(|&b| b != 0)?..)?;
+        let end = args.iter().position(|&b| b == 0).unwrap_or(args.len());
+        String::from_utf8(args.get(..end)?.to_vec()).ok()
+    }
+
+    fn executable_name(pid: i32) -> Option<String> {
         let mut buf = [0u8; 256];
         // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
         let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -437,6 +494,20 @@ mod imp {
     }
 }
 
+/// The name a program was started as, from its `argv[0]`: the file name without its directory
+/// and without the `-` a login shell is given. `None` for what is not a name, as when a program
+/// has written a title over its arguments (`tmux: server`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn invoked_name(argv0: &str) -> Option<String> {
+    // A title can hold a path of its own, so it is looked for before the name is cut out.
+    if argv0.contains(':') {
+        return None;
+    }
+    let name = argv0.rsplit('/').next().unwrap_or(argv0);
+    let name = name.strip_prefix('-').unwrap_or(name);
+    (!name.is_empty() && !name.contains(' ')).then(|| name.to_string())
+}
+
 /// The binary a process runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExe {
@@ -457,7 +528,9 @@ pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     (pid > 0).then(|| imp::process_cwd(pid)).flatten()
 }
 
-/// Short name of the program `pid` runs (`comm` on Linux).
+/// Short name of the program `pid` runs, as it was started: `comm` on Linux, the last part of
+/// `argv[0]` on macOS. They agree except for a script run through its `#!` line, which is named
+/// after the script on Linux and after its interpreter on macOS.
 pub fn process_name(pid: i32) -> Option<String> {
     (pid > 0).then(|| imp::process_name(pid)).flatten()
 }
@@ -543,6 +616,18 @@ mod tests {
         }
         assert!(name.is_some());
         assert_eq!(name, forked_child_name());
+    }
+
+    #[test]
+    fn a_program_is_named_as_it_was_started() {
+        assert_eq!(invoked_name("sleep").as_deref(), Some("sleep"));
+        assert_eq!(invoked_name("/opt/bin/nvim").as_deref(), Some("nvim"));
+        // A login shell.
+        assert_eq!(invoked_name("-zsh").as_deref(), Some("zsh"));
+        // A title written over the arguments, and nothing at all.
+        assert_eq!(invoked_name("tmux: server (/tmp/tmux-501/default)"), None);
+        assert_eq!(invoked_name(""), None);
+        assert_eq!(invoked_name("/usr/bin/"), None);
     }
 
     #[test]
