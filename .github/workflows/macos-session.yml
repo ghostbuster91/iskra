@@ -4,16 +4,15 @@
 #
 # It turns on Screen Sharing on a hosted runner, joins it to your tailnet, builds the checked-out
 # ref, and then waits for an hour. Connect a VNC client to the address the "Connect" step prints,
-# port 5900, as user `runner` with the session password. `touch ~/done` in the session ends it
-# early.
+# port 5900, with the session password (a VNC password; there is no user name). `touch ~/done` in
+# the session ends it early.
 #
 # Setup, once (Settings -> Secrets and variables -> Actions):
 #   HEADSCALE_URL           the Headscale server the tailnet is run by, e.g. https://hs.example.org
 #   TAILSCALE_AUTHKEY       a pre-auth key for it:
 #                           headscale preauthkeys create --ephemeral --reusable --user <user>
-#   MACOS_SESSION_PASSWORD  what the `runner` account's password is set to for the session. A
-#                           client that asks for a VNC password instead takes its first 8
-#                           characters.
+#   MACOS_SESSION_PASSWORD  the VNC password for the session, at most 8 characters (the
+#                           protocol's limit; anything after that is dropped).
 #
 # The desktop is reachable from your tailnet only; it is never given a public address.
 name: macOS session
@@ -50,18 +49,26 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      # The runner's desktop session belongs to `runner`. Screen Sharing asks for that account's
-      # password; clients that only speak plain VNC use the legacy one.
+      # The runner is logged in to its desktop as `runner`, whose password nobody knows and
+      # `dscl` will not change without. A legacy VNC password gets a client onto that desktop
+      # without one.
       - name: Turn on Screen Sharing
         env:
           SESSION_PASSWORD: ${{ secrets.MACOS_SESSION_PASSWORD }}
         run: |
-          sudo dscl . -passwd /Users/runner "$SESSION_PASSWORD"
-          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
-            -activate -configure -access -on -allowAccessFor -allUsers -privs -all \
-            -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "${SESSION_PASSWORD:0:8}" \
-            -restart -agent
           sw_vers
+          kickstart=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+          sudo "$kickstart" -activate -configure -access -on -restart -agent -privs -all \
+            -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "${SESSION_PASSWORD:0:8}" || true
+          sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+          # A display that went to sleep is a black screen to the client.
+          sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
+          nohup caffeinate -dimsu >/dev/null 2>&1 &
+          for _ in $(seq 1 30); do
+            nc -z 127.0.0.1 5900 && break
+            sleep 1
+          done
+          nc -z 127.0.0.1 5900 || { echo "::error::Screen Sharing is not listening on port 5900"; exit 1; }
 
       # The stock client, pointed at Headscale. The server's address is a secret so that it is
       # masked in the logs of a public repository.
@@ -75,7 +82,7 @@ jobs:
         run: |
           {
             echo "### Desktop is up"
-            echo "VNC to \`$(tailscale ip -4):5900\` (node \`iskra-macos-session\`), user \`runner\`."
+            echo "VNC to \`$(tailscale ip -4):5900\` (node \`iskra-macos-session\`) with the session password."
             echo "The build runs next; \`$GITHUB_WORKSPACE/target/release/iskra-gui\` appears when it is done."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
