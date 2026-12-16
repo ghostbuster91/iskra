@@ -3327,8 +3327,10 @@ fn project_sessions_and_new_tab_cwd() {
         (p != tab1_pane).then_some(())
     });
     h.wait_prompt();
-    h.type_text("pwd\n");
-    h.wait_line(&other_s);
+    // The split is half the window wide, where the full path wraps onto a second row once the
+    // temp dir or the pid in it is long enough, so ask for the directory's name alone.
+    h.type_text("basename \"$PWD\"\n");
+    h.wait_line("worktree-other");
 
     // Opening a new tab (`Ctrl+b c`) lands in the session root (`alpha_s`), not `other_s`.
     let split_pane = h.core().focused_pane.expect("split pane");
