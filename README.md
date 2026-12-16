@@ -3,6 +3,8 @@
 A GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in, made for running many coding agents side by side. Built in Rust on [`libghostty-vt`](https://ghostty.org), `wgpu` and Vulkan.
 
 > **Status:** pre-release (`0.0.0`), Linux + Wayland only, used daily by its author. The wire protocol changes often; the client and daemon check `PROTOCOL_VERSION`, so a new client never talks to an old daemon.
+>
+> **Agents:** built for and tested with [Claude Code](#claude-code-plugin--hooks), the only harness with a full plugin (status, turns, fork / review / handoff). Any other agent can report its status through `OSC 7501` or `iskra set-status`, and Codex, opencode, kilo, qwen-code and pi have built-in defaults, but none of them has been tested. Reports and fixes are welcome.
 
 ![iskra workspace with Neovim, coding agent, and shell splits](docs/screenshots/workspace.png)
 
