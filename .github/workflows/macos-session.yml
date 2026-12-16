@@ -1,0 +1,113 @@
+# A macOS desktop to try `iskra-gui` on by hand: the AppKit shell has no automated smoke
+# (ADR-0027), so this is where it is looked at. Started by hand only; nothing here runs on a push.
+#
+# It turns on Screen Sharing on a hosted runner, joins it to your tailnet, builds the checked-out
+# ref, and then waits. Connect a VNC client to the address the "Connect" step prints, port 5900,
+# as user `runner` with the session password. `touch ~/done` in the session ends it early.
+#
+# Setup, once (Settings -> Secrets and variables -> Actions):
+#   HEADSCALE_URL           the Headscale server the tailnet is run by, e.g. https://hs.example.org
+#   TAILSCALE_AUTHKEY       a pre-auth key for it:
+#                           headscale preauthkeys create --ephemeral --reusable --user <user>
+#   MACOS_SESSION_PASSWORD  what the `runner` account's password is set to for the session. A
+#                           client that asks for a VNC password instead takes its first 8
+#                           characters.
+#
+# The desktop is reachable from your tailnet only; it is never given a public address.
+# GitHub lists a manually started workflow only once its file is on the default branch. From
+# there, run it on any branch that also has the file:
+#   gh workflow run macos-session.yml --ref <branch> -f minutes=90
+name: macOS session
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long to keep the desktop up after the build
+        default: "60"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  session:
+    name: desktop (aarch64-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 300
+    steps:
+      # Before anything slow: without these there is nothing to connect to.
+      - name: Check secrets
+        env:
+          HEADSCALE_URL: ${{ secrets.HEADSCALE_URL }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          SESSION_PASSWORD: ${{ secrets.MACOS_SESSION_PASSWORD }}
+        run: |
+          missing=0
+          [ -n "$HEADSCALE_URL" ] || { echo "::error::the HEADSCALE_URL secret is not set"; missing=1; }
+          [ -n "$TAILSCALE_AUTHKEY" ] || { echo "::error::the TAILSCALE_AUTHKEY secret is not set"; missing=1; }
+          [ -n "$SESSION_PASSWORD" ] || { echo "::error::the MACOS_SESSION_PASSWORD secret is not set"; missing=1; }
+          exit "$missing"
+
+      - uses: actions/checkout@v7
+
+      # The runner's desktop session belongs to `runner`. Screen Sharing asks for that account's
+      # password; clients that only speak plain VNC use the legacy one.
+      - name: Turn on Screen Sharing
+        env:
+          SESSION_PASSWORD: ${{ secrets.MACOS_SESSION_PASSWORD }}
+        run: |
+          sudo dscl . -passwd /Users/runner "$SESSION_PASSWORD"
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on -allowAccessFor -allUsers -privs -all \
+            -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "${SESSION_PASSWORD:0:8}" \
+            -restart -agent
+          sw_vers
+
+      # The stock client, pointed at Headscale. The server's address is a secret so that it is
+      # masked in the logs of a public repository.
+      - uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          args: --login-server=${{ secrets.HEADSCALE_URL }}
+          hostname: iskra-macos-session
+
+      - name: Connect
+        run: |
+          {
+            echo "### Desktop is up"
+            echo "VNC to \`$(tailscale ip -4):5900\` (node \`iskra-macos-session\`), user \`runner\`."
+            echo "The build runs next; \`$GITHUB_WORKSPACE/target/release/iskra-gui\` appears when it is done."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: cachix/cachix-action@v18
+        with:
+          name: iskra
+          skipPush: true
+
+      # No tests here, and a failed build does not end the session: the desktop is as useful for
+      # finding out why. `nix develop -c cargo build ...` in Terminal builds again.
+      - name: Build
+        continue-on-error: true
+        run: nix develop -c cargo build --release --workspace
+
+      - name: Keep the desktop up
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          echo "Run it from Terminal: $GITHUB_WORKSPACE/target/release/iskra-gui"
+          echo "Logs: ~/.local/state/iskra/. End the session with: touch ~/done"
+          case "$MINUTES" in
+            "" | *[!0-9]*) MINUTES=60 ;;
+          esac
+          end=$(( $(date +%s) + MINUTES * 60 ))
+          until [ -e "$HOME/done" ] || [ "$(date +%s)" -ge "$end" ]; do
+            sleep 15
+          done
