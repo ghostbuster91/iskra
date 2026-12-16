@@ -482,9 +482,10 @@ mod tests {
             let mut got = Vec::new();
             srv_peer.read_to_end(&mut got).unwrap();
             assert_eq!(got, expected);
-            // After seeing half-close from stdin EOF, server writes reply and closes.
+            // After seeing half-close from stdin EOF, server writes reply and closes. (Not
+            // `shutdown`: macOS answers ENOTCONN to it once the peer has shut down its side.)
             srv_peer.write_all(&got).unwrap();
-            srv_peer.shutdown(Shutdown::Both).unwrap();
+            drop(srv_peer);
         });
 
         let writer = std::thread::spawn(move || {
