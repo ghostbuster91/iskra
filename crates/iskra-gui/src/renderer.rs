@@ -447,6 +447,40 @@ pub struct GpuRenderer {
     last_timings: RenderTimings,
 }
 
+/// What one wgpu backend offers for the window.
+struct BackendProbe {
+    instance: wgpu::Instance,
+    /// The surface and the adapter chosen to present to it.
+    opened: Option<(wgpu::Surface<'static>, wgpu::Adapter)>,
+}
+
+/// Every device `instance` lists, for the message when none of them is a hardware GPU.
+fn devices(instance: &wgpu::Instance) -> String {
+    let names = instance
+        .enumerate_adapters(wgpu::Backends::all())
+        .iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            format!("{} ({:?})", info.name, info.device_type)
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "no devices".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Runs `f`, turning a panic into `None` without a panic report. `wgpu-hal` 25 unwraps a missing
+/// EGL display instead of returning an error.
+fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    std::panic::set_hook(hook);
+    out
+}
+
 impl GpuRenderer {
     /// # Safety
     /// `display_ptr` and `surface_ptr` must remain valid until `GpuRenderer` is dropped.
@@ -466,37 +500,54 @@ impl GpuRenderer {
         // One backend per `wgpu::Instance`, Vulkan first. An instance asked for both sets up EGL
         // even when Vulkan works, and `wgpu-hal` panics there when `libEGL` has no driver behind
         // it (a Nix build on another distro with only Vulkan drivers wired up).
-        let open = |backends: wgpu::Backends| -> Option<(wgpu::Surface<'static>, wgpu::Adapter)> {
+        let open = |backends: wgpu::Backends| -> BackendProbe {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
                 ..Default::default()
             });
-            let surface = unsafe {
+            let opened = unsafe {
                 instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle,
                     raw_window_handle,
                 })
             }
-            .ok()?;
-            let adapter =
+            .ok()
+            .and_then(|surface| {
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: false,
                 }))
-                .ok()?;
-            Some((surface, adapter))
+                .ok()
+                .map(|adapter| (surface, adapter))
+            });
+            BackendProbe { instance, opened }
         };
         let is_software = |(_, adapter): &(wgpu::Surface<'static>, wgpu::Adapter)| {
             adapter.get_info().device_type == wgpu::DeviceType::Cpu
         };
-        // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
-        let (surface, adapter) = match open(wgpu::Backends::VULKAN) {
-            Some(vulkan) if !is_software(&vulkan) => vulkan,
-            vulkan => open(wgpu::Backends::GL)
-                .filter(|gl| vulkan.is_none() || !is_software(gl))
-                .or(vulkan)
-                .expect("find a Vulkan or GL adapter that can present to the window"),
+        let vulkan = open(wgpu::Backends::VULKAN);
+        let (surface, adapter) = match vulkan.opened {
+            Some(opened) if !is_software(&opened) => opened,
+            // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
+            software => {
+                let gl = catch_quietly(|| open(wgpu::Backends::GL));
+                let found = format!(
+                    "Vulkan: {}; GL: {}",
+                    devices(&vulkan.instance),
+                    gl.as_ref()
+                        .map_or("no EGL driver".to_string(), |gl| devices(&gl.instance)),
+                );
+                let opened = gl
+                    .and_then(|gl| gl.opened)
+                    .filter(|gl| software.is_none() || !is_software(gl))
+                    .or(software)
+                    .unwrap_or_else(|| panic!("no GPU driver can draw to the window ({found})"));
+                if is_software(&opened) {
+                    eprintln!("iskra-gui: no hardware GPU driver, rendering on the CPU ({found})");
+                }
+                opened
+            }
         };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
