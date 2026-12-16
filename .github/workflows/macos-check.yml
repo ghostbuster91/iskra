@@ -1,0 +1,39 @@
+# The check `main` gets from the CI workflow (`nix flake check`: cargo test, fmt, clippy and the
+# zsh completion check, then the packages users install), on macOS only and on every push to the
+# `macos` branch, where the AppKit shell is worked on (ADR-0031). CI itself runs on pull requests
+# and on `main`. Nothing is pushed to the Cachix cache from here.
+name: macOS check
+
+on:
+  push:
+    branches: [macos]
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nix:
+    name: nix (aarch64-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: cachix/cachix-action@v18
+        with:
+          name: iskra
+          skipPush: true
+
+      - name: Test
+        run: nix flake check --print-build-logs --keep-going
+
+      - name: Build packages
+        run: nix build --print-build-logs --no-link .#iskra .#cli .#claude-plugin
