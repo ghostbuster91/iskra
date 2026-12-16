@@ -382,10 +382,21 @@ impl Harness {
         &self.watched_config_files
     }
 
-    /// Wait until some row of the focused pane, trimmed, equals `line`.
+    /// Wait until some row of the focused pane, trimmed, equals `line` and the cursor has left
+    /// that row. The tty hands a line's text and its line break to the server separately, so a
+    /// row can show complete while the cursor is still at its end, one row above where the next
+    /// step expects it.
     pub fn wait_line(&mut self, line: &str) {
         let what = format!("a screen line {line:?}");
-        self.wait_screen(&what, |screen| screen.lines().any(|row| row.trim() == line));
+        self.wait_until(&what, |core, _| {
+            let pane = core.focused_pane?;
+            let cursor_row = core.frames.get(&pane)?.cursor.map(|c| usize::from(c.y));
+            pane_text(core, pane)
+                .lines()
+                .enumerate()
+                .any(|(row, text)| text.trim() == line && Some(row) != cursor_row)
+                .then_some(())
+        });
     }
 
     /// Press and release one chord, e.g. `"ctrl+shift+h"`, `"tab"`, `"a"`, `"?"`.
