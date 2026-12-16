@@ -7,8 +7,7 @@
 
 `config.lua` (ADR-0022) is evaluated once and thrown away. Users want more from it: a key that
 builds a whole workspace (an agent, its reviewer, a log tail and a shell, each told the others'
-pane ids), asks a question on the way, and recolors the window while an agent waits
-([`docs/plans/lua-02-actions-and-window-api.md`](../plans/lua-02-actions-and-window-api.md)).
+pane ids), asks a question on the way, and recolors the window while an agent waits.
 
 Such a script talks to the daemon many times and to the user at least once, and the GUI must not
 stop drawing frames while it does:
@@ -73,4 +72,4 @@ stop drawing frames while it does:
   the daemon answers every `Request`, and a lost connection ends the GUI.
 - Anything new an action may ask of the daemon is a `WireRequest` (a protocol bump) and a builder
   in `iskra-lua`; anything new it may do to the window is a `WindowCommand`.
-- Event handlers (`iskra.on`, plan part 3) can reuse the same scheduler.
+- Event handlers (`iskra.on`, [ADR-0024](0024-lua-event-handlers-session-themes-and-do.md)) can reuse the same scheduler.

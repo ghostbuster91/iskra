@@ -6,9 +6,9 @@
 ## Context
 
 `config.toml` has no variables, conditions or includes. Users who keep one config across machines,
-or derive chrome colors from a theme, want a programmable config, and the plan
-([`docs/plans/lua-01-static-config.md`](../plans/lua-01-static-config.md) and its two follow-ups)
-leads on to Lua actions and event handlers. Lua 5.4 through `mlua` is the obvious runtime: small,
+or derive chrome colors from a theme, want a programmable config, and it leads on to Lua actions
+([ADR-0023](0023-lua-actions-as-coroutines-in-the-gui.md)) and event handlers
+([ADR-0024](0024-lua-event-handlers-session-themes-and-do.md)). Lua 5.4 through `mlua` is the obvious runtime: small,
 embeddable, and what Neovim users already write.
 
 Three things constrain where it may run:

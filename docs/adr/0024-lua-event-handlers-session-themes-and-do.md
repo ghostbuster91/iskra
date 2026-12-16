@@ -7,8 +7,7 @@
 
 Parts 1 and 2 of the Lua layer ([ADR-0022](0022-client-side-lua-config.md),
 [ADR-0023](0023-lua-actions-as-coroutines-in-the-gui.md)) gave users `config.lua` and
-key/palette-triggered `iskra.action(...)` coroutines in `iskra-gui`. Three gaps remained
-([`docs/plans/lua-03-events-and-cli.md`](../plans/lua-03-events-and-cli.md)):
+key/palette-triggered `iskra.action(...)` coroutines in `iskra-gui`. Three gaps remained:
 
 1. **Reactions without polling:** Tinting the active border when an agent enters `waiting`,
    styling chrome differently for a `prod-*` session, or toasting when a long-running pane exits
