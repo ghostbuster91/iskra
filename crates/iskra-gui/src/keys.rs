@@ -68,6 +68,8 @@ pub enum LocalAction {
     /// focused pane through the `iskra` CLI (Slice 8F).
     AgentCli(AgentCliKind),
     SessionSwitcher,
+    OpenProject,
+    SetSessionCwd,
     CommandPalette,
     /// List the toasts shown so far; Enter copies one.
     ToastHistory,
@@ -146,6 +148,8 @@ impl LocalAction {
             | Self::CloseSidebar
             | Self::FocusSidebar
             | Self::SessionSwitcher
+            | Self::OpenProject
+            | Self::SetSessionCwd
             | Self::CommandPalette
             | Self::Equalize => Unchanged,
 
@@ -217,6 +221,8 @@ pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::HandoffAgent => Some(LocalAction::AgentCli(AgentCliKind::Handoff)),
         ConfigAction::FinishWorktree => Some(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
         ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
+        ConfigAction::OpenProject => Some(LocalAction::OpenProject),
+        ConfigAction::SetSessionCwd => Some(LocalAction::SetSessionCwd),
         ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
         ConfigAction::ToastHistory => Some(LocalAction::ToastHistory),
         ConfigAction::CloseTab => Some(LocalAction::CloseTab),
@@ -646,6 +652,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
             "&" => return Some(LocalAction::CloseTab),
             "f" | "P" => return Some(LocalAction::TogglePopup),
             "?" | "o" => return Some(LocalAction::ToggleOverlay),
+            "O" => return Some(LocalAction::OpenProject),
             "F" => return Some(LocalAction::AgentCli(AgentCliKind::Fork)),
             "W" => return Some(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
             "A" => return Some(LocalAction::AgentCli(AgentCliKind::NewWorktree)),
@@ -753,6 +760,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
         (Key::Semicolon, true) => Some(LocalAction::CommandPalette),
         (Key::Digit7, true) => Some(LocalAction::CloseTab),
         (Key::Slash, true) | (Key::KeyO, false) => Some(LocalAction::ToggleOverlay),
+        (Key::KeyO, true) => Some(LocalAction::OpenProject),
         (Key::KeyF, true) => Some(LocalAction::AgentCli(AgentCliKind::Fork)),
         (Key::KeyW, true) => Some(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
         (Key::KeyA, true) => Some(LocalAction::AgentCli(AgentCliKind::NewWorktree)),

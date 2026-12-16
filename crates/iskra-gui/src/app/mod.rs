@@ -54,6 +54,7 @@ use crate::palette::{ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, Palett
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
 use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
+use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
     CURSOR_ALPHA_FOCUSED, CURSOR_ALPHA_UNFOCUSED, GpuRenderer, HoveredLink, SceneChrome,
     SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight, cursor_rect,
@@ -364,6 +365,8 @@ pub struct AppCore {
     pub text: TextEngine,
     pub client: ServerClient,
     pub session_name: String,
+    /// Optional root directory of the attached session (ADR-0025).
+    pub session_cwd: Option<String>,
     /// Set when attached through `iskra remote <host>` (ADR-0014): shown in the window title,
     /// and send-to-agent never spills into local context files the remote agent can't read.
     pub remote_host: Option<String>,
@@ -675,6 +678,7 @@ impl AppCore {
             text,
             client,
             session_name,
+            session_cwd: None,
             remote_host,
             server_log,
             focused_pane: None,
@@ -1886,6 +1890,7 @@ impl AppCore {
             let _ = self.client.send(&ClientMsg::SwitchSession {
                 session: session.to_string(),
                 create_if_missing: false,
+                cwd: None,
                 viewport,
             });
         }
@@ -2037,6 +2042,99 @@ impl AppCore {
             }
         }
         self.request_redraw();
+    }
+
+    /// Handle an asynchronous reply from `iskra projects list` / `iskra projects mkdir`.
+    pub fn handle_project_worker_event(&mut self, ev: ProjectWorkerEvent) {
+        match ev {
+            ProjectWorkerEvent::Listed(Ok(list)) => {
+                self.modal = Some(UiModal::open_project_picker(list));
+            }
+            ProjectWorkerEvent::Listed(Err(msg)) => {
+                self.show_toast("Open project failed", msg, Duration::from_secs(5));
+            }
+            ProjectWorkerEvent::Created(Ok(created)) => {
+                let session = self.pick_project_session_name(&created.name);
+                let viewport = self.viewport();
+                let _ = self.client.send(&ClientMsg::SwitchSession {
+                    session,
+                    create_if_missing: true,
+                    cwd: Some(created.path.clone()),
+                    viewport,
+                });
+                if created.created_dir {
+                    self.show_toast("Project created", created.path, Duration::from_secs(3));
+                }
+            }
+            ProjectWorkerEvent::Created(Err(msg)) => {
+                self.show_toast("Create project failed", msg, Duration::from_secs(5));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn pick_project_session_name(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        let base = if trimmed.is_empty() {
+            "project".to_string()
+        } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            format!("p-{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        let in_use = |candidate: &str| {
+            self.session_name == candidate
+                || self.sidebar.overview.iter().any(|s| s.name == candidate)
+        };
+        if !in_use(&base) {
+            return base;
+        }
+        for n in 2..=1000 {
+            let candidate = format!("{base}-{n}");
+            if !in_use(&candidate) {
+                return candidate;
+            }
+        }
+        base
+    }
+
+    fn handle_open_project_pick(
+        &mut self,
+        projects: &[ProjectEntry],
+        values: &[String],
+        indices: &[usize],
+    ) {
+        if let Some(&idx) = indices.first()
+            && let Some(proj) = projects.get(idx)
+        {
+            let viewport = self.viewport();
+            if let Some(existing) = &proj.session {
+                let _ = self.client.send(&ClientMsg::SwitchSession {
+                    session: existing.clone(),
+                    create_if_missing: false,
+                    cwd: None,
+                    viewport,
+                });
+            } else {
+                let session = self.pick_project_session_name(&proj.name);
+                let _ = self.client.send(&ClientMsg::SwitchSession {
+                    session,
+                    create_if_missing: true,
+                    cwd: Some(proj.path.clone()),
+                    viewport,
+                });
+            }
+            return;
+        }
+        // Dynamic `+ Create <name>` entry (at `idx == projects.len()`): resolve & `mkdir -p` via CLI.
+        if let Some(query) = values.first() {
+            let trimmed = query.trim();
+            if !trimmed.is_empty() {
+                self.effects.push(PlatformEffect::CreateProjectDir {
+                    query: trimmed.to_string(),
+                });
+            }
+        }
     }
 
     pub fn handle_notifier_event(&mut self, ev: NotifierEvent) {
@@ -2261,6 +2359,7 @@ impl AppCore {
                     let _ = self.client.send(&ClientMsg::SwitchSession {
                         session: name,
                         create_if_missing: false,
+                        cwd: None,
                         viewport,
                     });
                 }
@@ -2280,6 +2379,7 @@ impl AppCore {
                     let _ = self.client.send(&ClientMsg::SwitchSession {
                         session: session_name,
                         create_if_missing: false,
+                        cwd: None,
                         viewport,
                     });
                 } else {
@@ -2770,10 +2870,12 @@ impl AppCore {
             ServerMsg::Attached {
                 session,
                 session_name,
+                session_cwd,
                 pane,
                 ..
             } => {
                 self.session_name = session_name.clone();
+                self.session_cwd = session_cwd.clone();
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
                 // Text asked for in the old session is no longer wanted; pastes and Lua actions
@@ -2811,10 +2913,12 @@ impl AppCore {
                 self.dispatch_lua_local_event(&LocalEvent::SessionAttached {
                     session: Some(session.0),
                     session_name,
+                    cwd: session_cwd,
                 });
             }
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
+                self.session_cwd = layout.session_cwd.clone();
                 if let Some(lua) = self.lua.as_ref() {
                     lua.set_window_session(Some((layout.session.0, layout.session_name.clone())));
                 }
@@ -4391,6 +4495,7 @@ impl AppCore {
                 let _ = self.client.send(&ClientMsg::SwitchSession {
                     session: name,
                     create_if_missing: true,
+                    cwd: None,
                     viewport,
                 });
                 self.request_redraw();
@@ -4793,10 +4898,14 @@ impl AppCore {
                                 let _ = self.client.send(&ClientMsg::SwitchSession {
                                     session: name,
                                     create_if_missing: true,
+                                    cwd: None,
                                     viewport,
                                 });
                             }
                         }
+                    }
+                    ModalOrigin::OpenProject(projects) => {
+                        self.handle_open_project_pick(&projects, &values, &indices);
                     }
                     ModalOrigin::RenameTab(tab) => {
                         if let Some(raw) = values.first() {
@@ -5376,6 +5485,21 @@ impl AppCore {
                 let _ = self.client.send(&ClientMsg::GetOverview);
                 self.request_redraw();
             }
+            LocalAction::OpenProject if action == WireKeyAction::Press => {
+                self.mouse_drag = None;
+                self.effects.push(PlatformEffect::ListProjects);
+            }
+            LocalAction::SetSessionCwd if action == WireKeyAction::Press => {
+                let _ = self.client.send(&ClientMsg::SetSessionCwd {
+                    session: None,
+                    cwd: iskra_proto::WireSessionCwd::FromPane(None),
+                });
+                self.show_toast(
+                    "Session root updated",
+                    "Pinned focused pane directory",
+                    Duration::from_secs(3),
+                );
+            }
             LocalAction::CommandPalette if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
                 let leader = self.keys.leader_label();
@@ -5502,6 +5626,7 @@ impl AppCore {
             });
         ActionContext {
             session: Some((layout.session.0, layout.session_name.clone())),
+            session_cwd: layout.session_cwd.clone(),
             tab,
             pane,
         }
@@ -5871,6 +5996,19 @@ impl AppCore {
                 if self.window_override.shader.take().is_some() {
                     self.load_custom_shader();
                 }
+            }
+            WindowCommand::SwitchSession {
+                session,
+                create,
+                cwd,
+            } => {
+                let viewport = self.viewport();
+                let _ = self.client.send(&ClientMsg::SwitchSession {
+                    session,
+                    create_if_missing: create,
+                    cwd,
+                    viewport,
+                });
             }
             WindowCommand::Run(action) => {
                 if let Some(local) = config_action_to_local(action) {

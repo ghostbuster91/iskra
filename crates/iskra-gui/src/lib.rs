@@ -21,6 +21,7 @@ pub mod palette;
 pub mod pane_geom;
 pub mod pane_pick;
 pub mod platform;
+pub mod projects;
 pub mod renderer;
 pub mod selection;
 pub mod sidebar;

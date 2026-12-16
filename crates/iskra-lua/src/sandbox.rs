@@ -480,6 +480,7 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
         "graphics",
         "shader",
         "worktree",
+        "projects",
         "layouts",
         "commands",
     ] {

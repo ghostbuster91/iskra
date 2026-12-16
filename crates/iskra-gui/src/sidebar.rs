@@ -842,6 +842,7 @@ mod tests {
             SessionOverview {
                 id: SessionId(1),
                 name: "iskra".to_string(),
+                cwd: None,
                 active_tab: TabId(1),
                 focused_pane: PaneId(1),
                 cols: 120,
@@ -907,6 +908,7 @@ mod tests {
             SessionOverview {
                 id: SessionId(2),
                 name: "backend".to_string(),
+                cwd: None,
                 active_tab: TabId(3),
                 focused_pane: PaneId(3),
                 cols: 120,

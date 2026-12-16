@@ -181,6 +181,7 @@ mod tests {
         SessionOverview {
             id: SessionId(1),
             name: name.to_string(),
+            cwd: None,
             active_tab: tabs[0].id,
             focused_pane: tabs[0].panes[0].id,
             cols: 80,

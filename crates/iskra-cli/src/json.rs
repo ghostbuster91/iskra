@@ -175,9 +175,10 @@ pub fn layout(l: &LayoutSnapshot) -> String {
     let vp = &l.viewport;
     let (total_cols, total_rows) = vp.grid(vp.bounds());
     format!(
-        "{{\"session\":{},\"session_name\":{},\"total_cols\":{},\"total_rows\":{},\"viewport\":{{\"width_px\":{},\"height_px\":{},\"padding_px\":{}}},\"active_tab\":{},\"focused_pane\":{},\"zoomed\":{},\"tabs\":[{}],\"panes\":[{}]}}",
+        "{{\"session\":{},\"session_name\":{},\"session_cwd\":{},\"total_cols\":{},\"total_rows\":{},\"viewport\":{{\"width_px\":{},\"height_px\":{},\"padding_px\":{}}},\"active_tab\":{},\"focused_pane\":{},\"zoomed\":{},\"tabs\":[{}],\"panes\":[{}]}}",
         l.session.0,
         escape_str(&l.session_name),
+        opt_str(l.session_cwd.as_deref()),
         total_cols,
         total_rows,
         vp.width_px,
@@ -233,9 +234,10 @@ pub fn overview(sessions: &[SessionOverview]) -> String {
                 .map(pane_overview)
                 .unwrap_or_else(|| "null".to_string());
             format!(
-                "{{\"id\":{},\"name\":{},\"active_tab\":{},\"focused_pane\":{},\"cols\":{},\"rows\":{},\"attached_clients\":{},\"hidden\":{},\"tabs\":[{}],\"floating\":{}}}",
+                "{{\"id\":{},\"name\":{},\"cwd\":{},\"active_tab\":{},\"focused_pane\":{},\"cols\":{},\"rows\":{},\"attached_clients\":{},\"hidden\":{},\"tabs\":[{}],\"floating\":{}}}",
                 s.id.0,
                 escape_str(&s.name),
+                opt_str(s.cwd.as_deref()),
                 s.active_tab.0,
                 s.focused_pane.0,
                 s.cols,
@@ -285,9 +287,14 @@ pub fn event(ev: &WireEvent) -> String {
         ""
     };
     let extra = match &ev.kind {
-        WireEventKind::SessionCreated
-        | WireEventKind::SessionClosed
-        | WireEventKind::ConfigReloaded => String::new(),
+        WireEventKind::SessionCreated { cwd } => {
+            if let Some(dir) = cwd {
+                format!(",\"cwd\":{}", escape_str(dir))
+            } else {
+                String::new()
+            }
+        }
+        WireEventKind::SessionClosed | WireEventKind::ConfigReloaded => String::new(),
         WireEventKind::ClientAttached { attached_clients }
         | WireEventKind::ClientDetached { attached_clients } => {
             format!(",\"attached_clients\":{attached_clients}")

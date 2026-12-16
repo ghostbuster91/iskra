@@ -562,6 +562,7 @@ return {
             let mut runtime = loaded.runtime.expect("the config registered actions");
             let ctx = ActionContext {
                 session: Some((1, "main".to_string())),
+                session_cwd: Some("/work/repo".to_string()),
                 tab: Some((2, 1, "src".to_string())),
                 pane: Some(PaneInfo {
                     id: 3,
@@ -1043,6 +1044,7 @@ return {}
         run.reply(WireReply::Overview(vec![SessionOverview {
             id: SessionId(1),
             name: "main".to_string(),
+            cwd: Some("/work/repo".to_string()),
             active_tab: TabId(2),
             focused_pane: PaneId(3),
             cols: 80,
@@ -1171,6 +1173,7 @@ return {}
         let local_ev = LocalEvent::SessionAttached {
             session: Some(7),
             session_name: "prod".to_string(),
+            cwd: None,
         };
         let ids = rt.matching_local_handlers(local_ev.event_name());
         assert_eq!(ids.len(), 1);
@@ -1494,6 +1497,79 @@ return {}
             missing.config,
             Config::default(),
             "a missing file is the defaults"
+        );
+    }
+
+    #[test]
+    fn session_cwd_and_switch_session_work_in_lua() {
+        let dir = Dir::new("session-cwd");
+        let lua = r#"
+local iskra = require("iskra")
+iskra.action("go-project", function(ctx)
+  assert(ctx.session.cwd == "/work/repo", "ctx.session.cwd=" .. tostring(ctx.session.cwd))
+  local ov = iskra.overview()
+  assert(ov[1].cwd == "/work/repo")
+  iskra.set_session_cwd("/work/other")
+  iskra.switch_session("other", { create = true, cwd = "/work/other" })
+end)
+iskra.on("session.attached", function(ev)
+  if ev.cwd then
+    iskra.window.toast("Root", ev.cwd)
+  end
+end)
+return {}
+"#;
+        let mut run = Run::start(&dir, lua, "go-project");
+        assert_eq!(run.request(), WireRequest::GetOverview);
+        run.reply(WireReply::Overview(vec![iskra_proto::SessionOverview {
+            id: SessionId(1),
+            name: "main".to_string(),
+            cwd: Some("/work/repo".to_string()),
+            active_tab: TabId(2),
+            focused_pane: PaneId(3),
+            cols: 80,
+            rows: 24,
+            attached_clients: 1,
+            hidden: false,
+            tabs: Vec::new(),
+            floating: None,
+        }]));
+        assert_eq!(
+            run.request(),
+            WireRequest::SetSessionCwd {
+                session: None,
+                cwd: iskra_proto::WireSessionCwd::Set("/work/other".to_string()),
+            }
+        );
+        run.reply(WireReply::Ok);
+        assert_eq!(run.step, Step::Finished);
+        assert_eq!(
+            run.runtime.take_commands(),
+            vec![WindowCommand::SwitchSession {
+                session: "other".to_string(),
+                create: true,
+                cwd: Some("/work/other".to_string()),
+            }]
+        );
+
+        let attached = LocalEvent::SessionAttached {
+            session: Some(1),
+            session_name: "other".to_string(),
+            cwd: Some("/work/other".to_string()),
+        };
+        let ids = run.runtime.matching_local_handlers(attached.event_name());
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            run.runtime.start_local_event(TaskId(2), ids[0], &attached),
+            Step::Finished
+        );
+        assert_eq!(
+            run.runtime.take_commands(),
+            vec![WindowCommand::Toast {
+                title: "Root".to_string(),
+                body: "/work/other".to_string(),
+                duration: Duration::from_secs(3),
+            }]
         );
     }
 }

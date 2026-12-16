@@ -112,6 +112,7 @@ mod tests {
         LayoutSnapshot {
             session: SessionId(1),
             session_name: "s".to_string(),
+            session_cwd: None,
             viewport: WireViewport::for_grid(40, 20, 1, 1),
             tabs: Vec::new(),
             active_tab: TabId(1),

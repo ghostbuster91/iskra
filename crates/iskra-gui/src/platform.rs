@@ -42,6 +42,13 @@ pub enum PlatformEffect {
     /// Watch these files, and only these, for changes, and reload the config when one changes:
     /// a `config.lua` and the modules it requires, which change as the config is edited.
     WatchConfigFiles(Vec<PathBuf>),
+    /// Run `iskra projects list --json` in the background and return `ProjectWorkerEvent::Listed`.
+    ListProjects,
+    /// Run `iskra projects mkdir --json -- <query>` in the background and return
+    /// `ProjectWorkerEvent::Created`.
+    CreateProjectDir {
+        query: String,
+    },
 }
 
 /// A request to the window manager about our window.

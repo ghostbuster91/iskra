@@ -1949,6 +1949,7 @@ branch refs/heads/feat/auth
         let overview = vec![SessionOverview {
             id: iskra_proto::SessionId(1),
             name: "main".to_string(),
+            cwd: None,
             active_tab: TabId(1),
             focused_pane: iskra_proto::PaneId(1),
             cols: 80,

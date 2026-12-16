@@ -511,7 +511,36 @@ printf 'prod\tProduction\tus-east-1\nstaging\tStaging\teu-west-1\n' \
 
 ---
 
-## 4. Declarative Layouts & Lightweight Native Git Worktrees (`iskra wt`)
+## 4. Declarative Layouts, Project Sessions & Native Git Worktrees (`iskra projects`, `iskra wt`)
+
+### Project sessions (`Ctrl+b O`, `[projects]`, `[terminal] new_tab_cwd`)
+
+Whether you organize work as **one tab per project** or **one session per project (with tabs for worktrees)**, `iskra` supports both:
+
+```toml
+[terminal]
+# Where new tabs start when no explicit directory is given:
+# "session" (default: Session.cwd when set, else focused pane), "pane", or "home".
+new_tab_cwd = "session"
+
+[projects]
+dirs = ["~/workspace"]   # parent directories scanned for projects
+depth = 1                # subdirectory depth (1 to 4)
+git_only = true          # true: only `.git/` repos (skips linked worktrees and empty dirs)
+# default_dir = "~/workspace"  # where new projects created from the picker go (defaults to dirs[0])
+```
+
+- **Open Project picker (`Ctrl+b O`, palette `Session: Open Project…`, action `open_project`):** scans `[projects] dirs` in the background (locally or over `iskra remote`), badges repos that already have a live session, and switches to or creates a session rooted at the chosen project (`Session.cwd`). Typing a name that doesn't match an existing project (or an explicit `~/...` / `/...` path) offers **`+ Create <name>`** to `mkdir -p` the directory and open a new project session immediately.
+- **Tab vs. split directories:** in a session with a root directory, new tabs (`Ctrl+b c`, sidebar `n`) start at `Session.cwd` (the project root), while splits (`Ctrl+b %` / `"`) stay in the focused pane's directory (e.g. a worktree). Plain sessions without a root keep inheriting the focused pane's directory.
+- **Pin or clear a session root anytime:** palette `Session: Set Root Directory (Current Pane)` (`set_session_cwd`) or:
+
+```bash
+iskra projects list [--json]
+iskra projects open <name|path> [--create] [--json]
+iskra set-session-cwd [dir] [--session S] [--clear]
+```
+
+### Layouts & worktrees (`iskra wt`)
 
 Define reusable multi-pane layouts and worktree defaults in `~/.config/iskra/config.toml` or a project-local `.iskra.toml`:
 

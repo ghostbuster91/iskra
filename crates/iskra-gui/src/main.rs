@@ -14,6 +14,7 @@ use iskra_gui::client::{ServerClient, find_sibling_binary};
 use iskra_gui::flash;
 use iskra_gui::notify::NotifierEvent;
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
+use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
@@ -98,6 +99,8 @@ struct App {
     cli: CliRunner,
     /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
     agent_cli_tx: loop_channel::Sender<AgentCliDone>,
+    /// Outcomes of `iskra projects` runs, delivered back onto the event loop.
+    project_worker_tx: loop_channel::Sender<ProjectWorkerEvent>,
     activation: Option<ActivationState>,
     /// Whether a `wl_surface.frame` callback is already in flight on `self.window`.
     frame_callback_pending: bool,
@@ -176,6 +179,18 @@ impl App {
                 {
                     eprintln!("iskra-gui: failed to watch the config's files: {err}");
                 }
+            }
+            PlatformEffect::ListProjects => {
+                let tx = self.project_worker_tx.clone();
+                projects::spawn_list(&self.cli, Some(&self.core.config_path), move |ev| {
+                    let _ = tx.send(ev);
+                });
+            }
+            PlatformEffect::CreateProjectDir { query } => {
+                let tx = self.project_worker_tx.clone();
+                projects::spawn_create(&self.cli, Some(&self.core.config_path), query, move |ev| {
+                    let _ = tx.send(ev);
+                });
             }
             PlatformEffect::ApplyLayout {
                 layout,
@@ -1054,6 +1069,12 @@ fn main() -> std::process::ExitCode {
             app.core.handle_agent_cli_done(done);
         }
     });
+    let (project_worker_tx, project_worker_rx) = loop_channel::channel::<ProjectWorkerEvent>();
+    let _ = loop_handle.insert_source(project_worker_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(ev) = event {
+            app.core.handle_project_worker_event(ev);
+        }
+    });
     let (agent_send_tx, agent_send_rx) = loop_channel::channel::<AgentSendPrepared>();
     let _ = loop_handle.insert_source(agent_send_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(done) = event {
@@ -1228,6 +1249,7 @@ fn main() -> std::process::ExitCode {
             },
         },
         agent_cli_tx,
+        project_worker_tx,
         activation,
         frame_callback_pending: false,
     };

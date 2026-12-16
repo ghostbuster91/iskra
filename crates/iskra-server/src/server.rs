@@ -18,7 +18,7 @@ use calloop::channel as loop_channel;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
-use iskra_config::{Config, ConfigFormat, ServerSettings};
+use iskra_config::{Config, ConfigFormat, NewTabCwd, ServerSettings};
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs::{self, StderrLog};
@@ -28,8 +28,8 @@ use iskra_proto::{
     SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
     WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireNote, WireOpenOutcome,
-    WirePassthrough, WireReply, WireRequest, WireTurnMeta, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult, WireViewport, check_pane_env,
+    WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta, WireTurnOp,
+    WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -302,6 +302,8 @@ enum AfterReply {
 struct Session {
     id: SessionId,
     name: String,
+    /// Optional root working directory of the session (ADR-0025).
+    cwd: Option<String>,
     tabs: Vec<Tab>,
     active_tab_idx: usize,
     floating: Option<FloatingPane>,
@@ -514,6 +516,7 @@ struct ServerState {
     theme: Theme,
     scrollback_lines: usize,
     config_shell: Option<String>,
+    new_tab_cwd: NewTabCwd,
     graphics: KittyGraphicsOptions,
     /// `[agents] stall_after`: a `working` pane with no status report for this long is stalled.
     stall_after: Option<Duration>,
@@ -614,6 +617,7 @@ impl ServerState {
         let theme = wire_theme_to_vt(&cfg.wire_theme());
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
+        let new_tab_cwd = cfg.terminal.new_tab_cwd;
         let graphics = graphics_options(&cfg.graphics);
         let stall_after = cfg.agents.stall_after;
         Self {
@@ -625,6 +629,7 @@ impl ServerState {
             theme,
             scrollback_lines,
             config_shell,
+            new_tab_cwd,
             graphics,
             stall_after,
             sessions: HashMap::new(),
@@ -868,10 +873,15 @@ impl ServerState {
         if !self.clients.contains_key(&client_id) {
             return;
         }
-        let Some((session_name, tab_id, focused_pane)) = self
-            .sessions
-            .get(&session_id)
-            .map(|s| (s.name.clone(), s.active_tab().id, s.focused_pane()))
+        let Some((session_name, session_cwd, tab_id, focused_pane)) =
+            self.sessions.get(&session_id).map(|s| {
+                (
+                    s.name.clone(),
+                    s.cwd.clone(),
+                    s.active_tab().id,
+                    s.focused_pane(),
+                )
+            })
         else {
             return;
         };
@@ -911,6 +921,7 @@ impl ServerState {
             &ServerMsg::Attached {
                 session: session_id,
                 session_name,
+                session_cwd,
                 tab: tab_id,
                 pane: focused_pane,
             },
@@ -1381,15 +1392,21 @@ impl ServerState {
 
                 self.resize_session_viewport(session_id, viewport);
 
-                let (session_name, tab_id, focused_pane) = {
+                let (session_name, session_cwd, tab_id, focused_pane) = {
                     let s = &self.sessions[&session_id];
-                    (s.name.clone(), s.active_tab().id, s.focused_pane())
+                    (
+                        s.name.clone(),
+                        s.cwd.clone(),
+                        s.active_tab().id,
+                        s.focused_pane(),
+                    )
                 };
                 self.send_to_client(
                     client_id,
                     &ServerMsg::Attached {
                         session: session_id,
                         session_name,
+                        session_cwd,
                         tab: tab_id,
                         pane: focused_pane,
                     },
@@ -2121,6 +2138,7 @@ impl ServerState {
             ClientMsg::SwitchSession {
                 session,
                 create_if_missing,
+                cwd,
                 viewport,
             } => {
                 let viewport = viewport.sanitized();
@@ -2138,7 +2156,18 @@ impl ServerState {
                             self.send_to_client(client_id, &ServerMsg::Error { message });
                             return true;
                         }
-                        match self.create_session(session, viewport) {
+                        let cwd = match sanitize_session_cwd(cwd) {
+                            Ok(c) => c,
+                            Err(message) => {
+                                self.send_to_client(client_id, &ServerMsg::Error { message });
+                                return true;
+                            }
+                        };
+                        let spawn = SessionSpawn {
+                            cwd,
+                            ..SessionSpawn::default()
+                        };
+                        match self.create_session_with(session, viewport, spawn) {
                             Ok(sid) => sid,
                             Err(e) => {
                                 self.send_to_client(
@@ -2699,6 +2728,9 @@ impl ServerState {
             ClientMsg::SetTheme { session, theme } => {
                 self.answer_bare(client_id, WireRequest::SetTheme { session, theme });
             }
+            ClientMsg::SetSessionCwd { session, cwd } => {
+                self.answer_bare(client_id, WireRequest::SetSessionCwd { session, cwd });
+            }
             ClientMsg::ReloadConfig => {
                 let path = self
                     .config_path
@@ -2900,6 +2932,10 @@ impl ServerState {
                         iskra_proto::truncate_for_error(&name, 64)
                     ));
                 }
+                let cwd = match sanitize_session_cwd(cwd) {
+                    Ok(c) => c,
+                    Err(message) => return error(message),
+                };
                 let spawn = SessionSpawn {
                     cwd,
                     command: (!command.is_empty()).then_some(command),
@@ -3162,6 +3198,39 @@ impl ServerState {
                     (WireReply::Ok, AfterReply::Nothing)
                 }
             },
+            WireRequest::SetSessionCwd { session, cwd } => {
+                let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
+                    return no_session();
+                };
+                let next_cwd = match cwd {
+                    WireSessionCwd::Clear => None,
+                    WireSessionCwd::Set(dir) => match sanitize_session_cwd(Some(dir)) {
+                        Ok(c) => c,
+                        Err(message) => return error(message),
+                    },
+                    WireSessionCwd::FromPane(pane) => {
+                        let target_pane =
+                            pane.unwrap_or_else(|| self.sessions[&sid].focused_pane());
+                        let Some(live_cwd) = self.pane_cwd(target_pane) else {
+                            return error("focused pane directory is unknown".to_string());
+                        };
+                        match sanitize_session_cwd(Some(live_cwd)) {
+                            Ok(c) => c,
+                            Err(message) => return error(message),
+                        }
+                    }
+                };
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.cwd = next_cwd;
+                }
+                (
+                    WireReply::Ok,
+                    AfterReply::Layout {
+                        session: sid,
+                        full_frames: false,
+                    },
+                )
+            }
             pane_request @ (WireRequest::ExtractRange { .. }
             | WireRequest::SendText { .. }
             | WireRequest::ListCommandOutputs { .. }
@@ -3236,7 +3305,8 @@ impl ServerState {
             | WireRequest::ClosePopup { .. }
             | WireRequest::CapturePane { .. }
             | WireRequest::GetOverview
-            | WireRequest::SetTheme { .. } => WireReply::Error {
+            | WireRequest::SetTheme { .. }
+            | WireRequest::SetSessionCwd { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -3427,10 +3497,12 @@ impl ServerState {
             theme,
             scrollback_lines,
             shell,
+            new_tab_cwd,
             graphics,
             stall_after,
         } = settings;
         self.config_shell = shell;
+        self.new_tab_cwd = new_tab_cwd;
         self.set_stall_after(stall_after);
         let graphics = graphics_options(&graphics);
         let graphics_changed = graphics != self.graphics;
@@ -3782,11 +3854,13 @@ impl ServerState {
             active_pane: pane_id,
             zoomed: false,
         };
+        let session_cwd = spawn.cwd.clone();
         self.sessions.insert(
             session_id,
             Session {
                 id: session_id,
                 name,
+                cwd: session_cwd.clone(),
                 tabs: vec![tab],
                 active_tab_idx: 0,
                 floating: None,
@@ -3798,7 +3872,9 @@ impl ServerState {
                 theme_override: None,
             },
         );
-        self.emit_session_event(session_id, || WireEventKind::SessionCreated);
+        self.emit_session_event(session_id, || WireEventKind::SessionCreated {
+            cwd: session_cwd.clone(),
+        });
         self.emit_session_event(session_id, || WireEventKind::TabCreated {
             tab: tab_id,
             slot: 1,
@@ -3823,13 +3899,14 @@ impl ServerState {
         focus: bool,
     ) -> io::Result<(TabId, PaneId)> {
         let cwd = spawn.cwd;
-        let (sname, cols, rows, cw, ch, target_slot, prev_focused) = {
+        let (sname, session_cwd, cols, rows, cw, ch, target_slot, prev_focused) = {
             let s = &self.sessions[&session_id];
             let target_slot = slot.unwrap_or_else(|| s.lowest_free_slot()).max(1);
             let (cols, rows) = s.full_grid();
             let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
+                s.cwd.clone(),
                 cols,
                 rows,
                 cw,
@@ -3839,7 +3916,15 @@ impl ServerState {
             )
         };
         let inherited_cwd = if cwd.is_none() {
-            self.pane_cwd(prev_focused)
+            match self.new_tab_cwd {
+                NewTabCwd::Session => session_cwd.or_else(|| self.pane_cwd(prev_focused)),
+                NewTabCwd::Pane => self.pane_cwd(prev_focused).or(session_cwd),
+                NewTabCwd::Home => self
+                    .home
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| std::env::var("HOME").ok().filter(|h| !h.is_empty())),
+            }
         } else {
             None
         };
@@ -3934,7 +4019,18 @@ impl ServerState {
         focus: bool,
     ) -> io::Result<(TabId, PaneId)> {
         let cwd = spawn.cwd;
-        let (sname, tab_idx, tab_id, cols, rows, cw, ch, prev_focused, prev_active_tab_id) = {
+        let (
+            sname,
+            session_cwd,
+            tab_idx,
+            tab_id,
+            cols,
+            rows,
+            cw,
+            ch,
+            prev_focused,
+            prev_active_tab_id,
+        ) = {
             let s = &self.sessions[&session_id];
             let (idx, tab) = s
                 .tabs
@@ -3955,6 +4051,7 @@ impl ServerState {
             let (cw, ch) = s.viewport.cell_px();
             (
                 s.name.clone(),
+                s.cwd.clone(),
                 idx,
                 tab.id,
                 cols,
@@ -3967,7 +4064,7 @@ impl ServerState {
         };
 
         let inherited_cwd = if cwd.is_none() {
-            self.pane_cwd(target_pane)
+            self.pane_cwd(target_pane).or(session_cwd)
         } else {
             None
         };
@@ -4045,7 +4142,7 @@ impl ServerState {
             self.handle_pane_exited(old_popup);
         }
 
-        let (sname, popup_grid, cw, ch, prev_focused) = {
+        let (sname, session_cwd, popup_grid, cw, ch, prev_focused) = {
             let s = &self.sessions[&session_id];
             let (cols, rows) = s.grid_in(centered_popup_rect(
                 s.viewport_bounds(),
@@ -4053,11 +4150,18 @@ impl ServerState {
                 height_pct,
             ));
             let (cw, ch) = s.viewport.cell_px();
-            (s.name.clone(), (cols, rows), cw, ch, s.focused_pane())
+            (
+                s.name.clone(),
+                s.cwd.clone(),
+                (cols, rows),
+                cw,
+                ch,
+                s.focused_pane(),
+            )
         };
 
         let inherited_cwd = if cwd.is_none() {
-            self.pane_cwd(prev_focused)
+            self.pane_cwd(prev_focused).or(session_cwd)
         } else {
             None
         };
@@ -5256,6 +5360,7 @@ impl ServerState {
                 SessionOverview {
                     id: s.id,
                     name: s.name.clone(),
+                    cwd: s.cwd.clone(),
                     active_tab: s.active_tab().id,
                     focused_pane: focused,
                     cols,
@@ -5328,6 +5433,7 @@ impl ServerState {
         Some(LayoutSnapshot {
             session: s.id,
             session_name: s.name.clone(),
+            session_cwd: s.cwd.clone(),
             viewport: s.viewport,
             tabs,
             active_tab: s.active_tab().id,
@@ -6183,6 +6289,28 @@ fn validate_session_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validate an optional session root working directory.
+/// Rejects NUL/control characters and relative paths; normalizes empty strings to `None`.
+fn sanitize_session_cwd(cwd: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = cwd else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return Err("invalid session cwd (max 4096 bytes, no control characters)".to_string());
+    }
+    if !Path::new(trimmed).is_absolute() {
+        return Err(format!(
+            "session cwd must be an absolute path: `{}`",
+            iskra_proto::truncate_for_error(trimmed, 64)
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Fast ESC-skipping scan for DEC Mode 2026 end (`CSI ? 2026 l`), so a self-contained synchronized
@@ -8747,6 +8875,7 @@ mod tests {
             &ClientMsg::SwitchSession {
                 session: "beta".to_string(),
                 create_if_missing: true,
+                cwd: None,
                 viewport: WireViewport::for_grid(80, 20, 10, 20),
             },
         )
@@ -9042,7 +9171,7 @@ mod tests {
         let e2 = next_event(&mut all_sub);
         let e3 = next_event(&mut all_sub);
         let e4 = next_event(&mut all_sub);
-        assert_eq!(e1.kind, WireEventKind::SessionCreated);
+        assert_eq!(e1.kind, WireEventKind::SessionCreated { cwd: None });
         assert_eq!(e1.session_name.as_deref(), Some("ev"));
         assert!(
             matches!(e2.kind, WireEventKind::TabCreated { tab, pane, .. } if tab == tab1 && pane == pane1)
@@ -10962,5 +11091,194 @@ mod tests {
         );
         let missing = request(&mut ctl, WireRequest::FocusPane { pane: second });
         assert!(matches!(missing, WireReply::Error { .. }), "{missing:?}");
+    }
+
+    #[test]
+    fn session_cwd_and_new_tab_cwd_policies() {
+        let server = TestServer::start();
+        let mut ctl = server.connect();
+
+        let base = std::env::temp_dir().join(format!("iskra-sess-cwd-{}", std::process::id()));
+        let dir_a = base.join("proj-a");
+        let dir_b = base.join("proj-b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_a_canon = std::fs::canonicalize(&dir_a).unwrap();
+        let dir_b_canon = std::fs::canonicalize(&dir_b).unwrap();
+        let dir_a_s = dir_a_canon.to_string_lossy().into_owned();
+        let dir_b_s = dir_b_canon.to_string_lossy().into_owned();
+
+        let rpc = |stream: &mut UnixStream, msg: &ClientMsg| -> ServerMsg {
+            write_frame_blocking(stream, msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(stream)
+                .unwrap()
+                .expect("reply")
+        };
+
+        // Create a project session rooted at `dir_a`.
+        let created = rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "proj".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: Some(dir_a_s.clone()),
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            },
+        );
+        let ServerMsg::PaneCreated { pane: p1, .. } = created else {
+            panic!("expected PaneCreated, got {created:?}");
+        };
+
+        // Overview reports `session.cwd == dir_a`.
+        let ServerMsg::OverviewUpdate(ov) = rpc(&mut ctl, &ClientMsg::GetOverview) else {
+            panic!("expected OverviewUpdate");
+        };
+        let proj = ov.iter().find(|s| s.name == "proj").expect("proj session");
+        assert_eq!(proj.cwd.as_deref(), Some(dir_a_s.as_str()));
+
+        // Move pane 1 to `dir_b` via `cd`, then open a new tab: with default `new_tab_cwd = "session"`,
+        // the new tab must open at `dir_a`, while splitting pane 1 must stay in `dir_b`.
+        let _ = rpc(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane: p1,
+                text: format!("cd {dir_b_s}\n"),
+                refuse_if_waiting: false,
+                bracketed: false,
+                require_bracketed: false,
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for cd");
+            let ServerMsg::OverviewUpdate(ov) = rpc(&mut ctl, &ClientMsg::GetOverview) else {
+                panic!("expected overview");
+            };
+            let p1_cwd = ov
+                .iter()
+                .find(|s| s.name == "proj")
+                .and_then(|s| s.tabs.first())
+                .and_then(|t| t.panes.iter().find(|p| p.id == p1))
+                .and_then(|p| p.cwd.as_deref());
+            if p1_cwd == Some(dir_b_s.as_str()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Split pane 1 -> inherits pane 1's cwd (`dir_b`).
+        let ServerMsg::PaneCreated { pane: split_p, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::SplitPane {
+                session: Some("proj".to_string()),
+                pane: Some(p1),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                focus: false,
+            },
+        ) else {
+            panic!("expected PaneCreated for split");
+        };
+
+        // New tab -> uses `Session.cwd` (`dir_a`), NOT pane 1's `dir_b`.
+        let ServerMsg::PaneCreated { pane: tab2_p, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("proj".to_string()),
+                name: Some("tab2".to_string()),
+                cwd: None,
+                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                focus: true,
+            },
+        ) else {
+            panic!("expected PaneCreated for tab2");
+        };
+
+        let wait_capture = |stream: &mut UnixStream, pane: PaneId, needle: &str| {
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                let ServerMsg::CapturedText { text, .. } =
+                    rpc(stream, &ClientMsg::CapturePane { pane, lines: None })
+                else {
+                    panic!("expected CapturedText");
+                };
+                if text.contains(needle) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "pane {} did not print `{needle}`; screen:\n{text}",
+                    pane.0
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_capture(&mut ctl, split_p, &dir_b_s);
+        wait_capture(&mut ctl, tab2_p, &dir_a_s);
+
+        // Pin `Session.cwd` to `dir_b` via `SetSessionCwd`, and confirm a third tab starts in `dir_b`.
+        assert!(matches!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::SetSessionCwd {
+                    session: Some("proj".to_string()),
+                    cwd: WireSessionCwd::Set(dir_b_s.clone()),
+                }
+            ),
+            ServerMsg::Ok
+        ));
+        let ServerMsg::PaneCreated { pane: tab3_p, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("proj".to_string()),
+                name: Some("tab3".to_string()),
+                cwd: None,
+                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                focus: true,
+            },
+        ) else {
+            panic!("expected PaneCreated for tab3");
+        };
+        wait_capture(&mut ctl, tab3_p, &dir_b_s);
+
+        // Switch server policy to `new_tab_cwd = Pane`: now a new tab from `tab2_p` (in `dir_a`)
+        // inherits `dir_a` even though `Session.cwd` is `dir_b`.
+        let mut cfg = Config::default();
+        cfg.terminal.new_tab_cwd = NewTabCwd::Pane;
+        assert!(matches!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::ApplyServerConfig {
+                    config: cfg.server_settings().to_wire(),
+                    announce: false,
+                }
+            ),
+            ServerMsg::Ok
+        ));
+        assert!(matches!(
+            rpc(&mut ctl, &ClientMsg::FocusPane { pane: tab2_p }),
+            ServerMsg::FocusMoved { .. }
+        ));
+        let ServerMsg::PaneCreated { pane: tab4_p, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("proj".to_string()),
+                name: Some("tab4".to_string()),
+                cwd: None,
+                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                focus: true,
+            },
+        ) else {
+            panic!("expected PaneCreated for tab4");
+        };
+        wait_capture(&mut ctl, tab4_p, &dir_a_s);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

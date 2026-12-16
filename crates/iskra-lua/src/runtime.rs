@@ -22,8 +22,8 @@ use iskra_config::{
 };
 use iskra_proto::{
     PaneId, PaneOverview, SessionOverview, SplitAxis, TabId, WireAgentState, WireAgentStatus,
-    WireEvent, WireEventKind, WirePickOption, WireReply, WireRequest, WireTheme, WireUiPromptKind,
-    WireUiPromptResult, check_pane_env,
+    WireEvent, WireEventKind, WirePickOption, WireReply, WireRequest, WireSessionCwd, WireTheme,
+    WireUiPromptKind, WireUiPromptResult, check_pane_env,
 };
 use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
@@ -62,6 +62,7 @@ pub struct TaskId(pub u64);
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActionContext {
     pub session: Option<(u64, String)>,
+    pub session_cwd: Option<String>,
     /// `(id, slot, name)`.
     pub tab: Option<(u64, usize, String)>,
     pub pane: Option<PaneInfo>,
@@ -92,6 +93,7 @@ pub enum LocalEvent {
     SessionAttached {
         session: Option<u64>,
         session_name: String,
+        cwd: Option<String>,
     },
     WindowFocused {
         session: Option<u64>,
@@ -240,6 +242,12 @@ pub enum WindowCommand {
     SetShader(Option<String>),
     /// Back to the config's shader.
     ResetShader,
+    /// Switch this window to another session (optionally creating it with a root `cwd`).
+    SwitchSession {
+        session: String,
+        create: bool,
+        cwd: Option<String>,
+    },
     /// Run a built-in action, as a key bound to it would.
     Run(ConfigAction),
 }
@@ -561,6 +569,17 @@ pub(crate) fn install(
             }
             .map_err(|e| located(lua, format!("iskra.action_run: {e}")))?;
             run.commands.borrow_mut().push(WindowCommand::Run(action));
+            Ok(())
+        })?,
+    )?;
+    let sw = Rc::clone(shared);
+    iskra.set(
+        "switch_session",
+        lua.create_function(move |lua, args: MultiValue| {
+            in_gui_action(lua, &sw, "iskra.switch_session")?;
+            let cmd = build_switch_session(args)
+                .map_err(|e| located(lua, format!("iskra.switch_session: {e}")))?;
+            sw.commands.borrow_mut().push(cmd);
             Ok(())
         })?,
     )?;
@@ -965,6 +984,7 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
         Ok(server(WireRequest::GetOverview, Answer::Overview))
     })?;
     add("set_theme", build_set_theme)?;
+    add("set_session_cwd", build_set_session_cwd)?;
     add("wait", build_wait)?;
     add("open_events", build_open_events)?;
     add("next_event", build_next_event)?;
@@ -1146,6 +1166,57 @@ fn build_set_theme(_shared: &Shared, args: MultiValue) -> Result<Pending, String
     let session = opts.string("session")?;
     Ok(server(
         WireRequest::SetTheme { session, theme },
+        Answer::Nothing,
+    ))
+}
+
+fn build_switch_session(args: MultiValue) -> Result<WindowCommand, String> {
+    let mut args = args.into_iter();
+    let session = match args.next() {
+        Some(Value::String(s)) => {
+            let name = s.to_string_lossy();
+            if name.trim().is_empty() {
+                return Err("session name cannot be empty".into());
+            }
+            name
+        }
+        _ => return Err("the first argument is the session name".into()),
+    };
+    let opts = Opts::new(table_arg(args.next(), "options")?, &["create", "cwd"])?;
+    let create = opts.bool("create")?.unwrap_or(false);
+    let cwd = opts.string("cwd")?;
+    Ok(WindowCommand::SwitchSession {
+        session,
+        create,
+        cwd,
+    })
+}
+
+fn build_set_session_cwd(shared: &Shared, args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let cwd = match args.next() {
+        None | Some(Value::Nil) => WireSessionCwd::Clear,
+        Some(Value::String(s)) => {
+            let text = s.to_str().map_err(|_| "cwd is not UTF-8")?.to_string();
+            if text.trim().is_empty() {
+                WireSessionCwd::Clear
+            } else {
+                WireSessionCwd::Set(text)
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "expected a directory path or nil to clear, got {}",
+                other.type_name()
+            ));
+        }
+    };
+    let opts = Opts::new(table_arg(args.next(), "options")?, &["session"])?;
+    let session = opts
+        .string("session")?
+        .or_else(|| shared.default_session.clone());
+    Ok(server(
+        WireRequest::SetSessionCwd { session, cwd },
         Answer::Nothing,
     ))
 }
@@ -1741,6 +1812,9 @@ fn context_table(lua: &Lua, ctx: &ActionContext) -> mlua::Result<Table> {
         let s = lua.create_table()?;
         s.set("id", *id)?;
         s.set("name", name.as_str())?;
+        if let Some(cwd) = &ctx.session_cwd {
+            s.set("cwd", cwd.as_str())?;
+        }
         t.set("session", s)?;
     }
     if let Some((id, slot, name)) = &ctx.tab {
@@ -1780,6 +1854,9 @@ fn overview_table(lua: &Lua, sessions: &[SessionOverview]) -> mlua::Result<Table
         let session = lua.create_table()?;
         session.set("id", s.id.0)?;
         session.set("name", s.name.as_str())?;
+        if let Some(cwd) = &s.cwd {
+            session.set("cwd", cwd.as_str())?;
+        }
         session.set("attached", s.attached_clients)?;
         let tabs = lua.create_table()?;
         for t in &s.tabs {
@@ -1859,24 +1936,28 @@ fn detailed_agent_table(lua: &Lua, status: &WireAgentStatus) -> mlua::Result<Tab
 fn local_event_table(lua: &Lua, ev: &LocalEvent) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("type", ev.event_name())?;
-    let (session, session_name) = match ev {
+    let (session, session_name, cwd) = match ev {
         LocalEvent::SessionAttached {
             session,
             session_name,
-        }
-        | LocalEvent::WindowFocused {
+            cwd,
+        } => (*session, session_name.as_str(), cwd.as_deref()),
+        LocalEvent::WindowFocused {
             session,
             session_name,
         }
         | LocalEvent::WindowUnfocused {
             session,
             session_name,
-        } => (*session, session_name.as_str()),
+        } => (*session, session_name.as_str(), None),
     };
     if let Some(sid) = session {
         t.set("session", sid)?;
     }
     t.set("session_name", session_name)?;
+    if let Some(cwd) = cwd {
+        t.set("cwd", cwd)?;
+    }
     Ok(t)
 }
 
@@ -1894,9 +1975,12 @@ fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
     t.set("session_hidden", ev.session_hidden)?;
 
     match &ev.kind {
-        WireEventKind::SessionCreated
-        | WireEventKind::SessionClosed
-        | WireEventKind::ConfigReloaded => {}
+        WireEventKind::SessionCreated { cwd } => {
+            if let Some(dir) = cwd {
+                t.set("cwd", dir.as_str())?;
+            }
+        }
+        WireEventKind::SessionClosed | WireEventKind::ConfigReloaded => {}
         WireEventKind::ClientAttached { attached_clients }
         | WireEventKind::ClientDetached { attached_clients } => {
             t.set("attached_clients", *attached_clients)?;

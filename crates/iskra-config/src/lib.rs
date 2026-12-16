@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iskra_proto::{
-    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireRgb, WireServerConfig, WireTheme,
+    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireNewTabCwd, WireRgb,
+    WireServerConfig, WireTheme,
 };
 pub use theme::{
     BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, ThemePalette, format_hex_rgb, parse_hex_rgb,
@@ -461,10 +462,50 @@ impl Default for WindowConfig {
     }
 }
 
+/// Where new tabs start when no explicit `cwd` is given (`[terminal] new_tab_cwd`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NewTabCwd {
+    /// Use the session's root directory when set, otherwise inherit the focused pane's cwd.
+    #[default]
+    Session,
+    /// Always inherit the focused pane's cwd (falling back to the session's root directory).
+    Pane,
+    /// Always start in `$HOME` (or the daemon's cwd if `$HOME` is unset).
+    Home,
+}
+
+impl NewTabCwd {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "session" | "auto" => Some(Self::Session),
+            "pane" => Some(Self::Pane),
+            "home" => Some(Self::Home),
+            _ => None,
+        }
+    }
+
+    pub const fn to_wire(self) -> WireNewTabCwd {
+        match self {
+            Self::Session => WireNewTabCwd::Session,
+            Self::Pane => WireNewTabCwd::Pane,
+            Self::Home => WireNewTabCwd::Home,
+        }
+    }
+
+    pub const fn from_wire(wire: WireNewTabCwd) -> Self {
+        match wire {
+            WireNewTabCwd::Session => Self::Session,
+            WireNewTabCwd::Pane => Self::Pane,
+            WireNewTabCwd::Home => Self::Home,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalConfig {
     pub scrollback_lines: usize,
     pub shell: Option<String>,
+    pub new_tab_cwd: NewTabCwd,
 }
 
 impl Default for TerminalConfig {
@@ -472,6 +513,32 @@ impl Default for TerminalConfig {
         Self {
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             shell: None,
+            new_tab_cwd: NewTabCwd::Session,
+        }
+    }
+}
+
+/// `[projects]`: directory roots for the project session picker (`iskra projects` / `open_project`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectsConfig {
+    /// Parent directories scanned for projects (`~` and `$VAR` expanded).
+    pub dirs: Vec<String>,
+    /// Maximum subdirectory depth under each root (`1..=4`, default `1`).
+    pub depth: usize,
+    /// When `true` (default), only directories containing a `.git/` directory are listed
+    /// (excluding linked git worktrees whose `.git` is a file, and empty directories).
+    pub git_only: bool,
+    /// Where new projects created from the picker go (defaults to `dirs[0]`).
+    pub default_dir: Option<String>,
+}
+
+impl Default for ProjectsConfig {
+    fn default() -> Self {
+        Self {
+            dirs: Vec::new(),
+            depth: 1,
+            git_only: true,
+            default_dir: None,
         }
     }
 }
@@ -597,6 +664,10 @@ pub enum ConfigAction {
     /// Ask the focused worktree's agent to commit, rebase and merge it (`/iskra:merge`).
     FinishWorktree,
     SessionSwitcher,
+    /// Open the project directory picker to switch to or create a project session.
+    OpenProject,
+    /// Pin the focused pane's current directory as this session's root directory.
+    SetSessionCwd,
     CommandPalette,
     /// List the toasts shown so far, to read or copy one that has gone.
     ToastHistory,
@@ -662,6 +733,7 @@ pub struct Config {
     pub graphics: GraphicsConfig,
     pub shader: ShaderConfig,
     pub worktree: WorktreeConfig,
+    pub projects: ProjectsConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
     /// `[commands.*]`, sorted by name.
     pub commands: Vec<NamedCommand>,
@@ -686,6 +758,7 @@ impl Default for Config {
             graphics: GraphicsConfig::default(),
             shader: ShaderConfig::default(),
             worktree: WorktreeConfig::default(),
+            projects: ProjectsConfig::default(),
             layouts: BTreeMap::new(),
             commands: Vec::new(),
             lua_actions: Vec::new(),
@@ -713,6 +786,7 @@ impl Config {
             theme: Some(self.wire_theme()),
             scrollback_lines: self.terminal.scrollback_lines,
             shell: self.terminal.shell.clone(),
+            new_tab_cwd: self.terminal.new_tab_cwd,
             graphics: self.graphics,
             stall_after: self.agents.stall_after,
         }
@@ -855,6 +929,13 @@ impl Config {
                     };
                     parse_worktree_section(tbl, &mut cfg.worktree, &mut warnings);
                 }
+                "projects" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`projects` must be a table".to_string());
+                        continue;
+                    };
+                    parse_projects_section(tbl, &mut cfg.projects, &mut warnings);
+                }
                 "layouts" => {
                     let Some(tbl) = value.as_table() else {
                         warnings.push("`layouts` must be a table".to_string());
@@ -929,6 +1010,7 @@ pub struct ServerSettings {
     pub theme: Option<WireTheme>,
     pub scrollback_lines: usize,
     pub shell: Option<String>,
+    pub new_tab_cwd: NewTabCwd,
     pub graphics: GraphicsConfig,
     pub stall_after: Option<Duration>,
 }
@@ -939,6 +1021,7 @@ impl ServerSettings {
             theme: self.theme.clone(),
             scrollback_lines: self.scrollback_lines as u64,
             shell: self.shell.clone(),
+            new_tab_cwd: self.new_tab_cwd.to_wire(),
             graphics: self.graphics.to_wire(),
             stall_after_ms: self
                 .stall_after
@@ -959,6 +1042,7 @@ impl ServerSettings {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            new_tab_cwd: NewTabCwd::from_wire(wire.new_tab_cwd),
             graphics: GraphicsConfig::from_wire(&wire.graphics),
             stall_after: wire
                 .stall_after_ms
@@ -1238,6 +1322,8 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "review_agent_cross" | "cross_review" => Ok(ConfigAction::ReviewAgentCross),
         "handoff_agent" | "handoff" => Ok(ConfigAction::HandoffAgent),
         "finish_worktree" | "merge_worktree" => Ok(ConfigAction::FinishWorktree),
+        "open_project" | "projects" | "project_picker" => Ok(ConfigAction::OpenProject),
+        "set_session_cwd" | "pin_session_cwd" => Ok(ConfigAction::SetSessionCwd),
         "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
         "command_palette" | "palette" | "commands" => Ok(ConfigAction::CommandPalette),
         "toast_history" | "notification_history" | "toasts" => Ok(ConfigAction::ToastHistory),
@@ -1341,6 +1427,12 @@ fn parse_terminal_section(
                     };
                 }
                 None => warnings.push("`terminal.shell` must be a string".to_string()),
+            },
+            "new_tab_cwd" => match v.as_str().and_then(NewTabCwd::parse) {
+                Some(mode) => out.new_tab_cwd = mode,
+                None => warnings.push(
+                    "`terminal.new_tab_cwd` must be \"session\", \"pane\", or \"home\"".to_string(),
+                ),
             },
             other => warnings.push(format!("unknown key `terminal.{other}`")),
         }
@@ -1873,6 +1965,44 @@ fn parse_worktree_section(
                 }
             }
             other => warnings.push(format!("unknown key `worktree.{other}`")),
+        }
+    }
+}
+
+fn parse_projects_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut ProjectsConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "dirs" => {
+                if let Some(items) = parse_string_array("projects.dirs", v, warnings) {
+                    out.dirs = items;
+                }
+            }
+            "depth" => match v.as_i64() {
+                Some(n) if (1..=4).contains(&n) => out.depth = n as usize,
+                _ => {
+                    warnings.push("`projects.depth` must be an integer between 1 and 4".to_string())
+                }
+            },
+            "git_only" => match v.as_bool() {
+                Some(b) => out.git_only = b,
+                None => warnings.push("`projects.git_only` must be a boolean".to_string()),
+            },
+            "default_dir" => match v.as_str() {
+                Some(s) => {
+                    let t = s.trim();
+                    out.default_dir = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                None => warnings.push("`projects.default_dir` must be a string".to_string()),
+            },
+            other => warnings.push(format!("unknown key `projects.{other}`")),
         }
     }
 }
@@ -2668,6 +2798,45 @@ runs = "htop"
         assert_eq!(shadowed_config_warning(&lua), None);
         assert_eq!(shadowed_config_warning(&dir.join("other.lua")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_projects_and_new_tab_cwd_settings() {
+        let toml = r#"
+[terminal]
+new_tab_cwd = "home"
+
+[projects]
+dirs = ["~/workspace", "~/work"]
+depth = 2
+git_only = false
+default_dir = "~/work"
+
+[keys.leader_bindings]
+O = "open_project"
+R = "set_session_cwd"
+"#;
+        let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.terminal.new_tab_cwd, NewTabCwd::Home);
+        assert_eq!(cfg.projects.dirs, vec!["~/workspace", "~/work"]);
+        assert_eq!(cfg.projects.depth, 2);
+        assert!(!cfg.projects.git_only);
+        assert_eq!(cfg.projects.default_dir.as_deref(), Some("~/work"));
+        assert_eq!(cfg.keys.leader_bindings[0].1, ConfigAction::OpenProject);
+        assert_eq!(cfg.keys.leader_bindings[1].1, ConfigAction::SetSessionCwd);
+
+        // Wire round-trip via ServerSettings preserves `new_tab_cwd`.
+        let wire = cfg.server_settings().to_wire();
+        assert_eq!(
+            ServerSettings::from_wire(&wire).new_tab_cwd,
+            NewTabCwd::Home
+        );
+
+        let (_, bad_warnings) =
+            Config::parse_toml("[terminal]\nnew_tab_cwd = \"nowhere\"\n[projects]\ndepth = 9\n")
+                .unwrap();
+        assert_eq!(bad_warnings.len(), 2, "{bad_warnings:?}");
     }
 
     #[test]

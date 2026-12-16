@@ -10,6 +10,7 @@ mod harness;
 mod json;
 mod json_parse;
 mod lua_do;
+mod projects;
 mod remote;
 mod skill;
 mod stdio;
@@ -597,6 +598,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra pick [--title T] [--placeholder P] [--query Q] [--multi] [--allow-custom] [-d DELIM] [--session S] [--timeout SEC] [--json] [ITEM...]  Fuzzy picker in GUI\n  \
            iskra ui <input|pick> ...                Alias for `iskra input` / `iskra pick`\n  \
            iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]  Create a client-less session (pinned size with --size)\n  \
+           iskra set-session-cwd [dir] [--session S] [--clear]  Pin or clear a session's root directory\n  \
+           iskra projects <list|open|mkdir> ...     List configured git projects and open/create project sessions\n  \
            iskra resize-session <session> <COLSxROWS>  Resize a session without a window (pinned ones too)\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
@@ -635,9 +638,11 @@ pub(crate) const USAGE: &str = "Usage:\n  \
 fn format_event_human(ev: &WireEvent) -> String {
     let sess = ev.session_name.as_deref().unwrap_or("-");
     let detail = match &ev.kind {
-        WireEventKind::SessionCreated
-        | WireEventKind::SessionClosed
-        | WireEventKind::ConfigReloaded => String::new(),
+        WireEventKind::SessionCreated { cwd } => cwd
+            .as_deref()
+            .map(|c| format!("cwd=\"{c}\""))
+            .unwrap_or_default(),
+        WireEventKind::SessionClosed | WireEventKind::ConfigReloaded => String::new(),
         WireEventKind::ClientAttached { attached_clients }
         | WireEventKind::ClientDetached { attached_clients } => {
             format!("clients={attached_clients}")
@@ -2828,6 +2833,69 @@ fn main() {
         }
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
         Some("do") => lua_do::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
+        Some("projects") => projects::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
+        Some("set-session-cwd") => {
+            const SET_CWD_USAGE: &str =
+                "usage: iskra set-session-cwd [dir] [--session S] [--clear]";
+            let mut session = env_session();
+            let mut clear = false;
+            let mut dir_arg: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-h" | "--help" => {
+                        println!("{SET_CWD_USAGE}");
+                        return;
+                    }
+                    "--session" | "-s" => {
+                        session = Some(
+                            args.get(i + 1)
+                                .cloned()
+                                .unwrap_or_else(|| fail("missing value for --session")),
+                        );
+                        i += 2;
+                    }
+                    "--clear" => {
+                        clear = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && dir_arg.is_none() => {
+                        dir_arg = Some(other.to_string());
+                        i += 1;
+                    }
+                    other => fail(format!("unknown argument `{other}`\n{SET_CWD_USAGE}")),
+                }
+            }
+            let cwd = if clear {
+                iskra_proto::WireSessionCwd::Clear
+            } else if let Some(d) = dir_arg {
+                let expanded = iskra_config::agents::expand_path(&d, &|k| std::env::var(k).ok())
+                    .unwrap_or_else(|e| fail(e));
+                let p = PathBuf::from(&expanded);
+                let raw = if p.is_absolute() {
+                    p
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|e| fail(format!("cannot determine cwd: {e}")))
+                        .join(p)
+                };
+                let abs = std::fs::canonicalize(&raw).unwrap_or(raw);
+                iskra_proto::WireSessionCwd::Set(abs.to_string_lossy().into_owned())
+            } else if let Some(pane) = env_pane() {
+                iskra_proto::WireSessionCwd::FromPane(Some(pane))
+            } else {
+                let raw = std::env::current_dir()
+                    .unwrap_or_else(|e| fail(format!("cannot determine cwd: {e}")));
+                let abs = std::fs::canonicalize(&raw).unwrap_or(raw);
+                iskra_proto::WireSessionCwd::Set(abs.to_string_lossy().into_owned())
+            };
+            match rpc(&socket, ClientMsg::SetSessionCwd { session, cwd }) {
+                Ok(ServerMsg::Ok) => {}
+                Ok(ServerMsg::Error { message }) => fail(message),
+                Ok(other) => fail(format!("unexpected response: {other:?}")),
+                Err(e) => fail(e),
+            }
+        }
         Some("theme") => {
             const THEME_USAGE: &str = "usage: iskra theme (<name>|reset|list) [--session S] | iskra theme import <file> [--name N] [--force]";
             let mut target: Option<&str> = None;
@@ -3206,6 +3274,7 @@ mod tests {
         let overview = vec![SessionOverview {
             id: SessionId(1),
             name: "main".to_string(),
+            cwd: None,
             active_tab: TabId(1),
             focused_pane: PaneId(10),
             cols: 80,

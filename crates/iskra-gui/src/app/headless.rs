@@ -449,6 +449,13 @@ impl Harness {
         self.pump();
     }
 
+    /// Deliver an asynchronous reply from the `iskra projects` worker.
+    pub fn deliver_project_event(&mut self, ev: crate::projects::ProjectWorkerEvent) {
+        let _ = writeln!(self.transcript, "project_event {ev:?}");
+        self.state.core.handle_project_worker_event(ev);
+        self.pump();
+    }
+
     /// The user picked `action` on notification `id` ("default" is a click on its body).
     pub fn notification_action(&mut self, id: u32, action: &str) {
         let _ = writeln!(self.transcript, "notification {id} action {action}");

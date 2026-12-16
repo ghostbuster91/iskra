@@ -52,6 +52,8 @@ return {
     -- Rows of scrollback per pane; 0 keeps none.
     scrollback_lines = 100000,
     -- shell = "/run/current-system/sw/bin/zsh",
+    -- "session" (use session root dir when set, else focused pane), "pane", or "home".
+    new_tab_cwd = "session",
   },
 
   theme = {
@@ -142,6 +144,13 @@ return {
     default_agent = "claude",
     merge_strategy = "rebase",
     -- copy_files = { ".env" },
+  },
+
+  projects = {
+    -- dirs = { "~/workspace" },
+    depth = 1,
+    git_only = true,
+    -- default_dir = "~/workspace",
   },
 
   -- Named commands, run from a key bound to "run:<name>" or from the command palette.

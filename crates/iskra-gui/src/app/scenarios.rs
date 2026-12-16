@@ -3229,3 +3229,162 @@ return {
         (core.frames.get(&pane)?.default_bg == bg("kanagawa")).then_some(())
     });
 }
+
+#[test]
+fn project_sessions_and_new_tab_cwd() {
+    use crate::projects::{CreatedProject, ProjectEntry, ProjectList, ProjectWorkerEvent};
+
+    let base = std::env::temp_dir().join(format!("iskra-scenario-projects-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let alpha = base.join("alpha");
+    let beta = base.join("beta");
+    let other = base.join("worktree-other");
+    let gamma = base.join("gamma");
+    std::fs::create_dir_all(alpha.join(".git")).unwrap();
+    std::fs::create_dir_all(beta.join(".git")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let alpha_s = std::fs::canonicalize(&alpha)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let beta_s = std::fs::canonicalize(&beta)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let other_s = std::fs::canonicalize(&other)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let base_s = std::fs::canonicalize(&base)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut h = Harness::start("project_sessions_and_new_tab_cwd");
+    h.wait_prompt();
+
+    // 1. `Ctrl+b O` asks the platform to scan configured projects.
+    h.key("ctrl+b");
+    h.key("O");
+    h.wait_until("ListProjects effect queued", |_, effects| {
+        effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::ListProjects))
+            .then_some(())
+    });
+
+    // 2. Deliver discovered git projects and pick `alpha`.
+    let project_list = ProjectList {
+        default_dir: Some(base_s.clone()),
+        default_dir_display: Some(base_s.clone()),
+        projects: vec![
+            ProjectEntry {
+                name: "alpha".to_string(),
+                path: alpha_s.clone(),
+                display_path: alpha_s.clone(),
+                session: None,
+            },
+            ProjectEntry {
+                name: "beta".to_string(),
+                path: beta_s.clone(),
+                display_path: beta_s.clone(),
+                session: None,
+            },
+        ],
+    };
+    h.deliver_project_event(ProjectWorkerEvent::Listed(Ok(project_list.clone())));
+    assert!(matches!(
+        h.core().modal.as_ref().map(|m| &m.origin),
+        Some(ModalOrigin::OpenProject(_))
+    ));
+    h.type_text("alpha");
+    h.key("enter");
+
+    h.wait_until("switched to project session alpha", |core, _| {
+        (core.session_name == "alpha" && core.session_cwd.as_deref() == Some(alpha_s.as_str()))
+            .then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("pwd\n");
+    h.wait_line(&alpha_s);
+
+    // 3. `cd` to another directory (e.g. a worktree) inside tab 1.
+    h.type_text(&format!("cd {other_s} && pwd\n"));
+    h.wait_line(&other_s);
+
+    // Splitting stays in the focused pane's directory (`other_s`).
+    let tab1_pane = h.core().focused_pane.expect("tab1 pane");
+    h.key("ctrl+b");
+    h.key("%");
+    h.wait_until("split created", |core, _| {
+        let p = core.focused_pane?;
+        (p != tab1_pane).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("pwd\n");
+    h.wait_line(&other_s);
+
+    // Opening a new tab (`Ctrl+b c`) lands in the session root (`alpha_s`), not `other_s`.
+    let split_pane = h.core().focused_pane.expect("split pane");
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("new tab created in session root", |core, _| {
+        let p = core.focused_pane?;
+        (p != split_pane && core.layout.as_ref()?.tabs.len() == 2).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("pwd\n");
+    h.wait_line(&alpha_s);
+
+    // 4. Create a brand-new project `gamma` directly from the project picker.
+    h.key("ctrl+b");
+    h.key("O");
+    h.deliver_project_event(ProjectWorkerEvent::Listed(Ok(project_list)));
+    h.type_text("gamma");
+    // Verify the live `+ Create gamma` option is visible and selected.
+    let create_label = match &h.core().modal.as_ref().expect("modal").kind {
+        crate::palette::ModalKind::Pick(pick) => {
+            let &(idx, _) = pick.filtered.get(pick.selected_pos).expect("create row");
+            pick.options[idx].label.clone()
+        }
+        _ => panic!("expected Pick modal"),
+    };
+    assert_eq!(create_label, "+ Create gamma");
+    h.key("enter");
+    h.wait_until("CreateProjectDir effect queued", |_, effects| {
+        effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::CreateProjectDir { query } if query == "gamma"))
+            .then_some(())
+    });
+
+    std::fs::create_dir_all(&gamma).unwrap();
+    let gamma_s = std::fs::canonicalize(&gamma)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    h.deliver_project_event(ProjectWorkerEvent::Created(Ok(CreatedProject {
+        name: "gamma".to_string(),
+        path: gamma_s.clone(),
+        created_dir: true,
+    })));
+    h.wait_until("switched to newly created session gamma", |core, _| {
+        (core.session_name == "gamma" && core.session_cwd.as_deref() == Some(gamma_s.as_str()))
+            .then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("pwd\n");
+    h.wait_line(&gamma_s);
+
+    // 5. Pin a different directory as the session root via the command palette.
+    h.type_text(&format!("cd {beta_s} && pwd\n"));
+    h.wait_line(&beta_s);
+    h.key("ctrl+shift+p");
+    h.type_text("Set Root Directory");
+    h.key("enter");
+    h.wait_until("session root updated to beta", |core, _| {
+        (core.session_cwd.as_deref() == Some(beta_s.as_str())).then_some(())
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}

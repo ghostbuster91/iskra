@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 44;
+pub const PROTOCOL_VERSION: u32 = 45;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -487,6 +487,8 @@ pub struct TabInfo {
 pub struct LayoutSnapshot {
     pub session: SessionId,
     pub session_name: String,
+    /// Optional root working directory of the session (ADR-0025).
+    pub session_cwd: Option<String>,
     /// The space `panes[].area` is in.
     pub viewport: WireViewport,
     pub tabs: Vec<TabInfo>,
@@ -563,6 +565,8 @@ pub struct TabOverview {
 pub struct SessionOverview {
     pub id: SessionId,
     pub name: String,
+    /// Optional root working directory of the session (ADR-0025).
+    pub cwd: Option<String>,
     pub active_tab: TabId,
     pub focused_pane: PaneId,
     pub cols: u16,
@@ -600,6 +604,30 @@ pub struct WireGraphicsConfig {
     pub allow_shared_mem: bool,
 }
 
+/// Where new tabs start when no explicit `cwd` is given (`[terminal] new_tab_cwd`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireNewTabCwd {
+    /// Use the session's root directory when set, otherwise inherit the focused pane's cwd.
+    #[default]
+    Session,
+    /// Always inherit the focused pane's cwd (falling back to the session's root directory).
+    Pane,
+    /// Always start in `$HOME` (or the daemon's cwd if `$HOME` is unset).
+    Home,
+}
+
+/// How [`ClientMsg::SetSessionCwd`] / [`WireRequest::SetSessionCwd`] updates a session's root
+/// working directory (ADR-0025).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireSessionCwd {
+    /// Set the session root to an explicit absolute path.
+    Set(String),
+    /// Pin the given pane's (or the session's focused pane's) live working directory.
+    FromPane(Option<PaneId>),
+    /// Clear the session's root directory.
+    Clear,
+}
+
 /// The settings of a config the daemon applies, sent by a client that read the config itself
 /// (a `config.lua`, which the daemon never runs; ADR-0022).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +637,7 @@ pub struct WireServerConfig {
     pub scrollback_lines: u64,
     /// The shell new panes run; `None` is the user's login shell.
     pub shell: Option<String>,
+    pub new_tab_cwd: WireNewTabCwd,
     pub graphics: WireGraphicsConfig,
     /// `[agents] stall_after`; `None` turns stall detection off.
     pub stall_after_ms: Option<u64>,
@@ -750,7 +779,9 @@ pub struct WireEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireEventKind {
-    SessionCreated,
+    SessionCreated {
+        cwd: Option<String>,
+    },
     SessionClosed,
     ClientAttached {
         attached_clients: u32,
@@ -905,7 +936,7 @@ impl WireEventKind {
 
     pub const fn event_name(&self) -> &'static str {
         match self {
-            Self::SessionCreated => "session.created",
+            Self::SessionCreated { .. } => "session.created",
             Self::SessionClosed => "session.closed",
             Self::ClientAttached { .. } => "client.attached",
             Self::ClientDetached { .. } => "client.detached",
@@ -1519,6 +1550,8 @@ pub enum ClientMsg {
     SwitchSession {
         session: String,
         create_if_missing: bool,
+        /// Optional root working directory when creating a new session (ADR-0025).
+        cwd: Option<String>,
         viewport: WireViewport,
     },
     /// Query full overview of all sessions, tabs, panes, CWDs, processes, and agent statuses.
@@ -1704,6 +1737,11 @@ pub enum ClientMsg {
         config: WireServerConfig,
         announce: bool,
     },
+    /// Set, pin from a pane, or clear a session's root working directory (ADR-0025). Replies `Ok` or `Error`.
+    SetSessionCwd {
+        session: Option<String>,
+        cwd: WireSessionCwd,
+    },
 }
 
 /// Requests that can be sent with a [`RequestId`] via [`ClientMsg::Request`] (ADR-0018).
@@ -1825,6 +1863,11 @@ pub enum WireRequest {
         session: Option<String>,
         theme: Option<WireTheme>,
     },
+    /// As [`ClientMsg::SetSessionCwd`]. Answered with `Ok` or `Error`.
+    SetSessionCwd {
+        session: Option<String>,
+        cwd: WireSessionCwd,
+    },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -1941,6 +1984,7 @@ pub enum ServerMsg {
     Attached {
         session: SessionId,
         session_name: String,
+        session_cwd: Option<String>,
         tab: TabId,
         pane: PaneId,
     },

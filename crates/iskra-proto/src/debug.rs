@@ -119,6 +119,7 @@ impl ClientMsg {
             Self::ResizeSession { .. } => "ResizeSession",
             Self::Request { .. } => "Request",
             Self::ApplyServerConfig { .. } => "ApplyServerConfig",
+            Self::SetSessionCwd { .. } => "SetSessionCwd",
         }
     }
 
@@ -167,6 +168,7 @@ impl WireRequest {
             Self::CapturePane { .. } => "CapturePane",
             Self::GetOverview => "GetOverview",
             Self::SetTheme { .. } => "SetTheme",
+            Self::SetSessionCwd { .. } => "SetSessionCwd",
         }
     }
 }

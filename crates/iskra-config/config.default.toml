@@ -22,6 +22,11 @@ titlebar = true
 # printed: a pane that filled all 100000 takes about 70 MB at 80 columns, 170 MB at 200.
 scrollback_lines = 100000
 # shell = "/run/current-system/sw/bin/zsh"
+# Where new tabs start when no explicit directory is given:
+#   "session"  the session's root directory when set, otherwise the focused pane's directory
+#   "pane"     always the focused pane's directory
+#   "home"     always $HOME
+new_tab_cwd = "session"
 
 [theme]
 # Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
@@ -179,6 +184,16 @@ merge_strategy = "rebase"
 # copy_files = [".env"]
 # symlink_files = ["node_modules"]
 # post_create = ["npm install"]
+
+[projects]
+# Directories scanned by the project session picker (`Ctrl+b O` / `iskra projects`).
+# dirs = ["~/workspace"]
+# Maximum subdirectory depth to scan under each root (1 to 4).
+depth = 1
+# Only list directories with a `.git/` directory (skips linked worktrees and empty directories).
+git_only = true
+# Where new projects created from the picker are made (defaults to `dirs[0]`).
+# default_dir = "~/workspace"
 
 # Named commands, run from a key bound to "run:<name>" or from the command palette. Each runs in
 # a new pane that starts in the focused pane's directory and closes when the command exits.

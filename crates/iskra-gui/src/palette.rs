@@ -16,6 +16,7 @@ use iskra_vt::Key;
 use crate::agent_cli::AgentCliKind;
 use crate::input::InputMods;
 use crate::keys::LocalAction;
+use crate::projects::{ProjectEntry, ProjectList, create_preview};
 
 /// Clickable row hitbox inside an open `UiModal` (in physical surface pixels).
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +70,8 @@ pub enum ModalOrigin {
     CommandPalette(Vec<PaletteAction>),
     SwitchTheme,
     NewSession,
+    /// Open an existing project session or create a new project directory (ADR-0025).
+    OpenProject(Vec<ProjectEntry>),
     RenameTab(TabId),
     PopupCommand,
     /// Pick the agent pane that receives a pending "send to agent" payload.
@@ -398,6 +401,11 @@ pub struct PickModalState {
     pub options: Vec<WirePickOption>,
     pub allow_custom: bool,
     pub multi: bool,
+    /// Fixed number of base options (`options[base_option_count..]` holds any dynamic create row).
+    base_option_count: usize,
+    /// When `Some(default_dir_display)`, typing a non-matching project name or path appends a
+    /// live `+ Create <name>` row at `options[base_option_count]`.
+    create_project_base: Option<Option<String>>,
     /// `(option_index, score)` sorted by best match score (or original order when query is empty).
     pub filtered: Vec<(usize, i32)>,
     pub selected_pos: usize,
@@ -414,6 +422,7 @@ impl PickModalState {
         allow_custom: bool,
         multi: bool,
     ) -> Self {
+        let base_option_count = options.len();
         let mut st = Self {
             title,
             placeholder,
@@ -421,6 +430,8 @@ impl PickModalState {
             options,
             allow_custom,
             multi,
+            base_option_count,
+            create_project_base: None,
             filtered: Vec::new(),
             selected_pos: 0,
             checked: HashSet::new(),
@@ -430,20 +441,38 @@ impl PickModalState {
     }
 
     pub fn recompute_filter(&mut self) {
+        self.options.truncate(self.base_option_count);
         let query = self.field.value.trim();
         self.filtered.clear();
         if query.is_empty() {
-            for idx in 0..self.options.len() {
+            for idx in 0..self.base_option_count {
                 self.filtered.push((idx, 0));
             }
         } else {
-            for (idx, opt) in self.options.iter().enumerate() {
+            for (idx, opt) in self.options[..self.base_option_count].iter().enumerate() {
                 if let Some(score) = fuzzy_score(query, &opt.label, opt.detail.as_deref()) {
                     self.filtered.push((idx, score));
                 }
             }
             self.filtered
                 .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            if let Some(ref default_display) = self.create_project_base {
+                let exact = self.options[..self.base_option_count]
+                    .iter()
+                    .any(|o| o.label.eq_ignore_ascii_case(query) || o.value == query);
+                if !exact
+                    && let Some((label, detail)) = create_preview(query, default_display.as_deref())
+                {
+                    let create_idx = self.base_option_count;
+                    self.options.push(WirePickOption {
+                        value: query.to_string(),
+                        label,
+                        detail: Some(detail),
+                    });
+                    self.filtered.push((create_idx, i32::MIN));
+                }
+            }
         }
         if self.filtered.is_empty() || self.selected_pos >= self.filtered.len() {
             self.selected_pos = 0;
@@ -760,6 +789,43 @@ impl UiModal {
                 false,
                 false,
             )),
+        }
+    }
+
+    pub fn open_project_picker(list: ProjectList) -> Self {
+        let options: Vec<WirePickOption> = list
+            .projects
+            .iter()
+            .map(|p| {
+                let detail = match &p.session {
+                    Some(sess) if sess == &p.name => format!("active · {}", p.display_path),
+                    Some(sess) => format!("active ({sess}) · {}", p.display_path),
+                    None => p.display_path.clone(),
+                };
+                WirePickOption {
+                    value: p.path.clone(),
+                    label: p.name.clone(),
+                    detail: Some(detail),
+                }
+            })
+            .collect();
+        let placeholder = match &list.default_dir_display {
+            Some(base) => format!("Filter projects or type a new name (creates in {base})…"),
+            None => "Filter projects or type a path (`~/...` or `/...`)…".to_string(),
+        };
+        let mut pick = PickModalState::new(
+            "Open Project".to_string(),
+            Some(placeholder),
+            String::new(),
+            options,
+            false,
+            false,
+        );
+        pick.create_project_base = Some(list.default_dir_display);
+        pick.recompute_filter();
+        Self {
+            origin: ModalOrigin::OpenProject(list.projects),
+            kind: ModalKind::Pick(pick),
         }
     }
 
@@ -1205,6 +1271,16 @@ fn build_command_palette_entries(
         "Session: Switch Workspace / Session".to_string(),
         Some("Ctrl+Shift+S".to_string()),
         PaletteAction::Local(LocalAction::SessionSwitcher),
+    );
+    push(
+        "Session: Open Project…".to_string(),
+        l("O"),
+        PaletteAction::Local(LocalAction::OpenProject),
+    );
+    push(
+        "Session: Set Root Directory (Current Pane)".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::SetSessionCwd),
     );
     push(
         "Session: New Session…".to_string(),

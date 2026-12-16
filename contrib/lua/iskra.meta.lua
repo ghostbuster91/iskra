@@ -23,6 +23,7 @@
 ---@field graphics? iskra.GraphicsConfig
 ---@field shader? iskra.ShaderConfig
 ---@field worktree? iskra.WorktreeConfig
+---@field projects? iskra.ProjectsConfig
 ---@field layouts? table<string, iskra.Layout> Layouts for `iskra layout-apply <name>`.
 ---@field commands? table<string, iskra.Command> Commands a key bound to `"run:<name>"` runs.
 
@@ -40,6 +41,7 @@
 ---@class iskra.TerminalConfig
 ---@field scrollback_lines? integer Rows kept per pane; 0 keeps none.
 ---@field shell? string Unset: the login shell.
+---@field new_tab_cwd? "session"|"pane"|"home" Where new tabs start when no explicit `cwd` is given.
 
 ---@alias iskra.Color string `#rrggbb`
 
@@ -139,6 +141,12 @@
 ---@field symlink_files? string[]
 ---@field post_create? string[]
 
+---@class iskra.ProjectsConfig
+---@field dirs? string[] Parent directories scanned for projects (`Ctrl+b O` / `iskra projects`).
+---@field depth? integer Max subdirectory depth under each root, 1 to 4 (default 1).
+---@field git_only? boolean Only list `.git/` repositories (skips linked worktrees and empty dirs; default true).
+---@field default_dir? string Where new projects created from the picker go (defaults to `dirs[1]`).
+
 ---@class iskra.Layout
 ---@field panes iskra.LayoutPane[]
 
@@ -200,7 +208,7 @@ function iskra.themes.resolve(name) end
 ---@field run fun(ctx: iskra.ActionContext)
 
 ---@class iskra.ActionContext Where the action was started.
----@field session? { id: integer, name: string }
+---@field session? { id: integer, name: string, cwd?: string }
 ---@field tab? iskra.Tab The window's active tab, with `slot` and `name`.
 ---@field pane? iskra.Pane The focused pane, with what is known about it.
 ---@field cwd? string The focused pane's directory.
@@ -273,6 +281,7 @@ function Tab:close() end
 ---@class iskra.Session
 ---@field id integer
 ---@field name string
+---@field cwd? string Optional root directory of the session.
 ---@field attached integer Windows showing it.
 ---@field tabs iskra.Tab[]
 ---@field popup? iskra.Pane
@@ -459,6 +468,16 @@ function iskra.off(id) end
 ---@param theme string|iskra.ThemeConfig|nil
 ---@param opts? { session?: string }
 function iskra.set_theme(theme, opts) end
+
+---Switch the GUI window to another session (optionally creating it with a root `cwd`).
+---@param name string
+---@param opts? { create?: boolean, cwd?: string }
+function iskra.switch_session(name, opts) end
+
+---Set or clear (`nil`) a session's root working directory on the daemon.
+---@param cwd string?
+---@param opts? { session?: string }
+function iskra.set_session_cwd(cwd, opts) end
 
 -- `iskra do` script-only primitives (synchronous over the CLI's socket connection).
 

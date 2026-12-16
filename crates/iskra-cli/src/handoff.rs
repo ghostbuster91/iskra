@@ -675,7 +675,13 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let template = adapter.prompt.clone().unwrap_or_default();
 
     if wt_mode {
-        let b = branch_worktree(src.pane, src_cwd.as_deref(), branch.as_deref(), carry)?;
+        let b = branch_worktree(
+            src.pane,
+            src_cwd.as_deref(),
+            src.session_cwd.as_deref(),
+            branch.as_deref(),
+            carry,
+        )?;
         let wt_cwd = b.created.path.to_string_lossy().into_owned();
         let (path, text) = write_brief(Some(&wt_cwd))?;
         let text = format!(

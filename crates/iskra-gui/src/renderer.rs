@@ -4730,6 +4730,7 @@ mod tests {
         let single_layout = LayoutSnapshot {
             session: iskra_proto::SessionId(1),
             session_name: "main".to_string(),
+            session_cwd: None,
             viewport: iskra_proto::WireViewport::for_grid(80, 24, 10, 20),
             tabs: Vec::new(),
             active_tab: TabId(1),

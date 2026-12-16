@@ -256,6 +256,7 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
 pub struct SourceAgent {
     pub pane: PaneId,
     pub session_name: String,
+    pub session_cwd: Option<String>,
     pub pane_cwd: Option<String>,
     pub session: WireAgentSession,
 }
@@ -293,6 +294,7 @@ pub(crate) fn get_overview(socket: &Path) -> Result<Vec<SessionOverview>, String
 pub struct SourcePane {
     pub pane: PaneId,
     pub session_name: String,
+    pub session_cwd: Option<String>,
     pub pane_cwd: Option<String>,
     /// Agent app: the session record's, else the pane's OSC 7501 `app`.
     pub app: Option<String>,
@@ -327,6 +329,7 @@ pub fn resolve_source_pane(socket: &Path, target: Option<&str>) -> Result<Source
     Ok(SourcePane {
         pane,
         session_name: s.name.clone(),
+        session_cwd: s.cwd.clone(),
         pane_cwd: p.cwd.clone(),
         app,
         session: p.agent_session.clone(),
@@ -351,6 +354,7 @@ impl SourcePane {
         Ok(SourceAgent {
             pane: self.pane,
             session_name: self.session_name,
+            session_cwd: self.session_cwd,
             pane_cwd: self.pane_cwd,
             session,
         })
@@ -935,19 +939,27 @@ fn snapshot_carried(wt_path: &Path, branch: &str) -> Result<(), String> {
     result.map(|_| ())
 }
 
-/// Top level of the git checkout the source pane works in.
-fn source_root(src_pane: PaneId, src_cwd: Option<&str>) -> Result<PathBuf, CliError> {
-    let src_cwd = Path::new(
-        src_cwd.ok_or_else(|| format!("pane %{}'s working directory is unknown", src_pane.0))?,
-    );
-    Ok(PathBuf::from(
-        git_str(src_cwd, &["rev-parse", "--show-toplevel"]).map_err(|_| {
-            format!(
-                "{} is not inside a git repository; --wt needs one",
-                src_cwd.display()
-            )
-        })?,
-    ))
+/// Top level of the git checkout the source pane works in (falling back to the session's root
+/// directory when the pane itself is not inside a git repository).
+fn source_root(
+    src_pane: PaneId,
+    src_cwd: Option<&str>,
+    session_cwd: Option<&str>,
+) -> Result<PathBuf, CliError> {
+    if let Some(cwd) = src_cwd
+        && let Ok(top) = git_str(Path::new(cwd), &["rev-parse", "--show-toplevel"])
+    {
+        return Ok(PathBuf::from(top));
+    }
+    if let Some(scwd) = session_cwd
+        && let Ok(top) = git_str(Path::new(scwd), &["rev-parse", "--show-toplevel"])
+    {
+        return Ok(PathBuf::from(top));
+    }
+    match src_cwd.or(session_cwd) {
+        Some(dir) => Err(format!("{dir} is not inside a git repository; --wt needs one").into()),
+        None => Err(format!("pane %{}'s working directory is unknown", src_pane.0).into()),
+    }
 }
 
 /// `git worktree add` a new branch at the source checkout's `HEAD`, carrying its uncommitted
@@ -955,10 +967,11 @@ fn source_root(src_pane: PaneId, src_cwd: Option<&str>) -> Result<PathBuf, CliEr
 pub(crate) fn branch_worktree(
     src_pane: PaneId,
     src_cwd: Option<&str>,
+    session_cwd: Option<&str>,
     branch: Option<&str>,
     carry: bool,
 ) -> Result<BranchedWorktree, CliError> {
-    let src_root = source_root(src_pane, src_cwd)?;
+    let src_root = source_root(src_pane, src_cwd, session_cwd)?;
     let base = git_str(&src_root, &["rev-parse", "HEAD"])?;
     let src_branch = git_str(&src_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let branch = match branch {
@@ -1031,7 +1044,7 @@ pub fn fork_into_worktree(
     let branch = match opts.branch {
         Some(b) => Some(b.to_string()),
         None if opts.ask => {
-            let root = source_root(src.pane, src_cwd.as_deref())?;
+            let root = source_root(src.pane, src_cwd.as_deref(), src.session_cwd.as_deref())?;
             let default = wt::next_free_branch(&root, "fork")?;
             Some(ask_branch(
                 socket,
@@ -1042,7 +1055,13 @@ pub fn fork_into_worktree(
         }
         None => None,
     };
-    let b = branch_worktree(src.pane, src_cwd.as_deref(), branch.as_deref(), opts.carry)?;
+    let b = branch_worktree(
+        src.pane,
+        src_cwd.as_deref(),
+        src.session_cwd.as_deref(),
+        branch.as_deref(),
+        opts.carry,
+    )?;
     if let Ok(git_dir) = git_str(&b.created.path, &["rev-parse", "--absolute-git-dir"]) {
         let _ = std::fs::write(
             Path::new(&git_dir).join(LINEAGE_FILE),
@@ -1124,7 +1143,10 @@ pub(crate) fn new_worktree_from_pane(
     let branch = match opts.branch {
         Some(b) => b.to_string(),
         None => {
-            let default = wt::next_free_branch(&source_root(src.pane, src_cwd)?, "wt")?;
+            let default = wt::next_free_branch(
+                &source_root(src.pane, src_cwd, src.session_cwd.as_deref())?,
+                "wt",
+            )?;
             if opts.ask {
                 ask_branch(
                     socket,
@@ -1137,7 +1159,13 @@ pub(crate) fn new_worktree_from_pane(
             }
         }
     };
-    let b = branch_worktree(src.pane, src_cwd, Some(&branch), false)?;
+    let b = branch_worktree(
+        src.pane,
+        src_cwd,
+        src.session_cwd.as_deref(),
+        Some(&branch),
+        false,
+    )?;
     let agent = opts
         .agent
         .map(str::to_string)
@@ -1691,6 +1719,7 @@ review = ["sh", "{prompt}"]
         let agent = SourceAgent {
             pane,
             session_name: src.session_name.clone(),
+            session_cwd: src.session_cwd.clone(),
             pane_cwd: src.pane_cwd.clone(),
             session: WireAgentSession {
                 app: "claude-code".into(),
