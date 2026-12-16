@@ -456,11 +456,6 @@ impl GpuRenderer {
         width: u32,
         height: u32,
     ) -> Self {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..Default::default()
-        });
-
         let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(display_ptr).expect("non-null wl_display"),
         ));
@@ -468,21 +463,41 @@ impl GpuRenderer {
             NonNull::new(surface_ptr).expect("non-null wl_surface"),
         ));
 
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        // One backend per `wgpu::Instance`, Vulkan first. An instance asked for both sets up EGL
+        // even when Vulkan works, and `wgpu-hal` panics there when `libEGL` has no driver behind
+        // it (a Nix build on another distro with only Vulkan drivers wired up).
+        let open = |backends: wgpu::Backends| -> Option<(wgpu::Surface<'static>, wgpu::Adapter)> {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends,
+                ..Default::default()
+            });
+            let surface = unsafe {
+                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle,
                     raw_window_handle,
                 })
-                .expect("create wgpu surface")
+            }
+            .ok()?;
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                }))
+                .ok()?;
+            Some((surface, adapter))
         };
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("find compatible GPU adapter");
+        let is_software = |(_, adapter): &(wgpu::Surface<'static>, wgpu::Adapter)| {
+            adapter.get_info().device_type == wgpu::DeviceType::Cpu
+        };
+        // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
+        let (surface, adapter) = match open(wgpu::Backends::VULKAN) {
+            Some(vulkan) if !is_software(&vulkan) => vulkan,
+            vulkan => open(wgpu::Backends::GL)
+                .filter(|gl| vulkan.is_none() || !is_software(gl))
+                .or(vulkan)
+                .expect("find a Vulkan or GL adapter that can present to the window"),
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("iskra-device"),

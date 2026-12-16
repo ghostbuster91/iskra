@@ -23,7 +23,7 @@ Adopt **Option C** with a minimal custom instanced GPU pipeline:
 1. **Wayland & Input:** `smithay-client-toolkit` (`calloop` feature) + `wayland-backend` (`client_system` feature for C `wl_display` / `wl_surface` pointers) + `xkbcommon`.
    - Evdev scancodes (`raw_code`) map directly to W3C / `GhosttyKey` physical keys.
    - `WindowDecorations::RequestServer` keeps the window clean on tiling compositors. GNOME Mutter has no `xdg-decoration`, so there iskra draws its own title bar ([ADR-0012](0012-client-side-title-bar.md)).
-2. **GPU Renderer:** `wgpu` (`Backends::VULKAN | Backends::GL`) with a single unified instanced WGSL shader (`shader.wgsl`) rendering solid quads, monochrome alpha glyphs, color emoji glyphs, rounded SDF overlay cards, and wavy undercurls.
+2. **GPU Renderer:** `wgpu` (Vulkan, with GL tried only when Vulkan has no hardware adapter) with a single unified instanced WGSL shader (`shader.wgsl`) rendering solid quads, monochrome alpha glyphs, color emoji glyphs, rounded SDF overlay cards, and wavy undercurls.
 3. **Text Shaping & Atlas:** `cosmic-text` (`Shaping::Advanced`) for Fontdb discovery, `rustybuzz` ligature shaping, and `swash` rasterization into a shelf-packed 2048×2048 RGBA8 atlas.
 4. **Native UI Chrome:** Drawn directly as GPU quads/overlays above pane viewports—floating popups (e.g. `workmux dashboard`/`add`) will be normal server-managed PTY panes rendered in a floating layer rather than requiring a heavyweight desktop widget toolkit.
 
