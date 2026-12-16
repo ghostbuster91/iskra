@@ -297,6 +297,8 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
     stream.set_nonblocking(true)?;
     let _nb_guard = NonBlockingGuard::set(&[in_fd, out_fd])?;
     let sock_fd = stream.as_raw_fd();
+    // The client going away has to end the bridge even while there is nothing to send it.
+    let out_reader = iskra_os::ReaderGone::watch(out_fd);
 
     let mut in_to_sock = ByteBuf::new(BUF_CAP);
     let mut sock_to_out = ByteBuf::new(BUF_CAP);
@@ -348,9 +350,10 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
                 events: sock_events,
                 revents: 0,
             },
+            out_reader.pollfd(),
         ];
 
-        // SAFETY: `pfds` is a valid 3-element array of `pollfd`.
+        // SAFETY: `pfds` is a valid 4-element array of `pollfd`.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -362,7 +365,9 @@ pub(crate) fn bridge_fds(in_fd: RawFd, out_fd: RawFd, stream: UnixStream) -> io:
 
         // 1. Output fd: client gone or ready to accept buffered server bytes.
         let out_rev = pfds[1].revents;
-        if (out_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        if (out_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            || out_reader.is_gone(pfds[3].revents)
+        {
             return Ok(());
         }
         if (out_rev & libc::POLLOUT) != 0

@@ -111,6 +111,65 @@ fn set_cloexec_nonblocking(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
+/// Notices that the reader of a pipe or socket we write to has gone while there is nothing to
+/// write to it, as one more entry in a `poll` set.
+///
+/// Linux's `poll` reports that on the descriptor itself, even with no events asked for, so
+/// there the entry is one `poll` ignores. macOS's `poll` says nothing at all about a
+/// descriptor it was asked nothing about: there a kqueue watches the write side, which is
+/// marked `EV_EOF` when the reader goes, and the entry is that kqueue.
+pub struct ReaderGone {
+    #[cfg(target_os = "macos")]
+    kq: Option<std::os::fd::OwnedFd>,
+}
+
+impl ReaderGone {
+    /// Watch `fd`, which must stay open for as long as this lives. A descriptor that cannot be
+    /// watched (not a pipe or socket) is never reported as gone.
+    pub fn watch(fd: std::os::fd::RawFd) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                kq: imp::watch_writer(fd),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = fd;
+            Self {}
+        }
+    }
+
+    /// The entry to add to a `poll` set.
+    pub fn pollfd(&self) -> libc::pollfd {
+        #[cfg(target_os = "macos")]
+        let (fd, events) = match &self.kq {
+            Some(kq) => (kq.as_raw_fd(), libc::POLLIN),
+            None => (-1, 0),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (fd, events) = (-1, 0);
+        libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+
+    /// Whether what `poll` returned for that entry means the reader is gone.
+    pub fn is_gone(&self, revents: libc::c_short) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            revents != 0 && self.kq.as_ref().is_some_and(imp::writer_at_eof)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = revents;
+            false
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -289,6 +348,73 @@ mod imp {
         Some(ProcessExe { path, replaced })
     }
 
+    /// A kqueue that becomes readable when the write side of `fd` changes state: writable
+    /// again, or its reader gone.
+    pub fn watch_writer(fd: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: `kqueue` takes no arguments.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a descriptor we just opened and own.
+        let kq = unsafe { OwnedFd::from_raw_fd(raw) };
+        let change = libc::kevent {
+            ident: usize::try_from(fd).ok()?,
+            filter: libc::EVFILT_WRITE,
+            // Edge-triggered: a pipe with room in it is not an event every time we look.
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change record in, no events out.
+        let rc = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        (rc == 0).then_some(kq)
+    }
+
+    /// Take the events queued on a [`watch_writer`] kqueue: `true` if one says the reader has
+    /// gone.
+    pub fn writer_at_eof(kq: &std::os::fd::OwnedFd) -> bool {
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut eof = false;
+        loop {
+            // SAFETY: `kevent` is plain data; all-zero is a valid value.
+            let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
+            // SAFETY: no changes in, room for `events.len()` events out, and a timeout that
+            // makes the call return at once.
+            let n = unsafe {
+                libc::kevent(
+                    kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    &zero,
+                )
+            };
+            let Ok(n) = usize::try_from(n) else {
+                return eof;
+            };
+            if n == 0 {
+                return eof;
+            }
+            eof |= events.iter().take(n).any(|ev| ev.flags & libc::EV_EOF != 0);
+        }
+    }
+
     pub fn child_pids(pid: u32) -> Vec<u32> {
         const MAX_CHILDREN: usize = 1024;
         let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -417,6 +543,31 @@ mod tests {
         }
         assert!(name.is_some());
         assert_eq!(name, forked_child_name());
+    }
+
+    #[test]
+    fn a_reader_that_goes_away_is_noticed_with_nothing_to_write() {
+        let (r, w) = nonblocking_pipe().unwrap();
+        let gone = ReaderGone::watch(w.as_raw_fd());
+        // What a caller does: the descriptor itself with no events asked for, and the watch.
+        let reader_gone = |timeout_ms: libc::c_int| {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: w.as_raw_fd(),
+                    events: 0,
+                    revents: 0,
+                },
+                gone.pollfd(),
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+            assert!(rc >= 0);
+            (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                || gone.is_gone(pfds[1].revents)
+        };
+        assert!(!reader_gone(0), "the reader is still there");
+        assert!(!reader_gone(0));
+        drop(r);
+        assert!(reader_gone(5000), "the reader closed its end");
     }
 
     #[test]
