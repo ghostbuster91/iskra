@@ -4,15 +4,16 @@
 #
 # It turns on Screen Sharing on a hosted runner, joins it to your tailnet, builds the checked-out
 # ref, and then waits for an hour. Connect a VNC client to the address the "Connect" step prints,
-# port 5900, with the session password (a VNC password; there is no user name). `touch ~/done` in
-# the session ends it early.
+# port 5900, with the session password as the VNC password (TigerVNC: `-SecurityTypes VncAuth`).
+# macOS then shows its login screen: log in as `tester` with the same password, and run
+# `/Users/Shared/iskra/iskra-gui` from Terminal. A push to the branch, or the hour, ends it.
 #
 # Setup, once (Settings -> Secrets and variables -> Actions):
 #   HEADSCALE_URL           the Headscale server the tailnet is run by, e.g. https://hs.example.org
 #   TAILSCALE_AUTHKEY       a pre-auth key for it:
 #                           headscale preauthkeys create --ephemeral --reusable --user <user>
-#   MACOS_SESSION_PASSWORD  the VNC password for the session, at most 8 characters (the
-#                           protocol's limit; anything after that is dropped).
+#   MACOS_SESSION_PASSWORD  the VNC password and the `tester` account's, at most 8 characters
+#                           (the VNC protocol's limit).
 #
 # The desktop is reachable from your tailnet only; it is never given a public address.
 name: macOS session
@@ -78,6 +79,10 @@ jobs:
             sleep 1
           done
           nc -z 127.0.0.1 5900 || { echo "::error::Screen Sharing is not listening on port 5900"; exit 1; }
+          # A VNC password only gets a client as far as the login screen, and the account
+          # logged in here cannot be used from it: so a second one, with a password that is
+          # known. It gets a desktop of its own.
+          sudo sysadminctl -addUser tester -fullName "iskra tester" -password "$SESSION_PASSWORD" -admin </dev/null
 
       # The stock client, pointed at Headscale. The server's address is a secret so that it is
       # masked in the logs of a public repository.
@@ -91,8 +96,9 @@ jobs:
         run: |
           {
             echo "### Desktop is up"
-            echo "VNC to \`$(tailscale ip -4):5900\` (node \`iskra-macos-session\`) with the session password."
-            echo "The build runs next; \`$GITHUB_WORKSPACE/target/release/iskra-gui\` appears when it is done."
+            echo "VNC to \`$(tailscale ip -4):5900\` (node \`iskra-macos-session\`) with the session password,"
+            echo "then log in to macOS as \`tester\` with the same password."
+            echo "The build runs next; \`/Users/Shared/iskra/iskra-gui\` appears when it is done."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: cachix/install-nix-action@v32
@@ -110,8 +116,17 @@ jobs:
         continue-on-error: true
         run: nix develop -c cargo build --release --workspace
 
-      # What the display shows, without and with iskra on it: evidence that needs no VNC
-      # client. The window stays open for whoever connects.
+      # `tester` cannot read the runner's home directory.
+      - name: Put the binaries where the session's user can run them
+        continue-on-error: true
+        run: |
+          mkdir -p /Users/Shared/iskra
+          cp target/release/iskra-gui target/release/iskra-server target/release/iskra /Users/Shared/iskra/
+          cp -R contrib /Users/Shared/iskra/
+          chmod -R a+rX /Users/Shared/iskra
+
+      # What iskra looks like on this machine, in the runner's own (unreachable) desktop:
+      # evidence that needs no VNC client.
       - name: Start iskra and take screenshots
         continue-on-error: true
         run: |
@@ -138,9 +153,6 @@ jobs:
         env:
           MINUTES: 60
         run: |
-          echo "Run it from Terminal: $GITHUB_WORKSPACE/target/release/iskra-gui"
-          echo "Logs: ~/.local/state/iskra/. End the session with: touch ~/done"
-          end=$(( $(date +%s) + MINUTES * 60 ))
-          until [ -e "$HOME/done" ] || [ "$(date +%s)" -ge "$end" ]; do
-            sleep 15
-          done
+          echo "Log in as tester and run /Users/Shared/iskra/iskra-gui from Terminal."
+          echo "Its logs are in ~/.local/state/iskra/ (that is, /Users/tester/.local/state/iskra/)."
+          sleep $(( MINUTES * 60 ))
