@@ -23,13 +23,14 @@ use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
-    AttentionItem, ClientMsg, Inventory, InventorySession, LayoutSnapshot, PROTOCOL_VERSION,
-    PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId, SessionInfo,
-    SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId, WireAgentSession,
-    WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate,
-    WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireNote, WireOpenOutcome,
-    WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta, WireTurnOp,
-    WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
+    AttentionItem, ClientMsg, Inventory, InventorySession, LayoutSnapshot, MailId,
+    PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId,
+    SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
+    WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind,
+    WireEditorCandidate, WireEvent, WireEventKind, WireInboxSnapshot, WireKeyAction, WireKeyEvent,
+    WireMailDelivery, WireMailKind, WireMailMessage, WireNote, WireOpenOutcome, WirePassthrough,
+    WireReply, WireRequest, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
+    WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
@@ -40,6 +41,7 @@ use crate::convert::{
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
     wire_to_key_input, wire_to_mouse_input,
 };
+use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
@@ -525,6 +527,7 @@ struct ServerState {
     clients: HashMap<ClientId, ClientConn>,
     waiters: Vec<StatusWaiter>,
     ui_prompts: Vec<PendingUiPrompt>,
+    inbox: InboxStore,
     next_ui_prompt_id: u64,
     next_focus_seq: u64,
     next_note_id: u64,
@@ -637,6 +640,7 @@ impl ServerState {
             clients: HashMap::new(),
             waiters: Vec::new(),
             ui_prompts: Vec::new(),
+            inbox: InboxStore::default(),
             next_ui_prompt_id: 1,
             next_focus_seq: 1,
             next_note_id: 1,
@@ -813,6 +817,7 @@ impl ServerState {
         }
         self.waiters.retain(|w| w.client_id != client_id);
         self.cancel_ui_prompts_for_client(client_id, false);
+        self.cleanup_inbox_for_client(client_id);
         let detached_session = if let Some(client) = self.clients.remove(&client_id) {
             if client.event_sub.is_some() {
                 self.event_subscriber_count = self.event_subscriber_count.saturating_sub(1);
@@ -2843,6 +2848,32 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Ok);
                 self.broadcast_layout_and_frames(sid, true);
             }
+            ClientMsg::AskHuman {
+                pane,
+                app,
+                title,
+                question,
+                options,
+                allow_custom,
+            } => {
+                self.handle_ask_human(client_id, pane, app, title, question, options, allow_custom);
+            }
+            ClientMsg::WaitMailReply { id } => match self.inbox.add_mail_waiter(client_id, id) {
+                Ok(Some(reply)) => {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::MailReply {
+                            id,
+                            reply: Some(reply),
+                            gone: false,
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    self.send_to_client(client_id, &ServerMsg::Error { message });
+                }
+            },
         }
         true
     }
@@ -3231,6 +3262,126 @@ impl ServerState {
                     },
                 )
             }
+            WireRequest::QueryInbox => {
+                let snapshot = WireInboxSnapshot {
+                    attention: self.build_attention_queue(),
+                    questions: self.inbox.pending_questions(),
+                    mail: self.inbox.active_inbox_mail(),
+                };
+                (WireReply::Inbox(snapshot), AfterReply::Nothing)
+            }
+            WireRequest::AnswerHumanQuestion {
+                id,
+                value,
+                option_index,
+            } => {
+                let verified = self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|c| c.attached_session.is_some());
+                match self
+                    .inbox
+                    .answer_question(id, value, option_index, verified)
+                {
+                    Ok((caller_id, q, answer)) => {
+                        self.send_to_client(
+                            caller_id,
+                            &ServerMsg::HumanQuestionAnswered { id, answer },
+                        );
+                        self.emit_inbox_event(q.session, || WireEventKind::HumanQuestionResolved {
+                            pane: q.pane,
+                            id,
+                            answered: true,
+                            verified,
+                        });
+                        (WireReply::Ok, AfterReply::Nothing)
+                    }
+                    Err(message) => error(message),
+                }
+            }
+            WireRequest::DismissHumanQuestion { id, reason } => {
+                match self.inbox.dismiss_question(id, reason) {
+                    Ok((caller_id, q, answer)) => {
+                        self.send_to_client(
+                            caller_id,
+                            &ServerMsg::HumanQuestionAnswered { id, answer },
+                        );
+                        self.emit_inbox_event(q.session, || WireEventKind::HumanQuestionResolved {
+                            pane: q.pane,
+                            id,
+                            answered: false,
+                            verified: false,
+                        });
+                        (WireReply::Ok, AfterReply::Nothing)
+                    }
+                    Err(message) => error(message),
+                }
+            }
+            WireRequest::SendMail {
+                from_pane,
+                from_app,
+                to_pane,
+                kind,
+                subject,
+                body,
+                reply_to,
+                deliver_to_pty,
+            } => match self.handle_send_mail(
+                client_id,
+                from_pane,
+                from_app,
+                to_pane,
+                kind,
+                subject,
+                body,
+                reply_to,
+                deliver_to_pty,
+            ) {
+                Ok(msg) => (WireReply::MailSent(msg), AfterReply::Nothing),
+                Err(message) => error(message),
+            },
+            WireRequest::ListMail {
+                pane,
+                unread_only,
+                include_dismissed,
+            } => (
+                WireReply::MailList(self.inbox.list_mail(pane, unread_only, include_dismissed)),
+                AfterReply::Nothing,
+            ),
+            WireRequest::ReadMail { id, mark_read } => match self.inbox.read_mail(id, mark_read) {
+                Ok((msg, changed)) => {
+                    if changed {
+                        let sid = msg
+                            .to_pane
+                            .or(msg.from_pane)
+                            .and_then(|p| self.panes.get(&p).map(|p| p.session_id));
+                        self.emit_inbox_event(sid, || WireEventKind::MailUpdated {
+                            id,
+                            read: msg.read,
+                            dismissed: msg.dismissed,
+                        });
+                    }
+                    (WireReply::MailMessage(msg), AfterReply::Nothing)
+                }
+                Err(message) => error(message),
+            },
+            WireRequest::DismissMail { id } => match self.inbox.dismiss_mail(id) {
+                Ok((msg, changed)) => {
+                    if changed {
+                        let sid = msg
+                            .to_pane
+                            .or(msg.from_pane)
+                            .and_then(|p| self.panes.get(&p).map(|p| p.session_id));
+                        self.emit_inbox_event(sid, || WireEventKind::MailUpdated {
+                            id,
+                            read: msg.read,
+                            dismissed: msg.dismissed,
+                        });
+                    }
+                    (WireReply::Ok, AfterReply::Nothing)
+                }
+                Err(message) => error(message),
+            },
             pane_request @ (WireRequest::ExtractRange { .. }
             | WireRequest::SendText { .. }
             | WireRequest::ListCommandOutputs { .. }
@@ -3306,7 +3457,14 @@ impl ServerState {
             | WireRequest::CapturePane { .. }
             | WireRequest::GetOverview
             | WireRequest::SetTheme { .. }
-            | WireRequest::SetSessionCwd { .. } => WireReply::Error {
+            | WireRequest::SetSessionCwd { .. }
+            | WireRequest::QueryInbox
+            | WireRequest::AnswerHumanQuestion { .. }
+            | WireRequest::DismissHumanQuestion { .. }
+            | WireRequest::SendMail { .. }
+            | WireRequest::ListMail { .. }
+            | WireRequest::ReadMail { .. }
+            | WireRequest::DismissMail { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -4677,6 +4835,7 @@ impl ServerState {
         self.arm_stall_timer(pane_id);
         self.broadcast_layout_and_frames(sid, false);
         self.resolve_waiters();
+        self.flush_pending_mail_for_pane(pane_id);
     }
 
     /// Arm the pane's one-shot stall timer if it is `working`, not stalled, and none is armed.
@@ -5291,6 +5450,296 @@ impl ServerState {
         items
     }
 
+    fn emit_inbox_event<F>(&mut self, session: Option<SessionId>, build: F)
+    where
+        F: FnOnce() -> WireEventKind,
+    {
+        if self.event_subscriber_count == 0 {
+            return;
+        }
+        let meta = session.and_then(|sid| {
+            self.sessions
+                .get(&sid)
+                .map(|s| (s.id, s.name.clone(), s.hidden))
+        });
+        self.emit_event_raw(meta, build);
+    }
+
+    /// Resolve `(session_id, session_name, tab_name, app)` for an existing pane.
+    fn pane_inbox_meta(
+        &self,
+        pane_id: PaneId,
+    ) -> Option<(SessionId, String, Option<String>, Option<String>)> {
+        let p = self.panes.get(&pane_id)?;
+        let s = self.sessions.get(&p.session_id)?;
+        let tab_name = p
+            .tab_id
+            .and_then(|tid| s.tabs.iter().find(|t| t.id == tid))
+            .map(|t| t.name.clone());
+        let app = p
+            .status_store
+            .effective_status()
+            .and_then(|st| st.app)
+            .or_else(|| p.agent_session.as_ref().map(|a| a.app.clone()));
+        Some((s.id, s.name.clone(), tab_name, app))
+    }
+
+    fn cleanup_inbox_for_client(&mut self, client_id: ClientId) {
+        let dropped = self.inbox.remove_client(client_id);
+        for q in dropped {
+            self.emit_inbox_event(q.session, || WireEventKind::HumanQuestionResolved {
+                pane: q.pane,
+                id: q.id,
+                answered: false,
+                verified: false,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ask_human(
+        &mut self,
+        client_id: ClientId,
+        pane: Option<PaneId>,
+        app: Option<String>,
+        title: Option<String>,
+        question: String,
+        options: Vec<iskra_proto::WirePickOption>,
+        allow_custom: bool,
+    ) {
+        let (session, session_name, tab_name, pane_app) = match pane {
+            Some(pid) => match self.pane_inbox_meta(pid) {
+                Some((sid, sname, tname, papp)) => (Some(sid), Some(sname), tname, papp),
+                None => {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("pane {} not found", pid.0),
+                        },
+                    );
+                    return;
+                }
+            },
+            None => (None, None, None, None),
+        };
+        let app = app.filter(|a| !a.trim().is_empty()).or(pane_app);
+        let created_at_ms = Self::unix_now_ms();
+        match self.inbox.add_question(NewQuestion {
+            caller_id: client_id,
+            pane,
+            session,
+            session_name,
+            tab_name,
+            app,
+            title,
+            question,
+            options,
+            allow_custom,
+            created_at_ms,
+        }) {
+            Ok(wire) => {
+                self.emit_inbox_event(wire.session, || WireEventKind::HumanQuestionAdded {
+                    pane: wire.pane,
+                    id: wire.id,
+                    title: wire.title.clone(),
+                    question: wire.question.clone(),
+                });
+            }
+            Err(message) => {
+                self.send_to_client(client_id, &ServerMsg::Error { message });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_send_mail(
+        &mut self,
+        client_id: ClientId,
+        from_pane: Option<PaneId>,
+        from_app: Option<String>,
+        to_pane: Option<PaneId>,
+        kind: WireMailKind,
+        subject: Option<String>,
+        body: String,
+        reply_to: Option<MailId>,
+        deliver_to_pty: bool,
+    ) -> Result<WireMailMessage, String> {
+        let from_human = self
+            .clients
+            .get(&client_id)
+            .is_some_and(|c| c.attached_session.is_some());
+
+        // For a reply with no explicit `to_pane`, default to the original message's sender pane.
+        let to_pane = to_pane.or_else(|| {
+            reply_to
+                .and_then(|rid| self.inbox.get_mail(rid))
+                .and_then(|orig| orig.from_pane)
+        });
+
+        let (to_sid, to_session_name, to_tab_name) = match to_pane {
+            Some(pid) => match self.pane_inbox_meta(pid) {
+                Some((sid, sname, tname, _)) => (Some(sid), Some(sname), tname),
+                None => return Err(format!("pane {} not found", pid.0)),
+            },
+            None => (None, None, None),
+        };
+
+        let resolved_from_app = from_app
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| from_pane.and_then(|pid| self.pane_inbox_meta(pid).and_then(|m| m.3)));
+        let from_label = if from_human {
+            "human".to_string()
+        } else {
+            match (from_pane, resolved_from_app.as_deref()) {
+                (Some(pid), Some(app)) => format!("pane %{} ({app})", pid.0),
+                (Some(pid), None) => format!("pane %{}", pid.0),
+                (None, Some(app)) => app.to_string(),
+                (None, None) => "cli".to_string(),
+            }
+        };
+
+        let target_is_waiting = to_pane.is_some_and(|pid| {
+            self.panes.get(&pid).is_some_and(|p| {
+                p.status_store
+                    .effective_status()
+                    .is_some_and(|st| st.state == WireAgentState::Waiting)
+            })
+        });
+
+        let initial_delivery = match (to_pane, deliver_to_pty) {
+            (Some(_), true) => WireMailDelivery::Pending,
+            _ => WireMailDelivery::MailboxOnly,
+        };
+
+        let created_at_ms = Self::unix_now_ms();
+        let mut msg = self.inbox.add_mail(NewMail {
+            from_pane,
+            from_app: resolved_from_app,
+            from_label,
+            from_human,
+            to_pane,
+            to_session_name,
+            to_tab_name,
+            kind,
+            subject,
+            body,
+            reply_to,
+            delivery: initial_delivery,
+            created_at_ms,
+        })?;
+
+        if let (Some(pid), true) = (to_pane, deliver_to_pty)
+            && !target_is_waiting
+            && self.deliver_mail_to_pty(pid, &msg)
+            && let Some(updated) = self.inbox.mark_delivered(msg.id)
+        {
+            msg = updated;
+        }
+
+        let event_sid =
+            to_sid.or_else(|| from_pane.and_then(|pid| self.panes.get(&pid).map(|p| p.session_id)));
+        self.emit_inbox_event(event_sid, || WireEventKind::MailSent {
+            id: msg.id,
+            kind: msg.kind,
+            from_pane: msg.from_pane,
+            to_pane: msg.to_pane,
+            from_human: msg.from_human,
+            delivery: msg.delivery.clone(),
+        });
+
+        // Wake any `WaitMailReply` waiters if this message replies to an earlier mail.
+        if msg.kind == WireMailKind::Reply
+            && let Some(orig_id) = msg.reply_to
+        {
+            let waiters = self.inbox.take_reply_waiters(orig_id);
+            for waiter_cid in waiters {
+                self.send_to_client(
+                    waiter_cid,
+                    &ServerMsg::MailReply {
+                        id: orig_id,
+                        reply: Some(msg.clone()),
+                        gone: false,
+                    },
+                );
+            }
+        }
+
+        Ok(msg)
+    }
+
+    /// Safely write one mailbox message to `pane`'s PTY as a bracketed paste + Enter.
+    /// Caller must ensure the pane is not `Waiting`.
+    fn deliver_mail_to_pty(&mut self, pane: PaneId, msg: &WireMailMessage) -> bool {
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return false;
+        };
+        if p.status_store
+            .effective_status()
+            .is_some_and(|st| st.state == WireAgentState::Waiting)
+        {
+            return false;
+        }
+        let payload = format_mail_pty_payload(msg);
+        let mut encoded = p.terminal.encode_paste(&payload);
+        encoded.push(b'\r');
+        if !p.pty.queue_write(&encoded) {
+            return false;
+        }
+        p.immediate_flush_requested = true;
+        true
+    }
+
+    fn flush_pending_mail_for_pane(&mut self, pane_id: PaneId) {
+        if !self.inbox.has_pending_deliveries() {
+            return;
+        }
+        let is_waiting = self.panes.get(&pane_id).is_some_and(|p| {
+            p.status_store
+                .effective_status()
+                .is_some_and(|st| st.state == WireAgentState::Waiting)
+        });
+        if is_waiting {
+            return;
+        }
+        let pending = self.inbox.pending_deliveries_for_pane(pane_id);
+        if pending.is_empty() {
+            return;
+        }
+        let sid = self.panes.get(&pane_id).map(|p| p.session_id);
+        for msg in pending {
+            if self.deliver_mail_to_pty(pane_id, &msg) {
+                self.inbox.mark_delivered(msg.id);
+                self.emit_inbox_event(sid, || WireEventKind::MailDelivered {
+                    id: msg.id,
+                    to_pane: pane_id,
+                });
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn on_pane_exited_inbox(&mut self, pane_id: PaneId) {
+        let (failed_ids, gone_waiters) = self.inbox.mark_pane_exited(pane_id);
+        for id in failed_ids {
+            self.emit_inbox_event(None, || WireEventKind::MailUpdated {
+                id,
+                read: false,
+                dismissed: false,
+            });
+        }
+        for (cid, id) in gone_waiters {
+            self.send_to_client(
+                cid,
+                &ServerMsg::MailReply {
+                    id,
+                    reply: None,
+                    gone: true,
+                },
+            );
+        }
+    }
+
     fn pane_overview(&self, pid: PaneId, focused: bool, floating: bool) -> PaneOverview {
         match self.panes.get(&pid) {
             Some(p) => PaneOverview {
@@ -5807,6 +6256,7 @@ impl ServerState {
             }
         }
         self.end_watches(pane_id);
+        self.on_pane_exited_inbox(pane_id);
         let exit_status = pane.pty.try_reap();
         if let Some(unreaped) = pane.pty.terminate_and_take_unreaped_pid() {
             self.reap_pids.push(unreaped);
@@ -11280,5 +11730,244 @@ mod tests {
         wait_capture(&mut ctl, tab4_p, &dir_a_s);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inbox_questions_mailbox_safe_delivery_and_verified_provenance() {
+        let server = crate::testing::TestServer::start();
+        let mut gui = server.connect();
+        let mut ctl = server.connect();
+        let mut asker = server.connect();
+
+        let rpc = |stream: &mut UnixStream, msg: &ClientMsg| -> ServerMsg {
+            write_frame_blocking(stream, msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(stream)
+                .unwrap()
+                .unwrap()
+        };
+        let req = |stream: &mut UnixStream, id: u64, request: WireRequest| -> WireReply {
+            write_frame_blocking(
+                stream,
+                &ClientMsg::Request {
+                    id: iskra_proto::RequestId(id),
+                    request,
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame_blocking::<_, ServerMsg>(stream)
+                    .unwrap()
+                    .unwrap()
+                {
+                    ServerMsg::Reply { id: rid, reply, .. } if rid.0 == id => return reply,
+                    _ => continue,
+                }
+            }
+        };
+
+        // Attach GUI so it counts as an interactive human client (verified provenance).
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("work".to_string()),
+                viewport: WireViewport::for_grid(80, 24, 8, 16),
+            },
+        )
+        .unwrap();
+        let pane1 = loop {
+            if let ServerMsg::Attached { pane, .. } = read_frame_blocking::<_, ServerMsg>(&mut gui)
+                .unwrap()
+                .unwrap()
+            {
+                break pane;
+            }
+        };
+
+        // Start a second pane running `cat` so we can observe safely delivered PTY pastes.
+        let ServerMsg::PaneCreated { pane: pane2, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("work".to_string()),
+                name: Some("worker".to_string()),
+                cwd: None,
+                command: Some(vec!["sh".into(), "-c".into(), "echo READY; cat".into()]),
+                focus: false,
+            },
+        ) else {
+            panic!("expected PaneCreated");
+        };
+        server.wait_capture_contains(pane2, "READY");
+
+        // 1. Queued `AskHuman` answered by attached GUI is marked `verified: true`.
+        write_frame_blocking(
+            &mut asker,
+            &ClientMsg::AskHuman {
+                pane: Some(pane1),
+                app: Some("claude-code".to_string()),
+                title: Some("Deploy".to_string()),
+                question: "Ship now?".to_string(),
+                options: vec![
+                    iskra_proto::WirePickOption {
+                        value: "ship".to_string(),
+                        label: "Ship it".to_string(),
+                        detail: None,
+                    },
+                    iskra_proto::WirePickOption {
+                        value: "hold".to_string(),
+                        label: "Hold".to_string(),
+                        detail: None,
+                    },
+                ],
+                allow_custom: false,
+            },
+        )
+        .unwrap();
+
+        let qid = crate::testing::wait_until("question to appear in QueryInbox", || {
+            match req(&mut ctl, 1, WireRequest::QueryInbox) {
+                WireReply::Inbox(snap) => snap.questions.first().map(|q| q.id),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            req(
+                &mut gui,
+                2,
+                WireRequest::AnswerHumanQuestion {
+                    id: qid,
+                    value: "ship".to_string(),
+                    option_index: Some(0),
+                },
+            ),
+            WireReply::Ok
+        );
+        let Some(ServerMsg::HumanQuestionAnswered { id, answer }) =
+            read_frame_blocking::<_, ServerMsg>(&mut asker).unwrap()
+        else {
+            panic!("expected HumanQuestionAnswered");
+        };
+        assert_eq!(id, qid);
+        assert_eq!(
+            answer,
+            iskra_proto::WireHumanAnswer::Answered {
+                value: "ship".to_string(),
+                option_index: Some(0),
+                verified: true,
+            }
+        );
+
+        // 2. Mail sent while target pane is `Waiting` stays Pending (never types into prompt),
+        //    and auto-delivers safely as soon as the pane leaves `Waiting`.
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::SetAgentStatus {
+                    pane: pane2,
+                    id: None,
+                    state: Some(WireAgentState::Waiting),
+                    kind: Some(WireBlockedKind::Permission),
+                    progress: None,
+                    app: Some("codex".to_string()),
+                    title: None,
+                    message: "approve?".to_string(),
+                },
+            ),
+            ServerMsg::Ok
+        );
+        let WireReply::MailSent(sent) = req(
+            &mut ctl,
+            3,
+            WireRequest::SendMail {
+                from_pane: Some(pane1),
+                from_app: Some("claude-code".to_string()),
+                to_pane: Some(pane2),
+                kind: WireMailKind::Question,
+                subject: Some("Status".to_string()),
+                body: "PING_MAIL_BODY".to_string(),
+                reply_to: None,
+                deliver_to_pty: true,
+            },
+        ) else {
+            panic!("expected MailSent");
+        };
+        assert_eq!(sent.delivery, WireMailDelivery::Pending);
+        assert!(!sent.from_human);
+        let ServerMsg::CapturedText { text, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::CapturePane {
+                pane: pane2,
+                lines: None,
+            },
+        ) else {
+            panic!("expected CapturedText");
+        };
+        assert!(
+            !text.contains("PING_MAIL_BODY"),
+            "mail must never type into a waiting pane:\n{text}"
+        );
+
+        // Register a waiter for the reply on a separate connection.
+        let mut waiter = server.connect();
+        write_frame_blocking(&mut waiter, &ClientMsg::WaitMailReply { id: sent.id }).unwrap();
+
+        // Transition pane2 out of Waiting -> server auto-delivers the pending mail to pane2's PTY.
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::SetAgentStatus {
+                    pane: pane2,
+                    id: None,
+                    state: Some(WireAgentState::Done),
+                    kind: None,
+                    progress: None,
+                    app: Some("codex".to_string()),
+                    title: None,
+                    message: String::new(),
+                },
+            ),
+            ServerMsg::Ok
+        );
+        server.wait_capture_contains(pane2, "PING_MAIL_BODY");
+        let WireReply::MailMessage(fetched) = req(
+            &mut ctl,
+            4,
+            WireRequest::ReadMail {
+                id: sent.id,
+                mark_read: true,
+            },
+        ) else {
+            panic!("expected MailMessage");
+        };
+        assert_eq!(fetched.delivery, WireMailDelivery::Delivered);
+        assert!(fetched.read);
+
+        // 3. Human reply from attached GUI wakes `WaitMailReply` and is marked `from_human: true`.
+        let WireReply::MailSent(reply_msg) = req(
+            &mut gui,
+            5,
+            WireRequest::SendMail {
+                from_pane: None,
+                from_app: None,
+                to_pane: Some(pane1),
+                kind: WireMailKind::Reply,
+                subject: None,
+                body: "VERIFIED_ANSWER".to_string(),
+                reply_to: Some(sent.id),
+                deliver_to_pty: false,
+            },
+        ) else {
+            panic!("expected MailSent reply");
+        };
+        assert!(reply_msg.from_human);
+        let Some(ServerMsg::MailReply { id, reply, gone }) =
+            read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap()
+        else {
+            panic!("expected MailReply");
+        };
+        assert_eq!(id, sent.id);
+        assert!(!gone);
+        let reply = reply.expect("reply message");
+        assert!(reply.from_human);
+        assert_eq!(reply.body, "VERIFIED_ANSWER");
     }
 }

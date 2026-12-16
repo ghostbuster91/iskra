@@ -103,13 +103,36 @@ iskra events --list-types
 
 ## Ask the user
 
-When you need a decision, ask through iskra's own GUI instead of stopping your turn. Both print
-the answer on stdout and exit 1 if the user cancels:
+When you need a decision without interrupting what the user is typing, queue a question in their
+Inbox (`Ctrl+b i`). Replies from the user's GUI window are marked `verified: true` in `--json`:
+
+```bash
+iskra ask-human "Deploy to staging?" --option yes --option no --title "Release" --timeout 600
+iskra ask-human "Target branch?" --allow-custom --json --timeout 600
+iskra inbox --json
+```
+
+When you are already in the user's focus and want an immediate GUI modal instead, use `input` or
+`pick` (both print the answer on stdout and exit 1 if the user cancels):
 
 ```bash
 iskra input --title "Branch name" --placeholder "feat/..." --timeout 300
 iskra pick --title "Which test suite?" --timeout 300 unit integration e2e
 git branch --format='%(refname:short)' | iskra pick --title "Base branch" --timeout 300
+```
+
+## Mail other agents
+
+The server-side mailbox stores messages and safely pastes them into the target pane when it is not
+`waiting` (queueing delivery automatically while the target waits on a user prompt):
+
+```bash
+iskra mail send 42 "Schema changed; re-run cargo test" --subject "Schema"
+iskra mail send human "Nightly run finished with 2 warnings" --subject "CI"
+iskra mail ask 42 "Did the migration tests pass?" --timeout 600 --json
+iskra mail reply 4 "Yes, all 42 passed"
+iskra mail list --unread --json
+iskra mail read 4
 ```
 
 ## Test a TUI

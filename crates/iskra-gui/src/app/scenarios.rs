@@ -3130,7 +3130,13 @@ fn lua_no_handlers_keeps_baseline_event_subscription() {
     );
     assert_eq!(
         h.core().subscribed_event_filters,
-        vec!["pane.exited".to_string(), "status.changed".to_string()]
+        vec![
+            "inbox".to_string(),
+            "mail".to_string(),
+            "pane.exited".to_string(),
+            "status.changed".to_string(),
+            "status.stalled".to_string(),
+        ]
     );
 }
 
@@ -3387,4 +3393,217 @@ fn project_sessions_and_new_tab_cwd() {
     });
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail() {
+    let mut h =
+        Harness::start("inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail");
+    let main_pane = h.core().focused_pane.expect("focused pane");
+
+    // Open a background worker tab running `cat` so we can verify exact PTY bytes written.
+    let worker_pane = match h.cli_request(&ClientMsg::NewTab {
+        session: None,
+        name: Some("worker".to_string()),
+        cwd: None,
+        command: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "echo PERMISSION_PROMPT_READY; cat".into(),
+        ]),
+        focus: false,
+    }) {
+        ServerMsg::PaneCreated { pane, .. } => pane,
+        other => panic!("expected PaneCreated, got {other:?}"),
+    };
+    let wait_worker_contains = |h: &Harness, needle: &str| {
+        iskra_server::testing::wait_until(&format!("worker pane to contain {needle:?}"), || match h
+            .cli_request(&ClientMsg::CapturePane {
+                pane: worker_pane,
+                lines: None,
+            }) {
+            ServerMsg::CapturedText { text, .. } if text.contains(needle) => Some(text),
+            _ => None,
+        })
+    };
+    wait_worker_contains(&h, "PERMISSION_PROMPT_READY");
+
+    // 1. Mark worker pane as waiting on a claude-code permission prompt.
+    assert_eq!(
+        h.cli_request(&ClientMsg::SetAgentStatus {
+            pane: worker_pane,
+            id: None,
+            state: Some(WireAgentState::Waiting),
+            kind: Some(iskra_proto::WireBlockedKind::Permission),
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: Some("Bash".to_string()),
+            message: "Allow cargo test?".to_string(),
+        }),
+        ServerMsg::Ok
+    );
+
+    // 2. Queue an `ask-human` question with fixed options from an agent connection.
+    let mut asker = h.cli_send(&ClientMsg::AskHuman {
+        pane: Some(main_pane),
+        app: Some("codex".to_string()),
+        title: Some("Deploy target".to_string()),
+        question: "Which environment?".to_string(),
+        options: vec![
+            iskra_proto::WirePickOption {
+                value: "staging".to_string(),
+                label: "Staging".to_string(),
+                detail: None,
+            },
+            iskra_proto::WirePickOption {
+                value: "prod".to_string(),
+                label: "Production".to_string(),
+                detail: None,
+            },
+        ],
+        allow_custom: false,
+    });
+
+    // 3. Send an agent mail targeting the waiting worker pane — must stay Pending (never types
+    //    into the permission prompt!).
+    let sent_mail = match h.cli_request(&ClientMsg::Request {
+        id: iskra_proto::RequestId(901),
+        request: iskra_proto::WireRequest::SendMail {
+            from_pane: Some(main_pane),
+            from_app: Some("codex".to_string()),
+            to_pane: Some(worker_pane),
+            kind: iskra_proto::WireMailKind::Question,
+            subject: Some("Build status".to_string()),
+            body: "MAIL_BODY_QUEUED_SAFE".to_string(),
+            reply_to: None,
+            deliver_to_pty: true,
+        },
+    }) {
+        ServerMsg::Reply {
+            reply: iskra_proto::WireReply::MailSent(m),
+            ..
+        } => m,
+        other => panic!("expected MailSent, got {other:?}"),
+    };
+    assert_eq!(sent_mail.delivery, iskra_proto::WireMailDelivery::Pending);
+
+    // Register a reply waiter for `sent_mail`.
+    let mut mail_waiter = h.cli_send(&ClientMsg::WaitMailReply { id: sent_mail.id });
+
+    // Badge updates live from server events (`1 question + 1 unread mail = 2`).
+    h.wait_until(
+        "inbox badge reflects queued question and mail",
+        |core, _| (core.inbox_badge_count == 2).then_some(()),
+    );
+
+    // 4. Open Inbox with `Ctrl+b i` and verify sorting + live screen preview of the waiting pane.
+    h.key("ctrl+b");
+    h.key("i");
+    h.wait_until("inbox loaded all 3 items and preview", |core, _| {
+        let inbox = core.inbox.as_ref()?;
+        (!inbox.loading
+            && inbox.items.len() == 3
+            && inbox.preview.as_ref().is_some_and(|(p, lines)| {
+                *p == worker_pane && lines.iter().any(|l| l.contains("PERMISSION_PROMPT_READY"))
+            }))
+        .then_some(())
+    });
+    {
+        let inbox = h.core().inbox.as_ref().expect("inbox open");
+        assert!(matches!(
+            inbox.items[0],
+            crate::inbox::InboxItem::Attention(ref it) if it.pane == worker_pane
+        ));
+        assert!(matches!(
+            inbox.items[1],
+            crate::inbox::InboxItem::Question(_)
+        ));
+        assert!(matches!(
+            inbox.items[2],
+            crate::inbox::InboxItem::Mail(ref m) if m.id == sent_mail.id
+        ));
+    }
+
+    // 5. One-key approve (`a`) sends claude-code's configured key (`1`) to `worker_pane`,
+    //    without leaving `main_pane`!
+    h.key("a");
+    assert_eq!(h.core().focused_pane, Some(main_pane));
+    let cap = wait_worker_contains(&h, "1");
+    assert!(
+        !cap.contains("MAIL_BODY_QUEUED_SAFE"),
+        "mail must not type while pane is still waiting:\n{cap}"
+    );
+
+    // Transition worker pane out of `waiting` -> pending mail auto-delivers safely!
+    assert_eq!(
+        h.cli_request(&ClientMsg::SetAgentStatus {
+            pane: worker_pane,
+            id: None,
+            state: Some(WireAgentState::Working),
+            kind: None,
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: None,
+            message: "running".to_string(),
+        }),
+        ServerMsg::Ok
+    );
+    wait_worker_contains(&h, "MAIL_BODY_QUEUED_SAFE");
+
+    // 6. Now the queued `ask-human` question is at the top of the Inbox; press `1` to pick
+    //    "Staging" directly from the modal and verify `verified: true`!
+    h.wait_until("question promoted to first inbox row", |core, _| {
+        let inbox = core.inbox.as_ref()?;
+        matches!(
+            inbox.selected_item(),
+            Some(crate::inbox::InboxItem::Question(_))
+        )
+        .then_some(())
+    });
+    h.key("1");
+    let answer = Harness::cli_reply(&mut asker);
+    assert!(
+        matches!(
+            answer,
+            ServerMsg::HumanQuestionAnswered {
+                answer: iskra_proto::WireHumanAnswer::Answered {
+                    ref value,
+                    option_index: Some(0),
+                    verified: true,
+                },
+                ..
+            } if value == "staging"
+        ),
+        "expected verified Staging answer, got {answer:?}"
+    );
+
+    // 7. Mail item is now selected; press `r`, type a reply, hit Enter -> `WaitMailReply` wakes
+    //    with `from_human: true` (verified).
+    h.wait_until("mail promoted to selected inbox row", |core, _| {
+        let inbox = core.inbox.as_ref()?;
+        matches!(
+            inbox.selected_item(),
+            Some(crate::inbox::InboxItem::Mail(_))
+        )
+        .then_some(())
+    });
+    h.key("r");
+    h.type_text("all green");
+    h.key("enter");
+    let mail_reply = Harness::cli_reply(&mut mail_waiter);
+    assert!(
+        matches!(
+            mail_reply,
+            ServerMsg::MailReply {
+                id,
+                reply: Some(ref msg),
+                gone: false,
+            } if id == sent_mail.id && msg.from_human && msg.body == "all green"
+        ),
+        "expected verified human mail reply, got {mail_reply:?}"
+    );
+
+    // 8. Close the Inbox with `Esc` cleanly.
+    h.key("escape");
+    assert!(h.core().inbox.is_none());
 }

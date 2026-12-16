@@ -28,6 +28,7 @@ mod tests {
 
     use super::SKILL;
     use crate::USAGE;
+    use crate::inbox::MAIL_USAGE;
     use crate::wt::WT_USAGE;
 
     /// An `iskra` command line found in the skill: the verb path (`["wt", "add"]`) and its flags.
@@ -44,7 +45,7 @@ mod tests {
     }
 
     /// Verbs whose first argument is a subcommand that has its own usage line.
-    const NESTED: &[&str] = &["wt", "daemons"];
+    const NESTED: &[&str] = &["wt", "daemons", "mail"];
 
     fn is_word(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
@@ -183,6 +184,7 @@ mod tests {
     fn all_entries() -> Vec<UsageEntry> {
         let mut entries = usage_entries(USAGE);
         entries.extend(usage_entries(WT_USAGE));
+        entries.extend(usage_entries(MAIL_USAGE));
         entries
     }
 

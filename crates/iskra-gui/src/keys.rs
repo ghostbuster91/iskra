@@ -58,6 +58,8 @@ pub enum LocalAction {
     FocusSidebar,
     /// Focus the next agent that needs the user (`waiting` > `error` > `done`).
     NextAttention,
+    /// Open the unified Inbox modal (`Ctrl+b i`).
+    OpenInbox,
     /// Send the focused pane's last OSC 133 command output to an agent pane.
     SendLastOutputToAgent,
     /// Send, review or clear the notes taken in copy mode (`c`) on a pane's text.
@@ -151,6 +153,7 @@ impl LocalAction {
             | Self::OpenProject
             | Self::SetSessionCwd
             | Self::CommandPalette
+            | Self::OpenInbox
             | Self::Equalize => Unchanged,
 
             Self::FocusDir(_) | Self::ResizeDir(_) | Self::ClosePane => OnSidebar,
@@ -210,6 +213,7 @@ pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::CloseSidebar => Some(LocalAction::CloseSidebar),
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
         ConfigAction::NextAttention => Some(LocalAction::NextAttention),
+        ConfigAction::OpenInbox => Some(LocalAction::OpenInbox),
         ConfigAction::SendLastOutputToAgent => Some(LocalAction::SendLastOutputToAgent),
         ConfigAction::SendReplyNotes => Some(LocalAction::SendReplyNotes),
         ConfigAction::ReviewReplyNotes => Some(LocalAction::ReviewReplyNotes),
@@ -647,6 +651,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
             "b" => return Some(LocalAction::ToggleSidebar),
             "B" => return Some(LocalAction::FocusSidebar),
             "a" => return Some(LocalAction::NextAttention),
+            "i" => return Some(LocalAction::OpenInbox),
             "w" => return Some(LocalAction::SessionSwitcher),
             ":" => return Some(LocalAction::CommandPalette),
             "&" => return Some(LocalAction::CloseTab),
@@ -755,6 +760,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
         (Key::KeyB, false) => Some(LocalAction::ToggleSidebar),
         (Key::KeyB, true) => Some(LocalAction::FocusSidebar),
         (Key::KeyA, false) => Some(LocalAction::NextAttention),
+        (Key::KeyI, false) => Some(LocalAction::OpenInbox),
         (Key::KeyW, false) => Some(LocalAction::SessionSwitcher),
         (Key::Semicolon, false) => Some(LocalAction::LastPane),
         (Key::Semicolon, true) => Some(LocalAction::CommandPalette),

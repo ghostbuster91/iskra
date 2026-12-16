@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
-    BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, CommandTarget, Config, MAX_FONT_SIZE_PT,
-    MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope, ThemePalette, split_shell_words,
+    ApprovalKey, BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, CommandTarget, Config,
+    MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope, ThemePalette, split_shell_words,
 };
 use iskra_lua::{
     ActionContext, ConfigError, HostRequest, LoadedConfig, LocalEvent, LuaRuntime,
@@ -23,10 +23,10 @@ use iskra_lua::{
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEvent, WireEventKind, WireKeyAction, WireKeyEvent, WireMouseAction,
-    WireMouseButton, WireMouseEvent, WireNote, WireOpenOutcome, WirePassthrough, WirePlacement,
-    WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult,
-    WireViewport,
+    WireBlockedKind, WireEvent, WireEventKind, WireInboxSnapshot, WireKeyAction, WireKeyEvent,
+    WireMailDelivery, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote,
+    WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
+    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -43,6 +43,7 @@ use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, Shader
 use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
 use crate::focus_history::FocusHistory;
 use crate::images::ImageAssembler;
+use crate::inbox::{InboxCommand, InboxHitbox, InboxItem, InboxState};
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, config_action_to_local,
@@ -132,6 +133,10 @@ pub enum PendingRequest {
     },
     /// A run of a Lua action waits for this answer (ADR-0023).
     Lua(TaskId),
+    /// Refresh the Inbox modal and/or bottom-bar badge count.
+    QueryInbox,
+    /// Mutation triggered from the Inbox modal (answer/dismiss question, mail reply/dismiss/read).
+    InboxAction(&'static str),
 }
 
 /// What Lua actions changed about this window's look (`iskra.window.*`), over the config's.
@@ -204,6 +209,31 @@ pub fn char_key_event(ch: char) -> WireKeyEvent {
     }
 }
 
+/// Key press for a configured `[agents.approvals]` key (`Char`, `Enter`, or `Escape`).
+pub fn approval_key_event(key: ApprovalKey) -> WireKeyEvent {
+    match key {
+        ApprovalKey::Char(ch) => char_key_event(ch),
+        ApprovalKey::Enter => WireKeyEvent {
+            action: WireKeyAction::Press,
+            key: Key::Enter as i32,
+            mods: 0,
+            consumed_mods: 0,
+            composing: false,
+            utf8: Some("\r".to_string()),
+            unshifted_codepoint: '\r' as u32,
+        },
+        ApprovalKey::Escape => WireKeyEvent {
+            action: WireKeyAction::Press,
+            key: Key::Escape as i32,
+            mods: 0,
+            consumed_mods: 0,
+            composing: false,
+            utf8: Some("\x1b".to_string()),
+            unshifted_codepoint: 0x1b,
+        },
+    }
+}
+
 /// Wall-clock milliseconds, comparable with the server's `state_since_ms` on the same host.
 pub fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -222,7 +252,7 @@ pub struct AgentNotice {
     pub session_name: String,
     pub state: WireAgentState,
     pub since_ms: u64,
-    pub approve_key: Option<char>,
+    pub approve_key: Option<ApprovalKey>,
 }
 
 /// Notifications only fire for state changes this recent, so the first status event after
@@ -386,8 +416,14 @@ pub struct AppCore {
     pub sidebar_hitboxes: Vec<SidebarHitbox>,
     pub modal_rows: Vec<ModalHitbox>,
     pub modal_bounds: ModalBounds,
+    pub inbox_rows: Vec<InboxHitbox>,
+    pub inbox_bounds: ModalBounds,
     pub sidebar: SidebarState,
     pub modal: Option<UiModal>,
+    /// Unified Inbox modal (`Ctrl+b i`), when open.
+    pub inbox: Option<InboxState>,
+    /// Count of queued human questions + unread/pending mail shown in the bottom bar when > 0.
+    pub inbox_badge_count: usize,
     pub overview_subscribed: bool,
     pub pending_focus_moves: VecDeque<bool>,
     pub kitty_flags: u8,
@@ -537,11 +573,17 @@ fn server_config_msg(config: &Config, theme: bool, remote: bool) -> Option<Clien
     })
 }
 
-/// Server event filters the GUI subscribes to: its own baseline (`status.changed`, `pane.exited`)
-/// plus any extra filters registered by `iskra.on(...)` in `config.lua`.
+/// Server event filters the GUI subscribes to: its own baseline (`status.changed`,
+/// `status.stalled`, `pane.exited`, `inbox`, `mail`) plus any extra filters registered by
+/// `iskra.on(...)` in `config.lua`.
 fn compute_event_filters(lua: Option<&LuaRuntime>) -> Vec<String> {
-    let mut set =
-        std::collections::BTreeSet::from(["pane.exited".to_string(), "status.changed".to_string()]);
+    let mut set = std::collections::BTreeSet::from([
+        "inbox".to_string(),
+        "mail".to_string(),
+        "pane.exited".to_string(),
+        "status.changed".to_string(),
+        "status.stalled".to_string(),
+    ]);
     if let Some(lua) = lua {
         for filter in lua.server_event_filters() {
             if filter == "*" {
@@ -712,8 +754,12 @@ impl AppCore {
             activation_tokens: HashMap::new(),
             modal_rows: Vec::new(),
             modal_bounds: ModalBounds::default(),
+            inbox_rows: Vec::new(),
+            inbox_bounds: ModalBounds::default(),
             sidebar: SidebarState::new(config.sidebar.enabled, config.sidebar.width_cols),
             modal: None,
+            inbox: None,
+            inbox_badge_count: 0,
             overview_subscribed: false,
             pending_focus_moves: VecDeque::new(),
             kitty_flags: 0,
@@ -1906,6 +1952,39 @@ impl AppCore {
             } => {
                 let session = ev.session_name.clone().unwrap_or_default();
                 self.on_agent_status(*pane, session, effective.as_deref().cloned());
+                if self.inbox.is_some() {
+                    self.refresh_inbox();
+                }
+            }
+            WireEventKind::ProgramStatusStalled { .. } if !ev.session_hidden => {
+                if self.inbox.is_some() {
+                    self.refresh_inbox();
+                }
+            }
+            WireEventKind::HumanQuestionAdded {
+                title, question, ..
+            } => {
+                self.refresh_inbox();
+                if !self.focused && self.config.notifications.agents {
+                    let summary = title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .map(|t| format!("Question: {t}"))
+                        .unwrap_or_else(|| "Agent has a question".to_string());
+                    self.effects.push(PlatformEffect::Notify(Notification {
+                        summary,
+                        body: question.clone(),
+                        actions: vec![("default".to_string(), "Show".to_string())],
+                        urgency: Urgency::Critical,
+                        tag: None,
+                    }));
+                }
+            }
+            WireEventKind::HumanQuestionResolved { .. }
+            | WireEventKind::MailSent { .. }
+            | WireEventKind::MailDelivered { .. }
+            | WireEventKind::MailUpdated { .. } => {
+                self.refresh_inbox();
             }
             WireEventKind::PaneExited { pane, .. } => {
                 let pane = *pane;
@@ -1919,8 +1998,14 @@ impl AppCore {
                     | PendingRequest::DropNotes { pane: p }
                     | PendingRequest::PromptJump { pane: p, .. } => *p != pane,
                     // The action hears of it from the daemon.
-                    PendingRequest::AgentSend { .. } | PendingRequest::Lua(_) => true,
+                    PendingRequest::AgentSend { .. }
+                    | PendingRequest::Lua(_)
+                    | PendingRequest::QueryInbox
+                    | PendingRequest::InboxAction(_) => true,
                 });
+                if self.inbox.is_some() {
+                    self.refresh_inbox();
+                }
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
                     if self
@@ -1994,7 +2079,7 @@ impl AppCore {
         }
         let approve_key = (state == WireAgentState::Waiting
             && st.kind == Some(WireBlockedKind::Permission))
-        .then(|| cfg.approve_key(st.app.as_deref()))
+        .then(|| self.config.approval_keys(st.app.as_deref()).approve)
         .flatten();
         let (summary, body) = agent_notification_text(&st, &session_name);
         let mut actions = vec![
@@ -2171,10 +2256,10 @@ impl AppCore {
                 };
                 self.pane_notice.remove(&notice.pane);
                 if key == "approve" {
-                    if let Some(ch) = notice.approve_key {
+                    if let Some(app_key) = notice.approve_key {
                         let _ = self.client.send(&ClientMsg::ReplyToWaiting {
                             pane: notice.pane,
-                            event: char_key_event(ch),
+                            event: approval_key_event(app_key),
                             expected_state_since_ms: Some(notice.since_ms),
                             expected_kind: Some(WireBlockedKind::Permission),
                         });
@@ -2198,10 +2283,22 @@ impl AppCore {
             .push(PlatformEffect::Window(WindowOp::Raise { token }));
     }
 
-    /// Keep the waiting-agent preview in step with the sidebar selection; `force` recaptures
-    /// even when the last capture is recent (status just changed).
+    /// Active waiting pane whose live preview should be captured (Inbox modal takes precedence
+    /// over the sidebar when open).
+    fn active_preview_pane(&self) -> Option<PaneId> {
+        if let Some(ref inbox) = self.inbox {
+            return inbox
+                .selected_item()
+                .and_then(InboxItem::waiting_pane)
+                .map(|(p, _)| p);
+        }
+        self.sidebar.selected_waiting_pane(&self.session_name)
+    }
+
+    /// Keep the waiting-agent preview in step with the Inbox or sidebar selection; `force`
+    /// recaptures even when the last capture is recent (status just changed).
     pub fn refresh_reply_preview(&mut self, force: bool) {
-        let Some(pane) = self.sidebar.selected_waiting_pane(&self.session_name) else {
+        let Some(pane) = self.active_preview_pane() else {
             self.preview_captured = None;
             return;
         };
@@ -2247,11 +2344,7 @@ impl AppCore {
         if let Some((_, captured_at)) = self.preview_captured {
             let rem = Duration::from_secs(1).saturating_sub(captured_at.elapsed());
             clamp(rem.max(Duration::from_millis(1)));
-        } else if self
-            .sidebar
-            .selected_waiting_pane(&self.session_name)
-            .is_some()
-        {
+        } else if self.active_preview_pane().is_some() {
             clamp(Duration::from_millis(1));
         }
         if let Some(period) = self.agent_clock_period() {
@@ -2534,6 +2627,9 @@ impl AppCore {
             yank_highlight: active_yank_highlight,
             sidebar: &self.sidebar,
             modal: self.modal.as_ref(),
+            inbox: self.inbox.as_ref(),
+            inbox_badge_count: self.inbox_badge_count,
+            config: &self.config,
             pane_scrollbars: &self.pane_scrollbars,
             pane_placements: &self.pane_placements,
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
@@ -2567,6 +2663,8 @@ impl AppCore {
                 sidebar,
                 modal_rows,
                 modal_bounds,
+                inbox_rows,
+                inbox_bounds,
                 presented: did_present,
             } = renderer.render_scene(
                 self.layout.as_ref(),
@@ -2579,6 +2677,8 @@ impl AppCore {
             self.sidebar_hitboxes = sidebar;
             self.modal_rows = modal_rows;
             self.modal_bounds = modal_bounds;
+            self.inbox_rows = inbox_rows;
+            self.inbox_bounds = inbox_bounds;
             presented = did_present;
         }
 
@@ -2786,7 +2886,9 @@ impl AppCore {
             | ServerMsg::WaitResult { .. }
             | ServerMsg::EditorCandidates { .. }
             | ServerMsg::WatchEnded { .. }
-            | ServerMsg::UiPromptResponse { .. } => {}
+            | ServerMsg::UiPromptResponse { .. }
+            | ServerMsg::HumanQuestionAnswered { .. }
+            | ServerMsg::MailReply { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
                 self.open_prompt(UiModal::from_wire(id, prompt));
             }
@@ -2861,8 +2963,21 @@ impl AppCore {
                 }
             }
             ServerMsg::CapturedText { pane, text } => {
+                let mut updated = false;
+                if let Some(ref mut inbox) = self.inbox
+                    && inbox
+                        .selected_item()
+                        .and_then(InboxItem::waiting_pane)
+                        .is_some_and(|(p, _)| p == pane)
+                {
+                    inbox.set_preview(pane, &text);
+                    updated = true;
+                }
                 if self.sidebar.selected_waiting_pane(&self.session_name) == Some(pane) {
                     self.sidebar.preview = Some((pane, preview_lines(&text)));
+                    updated = true;
+                }
+                if updated {
                     self.request_redraw();
                 }
             }
@@ -2878,10 +2993,16 @@ impl AppCore {
                 self.session_cwd = session_cwd.clone();
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
-                // Text asked for in the old session is no longer wanted; pastes and Lua actions
+                // Text asked for in the old session is no longer wanted; pastes, Inbox and Lua actions
                 // still finish.
                 self.pending_requests.retain(|_, r| {
-                    matches!(r, PendingRequest::AgentSend { .. } | PendingRequest::Lua(_))
+                    matches!(
+                        r,
+                        PendingRequest::AgentSend { .. }
+                            | PendingRequest::Lua(_)
+                            | PendingRequest::QueryInbox
+                            | PendingRequest::InboxAction(_)
+                    )
                 });
                 self.pending_hyperlink_hint = None;
                 self.mouse_drag = None;
@@ -2915,6 +3036,7 @@ impl AppCore {
                     session_name,
                     cwd: session_cwd,
                 });
+                self.refresh_inbox();
             }
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
@@ -3653,6 +3775,256 @@ impl AppCore {
                 }
                 _ => {}
             },
+            PendingRequest::QueryInbox => {
+                if let WireReply::Inbox(snap) = reply {
+                    self.apply_inbox_snapshot(snap);
+                }
+            }
+            PendingRequest::InboxAction(label) => match reply {
+                WireReply::Error { message } => {
+                    self.show_toast(label, message, Duration::from_millis(2600));
+                    self.refresh_inbox();
+                }
+                _ => {
+                    self.refresh_inbox();
+                }
+            },
+        }
+    }
+
+    pub fn open_inbox(&mut self) {
+        self.show_overlay = false;
+        self.rename_tab = None;
+        self.pane_pick = None;
+        self.mouse_drag = None;
+        if self.sidebar.switcher_open() {
+            self.sidebar.focus_pane();
+            self.sync_overview_subscription();
+        }
+        self.inbox = Some(InboxState::new());
+        self.refresh_inbox();
+        self.request_redraw();
+    }
+
+    pub fn close_inbox(&mut self) {
+        if self.inbox.take().is_some() {
+            self.inbox_rows.clear();
+            self.inbox_bounds = ModalBounds::default();
+            self.preview_captured = None;
+            self.request_redraw();
+        }
+    }
+
+    pub fn refresh_inbox(&mut self) {
+        // Avoid stacking redundant in-flight `QueryInbox` requests.
+        if self
+            .pending_requests
+            .values()
+            .any(|p| matches!(p, PendingRequest::QueryInbox))
+        {
+            return;
+        }
+        self.request(WireRequest::QueryInbox, PendingRequest::QueryInbox);
+    }
+
+    fn apply_inbox_snapshot(&mut self, snap: WireInboxSnapshot) {
+        let unread_mail = snap
+            .mail
+            .iter()
+            .filter(|m| !m.read || matches!(m.delivery, WireMailDelivery::Pending))
+            .count();
+        let next_badge = snap.questions.len() + unread_mail;
+        let badge_changed = next_badge != self.inbox_badge_count;
+        self.inbox_badge_count = next_badge;
+        if let Some(ref mut inbox) = self.inbox {
+            inbox.apply_snapshot(snap);
+            self.refresh_reply_preview(false);
+            self.request_redraw();
+        } else if badge_changed {
+            self.request_redraw();
+        }
+    }
+
+    pub fn handle_inbox_key(&mut self, event: &KeyInput, action: WireKeyAction) {
+        if action == WireKeyAction::Release {
+            self.keys.clear_swallowed_release(event.key);
+            return;
+        }
+        if is_modifier_key(event.key) {
+            return;
+        }
+        let Some(cmd) = self.inbox.as_mut().map(|inbox| {
+            inbox.handle_key(
+                event.key,
+                event.utf8.as_deref(),
+                &self.modifiers,
+                &self.config,
+            )
+        }) else {
+            return;
+        };
+        if matches!(cmd, InboxCommand::Close | InboxCommand::JumpToPane { .. }) {
+            self.keys.swallow_release(event.key);
+        }
+        self.execute_inbox_command(cmd, event, action);
+    }
+
+    fn execute_inbox_command(
+        &mut self,
+        cmd: InboxCommand,
+        event: &KeyInput,
+        action: WireKeyAction,
+    ) {
+        match cmd {
+            InboxCommand::None => {}
+            InboxCommand::Redraw => {
+                self.refresh_reply_preview(false);
+                self.request_redraw();
+            }
+            InboxCommand::Close => self.close_inbox(),
+            InboxCommand::JumpToPane { session_name, pane } => {
+                // If jumping from an unread mail item, mark it read too.
+                if let Some(InboxItem::Mail(m)) =
+                    self.inbox.as_ref().and_then(InboxState::selected_item)
+                    && !m.read
+                {
+                    let id = m.id;
+                    self.request(
+                        WireRequest::ReadMail {
+                            id,
+                            mark_read: true,
+                        },
+                        PendingRequest::InboxAction("Read mail failed"),
+                    );
+                }
+                self.close_inbox();
+                self.focus_pane_in(&session_name, pane);
+            }
+            InboxCommand::ApproveWaiting {
+                pane,
+                state_since_ms,
+                expected_kind,
+                key,
+            } => {
+                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
+                    pane,
+                    event: approval_key_event(key),
+                    expected_state_since_ms: Some(state_since_ms),
+                    expected_kind,
+                });
+                self.show_toast(
+                    "Approved",
+                    format!("Sent `{}` to pane {}", key.display_label(), pane.0),
+                    Duration::from_millis(1600),
+                );
+                self.refresh_inbox();
+            }
+            InboxCommand::DenyWaiting {
+                pane,
+                state_since_ms,
+                expected_kind,
+                key,
+            } => {
+                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
+                    pane,
+                    event: approval_key_event(key),
+                    expected_state_since_ms: Some(state_since_ms),
+                    expected_kind,
+                });
+                self.show_toast(
+                    "Denied",
+                    format!("Sent `{}` to pane {}", key.display_label(), pane.0),
+                    Duration::from_millis(1600),
+                );
+                self.refresh_inbox();
+            }
+            InboxCommand::ReplyWaitingKey {
+                pane,
+                state_since_ms,
+            } => {
+                let wire = to_wire_key_event(event, &self.modifiers, action);
+                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
+                    pane,
+                    event: wire,
+                    expected_state_since_ms: Some(state_since_ms),
+                    expected_kind: None,
+                });
+                self.refresh_reply_preview(true);
+            }
+            InboxCommand::AnswerQuestion {
+                id,
+                value,
+                option_index,
+            } => {
+                self.request(
+                    WireRequest::AnswerHumanQuestion {
+                        id,
+                        value,
+                        option_index,
+                    },
+                    PendingRequest::InboxAction("Answer failed"),
+                );
+                self.show_toast(
+                    "Answered",
+                    "Verified reply sent",
+                    Duration::from_millis(1600),
+                );
+            }
+            InboxCommand::DismissQuestion { id } => {
+                self.request(
+                    WireRequest::DismissHumanQuestion {
+                        id,
+                        reason: "dismissed".to_string(),
+                    },
+                    PendingRequest::InboxAction("Dismiss failed"),
+                );
+            }
+            InboxCommand::SendMailReply {
+                reply_to,
+                to_pane,
+                body,
+            } => {
+                self.request(
+                    WireRequest::SendMail {
+                        from_pane: None,
+                        from_app: None,
+                        to_pane,
+                        kind: WireMailKind::Reply,
+                        subject: None,
+                        body,
+                        reply_to: Some(reply_to),
+                        deliver_to_pty: to_pane.is_some(),
+                    },
+                    PendingRequest::InboxAction("Mail reply failed"),
+                );
+                self.request(
+                    WireRequest::ReadMail {
+                        id: reply_to,
+                        mark_read: true,
+                    },
+                    PendingRequest::InboxAction("Read mail failed"),
+                );
+                self.show_toast(
+                    "Reply sent",
+                    format!("Verified reply to mail #{}", reply_to.0),
+                    Duration::from_millis(1800),
+                );
+            }
+            InboxCommand::MarkMailRead { id } => {
+                self.request(
+                    WireRequest::ReadMail {
+                        id,
+                        mark_read: true,
+                    },
+                    PendingRequest::InboxAction("Read mail failed"),
+                );
+            }
+            InboxCommand::DismissMail { id } => {
+                self.request(
+                    WireRequest::DismissMail { id },
+                    PendingRequest::InboxAction("Dismiss mail failed"),
+                );
+            }
         }
     }
 
@@ -3763,7 +4135,11 @@ impl AppCore {
             | WireReply::PromptRow { .. }
             | WireReply::PaneCreated { .. }
             | WireReply::CapturedText { .. }
-            | WireReply::Overview(_) => {}
+            | WireReply::Overview(_)
+            | WireReply::Inbox(_)
+            | WireReply::MailSent(_)
+            | WireReply::MailList(_)
+            | WireReply::MailMessage(_) => {}
         }
         self.request_redraw();
     }
@@ -3773,6 +4149,14 @@ impl AppCore {
         match reason {
             "agent_not_waiting" => {
                 self.sidebar.replying = None;
+                if let Some(ref mut inbox) = self.inbox
+                    && matches!(
+                        inbox.mode,
+                        crate::inbox::InboxInputMode::ReplyWaiting { .. }
+                    )
+                {
+                    inbox.mode = crate::inbox::InboxInputMode::Browse;
+                }
                 self.show_toast(
                     "Reply not sent",
                     "agent is no longer waiting",
@@ -3781,6 +4165,14 @@ impl AppCore {
             }
             "agent_prompt_changed" => {
                 self.sidebar.replying = None;
+                if let Some(ref mut inbox) = self.inbox
+                    && matches!(
+                        inbox.mode,
+                        crate::inbox::InboxInputMode::ReplyWaiting { .. }
+                    )
+                {
+                    inbox.mode = crate::inbox::InboxInputMode::Browse;
+                }
                 self.show_toast(
                     "Reply not sent",
                     "agent prompt changed",
@@ -5058,6 +5450,10 @@ impl AppCore {
             self.handle_modal_key(&event, action);
             return;
         }
+        if self.inbox.is_some() {
+            self.handle_inbox_key(&event, action);
+            return;
+        }
         if self.rename_tab.is_some() {
             self.handle_rename_key(&event, action);
             return;
@@ -5467,6 +5863,9 @@ impl AppCore {
             LocalAction::NextAttention if action == WireKeyAction::Press => {
                 self.attention_jump_pending = true;
                 let _ = self.client.send(&ClientMsg::QueryAttention);
+            }
+            LocalAction::OpenInbox if action == WireKeyAction::Press => {
+                self.open_inbox();
             }
             LocalAction::FocusSidebar if action == WireKeyAction::Press => {
                 if !self.has_floating_popup() {
@@ -6108,6 +6507,25 @@ impl AppCore {
                     }
                     return;
                 }
+                if self.inbox.is_some() {
+                    if button == PointerButton::Left {
+                        if let Some(idx) = self
+                            .inbox_rows
+                            .iter()
+                            .find(|h| px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
+                            .map(|h| h.index)
+                        {
+                            if let Some(ref mut inbox) = self.inbox {
+                                inbox.select_index(idx);
+                            }
+                            self.refresh_reply_preview(false);
+                            self.request_redraw();
+                        } else if !self.inbox_bounds.contains(px, py) {
+                            self.close_inbox();
+                        }
+                    }
+                    return;
+                }
                 if self.sidebar.switcher_open() {
                     if matches!(
                         button,
@@ -6454,6 +6872,17 @@ impl AppCore {
                 };
                 if let Some(ref mut modal) = self.modal {
                     if modal.handle_scroll(v_steps) {
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                if let Some(ref mut inbox) = self.inbox {
+                    if v_steps != 0 && !inbox.items.is_empty() {
+                        let len = inbox.items.len() as isize;
+                        let next =
+                            (inbox.selected as isize + v_steps as isize).rem_euclid(len) as usize;
+                        inbox.select_index(next);
+                        self.refresh_reply_preview(false);
                         self.request_redraw();
                     }
                     return;

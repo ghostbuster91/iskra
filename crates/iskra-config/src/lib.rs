@@ -21,7 +21,7 @@ pub mod theme_file;
 pub mod toml;
 pub mod value;
 
-pub use agents::AgentsConfig;
+pub use agents::{AgentsConfig, ApprovalKey, ApprovalKeys};
 pub use value::{Table, Value};
 
 use std::collections::BTreeMap;
@@ -641,6 +641,8 @@ pub enum ConfigAction {
     CloseSidebar,
     FocusSidebar,
     NextAttention,
+    /// Open the unified Inbox modal (attention queue, queued ask-human questions, agent mail).
+    OpenInbox,
     /// Send the focused pane's last OSC 133 command output to an agent (Slice 7A.1).
     SendLastOutputToAgent,
     /// Send the notes taken on a pane's text (copy mode `c`) to its agent as one paste.
@@ -769,6 +771,70 @@ impl Default for Config {
 impl Config {
     pub fn chrome_colors(&self) -> ChromeColors {
         self.theme.derive_chrome(&self.chrome_overrides)
+    }
+
+    /// Resolved one-key approval/denial keys for an agent `app=`, shared by the Inbox modal and
+    /// desktop notifications: explicit `[agents.approvals]` takes precedence, then explicit
+    /// `[notifications.approve_keys]` overrides (including `"none"`), then built-in defaults
+    /// (`claude-code`, `codex`, `opencode`, `kilo`, `qwen-code`), then `"*"` fallbacks.
+    pub fn approval_keys(&self, app: Option<&str>) -> ApprovalKeys {
+        let canon = app.map(agent_adapters::canonical_app);
+        // 1. Explicit `[agents.approvals.<app>]`.
+        if let Some(a) = app
+            && let Some(&k) = self
+                .agents
+                .approvals
+                .get(a)
+                .or_else(|| canon.and_then(|c| self.agents.approvals.get(c)))
+        {
+            return k;
+        }
+        // 2. Explicit `[notifications.approve_keys.<app>]` override (differs from legacy default).
+        let legacy_defaults = NotificationsConfig::default().approve_keys;
+        if let Some(a) = app {
+            let key_entry = self
+                .notifications
+                .approve_keys
+                .get(a)
+                .map(|v| (a, v))
+                .or_else(|| {
+                    canon.and_then(|c| self.notifications.approve_keys.get(c).map(|v| (c, v)))
+                });
+            if let Some((entry_key, val)) = key_entry {
+                let is_override = legacy_defaults.get(entry_key) != Some(val);
+                if is_override {
+                    return ApprovalKeys {
+                        approve: if val == "none" {
+                            None
+                        } else {
+                            ApprovalKey::parse(val)
+                        },
+                        deny: None,
+                    };
+                }
+            }
+        }
+        // 3. Built-in per-app defaults (`claude-code`, `codex`, `opencode`, `kilo`, `qwen-code`).
+        if let Some(c) = canon
+            && let Some(k) = agents::builtin_approval_keys(c)
+        {
+            return k;
+        }
+        // 4. Fallback `"*"` in `[agents.approvals]`, then `[notifications.approve_keys]`.
+        if let Some(&k) = self.agents.approvals.get("*") {
+            return k;
+        }
+        if let Some(val) = self.notifications.approve_keys.get("*") {
+            return ApprovalKeys {
+                approve: if val == "none" {
+                    None
+                } else {
+                    ApprovalKey::parse(val)
+                },
+                deny: None,
+            };
+        }
+        ApprovalKeys::default()
     }
 
     pub fn wire_theme(&self) -> WireTheme {
@@ -1312,6 +1378,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "close_sidebar" => Ok(ConfigAction::CloseSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
         "next_attention" | "attention" | "next_agent" => Ok(ConfigAction::NextAttention),
+        "open_inbox" | "inbox" => Ok(ConfigAction::OpenInbox),
         "send_last_output" | "send_last_output_to_agent" => Ok(ConfigAction::SendLastOutputToAgent),
         "send_notes" | "send_reply_notes" => Ok(ConfigAction::SendReplyNotes),
         "review_notes" | "review_reply_notes" => Ok(ConfigAction::ReviewReplyNotes),
@@ -2884,5 +2951,88 @@ R = "set_session_cwd"
             split_shell_words("git commit -m \"\" ''"),
             vec!["git", "commit", "-m", "", ""]
         );
+    }
+
+    #[test]
+    fn agents_approvals_defaults_overrides_and_legacy_fallback() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.approval_keys(Some("claude-code")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Char('1')),
+                deny: Some(ApprovalKey::Char('3')),
+            }
+        );
+        assert_eq!(
+            cfg.approval_keys(Some("opencode")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Char('a')),
+                deny: Some(ApprovalKey::Char('d')),
+            }
+        );
+        assert_eq!(
+            cfg.approval_keys(Some("kilo")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Char('y')),
+                deny: Some(ApprovalKey::Char('n')),
+            }
+        );
+        assert_eq!(
+            cfg.approval_keys(Some("qwen")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Char('1')),
+                deny: Some(ApprovalKey::Char('3')),
+            }
+        );
+        assert_eq!(cfg.approval_keys(Some("unknown")), ApprovalKeys::default());
+
+        // Legacy `[notifications.approve_keys]` override still works (including `"none"`).
+        let (cfg, warnings) = Config::parse_toml(
+            "[notifications.approve_keys]\nclaude-code = \"none\"\ncustom = \"y\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.approval_keys(Some("claude")), ApprovalKeys::default());
+        assert_eq!(
+            cfg.approval_keys(Some("custom")).approve,
+            Some(ApprovalKey::Char('y'))
+        );
+
+        // `[agents.approvals]` takes precedence and supports string, table, named keys, and `*`.
+        let (cfg, warnings) = Config::parse_toml(
+            "[agents.approvals]\n\
+             claude = { approve = \"2\", deny = \"esc\" }\n\
+             opencode = \"enter\"\n\
+             kilo = \"none\"\n\
+             \"*\" = { approve = \"y\", deny = \"n\" }\n\
+             [keys.leader_bindings]\n\
+             I = \"open_inbox\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            cfg.approval_keys(Some("claude-code")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Char('2')),
+                deny: Some(ApprovalKey::Escape),
+            }
+        );
+        assert_eq!(
+            cfg.approval_keys(Some("opencode")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Enter),
+                deny: None,
+            }
+        );
+        assert_eq!(cfg.approval_keys(Some("kilo")), ApprovalKeys::default());
+        assert_eq!(
+            cfg.approval_keys(Some("unknown")),
+            ApprovalKeys {
+                approve: Some(ApprovalKey::Char('y')),
+                deny: Some(ApprovalKey::Char('n')),
+            }
+        );
+        assert_eq!(parse_action("open_inbox"), Ok(ConfigAction::OpenInbox));
+        assert_eq!(parse_action("inbox"), Ok(ConfigAction::OpenInbox));
     }
 }

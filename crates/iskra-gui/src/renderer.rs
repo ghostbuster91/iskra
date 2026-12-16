@@ -10,10 +10,10 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_config::{ChromeColors, ThemePalette};
+use iskra_config::{ChromeColors, Config, ThemePalette};
 use iskra_proto::{
-    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireImageLayer, WirePlacement,
-    WireProgressState, WireScrollbar,
+    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireImageLayer,
+    WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
 };
 use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
 use raw_window_handle::{
@@ -25,12 +25,14 @@ use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
+use crate::inbox::{InboxHitbox, InboxInputMode, InboxItem, InboxState, mail_badge};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
 use crate::pane_geom::{Area, PaneGeom};
 use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{
     SidebarHitbox, SidebarRow, SidebarState, agent_status_elapsed, agent_status_glyph,
+    format_elapsed,
 };
 use crate::text::{ATLAS_SIZE, AtlasEntry, PositionedGlyph, TextEngine};
 use crate::titlebar::{Decorations, TitlebarButton};
@@ -87,6 +89,8 @@ pub struct SceneHitboxes {
     pub sidebar: Vec<SidebarHitbox>,
     pub modal_rows: Vec<ModalHitbox>,
     pub modal_bounds: ModalBounds,
+    pub inbox_rows: Vec<InboxHitbox>,
+    pub inbox_bounds: ModalBounds,
     /// `false` if surface acquisition failed (`Lost`/`Outdated`/`Timeout`) and the frame was not
     /// presented, so the caller should keep `needs_redraw` armed.
     pub presented: bool,
@@ -171,6 +175,9 @@ pub struct SceneChrome<'a> {
     pub yank_highlight: Option<YankHighlight>,
     pub sidebar: &'a SidebarState,
     pub modal: Option<&'a UiModal>,
+    pub inbox: Option<&'a InboxState>,
+    pub inbox_badge_count: usize,
+    pub config: &'a Config,
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     /// Kitty graphics placements per visible pane (viewport-relative).
     pub pane_placements: &'a HashMap<PaneId, Vec<WirePlacement>>,
@@ -3024,6 +3031,9 @@ impl GpuRenderer {
                     if layout.zoomed {
                         tags.push("ZOOM".to_string());
                     }
+                    if chrome.inbox_badge_count > 0 {
+                        tags.push(format!("INBOX {}", chrome.inbox_badge_count));
+                    }
                     let prefix = if tags.is_empty() {
                         String::new()
                     } else {
@@ -3814,6 +3824,510 @@ impl GpuRenderer {
                 let clip_y0 = hitboxes.modal_bounds.card_y0 + 4.0;
                 let clip_y1 = hitboxes.modal_bounds.card_y1 - 4.0;
                 for g in &modal_glyphs {
+                    if g.x >= clip_x0
+                        && g.x + g.entry.width as f32 <= clip_x1
+                        && g.y >= clip_y0
+                        && g.y + g.entry.height as f32 <= clip_y1
+                    {
+                        self.instances.push(Instance::glyph(g));
+                    }
+                }
+            }
+
+            // 4e. Native GPU Inbox Modal (`Ctrl+b i`).
+            if let Some(inbox) = chrome.inbox {
+                self.instances
+                    .push(Instance::solid(0.0, 0.0, vw, vh, colors.overlay_backdrop));
+
+                let card_w = (vw * 0.72).clamp(480.0, 900.0).min((vw - 24.0).max(280.0));
+                let card_h = (vh * 0.72).clamp(300.0, 640.0).min((vh - 36.0).max(220.0));
+                let card_x = ((vw - card_w) * 0.5).round();
+                let card_y = ((vh - card_h) * 0.22).round().max(14.0);
+
+                hitboxes.inbox_bounds = ModalBounds {
+                    card_x0: card_x,
+                    card_y0: card_y,
+                    card_x1: card_x + card_w,
+                    card_y1: card_y + card_h,
+                    active: true,
+                };
+
+                self.instances.push(Instance::rounded(
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    colors.overlay_bg,
+                ));
+                Self::emit_border(
+                    &mut self.instances,
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    1.5,
+                    colors.active_border,
+                );
+
+                let max_cols = ((card_w - 36.0) / m.width).floor().max(12.0) as usize;
+                let mut inbox_glyphs = Vec::new();
+                let mut y = card_y + 12.0;
+
+                // Header + counts badge.
+                let (waiting_n, q_n, mail_n, other_n) = inbox.counts();
+                let mut summary_parts = Vec::new();
+                if waiting_n > 0 {
+                    summary_parts.push(format!("{waiting_n} waiting"));
+                }
+                if q_n > 0 {
+                    summary_parts.push(format!("{q_n} question"));
+                }
+                if mail_n > 0 {
+                    summary_parts.push(format!("{mail_n} mail"));
+                }
+                if other_n > 0 {
+                    summary_parts.push(format!("{other_n} other"));
+                }
+                let badge = if inbox.loading {
+                    "loading…".to_string()
+                } else if summary_parts.is_empty() {
+                    "all clear".to_string()
+                } else {
+                    summary_parts.join(" · ")
+                };
+                let badge_w = text.measure_label(&badge, false);
+                text.shape_label(
+                    "INBOX",
+                    (card_x + 16.0, y),
+                    true,
+                    colors.overlay_title_fg,
+                    &mut inbox_glyphs,
+                );
+                text.shape_label(
+                    &badge,
+                    ((card_x + card_w - 16.0 - badge_w).max(card_x + 90.0), y),
+                    false,
+                    colors.overlay_muted_fg,
+                    &mut inbox_glyphs,
+                );
+                y += m.height + 8.0;
+
+                let footer_h = m.height + 14.0;
+                let detail_h = (card_h * 0.40).clamp(m.height * 5.0 + 18.0, m.height * 11.0 + 24.0);
+                let detail_y = (card_y + card_h - footer_h - detail_h).max(y + m.height * 2.0);
+                let list_bottom = (detail_y - 8.0).max(y + m.height);
+                let row_h = (m.height + 6.0).round();
+
+                // Item list.
+                if inbox.items.is_empty() {
+                    let msg = if inbox.loading {
+                        "Loading inbox…"
+                    } else {
+                        "Nothing waiting for you across any session."
+                    };
+                    text.shape_label(
+                        &Self::truncate_chars(msg, max_cols),
+                        (card_x + 18.0, y + 6.0),
+                        false,
+                        colors.overlay_muted_fg,
+                        &mut inbox_glyphs,
+                    );
+                } else {
+                    let visible_rows =
+                        (((list_bottom - y) / (row_h + 2.0)).floor().max(1.0)) as usize;
+                    let start_idx = if inbox.selected >= visible_rows {
+                        inbox.selected + 1 - visible_rows
+                    } else {
+                        0
+                    };
+                    for (idx, item) in inbox
+                        .items
+                        .iter()
+                        .enumerate()
+                        .skip(start_idx)
+                        .take(visible_rows)
+                    {
+                        if y + row_h > list_bottom {
+                            break;
+                        }
+                        let selected = idx == inbox.selected;
+                        let row_x = card_x + 12.0;
+                        let row_w = (card_w - 24.0).max(0.0);
+                        hitboxes.inbox_rows.push(InboxHitbox {
+                            index: idx,
+                            x0: row_x,
+                            x1: row_x + row_w,
+                            y0: y,
+                            y1: y + row_h,
+                        });
+                        if selected {
+                            self.instances.push(Instance::solid(
+                                row_x,
+                                y,
+                                row_w,
+                                row_h,
+                                colors.sidebar_item_selected_bg,
+                            ));
+                            self.instances.push(Instance::solid(
+                                row_x,
+                                y + 2.0,
+                                2.5,
+                                (row_h - 4.0).max(2.0),
+                                colors.active_border,
+                            ));
+                        }
+
+                        let (tag, tag_color, title_line, age_str) = match item {
+                            InboxItem::Attention(it) => {
+                                let (t, c) = match (it.status.state, it.status.kind) {
+                                    (
+                                        WireAgentState::Waiting,
+                                        Some(WireBlockedKind::Permission),
+                                    ) => ("◆ PERM ", colors.status_waiting),
+                                    (WireAgentState::Waiting, Some(WireBlockedKind::Question)) => {
+                                        ("◆ ASK  ", colors.status_waiting)
+                                    }
+                                    (WireAgentState::Waiting, _) => {
+                                        ("◆ WAIT ", colors.status_waiting)
+                                    }
+                                    (WireAgentState::Error, _) => ("! ERR  ", colors.status_error),
+                                    (WireAgentState::Working, _) if it.status.is_stalled() => {
+                                        ("◌ STALL", colors.status_waiting)
+                                    }
+                                    (WireAgentState::Done, _) => ("✓ DONE ", colors.status_done),
+                                    _ => ("● WORK ", colors.status_working),
+                                };
+                                let app = it.status.app.as_deref().unwrap_or("agent");
+                                let detail = if !it.status.message.is_empty() {
+                                    format!(" — {}", it.status.message)
+                                } else if let Some(ref title) = it.status.title {
+                                    format!(" — {title}")
+                                } else {
+                                    String::new()
+                                };
+                                let loc =
+                                    format!("{}:{} ({app}){detail}", it.session_name, it.tab_name);
+                                (t, c, loc, agent_status_elapsed(chrome.now_ms, &it.status))
+                            }
+                            InboxItem::Question(q) => {
+                                let who = q
+                                    .app
+                                    .as_deref()
+                                    .or(q.session_name.as_deref())
+                                    .unwrap_or("agent");
+                                let head = q.title.as_deref().unwrap_or(&q.question);
+                                let opts_tag = if q.options.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" [{} opts]", q.options.len())
+                                };
+                                (
+                                    "? ASK  ",
+                                    colors.leader_bg,
+                                    format!("#{} {who}: {head}{opts_tag}", q.id.0),
+                                    format_elapsed(chrome.now_ms, q.created_at_ms),
+                                )
+                            }
+                            InboxItem::Mail(mail) => {
+                                let c = if matches!(mail.delivery, WireMailDelivery::Pending) {
+                                    colors.status_waiting
+                                } else if mail.from_human {
+                                    colors.status_done
+                                } else if !mail.read {
+                                    colors.active_border
+                                } else {
+                                    colors.overlay_muted_fg
+                                };
+                                let delivery_tag = match mail.delivery {
+                                    WireMailDelivery::Pending => " [queued]",
+                                    WireMailDelivery::Failed { .. } => " [failed]",
+                                    _ => "",
+                                };
+                                let verified_tag = if mail.from_human { " ✓" } else { "" };
+                                let subj = mail
+                                    .subject
+                                    .as_deref()
+                                    .unwrap_or_else(|| mail.body.lines().next().unwrap_or(""));
+                                let to_str = mail
+                                    .to_pane
+                                    .map(|p| format!(" → %{}", p.0))
+                                    .unwrap_or_default();
+                                (
+                                    mail_badge(mail),
+                                    c,
+                                    format!(
+                                        "#{} {}{verified_tag}{to_str}: {subj}{delivery_tag}",
+                                        mail.id.0, mail.from_label
+                                    ),
+                                    format_elapsed(chrome.now_ms, mail.created_at_ms),
+                                )
+                            }
+                        };
+
+                        let tag_x = row_x + 8.0;
+                        text.shape_label(tag, (tag_x, y + 3.0), true, tag_color, &mut inbox_glyphs);
+                        let tag_w = text.measure_label(tag, true) + m.width;
+                        let age_w = text.measure_label(&age_str, false);
+                        let age_x = (row_x + row_w - 8.0 - age_w).max(tag_x + tag_w);
+                        text.shape_label(
+                            &age_str,
+                            (age_x, y + 3.0),
+                            false,
+                            colors.overlay_muted_fg,
+                            &mut inbox_glyphs,
+                        );
+                        let avail_cols = (((age_x - (tag_x + tag_w) - 10.0) / m.width)
+                            .floor()
+                            .max(6.0)) as usize;
+                        text.shape_label(
+                            &Self::truncate_chars(&title_line, avail_cols),
+                            (tag_x + tag_w, y + 3.0),
+                            selected,
+                            if selected {
+                                colors.overlay_body_fg
+                            } else {
+                                colors.overlay_muted_fg
+                            },
+                            &mut inbox_glyphs,
+                        );
+
+                        y += row_h + 2.0;
+                    }
+                }
+
+                // Detail / Preview box for the selected item.
+                let box_x = card_x + 12.0;
+                let box_w = (card_w - 24.0).max(0.0);
+                let box_h = (card_y + card_h - footer_h - detail_y).max(m.height * 2.0);
+                self.instances.push(Instance::solid(
+                    box_x,
+                    detail_y,
+                    box_w,
+                    box_h,
+                    colors.tab_bar_bg,
+                ));
+                Self::emit_border(
+                    &mut self.instances,
+                    box_x,
+                    detail_y,
+                    box_w,
+                    box_h,
+                    1.0,
+                    colors.tab_bar_border,
+                );
+                let detail_cols = ((box_w - 20.0) / m.width).floor().max(10.0) as usize;
+                let mut dy = detail_y + 8.0;
+                let dy_limit = detail_y + box_h - m.height - 4.0;
+
+                if let Some(selected) = inbox.selected_item() {
+                    match selected {
+                        InboxItem::Attention(it) => {
+                            let header = format!(
+                                "pane %{} · {}:{} · {}",
+                                it.pane.0,
+                                it.session_name,
+                                it.tab_name,
+                                it.status.display_state()
+                            );
+                            text.shape_label(
+                                &Self::truncate_chars(&header, detail_cols),
+                                (box_x + 10.0, dy),
+                                true,
+                                Self::agent_color(Some(&it.status), colors),
+                                &mut inbox_glyphs,
+                            );
+                            dy += m.height + 4.0;
+                            if it.status.state == WireAgentState::Waiting {
+                                if let Some((p, ref lines)) = inbox.preview
+                                    && p == it.pane
+                                {
+                                    for line in lines {
+                                        if dy > dy_limit {
+                                            break;
+                                        }
+                                        text.shape_label(
+                                            &Self::truncate_chars(line, detail_cols),
+                                            (box_x + 10.0, dy),
+                                            false,
+                                            colors.overlay_body_fg,
+                                            &mut inbox_glyphs,
+                                        );
+                                        dy += m.height;
+                                    }
+                                } else {
+                                    text.shape_label(
+                                        "Loading live pane preview…",
+                                        (box_x + 10.0, dy),
+                                        false,
+                                        colors.overlay_muted_fg,
+                                        &mut inbox_glyphs,
+                                    );
+                                }
+                            } else if !it.status.message.is_empty() {
+                                text.shape_label(
+                                    &Self::truncate_chars(&it.status.message, detail_cols),
+                                    (box_x + 10.0, dy),
+                                    false,
+                                    colors.overlay_body_fg,
+                                    &mut inbox_glyphs,
+                                );
+                            }
+                        }
+                        InboxItem::Question(q) => {
+                            let title = q.title.as_deref().unwrap_or("Question");
+                            text.shape_label(
+                                &Self::truncate_chars(title, detail_cols),
+                                (box_x + 10.0, dy),
+                                true,
+                                colors.leader_bg,
+                                &mut inbox_glyphs,
+                            );
+                            dy += m.height + 4.0;
+                            for line in q.question.lines().take(3) {
+                                if dy > dy_limit {
+                                    break;
+                                }
+                                text.shape_label(
+                                    &Self::truncate_chars(line, detail_cols),
+                                    (box_x + 10.0, dy),
+                                    false,
+                                    colors.overlay_body_fg,
+                                    &mut inbox_glyphs,
+                                );
+                                dy += m.height;
+                            }
+                            dy += 4.0;
+                            if !q.options.is_empty() && dy <= dy_limit {
+                                let mut ox = box_x + 10.0;
+                                for (oi, opt) in q.options.iter().enumerate() {
+                                    let pill = format!(" [{}] {} ", oi + 1, opt.label);
+                                    let pw = text.measure_label(&pill, oi == inbox.selected_option);
+                                    if ox + pw > box_x + box_w - 10.0 {
+                                        break;
+                                    }
+                                    let is_sel = oi == inbox.selected_option;
+                                    self.instances.push(Instance::solid(
+                                        ox,
+                                        dy - 1.0,
+                                        pw,
+                                        m.height + 4.0,
+                                        if is_sel {
+                                            colors.leader_bg
+                                        } else {
+                                            colors.sidebar_item_active_bg
+                                        },
+                                    ));
+                                    text.shape_label(
+                                        &pill,
+                                        (ox, dy + 1.0),
+                                        is_sel,
+                                        if is_sel {
+                                            colors.leader_fg
+                                        } else {
+                                            colors.overlay_body_fg
+                                        },
+                                        &mut inbox_glyphs,
+                                    );
+                                    ox += pw + 8.0;
+                                }
+                            }
+                        }
+                        InboxItem::Mail(mail) => {
+                            let verified = if mail.from_human { " · verified" } else { "" };
+                            let delivery = match &mail.delivery {
+                                WireMailDelivery::Pending => " · queued (target waiting)",
+                                WireMailDelivery::Delivered => " · delivered",
+                                WireMailDelivery::MailboxOnly => " · mailbox",
+                                WireMailDelivery::Failed { reason } => {
+                                    if reason == "pane_exited" {
+                                        " · pane exited"
+                                    } else {
+                                        " · failed"
+                                    }
+                                }
+                            };
+                            let header = format!("From: {}{verified}{delivery}", mail.from_label);
+                            text.shape_label(
+                                &Self::truncate_chars(&header, detail_cols),
+                                (box_x + 10.0, dy),
+                                true,
+                                colors.active_border,
+                                &mut inbox_glyphs,
+                            );
+                            dy += m.height + 4.0;
+                            if let Some(ref subj) = mail.subject
+                                && dy <= dy_limit
+                            {
+                                text.shape_label(
+                                    &Self::truncate_chars(&format!("Subject: {subj}"), detail_cols),
+                                    (box_x + 10.0, dy),
+                                    true,
+                                    colors.overlay_body_fg,
+                                    &mut inbox_glyphs,
+                                );
+                                dy += m.height + 2.0;
+                            }
+                            for line in mail.body.lines() {
+                                if dy > dy_limit {
+                                    break;
+                                }
+                                text.shape_label(
+                                    &Self::truncate_chars(line, detail_cols),
+                                    (box_x + 10.0, dy),
+                                    false,
+                                    colors.overlay_body_fg,
+                                    &mut inbox_glyphs,
+                                );
+                                dy += m.height;
+                            }
+                        }
+                    }
+                }
+
+                // Inline text input bar when typing a custom answer or mail reply.
+                if let InboxInputMode::AnswerText { field, .. }
+                | InboxInputMode::ReplyMail { field, .. } = &inbox.mode
+                {
+                    let input_y = (detail_y + box_h - m.height - 10.0).max(detail_y + 4.0);
+                    self.instances.push(Instance::solid(
+                        box_x + 6.0,
+                        input_y - 2.0,
+                        (box_w - 12.0).max(0.0),
+                        m.height + 6.0,
+                        colors.sidebar_item_selected_bg,
+                    ));
+                    let prompt_str = format!("> {}_", field.value);
+                    text.shape_label(
+                        &Self::truncate_chars(&prompt_str, detail_cols),
+                        (box_x + 10.0, input_y + 1.0),
+                        false,
+                        colors.overlay_body_fg,
+                        &mut inbox_glyphs,
+                    );
+                }
+
+                // Footer hint.
+                let footer = inbox.footer_hint(chrome.config);
+                let footer_color = match inbox.mode {
+                    InboxInputMode::ReplyWaiting { .. } => colors.status_waiting,
+                    InboxInputMode::AnswerText { .. } | InboxInputMode::ReplyMail { .. } => {
+                        colors.leader_bg
+                    }
+                    InboxInputMode::Browse => colors.overlay_muted_fg,
+                };
+                text.shape_label(
+                    &Self::truncate_chars(&footer, max_cols),
+                    (card_x + 16.0, card_y + card_h - m.height - 8.0),
+                    matches!(inbox.mode, InboxInputMode::ReplyWaiting { .. }),
+                    footer_color,
+                    &mut inbox_glyphs,
+                );
+
+                let clip_x0 = card_x + 4.0;
+                let clip_x1 = card_x + card_w - 4.0;
+                let clip_y0 = card_y + 4.0;
+                let clip_y1 = card_y + card_h - 4.0;
+                for g in &inbox_glyphs {
                     if g.x >= clip_x0
                         && g.x + g.entry.width as f32 <= clip_x1
                         && g.y >= clip_y0

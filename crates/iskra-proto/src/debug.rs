@@ -120,6 +120,8 @@ impl ClientMsg {
             Self::Request { .. } => "Request",
             Self::ApplyServerConfig { .. } => "ApplyServerConfig",
             Self::SetSessionCwd { .. } => "SetSessionCwd",
+            Self::AskHuman { .. } => "AskHuman",
+            Self::WaitMailReply { .. } => "WaitMailReply",
         }
     }
 
@@ -169,6 +171,13 @@ impl WireRequest {
             Self::GetOverview => "GetOverview",
             Self::SetTheme { .. } => "SetTheme",
             Self::SetSessionCwd { .. } => "SetSessionCwd",
+            Self::QueryInbox => "QueryInbox",
+            Self::AnswerHumanQuestion { .. } => "AnswerHumanQuestion",
+            Self::DismissHumanQuestion { .. } => "DismissHumanQuestion",
+            Self::SendMail { .. } => "SendMail",
+            Self::ListMail { .. } => "ListMail",
+            Self::ReadMail { .. } => "ReadMail",
+            Self::DismissMail { .. } => "DismissMail",
         }
     }
 }
@@ -187,6 +196,10 @@ impl WireReply {
             Self::PaneCreated { .. } => "PaneCreated",
             Self::CapturedText { .. } => "CapturedText",
             Self::Overview(_) => "Overview",
+            Self::Inbox(_) => "Inbox",
+            Self::MailSent(_) => "MailSent",
+            Self::MailList(_) => "MailList",
+            Self::MailMessage(_) => "MailMessage",
         }
     }
 
@@ -204,7 +217,11 @@ impl WireReply {
             | Self::CommandOutputs { .. }
             | Self::PromptRow { .. }
             | Self::CapturedText { .. }
-            | Self::Overview(_) => None,
+            | Self::Overview(_)
+            | Self::Inbox(_)
+            | Self::MailSent(_)
+            | Self::MailList(_)
+            | Self::MailMessage(_) => None,
         }
     }
 }
@@ -251,6 +268,8 @@ impl ServerMsg {
             Self::Ok { .. } => "Ok",
             Self::Error { .. } => "Error",
             Self::Reply { .. } => "Reply",
+            Self::HumanQuestionAnswered { .. } => "HumanQuestionAnswered",
+            Self::MailReply { .. } => "MailReply",
         }
     }
 

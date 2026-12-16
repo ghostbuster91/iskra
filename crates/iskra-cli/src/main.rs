@@ -7,6 +7,7 @@ mod direnv;
 mod editor;
 mod handoff;
 mod harness;
+mod inbox;
 mod json;
 mod json_parse;
 mod lua_do;
@@ -591,6 +592,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
            iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [-b] [--json]  Hand the task to another agent with a brief\n  \
            iskra attention [--json]                 List agents needing you: waiting, then error, stalled, then done (longest first)\n  \
+           iskra inbox [--json]                     List everything waiting for you: attention agents, queued questions, and active mail\n  \
+           iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]  Queue a question in the Inbox and wait for a verified human answer\n  \
+           iskra mail <send|ask|reply|list|read|dismiss> ...  Server-side agent mailbox (safe delivery; queues while target pane is waiting)\n  \
            iskra wait <target...> [--status S] [--stalled] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
@@ -801,6 +805,56 @@ fn format_event_human(ev: &WireEvent) -> String {
             turn.lines,
             if turn.truncated { " truncated" } else { "" }
         ),
+        WireEventKind::HumanQuestionAdded {
+            pane,
+            id,
+            title,
+            question,
+        } => {
+            let pane_s = pane.map(|p| format!(" pane={}", p.0)).unwrap_or_default();
+            let head = title.as_deref().unwrap_or(question);
+            format!("id={}{pane_s} question=\"{head}\"", id.0)
+        }
+        WireEventKind::HumanQuestionResolved {
+            pane,
+            id,
+            answered,
+            verified,
+        } => {
+            let pane_s = pane.map(|p| format!(" pane={}", p.0)).unwrap_or_default();
+            format!(
+                "id={}{pane_s} answered={answered} verified={verified}",
+                id.0
+            )
+        }
+        WireEventKind::MailSent {
+            id,
+            kind,
+            from_pane,
+            to_pane,
+            from_human,
+            delivery,
+        } => {
+            let from_s = from_pane
+                .map(|p| format!(" from={}", p.0))
+                .unwrap_or_default();
+            let to_s = to_pane.map(|p| format!(" to={}", p.0)).unwrap_or_default();
+            let hum_s = if *from_human { " verified" } else { "" };
+            format!(
+                "id={} kind={}{from_s}{to_s}{hum_s} delivery={}",
+                id.0,
+                kind.as_str(),
+                delivery.as_str()
+            )
+        }
+        WireEventKind::MailDelivered { id, to_pane } => {
+            format!("id={} to={}", id.0, to_pane.0)
+        }
+        WireEventKind::MailUpdated {
+            id,
+            read,
+            dismissed,
+        } => format!("id={} read={read} dismissed={dismissed}", id.0),
     };
     if detail.is_empty() {
         format!("{}\t{:<20}\t{sess}", ev.seq, ev.kind.event_name())
@@ -1848,6 +1902,9 @@ fn main() {
                 }
             }
         }
+        Some("inbox") => inbox::run_inbox(&socket, &args[1..]),
+        Some("ask-human") => inbox::run_ask_human(&socket, &args[1..]),
+        Some("mail") => inbox::run_mail(&socket, &args[1..]),
         Some("input") => run_ui_input(&socket, &args[1..]),
         Some("pick") => run_ui_pick(&socket, &args[1..]),
         Some("ui") => match args.get(1).map(String::as_str) {

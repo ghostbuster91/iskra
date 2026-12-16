@@ -145,6 +145,15 @@ stall_after = "10m"
 # prompt = ["claude", "{prompt}"]
 # review = ["claude", "--permission-mode", "plan", "{prompt}"]
 
+# One-key approve/deny keys for the Inbox modal (`Ctrl+b i`) and desktop notifications.
+# Values accept a single character, "enter", "esc", or "none"; `"*"` sets a fallback.
+# [agents.approvals]
+# claude-code = { approve = "1", deny = "3" }
+# codex = { approve = "y", deny = "n" }
+# opencode = { approve = "a", deny = "d" }
+# kilo = { approve = "y", deny = "n" }
+# qwen-code = { approve = "1", deny = "3" }
+
 [graphics]
 # Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).
 enabled = true

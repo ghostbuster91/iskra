@@ -1310,6 +1310,11 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::FocusSidebar),
     );
     push(
+        "Agent: Open Inbox".to_string(),
+        l("i"),
+        PaletteAction::Local(LocalAction::OpenInbox),
+    );
+    push(
         "Agent: Jump to Next Agent Needing Attention".to_string(),
         Some("Ctrl+Shift+A".to_string()),
         PaletteAction::Local(LocalAction::NextAttention),

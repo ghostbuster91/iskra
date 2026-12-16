@@ -161,7 +161,18 @@ own (also part of `nix flake check`).
 - **Bottom tab pills:** Even with the sidebar collapsed, tabs display colored status glyphs (`●` working, `◌` stalled, `◆` waiting, `✓` done, `!` error), matching accent underlines, and how long the agent has been in that state (`◆ 3m`).
 - **Time in state:** Sidebar rows and tab pills show `12s` / `4m` / `2h05m` / `3d` since the agent *entered* its current state. Re-reporting the same state with a new `msg=` keeps the timer; changing state resets it (`state_since_ms` on the wire, `AGE` in `iskra status`).
 - **Jump to the next agent needing you (`Ctrl+b a` or `Ctrl+Shift+A`, action `next_attention`):** Cycles through agents across all sessions in urgency order — `waiting` first, then `error`, then `stalled`, then `done`, longest-waiting first within each — switching session, tab and pane in one step. Repeating the key moves on to the next one.
-- **Desktop notifications you can act on (`[notifications]`):** When an agent enters `waiting`, `error` or `done` while the iskra window is unfocused, iskra sends a notification over the freedesktop `org.freedesktop.Notifications` D-Bus interface (GNOME, KDE Plasma, mako, dunst, swaync, xfce4-notifyd, …). Clicking it or pressing **Show** switches to that agent's session, tab and pane and raises the window: with the daemon's xdg-activation token where it sends one (GNOME, KDE), otherwise with a token iskra requests itself, which the compositor treats as focus or "demands attention". A `kind=permission` prompt also gets an **Approve** button that sends the key from `[notifications.approve_keys]` for the agent's `app=` (`claude-code`/`claude` → `1`, `codex` → `y` by default; `"*"` sets a fallback, `"none"` removes the button). The key is only delivered if the agent is still waiting. A notification is withdrawn as soon as the agent leaves that state. Daemons without action support get plain notifications; with no notification service, nothing is shown. OSC 9/777 notifications use the same D-Bus path (no `notify-send` needed).
+- **Unified Inbox Modal (`Ctrl+b i`, action `open_inbox`, CLI `iskra inbox`):** Opens one centered queue over every session showing `waiting` prompts, queued `iskra ask-human` questions, `error` agents, server-side agent `mail`, `stalled` agents, and `done` turns — oldest first within each group ([ADR-0026](adr/0026-inbox-modal-ask-human-and-agent-mailbox.md)).
+  - **One-key approval (`[agents.approvals]`):** On a highlighted `waiting` agent, the Inbox shows a live preview of its screen (refreshed every second). Press **`a`** to approve or **`n`** to deny with the app's configured key, **`1`–`9`/`y`** to send a specific key, **`r`** to forward keys until `Esc`, or **`Enter`** to jump to the pane. Replies are guarded by `state_since_ms` so a late keystroke never answers a newer prompt. Built-in defaults cover `claude-code` (`1`/`3`), `codex` (`y`/`n`), `opencode` (`a`/`d`), `kilo` (`y`/`n`), and `qwen-code` (`1`/`3`); override any app (or `"*"` fallback) in `config.toml` (shared with desktop notifications, with `[notifications.approve_keys]` kept as a fallback):
+    ```toml
+    [agents.approvals]
+    claude-code = { approve = "1", deny = "3" }
+    opencode    = { approve = "a", deny = "d" }
+    kilo        = { approve = "y", deny = "n" }
+    qwen-code   = { approve = "1", deny = "3" }
+    # custom    = "enter"   # single char, "enter", "esc", or "none"
+    ```
+  - **Answer queued questions & reply to mail from the Inbox:** Press **`1`–`9`** (or **`←`/`→`** + **`Enter`**) to pick a fixed option on a queued `ask-human` question, **`r`** (or **`Enter`** on a free-text question) to type a reply inline, **`d`** to dismiss, or **`g`** to jump to the pane. Answers and mail replies sent from an attached GUI window are stamped **`verified: true`** (`from_human: true`) by the server. A compact `INBOX <N>` badge appears in the bottom tab bar whenever questions or unread/pending mail are waiting.
+- **Desktop notifications you can act on (`[notifications]`):** When an agent enters `waiting`, `error` or `done` while the iskra window is unfocused, iskra sends a notification over the freedesktop `org.freedesktop.Notifications` D-Bus interface (GNOME, KDE Plasma, mako, dunst, swaync, xfce4-notifyd, …). Clicking it or pressing **Show** switches to that agent's session, tab and pane and raises the window: with the daemon's xdg-activation token where it sends one (GNOME, KDE), otherwise with a token iskra requests itself, which the compositor treats as focus or "demands attention". A `kind=permission` prompt also gets an **Approve** button using `[agents.approvals]` (falling back to `[notifications.approve_keys]`; `"*"` sets a fallback, `"none"` removes the button). The key is only delivered if the agent is still waiting. A notification is withdrawn as soon as the agent leaves that state. Daemons without action support get plain notifications; with no notification service, nothing is shown. OSC 9/777 notifications use the same D-Bus path (no `notify-send` needed).
 - **Answer a waiting agent from the sidebar:** With the sidebar focused on a tab whose agent is `waiting`, the bottom of the sidebar shows the last lines of its screen (refreshed every second). Press `1`–`9` or `y` to send that key straight to the agent, or `r` to forward every key until `Esc`. Keys are only delivered while the agent is still `waiting`; otherwise the GUI shows "Reply not sent".
 
 ---
@@ -176,6 +187,23 @@ iskra status --json
 # Agents needing you, most urgent first (same order as Ctrl+b a)
 iskra attention
 iskra attention --json
+
+# Unified Inbox snapshot (attention agents + queued ask-human questions + active mail)
+iskra inbox
+iskra inbox --json
+
+# Queue a non-interrupting question in the user's Inbox and wait for a verified human reply
+iskra ask-human "Deploy to staging?" --option yes --option no --title "Release" --timeout 600
+iskra ask-human "Which migration?" --option a=v1 --option b=v2 --allow-custom --json
+
+# Server-side agent mailbox (never types into a `waiting` pane; queues until it leaves `waiting`)
+iskra mail send api-tests "Rebuild after schema change" --subject "Schema"
+iskra mail send human "Nightly suite finished with 2 warnings" --subject "CI"
+iskra mail ask worker "Did integration tests pass?" --timeout 600 --json
+iskra mail reply 4 "All 42 passed"
+iskra mail list --unread --json
+iskra mail read 4
+iskra mail dismiss 4
 
 # Zero-polling event-driven wait (exits 0 on match, 124 on timeout, 7 if pane exits)
 iskra wait feat-auth api-tests --any --timeout 1800
@@ -233,7 +261,7 @@ iskra events --json --filter status.changed | while IFS= read -r ev; do
 done
 ```
 
-Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), and `config` (`config.reloaded`).
+Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), `inbox` (`inbox.question_added`, `inbox.question_resolved`), `mail` (`mail.sent`, `mail.delivered`, `mail.updated`), and `config` (`config.reloaded`).
 
 ---
 

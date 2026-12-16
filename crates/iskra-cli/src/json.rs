@@ -3,7 +3,8 @@
 use iskra_proto::{
     AttentionItem, LayoutSnapshot, PaneId, PaneOverview, PanePlacement, SessionInfo,
     SessionOverview, TabInfo, TabOverview, WireAgentSession, WireAgentStatus, WireEvent,
-    WireEventKind, WireTurnMeta, WireUiPromptResult,
+    WireEventKind, WireHumanAnswer, WireHumanQuestion, WireInboxSnapshot, WireMailMessage,
+    WireTurnMeta, WireUiPromptResult,
 };
 
 pub fn escape_str(s: &str) -> String {
@@ -459,8 +460,146 @@ pub fn event(ev: &WireEvent) -> String {
             pane.0,
             turn_meta(turn)
         ),
+        WireEventKind::HumanQuestionAdded {
+            pane,
+            id,
+            title,
+            question,
+        } => format!(
+            ",\"pane\":{},\"id\":{},\"title\":{},\"question\":{}",
+            opt_u64(pane.map(|p| p.0)),
+            id.0,
+            opt_str(title.as_deref()),
+            escape_str(question)
+        ),
+        WireEventKind::HumanQuestionResolved {
+            pane,
+            id,
+            answered,
+            verified,
+        } => format!(
+            ",\"pane\":{},\"id\":{},\"answered\":{answered},\"verified\":{verified}",
+            opt_u64(pane.map(|p| p.0)),
+            id.0
+        ),
+        WireEventKind::MailSent {
+            id,
+            kind,
+            from_pane,
+            to_pane,
+            from_human,
+            delivery,
+        } => format!(
+            ",\"id\":{},\"kind\":{},\"from_pane\":{},\"to_pane\":{},\"from_human\":{from_human},\"delivery\":{}",
+            id.0,
+            escape_str(kind.as_str()),
+            opt_u64(from_pane.map(|p| p.0)),
+            opt_u64(to_pane.map(|p| p.0)),
+            escape_str(delivery.as_str())
+        ),
+        WireEventKind::MailDelivered { id, to_pane } => {
+            format!(",\"id\":{},\"to_pane\":{}", id.0, to_pane.0)
+        }
+        WireEventKind::MailUpdated {
+            id,
+            read,
+            dismissed,
+        } => format!(",\"id\":{},\"read\":{read},\"dismissed\":{dismissed}", id.0),
     };
     format!("{{{base}{extra}}}")
+}
+
+pub fn human_question(q: &WireHumanQuestion) -> String {
+    let opts: Vec<String> = q
+        .options
+        .iter()
+        .map(|o| {
+            format!(
+                "{{\"value\":{},\"label\":{},\"detail\":{}}}",
+                escape_str(&o.value),
+                escape_str(&o.label),
+                opt_str(o.detail.as_deref())
+            )
+        })
+        .collect();
+    format!(
+        "{{\"id\":{},\"pane\":{},\"session\":{},\"session_name\":{},\"tab_name\":{},\"app\":{},\"title\":{},\"question\":{},\"options\":[{}],\"allow_custom\":{},\"created_at_ms\":{}}}",
+        q.id.0,
+        opt_u64(q.pane.map(|p| p.0)),
+        opt_u64(q.session.map(|s| s.0)),
+        opt_str(q.session_name.as_deref()),
+        opt_str(q.tab_name.as_deref()),
+        opt_str(q.app.as_deref()),
+        opt_str(q.title.as_deref()),
+        escape_str(&q.question),
+        opts.join(","),
+        q.allow_custom,
+        q.created_at_ms
+    )
+}
+
+pub fn human_answer(id: iskra_proto::QuestionId, answer: &WireHumanAnswer) -> String {
+    match answer {
+        WireHumanAnswer::Answered {
+            value,
+            option_index,
+            verified,
+        } => format!(
+            "{{\"status\":\"answered\",\"id\":{},\"value\":{},\"option_index\":{},\"verified\":{verified}}}",
+            id.0,
+            escape_str(value),
+            option_index
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "null".to_string())
+        ),
+        WireHumanAnswer::Dismissed { reason } => format!(
+            "{{\"status\":\"dismissed\",\"id\":{},\"reason\":{}}}",
+            id.0,
+            escape_str(reason)
+        ),
+    }
+}
+
+pub fn mail_message(m: &WireMailMessage) -> String {
+    let delivery_reason = match &m.delivery {
+        iskra_proto::WireMailDelivery::Failed { reason } => Some(reason.as_str()),
+        _ => None,
+    };
+    format!(
+        "{{\"id\":{},\"kind\":{},\"from_pane\":{},\"from_app\":{},\"from_label\":{},\"from_human\":{},\"to_pane\":{},\"to_session_name\":{},\"to_tab_name\":{},\"subject\":{},\"body\":{},\"reply_to\":{},\"delivery\":{},\"delivery_error\":{},\"read\":{},\"dismissed\":{},\"created_at_ms\":{}}}",
+        m.id.0,
+        escape_str(m.kind.as_str()),
+        opt_u64(m.from_pane.map(|p| p.0)),
+        opt_str(m.from_app.as_deref()),
+        escape_str(&m.from_label),
+        m.from_human,
+        opt_u64(m.to_pane.map(|p| p.0)),
+        opt_str(m.to_session_name.as_deref()),
+        opt_str(m.to_tab_name.as_deref()),
+        opt_str(m.subject.as_deref()),
+        escape_str(&m.body),
+        opt_u64(m.reply_to.map(|r| r.0)),
+        escape_str(m.delivery.as_str()),
+        opt_str(delivery_reason),
+        m.read,
+        m.dismissed,
+        m.created_at_ms
+    )
+}
+
+pub fn mail_list(list: &[WireMailMessage]) -> String {
+    let rows: Vec<String> = list.iter().map(mail_message).collect();
+    format!("[{}]", rows.join(","))
+}
+
+pub fn inbox_snapshot(snap: &WireInboxSnapshot) -> String {
+    let qs: Vec<String> = snap.questions.iter().map(human_question).collect();
+    format!(
+        "{{\"attention\":{},\"questions\":[{}],\"mail\":{}}}",
+        attention(&snap.attention),
+        qs.join(","),
+        mail_list(&snap.mail)
+    )
 }
 
 pub fn ui_prompt_result(result: &WireUiPromptResult, is_input: bool) -> String {

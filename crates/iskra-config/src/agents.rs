@@ -10,8 +10,77 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::agent_adapters::{AgentAdapterOverride, parse_adapters_table};
+use crate::agent_adapters::{AgentAdapterOverride, canonical_app, parse_adapters_table};
 use crate::toml;
+
+/// A single key that one-key approval or denial sends to a waiting agent prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKey {
+    Char(char),
+    Enter,
+    Escape,
+}
+
+impl ApprovalKey {
+    /// Parse a single non-control character or named key (`"enter"`, `"esc"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("enter") || trimmed.eq_ignore_ascii_case("return") {
+            return Some(Self::Enter);
+        }
+        if trimmed.eq_ignore_ascii_case("esc") || trimmed.eq_ignore_ascii_case("escape") {
+            return Some(Self::Escape);
+        }
+        let mut chars = trimmed.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() || ch.is_control() {
+            return None;
+        }
+        Some(Self::Char(ch))
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Char(c) => c.to_string(),
+            Self::Enter => "Enter".to_string(),
+            Self::Escape => "Esc".to_string(),
+        }
+    }
+}
+
+/// Configured one-key approval / denial keys for one agent `app=` (`[agents.approvals]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ApprovalKeys {
+    pub approve: Option<ApprovalKey>,
+    pub deny: Option<ApprovalKey>,
+}
+
+/// Built-in approval/denial defaults for well-known coding agent CLIs.
+pub fn builtin_approval_keys(app: &str) -> Option<ApprovalKeys> {
+    match canonical_app(app) {
+        "claude-code" => Some(ApprovalKeys {
+            approve: Some(ApprovalKey::Char('1')),
+            deny: Some(ApprovalKey::Char('3')),
+        }),
+        "codex" => Some(ApprovalKeys {
+            approve: Some(ApprovalKey::Char('y')),
+            deny: Some(ApprovalKey::Char('n')),
+        }),
+        "opencode" => Some(ApprovalKeys {
+            approve: Some(ApprovalKey::Char('a')),
+            deny: Some(ApprovalKey::Char('d')),
+        }),
+        "kilo" => Some(ApprovalKeys {
+            approve: Some(ApprovalKey::Char('y')),
+            deny: Some(ApprovalKey::Char('n')),
+        }),
+        "qwen-code" => Some(ApprovalKeys {
+            approve: Some(ApprovalKey::Char('1')),
+            deny: Some(ApprovalKey::Char('3')),
+        }),
+        _ => None,
+    }
+}
 
 pub const DEFAULT_SEND_INLINE_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_HANDOFF_TURNS: usize = 6;
@@ -44,6 +113,9 @@ pub struct AgentsConfig {
     pub handoff_max_bytes: usize,
     /// A `working` agent with no status report for this long is marked stalled (`None` = off).
     pub stall_after: Option<Duration>,
+    /// `[agents.approvals]`: explicit per-app (or `"*"` fallback) one-key approve/deny keys,
+    /// shared by the Inbox modal and desktop notifications.
+    pub approvals: BTreeMap<String, ApprovalKeys>,
 }
 
 impl Default for AgentsConfig {
@@ -57,6 +129,7 @@ impl Default for AgentsConfig {
             handoff_turns: DEFAULT_HANDOFF_TURNS,
             handoff_max_bytes: DEFAULT_HANDOFF_MAX_BYTES,
             stall_after: Some(DEFAULT_STALL_AFTER),
+            approvals: BTreeMap::new(),
         }
     }
 }
@@ -133,7 +206,70 @@ pub(crate) fn parse_agents_section(
                         .to_string(),
                 ),
             },
+            "approvals" => match v.as_table() {
+                Some(t) => parse_approvals_table(t, &mut out.approvals, warnings),
+                None => warnings.push("`agents.approvals` must be a table".to_string()),
+            },
             other => warnings.push(format!("unknown key `agents.{other}`")),
+        }
+    }
+}
+
+fn parse_approval_field(raw: &str) -> Result<Option<ApprovalKey>, ()> {
+    if raw.trim().eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    ApprovalKey::parse(raw).map(Some).ok_or(())
+}
+
+fn parse_approvals_table(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut BTreeMap<String, ApprovalKeys>,
+    warnings: &mut Vec<String>,
+) {
+    for (app, val) in tbl {
+        let canon = canonical_app(app).to_string();
+        if let Some(s) = val.as_str() {
+            match parse_approval_field(s) {
+                Ok(key) => {
+                    out.insert(
+                        canon,
+                        ApprovalKeys {
+                            approve: key,
+                            deny: None,
+                        },
+                    );
+                }
+                Err(()) => warnings.push(format!(
+                    "`agents.approvals.{app}` must be a single character, \"enter\", \"esc\", or \"none\""
+                )),
+            }
+        } else if let Some(sub) = val.as_table() {
+            let mut keys = builtin_approval_keys(&canon).unwrap_or_default();
+            for (field, fv) in sub {
+                match field.as_str() {
+                    "approve" => match fv.as_str().map(parse_approval_field) {
+                        Some(Ok(k)) => keys.approve = k,
+                        _ => warnings.push(format!(
+                            "`agents.approvals.{app}.approve` must be a single character, \"enter\", \"esc\", or \"none\""
+                        )),
+                    },
+                    "deny" => match fv.as_str().map(parse_approval_field) {
+                        Some(Ok(k)) => keys.deny = k,
+                        _ => warnings.push(format!(
+                            "`agents.approvals.{app}.deny` must be a single character, \"enter\", \"esc\", or \"none\""
+                        )),
+                    },
+                    other => {
+                        warnings.push(format!("unknown key `agents.approvals.{app}.{other}`"))
+                    }
+                }
+            }
+            out.insert(canon, keys);
+        } else {
+            warnings.push(format!(
+                "`agents.approvals.{app}` must be a string or a table `{{ approve = ..., deny = ... }}`"
+            ));
         }
     }
 }

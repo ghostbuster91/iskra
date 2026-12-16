@@ -48,6 +48,8 @@ fn argv(parts: &[&str]) -> Option<Vec<String>> {
 pub fn canonical_app(app: &str) -> &str {
     match app {
         "claude" => "claude-code",
+        "qwen" => "qwen-code",
+        "kilo-code" => "kilo",
         other => other,
     }
 }

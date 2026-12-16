@@ -28,6 +28,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0023](0023-lua-actions-as-coroutines-in-the-gui.md) | Lua Actions Run as Coroutines in the GUI, Paired with Replies by Request Id | Accepted |
 | [0024](0024-lua-event-handlers-session-themes-and-do.md) | Reactive Lua Event Handlers, Per-Session Themes, and `iskra do` | Accepted |
 | [0025](0025-session-root-cwd-and-project-picker.md) | Session Root Directories (`Session.cwd`), `new_tab_cwd`, and the Project Picker | Accepted |
+| [0026](0026-inbox-modal-ask-human-and-agent-mailbox.md) | Unified Inbox Modal (`Ctrl+b i`), Queued `ask-human`, `[agents.approvals]`, and Server-Side Agent Mailbox | Accepted |
 
 Numbers 0007–0009 are unused.
 

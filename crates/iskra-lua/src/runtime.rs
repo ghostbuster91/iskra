@@ -2217,6 +2217,64 @@ fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
             tt.set("truncated", turn.truncated)?;
             t.set("turn", tt)?;
         }
+        WireEventKind::HumanQuestionAdded {
+            pane,
+            id,
+            title,
+            question,
+        } => {
+            if let Some(pid) = pane {
+                t.set("pane", pid.0)?;
+            }
+            t.set("id", id.0)?;
+            t.set("title", title.as_deref())?;
+            t.set("question", question.as_str())?;
+        }
+        WireEventKind::HumanQuestionResolved {
+            pane,
+            id,
+            answered,
+            verified,
+        } => {
+            if let Some(pid) = pane {
+                t.set("pane", pid.0)?;
+            }
+            t.set("id", id.0)?;
+            t.set("answered", *answered)?;
+            t.set("verified", *verified)?;
+        }
+        WireEventKind::MailSent {
+            id,
+            kind,
+            from_pane,
+            to_pane,
+            from_human,
+            delivery,
+        } => {
+            t.set("id", id.0)?;
+            t.set("kind", kind.as_str())?;
+            if let Some(pid) = from_pane {
+                t.set("from_pane", pid.0)?;
+            }
+            if let Some(pid) = to_pane {
+                t.set("to_pane", pid.0)?;
+            }
+            t.set("from_human", *from_human)?;
+            t.set("delivery", delivery.as_str())?;
+        }
+        WireEventKind::MailDelivered { id, to_pane } => {
+            t.set("id", id.0)?;
+            t.set("to_pane", to_pane.0)?;
+        }
+        WireEventKind::MailUpdated {
+            id,
+            read,
+            dismissed,
+        } => {
+            t.set("id", id.0)?;
+            t.set("read", *read)?;
+            t.set("dismissed", *dismissed)?;
+        }
     }
     Ok(t)
 }

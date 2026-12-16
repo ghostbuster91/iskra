@@ -12,6 +12,7 @@
 )]
 
 pub mod convert;
+pub mod inbox;
 pub mod kitty;
 pub mod layout;
 pub mod nvim;

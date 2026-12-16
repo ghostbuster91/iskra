@@ -391,6 +391,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `w` | Session Switcher |
 | `d` | Detach |
 | `a` | Jump to Next Agent Needing Attention |
+| `i` | Open Unified Inbox Modal (approvals, queued questions, agent mail, errors, finished turns) |
 | `F` | Fork Agent Session in a Split |
 | `W` | Fork Agent into a New Worktree (or open a fresh worktree when the pane has no agent) |
 | `A` | Open a New Worktree Without Forking the Agent |
@@ -431,6 +432,7 @@ nix run .#bench -- --check baseline.json  # perf regression gate
 - [`libghostty-vt`](https://ghostty.org): the VT core that `iskra` is built on.
 - [Rex](https://www.superlogical.com/rex/) by Superlogical: the project closest to `iskra` in design (a persistent server with a native client on `libghostty`, a `--json` CLI) and a big influence on it. Mitchell Hashimoto and Superlogical also created the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) ([announcement](https://mitchellh.com/writing/program-status-osc7501)). It is an open, vendor-neutral protocol, and all of `iskra`'s agent status, sidebar and attention features are built on it.
 - [btmux](https://github.com/btmux-dev/btmux) and [key-to-photon](https://github.com/buntec/key-to-photon): ideas for the rendering and input pipeline.
+- [tuios](https://github.com/Gaurav-Gosain/tuios): inspired the unified Inbox modal (`Ctrl+b i`), one-key agent approvals (`[agents.approvals]`), queued `iskra ask-human` questions with verified human answers, and the server-side agent mailbox (`iskra mail`).
 
 ## License
 

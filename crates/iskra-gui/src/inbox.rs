@@ -1,0 +1,830 @@
+//! Native GPU Inbox modal (`Ctrl+b i`): unified triage queue over attention agents,
+//! queued `ask-human` questions, and server-side agent mailbox messages.
+//!
+//! Pure state machine with zero I/O or Wayland dependencies.
+
+use iskra_config::{ApprovalKey, Config};
+use iskra_proto::{
+    AttentionItem, MailId, PaneId, QuestionId, WireAgentState, WireBlockedKind, WireHumanQuestion,
+    WireInboxSnapshot, WireMailDelivery, WireMailKind, WireMailMessage,
+};
+use iskra_vt::Key;
+
+use crate::input::InputMods;
+use crate::palette::TextField;
+use crate::sidebar::preview_lines;
+
+/// Most preview lines rendered for a highlighted `Waiting` agent inside the Inbox card.
+pub const INBOX_PREVIEW_LINES: usize = 8;
+
+const MAX_REPLY_CHARS: usize = 4096;
+
+/// Stable identity of one row in the Inbox, used to keep selection anchored across refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxKey {
+    Attention(PaneId),
+    Question(QuestionId),
+    Mail(MailId),
+}
+
+/// One unified item displayed in the Inbox list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxItem {
+    Attention(AttentionItem),
+    Question(WireHumanQuestion),
+    Mail(WireMailMessage),
+}
+
+impl InboxItem {
+    pub fn key(&self) -> InboxKey {
+        match self {
+            Self::Attention(it) => InboxKey::Attention(it.pane),
+            Self::Question(q) => InboxKey::Question(q.id),
+            Self::Mail(m) => InboxKey::Mail(m.id),
+        }
+    }
+
+    /// Sort key: `waiting (0) > question (1) > error (2) > mail (3) > stalled (4) > done (5)`,
+    /// oldest first within each bucket.
+    fn sort_key(&self) -> (u8, u64, u64) {
+        match self {
+            Self::Attention(it) => {
+                let rank = match it.status.state {
+                    WireAgentState::Waiting => 0,
+                    WireAgentState::Error => 2,
+                    WireAgentState::Working if it.status.is_stalled() => 4,
+                    WireAgentState::Done => 5,
+                    WireAgentState::Working | WireAgentState::Idle => 6,
+                };
+                (rank, it.status.age_since_ms(), it.pane.0)
+            }
+            Self::Question(q) => (1, q.created_at_ms, q.id.0),
+            Self::Mail(m) => {
+                // Unread/pending mail sorts ahead of already-read mail within the mail bucket.
+                let read_bias = if m.read && !matches!(m.delivery, WireMailDelivery::Pending) {
+                    1u64 << 62
+                } else {
+                    0
+                };
+                (3, read_bias.saturating_add(m.created_at_ms), m.id.0)
+            }
+        }
+    }
+
+    /// The `(session_name, pane)` to jump to if this item belongs to a pane.
+    pub fn jump_target(&self) -> Option<(String, PaneId)> {
+        match self {
+            Self::Attention(it) => Some((it.session_name.clone(), it.pane)),
+            Self::Question(q) => Some((q.session_name.clone()?, q.pane?)),
+            Self::Mail(m) => {
+                if let (Some(sess), Some(pane)) = (m.to_session_name.clone(), m.to_pane) {
+                    Some((sess, pane))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Pane whose live screen should be previewed when highlighted (`Waiting` agents only).
+    pub fn waiting_pane(&self) -> Option<(PaneId, u64)> {
+        match self {
+            Self::Attention(it) if it.status.state == WireAgentState::Waiting => {
+                Some((it.pane, it.status.state_since_ms))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Active input mode inside the Inbox modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxInputMode {
+    Browse,
+    /// Forwarding every keystroke directly to a waiting agent pane until `Esc`.
+    ReplyWaiting {
+        pane: PaneId,
+        state_since_ms: u64,
+    },
+    /// Typing a free-text / custom answer for a queued `ask-human` question.
+    AnswerText {
+        question_id: QuestionId,
+        field: TextField,
+    },
+    /// Typing a human-verified reply to a mailbox message.
+    ReplyMail {
+        mail_id: MailId,
+        to_pane: Option<PaneId>,
+        field: TextField,
+    },
+}
+
+/// Action requested by `InboxState::handle_key` for `AppCore` to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxCommand {
+    None,
+    Redraw,
+    Close,
+    JumpToPane {
+        session_name: String,
+        pane: PaneId,
+    },
+    ApproveWaiting {
+        pane: PaneId,
+        state_since_ms: u64,
+        expected_kind: Option<WireBlockedKind>,
+        key: ApprovalKey,
+    },
+    DenyWaiting {
+        pane: PaneId,
+        state_since_ms: u64,
+        expected_kind: Option<WireBlockedKind>,
+        key: ApprovalKey,
+    },
+    ReplyWaitingKey {
+        pane: PaneId,
+        state_since_ms: u64,
+    },
+    AnswerQuestion {
+        id: QuestionId,
+        value: String,
+        option_index: Option<usize>,
+    },
+    DismissQuestion {
+        id: QuestionId,
+    },
+    SendMailReply {
+        reply_to: MailId,
+        to_pane: Option<PaneId>,
+        body: String,
+    },
+    MarkMailRead {
+        id: MailId,
+    },
+    DismissMail {
+        id: MailId,
+    },
+}
+
+/// Clickable row hitbox inside the Inbox modal.
+#[derive(Debug, Clone, Copy)]
+pub struct InboxHitbox {
+    pub index: usize,
+    pub x0: f32,
+    pub x1: f32,
+    pub y0: f32,
+    pub y1: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct InboxState {
+    pub items: Vec<InboxItem>,
+    pub selected: usize,
+    /// Highlighted choice index when the selected item is a fixed-option `Question`.
+    pub selected_option: usize,
+    pub mode: InboxInputMode,
+    /// Trailing lines of the highlighted waiting pane's screen.
+    pub preview: Option<(PaneId, Vec<String>)>,
+    /// True before the first `WireInboxSnapshot` arrives from the server.
+    pub loading: bool,
+}
+
+impl Default for InboxState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InboxState {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: 0,
+            selected_option: 0,
+            mode: InboxInputMode::Browse,
+            preview: None,
+            loading: true,
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&InboxItem> {
+        self.items.get(self.selected)
+    }
+
+    /// Summary counts `(waiting, questions, mail, other)` for the modal header.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let mut waiting = 0;
+        let mut questions = 0;
+        let mut mail = 0;
+        let mut other = 0;
+        for item in &self.items {
+            match item {
+                InboxItem::Attention(it) if it.status.state == WireAgentState::Waiting => {
+                    waiting += 1;
+                }
+                InboxItem::Attention(_) => other += 1,
+                InboxItem::Question(_) => questions += 1,
+                InboxItem::Mail(_) => mail += 1,
+            }
+        }
+        (waiting, questions, mail, other)
+    }
+
+    /// Replace items from a fresh server snapshot while preserving selection and cancelling
+    /// any input mode whose target vanished or changed state.
+    pub fn apply_snapshot(&mut self, snap: WireInboxSnapshot) {
+        let prev_key = self.selected_item().map(InboxItem::key);
+        let mut items =
+            Vec::with_capacity(snap.attention.len() + snap.questions.len() + snap.mail.len());
+        for it in snap.attention {
+            items.push(InboxItem::Attention(it));
+        }
+        for q in snap.questions {
+            items.push(InboxItem::Question(q));
+        }
+        for m in snap.mail {
+            items.push(InboxItem::Mail(m));
+        }
+        items.sort_by_key(InboxItem::sort_key);
+        self.items = items;
+        self.loading = false;
+
+        if let Some(key) = prev_key
+            && let Some(pos) = self.items.iter().position(|it| it.key() == key)
+        {
+            self.selected = pos;
+        } else if self.items.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.items.len() - 1);
+        }
+        self.clamp_selected_option();
+
+        // Drop stale preview if highlighted waiting pane changed.
+        let want_preview = self
+            .selected_item()
+            .and_then(InboxItem::waiting_pane)
+            .map(|(p, _)| p);
+        if self.preview.as_ref().map(|(p, _)| *p) != want_preview {
+            self.preview = None;
+        }
+
+        // Exit inline input modes if their target disappeared or moved on.
+        match &self.mode {
+            InboxInputMode::Browse => {}
+            InboxInputMode::ReplyWaiting {
+                pane,
+                state_since_ms,
+            } => {
+                let still_waiting = self.items.iter().any(|it| {
+                    matches!(
+                        it,
+                        InboxItem::Attention(a)
+                            if a.pane == *pane
+                                && a.status.state == WireAgentState::Waiting
+                                && a.status.state_since_ms == *state_since_ms
+                    )
+                });
+                if !still_waiting {
+                    self.mode = InboxInputMode::Browse;
+                }
+            }
+            InboxInputMode::AnswerText { question_id, .. } => {
+                let still_exists = self
+                    .items
+                    .iter()
+                    .any(|it| matches!(it, InboxItem::Question(q) if q.id == *question_id));
+                if !still_exists {
+                    self.mode = InboxInputMode::Browse;
+                }
+            }
+            InboxInputMode::ReplyMail { mail_id, .. } => {
+                let still_exists = self
+                    .items
+                    .iter()
+                    .any(|it| matches!(it, InboxItem::Mail(m) if m.id == *mail_id));
+                if !still_exists {
+                    self.mode = InboxInputMode::Browse;
+                }
+            }
+        }
+    }
+
+    pub fn set_preview(&mut self, pane: PaneId, raw_text: &str) {
+        if self
+            .selected_item()
+            .and_then(InboxItem::waiting_pane)
+            .is_some_and(|(p, _)| p == pane)
+        {
+            let mut lines = preview_lines(raw_text);
+            if lines.len() > INBOX_PREVIEW_LINES {
+                lines.drain(..lines.len() - INBOX_PREVIEW_LINES);
+            }
+            self.preview = Some((pane, lines));
+        }
+    }
+
+    pub fn select_index(&mut self, idx: usize) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let next = idx.min(self.items.len() - 1);
+        if next != self.selected {
+            self.selected = next;
+            self.selected_option = 0;
+            self.mode = InboxInputMode::Browse;
+            let want_preview = self
+                .selected_item()
+                .and_then(InboxItem::waiting_pane)
+                .map(|(p, _)| p);
+            if self.preview.as_ref().map(|(p, _)| *p) != want_preview {
+                self.preview = None;
+            }
+        }
+    }
+
+    fn clamp_selected_option(&mut self) {
+        let len = match self.selected_item() {
+            Some(InboxItem::Question(q)) => q.options.len(),
+            _ => 0,
+        };
+        if len == 0 {
+            self.selected_option = 0;
+        } else {
+            self.selected_option = self.selected_option.min(len - 1);
+        }
+    }
+
+    /// Process a key press while the Inbox modal is open.
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        utf8: Option<&str>,
+        mods: &InputMods,
+        config: &Config,
+    ) -> InboxCommand {
+        // 1. Live pass-through reply mode to a waiting agent pane.
+        if let InboxInputMode::ReplyWaiting {
+            pane,
+            state_since_ms,
+        } = self.mode
+        {
+            if key == Key::Escape {
+                self.mode = InboxInputMode::Browse;
+                return InboxCommand::Redraw;
+            }
+            return InboxCommand::ReplyWaitingKey {
+                pane,
+                state_since_ms,
+            };
+        }
+
+        // 2. Inline text input modes (`AnswerText` or `ReplyMail`).
+        if matches!(
+            self.mode,
+            InboxInputMode::AnswerText { .. } | InboxInputMode::ReplyMail { .. }
+        ) {
+            return self.handle_text_input_key(key, utf8, mods);
+        }
+
+        // 3. Browse mode.
+        if key == Key::Escape {
+            return InboxCommand::Close;
+        }
+        if !mods.ctrl && !mods.alt && !mods.logo && utf8 == Some("q") {
+            return InboxCommand::Close;
+        }
+
+        // List navigation.
+        let move_down = key == Key::ArrowDown
+            || (mods.ctrl && key == Key::KeyN)
+            || (!mods.ctrl && !mods.alt && !mods.logo && utf8 == Some("j"));
+        if move_down {
+            if !self.items.is_empty() {
+                let next = (self.selected + 1) % self.items.len();
+                self.select_index(next);
+            }
+            return InboxCommand::Redraw;
+        }
+        let move_up = key == Key::ArrowUp
+            || (mods.ctrl && key == Key::KeyP)
+            || (!mods.ctrl && !mods.alt && !mods.logo && utf8 == Some("k"));
+        if move_up {
+            if !self.items.is_empty() {
+                let next = if self.selected == 0 {
+                    self.items.len() - 1
+                } else {
+                    self.selected - 1
+                };
+                self.select_index(next);
+            }
+            return InboxCommand::Redraw;
+        }
+
+        let Some(item) = self.selected_item().cloned() else {
+            return InboxCommand::None;
+        };
+
+        let plain = !mods.ctrl && !mods.alt && !mods.logo;
+
+        // `g` jumps to the item's pane from any item type that has one.
+        if plain && utf8 == Some("g") {
+            if let Some((session_name, pane)) = item.jump_target() {
+                return InboxCommand::JumpToPane { session_name, pane };
+            }
+            return InboxCommand::None;
+        }
+
+        match item {
+            InboxItem::Attention(it) => {
+                if key == Key::Enter || key == Key::NumpadEnter {
+                    return InboxCommand::JumpToPane {
+                        session_name: it.session_name,
+                        pane: it.pane,
+                    };
+                }
+                if it.status.state == WireAgentState::Waiting && plain {
+                    let approvals = config.approval_keys(it.status.app.as_deref());
+                    if utf8 == Some("a")
+                        && let Some(app_key) = approvals.approve
+                    {
+                        return InboxCommand::ApproveWaiting {
+                            pane: it.pane,
+                            state_since_ms: it.status.state_since_ms,
+                            expected_kind: it.status.kind,
+                            key: app_key,
+                        };
+                    }
+                    if utf8 == Some("n")
+                        && let Some(deny_key) = approvals.deny
+                    {
+                        return InboxCommand::DenyWaiting {
+                            pane: it.pane,
+                            state_since_ms: it.status.state_since_ms,
+                            expected_kind: it.status.kind,
+                            key: deny_key,
+                        };
+                    }
+                    if utf8 == Some("r") {
+                        self.mode = InboxInputMode::ReplyWaiting {
+                            pane: it.pane,
+                            state_since_ms: it.status.state_since_ms,
+                        };
+                        return InboxCommand::Redraw;
+                    }
+                    // Direct single-key answers (`1`–`9`, `y`) just like the sidebar preview.
+                    if let Some(ch) = utf8.and_then(|t| {
+                        let mut cs = t.chars();
+                        cs.next().filter(|_| cs.next().is_none())
+                    }) && (matches!(ch, '1'..='9') || ch == 'y')
+                    {
+                        return InboxCommand::ReplyWaitingKey {
+                            pane: it.pane,
+                            state_since_ms: it.status.state_since_ms,
+                        };
+                    }
+                }
+                InboxCommand::None
+            }
+            InboxItem::Question(q) => {
+                if plain && matches!(utf8, Some("d") | Some("x")) {
+                    return InboxCommand::DismissQuestion { id: q.id };
+                }
+                // Cycle fixed options with Tab / Left / Right / h / l.
+                if !q.options.is_empty() {
+                    if key == Key::Tab || key == Key::ArrowRight || (plain && utf8 == Some("l")) {
+                        self.selected_option = (self.selected_option + 1) % q.options.len();
+                        return InboxCommand::Redraw;
+                    }
+                    if key == Key::ArrowLeft || (plain && utf8 == Some("h")) {
+                        self.selected_option = if self.selected_option == 0 {
+                            q.options.len() - 1
+                        } else {
+                            self.selected_option - 1
+                        };
+                        return InboxCommand::Redraw;
+                    }
+                    // Direct 1-9 option pick.
+                    if plain
+                        && let Some(digit) = utf8.and_then(|t| {
+                            let mut cs = t.chars();
+                            let c = cs.next()?;
+                            cs.next().is_none().then_some(c)
+                        })
+                        && let Some(n) = digit.to_digit(10)
+                        && n >= 1
+                    {
+                        let idx = (n - 1) as usize;
+                        if let Some(opt) = q.options.get(idx) {
+                            return InboxCommand::AnswerQuestion {
+                                id: q.id,
+                                value: opt.value.clone(),
+                                option_index: Some(idx),
+                            };
+                        }
+                    }
+                }
+                if key == Key::Enter || key == Key::NumpadEnter {
+                    if let Some(opt) = q.options.get(self.selected_option) {
+                        return InboxCommand::AnswerQuestion {
+                            id: q.id,
+                            value: opt.value.clone(),
+                            option_index: Some(self.selected_option),
+                        };
+                    }
+                    self.mode = InboxInputMode::AnswerText {
+                        question_id: q.id,
+                        field: TextField::default(),
+                    };
+                    return InboxCommand::Redraw;
+                }
+                if plain && utf8 == Some("r") && (q.options.is_empty() || q.allow_custom) {
+                    self.mode = InboxInputMode::AnswerText {
+                        question_id: q.id,
+                        field: TextField::default(),
+                    };
+                    return InboxCommand::Redraw;
+                }
+                InboxCommand::None
+            }
+            InboxItem::Mail(m) => {
+                if plain && matches!(utf8, Some("d") | Some("x")) {
+                    return InboxCommand::DismissMail { id: m.id };
+                }
+                if plain && utf8 == Some("r") {
+                    self.mode = InboxInputMode::ReplyMail {
+                        mail_id: m.id,
+                        to_pane: m.from_pane,
+                        field: TextField::default(),
+                    };
+                    return InboxCommand::Redraw;
+                }
+                if key == Key::Enter || key == Key::NumpadEnter {
+                    if let Some((session_name, pane)) = InboxItem::Mail(m.clone()).jump_target() {
+                        return InboxCommand::JumpToPane { session_name, pane };
+                    }
+                    if !m.read {
+                        return InboxCommand::MarkMailRead { id: m.id };
+                    }
+                }
+                InboxCommand::None
+            }
+        }
+    }
+
+    fn handle_text_input_key(
+        &mut self,
+        key: Key,
+        utf8: Option<&str>,
+        mods: &InputMods,
+    ) -> InboxCommand {
+        if key == Key::Escape {
+            self.mode = InboxInputMode::Browse;
+            return InboxCommand::Redraw;
+        }
+        if key == Key::Enter || key == Key::NumpadEnter {
+            match std::mem::replace(&mut self.mode, InboxInputMode::Browse) {
+                InboxInputMode::AnswerText { question_id, field } => {
+                    let trimmed = field.value.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.mode = InboxInputMode::AnswerText { question_id, field };
+                        return InboxCommand::Redraw;
+                    }
+                    return InboxCommand::AnswerQuestion {
+                        id: question_id,
+                        value: trimmed,
+                        option_index: None,
+                    };
+                }
+                InboxInputMode::ReplyMail {
+                    mail_id,
+                    to_pane,
+                    field,
+                } => {
+                    let trimmed = field.value.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.mode = InboxInputMode::ReplyMail {
+                            mail_id,
+                            to_pane,
+                            field,
+                        };
+                        return InboxCommand::Redraw;
+                    }
+                    return InboxCommand::SendMailReply {
+                        reply_to: mail_id,
+                        to_pane,
+                        body: trimmed,
+                    };
+                }
+                other => {
+                    self.mode = other;
+                    return InboxCommand::None;
+                }
+            }
+        }
+
+        let field = match &mut self.mode {
+            InboxInputMode::AnswerText { field, .. } | InboxInputMode::ReplyMail { field, .. } => {
+                field
+            }
+            _ => return InboxCommand::None,
+        };
+
+        let changed = if mods.ctrl {
+            match key {
+                Key::KeyU => field.clear(),
+                Key::KeyK => field.kill_to_end(),
+                Key::KeyW => field.delete_word_back(),
+                Key::KeyA => field.home(),
+                Key::KeyE => field.end(),
+                _ => false,
+            }
+        } else {
+            match key {
+                Key::Backspace => field.backspace(),
+                Key::Delete => field.delete(),
+                Key::ArrowLeft => field.move_left(),
+                Key::ArrowRight => field.move_right(),
+                Key::Home => field.home(),
+                Key::End => field.end(),
+                _ => utf8.is_some_and(|t| field.insert_str(t, MAX_REPLY_CHARS)),
+            }
+        };
+
+        if changed {
+            InboxCommand::Redraw
+        } else {
+            InboxCommand::None
+        }
+    }
+
+    /// Footer legend tailored to the current item and input mode.
+    pub fn footer_hint(&self, config: &Config) -> String {
+        match &self.mode {
+            InboxInputMode::ReplyWaiting { .. } => {
+                "REPLY MODE: keys go to waiting agent · Esc back".to_string()
+            }
+            InboxInputMode::AnswerText { .. } => {
+                "Type answer · Enter submit (verified) · Esc cancel".to_string()
+            }
+            InboxInputMode::ReplyMail { .. } => {
+                "Type reply · Enter send (verified) · Esc cancel".to_string()
+            }
+            InboxInputMode::Browse => match self.selected_item() {
+                None => "Inbox is empty · Esc close".to_string(),
+                Some(InboxItem::Attention(it)) if it.status.state == WireAgentState::Waiting => {
+                    let approvals = config.approval_keys(it.status.app.as_deref());
+                    let mut parts = Vec::new();
+                    if let Some(k) = approvals.approve {
+                        parts.push(format!("a:approve({})", k.display_label()));
+                    }
+                    if let Some(k) = approvals.deny {
+                        parts.push(format!("n:deny({})", k.display_label()));
+                    }
+                    parts.push("1-9/y:key".to_string());
+                    parts.push("r:type".to_string());
+                    parts.push("Enter:jump".to_string());
+                    parts.push("Esc:close".to_string());
+                    parts.join(" · ")
+                }
+                Some(InboxItem::Attention(_)) => {
+                    "j/k:select · Enter:jump to pane · Esc:close".to_string()
+                }
+                Some(InboxItem::Question(q)) if !q.options.is_empty() => {
+                    let mut parts = vec!["1-9/Enter:pick".to_string(), "←/→:option".to_string()];
+                    if q.allow_custom {
+                        parts.push("r:custom".to_string());
+                    }
+                    if q.pane.is_some() {
+                        parts.push("g:jump".to_string());
+                    }
+                    parts.push("d:dismiss".to_string());
+                    parts.push("Esc:close".to_string());
+                    parts.join(" · ")
+                }
+                Some(InboxItem::Question(q)) => {
+                    let mut parts = vec!["Enter/r:answer".to_string()];
+                    if q.pane.is_some() {
+                        parts.push("g:jump".to_string());
+                    }
+                    parts.push("d:dismiss".to_string());
+                    parts.push("Esc:close".to_string());
+                    parts.join(" · ")
+                }
+                Some(InboxItem::Mail(_)) => {
+                    "r:reply · d:dismiss · Enter:jump · Esc:close".to_string()
+                }
+            },
+        }
+    }
+}
+
+/// Compact one-line summary for a mail item's kind/delivery tags.
+pub fn mail_badge(m: &WireMailMessage) -> &'static str {
+    match m.kind {
+        WireMailKind::Question => "? MAIL",
+        WireMailKind::Reply => "↩ MAIL",
+        WireMailKind::Message => "✉ MAIL",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iskra_proto::{SessionId, TabId, WireAgentStatus, WirePickOption};
+
+    fn sample_waiting(pane: u64, app: &str, since: u64) -> AttentionItem {
+        AttentionItem {
+            session: SessionId(1),
+            session_name: "work".to_string(),
+            tab: TabId(1),
+            tab_slot: 1,
+            tab_name: "agent".to_string(),
+            pane: PaneId(pane),
+            status: WireAgentStatus {
+                state: WireAgentState::Waiting,
+                kind: Some(WireBlockedKind::Permission),
+                progress: None,
+                app: Some(app.to_string()),
+                title: Some("Bash".to_string()),
+                message: "approve?".to_string(),
+                id: None,
+                updated_at_ms: since,
+                state_since_ms: since,
+                quiet_since_ms: None,
+            },
+        }
+    }
+
+    #[test]
+    fn sorts_waiting_questions_error_mail_done_and_handles_one_key_approval() {
+        let mut inbox = InboxState::new();
+        let mut done = sample_waiting(9, "codex", 10);
+        done.status.state = WireAgentState::Done;
+        done.status.kind = None;
+
+        let q = WireHumanQuestion {
+            id: QuestionId(3),
+            pane: Some(PaneId(4)),
+            session: Some(SessionId(1)),
+            session_name: Some("work".to_string()),
+            tab_name: Some("feat".to_string()),
+            app: Some("claude-code".to_string()),
+            title: Some("Schema".to_string()),
+            question: "Use SQLite or Postgres?".to_string(),
+            options: vec![
+                WirePickOption {
+                    value: "sqlite".to_string(),
+                    label: "SQLite".to_string(),
+                    detail: None,
+                },
+                WirePickOption {
+                    value: "postgres".to_string(),
+                    label: "Postgres".to_string(),
+                    detail: None,
+                },
+            ],
+            allow_custom: false,
+            created_at_ms: 50,
+        };
+
+        inbox.apply_snapshot(WireInboxSnapshot {
+            attention: vec![done, sample_waiting(2, "claude-code", 100)],
+            questions: vec![q],
+            mail: vec![],
+        });
+
+        assert_eq!(inbox.items.len(), 3);
+        assert_eq!(inbox.items[0].key(), InboxKey::Attention(PaneId(2)));
+        assert_eq!(inbox.items[1].key(), InboxKey::Question(QuestionId(3)));
+        assert_eq!(inbox.items[2].key(), InboxKey::Attention(PaneId(9)));
+
+        let cfg = Config::default();
+        let mods = InputMods::default();
+        // Press `a` on highlighted claude-code permission prompt -> one-key approve `'1'`.
+        assert_eq!(
+            inbox.handle_key(Key::KeyA, Some("a"), &mods, &cfg),
+            InboxCommand::ApproveWaiting {
+                pane: PaneId(2),
+                state_since_ms: 100,
+                expected_kind: Some(WireBlockedKind::Permission),
+                key: ApprovalKey::Char('1'),
+            }
+        );
+
+        // Move down to the queued question and press `2` -> picks option index 1 (`postgres`).
+        assert_eq!(
+            inbox.handle_key(Key::KeyJ, Some("j"), &mods, &cfg),
+            InboxCommand::Redraw
+        );
+        assert_eq!(
+            inbox.handle_key(Key::Digit2, Some("2"), &mods, &cfg),
+            InboxCommand::AnswerQuestion {
+                id: QuestionId(3),
+                value: "postgres".to_string(),
+                option_index: Some(1),
+            }
+        );
+    }
+}

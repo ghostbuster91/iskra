@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 45;
+pub const PROTOCOL_VERSION: u32 = 46;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -340,6 +340,126 @@ pub struct TabId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
+
+/// Server-assigned identifier for a queued human question (`iskra ask-human`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct QuestionId(pub u64);
+
+/// Server-assigned identifier for a server-side agent mailbox message (`iskra mail`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MailId(pub u64);
+
+/// A question queued in the server's Inbox waiting for a human answer (`iskra ask-human`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHumanQuestion {
+    pub id: QuestionId,
+    /// Originating pane when called inside iskra (`$ISKRA_PANE`).
+    pub pane: Option<PaneId>,
+    pub session: Option<SessionId>,
+    pub session_name: Option<String>,
+    pub tab_name: Option<String>,
+    /// Agent identifier (inherited from pane status when available, or explicit `--app`).
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub question: String,
+    /// Fixed answer choices; empty means free-text only.
+    pub options: Vec<WirePickOption>,
+    /// Allow a typed custom answer even when `options` is non-empty.
+    pub allow_custom: bool,
+    pub created_at_ms: u64,
+}
+
+/// Resolution of a queued [`WireHumanQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireHumanAnswer {
+    Answered {
+        value: String,
+        /// 0-based index into [`WireHumanQuestion::options`], if a fixed option was picked.
+        option_index: Option<usize>,
+        /// `true` only when answered by an attached interactive GUI client (human provenance).
+        verified: bool,
+    },
+    Dismissed {
+        reason: String,
+    },
+}
+
+/// Kind of server-side agent mailbox message (`iskra mail`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WireMailKind {
+    /// One-way message / notification.
+    Message,
+    /// Request expecting a `Reply` referencing this message's `MailId` (`iskra mail ask`).
+    Question,
+    /// Answer to an earlier message (`reply_to = Some(id)`).
+    Reply,
+}
+
+impl WireMailKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Question => "question",
+            Self::Reply => "reply",
+        }
+    }
+}
+
+/// PTY delivery state for a mailbox message targeting an agent pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireMailDelivery {
+    /// Stored in mailbox; queued for safe PTY delivery once the target pane leaves `waiting`.
+    Pending,
+    /// Safely delivered to the target pane's PTY.
+    Delivered,
+    /// Stored in the mailbox only (no PTY delivery requested or addressed to human/inbox).
+    MailboxOnly,
+    /// Target pane exited before delivery could occur.
+    Failed { reason: String },
+}
+
+impl WireMailDelivery {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::MailboxOnly => "mailbox_only",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// A message stored in `iskra-server`'s agent mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMailMessage {
+    pub id: MailId,
+    pub kind: WireMailKind,
+    pub from_pane: Option<PaneId>,
+    pub from_app: Option<String>,
+    pub from_label: String,
+    /// `true` only when sent by an attached interactive GUI client (human provenance).
+    pub from_human: bool,
+    /// `Some(pane)` for an agent pane target; `None` for human/inbox mail.
+    pub to_pane: Option<PaneId>,
+    pub to_session_name: Option<String>,
+    pub to_tab_name: Option<String>,
+    pub subject: Option<String>,
+    pub body: String,
+    pub reply_to: Option<MailId>,
+    pub delivery: WireMailDelivery,
+    pub read: bool,
+    pub dismissed: bool,
+    pub created_at_ms: u64,
+}
+
+/// Snapshot of everything waiting in the server's Inbox: attention agents, queued human
+/// questions, and active (non-dismissed) mailbox messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireInboxSnapshot {
+    pub attention: Vec<AttentionItem>,
+    pub questions: Vec<WireHumanQuestion>,
+    pub mail: Vec<WireMailMessage>,
+}
 
 /// Chosen by the client for a [`ClientMsg::Request`]; the server echoes it on the
 /// [`ServerMsg::Reply`] carrying the answer (ADR-0018).
@@ -900,6 +1020,40 @@ pub enum WireEventKind {
         pane: PaneId,
         turn: Box<WireTurnMeta>,
     },
+    /// A question was queued in the Inbox (`iskra ask-human`).
+    HumanQuestionAdded {
+        pane: Option<PaneId>,
+        id: QuestionId,
+        title: Option<String>,
+        question: String,
+    },
+    /// A queued Inbox question was answered or dismissed.
+    HumanQuestionResolved {
+        pane: Option<PaneId>,
+        id: QuestionId,
+        answered: bool,
+        verified: bool,
+    },
+    /// A message was stored in the server-side agent mailbox (`iskra mail`).
+    MailSent {
+        id: MailId,
+        kind: WireMailKind,
+        from_pane: Option<PaneId>,
+        to_pane: Option<PaneId>,
+        from_human: bool,
+        delivery: WireMailDelivery,
+    },
+    /// A previously queued mailbox message was safely delivered to its target pane's PTY.
+    MailDelivered {
+        id: MailId,
+        to_pane: PaneId,
+    },
+    /// A mailbox message was marked read or dismissed.
+    MailUpdated {
+        id: MailId,
+        read: bool,
+        dismissed: bool,
+    },
 }
 
 impl WireEventKind {
@@ -928,10 +1082,15 @@ impl WireEventKind {
         "config.reloaded",
         "agent.session_changed",
         "agent.turn_finished",
+        "inbox.question_added",
+        "inbox.question_resolved",
+        "mail.sent",
+        "mail.delivered",
+        "mail.updated",
     ];
 
     pub const ALL_CATEGORIES: &'static [&'static str] = &[
-        "session", "client", "tab", "pane", "layout", "status", "config", "agent",
+        "session", "client", "tab", "pane", "layout", "status", "config", "agent", "inbox", "mail",
     ];
 
     pub const fn event_name(&self) -> &'static str {
@@ -960,6 +1119,11 @@ impl WireEventKind {
             Self::ConfigReloaded => "config.reloaded",
             Self::AgentSessionChanged { .. } => "agent.session_changed",
             Self::AgentTurnFinished { .. } => "agent.turn_finished",
+            Self::HumanQuestionAdded { .. } => "inbox.question_added",
+            Self::HumanQuestionResolved { .. } => "inbox.question_resolved",
+            Self::MailSent { .. } => "mail.sent",
+            Self::MailDelivered { .. } => "mail.delivered",
+            Self::MailUpdated { .. } => "mail.updated",
         }
     }
 
@@ -1742,6 +1906,21 @@ pub enum ClientMsg {
         session: Option<String>,
         cwd: WireSessionCwd,
     },
+    /// Queue a question in the server's Inbox (`iskra ask-human`) and wait until answered or
+    /// dismissed. Disconnecting removes the pending question. Replies `HumanQuestionAnswered`.
+    AskHuman {
+        pane: Option<PaneId>,
+        app: Option<String>,
+        title: Option<String>,
+        question: String,
+        options: Vec<WirePickOption>,
+        allow_custom: bool,
+    },
+    /// Wait until a `WireMailKind::Reply` arrives referencing `id`, or the target pane exits.
+    /// Replies `MailReply` (or `Error` if `id` is unknown).
+    WaitMailReply {
+        id: MailId,
+    },
 }
 
 /// Requests that can be sent with a [`RequestId`] via [`ClientMsg::Request`] (ADR-0018).
@@ -1868,6 +2047,43 @@ pub enum WireRequest {
         session: Option<String>,
         cwd: WireSessionCwd,
     },
+    /// Snapshot of the server's Inbox (attention agents, queued questions, active mail).
+    /// Answered with [`WireReply::Inbox`].
+    QueryInbox,
+    /// Answer a queued [`WireHumanQuestion`]. `verified` is set by the server from client provenance.
+    /// Answered with `Ok` or `Error`.
+    AnswerHumanQuestion {
+        id: QuestionId,
+        value: String,
+        option_index: Option<usize>,
+    },
+    /// Dismiss a queued [`WireHumanQuestion`]. Answered with `Ok` or `Error`.
+    DismissHumanQuestion { id: QuestionId, reason: String },
+    /// Store a message in the server-side agent mailbox and (when `deliver_to_pty` is true and
+    /// `to_pane` is `Some`) safely paste it into the target pane when not `waiting` (or queue
+    /// delivery until it leaves `waiting`). Answered with [`WireReply::MailSent`].
+    SendMail {
+        from_pane: Option<PaneId>,
+        from_app: Option<String>,
+        to_pane: Option<PaneId>,
+        kind: WireMailKind,
+        subject: Option<String>,
+        body: String,
+        reply_to: Option<MailId>,
+        deliver_to_pty: bool,
+    },
+    /// List stored mailbox messages, optionally filtered by target pane and unread/dismissed state.
+    /// Answered with [`WireReply::MailList`].
+    ListMail {
+        pane: Option<PaneId>,
+        unread_only: bool,
+        include_dismissed: bool,
+    },
+    /// Read one mailbox message by id (optionally marking it read). Answered with
+    /// [`WireReply::MailMessage`] or `Error`.
+    ReadMail { id: MailId, mark_read: bool },
+    /// Mark a mailbox message dismissed (hides it from the Inbox) and read. Answered with `Ok` or `Error`.
+    DismissMail { id: MailId },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -1942,6 +2158,10 @@ pub enum WireReply {
         text: String,
     },
     Overview(Vec<SessionOverview>),
+    Inbox(WireInboxSnapshot),
+    MailSent(WireMailMessage),
+    MailList(Vec<WireMailMessage>),
+    MailMessage(WireMailMessage),
 }
 
 impl WireReply {
@@ -1958,7 +2178,12 @@ impl WireReply {
             Self::CapturedText { pane, text } => ServerMsg::CapturedText { pane, text },
             Self::Overview(overview) => ServerMsg::OverviewUpdate(overview),
             // Only a wrapped request asks for these.
-            Self::CommandOutputs { .. } | Self::PromptRow { .. } => ServerMsg::Error {
+            Self::CommandOutputs { .. }
+            | Self::PromptRow { .. }
+            | Self::Inbox(_)
+            | Self::MailSent(_)
+            | Self::MailList(_)
+            | Self::MailMessage(_) => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }
@@ -2135,6 +2360,17 @@ pub enum ServerMsg {
     Reply {
         id: RequestId,
         reply: WireReply,
+    },
+    /// Resolution of a prior `ClientMsg::AskHuman`.
+    HumanQuestionAnswered {
+        id: QuestionId,
+        answer: WireHumanAnswer,
+    },
+    /// Resolution of a prior `ClientMsg::WaitMailReply`.
+    MailReply {
+        id: MailId,
+        reply: Option<WireMailMessage>,
+        gone: bool,
     },
 }
 
@@ -2715,5 +2951,78 @@ mod tests {
             "agent.session_changed",
             "agent"
         ));
+    }
+
+    #[test]
+    fn roundtrips_inbox_and_mail_wire_messages() {
+        let ask = ClientMsg::AskHuman {
+            pane: Some(PaneId(5)),
+            app: Some("claude-code".to_string()),
+            title: Some("Deploy?".to_string()),
+            question: "Push to staging?".to_string(),
+            options: vec![
+                WirePickOption {
+                    value: "yes".to_string(),
+                    label: "Yes".to_string(),
+                    detail: None,
+                },
+                WirePickOption {
+                    value: "no".to_string(),
+                    label: "No".to_string(),
+                    detail: None,
+                },
+            ],
+            allow_custom: false,
+        };
+        let ans = ServerMsg::HumanQuestionAnswered {
+            id: QuestionId(9),
+            answer: WireHumanAnswer::Answered {
+                value: "yes".to_string(),
+                option_index: Some(0),
+                verified: true,
+            },
+        };
+        let send_mail = ClientMsg::Request {
+            id: RequestId(77),
+            request: WireRequest::SendMail {
+                from_pane: Some(PaneId(2)),
+                from_app: Some("claude-code".to_string()),
+                to_pane: Some(PaneId(3)),
+                kind: WireMailKind::Question,
+                subject: Some("API shape".to_string()),
+                body: "Should we return Result?".to_string(),
+                reply_to: None,
+                deliver_to_pty: true,
+            },
+        };
+        let mut wire = Vec::new();
+        encode_frame(&ask, &mut wire).unwrap();
+        encode_frame(&send_mail, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(ask));
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(send_mail));
+
+        let mut wire = Vec::new();
+        encode_frame(&ans, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ServerMsg>().unwrap(), Some(ans));
+
+        assert_eq!(
+            WireEventKind::normalize_filter("inbox").as_deref(),
+            Some("inbox")
+        );
+        assert_eq!(
+            WireEventKind::normalize_filter("mail").as_deref(),
+            Some("mail")
+        );
+        assert!(WireEventKind::matches_filter(
+            "inbox.question_added",
+            "inbox"
+        ));
+        assert!(WireEventKind::matches_filter("mail.delivered", "mail"));
     }
 }

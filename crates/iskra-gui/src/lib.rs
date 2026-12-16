@@ -13,6 +13,7 @@ pub mod custom_shader;
 pub mod flash;
 pub mod focus_history;
 pub mod images;
+pub mod inbox;
 pub mod input;
 pub mod keys;
 pub mod notes;
