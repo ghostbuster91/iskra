@@ -172,7 +172,7 @@ The same config can be written in Lua (`config.lua`), where it can also register
 - [docs/keybindings.md](docs/keybindings.md): every default shortcut
 - [docs/configuration.md](docs/configuration.md): TOML and Lua config, actions, event handlers
 - [docs/workflows.md](docs/workflows.md): agent status, sidebar, attention, `iskra wt`, Neovim, CLI
-- [docs/architecture.md](docs/architecture.md): crate map, design goals, completed slices
+- [docs/architecture.md](docs/architecture.md): crate map, design goals, extension points
 - [docs/primitives.md](docs/primitives.md): design philosophy and the Rex comparison
 - [docs/performance.md](docs/performance.md): optimizations and invariants that must not regress
 - [docs/adr/](docs/adr/README.md): architecture decision records

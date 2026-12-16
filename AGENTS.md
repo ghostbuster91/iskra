@@ -4,7 +4,7 @@ This file provides guidance to ai agents when working with code in this reposito
 
 ## What this is
 
-`iskra` is a native Linux (Wayland-only) GPU terminal emulator with a built-in persistent multiplexer, written in Rust (edition 2024) on top of the `libghostty-vt` C library. Deep-dive docs live in `docs/`: `architecture.md` (crate map, slice history), `performance.md` (optimizations + invariants not to regress), `workflows.md` (agent status, sidebar, `iskra wt`, Neovim), `install.md`, `configuration.md`, `keybindings.md` (the user reference the README links to), `primitives.md`, and `docs/adr/` (architecture decisions).
+`iskra` is a native Linux (Wayland-only) GPU terminal emulator with a built-in persistent multiplexer, written in Rust (edition 2024) on top of the `libghostty-vt` C library. Deep-dive docs live in `docs/`: `architecture.md` (crate map, design goals), `performance.md` (optimizations + invariants not to regress), `workflows.md` (agent status, sidebar, `iskra wt`, Neovim), `install.md`, `configuration.md`, `keybindings.md` (the user reference the README links to), `primitives.md`, and `docs/adr/` (architecture decisions).
 
 ## Environment & commands
 
@@ -72,5 +72,5 @@ Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `
 - `iskra-server` and the crates it links (`iskra-vt`, `iskra-proto`, `iskra-config`, `iskra-nvim`) deny `unwrap`/`expect`/`panic!`/`unreachable!` outside tests: a daemon panic ends every session. Handle the `None`/`Err` instead.
 
 - Significant architectural choices get a new ADR in `docs/adr/` (`NNNN-short-kebab-title.md`: Status & Date, Context, Decision, Consequences) — see `docs/adr/README.md`.
-- Work is organized in "slices"; `docs/architecture.md` records completed slices and the roadmap — update it (and `workflows.md`/`performance.md` as relevant) alongside features.
+- Work is organized in "slices". Update the docs a feature touches (`architecture.md`, `workflows.md`, `performance.md`) alongside it; the history of what each slice added lives in git, not in the docs.
 - `contrib/` holds user-facing integrations (Claude Code status hook, Neovim `smart-splits`/`claudecode` glue) that depend on CLI behavior — keep them in sync with CLI changes.
