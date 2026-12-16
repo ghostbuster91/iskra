@@ -90,6 +90,10 @@
             # For `--version`: the source here has no `.git` to read the commit from.
             env.ISKRA_COMMIT = self.shortRev or self.dirtyShortRev or "";
 
+            # Every crate's tests run, and every failure is in one log, not only the first
+            # crate's.
+            cargoTestFlags = [ "--no-fail-fast" ];
+
             nativeBuildInputs = [
               pkgs.pkg-config
             ]
