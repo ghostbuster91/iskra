@@ -57,6 +57,15 @@ jobs:
           SESSION_PASSWORD: ${{ secrets.MACOS_SESSION_PASSWORD }}
         run: |
           sw_vers
+          # Without these two grants the Screen Sharing agent may neither see the screen (the
+          # client gets a black one) nor post input. The runner image writes its own grants the
+          # same way.
+          tcc="/Library/Application Support/com.apple.TCC/TCC.db"
+          now=$(date +%s)
+          for service in kTCCServiceScreenCapture kTCCServicePostEvent; do
+            sudo sqlite3 "$tcc" "INSERT OR REPLACE INTO access(service,client,client_type,auth_value,auth_reason,auth_version,indirect_object_identifier_type,flags,last_modified,last_reminded) VALUES('$service','com.apple.screensharing.agent',0,2,4,1,0,0,$now,$now);" \
+              || echo "::warning::could not grant $service to the Screen Sharing agent"
+          done
           kickstart=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
           sudo "$kickstart" -activate -configure -access -on -restart -agent -privs -all \
             -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "${SESSION_PASSWORD:0:8}" || true
@@ -100,6 +109,30 @@ jobs:
       - name: Build
         continue-on-error: true
         run: nix develop -c cargo build --release --workspace
+
+      # What the display shows, without and with iskra on it: evidence that needs no VNC
+      # client. The window stays open for whoever connects.
+      - name: Start iskra and take screenshots
+        continue-on-error: true
+        run: |
+          shots="$RUNNER_TEMP/session"
+          mkdir -p "$shots"
+          screencapture -x "$shots/1-desktop.png" || true
+          if [ -x target/release/iskra-gui ]; then
+            ISKRA_LOG=stderr ISKRA_DEBUG_RENDER=1 nohup target/release/iskra-gui > "$shots/iskra-gui.stderr" 2>&1 &
+            sleep 20
+            screencapture -x "$shots/2-iskra.png" || true
+            pgrep -fl iskra > "$shots/processes.txt" || echo "no iskra process is running" > "$shots/processes.txt"
+            cp ~/.local/state/iskra/*.log "$shots/" 2>/dev/null || true
+            cp ~/Library/Logs/DiagnosticReports/iskra* "$shots/" 2>/dev/null || true
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: macos-session
+          path: ${{ runner.temp }}/session
+          if-no-files-found: ignore
 
       - name: Keep the desktop up
         env:
