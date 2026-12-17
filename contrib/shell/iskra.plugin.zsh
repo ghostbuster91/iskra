@@ -1,7 +1,8 @@
 # iskra shell integration for zsh: semantic prompt marks (OSC 133) and the working directory
 # (OSC 7). iskra uses them for prompt jumps (Ctrl+Shift+Up/Down, `{`/`}` in copy mode), "send last
 # command output to an agent", `iskra capture --last-output`, `pane.command_finished` events with
-# exit codes, and tab names / new-pane cwd. Other terminals that speak OSC 133 / OSC 7 (Ghostty,
+# exit codes and durations, the notification when a long command finishes out of view, and tab
+# names / new-pane cwd. Other terminals that speak OSC 133 / OSC 7 (Ghostty,
 # kitty, WezTerm, foot, …) benefit too, so the marks are emitted everywhere, not only inside iskra.
 #
 #   OSC 133;A        prompt starts          (precmd)

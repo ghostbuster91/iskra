@@ -13,6 +13,7 @@ use iskra_gui::app::{
 use iskra_gui::client::{ServerClient, find_sibling_binary};
 use iskra_gui::flash;
 use iskra_gui::notify::NotifierEvent;
+use iskra_gui::pasted::{self, Pasted, PastedKind};
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::renderer::GpuRenderer;
@@ -33,13 +34,14 @@ use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
 use smithay_client_toolkit::data_device_manager::data_source::{
     CopyPasteSource, DataSourceHandler,
 };
-use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
+use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, ReadPipe, WritePipe};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel as loop_channel;
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_data_device, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
 };
@@ -79,6 +81,8 @@ struct App {
     data_device_seat: Option<wl_seat::WlSeat>,
     copy_source: Option<CopyPasteSource>,
     clipboard_text: String,
+    /// The drag over the window, while it holds something that can be dropped here.
+    drag: Option<IncomingDrag>,
     qh: QueueHandle<App>,
     last_serial: u32,
     window: Window,
@@ -310,61 +314,78 @@ impl App {
         }
     }
 
-    /// Read the selection for `target`. The Wayland request is flushed at once and the pipe is
-    /// read asynchronously on the event loop, so pasting (from other apps or from our own
-    /// selection) can never deadlock.
+    /// Read the selection for `target`: the files it lists when it has any, else its text.
     fn start_paste(&mut self, target: PasteTarget) {
         if let Some(dd) = &self.data_device
             && let Some(offer) = dd.data().selection_offer()
-            && let Some(mime) = offer.with_mime_types(choose_text_mime)
+            && let Some((mime, kind)) = offer.with_mime_types(pasted::choose_mime)
             && let Ok(pipe) = offer.receive(mime)
         {
-            let _ = self.conn.flush();
-            set_fd_nonblocking(pipe.as_raw_fd());
-            let max_bytes = target.max_bytes();
-            let mut buf: Vec<u8> = Vec::new();
-            let _ = self
-                .loop_handle
-                .insert_source(pipe, move |(), file, app: &mut App| {
-                    let mut chunk = [0u8; 16 * 1024];
-                    loop {
-                        match (&**file).read(&mut chunk) {
-                            Ok(0) => {
-                                app.finish_paste(target, &buf);
-                                return PostAction::Remove;
-                            }
-                            Ok(n) => {
-                                let take = n.min(max_bytes.saturating_sub(buf.len()));
-                                buf.extend_from_slice(&chunk[..take]);
-                                if buf.len() >= max_bytes {
-                                    app.finish_paste(target, &buf);
-                                    return PostAction::Remove;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                return PostAction::Continue;
-                            }
-                            Err(_) => return PostAction::Remove,
-                        }
-                    }
-                });
+            self.read_pipe(pipe, target.max_bytes(), move |app, bytes| {
+                if !bytes.is_empty() {
+                    app.core.on_paste(target, Pasted::from_bytes(kind, bytes));
+                }
+            });
             return;
         }
         // No offer to read: fall back to the text we put on the clipboard ourselves.
         if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
             let text = self.clipboard_text.clone();
-            self.core.on_paste(target, text);
+            self.core.on_paste(target, Pasted::Text(text));
         }
     }
 
-    fn finish_paste(&mut self, target: PasteTarget, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.core
-                .on_paste(target, String::from_utf8_lossy(bytes).into_owned());
-        }
+    /// Hand `done` what `pipe` delivers, up to `max_bytes`. The Wayland request that opened the
+    /// pipe is flushed at once and the pipe is read asynchronously on the event loop, so reading
+    /// (from other apps or from our own selection) can never deadlock.
+    fn read_pipe(
+        &mut self,
+        pipe: ReadPipe,
+        max_bytes: usize,
+        done: impl FnOnce(&mut App, &[u8]) + 'static,
+    ) {
+        let _ = self.conn.flush();
+        set_fd_nonblocking(pipe.as_raw_fd());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut done = Some(done);
+        let _ = self
+            .loop_handle
+            .insert_source(pipe, move |(), file, app: &mut App| {
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match (&**file).read(&mut chunk) {
+                        Ok(n) => {
+                            let take = n.min(max_bytes.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&chunk[..take]);
+                            if n == 0 || buf.len() >= max_bytes {
+                                if let Some(done) = done.take() {
+                                    done(app, &buf);
+                                }
+                                return PostAction::Remove;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            return PostAction::Continue;
+                        }
+                        Err(_) => return PostAction::Remove,
+                    }
+                }
+            });
     }
 }
+
+/// A drag over the window that can be dropped on it: what to ask its offer for, and where the
+/// pointer is, in logical surface coordinates.
+struct IncomingDrag {
+    mime: String,
+    kind: PastedKind,
+    x: f64,
+    y: f64,
+}
+
+/// The most worth reading of a drop: a long list of files, or a large piece of text.
+const MAX_DROP_BYTES: usize = 16 * 1024 * 1024;
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
@@ -751,25 +772,48 @@ impl ShmHandler for App {
 }
 
 impl DataDeviceHandler for App {
+    /// A drag came over the window: take it as a copy when it holds files or text, and tell
+    /// the source so, which is what makes the compositor show that it can be dropped.
     fn enter(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
         _: &wl_surface::WlSurface,
     ) {
+        self.drag = None;
+        let Some(offer) = self
+            .data_device
+            .as_ref()
+            .and_then(|dd| dd.data().drag_offer())
+        else {
+            return;
+        };
+        match offer.with_mime_types(pasted::choose_mime) {
+            Some((mime, kind)) => {
+                offer.accept_mime_type(offer.serial, Some(mime.clone()));
+                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                self.drag = Some(IncomingDrag { mime, kind, x, y });
+            }
+            None => offer.accept_mime_type(offer.serial, None),
+        }
     }
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {
+        self.drag = None;
+    }
     fn motion(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
     ) {
+        if let Some(drag) = self.drag.as_mut() {
+            (drag.x, drag.y) = (x, y);
+        }
     }
     fn selection(
         &mut self,
@@ -778,12 +822,35 @@ impl DataDeviceHandler for App {
         _: &wl_data_device::WlDataDevice,
     ) {
     }
+    /// The drag was dropped: read it, tell the source the drop is done, and paste it into the
+    /// pane it was dropped on.
     fn drop_performed(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_data_device::WlDataDevice,
     ) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        let Some(offer) = self
+            .data_device
+            .as_ref()
+            .and_then(|dd| dd.data().drag_offer())
+        else {
+            return;
+        };
+        let IncomingDrag { mime, kind, x, y } = drag;
+        match offer.receive(mime) {
+            Ok(pipe) => self.read_pipe(pipe, MAX_DROP_BYTES, move |app, bytes| {
+                offer.finish();
+                offer.destroy();
+                if !bytes.is_empty() {
+                    app.core.on_drop(x, y, Pasted::from_bytes(kind, bytes));
+                }
+            }),
+            Err(_) => offer.destroy(),
+        }
     }
 }
 
@@ -934,18 +1001,6 @@ fn set_fd_nonblocking(fd: std::os::fd::RawFd) {
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
-}
-
-fn choose_text_mime(mimes: &[String]) -> Option<String> {
-    for wanted in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
-        if let Some(m) = mimes.iter().find(|m| m.eq_ignore_ascii_case(wanted)) {
-            return Some(m.clone());
-        }
-    }
-    mimes
-        .iter()
-        .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
-        .cloned()
 }
 
 fn spawn_and_reap(mut cmd: std::process::Command) {
@@ -1229,6 +1284,7 @@ fn main() -> std::process::ExitCode {
         data_device_seat,
         copy_source: None,
         clipboard_text: String::new(),
+        drag: None,
         qh,
         last_serial: 0,
         window,
@@ -1296,35 +1352,5 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn choose_text_mime_prefers_utf8_and_handles_variants() {
-        let mimes = vec![
-            "image/png".to_string(),
-            "text/plain".to_string(),
-            "text/plain;charset=utf-8".to_string(),
-        ];
-        assert_eq!(
-            choose_text_mime(&mimes).as_deref(),
-            Some("text/plain;charset=utf-8")
-        );
-
-        let spaced = vec!["text/plain; charset=utf-8".to_string()];
-        assert_eq!(
-            choose_text_mime(&spaced).as_deref(),
-            Some("text/plain; charset=utf-8")
-        );
-
-        let utf8_str = vec!["UTF8_STRING".to_string()];
-        assert_eq!(choose_text_mime(&utf8_str).as_deref(), Some("UTF8_STRING"));
-
-        let none = vec!["image/png".to_string()];
-        assert_eq!(choose_text_mime(&none), None);
     }
 }

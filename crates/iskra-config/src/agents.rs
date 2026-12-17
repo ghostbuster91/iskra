@@ -134,9 +134,10 @@ impl Default for AgentsConfig {
     }
 }
 
-/// `stall_after`: a string `"<n><unit>"` (`ms`, `s`, `m`, `h`; no unit = seconds) or `"off"`, or an
-/// integer number of seconds. Zero means off. `None` when the value is invalid.
-fn parse_stall_after(v: &toml::Value) -> Option<Option<Duration>> {
+/// A duration setting that can be turned off: a string `"<n><unit>"` (`ms`, `s`, `m`, `h`; no
+/// unit = seconds) or `"off"`, or an integer number of seconds. Zero means off. `None` when the
+/// value is invalid.
+pub(crate) fn parse_duration_or_off(v: &toml::Value) -> Option<Option<Duration>> {
     if let Some(n) = v.as_i64() {
         let secs = u64::try_from(n).ok()?;
         return Some((secs > 0).then(|| Duration::from_secs(secs)));
@@ -199,7 +200,7 @@ pub(crate) fn parse_agents_section(
                 _ => warnings
                     .push("`agents.handoff_max_bytes` must be an integer 512..=262144".to_string()),
             },
-            "stall_after" => match parse_stall_after(v) {
+            "stall_after" => match parse_duration_or_off(v) {
                 Some(d) => out.stall_after = d,
                 None => warnings.push(
                     "`agents.stall_after` must be a duration like \"10m\", \"90s\", \"1h\", \"500ms\", or \"off\""

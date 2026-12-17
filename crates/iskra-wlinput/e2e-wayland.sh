@@ -2,10 +2,11 @@
 # Smoke of the real iskra-gui binary under headless sway (Slice 9G).
 #
 # Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
-# Wayland clipboard both ways, xdg-open, pointer input, hint labels drawn on the pane next door,
-# the custom shader pass on a real GPU (ADR-0019), live config reload, detach on close, the log
-# files of a window started with nobody reading its stderr and of the daemon it starts (ADR-0021),
-# and attaching through `iskra remote` over a real loopback sshd (ADR-0014).
+# Wayland clipboard both ways (text, and a list of copied files), xdg-open, pointer input, hint
+# labels drawn on the pane next door, the custom shader pass on a real GPU (ADR-0019), live config
+# reload, detach on close, the log files of a window started with nobody reading its stderr and of
+# the daemon it starts (ADR-0021), and attaching through `iskra remote` over a real loopback sshd
+# (ADR-0014).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -192,6 +193,12 @@ printf 'from-another-client' | wl-copy
 until_true clipboard_is from-another-client
 K 'type:echo ext=' key:ctrl+shift+v key:enter
 check "paste of another client's selection" until_true on_screen ext=from-another-client
+# What a file manager puts on the clipboard: a list of files.
+printf 'file:///tmp/e2e%%20dir/a%%20file.txt\r\nfile:///tmp/b.txt\r\n' | wl-copy --type text/uri-list
+until_true bash -c 'wl-paste -l 2>/dev/null | grep -qx text/uri-list'
+K "type:printf '<%s>' " key:ctrl+shift+v 'type:; echo' key:enter
+check "copied files are pasted as their paths, one word each" \
+  until_true on_screen '</tmp/e2e dir/a file.txt></tmp/b.txt>'
 
 log "xdg-open"
 url=https://example.org/e2e/open

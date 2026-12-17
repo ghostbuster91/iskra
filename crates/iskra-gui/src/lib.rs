@@ -21,6 +21,7 @@ pub mod notify;
 pub mod palette;
 pub mod pane_geom;
 pub mod pane_pick;
+pub mod pasted;
 pub mod platform;
 pub mod projects;
 pub mod renderer;

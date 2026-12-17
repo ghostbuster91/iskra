@@ -268,7 +268,13 @@ pub struct NotificationsConfig {
     /// Key the "Approve" button sends to a `kind=permission` prompt, by OSC 7501 `app=`.
     /// `"*"` is the fallback for any app; `"none"` (or no entry and no `"*"`) means no button.
     pub approve_keys: BTreeMap<String, String>,
+    /// Notify when a shell command that ran at least this long finishes out of view (OSC 133);
+    /// `None` never does.
+    pub command_finished_after: Option<Duration>,
 }
+
+/// Default `[notifications] command_finished_after`.
+pub const DEFAULT_COMMAND_FINISHED_AFTER: Duration = Duration::from_secs(10);
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
@@ -283,6 +289,7 @@ impl Default for NotificationsConfig {
                 .into_iter()
                 .map(|(a, k)| (a.to_string(), k.to_string()))
                 .collect(),
+            command_finished_after: Some(DEFAULT_COMMAND_FINISHED_AFTER),
         }
     }
 }
@@ -462,6 +469,27 @@ impl Default for WindowConfig {
     }
 }
 
+/// When closing a pane or a tab from the window asks first (`[terminal] confirm_close`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConfirmClose {
+    /// Only when a program is running in it: a shell at its prompt closes at once.
+    #[default]
+    Running,
+    Always,
+    Never,
+}
+
+impl ConfirmClose {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Some(Self::Running),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
 /// Where new tabs start when no explicit `cwd` is given (`[terminal] new_tab_cwd`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NewTabCwd {
@@ -509,6 +537,7 @@ pub struct TerminalConfig {
     /// Closing a tab renumbers the ones left to `1..=N`, so their numbers have no gaps. `false`
     /// leaves every tab the number it had.
     pub renumber_tabs: bool,
+    pub confirm_close: ConfirmClose,
 }
 
 impl Default for TerminalConfig {
@@ -518,6 +547,7 @@ impl Default for TerminalConfig {
             shell: None,
             new_tab_cwd: NewTabCwd::Session,
             renumber_tabs: true,
+            confirm_close: ConfirmClose::Running,
         }
     }
 }
@@ -1514,6 +1544,13 @@ fn parse_terminal_section(
                 Some(b) => out.renumber_tabs = b,
                 None => warnings.push("`terminal.renumber_tabs` must be a boolean".to_string()),
             },
+            "confirm_close" => match v.as_str().and_then(ConfirmClose::parse) {
+                Some(mode) => out.confirm_close = mode,
+                None => warnings.push(
+                    "`terminal.confirm_close` must be \"running\", \"always\", or \"never\""
+                        .to_string(),
+                ),
+            },
             other => warnings.push(format!("unknown key `terminal.{other}`")),
         }
     }
@@ -1905,6 +1942,13 @@ fn parse_notifications_section(
                     }
                 }
                 None => warnings.push("`notifications.approve_keys` must be a table".to_string()),
+            },
+            "command_finished_after" => match agents::parse_duration_or_off(v) {
+                Some(d) => out.command_finished_after = d,
+                None => warnings.push(
+                    "`notifications.command_finished_after` must be a duration like \"10s\", \"2m\", or \"off\""
+                        .to_string(),
+                ),
             },
             other => warnings.push(format!("unknown key `notifications.{other}`")),
         }
@@ -2920,6 +2964,46 @@ R = "set_session_cwd"
         )
         .unwrap();
         assert_eq!(bad_warnings.len(), 3, "{bad_warnings:?}");
+    }
+
+    #[test]
+    fn parses_close_confirmation_and_command_notification_settings() {
+        let defaults = Config::default();
+        assert_eq!(defaults.terminal.confirm_close, ConfirmClose::Running);
+        assert_eq!(
+            defaults.notifications.command_finished_after,
+            Some(Duration::from_secs(10))
+        );
+
+        let (cfg, warnings) = Config::parse_toml(
+            "[terminal]\nconfirm_close = \"never\"\n[notifications]\ncommand_finished_after = \"2m\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.terminal.confirm_close, ConfirmClose::Never);
+        assert_eq!(
+            cfg.notifications.command_finished_after,
+            Some(Duration::from_secs(120))
+        );
+
+        let (off, warnings) = Config::parse_toml(
+            "[terminal]\nconfirm_close = \"always\"\n[notifications]\ncommand_finished_after = \"off\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(off.terminal.confirm_close, ConfirmClose::Always);
+        assert_eq!(off.notifications.command_finished_after, None);
+
+        let (bad, warnings) = Config::parse_toml(
+            "[terminal]\nconfirm_close = \"sometimes\"\n[notifications]\ncommand_finished_after = \"soon\"\n",
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(bad.terminal.confirm_close, ConfirmClose::Running);
+        assert_eq!(
+            bad.notifications.command_finished_after,
+            Some(Duration::from_secs(10))
+        );
     }
 
     #[test]

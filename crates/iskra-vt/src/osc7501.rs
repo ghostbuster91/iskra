@@ -388,7 +388,8 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
     })
 }
 
-/// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;D`, `ESC c` (RIS),
+/// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;C` and `OSC 133;D`,
+/// `ESC c` (RIS),
 /// `CSI ? 2026 l` (synchronized output end), and `CSI ? 2048 h/l` (in-band resize reporting).
 /// All protocols share one SIMD `memchr2` pass over PTY output so non-escape bytes and unrelated
 /// escapes (`CSI`, `APC` / Kitty graphics) are skipped without per-byte state transitions.
@@ -421,6 +422,7 @@ enum OscKind {
     #[default]
     Osc7501,
     Osc7502,
+    Osc133C,
     Osc133D,
 }
 
@@ -447,19 +449,19 @@ enum Osc7501Phase {
     OscStart,
     /// Matched `'7'`, matching `"7501;"` / `"7502;"` at index `1..5`.
     Prefix750x(u8),
-    /// Matched `'1'`, matching `"133;D"` at index `1..5`.
-    Prefix133D(u8),
-    /// Immediately after `"133;D"`: expects terminator (`BEL`/`ST`/`0x9c`) or `';'`.
-    Osc133AfterD,
+    /// Matched `'1'`, matching `"133;"` at index `1..4`, then `C` or `D`.
+    Prefix133(u8),
+    /// Immediately after `"133;C"` or `"133;D"`: expects terminator (`BEL`/`ST`/`0x9c`) or `';'`.
+    Osc133AfterMark,
     /// Collecting payload until BEL (`0x07`), ST (`ESC \`), or 8-bit ST (`0x9c`).
     Payload,
-    /// Saw `ESC` inside payload (or `Osc133AfterD`); waiting for `\` to finalize ST.
+    /// Saw `ESC` inside payload (or `Osc133AfterMark`); waiting for `\` to finalize ST.
     PayloadEsc,
 }
 
 impl Osc7501Scanner {
     const PREFIX_7501: &'static [u8] = b"7501;";
-    const PREFIX_133D: &'static [u8] = b"133;D";
+    const PREFIX_133: &'static [u8] = b"133;";
 
     #[inline]
     fn start_dec_private(&mut self) {
@@ -729,7 +731,7 @@ impl Osc7501Scanner {
                         b'1' => {
                             self.kind = OscKind::Osc133D;
                             self.seq_bytes += 1;
-                            self.phase = Osc7501Phase::Prefix133D(1);
+                            self.phase = Osc7501Phase::Prefix133(1);
                         }
                         0x1b => {
                             self.phase = Osc7501Phase::SawEsc;
@@ -774,18 +776,20 @@ impl Osc7501Scanner {
                         self.reset();
                     }
                 }
-                Osc7501Phase::Prefix133D(idx) => {
+                Osc7501Phase::Prefix133(idx) => {
                     let b = bytes[pos];
                     pos += 1;
-                    if b == Self::PREFIX_133D[idx as usize] {
-                        let next = idx + 1;
-                        if next as usize == Self::PREFIX_133D.len() {
-                            self.payload.clear();
-                            self.overflowed = false;
-                            self.phase = Osc7501Phase::Osc133AfterD;
+                    if idx as usize == Self::PREFIX_133.len() && matches!(b, b'C' | b'D') {
+                        self.kind = if b == b'C' {
+                            OscKind::Osc133C
                         } else {
-                            self.phase = Osc7501Phase::Prefix133D(next);
-                        }
+                            OscKind::Osc133D
+                        };
+                        self.payload.clear();
+                        self.overflowed = false;
+                        self.phase = Osc7501Phase::Osc133AfterMark;
+                    } else if Self::PREFIX_133.get(idx as usize) == Some(&b) {
+                        self.phase = Osc7501Phase::Prefix133(idx + 1);
                     } else if b == 0x1b {
                         self.phase = Osc7501Phase::SawEsc;
                         self.seq_bytes = 0;
@@ -796,7 +800,7 @@ impl Osc7501Scanner {
                         self.reset();
                     }
                 }
-                Osc7501Phase::Osc133AfterD => {
+                Osc7501Phase::Osc133AfterMark => {
                     let b = bytes[pos];
                     if b == 0x07 || (b == 0x9c && !self.is_utf8_continuation(bytes, pos)) {
                         pos += 1;
@@ -816,7 +820,7 @@ impl Osc7501Scanner {
                         self.seq_bytes = 1;
                     } else {
                         pos += 1;
-                        // Not a valid `133;D` command (e.g. `133;DX`).
+                        // Not a valid `133;C` / `133;D` command (e.g. `133;DX`).
                         self.reset();
                     }
                 }
@@ -833,9 +837,9 @@ impl Osc7501Scanner {
                     }
                     if pos > start {
                         let chunk = &bytes[start..pos];
-                        if self.kind == OscKind::Osc133D {
+                        if matches!(self.kind, OscKind::Osc133C | OscKind::Osc133D) {
                             // Keep the leading prefix (which carries the exit code) even when
-                            // extra OSC 133;D key=value metadata exceeds `MAX_OSC133_PAYLOAD_BYTES`.
+                            // extra OSC 133 key=value metadata exceeds `MAX_OSC133_PAYLOAD_BYTES`.
                             let remaining = crate::osc133::MAX_OSC133_PAYLOAD_BYTES
                                 .saturating_sub(self.payload.len());
                             if remaining > 0 {
@@ -914,6 +918,10 @@ impl Osc7501Scanner {
         pty_writes: &mut Vec<Vec<u8>>,
         turn_marks: &mut Vec<TurnMarkAt>,
     ) {
+        if self.kind == OscKind::Osc133C {
+            out.push(TerminalEvent::CommandStarted);
+            return;
+        }
         if self.kind == OscKind::Osc133D {
             // `self.payload` may have been truncated at `MAX_OSC133_PAYLOAD_BYTES`, potentially
             // mid-UTF-8 on trailing metadata; decode lossily or up to the valid UTF-8 prefix so

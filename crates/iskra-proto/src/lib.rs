@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 47;
+pub const PROTOCOL_VERSION: u32 = 48;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -992,6 +992,8 @@ pub enum WireEventKind {
         tab: Option<TabId>,
         pane: PaneId,
         exit_code: Option<i32>,
+        /// How long the command ran, when the shell marked its start (`OSC 133;C`).
+        duration_ms: Option<u64>,
     },
     ProgramStatusChanged {
         tab: Option<TabId>,
@@ -2001,10 +2003,12 @@ pub enum WireRequest {
     /// Answered with `Ok`.
     RenameTab { tab: TabId, name: String },
     /// Close a tab and every pane in it (`tab: None`: the session's active tab). Answered with
-    /// `Ok`.
+    /// `Ok`. With `if_idle`, a tab where a program is running stays open and the answer is
+    /// [`WireReply::CloseBlocked`].
     CloseTab {
         session: Option<String>,
         tab: Option<TabId>,
+        if_idle: bool,
     },
     /// As [`ClientMsg::SplitPane`]. Answered with [`WireReply::PaneCreated`].
     SplitPane {
@@ -2017,10 +2021,12 @@ pub enum WireRequest {
         env: Vec<(String, String)>,
         focus: bool,
     },
-    /// Answered with `Ok`.
+    /// Answered with `Ok`. With `if_idle`, a pane where a program is running stays open and the
+    /// answer is [`WireReply::CloseBlocked`].
     ClosePane {
         session: Option<String>,
         pane: Option<PaneId>,
+        if_idle: bool,
     },
     /// Focus `pane`, selecting its tab. Answered with `Ok`.
     FocusPane { pane: PaneId },
@@ -2164,6 +2170,11 @@ pub enum WireReply {
     MailSent(WireMailMessage),
     MailList(Vec<WireMailMessage>),
     MailMessage(WireMailMessage),
+    /// Nothing was closed: these programs are running in what an `if_idle` close named, one
+    /// name per busy pane.
+    CloseBlocked {
+        running: Vec<String>,
+    },
 }
 
 impl WireReply {
@@ -2185,7 +2196,8 @@ impl WireReply {
             | Self::Inbox(_)
             | Self::MailSent(_)
             | Self::MailList(_)
-            | Self::MailMessage(_) => ServerMsg::Error {
+            | Self::MailMessage(_)
+            | Self::CloseBlocked { .. } => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }
@@ -2373,6 +2385,15 @@ pub enum ServerMsg {
         id: MailId,
         reply: Option<WireMailMessage>,
         gone: bool,
+    },
+    /// A shell command in `pane` finished (`OSC 133;D`) after running for `duration_ms`, sent
+    /// to the clients a [`ServerMsg::DesktopNotification`] goes to. Only for commands whose
+    /// start the shell marked (`OSC 133;C`).
+    CommandFinished {
+        pane: PaneId,
+        tab: Option<TabId>,
+        exit_code: Option<i32>,
+        duration_ms: u64,
     },
 }
 

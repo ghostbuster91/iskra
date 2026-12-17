@@ -1,7 +1,10 @@
-//! Zero-overhead streaming scanner for `OSC 133;D` (command finished) sequences.
+//! Zero-overhead streaming scanner for `OSC 133;C` (command started) and `OSC 133;D` (command
+//! finished) sequences.
 //!
 //! Wire formats per the FinalTerm / Ghostty / Kitty / WezTerm shell integration spec:
 //! ```text
+//! ESC ] 133 ; C ST
+//! ESC ] 133 ; C ; <key>=<value>... ST
 //! ESC ] 133 ; D ST
 //! ESC ] 133 ; D ; <exit_code> ST
 //! ESC ] 133 ; D ; <exit_code> ; <key>=<value>... ST
@@ -46,7 +49,7 @@ mod tests {
     use crate::osc7501::Osc7501Scanner;
 
     #[test]
-    fn parses_osc133_d_variants_across_chunks_and_terminators() {
+    fn parses_osc133_c_and_d_variants_across_chunks_and_terminators() {
         let mut scanner = Osc7501Scanner::default();
         let mut events = Vec::new();
         let mut pty_writes = Vec::new();
@@ -72,8 +75,14 @@ mod tests {
         feed(b"\x1b]133;D;127;aid=99\x07");
         // 8-bit OSC/ST framing with err= parameter.
         feed(b"\x9d133;D;;err=2\x9c");
-        // Non-D OSC 133 marks and malformed `133;DX` must be ignored.
-        feed(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;DX;0\x07");
+        // Prompt marks and malformed `133;DX` / `133;CX` must be ignored.
+        feed(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;CX\x07\x1b]133;DX;0\x07");
+        // A command start: bare, and split across chunks with metadata longer than is kept.
+        feed(b"\x1b]133;C\x07");
+        feed(b"\x1b]133");
+        feed(b";C;cmdline_url=");
+        feed(&[b'x'; 600]);
+        feed(b"\x1b\\");
         // Aborted via CAN (0x18) followed by a valid sequence.
         feed(b"\x1b]133;D;9\x18\x1b]133;D;42\x07");
         // DEC 2026 end split across chunks.
@@ -89,6 +98,8 @@ mod tests {
                     exit_code: Some(127),
                 },
                 TerminalEvent::CommandFinished { exit_code: Some(2) },
+                TerminalEvent::CommandStarted,
+                TerminalEvent::CommandStarted,
                 TerminalEvent::CommandFinished {
                     exit_code: Some(42),
                 },

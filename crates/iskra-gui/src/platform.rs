@@ -20,7 +20,7 @@ pub enum PlatformEffect {
     SetCursor(CursorIcon),
     /// Replace the system clipboard. Never empty.
     SetClipboard(String),
-    /// Read the system clipboard and hand the text back for `target`.
+    /// Read the system clipboard and hand what it holds back for `target`.
     RequestPaste(PasteTarget),
     /// Open with the desktop's handler. Already checked to be an openable URL.
     OpenUrl(String),

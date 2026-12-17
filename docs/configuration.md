@@ -32,6 +32,7 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 
 [terminal]
 renumber_tabs = true                      # closing a tab renumbers the ones left; false keeps their numbers
+confirm_close = "running"                 # ask before closing a pane or tab: "running" (a program runs in it), "always", "never"
 
 [sidebar]
 enabled = false                           # agent sidebar on startup
@@ -41,6 +42,7 @@ scope = "window"                          # flash jump and hints label every vis
 
 [notifications]
 agents = true                             # notify when an agent needs you
+command_finished_after = "10s"            # notify when a command this long finishes out of view; "off" never does
 ```
 
 ## Lua

@@ -82,6 +82,8 @@ pub enum ModalOrigin {
     ReviewNotes(PaneId),
     /// Confirm closing this session and everything in it.
     CloseSession(String),
+    /// Confirm closing this pane or tab (`[terminal] confirm_close`).
+    ConfirmClose(CloseTarget),
     /// Pick a past toast to copy; values are the toasts' full text.
     ToastHistory,
     /// Pick a past command output or agent reply of `pane` to copy, from the server's listing `list`.
@@ -92,6 +94,13 @@ pub enum ModalOrigin {
     Remote(UiPromptId),
     /// Asked by a run of a Lua action, which waits for the answer (ADR-0023).
     Lua(iskra_lua::TaskId),
+}
+
+/// What a close from the window ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTarget {
+    Pane(PaneId),
+    Tab(TabId),
 }
 
 /// Result of feeding a keyboard or mouse event into `UiModal`.
@@ -716,6 +725,47 @@ impl UiModal {
                 None,
                 String::new(),
                 vec![option("close", "Close session"), option("keep", "Keep it")],
+                false,
+                false,
+            )),
+        }
+    }
+
+    /// Ask before closing `target`; the submitted value is `close` to go ahead. `tab` is the
+    /// label of the tab to close, and `running` the programs that would end with it, when known.
+    pub fn close_confirm(target: CloseTarget, tab: Option<&str>, running: &[String]) -> Self {
+        let (what, close) = match (target, tab) {
+            (CloseTarget::Pane(_), _) => ("pane".to_string(), "Close pane"),
+            (CloseTarget::Tab(_), Some(label)) => (format!("tab “{label}”"), "Close tab"),
+            (CloseTarget::Tab(_), None) => ("tab".to_string(), "Close tab"),
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for name in running {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        let title = match names.as_slice() {
+            [] => format!("Close {what}?"),
+            [one] => format!("Close {what}? {one} is running"),
+            [one, two] => format!("Close {what}? {one} and {two} are running"),
+            [one, two, rest @ ..] => format!(
+                "Close {what}? {one}, {two} and {} more are running",
+                rest.len()
+            ),
+        };
+        let option = |value: &str, label: &str| WirePickOption {
+            value: value.to_string(),
+            label: label.to_string(),
+            detail: None,
+        };
+        Self {
+            origin: ModalOrigin::ConfirmClose(target),
+            kind: ModalKind::Pick(PickModalState::new(
+                title,
+                None,
+                String::new(),
+                vec![option("close", close), option("keep", "Keep it")],
                 false,
                 false,
             )),

@@ -673,6 +673,8 @@ pub enum TerminalEvent {
         body: String,
     },
     ProgressReport(ProgressReport),
+    /// Shell integration mark that a command starts running (`OSC 133;C[;...] ST/BEL`).
+    CommandStarted,
     /// Shell integration command-finished mark (`OSC 133;D[;<exit_code>] ST/BEL`).
     CommandFinished {
         exit_code: Option<i32>,

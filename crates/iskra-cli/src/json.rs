@@ -421,11 +421,13 @@ pub fn event(ev: &WireEvent) -> String {
             tab,
             pane,
             exit_code,
+            duration_ms,
         } => format!(
-            ",\"tab\":{},\"pane\":{},\"exit_code\":{}",
+            ",\"tab\":{},\"pane\":{},\"exit_code\":{},\"duration_ms\":{}",
             opt_u64(tab.map(|t| t.0)),
             pane.0,
-            opt_i32(*exit_code)
+            opt_i32(*exit_code),
+            opt_u64(*duration_ms)
         ),
         WireEventKind::ProgramStatusChanged {
             tab,
@@ -679,11 +681,12 @@ mod tests {
                 tab: Some(TabId(2)),
                 pane: PaneId(5),
                 exit_code: Some(127),
+                duration_ms: Some(2500),
             },
         };
         assert_eq!(
             event(&cmd_ev),
-            "{\"seq\":8,\"timestamp_ms\":1700000000123,\"type\":\"pane.command_finished\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"exit_code\":127}"
+            "{\"seq\":8,\"timestamp_ms\":1700000000123,\"type\":\"pane.command_finished\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"exit_code\":127,\"duration_ms\":2500}"
         );
     }
 

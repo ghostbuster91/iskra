@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
     ApprovalKey, BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, CommandTarget, Config,
-    MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope, ThemePalette, split_shell_words,
+    ConfirmClose, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope, ThemePalette,
+    split_shell_words,
 };
 use iskra_lua::{
     ActionContext, ConfigError, HostRequest, LoadedConfig, LocalEvent, LuaRuntime,
@@ -51,9 +52,12 @@ use crate::keys::{
 };
 use crate::notes;
 use crate::notify::{Notification, NotifierEvent, Urgency};
-use crate::palette::{ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal};
+use crate::palette::{
+    CloseTarget, ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
+};
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
+use crate::pasted::Pasted;
 use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
@@ -137,6 +141,8 @@ pub enum PendingRequest {
     QueryInbox,
     /// Mutation triggered from the Inbox modal (answer/dismiss question, mail reply/dismiss/read).
     InboxAction(&'static str),
+    /// A close that goes ahead only when nothing is running in its target.
+    Close(CloseTarget),
 }
 
 /// What Lua actions changed about this window's look (`iskra.window.*`), over the config's.
@@ -158,6 +164,16 @@ pub struct WindowOverride {
 
 /// Summary and body for an agent notification, e.g. "claude-code wants permission" /
 /// "Bash: rm -rf target" plus the session name.
+/// How long a command ran, as a notification says it: `45s`, `2m 05s`, `1h 03m`.
+pub fn duration_label(d: Duration) -> String {
+    let secs = d.as_secs();
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s:02}s"),
+        (h, m, _) => format!("{h}h {m:02}m"),
+    }
+}
+
 pub fn agent_notification_text(st: &WireAgentStatus, session: &str) -> (String, String) {
     let who = st
         .app
@@ -1828,15 +1844,8 @@ impl AppCore {
     /// Close the tab selected in the sidebar, or ask whether to close the selected session.
     fn close_selected_row(&mut self) {
         match self.sidebar.selected_row(&self.session_name) {
-            Some(SidebarRow::Tab {
-                session_name,
-                tab_id,
-                ..
-            }) => {
-                let _ = self.client.send(&ClientMsg::CloseTab {
-                    session: Some(session_name),
-                    tab: Some(tab_id),
-                });
+            Some(SidebarRow::Tab { tab_id, .. }) => {
+                self.request_close(CloseTarget::Tab(tab_id));
             }
             Some(SidebarRow::Session {
                 name, tab_count, ..
@@ -2001,7 +2010,8 @@ impl AppCore {
                     PendingRequest::AgentSend { .. }
                     | PendingRequest::Lua(_)
                     | PendingRequest::QueryInbox
-                    | PendingRequest::InboxAction(_) => true,
+                    | PendingRequest::InboxAction(_)
+                    | PendingRequest::Close(_) => true,
                 });
                 if self.inbox.is_some() {
                     self.refresh_inbox();
@@ -2875,6 +2885,53 @@ impl AppCore {
         }
     }
 
+    /// A shell command finished in `pane`. One that ran at least `[notifications]
+    /// command_finished_after` is reported unless the user is looking at it: with a toast, a mark
+    /// on its tab when that is another one, and a desktop notification while the window is
+    /// unfocused.
+    fn on_command_finished(
+        &mut self,
+        pane: PaneId,
+        tab: Option<TabId>,
+        exit_code: Option<i32>,
+        ran: Duration,
+    ) {
+        let Some(min) = self.config.notifications.command_finished_after else {
+            return;
+        };
+        let on_screen = self
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.panes.iter().any(|p| p.pane == pane));
+        if ran < min || (self.focused && on_screen) {
+            return;
+        }
+        if let Some(tab) = tab
+            && !on_screen
+        {
+            self.attention_tabs.insert(tab);
+        }
+        let title = match exit_code {
+            Some(code) if code != 0 => format!("Command failed (exit {code})"),
+            _ => "Command finished".to_string(),
+        };
+        let took = format!("after {}", duration_label(ran));
+        let body = match tab.and_then(|t| self.tab_label(t)) {
+            Some(label) => format!("tab {label} · {took}"),
+            None => took,
+        };
+        if !self.focused {
+            self.effects.push(PlatformEffect::Notify(Notification {
+                summary: title.clone(),
+                body: body.clone(),
+                actions: Vec::new(),
+                urgency: Urgency::Normal,
+                tag: None,
+            }));
+        }
+        self.show_toast(title, body, Duration::from_secs(4));
+    }
+
     pub fn handle_server_msg(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Welcome { .. }
@@ -3173,6 +3230,12 @@ impl AppCore {
             ServerMsg::Bell { pane } => {
                 self.mark_background_pane_attention(pane);
             }
+            ServerMsg::CommandFinished {
+                pane,
+                tab,
+                exit_code,
+                duration_ms,
+            } => self.on_command_finished(pane, tab, exit_code, Duration::from_millis(duration_ms)),
             ServerMsg::HyperlinkUri {
                 pane,
                 row,
@@ -3789,7 +3852,70 @@ impl AppCore {
                     self.refresh_inbox();
                 }
             },
+            PendingRequest::Close(target) => {
+                if let WireReply::CloseBlocked { running } = reply {
+                    self.ask_to_close(target, &running);
+                }
+            }
         }
+    }
+
+    /// Close `target` as `[terminal] confirm_close` says: at once, after asking, or after
+    /// asking only when the server finds a program running in it.
+    fn request_close(&mut self, target: CloseTarget) {
+        match self.config.terminal.confirm_close {
+            ConfirmClose::Never => self.close_now(target),
+            ConfirmClose::Always => self.ask_to_close(target, &[]),
+            ConfirmClose::Running => {
+                let request = match target {
+                    CloseTarget::Pane(pane) => WireRequest::ClosePane {
+                        session: None,
+                        pane: Some(pane),
+                        if_idle: true,
+                    },
+                    CloseTarget::Tab(tab) => WireRequest::CloseTab {
+                        session: None,
+                        tab: Some(tab),
+                        if_idle: true,
+                    },
+                };
+                self.request(request, PendingRequest::Close(target));
+            }
+        }
+    }
+
+    fn close_now(&mut self, target: CloseTarget) {
+        let msg = match target {
+            CloseTarget::Pane(pane) => ClientMsg::ClosePane {
+                session: None,
+                pane: Some(pane),
+            },
+            CloseTarget::Tab(tab) => ClientMsg::CloseTab {
+                session: None,
+                tab: Some(tab),
+            },
+        };
+        let _ = self.client.send(&msg);
+    }
+
+    fn ask_to_close(&mut self, target: CloseTarget, running: &[String]) {
+        let tab = match target {
+            CloseTarget::Tab(id) => self.tab_label(id),
+            CloseTarget::Pane(_) => None,
+        };
+        self.mouse_drag = None;
+        self.modal = Some(UiModal::close_confirm(target, tab.as_deref(), running));
+        self.request_redraw();
+    }
+
+    /// A tab of this window's session as its pill shows it: `2`, or `2:name` once it has a name.
+    fn tab_label(&self, tab: TabId) -> Option<String> {
+        let t = self.layout.as_ref()?.tabs.iter().find(|t| t.id == tab)?;
+        Some(if t.name == t.index.to_string() {
+            t.index.to_string()
+        } else {
+            format!("{}:{}", t.index, t.name)
+        })
     }
 
     pub fn open_inbox(&mut self) {
@@ -4139,7 +4265,8 @@ impl AppCore {
             | WireReply::Inbox(_)
             | WireReply::MailSent(_)
             | WireReply::MailList(_)
-            | WireReply::MailMessage(_) => {}
+            | WireReply::MailMessage(_)
+            | WireReply::CloseBlocked { .. } => {}
         }
         self.request_redraw();
     }
@@ -5253,6 +5380,11 @@ impl AppCore {
                             let _ = self.client.send(&ClientMsg::KillSession { target: name });
                         }
                     }
+                    ModalOrigin::ConfirmClose(target) => {
+                        if values.first().is_some_and(|v| v == "close") {
+                            self.close_now(target);
+                        }
+                    }
                     ModalOrigin::ToastHistory => {
                         if let Some(text) = values.into_iter().next() {
                             self.show_copied_toast(&text);
@@ -5713,10 +5845,9 @@ impl AppCore {
                 });
             }
             LocalAction::ClosePane if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::ClosePane {
-                    session: None,
-                    pane: self.focused_pane,
-                });
+                if let Some(pane) = self.focused_pane {
+                    self.request_close(CloseTarget::Pane(pane));
+                }
             }
             LocalAction::ToggleZoom if action == WireKeyAction::Press => {
                 let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
@@ -5910,10 +6041,9 @@ impl AppCore {
                 self.open_toast_history();
             }
             LocalAction::CloseTab if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::CloseTab {
-                    session: None,
-                    tab: None,
-                });
+                if let Some(tab) = self.layout.as_ref().map(|l| l.active_tab) {
+                    self.request_close(CloseTarget::Tab(tab));
+                }
             }
             LocalAction::SwapPick if action == WireKeyAction::Press => {
                 self.start_pane_pick();
@@ -6439,11 +6569,11 @@ impl AppCore {
         }
     }
 
-    /// Clipboard text asked for with `PlatformEffect::RequestPaste` has arrived.
-    pub fn on_paste(&mut self, target: PasteTarget, text: String) {
-        if text.is_empty() {
+    /// What the clipboard held, asked for with `PlatformEffect::RequestPaste`, has arrived.
+    pub fn on_paste(&mut self, target: PasteTarget, pasted: Pasted) {
+        let Some(text) = self.paste_text(pasted) else {
             return;
-        }
+        };
         match target {
             PasteTarget::Pane(pane) => {
                 let _ = self.client.send(&ClientMsg::Paste { pane, text });
@@ -6455,6 +6585,41 @@ impl AppCore {
                 }
             }
         }
+    }
+
+    /// Something was dropped on the window at this point, in logical surface coordinates. It is
+    /// pasted into the pane under it, which takes the focus; with a prompt open, into the prompt.
+    pub fn on_drop(&mut self, x: f64, y: f64, pasted: Pasted) {
+        if self.modal.is_some() {
+            return self.on_paste(PasteTarget::Modal, pasted);
+        }
+        let scale = self.scale_factor.max(1) as f32;
+        let px = x as f32 * scale;
+        let py = y as f32 * scale - self.decorations().titlebar_h;
+        let Some(pane) = self.pane_at_physical(px, py).or(self.focused_pane) else {
+            return;
+        };
+        if self.focused_pane != Some(pane) {
+            self.send_focus_pane(pane);
+        }
+        self.on_paste(PasteTarget::Pane(pane), pasted);
+    }
+
+    /// The text `pasted` stands for, or `None` when there is nothing to paste: files of this
+    /// machine are not pasted into a daemon on another one, where their paths lead nowhere.
+    fn paste_text(&mut self, pasted: Pasted) -> Option<String> {
+        let paste = pasted.into_text();
+        if paste.local_files
+            && let Some(host) = self.remote_host.clone()
+        {
+            self.show_toast(
+                "Files not pasted",
+                format!("They are on this machine, not on {host}"),
+                Duration::from_secs(4),
+            );
+            return None;
+        }
+        (!paste.text.is_empty()).then_some(paste.text)
     }
 
     /// One pointer event. Positions arrive in logical surface coordinates.

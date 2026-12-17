@@ -30,6 +30,12 @@ new_tab_cwd = "session"
 # Closing a tab renumbers the ones left, so 1, 2, 3 without 2 become 1, 2.
 # `false` leaves every tab the number it had (1, 3).
 renumber_tabs = true
+# When closing a pane or a tab from the window asks first:
+#   "running"  only when a program is running in it (a shell at its prompt closes at once)
+#   "always"   every time
+#   "never"    never
+# The `iskra` CLI and Lua actions always close without asking.
+confirm_close = "running"
 
 [theme]
 # Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
@@ -112,6 +118,10 @@ scope = "window"
 # Clicking it focuses that agent's pane; "Approve" answers a permission prompt.
 agents = true
 agent_states = ["waiting", "error", "done"]
+# Notify when a shell command that ran at least this long finishes in a pane you are not looking
+# at: another tab, or any pane while the window is unfocused. Needs the shell integration
+# (OSC 133;C and 133;D marks, see docs/workflows.md §1.5). "30s", "2m", or "off".
+command_finished_after = "10s"
 
 [notifications.approve_keys]
 # Key the "Approve" button sends, by OSC 7501 `app=` (e.g. AGENT_APP for

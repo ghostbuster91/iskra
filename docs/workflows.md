@@ -92,8 +92,18 @@ wall-clock step doesn't move it. There is no global tick and nothing on the PTY 
 
 [contrib/shell/iskra.plugin.zsh](../contrib/shell/iskra.plugin.zsh) emits OSC 133 prompt marks
 (`A` prompt, `B` input, `C` output, `D;<exit>` finished) and OSC 7 (cwd). They drive prompt jumps,
-"send last command output", `iskra capture --last-output`, `pane.command_finished` exit codes, and
-tab names. (Currently zsh is provided; bash and fish scripts are not shipped yet.)
+"send last command output", `iskra capture --last-output`, `pane.command_finished` exit codes and
+durations, the notification for a long command (below), and tab names. (Currently zsh is provided;
+bash and fish scripts are not shipped yet.)
+
+### Long commands that finish while you look elsewhere
+
+A command that ran for `[notifications] command_finished_after` (10 s by default, `"off"` to turn
+it off) and finishes in a pane you are not looking at is reported: a toast and a mark on its tab
+when it ran in another tab, and a desktop notification when the window is unfocused. It says
+whether the command failed, with its exit code, where it ran and for how long. The time is
+measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
+reports nothing. The same duration is the `duration_ms` of `pane.command_finished`.
 
 **Home Manager:**
 
@@ -455,8 +465,26 @@ is listed once. The history lives in the GUI and ends with the window.
 "N" = "toast_history"
 ```
 
-With several windows on one session, a program's notification and its clipboard writes (`OSC 52`)
-go only to the window you used last.
+With several windows on one session, a program's notification, the report of a finished command
+and its clipboard writes (`OSC 52`) go only to the window you used last.
+
+### Files dropped on a pane or pasted
+
+Files dragged from a file manager and dropped on a pane are typed into it as their paths, one
+shell word each (`/tmp/My\ Shot.png`), and that pane takes the focus. Files copied in a file
+manager and pasted (`Ctrl+Shift+V`) arrive the same way, so a program reading the line (a shell,
+an agent) can open the files. Dropped text is pasted as it is, and links stay links.
+Through `iskra remote` the files are on your machine and the daemon on another, so nothing is
+pasted and a toast says why.
+
+### Closing a pane or a tab with a program in it
+
+`Ctrl+b x`, `Ctrl+b &` and the sidebar's close key close a shell that waits at its prompt at
+once. When a program has the terminal (a build, an editor, an agent, a pane started with a
+command), iskra asks first and names it; `Esc` keeps it. `[terminal] confirm_close` is
+`"running"` by default, `"always"` asks every time and `"never"` does not ask. The daemon decides
+what is running, from the pane's foreground process; a shell's background jobs do not count. The
+`iskra` CLI (`close-pane`, `close-tab`) and Lua actions close without asking.
 
 ### Flash jump and hints across panes
 

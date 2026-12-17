@@ -943,6 +943,7 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
             WireRequest::ClosePane {
                 session: shared.default_session.clone(),
                 pane: Some(pane),
+                if_idle: false,
             },
             Answer::Nothing,
         ))
@@ -965,6 +966,7 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
             WireRequest::CloseTab {
                 session: shared.default_session.clone(),
                 tab: Some(tab),
+                if_idle: false,
             },
             Answer::Nothing,
         ))
@@ -2130,6 +2132,7 @@ fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
             tab,
             pane,
             exit_code,
+            duration_ms,
         } => {
             if let Some(tid) = tab {
                 t.set("tab", tid.0)?;
@@ -2137,6 +2140,9 @@ fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
             t.set("pane", pane.0)?;
             if let Some(code) = exit_code {
                 t.set("exit_code", *code)?;
+            }
+            if let Some(ms) = duration_ms {
+                t.set("duration_ms", *ms)?;
             }
         }
         WireEventKind::ProgramStatusChanged {

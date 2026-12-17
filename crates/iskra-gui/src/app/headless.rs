@@ -22,6 +22,7 @@ use super::{AppCore, AppInit};
 use crate::client::ServerClient;
 use crate::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::notify::NotifierEvent;
+use crate::pasted::Pasted;
 use crate::platform::{PlatformEffect, WindowInfo};
 
 /// The pieces the event loop's callbacks reach.
@@ -36,8 +37,8 @@ pub struct Harness {
     transcript: String,
     /// Every effect the GUI asked for, in order, without repeated cursor requests.
     effects: Vec<PlatformEffect>,
-    /// What a paste would deliver; set by `SetClipboard` effects.
-    clipboard: String,
+    /// What a paste would deliver; set by `SetClipboard` effects and [`Self::copy_elsewhere`].
+    clipboard: Pasted,
     last_toast: Option<String>,
     /// The config files the platform watches, as the GUI last asked (`WatchConfigFiles`).
     watched_config_files: Vec<PathBuf>,
@@ -65,7 +66,15 @@ impl Harness {
     fn start_with_server(name: &str, server: TestServer) -> Self {
         // Returns once the socket accepts connections.
         drop(server.connect());
-        Self::attach(name, Rc::new(server), None)
+        Self::attach(name, Rc::new(server), None, None)
+    }
+
+    /// [`Self::start`] for a window that reached its server through `iskra remote <host>`. The
+    /// server is this machine's all the same; only the GUI is told it is elsewhere.
+    pub fn start_remote(name: &str, host: &str) -> Self {
+        let server = TestServer::start();
+        drop(server.connect());
+        Self::attach(name, Rc::new(server), None, Some(host.to_string()))
     }
 
     /// [`Self::start`] for a user whose config is a `config.lua` holding `lua`, with `modules`
@@ -79,18 +88,23 @@ impl Harness {
         }
         drop(server.connect());
         let config_path = server.lua_config_path();
-        Self::attach(name, Rc::new(server), Some(config_path))
+        Self::attach(name, Rc::new(server), Some(config_path), None)
     }
 
     /// A second GUI on this one's server and session, as a second window would be. It has
     /// its own transcript, `name`, and its own config file.
     pub fn attach_another(&self, name: &str) -> Self {
-        Self::attach(name, Rc::clone(&self.server), None)
+        Self::attach(name, Rc::clone(&self.server), None, None)
     }
 
     /// Attach a GUI. With `config_path` its config is read from that file, as `main` does;
     /// without, it has the defaults and an empty `<name>.toml` for [`Self::edit_config`].
-    fn attach(name: &str, server: Rc<TestServer>, config_path: Option<PathBuf>) -> Self {
+    fn attach(
+        name: &str,
+        server: Rc<TestServer>,
+        config_path: Option<PathBuf>,
+        remote_host: Option<String>,
+    ) -> Self {
         let client = ServerClient::connect(server.socket()).expect("connect GUI client");
         // A `config.lua` is sent to the server, which never reads one (ADR-0022).
         let (config, lua, config_path, config_files, send_server_config) = match config_path {
@@ -131,7 +145,7 @@ impl Harness {
             send_server_config,
             client,
             session_name: "main".to_string(),
-            remote_host: None,
+            remote_host,
             server_log: Some(server_log_path(&server)),
             initial_toast: None,
             agent_send_tx,
@@ -171,7 +185,7 @@ impl Harness {
             name: name.to_string(),
             transcript: format!("# {name}\n"),
             effects: Vec::new(),
-            clipboard: String::new(),
+            clipboard: Pasted::Text(String::new()),
             last_toast: None,
             watched_config_files: config_files,
             next_notification_id: 1,
@@ -254,10 +268,12 @@ impl Harness {
                 }
                 let _ = writeln!(self.transcript, "  effect {effect:?}");
                 match &effect {
-                    PlatformEffect::SetClipboard(text) => self.clipboard = text.clone(),
+                    PlatformEffect::SetClipboard(text) => {
+                        self.clipboard = Pasted::Text(text.clone());
+                    }
                     PlatformEffect::RequestPaste(target) => {
-                        let text = self.clipboard.clone();
-                        self.state.core.on_paste(*target, text);
+                        let pasted = self.clipboard.clone();
+                        self.state.core.on_paste(*target, pasted);
                     }
                     PlatformEffect::WatchConfigFiles(files) => {
                         self.watched_config_files = files.clone();
@@ -494,10 +510,28 @@ impl Harness {
         (row as u16, col as u16)
     }
 
+    /// Another program put `pasted` on the clipboard, as a file manager does with copied files.
+    pub fn copy_elsewhere(&mut self, pasted: Pasted) {
+        let _ = writeln!(self.transcript, "clipboard {pasted:?}");
+        self.clipboard = pasted;
+    }
+
+    /// Drop `pasted`, dragged from another program, on the first cell of `pane`.
+    pub fn drop_on(&mut self, pane: PaneId, pasted: Pasted) {
+        let _ = writeln!(self.transcript, "drop {pasted:?} on pane {}", pane.0);
+        let (x, y) = self.cell_center_in(pane, 0, 0);
+        self.state.core.on_drop(x, y, pasted);
+        self.pump();
+    }
+
     /// Centre of a cell of the focused pane, in the logical pixels pointer events use.
     fn cell_center(&self, row: u16, col: u16) -> (f64, f64) {
+        let pane = self.state.core.focused_pane.expect("a focused pane");
+        self.cell_center_in(pane, row, col)
+    }
+
+    fn cell_center_in(&self, pane: PaneId, row: u16, col: u16) -> (f64, f64) {
         let core = &self.state.core;
-        let pane: PaneId = core.focused_pane.expect("a focused pane");
         let (x0, y0, _, _) = core.pane_origin_and_size(pane).expect("pane geometry");
         let m = core.text.metrics();
         let scale = f64::from(core.scale_factor.max(1));

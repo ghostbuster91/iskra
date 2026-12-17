@@ -17,7 +17,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `Alt+1` - `Alt+9`, `Alt+0` | Go to Tab Slot 1 - 10 (creates it if empty) |
 | `Alt+Left/Right/Up/Down` | Focus Pane Left / Right / Up / Down |
 | `Ctrl+Left/Right/Up/Down` | Resize Pane |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste (files copied in a file manager are pasted as their paths) |
 | `Ctrl+Shift+F` | Search Scrollback |
 | `Ctrl+Shift+X` | Vi Copy Mode |
 | `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
@@ -35,7 +35,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | --- | --- |
 | `%`, `\|`, `\` | Split Right |
 | `"`, `-` | Split Down |
-| `x` | Close Pane |
+| `x` | Close Pane (asks first while a program is running in it; `[terminal] confirm_close`) |
 | `z` | Zoom / Unzoom Pane |
 | `f`, `P` | Toggle Floating Popup |
 | `h` / `j` / `k` / `l` | Focus Pane Left / Down / Up / Right |
@@ -47,7 +47,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `n` / `p` | Next / Previous Tab |
 | `1` - `9`, `0` | Go to Tab Slot 1 - 10 |
 | `,` | Rename Tab |
-| `&` | Close Tab (the tabs left are renumbered `1..N`; `[terminal] renumber_tabs = false` keeps their numbers) |
+| `&` | Close Tab, asking first as `x` does (the tabs left are renumbered `1..N`; `[terminal] renumber_tabs = false` keeps their numbers) |
 | `w` | Session Switcher |
 | `d` | Detach |
 | `a` | Jump to Next Agent Needing Attention |

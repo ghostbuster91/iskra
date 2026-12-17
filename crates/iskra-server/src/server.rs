@@ -207,6 +207,8 @@ struct Pane {
     /// Monotonic time of the latest status report: the stall deadline is measured from it, so a
     /// wall-clock step neither delays nor hastens a stall.
     last_status_report: Option<Instant>,
+    /// When the shell marked the start of the command now running (`OSC 133;C`).
+    command_started: Option<Instant>,
     perf: PanePerf,
 }
 
@@ -231,6 +233,28 @@ impl Pane {
                 .pty
                 .foreground_process()
                 .is_some_and(|comm| is_shell_name(&comm, self.pty.program_name()))
+    }
+
+    /// The program closing the pane would end, or `None` for a shell waiting at its prompt and
+    /// for a pane whose process has gone. A pane started with a command is always running it.
+    /// Only what has the terminal counts: a shell's background jobs do not.
+    fn running_program(&self) -> Option<String> {
+        let foreground = self.pty.foreground_pgid()?;
+        if self.shell_reads_keys() {
+            return None;
+        }
+        let started_as = self.pty.program_name();
+        let name = self
+            .pty
+            .foreground_process()
+            .unwrap_or_else(|| started_as.to_string());
+        // Between `fork` and `exec` the shell still has the name of the thread that forked it,
+        // this one: nothing runs yet.
+        let not_started = self.started_as_shell
+            && foreground == self.pty.child_pid()
+            && std::fs::read_to_string("/proc/thread-self/comm")
+                .is_ok_and(|own| own.trim() == name);
+        (!not_started).then_some(name)
     }
 }
 
@@ -1957,7 +1981,14 @@ impl ServerState {
                 },
             ),
             ClientMsg::ClosePane { session, pane } => {
-                self.answer_bare(client_id, WireRequest::ClosePane { session, pane });
+                self.answer_bare(
+                    client_id,
+                    WireRequest::ClosePane {
+                        session,
+                        pane,
+                        if_idle: false,
+                    },
+                );
             }
             ClientMsg::ToggleZoom { session } => {
                 let Some(sid) = self.resolve_session(client_id, session.as_deref()) else {
@@ -2437,7 +2468,14 @@ impl ServerState {
                 }
             }
             ClientMsg::CloseTab { session, tab } => {
-                self.answer_bare(client_id, WireRequest::CloseTab { session, tab });
+                self.answer_bare(
+                    client_id,
+                    WireRequest::CloseTab {
+                        session,
+                        tab,
+                        if_idle: false,
+                    },
+                );
             }
             ClientMsg::SelectTabById { session, tab } => {
                 let target = self.sessions.iter().find_map(|(&sid, s)| {
@@ -3086,7 +3124,11 @@ impl ServerState {
                     },
                 )
             }
-            WireRequest::CloseTab { session, tab } => {
+            WireRequest::CloseTab {
+                session,
+                tab,
+                if_idle,
+            } => {
                 let target = if let Some(tid) = tab {
                     self.sessions
                         .values()
@@ -3099,6 +3141,12 @@ impl ServerState {
                 let Some(pane_ids) = target else {
                     return error("no matching tab to close".to_string());
                 };
+                if if_idle {
+                    let running = self.running_programs(&pane_ids);
+                    if !running.is_empty() {
+                        return (WireReply::CloseBlocked { running }, AfterReply::Nothing);
+                    }
+                }
                 for pid in pane_ids {
                     self.handle_pane_exited(pid);
                 }
@@ -3155,7 +3203,11 @@ impl ServerState {
                     Err(e) => error(format!("failed to split pane: {e}")),
                 }
             }
-            WireRequest::ClosePane { session, pane } => {
+            WireRequest::ClosePane {
+                session,
+                pane,
+                if_idle,
+            } => {
                 let target_pane = pane.or_else(|| {
                     self.resolve_session(client_id, session.as_deref())
                         .map(|sid| self.sessions[&sid].focused_pane())
@@ -3163,6 +3215,12 @@ impl ServerState {
                 let Some(pid) = target_pane else {
                     return error("no pane to close".to_string());
                 };
+                if if_idle {
+                    let running = self.running_programs(&[pid]);
+                    if !running.is_empty() {
+                        return (WireReply::CloseBlocked { running }, AfterReply::Nothing);
+                    }
+                }
                 self.handle_pane_exited(pid);
                 (WireReply::Ok, AfterReply::Nothing)
             }
@@ -3902,6 +3960,7 @@ impl ServerState {
                 pty_token: Some(token),
                 stall_timer: None,
                 last_status_report: None,
+                command_started: None,
                 perf: PanePerf::default(),
             },
         );
@@ -4611,6 +4670,14 @@ impl ServerState {
         }
     }
 
+    /// The programs running in `panes`, one name per pane that is not an idle shell.
+    fn running_programs(&self, panes: &[PaneId]) -> Vec<String> {
+        panes
+            .iter()
+            .filter_map(|pid| self.panes.get(pid)?.running_program())
+            .collect()
+    }
+
     /// Send a desktop notification `pane_id` raised to the most recently used window attached to
     /// its session, so two windows don't both show it, and to the clients watching the pane.
     fn send_pane_notification(&mut self, session_id: SessionId, pane_id: PaneId, msg: &ServerMsg) {
@@ -4742,10 +4809,22 @@ impl ServerState {
                         &ServerMsg::Bell { pane: pane_id },
                     );
                 }
+                TerminalEvent::CommandStarted => {
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.command_started = Some(Instant::now());
+                    }
+                }
                 TerminalEvent::CommandFinished { exit_code } => {
+                    // A shell marks the end of a command it never marked the start of (an
+                    // empty line, a shell without `OSC 133;C`): that one has no duration.
+                    let duration_ms = self
+                        .panes
+                        .get_mut(&pane_id)
+                        .and_then(|p| p.command_started.take())
+                        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
                     if self.debug_osc {
                         eprintln!(
-                            "[iskra:osc] pane={} osc133 command_finished exit_code={exit_code:?}",
+                            "[iskra:osc] pane={} osc133 command_finished exit_code={exit_code:?} duration_ms={duration_ms:?}",
                             pane_id.0
                         );
                     }
@@ -4753,7 +4832,20 @@ impl ServerState {
                         tab: tab_id,
                         pane: pane_id,
                         exit_code,
+                        duration_ms,
                     });
+                    if let Some(duration_ms) = duration_ms {
+                        self.send_pane_notification(
+                            session_id,
+                            pane_id,
+                            &ServerMsg::CommandFinished {
+                                pane: pane_id,
+                                tab: tab_id,
+                                exit_code,
+                                duration_ms,
+                            },
+                        );
+                    }
                 }
                 TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
                 TerminalEvent::TerminalReset => {
@@ -11696,6 +11788,7 @@ mod tests {
                 WireRequest::ClosePane {
                     session: None,
                     pane: Some(second),
+                    if_idle: false,
                 }
             ),
             WireReply::Ok

@@ -200,6 +200,7 @@ impl WireReply {
             Self::MailSent(_) => "MailSent",
             Self::MailList(_) => "MailList",
             Self::MailMessage(_) => "MailMessage",
+            Self::CloseBlocked { .. } => "CloseBlocked",
         }
     }
 
@@ -221,7 +222,8 @@ impl WireReply {
             | Self::Inbox(_)
             | Self::MailSent(_)
             | Self::MailList(_)
-            | Self::MailMessage(_) => None,
+            | Self::MailMessage(_)
+            | Self::CloseBlocked { .. } => None,
         }
     }
 }
@@ -270,6 +272,7 @@ impl ServerMsg {
             Self::Reply { .. } => "Reply",
             Self::HumanQuestionAnswered { .. } => "HumanQuestionAnswered",
             Self::MailReply { .. } => "MailReply",
+            Self::CommandFinished { .. } => "CommandFinished",
         }
     }
 

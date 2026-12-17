@@ -12,6 +12,7 @@ use crate::flash::{FlashMode, HintAction};
 use crate::input::InputMods;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
+use crate::pasted::Pasted;
 use crate::platform::{PlatformEffect, WindowOp};
 use crate::sidebar::SidebarTarget;
 
@@ -3663,4 +3664,243 @@ fn tabs_keep_their_numbers_with_renumber_tabs_off() {
         (core.layout.as_ref()?.active_tab == third).then_some(())
     });
     assert_eq!(h.core().layout.as_ref().expect("layout").tabs.len(), 2);
+}
+
+#[test]
+fn files_copied_or_dropped_reach_the_program_as_paths() {
+    let mut h = Harness::start("files_copied_or_dropped_reach_the_program_as_paths");
+    let first = h.core().focused_pane.expect("attached");
+
+    // Copied in a file manager and pasted: each file is one word of the command line.
+    h.copy_elsewhere(Pasted::UriList(
+        "file:///tmp/My%20Shot.png\r\nfile:///tmp/b.txt\r\n".to_string(),
+    ));
+    h.type_text("printf '<%s>' ");
+    h.key("ctrl+shift+v");
+    h.type_text("; echo\n");
+    h.wait_line("</tmp/My Shot.png></tmp/b.txt>");
+
+    // Dropped on a pane without the focus: the path goes to that pane, and so does the focus.
+    h.wait_prompt();
+    h.type_text("printf '<%s>' ");
+    h.key("ctrl+b");
+    h.key("%");
+    h.wait_until("a second pane with focus", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.panes.len() == 2 && core.focused_pane != Some(first)).then_some(())
+    });
+    h.drop_on(
+        first,
+        Pasted::UriList("file:///tmp/dropped%20(1).txt\r\n".to_string()),
+    );
+    h.wait_until("focus on the pane dropped on", |core, _| {
+        (core.focused_pane == Some(first)).then_some(())
+    });
+    h.type_text("; echo\n");
+    h.wait_line("</tmp/dropped (1).txt>");
+
+    // Dragged text is pasted as it is.
+    h.wait_prompt();
+    h.drop_on(first, Pasted::Text("echo dropped-text".to_string()));
+    h.type_text("\n");
+    h.wait_line("dropped-text");
+}
+
+#[test]
+fn files_of_this_machine_are_not_pasted_into_a_daemon_on_another() {
+    let mut h = Harness::start_remote(
+        "files_of_this_machine_are_not_pasted_into_a_daemon_on_another",
+        "build-box",
+    );
+    h.copy_elsewhere(Pasted::UriList("file:///tmp/a.png\r\n".to_string()));
+    h.type_text("echo [");
+    h.key("ctrl+shift+v");
+    h.type_text("]\n");
+    h.wait_line("[]");
+    let toast = h.core().toast.as_ref().expect("a toast saying why");
+    assert_eq!(toast.title, "Files not pasted");
+    assert!(toast.body.contains("build-box"), "{}", toast.body);
+
+    // A link is not a file here: it is pasted on any machine.
+    h.wait_prompt();
+    h.copy_elsewhere(Pasted::UriList("https://example.org/x\r\n".to_string()));
+    h.type_text("echo [");
+    h.key("ctrl+shift+v");
+    h.type_text("]\n");
+    h.wait_line("[https://example.org/x]");
+}
+
+#[test]
+fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
+    let mut h = Harness::start("closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it");
+    fn panes(core: &super::AppCore) -> usize {
+        core.layout.as_ref().map_or(0, |l| l.panes.len())
+    }
+    fn tabs(core: &super::AppCore) -> usize {
+        core.layout.as_ref().map_or(0, |l| l.tabs.len())
+    }
+    fn asked(core: &super::AppCore) -> Option<String> {
+        match core.modal.as_ref()? {
+            crate::palette::UiModal {
+                origin: ModalOrigin::ConfirmClose(_),
+                kind: ModalKind::Pick(pick),
+            } => Some(pick.title.clone()),
+            _ => None,
+        }
+    }
+    fn split(h: &mut Harness) {
+        h.key("ctrl+b");
+        h.key("%");
+        h.wait_until("a second pane", |core, _| (panes(core) == 2).then_some(()));
+    }
+    // A program that has the terminal as soon as its first line shows, under a fixed name.
+    fn run_a_program(h: &mut Harness) {
+        h.type_text("sh -c 'echo started; cat; true'\n");
+        h.wait_line("started");
+    }
+
+    // A shell at its prompt closes at once.
+    split(&mut h);
+    h.type_text("echo idle\n");
+    h.wait_line("idle");
+    h.wait_prompt();
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("the idle pane to close", |core, _| {
+        (panes(core) == 1).then_some(())
+    });
+    assert!(h.core().modal.is_none());
+
+    // With a program running the close is asked about, and Esc keeps the pane and the program.
+    split(&mut h);
+    run_a_program(&mut h);
+    h.key("ctrl+b");
+    h.key("x");
+    let title = h.wait_until("to be asked about the program", |core, _| asked(core));
+    assert_eq!(title, "Close pane? sh is running");
+    h.key("escape");
+    assert!(h.core().modal.is_none());
+    h.type_text("still-here\n");
+    h.wait_line("still-here");
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("to be asked again", |core, _| asked(core));
+    h.key("enter");
+    h.wait_until("the pane to close", |core, _| {
+        (panes(core) == 1).then_some(())
+    });
+
+    // A tab is asked about by its number and name, as its pill shows them.
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("a second tab", |core, _| (tabs(core) == 2).then_some(()));
+    run_a_program(&mut h);
+    h.key("ctrl+b");
+    h.key("&");
+    let title = h.wait_until("to be asked about the tab", |core, _| asked(core));
+    assert!(
+        title.starts_with("Close tab “2") && title.ends_with("”? sh is running"),
+        "{title}"
+    );
+    h.key("enter");
+    h.wait_until("the tab to close", |core, _| {
+        (tabs(core) == 1).then_some(())
+    });
+
+    // `never` ends a running program without asking.
+    h.edit_config("[terminal]\nconfirm_close = \"never\"\n");
+    split(&mut h);
+    run_a_program(&mut h);
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("the busy pane to close", |core, _| {
+        (panes(core) == 1).then_some(())
+    });
+    assert!(h.core().modal.is_none());
+
+    // `always` asks about a shell at its prompt too.
+    h.edit_config("[terminal]\nconfirm_close = \"always\"\n");
+    split(&mut h);
+    h.key("ctrl+b");
+    h.key("x");
+    let title = h.wait_until("to be asked about an idle pane", |core, _| asked(core));
+    assert_eq!(title, "Close pane?");
+    h.key("enter");
+    h.wait_until("the pane to close", |core, _| {
+        (panes(core) == 1).then_some(())
+    });
+}
+
+#[test]
+fn a_long_command_that_finishes_out_of_view_is_reported() {
+    let mut h = Harness::start("a_long_command_that_finishes_out_of_view_is_reported");
+    h.edit_config("[notifications]\ncommand_finished_after = \"1s\"\n");
+    // What the shell integration prints around a command: OSC 133;C before it, 133;D after.
+    fn marked(command: &str, exit: u8, done: &str) -> String {
+        format!(
+            "printf '\\033]133;C\\007'; {command}; printf '\\033]133;D;{exit}\\007'; echo {done}\n"
+        )
+    }
+    fn notified(h: &Harness) -> Vec<(&str, &str)> {
+        h.effects()
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEffect::Notify(n) => Some((n.summary.as_str(), n.body.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+    fn command_toast(core: &super::AppCore) -> Option<&str> {
+        let toast = core.toast.as_ref()?;
+        toast
+            .title
+            .starts_with("Command")
+            .then_some(toast.title.as_str())
+    }
+
+    // A quick command is never reported, nor a long one the user is looking at. The mark is
+    // printed before the line waited for, so the window has heard of the command by then.
+    h.set_focus(false);
+    h.type_text(&marked("true", 0, "quick"));
+    h.wait_line("quick");
+    h.set_focus(true);
+    h.wait_prompt();
+    h.type_text(&marked("sleep 1.2", 0, "watched"));
+    h.wait_line("watched");
+    assert!(notified(&h).is_empty(), "{:?}", notified(&h));
+    assert_eq!(command_toast(h.core()), None);
+
+    // Unfocused, a desktop notification says how it ended, where, and after how long.
+    h.wait_prompt();
+    h.set_focus(false);
+    h.type_text(&marked("sleep 1.2", 3, "failed"));
+    h.wait_line("failed");
+    let [(summary, body)] = notified(&h)[..] else {
+        panic!("one notification, got {:?}", notified(&h));
+    };
+    assert_eq!(summary, "Command failed (exit 3)");
+    assert!(
+        body.starts_with("tab 1") && body.contains(" · after 1"),
+        "{body}"
+    );
+
+    // Focused on another tab: a toast, and a mark on the tab the command ran in.
+    h.set_focus(true);
+    h.wait_prompt();
+    let ran_in = h.core().layout.as_ref().expect("layout").active_tab;
+    h.type_text(&marked("sleep 1.2", 0, "elsewhere"));
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("the toast about the command", |core, _| {
+        (command_toast(core) == Some("Command finished")).then_some(())
+    });
+    assert!(h.core().attention_tabs.contains(&ran_in));
+    assert_eq!(notified(&h).len(), 1, "none while the window is focused");
+
+    // Turned off, nothing is reported.
+    h.edit_config("[notifications]\ncommand_finished_after = \"off\"\n");
+    h.set_focus(false);
+    h.type_text(&marked("sleep 1.2", 0, "silenced"));
+    h.wait_line("silenced");
+    assert_eq!(notified(&h).len(), 1);
 }
