@@ -11641,8 +11641,9 @@ mod tests {
                 start_row: mirror.top,
                 start_col: 0,
                 end_row: mirror.top + u64::from(mirror.size.1) - 1,
-                end_col: 0,
-                mode: iskra_proto::WireSelectionMode::Line,
+                end_col: mirror.size.0 - 1,
+                // A block is one line per row; a line selection joins rows that soft-wrapped.
+                mode: iskra_proto::WireSelectionMode::Block,
             },
         ) {
             ServerMsg::ExtractedText { text, .. } => text,
