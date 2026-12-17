@@ -507,6 +507,15 @@ Picking a target in another pane:
 `p` works in any Copy Mode: entered in the pane itself, it pastes into that pane's own prompt, which
 brings a line of scrollback back to the command line.
 
+A path or URL too long for the pane is one target: where the terminal wrapped the line, hints read
+on into the next row, highlight every row the token is on, and act on all of its text. `SELECT`
+selects it to its end, and a selection copied from a wrapped line is one line, with no line break
+where the pane's edge was. Ctrl+click (`[mouse] link_modifier`) on either row of a wrapped URL
+opens the whole URL. This
+follows the terminal's own record of where it wrapped a line, so text that a program broke into
+lines itself (an editor, a pager or an agent's TUI drawing its own layout) is still read row by
+row.
+
 A zoomed pane or an open popup is labeled alone: nothing else can be seen, or take focus, while it
 is up. Flash and hints started inside Copy Mode (`s`, `S`) stay in that pane, because a selection
 cannot leave it. To label only the focused pane everywhere:

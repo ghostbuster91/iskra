@@ -9,6 +9,8 @@
 //! - **GPU Hints:** Instant structured pattern detection (URLs, Nix SRI hashes, `/nix/store/`
 //!   paths, file paths with `:line[:col]`, UUIDs, IPv4, git SHAs, emails) with 1- or 2-char
 //!   home-row labels and live `Tab`-cycled actions (`YANK` / `PASTE` / `OPEN` / `SELECT`).
+//!   A line the terminal soft-wrapped is scanned as one, so a token that goes over the pane's
+//!   edge is one target with all of its text.
 
 use std::collections::HashSet;
 
@@ -124,16 +126,20 @@ impl<'a> FlashView<'a> {
     }
 }
 
-/// A single labeled jump target on a pane's visible viewport.
+/// A single labeled jump target on a pane's visible viewport. It runs from `(row, start_col)` to
+/// `(end_row, end_col)` the way text does: to the pane's edge and on from the next row's start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlashTarget {
     /// The pane the target is in.
     pub pane: PaneId,
-    /// 0-based viewport row.
+    /// 0-based viewport row the target starts on.
     pub row: u16,
-    /// Inclusive 0-based start column.
+    /// Inclusive 0-based start column, on `row`.
     pub start_col: u16,
-    /// Inclusive 0-based end column.
+    /// 0-based viewport row the target ends on: `row`, or a later one for a hint token that a
+    /// soft wrap carried over.
+    pub end_row: u16,
+    /// Inclusive 0-based end column, on `end_row`.
     pub end_col: u16,
     /// Viewport column where the GPU badge label should be drawn.
     pub label_col: u16,
@@ -143,6 +149,34 @@ pub struct FlashTarget {
     pub text: String,
     /// Optional structured hint classification.
     pub hint_kind: Option<HintKind>,
+}
+
+impl FlashTarget {
+    /// The inclusive columns the target covers on viewport `row` of a pane `cols` wide, or
+    /// `None` when it has nothing on that row.
+    pub fn cols_on_row(&self, row: u16, cols: u16) -> Option<(u16, u16)> {
+        span_cols_on_row(
+            (self.row, self.start_col),
+            (self.end_row, self.end_col),
+            row,
+            cols,
+        )
+    }
+}
+
+/// The inclusive columns that text running from `start` to `end` (`(row, col)`, both inclusive)
+/// covers on `row` of a pane `cols` wide.
+fn span_cols_on_row(start: (u16, u16), end: (u16, u16), row: u16, cols: u16) -> Option<(u16, u16)> {
+    if row < start.0 || row > end.0 {
+        return None;
+    }
+    let first = if row == start.0 { start.1 } else { 0 };
+    let last = if row == end.0 {
+        end.1
+    } else {
+        cols.checked_sub(1)?
+    };
+    (first <= last).then_some((first, last))
 }
 
 /// Result of feeding a keypress into `FlashSession`.
@@ -327,54 +361,93 @@ impl FlashSession {
     }
 }
 
-/// Build a row's visible string alongside per-byte -> cell start/end column maps.
-struct RowTextMap {
-    text: String,
-    byte_to_start_col: Vec<u16>,
-    byte_to_end_col: Vec<u16>,
+/// The cell a byte of a [`TextMap`]'s text is in.
+#[derive(Debug, Clone, Copy)]
+struct CellPos {
+    row: u16,
+    /// The cell's first column, and its last: one further for a wide cell.
+    start_col: u16,
+    end_col: u16,
 }
 
-fn build_row_text_map(frame: &Frame, row: u16) -> RowTextMap {
-    let cols = frame.cols as usize;
-    let base = row as usize * cols;
-    let mut text = String::with_capacity(cols);
-    let mut byte_to_start_col = Vec::with_capacity(cols);
-    let mut byte_to_end_col = Vec::with_capacity(cols);
+/// The visible text of one or more viewport rows, with the cell each byte came from.
+struct TextMap {
+    text: String,
+    cells: Vec<CellPos>,
+}
 
-    for c in 0..cols {
-        let cell = &frame.cells[base + c];
-        if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
-            continue;
-        }
-        let s_col = c as u16;
-        let e_col = if cell.width() == CellWidth::Wide {
-            s_col.saturating_add(1).min(frame.cols.saturating_sub(1))
-        } else {
-            s_col
-        };
-        let piece = if cell.text.is_empty() {
-            " "
-        } else {
-            cell.text.as_str()
-        };
-        text.push_str(piece);
-        for _ in 0..piece.len() {
-            byte_to_start_col.push(s_col);
-            byte_to_end_col.push(e_col);
+impl TextMap {
+    /// The cells of the first and the last byte of `text[b0..b1]`.
+    fn span(&self, b0: usize, b1: usize) -> Option<(CellPos, CellPos)> {
+        let first = self.cells.get(b0)?;
+        let last = self.cells.get(b1.checked_sub(1)?)?;
+        Some((*first, *last))
+    }
+}
+
+/// The text of rows `first..=last`, one after another with nothing in between: one row, or the
+/// rows of a soft-wrapped line (see [`logical_lines`]).
+fn build_text_map(frame: &Frame, first: u16, last: u16) -> TextMap {
+    let cols = frame.cols as usize;
+    let rows = usize::from(last.saturating_sub(first)) + 1;
+    let mut text = String::with_capacity(cols * rows);
+    let mut cells = Vec::with_capacity(cols * rows);
+
+    for row in first..=last {
+        let base = row as usize * cols;
+        for c in 0..cols {
+            let cell = &frame.cells[base + c];
+            if matches!(cell.width(), CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                continue;
+            }
+            let start_col = c as u16;
+            let end_col = if cell.width() == CellWidth::Wide {
+                start_col
+                    .saturating_add(1)
+                    .min(frame.cols.saturating_sub(1))
+            } else {
+                start_col
+            };
+            let piece = if cell.text.is_empty() {
+                " "
+            } else {
+                cell.text.as_str()
+            };
+            text.push_str(piece);
+            let pos = CellPos {
+                row,
+                start_col,
+                end_col,
+            };
+            cells.resize(text.len(), pos);
         }
     }
 
-    // Trim trailing spaces so hint scanners and search don't inspect blank tails.
+    // Trim trailing spaces so hint scanners and search don't inspect blank tails. Blanks at the
+    // end of a row that wrapped are in the middle of the line, and stay.
     let trimmed_len = text.trim_end_matches(' ').len();
     text.truncate(trimmed_len);
-    byte_to_start_col.truncate(trimmed_len);
-    byte_to_end_col.truncate(trimmed_len);
+    cells.truncate(trimmed_len);
 
-    RowTextMap {
-        text,
-        byte_to_start_col,
-        byte_to_end_col,
+    TextMap { text, cells }
+}
+
+/// The viewport split into lines as the program printed them: `(first, last)` rows, a row and
+/// the rows the terminal soft-wrapped it onto. A line that started above the viewport begins at
+/// its first visible row.
+fn logical_lines(frame: &Frame) -> Vec<(u16, u16)> {
+    let mut lines = Vec::with_capacity(frame.rows as usize);
+    let mut first = 0u16;
+    for row in 1..frame.rows {
+        if !frame.row_continues_previous(row) {
+            lines.push((first, row - 1));
+            first = row;
+        }
     }
+    if frame.rows > 0 {
+        lines.push((first, frame.rows - 1));
+    }
+    lines
 }
 
 fn distance_score(origin: (u16, u16), row: u16, col: u16) -> u32 {
@@ -443,7 +516,7 @@ fn scan_search_matches(
     }
 
     for r in 0..frame.rows {
-        let map = build_row_text_map(frame, r);
+        let map = build_text_map(frame, r, r);
         if map.text.is_empty() {
             continue;
         }
@@ -481,8 +554,8 @@ fn scan_search_matches(
             let h1 = h0 + needle.len();
             let orig_b0 = hay_to_orig_start[h0];
             let orig_b1 = hay_to_orig_end[h1 - 1];
-            let start_col = map.byte_to_start_col[orig_b0];
-            let end_col = map.byte_to_end_col[orig_b1];
+            let start_col = map.cells[orig_b0].start_col;
+            let end_col = map.cells[orig_b1].end_col;
 
             // Record the character immediately following this match so we never assign it as a
             // jump label (`flash.nvim`'s signature collision-free typing rule).
@@ -507,6 +580,7 @@ fn scan_search_matches(
                 pane: view.pane,
                 row: r,
                 start_col,
+                end_row: r,
                 end_col,
                 label_col,
                 label: String::new(),
@@ -631,26 +705,30 @@ fn scan_row_osc8_spans(frame: &Frame, row: u16) -> Vec<(u16, u16, String)> {
 }
 
 /// Return `(start_col, end_col, url)` for an openable plain-text URL covering `(row, col)` on
-/// `frame`, or `None` if the cell is not inside an openable URL.
+/// `frame`, or `None` if the cell is not inside an openable URL. The URL is whole even when a
+/// soft wrap splits it over rows; the columns are the part of it on `row`.
 pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, String)> {
     if row >= frame.rows || col >= frame.cols {
         return None;
     }
-    let map = build_row_text_map(frame, row);
-    if map.text.is_empty() {
-        return None;
-    }
-    for (b0, b1) in scan_row_urls(&map.text, OPENABLE_URL_SCHEMES) {
-        if b0 >= map.byte_to_start_col.len() || b1 == 0 || b1 > map.byte_to_end_col.len() {
-            continue;
-        }
-        let start_col = map.byte_to_start_col[b0];
-        let end_col = map.byte_to_end_col[b1 - 1];
-        if col >= start_col && col <= end_col {
-            return Some((start_col, end_col, map.text[b0..b1].to_string()));
-        }
-    }
-    None
+    let (first, last) = logical_lines(frame)
+        .into_iter()
+        .find(|&(first, last)| (first..=last).contains(&row))?;
+    let map = build_text_map(frame, first, last);
+    scan_row_urls(&map.text, OPENABLE_URL_SCHEMES)
+        .into_iter()
+        .find_map(|(b0, b1)| {
+            let (start, end) = map.span(b0, b1)?;
+            let (c0, c1) = span_cols_on_row(
+                (start.row, start.start_col),
+                (end.row, end.end_col),
+                row,
+                frame.cols,
+            )?;
+            (c0..=c1)
+                .contains(&col)
+                .then(|| (c0, c1, map.text[b0..b1].to_string()))
+        })
 }
 
 /// Detect structured terminal tokens (OSC 8 hyperlinks, URLs, Nix SRI hashes, Nix store paths,
@@ -676,50 +754,54 @@ fn scan_hint_targets(view: &FlashView<'_>) -> Vec<FlashTarget> {
         return targets;
     }
 
-    for r in 0..frame.rows {
-        let osc8_spans = if (frame.row_decor_flags(r as usize) & ROW_DECOR_LINE) != 0 {
-            scan_row_osc8_spans(frame, r)
-        } else {
-            Vec::new()
-        };
-        for &(start_col, end_col, ref text) in &osc8_spans {
-            targets.push(FlashTarget {
-                pane: view.pane,
-                row: r,
-                start_col,
-                end_col,
-                label_col: start_col,
-                label: String::new(),
-                text: text.clone(),
-                hint_kind: Some(HintKind::Hyperlink),
-            });
+    for (first, last) in logical_lines(frame) {
+        // An OSC 8 link is a target on each row it is on: its address comes from the terminal,
+        // whole, whichever row is picked.
+        let mut osc8_spans: Vec<(u16, u16, u16)> = Vec::new();
+        for r in first..=last {
+            if (frame.row_decor_flags(r as usize) & ROW_DECOR_LINE) == 0 {
+                continue;
+            }
+            for (start_col, end_col, text) in scan_row_osc8_spans(frame, r) {
+                osc8_spans.push((r, start_col, end_col));
+                targets.push(FlashTarget {
+                    pane: view.pane,
+                    row: r,
+                    start_col,
+                    end_row: r,
+                    end_col,
+                    label_col: start_col,
+                    label: String::new(),
+                    text,
+                    hint_kind: Some(HintKind::Hyperlink),
+                });
+            }
         }
 
-        let map = build_row_text_map(frame, r);
+        let map = build_text_map(frame, first, last);
         if map.text.is_empty() {
             continue;
         }
-        let spans = scan_row_hints(&map.text);
-        for (b0, b1, kind) in spans {
-            if b0 >= map.byte_to_start_col.len() || b1 == 0 || b1 > map.byte_to_end_col.len() {
+        for (b0, b1, kind) in scan_row_hints(&map.text) {
+            let Some((start, end)) = map.span(b0, b1) else {
                 continue;
-            }
-            let start_col = map.byte_to_start_col[b0];
-            let end_col = map.byte_to_end_col[b1 - 1];
+            };
+            let (start, end) = ((start.row, start.start_col), (end.row, end.end_col));
             // OSC 8 hyperlink spans supersede overlapping plain-text matches so we never draw
             // duplicate labels and always resolve the authoritative OSC 8 URI.
-            if osc8_spans
-                .iter()
-                .any(|&(hs, he, _)| start_col <= he && hs <= end_col)
-            {
+            if osc8_spans.iter().any(|&(r, hs, he)| {
+                span_cols_on_row(start, end, r, frame.cols)
+                    .is_some_and(|(c0, c1)| c0 <= he && hs <= c1)
+            }) {
                 continue;
             }
             targets.push(FlashTarget {
                 pane: view.pane,
-                row: r,
-                start_col,
-                end_col,
-                label_col: start_col,
+                row: start.0,
+                start_col: start.1,
+                end_row: end.0,
+                end_col: end.1,
+                label_col: start.1,
                 label: String::new(),
                 text: map.text[b0..b1].to_string(),
                 hint_kind: Some(kind),
@@ -1355,6 +1437,87 @@ mod tests {
             }
             other => panic!("expected Picked, got {other:?}"),
         }
+    }
+
+    /// `lines` on a pane `cols` wide, where the rows numbered in `continuations` go on from
+    /// the row above them, as the terminal marks a row a line soft-wrapped onto.
+    fn wrapped_frame(lines: &[&str], cols: u16, continuations: &[usize]) -> Frame {
+        let mut f = frame_from_lines(lines, cols);
+        for &row in continuations {
+            f.cells[row * cols as usize].flags |= iskra_vt::CELL_FLAG_WRAP_CONTINUATION;
+        }
+        f
+    }
+
+    #[test]
+    fn a_token_that_a_soft_wrap_carries_over_is_one_hint_with_all_of_its_text() {
+        let lines = [
+            "see https://example.",
+            "org/docs/a and crate",
+            "s/iskra-gui/src/main",
+            ".rs:42 done",
+            "next/line.rs",
+        ];
+        let frame = wrapped_frame(&lines, 20, &[1, 2, 3]);
+        let targets = compute_hint_targets(&one_pane(&frame));
+        let found: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                (
+                    t.text.as_str(),
+                    (t.row, t.start_col),
+                    (t.end_row, t.end_col),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("https://example.org/docs/a", (0, 4), (1, 9)),
+                ("crates/iskra-gui/src/main.rs:42", (1, 15), (3, 5)),
+                ("next/line.rs", (4, 0), (4, 11)),
+            ]
+        );
+        // What a target covers row by row: to the pane's edge, then on from the next row's start.
+        let path = &targets[1];
+        assert_eq!(path.cols_on_row(0, 20), None);
+        assert_eq!(path.cols_on_row(1, 20), Some((15, 19)));
+        assert_eq!(path.cols_on_row(2, 20), Some((0, 19)));
+        assert_eq!(path.cols_on_row(3, 20), Some((0, 5)));
+
+        // The same rows, each a line of its own, are read one by one.
+        let frame = frame_from_lines(&lines, 20);
+        let targets = compute_hint_targets(&one_pane(&frame));
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "https://example",
+                "org/docs/a",
+                "s/iskra-gui/src/main",
+                "next/line.rs"
+            ]
+        );
+        assert!(targets.iter().all(|t| t.row == t.end_row));
+    }
+
+    #[test]
+    fn blanks_at_the_end_of_a_wrapped_row_still_end_a_token() {
+        // The line wrapped after two blanks, so `src/a.rs` and `b/c.rs` are two words.
+        let frame = wrapped_frame(&["see src/a.rs  ", "b/c.rs"], 14, &[1]);
+        let targets = compute_hint_targets(&one_pane(&frame));
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["src/a.rs", "b/c.rs"]);
+    }
+
+    #[test]
+    fn a_plain_url_under_the_pointer_is_whole_on_either_row_of_a_soft_wrap() {
+        let frame = wrapped_frame(&["see https://example.", "org/docs/a and more"], 20, &[1]);
+        let url = "https://example.org/docs/a".to_string();
+        assert_eq!(plain_url_at(&frame, 0, 10), Some((4, 19, url.clone())));
+        assert_eq!(plain_url_at(&frame, 1, 2), Some((0, 9, url)));
+        assert_eq!(plain_url_at(&frame, 0, 1), None);
+        assert_eq!(plain_url_at(&frame, 1, 12), None);
     }
 
     #[test]

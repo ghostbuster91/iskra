@@ -37,6 +37,9 @@ confirm_close = "running"                 # ask before closing a pane or tab: "r
 [sidebar]
 enabled = false                           # agent sidebar on startup
 
+[mouse]
+link_modifier = "ctrl"                    # held while clicking a link to open it; or "alt", "shift", "super"
+
 [flash]
 scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
 

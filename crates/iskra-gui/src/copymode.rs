@@ -937,10 +937,12 @@ impl CopyMode {
                             HintAction::Open => CopyCommand::HintOpen(target.text),
                             HintAction::Send => CopyCommand::HintSend(target.text),
                             HintAction::Select => {
+                                // A token that a soft wrap carried over ends on a later row.
+                                let end = (sb.offset + u64::from(target.end_row), target.end_col);
                                 if let Some(vis) = self.visual {
                                     // Extend existing visual selection inclusively over the picked token.
-                                    if (abs_row, target.end_col) >= vis.anchor {
-                                        self.cursor = (abs_row, target.end_col);
+                                    if end >= vis.anchor {
+                                        self.cursor = end;
                                     } else {
                                         self.cursor = (abs_row, target.start_col);
                                     }
@@ -949,7 +951,7 @@ impl CopyMode {
                                         (abs_row, target.start_col),
                                         SelectionMode::Char,
                                     ));
-                                    self.cursor = (abs_row, target.end_col);
+                                    self.cursor = end;
                                 }
                                 CopyCommand::Redraw
                             }

@@ -108,6 +108,63 @@ fn a_hint_yank_reaches_the_clipboard_and_pastes_back_into_the_pane() {
     assert_eq!(pastes, 1);
 }
 
+#[test]
+fn a_hint_on_a_url_that_wraps_takes_all_of_it() {
+    let mut h = Harness::start("a_hint_on_a_url_that_wraps_takes_all_of_it");
+    let pane = h.core().focused_pane.expect("attached");
+    // Longer than the pane is wide, and printed by `seq`, so the only place it shows whole is
+    // the output.
+    let numbers: Vec<String> = (100..=180).map(|n| n.to_string()).collect();
+    let url = format!("https://example.org/wrap/{}", numbers.join("/"));
+    h.type_text("echo https://example.org/wrap/$(seq -s/ 100 180)\n");
+    h.wait_screen("the URL over more than one row", |screen| {
+        screen.replace('\n', "").contains(&url) && !screen.contains(&url)
+    });
+    h.wait_prompt();
+
+    // One target for the whole URL, and none for the part of it on the next row, which would
+    // read as a path. Hints default to Yank.
+    h.key("ctrl+shift+h");
+    let (label, last_row) = h.wait_until("a hint on the whole URL", |core, _| {
+        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
+        let whole = hints.targets.iter().find(|t| t.text == url)?;
+        Some((whole.label.clone(), whole.end_row))
+    });
+    let hints = h.core().copy_mode.as_ref().and_then(|cm| cm.flash.as_ref());
+    let parts: Vec<&str> = hints
+        .expect("hints are open")
+        .targets
+        .iter()
+        .filter(|t| url.contains(t.text.as_str()))
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(parts, [url.as_str()]);
+    h.type_text(&label);
+    h.wait_until("the whole URL on the clipboard", |_, effects| {
+        (clipboard_sets(effects) == [url.as_str()]).then_some(())
+    });
+
+    // Selecting it selects to its end on the last row, and the server yanks one line.
+    let label = start_hints(&mut h, HintAction::Select, pane, &url);
+    h.type_text(&label);
+    h.type_text("y");
+    h.wait_until("the selection yanked as the whole URL", |_, effects| {
+        (clipboard_sets(effects) == [url.as_str(), url.as_str()]).then_some(())
+    });
+
+    // A Ctrl+click on the row it wrapped onto opens all of it too.
+    let ctrl = InputMods {
+        ctrl: true,
+        ..InputMods::default()
+    };
+    h.click(last_row, 1, 1, ctrl);
+    h.wait_until("the whole URL to be opened", |_, effects| {
+        effects
+            .contains(&PlatformEffect::OpenUrl(url.clone()))
+            .then_some(())
+    });
+}
+
 /// Split the window left/right and return `(left, right)`; the new right pane has focus and
 /// its first prompt, so it can be hinted and searched: a prompt that came later would move the
 /// labels already read off the screen.
@@ -1008,6 +1065,49 @@ fn ctrl_click_opens_a_plain_url() {
         .filter(|e| matches!(e, PlatformEffect::OpenUrl(_)))
         .count();
     assert_eq!(opened, 1, "only the Ctrl+click opens");
+}
+
+#[test]
+fn a_click_opens_a_link_with_the_modifier_the_config_names() {
+    let mut h = Harness::start("a_click_opens_a_link_with_the_modifier_the_config_names");
+    let url = "https://example.net/e2e/alt-click";
+    h.type_text(&format!("echo {url}\n"));
+    h.wait_line(url);
+    let (row, col) = h.locate_line(url);
+    let ctrl = InputMods {
+        ctrl: true,
+        ..InputMods::default()
+    };
+    let alt = InputMods {
+        alt: true,
+        ..InputMods::default()
+    };
+    let opened = |effects: &[PlatformEffect]| {
+        effects
+            .iter()
+            .filter(|e| matches!(e, PlatformEffect::OpenUrl(_)))
+            .count()
+    };
+
+    // Ctrl is only the default: with Alt named, a Ctrl+click is just a click.
+    h.edit_config("[mouse]\nlink_modifier = \"alt\"\n");
+    h.click(row, col + 5, 1, ctrl);
+    assert_eq!(opened(h.effects()), 0, "Ctrl no longer opens");
+    h.click(row, col + 5, 1, alt);
+    h.wait_until("the URL to be opened by Alt+click", |_, effects| {
+        effects
+            .contains(&PlatformEffect::OpenUrl(url.to_string()))
+            .then_some(())
+    });
+
+    // Without the setting it is Ctrl again.
+    h.edit_config("");
+    h.click(row, col + 5, 1, alt);
+    assert_eq!(opened(h.effects()), 1, "Alt no longer opens");
+    h.click(row, col + 5, 1, ctrl);
+    h.wait_until("the URL to be opened by Ctrl+click", |_, effects| {
+        (opened(effects) == 2).then_some(())
+    });
 }
 
 #[test]

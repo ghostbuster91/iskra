@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
     ApprovalKey, BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, CommandTarget, Config,
-    ConfirmClose, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope, ThemePalette,
-    split_shell_words,
+    ConfirmClose, LinkModifier, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope,
+    ThemePalette, split_shell_words,
 };
 use iskra_lua::{
     ActionContext, ConfigError, HostRequest, LoadedConfig, LocalEvent, LuaRuntime,
@@ -861,10 +861,21 @@ impl AppCore {
     }
 
     pub fn on_modifiers(&mut self, mods: InputMods) {
-        let ctrl_changed = mods.ctrl != self.modifiers.ctrl;
+        let was_held = self.link_modifier_held();
         self.modifiers = mods;
-        if ctrl_changed {
+        if was_held != self.link_modifier_held() {
             self.refresh_hovered_link();
+        }
+    }
+
+    /// Whether the modifier that makes a click open the link under the pointer is held
+    /// (`[mouse] link_modifier`). Links show as links only while it is.
+    fn link_modifier_held(&self) -> bool {
+        match self.config.mouse.link_modifier {
+            LinkModifier::Ctrl => self.modifiers.ctrl,
+            LinkModifier::Alt => self.modifiers.alt,
+            LinkModifier::Shift => self.modifiers.shift,
+            LinkModifier::Super => self.modifiers.logo,
         }
     }
 
@@ -1135,6 +1146,8 @@ impl AppCore {
                     .map_or(&self.config.theme, |p| &p.original);
                 let theme_changed = new_cfg.theme != *base_theme;
                 let titlebar_changed = new_cfg.window.titlebar != self.config.window.titlebar;
+                let link_modifier_changed =
+                    new_cfg.mouse.link_modifier != self.config.mouse.link_modifier;
                 if titlebar_changed {
                     self.effects
                         .push(PlatformEffect::Window(WindowOp::RequestDecorations {
@@ -1147,6 +1160,10 @@ impl AppCore {
                 }
 
                 self.config = new_cfg;
+                if link_modifier_changed {
+                    // A link shown for the old modifier, still held, is one no longer.
+                    self.refresh_hovered_link();
+                }
                 self.theme_cache.clear();
                 self.theme_loading.clear();
                 self.theme_commit_pending = None;
@@ -1707,7 +1724,7 @@ impl AppCore {
     }
 
     pub fn refresh_hovered_link(&mut self) {
-        if !self.modifiers.ctrl
+        if !self.link_modifier_held()
             || self.show_overlay
             || self.modal.is_some()
             || self.pane_pick.is_some()
@@ -3260,7 +3277,9 @@ impl AppCore {
                         let preview: String = url.chars().take(48).collect();
                         self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                     }
-                } else if self.modifiers.ctrl && self.last_link_query == Some((pane, row, col)) {
+                } else if self.link_modifier_held()
+                    && self.last_link_query == Some((pane, row, col))
+                {
                     if let Some(u) = uri {
                         let (_, start_col, end_col) = self
                             .frames
@@ -3426,7 +3445,7 @@ impl AppCore {
                 });
                 apply_wire_update(frame, upd);
                 self.refresh_copy_mode(pane_id);
-                if self.modifiers.ctrl
+                if self.link_modifier_held()
                     && self
                         .hovered_link
                         .as_ref()
@@ -4799,7 +4818,8 @@ impl AppCore {
                             (row, target.start_col),
                             SelectionMode::Char,
                         ));
-                        cm.cursor = (row, target.end_col);
+                        let rows_down = u64::from(target.end_row.saturating_sub(target.row));
+                        cm.cursor = (row + rows_down, target.end_col);
                     }
                     cm
                 });
@@ -6767,8 +6787,9 @@ impl AppCore {
                     self.send_focus_pane(pane);
                 }
 
-                // Ctrl+Left-Click opens an OSC 8 hyperlink or plain-text URL directly.
-                if button == PointerButton::Left && self.modifiers.ctrl {
+                // A left click with the link modifier held (Ctrl unless `[mouse] link_modifier`
+                // says otherwise) opens an OSC 8 hyperlink or plain-text URL directly.
+                if button == PointerButton::Left && self.link_modifier_held() {
                     if let Some((query_col, _, _)) = self
                         .frames
                         .get(&pane)

@@ -241,6 +241,49 @@ pub struct CopyModeConfig {
     pub exit_on_mouse_copy: bool,
 }
 
+/// The modifier that, held, makes a click open the link under the pointer
+/// (`[mouse] link_modifier`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkModifier {
+    #[default]
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+impl LinkModifier {
+    /// The names a config can give it, in the order the warning for a wrong one lists them.
+    pub const NAMES: [&'static str; 4] = ["ctrl", "alt", "shift", "super"];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "ctrl" => Some(Self::Ctrl),
+            "alt" => Some(Self::Alt),
+            "shift" => Some(Self::Shift),
+            "super" => Some(Self::Super),
+            _ => None,
+        }
+    }
+
+    /// The key as the GUI names it to the user, e.g. in `Ctrl+click`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ctrl => "Ctrl",
+            Self::Alt => "Alt",
+            Self::Shift => "Shift",
+            Self::Super => "Super",
+        }
+    }
+}
+
+/// `[mouse]`: what the pointer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseConfig {
+    /// `"ctrl"` (default), `"alt"`, `"shift"` or `"super"`.
+    pub link_modifier: LinkModifier,
+}
+
 /// Which panes flash jump and hints label when started from a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FlashScope {
@@ -763,6 +806,7 @@ pub struct Config {
     pub keys: KeysConfig,
     pub sidebar: SidebarConfig,
     pub copy_mode: CopyModeConfig,
+    pub mouse: MouseConfig,
     pub flash: FlashConfig,
     pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
@@ -788,6 +832,7 @@ impl Default for Config {
             keys: KeysConfig::default(),
             sidebar: SidebarConfig::default(),
             copy_mode: CopyModeConfig::default(),
+            mouse: MouseConfig::default(),
             flash: FlashConfig::default(),
             notifications: NotificationsConfig::default(),
             agents: AgentsConfig::default(),
@@ -987,6 +1032,13 @@ impl Config {
                         continue;
                     };
                     parse_copy_mode_section(tbl, &mut cfg.copy_mode, &mut warnings);
+                }
+                "mouse" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`mouse` must be a table".to_string());
+                        continue;
+                    };
+                    parse_mouse_section(tbl, &mut cfg.mouse, &mut warnings);
                 }
                 "flash" => {
                     let Some(tbl) = value.as_table() else {
@@ -1875,6 +1927,25 @@ fn parse_copy_mode_section(
     }
 }
 
+fn parse_mouse_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut MouseConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "link_modifier" => match v.as_str().and_then(LinkModifier::parse) {
+                Some(modifier) => out.link_modifier = modifier,
+                None => warnings.push(format!(
+                    "`mouse.link_modifier` must be one of: {}",
+                    LinkModifier::NAMES.join(", ")
+                )),
+            },
+            other => warnings.push(format!("unknown key `mouse.{other}`")),
+        }
+    }
+}
+
 fn parse_flash_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut FlashConfig,
@@ -2354,6 +2425,29 @@ mod tests {
         assert_eq!(clamped.window.width, 8192);
         assert_eq!(clamped.window.height, 8192);
         assert_eq!(clamped.sidebar.width_cols, 60);
+    }
+
+    #[test]
+    fn link_modifier_defaults_to_ctrl_and_parses() {
+        assert_eq!(Config::default().mouse.link_modifier, LinkModifier::Ctrl);
+        for name in LinkModifier::NAMES {
+            let toml = format!("[mouse]\nlink_modifier = \"{name}\"\n");
+            let (cfg, warnings) = Config::parse_toml(&toml).unwrap();
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+            assert_eq!(cfg.mouse.link_modifier.label().to_ascii_lowercase(), name);
+        }
+
+        // One name for each: the spellings a key binding takes are not names here.
+        let (cfg, warnings) =
+            Config::parse_toml("[mouse]\nlink_modifier = \"control\"\nbogus = 1\n").unwrap();
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown key `mouse.bogus`".to_string(),
+                "`mouse.link_modifier` must be one of: ctrl, alt, shift, super".to_string(),
+            ]
+        );
+        assert_eq!(cfg.mouse.link_modifier, LinkModifier::Ctrl);
     }
 
     #[test]

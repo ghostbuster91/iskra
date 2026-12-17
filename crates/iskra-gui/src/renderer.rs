@@ -1813,44 +1813,50 @@ impl GpuRenderer {
             let max_c = (vis_cols - 1) as u16;
             let crisp_fg = pack_rgba(colors.tab_active_fg);
             for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
-                if (target.row as usize) >= vis_rows || target.start_col > max_c {
-                    continue;
-                }
                 if let Some(pfx) = flash.label_prefix
                     && !target.label.starts_with(pfx)
                 {
                     continue;
                 }
-                let start_col = target.start_col;
-                let end_col = target.end_col.min(max_c);
-                let ty = origin_y + target.row as f32 * m.height;
-                let tx = origin_x + start_col as f32 * m.width;
-                let tw = (end_col.saturating_sub(start_col) + 1) as f32 * m.width;
-                // Crisp match highlight + accent bottom underline.
-                instances.push(Instance::solid(tx, ty, tw, m.height, colors.flash_match_bg));
-                instances.push(Instance::solid(
-                    tx,
-                    ty + m.height - 2.0,
-                    tw,
-                    2.0,
-                    colors.active_border,
-                ));
-                // Re-emit the pane's already cell-grid-snapped glyphs inside this match span
-                // above the dim veil so matched text stays razor-sharp and never drifts across
-                // a split border into an adjacent pane.
-                let span_x0 = tx - 1.0;
-                let span_x1 = (tx + tw).min(origin_x + pw) + 1.0;
-                let span_y0 = ty - 1.0;
-                let span_y1 = ty + m.height + 1.0;
-                for gi in glyph_inst_start..glyph_inst_end {
-                    let mut crisp = instances[gi];
-                    let gx = crisp.rect[0] + crisp.rect[2] * 0.5;
-                    let gy = crisp.rect[1] + crisp.rect[3] * 0.5;
-                    if gx >= span_x0 && gx <= span_x1 && gy >= span_y0 && gy <= span_y1 {
-                        if crisp.kind == KIND_GLYPH_MASK {
-                            crisp.color = crisp_fg;
+                // One strip per row: a hint token that a soft wrap carried over runs to the
+                // pane's edge and on from the start of the next row.
+                for row in target.row..=target.end_row {
+                    let Some((start_col, end_col)) = target.cols_on_row(row, frame.cols) else {
+                        continue;
+                    };
+                    if (row as usize) >= vis_rows || start_col > max_c {
+                        continue;
+                    }
+                    let end_col = end_col.min(max_c);
+                    let ty = origin_y + row as f32 * m.height;
+                    let tx = origin_x + start_col as f32 * m.width;
+                    let tw = (end_col.saturating_sub(start_col) + 1) as f32 * m.width;
+                    // Crisp match highlight + accent bottom underline.
+                    instances.push(Instance::solid(tx, ty, tw, m.height, colors.flash_match_bg));
+                    instances.push(Instance::solid(
+                        tx,
+                        ty + m.height - 2.0,
+                        tw,
+                        2.0,
+                        colors.active_border,
+                    ));
+                    // Re-emit the pane's already cell-grid-snapped glyphs inside this match span
+                    // above the dim veil so matched text stays razor-sharp and never drifts
+                    // across a split border into an adjacent pane.
+                    let span_x0 = tx - 1.0;
+                    let span_x1 = (tx + tw).min(origin_x + pw) + 1.0;
+                    let span_y0 = ty - 1.0;
+                    let span_y1 = ty + m.height + 1.0;
+                    for gi in glyph_inst_start..glyph_inst_end {
+                        let mut crisp = instances[gi];
+                        let gx = crisp.rect[0] + crisp.rect[2] * 0.5;
+                        let gy = crisp.rect[1] + crisp.rect[3] * 0.5;
+                        if gx >= span_x0 && gx <= span_x1 && gy >= span_y0 && gy <= span_y1 {
+                            if crisp.kind == KIND_GLYPH_MASK {
+                                crisp.color = crisp_fg;
+                            }
+                            instances.push(crisp);
                         }
-                        instances.push(crisp);
                     }
                 }
             }
@@ -3113,7 +3119,8 @@ impl GpuRenderer {
                         } else {
                             uri.to_string()
                         };
-                        format!("Ctrl+click: {truncated}")
+                        let modifier = chrome.config.mouse.link_modifier.label();
+                        format!("{modifier}+click: {truncated}")
                     } else {
                         format!(
                             "{prefix}pane:{}  kitty:0b{:05b}",

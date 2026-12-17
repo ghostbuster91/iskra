@@ -17,6 +17,7 @@
 ---@field keys? iskra.KeysConfig
 ---@field sidebar? iskra.SidebarConfig
 ---@field copy_mode? iskra.CopyModeConfig
+---@field mouse? iskra.MouseConfig
 ---@field flash? iskra.FlashConfig
 ---@field notifications? iskra.NotificationsConfig
 ---@field agents? iskra.AgentsConfig
@@ -93,6 +94,9 @@
 
 ---@class iskra.CopyModeConfig
 ---@field exit_on_mouse_copy? boolean
+
+---@class iskra.MouseConfig
+---@field link_modifier? "ctrl"|"alt"|"shift"|"super" Held while clicking a link to open it.
 
 ---@class iskra.FlashConfig
 ---@field scope? "window"|"pane"

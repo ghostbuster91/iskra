@@ -99,6 +99,11 @@ return {
     exit_on_mouse_copy = false,
   },
 
+  mouse = {
+    -- The modifier to hold while clicking a link to open it: "ctrl", "alt", "shift" or "super".
+    link_modifier = "ctrl",
+  },
+
   flash = {
     -- "window" (every visible pane) or "pane" (the focused one).
     scope = "window",

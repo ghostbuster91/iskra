@@ -109,6 +109,11 @@ width_cols = 28
 # Double- and triple-click always copy the word/line and exit Copy Mode.
 exit_on_mouse_copy = false
 
+[mouse]
+# The modifier to hold while clicking a link (OSC 8 or a plain URL) to open it:
+# "ctrl", "alt", "shift" or "super".
+link_modifier = "ctrl"
+
 [flash]
 # Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).
 scope = "window"

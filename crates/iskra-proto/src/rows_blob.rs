@@ -30,8 +30,11 @@
 //! - `0x50`: `Cell` (wide, spacer, grapheme cluster, or empty styled cell):
 //!   - Payload: `width: u8`, `flags: u16 LE`, `fg: [u8; 3]`, `[bg: 3B if flags & HAS_EXPLICIT_BG]`,
 //!     `text_len: u16 LE`, `text: [u8; text_len]`
+//!
+//! `flags` are the `WIRE_FLAG_*` bits. A row that goes on from a soft-wrapped one has
+//! `WIRE_FLAG_WRAP_CONTINUATION` on its first cell, so that cell is a run of its own.
 
-use crate::{WIRE_FLAG_HAS_EXPLICIT_BG, WireCellWidth, WireRgb};
+use crate::{WIRE_FLAG_HAS_EXPLICIT_BG, WIRE_FLAG_WRAP_CONTINUATION, WireCellWidth, WireRgb};
 
 const OP_BLANK_U8: u8 = 0x00;
 const OP_BLANK_U16: u8 = 0x01;
@@ -53,7 +56,7 @@ const OP_ASCII1_HAS_ATTRS: u8 = 0x02;
 
 const OP_CELL: u8 = 0x50;
 
-const WIRE_FLAGS_MASK: u16 = 0x03FF;
+const WIRE_FLAGS_MASK: u16 = 0x03FF | WIRE_FLAG_WRAP_CONTINUATION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StyleKey {
@@ -646,6 +649,58 @@ mod tests {
                     flags: expected_flags,
                     width: WireCellWidth::Wide,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wrap_continuation_mark_survives_on_the_cell_that_has_it() {
+        let mut blob = Vec::new();
+        let fg = WireRgb { r: 1, g: 2, b: 3 };
+        {
+            let mut w = RowBlobWriter::new(&mut blob);
+            w.begin_row(1);
+            w.write_single_ascii(b'a', fg, None, WIRE_FLAG_WRAP_CONTINUATION);
+            w.write_span(b"bc", true, fg, None, 0);
+            w.end_row();
+            // A blank first cell has no text to be a span of.
+            w.begin_row(2);
+            w.write_cell(
+                "",
+                fg,
+                None,
+                WIRE_FLAG_WRAP_CONTINUATION,
+                WireCellWidth::Narrow,
+            );
+            w.end_row();
+        }
+        let rows: Vec<Vec<BorrowedRun<'_>>> = RowBlobIter::new(&blob)
+            .map(|(_, runs)| runs.collect())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    BorrowedRun::SingleAscii {
+                        byte: b'a',
+                        fg,
+                        bg: None,
+                        flags: WIRE_FLAG_WRAP_CONTINUATION,
+                    },
+                    BorrowedRun::AsciiSpan {
+                        bytes: b"bc",
+                        fg,
+                        bg: None,
+                        flags: 0,
+                    },
+                ],
+                vec![BorrowedRun::Cell {
+                    text: "",
+                    fg,
+                    bg: None,
+                    flags: WIRE_FLAG_WRAP_CONTINUATION,
+                    width: WireCellWidth::Narrow,
+                }],
             ]
         );
     }

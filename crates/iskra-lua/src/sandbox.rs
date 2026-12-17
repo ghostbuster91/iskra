@@ -476,6 +476,7 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
         "terminal",
         "sidebar",
         "copy_mode",
+        "mouse",
         "flash",
         "graphics",
         "shader",

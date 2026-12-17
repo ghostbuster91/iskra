@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 48;
+pub const PROTOCOL_VERSION: u32 = 49;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -810,6 +810,9 @@ pub const WIRE_FLAG_STRIKETHROUGH: u16 = 1 << 5;
 pub const WIRE_FLAG_HAS_HYPERLINK: u16 = 1 << 6;
 pub const WIRE_FLAG_UNDERLINE_SHIFT: u16 = 7;
 pub const WIRE_FLAG_UNDERLINE_MASK: u16 = 0b111 << WIRE_FLAG_UNDERLINE_SHIFT;
+/// On a row's first cell: the row goes on from the one above, which soft-wrapped onto it. Bits
+/// `10..=11` stay free: a cell's width has them in `iskra_vt::Cell::flags`.
+pub const WIRE_FLAG_WRAP_CONTINUATION: u16 = 1 << 12;
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1617,7 +1620,7 @@ pub enum ClientMsg {
         pane: PaneId,
         row: u16,
         col: u16,
-        /// When `true`, client intends to open the URL (`Ctrl+click`); when `false`, hover preview.
+        /// When `true`, client intends to open the URL (a click with the link modifier held); when `false`, hover preview.
         open: bool,
     },
     /// Acknowledge rendering of a `WireFrameUpdate { seq, .. }` for 1-in-flight backpressure pacing.

@@ -78,12 +78,13 @@ impl Selection {
         Some((c0, c1))
     }
 
-    /// Extract selected cells as UTF-8 text with trailing spaces trimmed per line.
+    /// Extract selected cells as UTF-8 text with trailing spaces trimmed per line. A line the
+    /// terminal soft-wrapped comes out as the one line it is; a block is the grid's rows.
     pub fn extract_text(&self, frame: &Frame) -> String {
         let Some(((sr, _), (er, _))) = self.normalized_bounds(frame) else {
             return String::new();
         };
-        let mut lines = Vec::with_capacity((er - sr + 1) as usize);
+        let mut out = String::new();
         for row in sr..=er {
             let Some((c0, c1)) = self.row_span(frame, row) else {
                 continue;
@@ -101,9 +102,21 @@ impl Selection {
                     }
                 }
             }
-            lines.push(line.trim_end().to_string());
+            // The same rule as the server's `Terminal::extract_screen_range`, which yanks
+            // what is not all on screen.
+            let wraps = row < er
+                && self.mode != SelectionMode::Block
+                && frame.row_continues_previous(row + 1);
+            if wraps {
+                out.push_str(&line);
+            } else {
+                out.push_str(line.trim_end());
+                if row < er {
+                    out.push('\n');
+                }
+            }
         }
-        lines.join("\n")
+        out
     }
 }
 
@@ -185,6 +198,24 @@ mod tests {
         let frame = frame_from_lines(&["open /home/u/iskra now"], 30);
         let sel = Selection::new(PaneId(1), 0, 12, SelectionMode::Word);
         assert_eq!(sel.extract_text(&frame), "/home/u/iskra");
+    }
+
+    #[test]
+    fn a_soft_wrapped_line_is_copied_as_one_line() {
+        let mut frame = frame_from_lines(&["see /tmp/a", "-long/path", " ok", "next"], 10);
+        for row in [1, 2] {
+            frame.cells[row * 10].flags |= iskra_vt::CELL_FLAG_WRAP_CONTINUATION;
+        }
+        let mut sel = Selection::new(PaneId(1), 0, 4, SelectionMode::Char);
+        sel.update_head(1, 9);
+        assert_eq!(sel.extract_text(&frame), "/tmp/a-long/path");
+        let mut sel = Selection::new(PaneId(1), 0, 0, SelectionMode::Line);
+        sel.update_head(3, 0);
+        assert_eq!(sel.extract_text(&frame), "see /tmp/a-long/path ok\nnext");
+        // A block is cut out of the grid as it is.
+        let mut sel = Selection::new(PaneId(1), 0, 4, SelectionMode::Block);
+        sel.update_head(1, 5);
+        assert_eq!(sel.extract_text(&frame), "/t\ng/");
     }
 
     #[test]

@@ -409,6 +409,8 @@ pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
 pub const GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY: c_int = 0;
 
 // Row data & semantic prompt values (screen.h)
+pub const GHOSTTY_ROW_DATA_WRAP: c_int = 1;
+pub const GHOSTTY_ROW_DATA_WRAP_CONTINUATION: c_int = 2;
 pub const GHOSTTY_ROW_DATA_GRAPHEME: c_int = 3;
 pub const GHOSTTY_ROW_DATA_STYLED: c_int = 4;
 pub const GHOSTTY_ROW_DATA_HYPERLINK: c_int = 5;

@@ -28,6 +28,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
 | `Ctrl+Shift+R` | Reload Config |
 | `Ctrl+Shift+O` | Toggle Diagnostic Overlay |
+| `Ctrl`+click | Open the link under the pointer (an OSC 8 hyperlink or a plain URL), which is underlined while the key is held. Another key: `[mouse] link_modifier = "alt"`, `"shift"` or `"super"` |
 
 ## Leader Sequences (`Ctrl+b`, then key)
 

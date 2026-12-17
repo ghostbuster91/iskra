@@ -405,7 +405,7 @@ pub struct CursorState {
     pub color: Rgb,
 }
 
-/// Bitfield constants for [`Cell::flags`]. Bits `0..=9` match `iskra_proto::WIRE_FLAG_*`
+/// Bitfield constants for [`Cell::flags`]. Bits `0..=9` and `12` match `iskra_proto::WIRE_FLAG_*`
 /// 1:1 so wire flag conversion is a single bitmask (`flags & CELL_FLAG_WIRE_MASK`).
 pub const CELL_FLAG_HAS_EXPLICIT_BG: u16 = 1 << 0;
 pub const CELL_FLAG_BOLD: u16 = 1 << 1;
@@ -418,7 +418,11 @@ pub const CELL_FLAG_UNDERLINE_SHIFT: u16 = 7;
 pub const CELL_FLAG_UNDERLINE_MASK: u16 = 0b111 << CELL_FLAG_UNDERLINE_SHIFT;
 pub const CELL_FLAG_WIDTH_SHIFT: u16 = 10;
 pub const CELL_FLAG_WIDTH_MASK: u16 = 0b11 << CELL_FLAG_WIDTH_SHIFT;
-pub const CELL_FLAG_WIRE_MASK: u16 = 0x03FF;
+/// On a row's first cell: the row goes on from the one above, which soft-wrapped onto it. It
+/// says something about the row, and sits on a cell so that it travels with the row's cells
+/// (the wire, `row_copies`, the server's row shadow) and costs a row that did not wrap nothing.
+pub const CELL_FLAG_WRAP_CONTINUATION: u16 = 1 << 12;
+pub const CELL_FLAG_WIRE_MASK: u16 = 0x03FF | CELL_FLAG_WRAP_CONTINUATION;
 pub const CELL_FLAG_LINE_DECOR_MASK: u16 =
     CELL_FLAG_STRIKETHROUGH | CELL_FLAG_HAS_HYPERLINK | CELL_FLAG_UNDERLINE_MASK;
 const CELL_FLAG_HASH_STYLE_MASK: u16 =
@@ -549,6 +553,13 @@ impl Cell {
     #[inline]
     pub const fn width(&self) -> CellWidth {
         CellWidth::from_bits((self.flags & CELL_FLAG_WIDTH_MASK) >> CELL_FLAG_WIDTH_SHIFT)
+    }
+
+    /// Whether this cell, the first of its row, marks the row as going on from the one above
+    /// ([`CELL_FLAG_WRAP_CONTINUATION`]).
+    #[inline]
+    pub const fn wrap_continuation(&self) -> bool {
+        (self.flags & CELL_FLAG_WRAP_CONTINUATION) != 0
     }
 
     #[inline]
@@ -784,6 +795,12 @@ impl Frame {
         }
         let idx = row as usize * self.cols as usize + col as usize;
         self.cells.get(idx)
+    }
+
+    /// Whether `row` goes on from the row above it, which soft-wrapped: the two are one line of
+    /// what the program printed.
+    pub fn row_continues_previous(&self, row: u16) -> bool {
+        row > 0 && self.cell(row, 0).is_some_and(Cell::wrap_continuation)
     }
 
     #[inline]
@@ -2209,6 +2226,26 @@ impl Terminal {
         (res == ffi::GHOSTTY_SUCCESS).then_some(gref)
     }
 
+    /// Whether absolute screen `row` soft-wrapped: the line on it goes on in the next row.
+    fn row_soft_wraps(&self, row: u64) -> bool {
+        let Some(gref) = self.row_grid_ref(row) else {
+            return false;
+        };
+        let mut raw_row: ffi::GhosttyRow = 0;
+        if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
+            return false;
+        }
+        let mut wraps = false;
+        unsafe {
+            ffi::ghostty_row_get(
+                raw_row,
+                ffi::GHOSTTY_ROW_DATA_WRAP,
+                (&mut wraps as *mut bool).cast(),
+            );
+        }
+        wraps
+    }
+
     fn row_semantic_prompt(&self, row: u64) -> c_int {
         let Some(gref) = self.row_grid_ref(row) else {
             return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
@@ -2905,12 +2942,14 @@ impl Terminal {
         let b = (end_row.min(max_row), end_col.min(max_col));
         let ((sr, sc), (er, ec)) = if a <= b { (a, b) } else { (b, a) };
 
-        let mut lines = Vec::with_capacity((er - sr + 1) as usize);
+        let mut out = String::new();
         let (block_c0, block_c1) = if sc <= ec { (sc, ec) } else { (ec, sc) };
 
         for row in sr..=er {
             let Some(cells) = self.read_screen_row_cells(row) else {
-                lines.push(String::new());
+                if row < er {
+                    out.push('\n');
+                }
                 continue;
             };
             let (c0, c1) = match mode {
@@ -2935,9 +2974,18 @@ impl Terminal {
                     }
                 }
             }
-            lines.push(line.trim_end().to_string());
+            // A row that soft-wrapped goes on in the next one: no line ends here, and the
+            // blanks at its end are part of the line. A block is cut out of the grid as it is.
+            if row < er && mode != ExtractMode::Block && self.row_soft_wraps(row) {
+                out.push_str(&line);
+            } else {
+                out.push_str(line.trim_end());
+                if row < er {
+                    out.push('\n');
+                }
+            }
         }
-        lines.join("\n")
+        out
     }
 
     pub fn kitty_keyboard_flags(&self) -> u8 {
@@ -3455,9 +3503,10 @@ impl Terminal {
                 (&mut self.row_iter as *mut ffi::GhosttyRenderStateRowIterator).cast(),
             );
 
-            let row_meta_keys: [c_int; 2] = [
+            let row_meta_keys: [c_int; 3] = [
                 ffi::GHOSTTY_ROW_DATA_HYPERLINK,
                 ffi::GHOSTTY_ROW_DATA_STYLED,
+                ffi::GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
             ];
             let cell_keys_unstyled: [c_int; 3] = [
                 ffi::GHOSTTY_CELL_DATA_CONTENT_TAG,
@@ -3505,19 +3554,21 @@ impl Terminal {
                     let mut raw_row: ffi::GhosttyRow = 0;
                     let mut row_has_hyperlink = false;
                     let mut row_has_styled = true;
+                    let mut row_continues = false;
                     if ffi::ghostty_render_state_row_get(
                         self.row_iter,
                         ffi::GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
                         (&mut raw_row as *mut ffi::GhosttyRow).cast(),
                     ) == ffi::GHOSTTY_SUCCESS
                     {
-                        let mut vals: [*mut c_void; 2] = [
+                        let mut vals: [*mut c_void; 3] = [
                             (&mut row_has_hyperlink as *mut bool).cast(),
                             (&mut row_has_styled as *mut bool).cast(),
+                            (&mut row_continues as *mut bool).cast(),
                         ];
                         ffi::ghostty_row_get_multi(
                             raw_row,
-                            2,
+                            3,
                             row_meta_keys.as_ptr(),
                             vals.as_mut_ptr(),
                             ptr::null_mut(),
@@ -3806,6 +3857,11 @@ impl Terminal {
                         }
                     }
 
+                    // After the cells: a cell equal to the one before it is a clone of it, and
+                    // only the first one carries the mark.
+                    if row_continues && let Some(first) = row_cells_vec.first_mut() {
+                        first.flags |= CELL_FLAG_WRAP_CONTINUATION;
+                    }
                     dirty_rows.push((row_idx, row_cells_vec));
 
                     ffi::ghostty_render_state_row_set(
@@ -3917,6 +3973,61 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_a_line_soft_wrapped_onto_is_marked_as_its_continuation() {
+        let mut term = Terminal::new(10, 4, 10, 20).expect("terminal init");
+        // Thirteen characters on ten columns wrap; the line after a newline starts afresh.
+        term.vt_write(b"0123456789abc\r\nnext");
+        let frame = term.snapshot_frame();
+        assert!(!frame.row_continues_previous(0));
+        assert!(frame.row_continues_previous(1));
+        assert!(!frame.row_continues_previous(2));
+        // The mark is the row's, not the text's: the row hash the GUI shapes by ignores it.
+        let mut unmarked = frame.clone();
+        unmarked.cells[10].flags &= !CELL_FLAG_WRAP_CONTINUATION;
+        unmarked.refresh_row_metadata();
+        assert_eq!(unmarked.row_hash(1), frame.row_hash(1));
+
+        // A row that fills up reports the wrap once the next character lands on the next row.
+        let mut term = Terminal::new(10, 4, 10, 20).expect("terminal init");
+        term.vt_write(b"0123456789");
+        let full = term.snapshot_dirty(false).expect("first frame");
+        let mut frame = Frame::blank(full.cols, full.rows, full.default_fg, full.default_bg);
+        frame.apply_dirty_rows(full);
+        assert!(!frame.row_continues_previous(1));
+        term.vt_write(b"a");
+        frame.apply_dirty_rows(
+            term.snapshot_dirty(false)
+                .expect("the wrapped row is dirty"),
+        );
+        assert!(frame.row_continues_previous(1));
+
+        // Erasing the end of the first row cuts the line in two again.
+        term.vt_write(b"\x1b[1;5H\x1b[K");
+        frame.apply_dirty_rows(term.snapshot_dirty(false).expect("both rows are dirty"));
+        assert!(!frame.row_continues_previous(1));
+    }
+
+    #[test]
+    fn extracting_a_range_joins_the_rows_of_a_soft_wrapped_line() {
+        let mut term = Terminal::new(10, 4, 10, 20).expect("terminal init");
+        term.vt_write(b"see /tmp/a-long/path ok\r\nnext");
+        // `see /tmp/a` · `-long/path` · ` ok` · `next`
+        assert_eq!(
+            term.extract_screen_range(0, 4, 1, 9, ExtractMode::Char),
+            "/tmp/a-long/path"
+        );
+        assert_eq!(
+            term.extract_screen_range(0, 0, 3, 9, ExtractMode::Line),
+            "see /tmp/a-long/path ok\nnext"
+        );
+        // A block is the grid's columns, row by row.
+        assert_eq!(
+            term.extract_screen_range(0, 4, 1, 5, ExtractMode::Block),
+            "/t\ng/"
+        );
+    }
 
     #[test]
     fn writes_polish_utf8_and_reads_render_state() {
