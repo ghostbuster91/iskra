@@ -5,7 +5,8 @@
 //! - `iskra-proto` + `iskra-server` + `iskra-gui`: style-span wire encode, zero-copy `postcard` frame encode/decode, `apply_dirty_rows`
 //! - `iskra-gui::text::TextEngine`: precomputed row-hash hits, vertical scroll reuse, Telescope split-scroll (`ascii_cache`/`char_cache`/`run_cache`)
 //! - `iskra-server`: single-character `key-to-frame` round-trip latency (modeled on `buntec/key-to-photon`:
-//!   <https://github.com/buntec/key-to-photon>) and end-to-end PTY bursts under `FrameAck` pacing
+//!   <https://github.com/buntec/key-to-photon>), end-to-end PTY bursts under `FrameAck` pacing, one viewer
+//!   scrolling history while another types, and bursts with the only viewer parked in history
 //!
 //! Usage:
 //!   iskra-bench [--iters N] [--filter SUBSTR] [--save PATH] [--check BASELINE.json] [--max-regression PCT]
@@ -13,6 +14,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::hint::black_box;
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -20,7 +23,9 @@ use std::time::{Duration, Instant};
 use cosmic_text::FontSystem;
 use iskra_gui::client::apply_wire_update;
 use iskra_gui::text::TextEngine;
-use iskra_proto::framing::{FrameReader, encode_frame, read_frame_blocking, write_frame_blocking};
+use iskra_proto::framing::{
+    FrameReader, ReadStatus, encode_frame, read_frame_blocking, write_frame_blocking,
+};
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction, WireKeyEvent, WireViewport};
 use iskra_server::convert::dirty_frame_to_wire;
 use iskra_server::kitty::{ClientImages, PaneKitty};
@@ -1206,6 +1211,340 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
     )
 }
 
+/// A viewer for the benches that read more than one socket, or wait for something no frame
+/// carries: frames are applied and acknowledged as they arrive, as a GUI does. A frame left
+/// unacknowledged holds back the pane's next frame for every viewer (1-in-flight pacing), which
+/// is what a blocking read on one socket at a time would do to the other.
+struct BenchViewer {
+    stream: UnixStream,
+    reader: FrameReader,
+    out: Vec<u8>,
+    frame: Frame,
+    pane: PaneId,
+    /// `scrollbar.offset` of the latest frame.
+    offset: u64,
+    frames: usize,
+    bells: usize,
+}
+
+impl BenchViewer {
+    /// Attach to `session` (created if missing) at the bench grid size.
+    fn attach(srv: &TestServer, session: &str) -> Self {
+        let mut stream = srv.connect();
+        write_frame_blocking(
+            &mut stream,
+            &ClientMsg::Attach {
+                session: Some(session.to_string()),
+                viewport: WireViewport::for_grid(COLS, ROWS, CELL_W_PX, CELL_H_PX),
+            },
+        )
+        .expect("attach");
+        let pane = loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut stream).expect("attached") {
+                Some(ServerMsg::Attached { pane, .. }) => break pane,
+                Some(_) => {}
+                None => panic!("server closed before Attached"),
+            }
+        };
+        stream.set_nonblocking(true).expect("nonblocking");
+        Self {
+            stream,
+            reader: FrameReader::new(),
+            out: Vec::new(),
+            frame: Frame::blank(
+                COLS,
+                ROWS,
+                iskra_vt::Rgb::new(220, 215, 186),
+                iskra_vt::Rgb::new(31, 31, 40),
+            ),
+            pane,
+            offset: 0,
+            frames: 0,
+            bells: 0,
+        }
+    }
+
+    fn send(&mut self, msg: &ClientMsg) {
+        self.out.clear();
+        encode_frame(msg, &mut self.out).expect("encode");
+        let mut sent = 0;
+        while sent < self.out.len() {
+            match self.stream.write(&self.out[sent..]) {
+                Ok(n) => sent += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("send to server: {e}"),
+            }
+        }
+    }
+
+    fn send_text(&mut self, text: String) {
+        let pane = self.pane;
+        self.send(&ClientMsg::SendText {
+            pane,
+            text,
+            refuse_if_waiting: false,
+            bracketed: false,
+            require_bracketed: false,
+        });
+    }
+
+    /// Handle every message that has arrived. Returns whether there was one.
+    fn pump(&mut self) -> bool {
+        let mut progressed = false;
+        loop {
+            let status = self.reader.read_step(&mut self.stream).expect("read");
+            while let Some(msg) = self.reader.next_message::<ServerMsg>().expect("decode") {
+                progressed = true;
+                match msg {
+                    ServerMsg::FrameUpdate(upd) => {
+                        let seq = upd.seq;
+                        self.offset = upd.scrollbar.offset;
+                        self.frames += 1;
+                        apply_wire_update(&mut self.frame, upd);
+                        if seq != 0 {
+                            self.send(&ClientMsg::FrameAck { seq });
+                        }
+                    }
+                    ServerMsg::Bell { .. } => self.bells += 1,
+                    _ => {}
+                }
+            }
+            match status {
+                ReadStatus::BufferFull => {}
+                ReadStatus::WouldBlock => return progressed,
+                ReadStatus::Eof => panic!("server closed during bench"),
+            }
+        }
+    }
+
+    fn row_text(&self, row: usize) -> String {
+        let cols = self.frame.cols as usize;
+        self.frame.cells[row * cols..(row + 1) * cols]
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect()
+    }
+
+    fn screen_contains(&self, needle: &str) -> bool {
+        (0..self.frame.rows as usize).any(|r| self.row_text(r).contains(needle))
+    }
+
+    /// Whether the row the cursor is on contains `needle` (`false` with the cursor off screen).
+    fn cursor_row_contains(&self, needle: &str) -> bool {
+        self.frame
+            .cursor
+            .as_ref()
+            .is_some_and(|c| self.row_text(c.y as usize).contains(needle))
+    }
+}
+
+/// Pump every viewer until `done` holds. `done` is checked again only after a message arrived.
+fn pump_until(
+    what: &str,
+    viewers: &mut [&mut BenchViewer],
+    mut done: impl FnMut(&[&mut BenchViewer]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut check = true;
+    loop {
+        if check && done(viewers) {
+            return;
+        }
+        check = false;
+        for v in viewers.iter_mut() {
+            check |= v.pump();
+        }
+        if !check {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Two viewers of one pane: one moves its scroll position by a line inside history, then the
+/// other types a character. Returns the time until the first has the frame for its new position,
+/// and the time from the keystroke until the second has the echo on screen.
+///
+/// The second number is where a scroll by one viewer costs another: whatever the scroll left
+/// behind (a moved viewport, consumed dirty state) is paid by the next frame of live output.
+fn bench_server_scroll_two_viewers(iters: usize) -> (BenchResult, BenchResult) {
+    const WARMUP: usize = 10;
+    let runs = iters.clamp(20, 80);
+    let srv = TestServer::start();
+    let mut scroller = BenchViewer::attach(&srv, "bench-view");
+    let mut typist = BenchViewer::attach(&srv, "bench-view");
+    let pane = scroller.pane;
+    assert_eq!(typist.pane, pane, "both viewers attach to the same pane");
+
+    // 300 lines of history, then raw echo through `cat` as in the key-to-frame bench.
+    scroller.send_text(
+        "i=0; while [ $i -lt 300 ]; do \
+           printf '\\033[38;5;110mhistory\\033[0m line %03d -> foo::bar == baz\\n' \"$i\"; \
+           i=$((i+1)); \
+         done; stty -icanon echo; printf 'VIEW_%s\\n' READY; cat >/dev/null\n"
+            .to_string(),
+    );
+    pump_until(
+        "history and echo mode",
+        &mut [&mut scroller, &mut typist],
+        |v| v.iter().all(|v| v.screen_contains("VIEW_READY")),
+    );
+
+    let mut scroll_samples = Vec::with_capacity(runs);
+    let mut echo_samples = Vec::with_capacity(runs);
+    let mut typed = String::new();
+    for i in 0..(WARMUP + runs) {
+        // Two rows deep in history, a line apart, so the scrolled view never shows live rows.
+        let row = 10 + (i % 2) as u64;
+        let (key, ch) = if i % 2 == 0 {
+            (Key::KeyA, 'a')
+        } else {
+            (Key::KeyB, 'b')
+        };
+        typed.push(ch);
+
+        let t0 = Instant::now();
+        scroller.send(&ClientMsg::ScrollToRow { pane, row });
+        pump_until(
+            "the scrolled frame",
+            &mut [&mut scroller, &mut typist],
+            |v| v[0].offset == row,
+        );
+        let t1 = Instant::now();
+        typist.send(&ClientMsg::KeyInput {
+            pane,
+            event: WireKeyEvent {
+                action: WireKeyAction::Press,
+                key: key as i32,
+                mods: 0,
+                consumed_mods: 0,
+                composing: false,
+                utf8: Some(ch.to_string()),
+                unshifted_codepoint: ch as u32,
+            },
+        });
+        pump_until("the echo", &mut [&mut scroller, &mut typist], |v| {
+            v[1].cursor_row_contains(&typed)
+        });
+        let t2 = Instant::now();
+
+        if i >= WARMUP {
+            scroll_samples.push((t1 - t0).as_secs_f64() * 1_000_000.0);
+            echo_samples.push((t2 - t1).as_secs_f64() * 1_000_000.0);
+        }
+    }
+
+    let total = (WARMUP + runs) as f64;
+    let note = format!(
+        "avg frames/iter: scroller {:.1}, typist {:.1}",
+        scroller.frames as f64 / total,
+        typist.frames as f64 / total
+    );
+    drop(scroller);
+    drop(typist);
+    drop(srv);
+
+    (
+        summarize(
+            "server_scroll_line_two_viewers",
+            scroll_samples,
+            format!("ScrollToRow by 1 in history -> own frame; {note}"),
+        ),
+        summarize(
+            "server_echo_after_peer_scroll",
+            echo_samples,
+            format!("1-char echo to the other viewer after that scroll; {note}"),
+        ),
+    )
+}
+
+/// A burst of output in a pane whose only viewer is parked in history: the time from sending the
+/// command until the server has parsed all of it (a bell ends the burst, since a parked viewer
+/// never sees the last line).
+///
+/// With `pruned`, scrollback is short and already full and the viewer is parked at its top, so
+/// every line of output discards the row the viewer is on and its content keeps moving.
+fn bench_server_flood_parked_viewer(iters: usize, pruned: bool) -> BenchResult {
+    // 64 lines per `printf`, 100 times. Without `pruned`, every run together must stay below
+    // the default scrollback limit, or the parked row would start to be discarded halfway.
+    const LINES_PER_RUN: usize = 64 * 100;
+    let runs = (iters / 20).clamp(3, 8);
+    let srv = if pruned {
+        TestServer::start_with_config("[terminal]\nscrollback_lines = 2000\n")
+    } else {
+        TestServer::start()
+    };
+    let mut viewer = BenchViewer::attach(&srv, "bench-parked");
+    let pane = viewer.pane;
+
+    viewer.send_text(
+        "i=0; while [ $i -lt 300 ]; do \
+           printf 'history line %03d -> foo::bar == baz\\n' \"$i\"; \
+           i=$((i+1)); \
+         done; printf 'FLOOD_%s\\n' READY\n"
+            .to_string(),
+    );
+    pump_until("history", &mut [&mut viewer], |v| {
+        v[0].screen_contains("FLOOD_READY")
+    });
+    let parked_at = if pruned { 0 } else { 10 };
+    viewer.send(&ClientMsg::ScrollToRow {
+        pane,
+        row: parked_at,
+    });
+    pump_until("the parked frame", &mut [&mut viewer], |v| {
+        v[0].offset == parked_at
+    });
+
+    let mut samples = Vec::with_capacity(runs);
+    let mut total_frames = 0usize;
+    for run in 0..(1 + runs) {
+        let bells = viewer.bells;
+        let frames = viewer.frames;
+        let t0 = Instant::now();
+        viewer.send_text(
+            "s='flood line -> foo::bar == baz // sha256-abcdef0123456789\\n'; \
+             s=\"$s$s$s$s$s$s$s$s\"; s=\"$s$s$s$s$s$s$s$s\"; \
+             i=0; while [ $i -lt 100 ]; do printf \"$s\"; i=$((i+1)); done; printf '\\a'\n"
+                .to_string(),
+        );
+        pump_until("the bell after the flood", &mut [&mut viewer], |v| {
+            v[0].bells > bells
+        });
+        if run >= 1 {
+            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            total_frames += viewer.frames - frames;
+        }
+    }
+
+    drop(viewer);
+    drop(srv);
+
+    let (name, parked) = if pruned {
+        (
+            "server_flood_parked_viewer_pruned",
+            "top of a full 2000-line scrollback",
+        )
+    } else {
+        ("server_flood_parked_viewer", "history row 10")
+    };
+    summarize(
+        name,
+        samples,
+        format!(
+            "{LINES_PER_RUN} lines, viewer parked at {parked}, avg {:.1} frames/run",
+            total_frames as f64 / runs as f64
+        ),
+    )
+}
+
 fn serialize_json(results: &[BenchResult]) -> String {
     let mut out = String::from("{\n  \"benchmarks\": [\n");
     for (idx, r) in results.iter().enumerate() {
@@ -1548,6 +1887,25 @@ fn main() -> ExitCode {
     }
     if want("server_key_to_frame_single_char") {
         results.push(bench_server_key_to_frame(cfg.iters));
+    }
+    if want("server_scroll_line_two_viewers") || want("server_echo_after_peer_scroll") {
+        let (scroll, echo) = bench_server_scroll_two_viewers(cfg.iters);
+        if want("server_scroll_line_two_viewers") {
+            results.push(scroll);
+        }
+        if want("server_echo_after_peer_scroll") {
+            results.push(echo);
+        }
+    }
+    for pruned in [false, true] {
+        let name = if pruned {
+            "server_flood_parked_viewer_pruned"
+        } else {
+            "server_flood_parked_viewer"
+        };
+        if want(name) {
+            results.push(bench_server_flood_parked_viewer(cfg.iters, pruned));
+        }
     }
 
     println!(
