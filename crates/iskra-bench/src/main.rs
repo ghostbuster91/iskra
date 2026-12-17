@@ -1224,6 +1224,8 @@ struct BenchViewer {
     /// `scrollbar.offset` of the latest frame.
     offset: u64,
     frames: usize,
+    /// Encoded rows received, in bytes.
+    frame_bytes: usize,
     bells: usize,
 }
 
@@ -1260,6 +1262,7 @@ impl BenchViewer {
             pane,
             offset: 0,
             frames: 0,
+            frame_bytes: 0,
             bells: 0,
         }
     }
@@ -1307,6 +1310,7 @@ impl BenchViewer {
                         let seq = upd.seq;
                         self.offset = upd.scrollbar.offset;
                         self.frames += 1;
+                        self.frame_bytes += upd.rows_blob.len();
                         apply_wire_update(&mut self.frame, upd);
                         if seq != 0 {
                             self.send(&ClientMsg::FrameAck { seq });
@@ -1461,6 +1465,79 @@ fn bench_server_scroll_two_viewers(iters: usize) -> (BenchResult, BenchResult) {
             "server_echo_after_peer_scroll",
             echo_samples,
             format!("1-char echo to the other viewer after that scroll; {note}"),
+        ),
+    )
+}
+
+/// The usual way back from history: the only viewer scrolls three lines up, then types a
+/// character. The time from the keystroke until the echo is on its screen, which covers the
+/// frame that takes the viewer back to the bottom and the one with the echo.
+fn bench_server_type_after_scroll(iters: usize) -> BenchResult {
+    const WARMUP: usize = 10;
+    let runs = iters.clamp(20, 80);
+    let srv = TestServer::start();
+    let mut viewer = BenchViewer::attach(&srv, "bench-return");
+    let pane = viewer.pane;
+
+    viewer.send_text(
+        "i=0; while [ $i -lt 300 ]; do \
+           printf '\\033[38;5;110mhistory\\033[0m line %03d -> foo::bar == baz\\n' \"$i\"; \
+           i=$((i+1)); \
+         done; stty -icanon echo; printf 'RETURN_%s\\n' READY; cat >/dev/null\n"
+            .to_string(),
+    );
+    pump_until("history and echo mode", &mut [&mut viewer], |v| {
+        v[0].screen_contains("RETURN_READY")
+    });
+
+    let mut samples = Vec::with_capacity(runs);
+    let mut wire_bytes = 0usize;
+    let mut typed = String::new();
+    for i in 0..(WARMUP + runs) {
+        let (key, ch) = if i % 2 == 0 {
+            (Key::KeyA, 'a')
+        } else {
+            (Key::KeyB, 'b')
+        };
+        typed.push(ch);
+        let bottom = viewer.offset;
+        viewer.send(&ClientMsg::Scroll { pane, delta: -3 });
+        pump_until("three lines of history", &mut [&mut viewer], |v| {
+            v[0].offset + 3 == bottom
+        });
+
+        let bytes = viewer.frame_bytes;
+        let t0 = Instant::now();
+        viewer.send(&ClientMsg::KeyInput {
+            pane,
+            event: WireKeyEvent {
+                action: WireKeyAction::Press,
+                key: key as i32,
+                mods: 0,
+                consumed_mods: 0,
+                composing: false,
+                utf8: Some(ch.to_string()),
+                unshifted_codepoint: ch as u32,
+            },
+        });
+        pump_until("the echo", &mut [&mut viewer], |v| {
+            v[0].cursor_row_contains(&typed)
+        });
+        if i >= WARMUP {
+            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            wire_bytes += viewer.frame_bytes - bytes;
+        }
+    }
+
+    drop(viewer);
+    drop(srv);
+
+    summarize(
+        "server_type_after_scroll",
+        samples,
+        format!(
+            "3 lines up, then a 1-char echo; {:.1}KB of rows on the wire",
+            wire_bytes as f64 / runs as f64 / 1024.0
         ),
     )
 }
@@ -1896,6 +1973,9 @@ fn main() -> ExitCode {
         if want("server_echo_after_peer_scroll") {
             results.push(echo);
         }
+    }
+    if want("server_type_after_scroll") {
+        results.push(bench_server_type_after_scroll(cfg.iters));
     }
     for pruned in [false, true] {
         let name = if pruned {

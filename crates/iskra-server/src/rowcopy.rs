@@ -93,6 +93,26 @@ impl RowShadow {
         }
     }
 
+    /// The published rows as an update that carries every one of them, under `header` (a frame
+    /// without rows): what a receiver that holds other rows is sent to hold these, once its own
+    /// shadow has planned it. `None` unless every row is known at `header`'s size.
+    pub fn published(&self, header: DirtyFrame) -> Option<DirtyFrame> {
+        let complete = self.cols == header.cols
+            && self.rows.len() == usize::from(header.rows)
+            && self.rows.iter().all(|r| !r.is_empty());
+        complete.then(|| DirtyFrame {
+            full: false,
+            row_copies: Vec::new(),
+            dirty_rows: (0u16..).zip(self.rows.iter().cloned()).collect(),
+            ..header
+        })
+    }
+
+    /// Whether every row of the published screen is known.
+    pub fn is_complete(&self) -> bool {
+        !self.rows.is_empty() && self.rows.iter().all(|r| !r.is_empty())
+    }
+
     /// Plan row copies and unchanged-row elisions on `dirty` WITHOUT committing yet.
     /// Pair with [`Self::commit_owned`] after wire-encoding `dirty` so `dirty.dirty_rows` can be
     /// moved into the shadow in O(1) with zero `Cell::clone`s.

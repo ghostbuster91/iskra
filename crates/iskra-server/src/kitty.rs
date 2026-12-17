@@ -101,6 +101,11 @@ impl PaneKitty {
         &self.images
     }
 
+    /// The placements last published.
+    pub fn placements(&self) -> &[WirePlacement] {
+        &self.placements
+    }
+
     /// The same published placements, for one client that holds them and is about to be shown
     /// another part of the screen: the next [`Self::refresh`] recomputes them from the terminal.
     pub fn fork(&self) -> Self {

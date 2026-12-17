@@ -33,7 +33,8 @@ use iskra_proto::{
     WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
-    ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme, TurnMessage,
+    DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
+    TurnMessage,
 };
 
 use crate::convert::{
@@ -246,6 +247,32 @@ struct Pane {
 }
 
 impl Pane {
+    /// Snapshot what changed on the live screen since its last snapshot (every row with
+    /// `forced_full`), planned against the shared `RowShadow`: the rows to send every follower,
+    /// and the placements if those changed. `None` when nothing did. The caller commits the
+    /// frame with `row_shadow.commit_owned` once it is encoded.
+    fn snapshot_live(
+        &mut self,
+        forced_full: bool,
+    ) -> Option<(DirtyFrame, Option<Vec<iskra_proto::WirePlacement>>)> {
+        // After a scrolled view borrowed the viewport every row is snapshotted, and `RowShadow`
+        // finds the ones that changed.
+        let snapshot_full = forced_full || std::mem::take(&mut self.live_stale);
+        let dirty = self.terminal.snapshot_dirty(snapshot_full);
+        let placements = self
+            .kitty
+            .refresh(&mut self.terminal, dirty.is_some(), forced_full);
+        let mut dirty = match dirty {
+            Some(dirty) => dirty,
+            // Placement-only change (e.g. image retransmitted under an existing placement):
+            // ship a row-less header update instead of a full snapshot.
+            None if placements.is_some() => self.terminal.snapshot_header(),
+            None => return None,
+        };
+        self.row_shadow.plan(&mut dirty, forced_full);
+        Some((dirty, placements))
+    }
+
     /// Rows where agent turns start, sorted: stops for prompt jumps besides OSC 133 prompts.
     fn turn_rows(&self) -> Vec<u64> {
         self.turns
@@ -3741,14 +3768,16 @@ impl ServerState {
         .min(bottom);
 
         if target >= bottom {
-            // Back to following the pane. The client holds its view's rows, which the pane's
-            // shared `RowShadow` does not describe, so the followers get a full frame.
+            // Back to following the pane. A client that does not view it is sent every row
+            // when it starts to.
             let Some(mut view) = client.scrolled.remove(&pane_id) else {
                 return false;
             };
             view.release(&mut pane.terminal);
             self.scrolled_views = self.scrolled_views.saturating_sub(1);
-            self.send_full_frame_to_viewers(pane_id);
+            if viewing {
+                self.rejoin_followers(client_id, pane_id, view);
+            }
             return true;
         }
 
@@ -3783,6 +3812,101 @@ impl ServerState {
             self.send_view_frame(client_id, pane_id, ViewRefresh::Moved);
         }
         moved
+    }
+
+    /// Make `client_id`, whose scrolled `view` of `pane_id` was just dropped, one of the pane's
+    /// followers again: clients that hold the rows in the pane's shared `RowShadow`.
+    ///
+    /// The shared rows are first brought up to the terminal, which the other followers see as
+    /// the frame they were due anyway. The client is then sent those rows as a diff against the
+    /// ones its view left it with, so scrolling back down a few lines is row copies and nobody
+    /// else is sent anything on its account.
+    fn rejoin_followers(&mut self, client_id: ClientId, pane_id: PaneId, mut view: ScrolledView) {
+        let mut others = std::mem::take(&mut self.targets_scratch);
+        others.clear();
+        self.collect_pane_viewers(pane_id, &mut others);
+        others.retain(|cid| {
+            *cid != client_id
+                && self
+                    .clients
+                    .get(cid)
+                    .is_some_and(|c| !c.scrolled.contains_key(&pane_id))
+        });
+        if others.is_empty() {
+            // Nobody to send a frame: only the shared rows change, and the client's frame
+            // below carries what did.
+            if let Some(pane) = self.panes.get_mut(&pane_id)
+                && let Some((dirty, _)) = pane.snapshot_live(!pane.row_shadow.is_complete())
+            {
+                pane.row_shadow.commit_owned(dirty);
+                self.note_pane_frame_sent(pane_id);
+            }
+        } else if let Some(update) = self.build_frame_update(pane_id, FrameSnapshotMode::Dirty) {
+            self.send_pane_frame_to_clients(&others, update);
+            self.note_pane_frame_sent(pane_id);
+        }
+
+        let update = self.panes.get_mut(&pane_id).and_then(|pane| {
+            let header = pane.terminal.snapshot_header();
+            let mut rows = pane.row_shadow.published(header)?;
+            view.shadow.plan(&mut rows, false);
+            Some(dirty_frame_to_wire(
+                pane_id,
+                &rows,
+                pane.terminal.scrollbar(),
+                pane.terminal.kitty_keyboard_flags(),
+                pane.terminal.mouse_tracking_enabled(),
+                (!pane.title.is_empty()).then(|| pane.title.clone()),
+                Some(pane.kitty.placements().to_vec()),
+            ))
+        });
+        match update {
+            Some(update) => {
+                self.send_pane_frame_to_client(client_id, update);
+            }
+            // The shared rows are not all known, so there is nothing to diff against: every
+            // follower is sent a full frame, as when a client starts viewing the pane.
+            None => {
+                others.push(client_id);
+                if let Some(update) =
+                    self.build_frame_update(pane_id, FrameSnapshotMode::ForcedFull)
+                {
+                    self.send_pane_frame_to_clients(&others, update);
+                }
+            }
+        }
+        others.clear();
+        self.targets_scratch = others;
+    }
+
+    /// Send one frame to each of `targets`.
+    fn send_pane_frame_to_clients(
+        &mut self,
+        targets: &[ClientId],
+        update: iskra_proto::WireFrameUpdate,
+    ) {
+        let mut update = Some(update);
+        let last_idx = targets.len().saturating_sub(1);
+        for (idx, &cid) in targets.iter().enumerate() {
+            // Clone for all but the last client, which takes the original.
+            let msg = if idx == last_idx {
+                update.take()
+            } else {
+                update.clone()
+            };
+            let Some(msg) = msg else { break };
+            self.send_pane_frame_to_client(cid, msg);
+        }
+    }
+
+    /// A frame of `pane_id`'s output was just sent: the pacing of its next one starts here.
+    fn note_pane_frame_sent(&mut self, pane_id: PaneId) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.last_frame_sent_at = Some(Instant::now());
+            pane.immediate_flush_requested = false;
+            pane.output_settle_at = None;
+            pane.output_pending_since = None;
+        }
     }
 
     /// Send `client_id` what its scrolled view of `pane_id` shows, if it lacks any of it.
@@ -6221,21 +6345,7 @@ impl ServerState {
         mode: FrameSnapshotMode,
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
-        let forced_full = mode == FrameSnapshotMode::ForcedFull;
-        // After a scrolled view borrowed the viewport every row is snapshotted, and `RowShadow`
-        // finds the ones that changed.
-        let snapshot_full = forced_full || std::mem::take(&mut pane.live_stale);
-        let dirty = pane.terminal.snapshot_dirty(snapshot_full);
-        let placements = pane
-            .kitty
-            .refresh(&mut pane.terminal, dirty.is_some(), forced_full);
-        let mut dirty = match dirty {
-            Some(dirty) => dirty,
-            // Placement-only change (e.g. image retransmitted under an existing placement):
-            // ship a row-less header update instead of a full snapshot.
-            None if placements.is_some() => pane.terminal.snapshot_header(),
-            None => return None,
-        };
+        let (dirty, placements) = pane.snapshot_live(mode == FrameSnapshotMode::ForcedFull)?;
         let scrollbar = pane.terminal.scrollbar();
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
         let mouse_tracking = pane.terminal.mouse_tracking_enabled();
@@ -6244,7 +6354,6 @@ impl ServerState {
         } else {
             Some(pane.title.clone())
         };
-        pane.row_shadow.plan(&mut dirty, forced_full);
         let wire = dirty_frame_to_wire(
             pane.id,
             &dirty,
@@ -6395,18 +6504,7 @@ impl ServerState {
         if !targets.is_empty()
             && let Some(update) = self.build_frame_update(pane_id, FrameSnapshotMode::ForcedFull)
         {
-            let mut update = Some(update);
-            let last_idx = targets.len() - 1;
-            for (idx, &cid) in targets.iter().enumerate() {
-                // Clone for all but the last client, which takes the original.
-                let msg = if idx == last_idx {
-                    update.take()
-                } else {
-                    update.clone()
-                };
-                let Some(msg) = msg else { break };
-                self.send_pane_frame_to_client(cid, msg);
-            }
+            self.send_pane_frame_to_clients(&targets, update);
         }
         targets.clear();
         self.targets_scratch = targets;
@@ -6517,25 +6615,14 @@ impl ServerState {
         };
         let Some(update) = update else {
             // With nobody following, a view frame is the pane's frame as far as pacing goes.
-            if view_sent
-                && targets.is_empty()
-                && let Some(pane) = self.panes.get_mut(&pane_id)
-            {
-                pane.last_frame_sent_at = Some(Instant::now());
-                pane.immediate_flush_requested = false;
-                pane.output_settle_at = None;
-                pane.output_pending_since = None;
+            if view_sent && targets.is_empty() {
+                self.note_pane_frame_sent(pane_id);
             }
             targets.clear();
             self.targets_scratch = targets;
             return;
         };
-        if let Some(pane) = self.panes.get_mut(&pane_id) {
-            pane.last_frame_sent_at = Some(Instant::now());
-            pane.immediate_flush_requested = false;
-            pane.output_settle_at = None;
-            pane.output_pending_since = None;
-        }
+        self.note_pane_frame_sent(pane_id);
         let snap_ms = snap_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let (dirty_rows, total_rows, run_count) = if snap_ms.is_some() {
             (
@@ -11697,11 +11784,16 @@ mod tests {
         typist.send(&ClientMsg::Scroll { pane, delta: -12 });
         typist.pump_until("history", |v| v.top + 12 == v.total - ROWS);
         let typist_reading = typist.rows.clone();
+        let reader_full_frames = reader.full_frames;
         reader.send(&ClientMsg::Paste {
             pane,
             text: "echo pasted_$((40+2))".to_string(),
         });
         reader.pump_until("the bottom after a paste", at_bottom);
+        assert_eq!(
+            reader.full_frames, reader_full_frames,
+            "the way back to the bottom is a diff against the rows the client holds"
+        );
         type_line(&mut ctl, pane, "");
         reader.pump_until("the pasted command's output", |v| {
             v.shows("pasted_42") && at_bottom(v)
@@ -11711,9 +11803,18 @@ mod tests {
         assert_eq!(typist.rows, typist_reading);
         assert_mirror_matches_terminal(&typist, &mut ctl, "the typist's rows in history");
 
-        // Back at the bottom, both hold the same rows again, and keep doing so.
+        // Back at the bottom, both hold the same rows again, and keep doing so. The reader,
+        // who was following all along, is sent nothing for it.
+        pump_until_mirror_matches_terminal(&mut reader, &mut ctl, "the reader's rows");
+        let (reader_frames, typist_full_frames) = (reader.frames, typist.full_frames);
         typist.send(&ClientMsg::ScrollBottom { pane });
         typist.pump_until("the bottom", |v| v.shows("pasted_42") && at_bottom(v));
+        assert_eq!(typist.full_frames, typist_full_frames);
+        settle(&mut reader);
+        assert_eq!(
+            reader.frames, reader_frames,
+            "a follower was sent a frame for another client's return"
+        );
         type_line(&mut ctl, pane, "echo both_$((40+2))");
         reader.pump_until("shared output", |v| v.shows("both_42") && at_bottom(v));
         typist.pump_until("shared output", |v| v.shows("both_42") && at_bottom(v));
