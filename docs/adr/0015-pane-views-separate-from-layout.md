@@ -34,10 +34,10 @@ Rex gets this flexibility by shipping the raw PTY stream and making every client
   - The built-in GUI is unchanged: it attaches, and the layout decides what it views.
 - **Tradeoffs:**
   - When a client starts viewing a pane, the pane's other viewers receive one extra full frame.
-  - Scroll position, focus, active tab and zoom stay shared. Two viewers of one pane scroll together. Per-client scroll needs a per-client snapshot of the same terminal and is not part of this decision.
+  - Scroll position, focus, active tab and zoom stay shared. Two viewers of one pane scroll together. Per-client scroll needs a per-client snapshot of the same terminal and is not part of this decision. (Amended 2026-12-17: scroll position is per client, [ADR-0027](0027-per-client-scroll-position.md).)
   - A pane has one size. Two views that want different sizes of the same pane cannot both have them; the layout's size wins.
   - Sessions remain the unit of layout, so a free-standing terminal costs a session (name, `MAX_SESSIONS`).
   - `PROTOCOL_VERSION` bumped to `30`. The protocol is still not a stable interface for third parties.
 - **Guardrails:**
-  - Never send a frame built by `build_frame_update` to a subset of the pane's viewers.
+  - Never send a frame built by `build_frame_update` to a subset of the pane's viewers. (Amended 2026-12-17: to a subset of the viewers that follow the pane. A viewer that scrolled is sent its own view, [ADR-0027](0027-per-client-scroll-position.md).)
   - Keep new frame routing in terms of viewers (`ClientConn::views`), not `attached_session`.

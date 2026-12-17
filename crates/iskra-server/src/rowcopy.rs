@@ -81,6 +81,18 @@ pub struct RowShadow {
 }
 
 impl RowShadow {
+    /// A shadow of the same published rows, for one receiver that holds them and is sent
+    /// updates of its own from here on (a client leaving the pane's shared frames for a
+    /// scrolled view).
+    pub fn fork(&self) -> Self {
+        Self {
+            cols: self.cols,
+            rows: self.rows.clone(),
+            hashes: self.hashes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Plan row copies and unchanged-row elisions on `dirty` WITHOUT committing yet.
     /// Pair with [`Self::commit_owned`] after wire-encoding `dirty` so `dirty.dirty_rows` can be
     /// moved into the shadow in O(1) with zero `Cell::clone`s.

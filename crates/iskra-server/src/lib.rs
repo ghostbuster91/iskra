@@ -26,6 +26,7 @@ pub mod status;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub mod testing;
 pub mod turns;
+mod view;
 
 use iskra_proto::PROTOCOL_VERSION;
 

@@ -2090,13 +2090,21 @@ impl Terminal {
 
     /// Look up the OSC 8 hyperlink URI at a 0-based viewport `(col, row)` cell, if present.
     pub fn hyperlink_at_viewport(&self, col: u16, row: u16) -> Option<String> {
+        self.hyperlink_at(ffi::GHOSTTY_POINT_TAG_VIEWPORT, col, u32::from(row))
+    }
+
+    /// Look up the OSC 8 hyperlink URI at column `col` of the absolute screen row `row` (as used
+    /// by [`Self::scrollbar`]), if present. Unlike [`Self::hyperlink_at_viewport`] it does not
+    /// depend on where the viewport is.
+    pub fn hyperlink_at_screen(&self, col: u16, row: u64) -> Option<String> {
+        self.hyperlink_at(ffi::GHOSTTY_POINT_TAG_SCREEN, col, u32::try_from(row).ok()?)
+    }
+
+    fn hyperlink_at(&self, tag: c_int, col: u16, row: u32) -> Option<String> {
         let point = ffi::GhosttyPoint {
-            tag: ffi::GHOSTTY_POINT_TAG_VIEWPORT,
+            tag,
             value: ffi::GhosttyPointValue {
-                coordinate: ffi::GhosttyPointCoordinate {
-                    x: col,
-                    y: u32::from(row),
-                },
+                coordinate: ffi::GhosttyPointCoordinate { x: col, y: row },
             },
         };
         let mut gref = ffi::GhosttyGridRef::default();
@@ -2147,22 +2155,27 @@ impl Terminal {
     /// Like [`Self::jump_to_prompt`], but the absolute screen rows in `extra` (sorted ascending,
     /// e.g. agent turn marks) are stops too.
     pub fn jump_to_anchor(&mut self, delta: isize, extra: &[u64]) -> bool {
-        if delta == 0 {
+        let Some(row) = self.jump_target(self.scrollbar().offset, delta, extra) else {
             return false;
-        }
-        let mut sb = ffi::GhosttyTerminalScrollbar::default();
-        let res = unsafe {
-            ffi::ghostty_terminal_get(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
-                (&mut sb as *mut ffi::GhosttyTerminalScrollbar).cast(),
-            )
         };
-        if res != ffi::GHOSTTY_SUCCESS || sb.total == 0 {
-            return false;
+        self.scroll_to_row(row);
+        true
+    }
+
+    /// Where a viewport whose top is the absolute screen row `from` lands when it jumps `delta`
+    /// stops (OSC 133 prompts and the rows in `extra`, sorted ascending): up for `delta < 0`,
+    /// down otherwise, and on to the bottom past the last stop. `None` when it would not move.
+    /// Nothing scrolls.
+    pub fn jump_target(&self, from: u64, delta: isize, extra: &[u64]) -> Option<u64> {
+        if delta == 0 {
+            return None;
+        }
+        let sb = self.scrollbar();
+        if sb.total == 0 {
+            return None;
         }
         let max_offset = sb.total.saturating_sub(sb.len);
-        let cur = sb.offset.min(max_offset);
+        let cur = from.min(max_offset);
 
         let target = self.anchor_from(cur, delta, extra);
         let target = if delta < 0 {
@@ -2173,21 +2186,7 @@ impl Terminal {
                 .map(|y| y.min(max_offset))
                 .or((cur < max_offset).then_some(max_offset))
         };
-
-        if let Some(row) = target
-            && row != cur
-        {
-            let behavior = ffi::GhosttyTerminalScrollViewport {
-                tag: ffi::GHOSTTY_SCROLL_VIEWPORT_ROW,
-                value: ffi::GhosttyTerminalScrollViewportValue { row: row as usize },
-            };
-            unsafe {
-                ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
-            }
-            true
-        } else {
-            false
-        }
+        target.filter(|row| *row != cur)
     }
 
     /// The `delta`-th OSC 133 prompt row (or row in `extra`, sorted ascending) above
@@ -2602,6 +2601,19 @@ impl Terminal {
         unsafe {
             ffi::ghostty_terminal_scroll_viewport(self.raw, behavior);
         }
+    }
+
+    /// Run `f` with the viewport's top at the absolute screen row `top`, then put the viewport
+    /// back on the active area. For reading a part of the screen that is not the one being
+    /// followed, e.g. one client's scrolled view.
+    ///
+    /// Moving the viewport loses track of which rows changed since the last snapshot, so the
+    /// next [`Self::snapshot_dirty`] of the active area must be called with `force_full`.
+    pub fn with_viewport_at<R>(&mut self, top: u64, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.scroll_to_row(top);
+        let out = f(self);
+        self.scroll_bottom();
+        out
     }
 
     /// Query the current scrollbar geometry (total rows, viewport top offset, viewport height).
@@ -4387,6 +4399,54 @@ mod tests {
         assert!((4_000..=6_000).contains(&total), "kept {total} rows");
         let total = filled(0).scrollbar().total;
         assert_eq!(total, 50, "no scrollback");
+    }
+
+    #[test]
+    fn history_is_read_and_searched_for_stops_with_the_viewport_left_on_the_active_area() {
+        let mut term = Terminal::new(32, 4, 10, 20).expect("terminal init");
+        term.vt_write(
+            b"\x1b]133;A\x07first$ \x1b]133;B\x07\x1b]8;;https://example.org/a\x07link\x1b]8;;\x07\r\n",
+        );
+        for i in 0..10 {
+            term.vt_write(format!("line {i:02}\r\n").as_bytes());
+        }
+        let row_text = |frame: &DirtyFrame, y: usize| -> String {
+            frame.dirty_rows[y]
+                .1
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect()
+        };
+        let live_before = term.snapshot_dirty(true).expect("full frame");
+
+        let (view, sb) = term.with_viewport_at(0, |t| {
+            (t.snapshot_dirty(true).expect("full frame"), t.scrollbar())
+        });
+        assert_eq!(sb.offset, 0);
+        assert!(row_text(&view, 0).starts_with("first$"));
+        assert!(view.cursor.is_none(), "the cursor is below the view");
+        assert!(term.viewport_active());
+        let live_after = term.snapshot_dirty(true).expect("full frame");
+        assert_eq!(live_after.cursor, live_before.cursor);
+        for y in 0..4 {
+            assert_eq!(row_text(&live_after, y), row_text(&live_before, y));
+        }
+        assert!(row_text(&live_after, 2).starts_with("line 09"));
+
+        assert_eq!(
+            term.hyperlink_at_screen(8, 0).as_deref(),
+            Some("https://example.org/a")
+        );
+        assert_eq!(term.hyperlink_at_screen(0, 0), None);
+        assert_eq!(term.hyperlink_at_viewport(8, 0), None);
+
+        let bottom = sb.total - sb.len;
+        assert_eq!(term.jump_target(bottom, -1, &[]), Some(0));
+        assert_eq!(term.jump_target(bottom, -1, &[3]), Some(3));
+        assert_eq!(term.jump_target(0, -1, &[]), None);
+        assert_eq!(term.jump_target(0, 1, &[]), Some(bottom));
+        assert_eq!(term.jump_target(bottom, 1, &[]), None);
+        assert!(term.viewport_active());
     }
 
     #[test]

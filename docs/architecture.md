@@ -45,7 +45,9 @@ This document is the map: the design goals and how the processes and crates fit 
 
 **Geometry belongs to the server.** It computes every pane rectangle and resizes PTYs; the GUI only draws what it is told.
 
-**What a client sees is separate from the layout** ([ADR-0015](adr/0015-pane-views-separate-from-layout.md)). A pane is a PTY, a terminal and a grid of one size; the layout arranges and sizes panes; a view is the set of panes one client is sent frames for. The GUI's view is whatever the layout of its attached session shows. Any client can also watch single panes (`ClientMsg::WatchPane`) and size a session without a window (`ClientMsg::ResizeSession`), with no attach. Every frame built for a pane goes to all of its viewers.
+**What a client sees is separate from the layout** ([ADR-0015](adr/0015-pane-views-separate-from-layout.md)). A pane is a PTY, a terminal and a grid of one size; the layout arranges and sizes panes; a view is the set of panes one client is sent frames for. The GUI's view is whatever the layout of its attached session shows. Any client can also watch single panes (`ClientMsg::WatchPane`) and size a session without a window (`ClientMsg::ResizeSession`), with no attach. Every frame built for a pane's live screen goes to all the viewers that follow it.
+
+**Scroll position belongs to a client** ([ADR-0027](adr/0027-per-client-scroll-position.md)). The terminal's own viewport stays on the live screen. A client that scrolls into a pane's history gets a view of its own on the server: a tracked row, the rows that client holds, and frames built for it alone. Other viewers of the pane stay where they are, typing takes only the typist back to the bottom, and a view stays on the text it showed while output arrives.
 
 **Backpressure** is one frame in flight: the server sends the next `FrameUpdate` only after the GUI acknowledges the previous one, flushes interactive input immediately, and paces bursts at 4 ms. See [docs/performance.md](performance.md).
 

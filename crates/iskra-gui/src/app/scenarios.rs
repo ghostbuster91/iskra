@@ -1266,6 +1266,59 @@ fn the_wheel_scrolls_back_and_forward() {
 }
 
 #[test]
+fn each_window_keeps_its_own_place_in_a_panes_scrollback() {
+    let mut first = Harness::start("each_window_keeps_its_own_place_in_a_panes_scrollback");
+    first.type_text("seq 1 300\n");
+    first.wait_line("300");
+    let mut second = first.attach_another("each_window_keeps_its_own_place__second_window");
+    second.wait_line("300");
+    let (row, col) = first.locate_line("300");
+    let top = |screen: &str| {
+        screen
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse::<u32>().ok())
+    };
+
+    // The first window scrolls back. Output the second window asks for shows there, at the
+    // bottom, and leaves the first where it was reading.
+    let first_top = top(&first.screen()).expect("a number on the first row") - 15;
+    first.scroll(row, col, -5);
+    first.wait_screen("the first window fifteen lines further back", |screen| {
+        top(screen) == Some(first_top)
+    });
+    second.type_text("echo typed-in-second\n");
+    second.wait_line("typed-in-second");
+    first.pump();
+    assert_eq!(top(&first.screen()), Some(first_top));
+    assert!(!first.screen().contains("typed-in-second"));
+
+    // Typing takes a window back to the bottom, and only the window typed in.
+    let second_top = top(&second.screen()).expect("a number on the first row") - 15;
+    second.scroll(row, col, -5);
+    second.wait_screen("the second window fifteen lines further back", |screen| {
+        top(screen) == Some(second_top)
+    });
+    first.type_text("echo typed-in-first\n");
+    first.wait_line("typed-in-first");
+    assert!(first.screen().contains("typed-in-second"));
+    second.pump();
+    assert_eq!(top(&second.screen()), Some(second_top));
+    assert!(!second.screen().contains("typed-in-first"));
+
+    // Its view stayed on the rows it showed, so the new output put the bottom further away
+    // than the fifteen lines it scrolled back.
+    second.scroll(row, col, 5);
+    second.wait_screen("the second window short of the bottom", |screen| {
+        top(screen) == Some(second_top + 15)
+    });
+    let output = |screen: &str| screen.lines().any(|l| l.trim() == "typed-in-first");
+    assert!(!output(&second.screen()));
+    second.scroll(row, col, 1);
+    second.wait_line("typed-in-first");
+}
+
+#[test]
 fn keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amount() {
     let mut h = Harness::start(
         "keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amount",

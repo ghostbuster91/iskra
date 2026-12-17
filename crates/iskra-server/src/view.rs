@@ -1,0 +1,186 @@
+//! One client's scrolled view of a pane (ADR-0027).
+//!
+//! A client that follows a pane is sent the pane's live frames: built once for all followers and
+//! diffed against the pane's shared [`RowShadow`]. A client that scrolled into history is sent
+//! frames of its own instead, built from the rows under its view and diffed against the rows
+//! that one client holds. The terminal's own viewport stays on the active area.
+
+use iskra_vt::{DirtyFrame, MarkId, Rgb, Scrollbar, Terminal};
+
+use crate::kitty::PaneKitty;
+use crate::rowcopy::RowShadow;
+
+/// Where a view is after the terminal changed under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewPlace {
+    /// On the rows it was on. History rows do not change, so the view shows what it showed
+    /// unless it reaches into the active area (`shows_live_rows`).
+    Kept { shows_live_rows: bool },
+    /// Its rows were discarded with the scrollback above them: it is at the top of what is
+    /// left, on other rows.
+    Moved,
+    /// There is no history left above the active area to be in (alternate screen, cleared
+    /// scrollback, or the active area caught up with it).
+    Gone,
+}
+
+/// The part of the last frame sent for a view that is not rows.
+struct SentHeader {
+    cols: u16,
+    rows: u16,
+    default_fg: Rgb,
+    default_bg: Rgb,
+    top: u64,
+    total: u64,
+    kitty_flags: u8,
+    mouse_tracking: bool,
+    title: String,
+}
+
+/// A client's own position in a pane's scrollback, and what that client was last sent for it.
+pub(crate) struct ScrolledView {
+    /// Follows the view's top row through output, scrollback pruning and reflow. `None` when the
+    /// terminal has no marks left: the view then stays on a row number, and drifts when pruning
+    /// shifts the rows.
+    mark: Option<MarkId>,
+    /// Absolute screen row of the view's top when it was last placed.
+    top_row: u64,
+    /// The rows the client holds for the pane.
+    pub(crate) shadow: RowShadow,
+    /// The Kitty placements the client holds for the pane.
+    pub(crate) kitty: PaneKitty,
+    sent: Option<SentHeader>,
+}
+
+impl ScrolledView {
+    /// A view with its top on the absolute screen row `top`, for a client that holds the rows
+    /// in `shadow` and the placements in `kitty`.
+    pub(crate) fn new(term: &mut Terminal, top: u64, shadow: RowShadow, kitty: PaneKitty) -> Self {
+        Self {
+            mark: term.mark_screen_row(top),
+            top_row: top,
+            shadow,
+            kitty,
+            sent: None,
+        }
+    }
+
+    /// Put the view's top on the absolute screen row `top`.
+    pub(crate) fn set_top(&mut self, term: &mut Terminal, top: u64) {
+        self.release(term);
+        self.mark = term.mark_screen_row(top);
+        self.top_row = top;
+    }
+
+    /// Stop tracking the view's row. Call before dropping the view while its terminal lives.
+    pub(crate) fn release(&mut self, term: &mut Terminal) {
+        if let Some(mark) = self.mark.take() {
+            term.release_mark(mark);
+        }
+    }
+
+    /// Absolute screen row of the view's top right now.
+    pub(crate) fn top(&self, term: &Terminal) -> u64 {
+        self.mark
+            .and_then(|m| term.mark_row(m))
+            .unwrap_or(self.top_row)
+    }
+
+    /// Find the view again after the terminal changed.
+    pub(crate) fn place(&mut self, term: &mut Terminal) -> ViewPlace {
+        let sb = term.scrollbar();
+        let bottom = sb.total.saturating_sub(sb.len);
+        let mut moved = false;
+        if let Some(mark) = self.mark {
+            match term.mark_row(mark) {
+                Some(row) => self.top_row = row,
+                None => {
+                    self.release(term);
+                    self.top_row = 0;
+                    moved = true;
+                }
+            }
+        }
+        if self.top_row >= bottom {
+            return ViewPlace::Gone;
+        }
+        if moved {
+            self.mark = term.mark_screen_row(self.top_row);
+            return ViewPlace::Moved;
+        }
+        ViewPlace::Kept {
+            shows_live_rows: self.top_row + sb.len > bottom,
+        }
+    }
+
+    /// Record `frame`, a frame of rows about to be sent for this view.
+    pub(crate) fn sent_rows(
+        &mut self,
+        frame: &DirtyFrame,
+        scrollbar: Scrollbar,
+        kitty_flags: u8,
+        mouse_tracking: bool,
+        title: &str,
+    ) {
+        self.sent = Some(SentHeader {
+            cols: frame.cols,
+            rows: frame.rows,
+            default_fg: frame.default_fg,
+            default_bg: frame.default_bg,
+            top: scrollbar.offset,
+            total: scrollbar.total,
+            kitty_flags,
+            mouse_tracking,
+            title: title.to_string(),
+        });
+    }
+
+    /// A frame without rows for a view whose rows did not change, when what else a frame
+    /// carries did: the scrollbar (`total` rows, with the view's top where it is now) or the
+    /// pane's keyboard flags, mouse tracking or title. `None` when the client is up to date, or
+    /// was never sent rows to add a header to.
+    pub(crate) fn header_update(
+        &mut self,
+        total: u64,
+        kitty_flags: u8,
+        mouse_tracking: bool,
+        title: &str,
+    ) -> Option<(DirtyFrame, Scrollbar)> {
+        let top = self.top_row;
+        let sent = self.sent.as_mut()?;
+        if sent.top == top
+            && sent.total == total
+            && sent.kitty_flags == kitty_flags
+            && sent.mouse_tracking == mouse_tracking
+            && sent.title == title
+        {
+            return None;
+        }
+        sent.top = top;
+        sent.total = total;
+        sent.kitty_flags = kitty_flags;
+        sent.mouse_tracking = mouse_tracking;
+        if sent.title != title {
+            sent.title.clear();
+            sent.title.push_str(title);
+        }
+        Some((
+            DirtyFrame {
+                cols: sent.cols,
+                rows: sent.rows,
+                default_fg: sent.default_fg,
+                default_bg: sent.default_bg,
+                // The cursor is in the active area, which this view does not reach.
+                cursor: None,
+                full: false,
+                row_copies: Vec::new(),
+                dirty_rows: Vec::new(),
+            },
+            Scrollbar {
+                total,
+                offset: top,
+                len: u64::from(sent.rows),
+            },
+        ))
+    }
+}

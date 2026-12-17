@@ -49,6 +49,7 @@ use crate::pty::{Pty, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
 use crate::turns::{DoneTurn, PaneTurns, TurnAt};
+use crate::view::{ScrolledView, ViewPlace};
 
 type ClientId = u64;
 
@@ -131,12 +132,42 @@ fn pane_wait_duration(
 enum FrameSnapshotMode {
     /// Only dirty rows; library full redraws (scrolls) may reuse prior rows via `RowShadow`.
     Dirty,
-    /// Snapshot every row (e.g. viewport scrollback jump), but attached clients already hold the
-    /// prior frame so `RowShadow` may turn shifted rows into `row_copies`.
-    Scroll,
     /// Snapshot every row and send a real full frame (`full = true`, no `row_copies`): used when
     /// a client may hold no prior state (attach, tab switch, resize, theme change).
     ForcedFull,
+}
+
+/// Why a client's scrolled view of a pane is being looked at (see [`ScrolledView`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewRefresh {
+    /// The pane changed: send rows only if the view shows rows that can have.
+    PaneChanged,
+    /// The client moved the view: send its rows, as a diff against the ones it holds.
+    Moved,
+    /// The client may hold nothing (attach, tab switch, resize, theme change): send every row.
+    Forced,
+}
+
+/// What [`ServerState::send_view_frame`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewOutcome {
+    Sent,
+    /// The client already has what the view shows.
+    UpToDate,
+    /// The client has no scrolled view of the pane (any more): it follows the pane, and holds
+    /// rows the pane's shared `RowShadow` knows nothing about until it is sent a full frame.
+    Follows,
+}
+
+/// Where a client asks its view of a pane to go.
+#[derive(Clone, Copy)]
+enum ScrollTo {
+    Delta(isize),
+    Top,
+    Bottom,
+    Row(u64),
+    /// This many prompts or agent turns up (negative) or down.
+    Stop(isize),
 }
 
 /// Pacing interval for unprompted frames on a display refreshing at `millihertz`.
@@ -188,7 +219,9 @@ struct Pane {
     listed_outputs: Option<ListedOutputs>,
     /// Notes the user took on this pane's text, oldest first; every window shows the same ones.
     notes: Vec<WireNote>,
-    scrolled_up: bool,
+    /// A scrolled view borrowed the terminal's viewport since the last frame of the active area
+    /// (`Terminal::with_viewport_at`), so the next one must snapshot every row.
+    live_stale: bool,
     sync_deferred_since: Option<Instant>,
     last_frame_sent_at: Option<Instant>,
     /// End of the [`OUTPUT_SETTLE`] quiet period after the latest unprompted output (`None` = no
@@ -516,6 +549,8 @@ struct ClientConn {
     event_sub: Option<EventSubscription>,
     /// Panes whose frames this client asked for with `ClientMsg::WatchPane`.
     watched: Vec<PaneId>,
+    /// The panes this client scrolled into the history of. It follows every other pane.
+    scrolled: HashMap<PaneId, ScrolledView>,
     in_flight_frame: Option<(u64, Instant)>,
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
@@ -577,6 +612,9 @@ struct ServerState {
     client_msgs_scratch: Vec<(ClientMsg, usize)>,
     key_encode_scratch: Vec<u8>,
     targets_scratch: Vec<ClientId>,
+    /// Number of [`ClientConn::scrolled`] entries over all clients, so a frame for a pane nobody
+    /// scrolled costs one comparison to find that out.
+    scrolled_views: usize,
     next_session_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
@@ -692,6 +730,7 @@ impl ServerState {
             client_msgs_scratch: Vec::with_capacity(8),
             key_encode_scratch: Vec::with_capacity(128),
             targets_scratch: Vec::with_capacity(4),
+            scrolled_views: 0,
             next_session_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
@@ -758,6 +797,7 @@ impl ServerState {
                 subscribed_overview: false,
                 event_sub: None,
                 watched: Vec::new(),
+                scrolled: HashMap::new(),
                 in_flight_frame: None,
                 next_frame_seq: 1,
                 images: ClientImages::default(),
@@ -864,6 +904,12 @@ impl ServerState {
             }
             if let Some(token) = client.token {
                 self.loop_handle.remove(token);
+            }
+            self.scrolled_views = self.scrolled_views.saturating_sub(client.scrolled.len());
+            for (pane_id, mut view) in client.scrolled {
+                if let Some(p) = self.panes.get_mut(&pane_id) {
+                    view.release(&mut p.terminal);
+                }
             }
             client.attached_session
         } else {
@@ -1490,7 +1536,7 @@ impl ServerState {
                     self.broadcast_layout_and_frames(sid, true);
                 }
             }
-            ClientMsg::KeyInput { pane, event } => self.write_key(pane, &event),
+            ClientMsg::KeyInput { pane, event } => self.write_key(client_id, pane, &event),
             ClientMsg::MouseInput { pane, event } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let input = wire_to_mouse_input(&event);
@@ -1526,64 +1572,27 @@ impl ServerState {
                 }
             }
             ClientMsg::Paste { pane, text } => {
-                let mut need_scroll_redraw = false;
-                let mut had_input = false;
+                // Whoever pastes wants to see where it lands.
+                self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
                 if let Some(p) = self.panes.get_mut(&pane) {
-                    if p.scrolled_up {
-                        p.terminal.scroll_bottom();
-                        p.scrolled_up = false;
-                        need_scroll_redraw = true;
-                    }
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
-                        p.immediate_flush_requested = true;
-                        had_input = true;
-                    }
-                }
-                if need_scroll_redraw {
-                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
-                    if had_input && let Some(p) = self.panes.get_mut(&pane) {
                         p.immediate_flush_requested = true;
                     }
                 }
             }
             ClientMsg::Scroll { pane, delta } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    p.terminal.scroll_delta(delta);
-                    p.scrolled_up = !p.terminal.viewport_active();
-                }
-                self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
+                self.scroll_client_view(client_id, pane, ScrollTo::Delta(delta));
             }
             ClientMsg::ScrollTop { pane } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    p.terminal.scroll_top();
-                    p.scrolled_up = !p.terminal.viewport_active();
-                }
-                self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
+                self.scroll_client_view(client_id, pane, ScrollTo::Top);
             }
             ClientMsg::ScrollBottom { pane } => {
-                let was_scrolled = if let Some(p) = self.panes.get_mut(&pane) {
-                    if p.scrolled_up || !p.terminal.viewport_active() {
-                        p.terminal.scroll_bottom();
-                        p.scrolled_up = false;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if was_scrolled {
-                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
-                }
+                self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
             }
             ClientMsg::ScrollToRow { pane, row } => {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    p.terminal.scroll_to_row(row);
-                    p.scrolled_up = !p.terminal.viewport_active();
-                }
-                self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
+                self.scroll_client_view(client_id, pane, ScrollTo::Row(row));
             }
             ClientMsg::SearchScrollback {
                 pane,
@@ -1654,24 +1663,12 @@ impl ServerState {
                 self.finish_request(after);
             }
             ClientMsg::JumpPrompt { pane, delta } => {
-                let moved = if let Some(p) = self.panes.get_mut(&pane) {
-                    let anchors = p.turn_rows();
-                    let moved = p.terminal.jump_to_anchor(delta, &anchors);
-                    if moved {
-                        p.scrolled_up = !p.terminal.viewport_active();
-                    }
-                    moved
-                } else {
-                    false
-                };
+                let moved = self.scroll_client_view(client_id, pane, ScrollTo::Stop(delta));
                 if self.debug_osc {
                     eprintln!(
                         "[iskra:osc] pane={} jump_prompt delta={delta} moved={moved}",
                         pane.0
                     );
-                }
-                if moved {
-                    self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
                 }
             }
             ClientMsg::QueryCommandOutput {
@@ -1714,10 +1711,17 @@ impl ServerState {
                 col,
                 open,
             } => {
-                let uri = self
-                    .panes
-                    .get(&pane)
-                    .and_then(|p| p.terminal.hyperlink_at_viewport(col, row));
+                // `row` counts from the top of what this client is shown.
+                let view = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.scrolled.get(&pane));
+                let uri = self.panes.get(&pane).and_then(|p| match view {
+                    Some(view) => p
+                        .terminal
+                        .hyperlink_at_screen(col, view.top(&p.terminal) + u64::from(row)),
+                    None => p.terminal.hyperlink_at_viewport(col, row),
+                });
                 if self.debug_osc {
                     eprintln!(
                         "[iskra:osc] pane={} osc8 query ({row},{col}) open={open} uri={uri:?}",
@@ -2032,7 +2036,7 @@ impl ServerState {
                     return true;
                 };
                 if let Some(cur) = self.sessions.get(&sid).map(|s| s.focused_pane())
-                    && self.pass_key_through(cur, passthrough.as_ref())
+                    && self.pass_key_through(client_id, cur, passthrough.as_ref())
                 {
                     self.send_to_client(
                         client_id,
@@ -2138,7 +2142,7 @@ impl ServerState {
                     return true;
                 };
                 let target = pane.unwrap_or_else(|| self.sessions[&sid].focused_pane());
-                if self.pass_key_through(target, passthrough.as_ref()) {
+                if self.pass_key_through(client_id, target, passthrough.as_ref()) {
                     self.send_to_client(client_id, &ServerMsg::Ok);
                     return true;
                 }
@@ -3674,41 +3678,250 @@ impl ServerState {
         }
     }
 
-    /// Encode `event` with `pane`'s live keyboard modes and write it to the PTY.
-    fn write_key(&mut self, pane: PaneId, event: &WireKeyEvent) {
-        let mut need_scroll_redraw = false;
-        let mut had_input = false;
+    /// Encode `event` with `pane`'s live keyboard modes and write it to the PTY. `client_id`,
+    /// who pressed the key, is taken back to the bottom of the pane; nobody else is.
+    fn write_key(&mut self, client_id: ClientId, pane: PaneId, event: &WireKeyEvent) {
+        if self.scrolled_views > 0
+            && matches!(event.action, WireKeyAction::Press | WireKeyAction::Repeat)
+        {
+            self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
+        }
         if let Some(p) = self.panes.get_mut(&pane) {
-            if p.scrolled_up && matches!(event.action, WireKeyAction::Press | WireKeyAction::Repeat)
-            {
-                p.terminal.scroll_bottom();
-                p.scrolled_up = false;
-                need_scroll_redraw = true;
-            }
             let input = wire_to_key_input(event);
             p.terminal
                 .encode_key_into(&input, &mut self.key_encode_scratch);
             if !self.key_encode_scratch.is_empty() {
                 p.pty.queue_write(&self.key_encode_scratch);
                 p.immediate_flush_requested = true;
-                had_input = true;
                 if self.debug_render {
                     p.perf.key_inputs += 1;
                 }
             }
         }
-        if need_scroll_redraw {
-            self.broadcast_pane_frame(pane, FrameSnapshotMode::Scroll);
-            // Preserve 0 ms echo flush for the keystroke just written to the PTY.
-            if had_input && let Some(p) = self.panes.get_mut(&pane) {
-                p.immediate_flush_requested = true;
+    }
+
+    /// Move `client_id`'s view of `pane_id`, and send that client what the view now shows.
+    /// Other clients keep their own position (ADR-0027). Returns whether the view moved.
+    fn scroll_client_view(&mut self, client_id: ClientId, pane_id: PaneId, to: ScrollTo) -> bool {
+        let viewing = self.panes.get(&pane_id).is_some_and(|p| {
+            let shown = self.is_pane_visible(p.session_id, pane_id);
+            self.clients
+                .get(&client_id)
+                .is_some_and(|c| c.views(pane_id, p.session_id, shown))
+        });
+        let (Some(pane), Some(client)) = (
+            self.panes.get_mut(&pane_id),
+            self.clients.get_mut(&client_id),
+        ) else {
+            return false;
+        };
+        let sb = pane.terminal.scrollbar();
+        let bottom = sb.total.saturating_sub(sb.len);
+        let mut view = client.scrolled.get_mut(&pane_id);
+        let placed = view.as_mut().map(|v| v.place(&mut pane.terminal));
+        // A view with no history left to be in is at the bottom, whatever it was asked before.
+        let from = match placed {
+            Some(ViewPlace::Kept { .. } | ViewPlace::Moved) => {
+                view.as_ref().map_or(bottom, |v| v.top(&pane.terminal))
+            }
+            Some(ViewPlace::Gone) | None => bottom,
+        };
+        let target = match to {
+            ScrollTo::Delta(delta) => from.saturating_add_signed(delta as i64),
+            ScrollTo::Top => 0,
+            ScrollTo::Bottom => bottom,
+            ScrollTo::Row(row) => row,
+            ScrollTo::Stop(delta) => {
+                let stops = pane.turn_rows();
+                pane.terminal
+                    .jump_target(from, delta, &stops)
+                    .unwrap_or(from)
+            }
+        }
+        .min(bottom);
+
+        if target >= bottom {
+            // Back to following the pane. The client holds its view's rows, which the pane's
+            // shared `RowShadow` does not describe, so the followers get a full frame.
+            let Some(mut view) = client.scrolled.remove(&pane_id) else {
+                return false;
+            };
+            view.release(&mut pane.terminal);
+            self.scrolled_views = self.scrolled_views.saturating_sub(1);
+            self.send_full_frame_to_viewers(pane_id);
+            return true;
+        }
+
+        // Rows discarded from under the view put other rows in it, even if it is not asked to
+        // go anywhere now.
+        let mut stale = placed == Some(ViewPlace::Moved);
+        let moved = match view {
+            Some(view) => {
+                let moved = target != from;
+                if moved {
+                    view.set_top(&mut pane.terminal, target);
+                }
+                moved
+            }
+            None => {
+                // A viewer was sent the pane's shared frames until now, so it holds the rows
+                // and placements those describe. Anyone else holds nothing.
+                let (shadow, kitty) = if viewing {
+                    (pane.row_shadow.fork(), pane.kitty.fork())
+                } else {
+                    (RowShadow::default(), PaneKitty::default())
+                };
+                let view = ScrolledView::new(&mut pane.terminal, target, shadow, kitty);
+                client.scrolled.insert(pane_id, view);
+                self.scrolled_views += 1;
+                true
+            }
+        };
+        stale |= moved;
+        // A client that does not view the pane is sent every row of the view when it starts to.
+        if stale && viewing {
+            self.send_view_frame(client_id, pane_id, ViewRefresh::Moved);
+        }
+        moved
+    }
+
+    /// Send `client_id` what its scrolled view of `pane_id` shows, if it lacks any of it.
+    fn send_view_frame(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        refresh: ViewRefresh,
+    ) -> ViewOutcome {
+        let (Some(pane), Some(client)) = (
+            self.panes.get_mut(&pane_id),
+            self.clients.get_mut(&client_id),
+        ) else {
+            return ViewOutcome::Follows;
+        };
+        let Some(view) = client.scrolled.get_mut(&pane_id) else {
+            return ViewOutcome::Follows;
+        };
+        let rows_changed = match view.place(&mut pane.terminal) {
+            ViewPlace::Gone => {
+                if let Some(mut view) = client.scrolled.remove(&pane_id) {
+                    view.release(&mut pane.terminal);
+                }
+                self.scrolled_views = self.scrolled_views.saturating_sub(1);
+                return ViewOutcome::Follows;
+            }
+            ViewPlace::Moved => true,
+            ViewPlace::Kept { shows_live_rows } => {
+                shows_live_rows || refresh != ViewRefresh::PaneChanged
+            }
+        };
+        let kitty_flags = pane.terminal.kitty_keyboard_flags();
+        let mouse_tracking = pane.terminal.mouse_tracking_enabled();
+        let title = (!pane.title.is_empty()).then(|| pane.title.clone());
+        let update = if rows_changed {
+            let forced = refresh == ViewRefresh::Forced;
+            let top = view.top(&pane.terminal);
+            let kitty = &mut view.kitty;
+            let (dirty, scrollbar, placements) = pane.terminal.with_viewport_at(top, |term| {
+                let dirty = term.snapshot_dirty(true);
+                let placements = kitty.refresh(term, true, forced);
+                (dirty, term.scrollbar(), placements)
+            });
+            pane.live_stale = true;
+            let Some(mut dirty) = dirty else {
+                return ViewOutcome::UpToDate;
+            };
+            view.shadow.plan(&mut dirty, forced);
+            view.sent_rows(&dirty, scrollbar, kitty_flags, mouse_tracking, &pane.title);
+            let wire = dirty_frame_to_wire(
+                pane_id,
+                &dirty,
+                scrollbar,
+                kitty_flags,
+                mouse_tracking,
+                title,
+                placements,
+            );
+            view.shadow.commit_owned(dirty);
+            wire
+        } else {
+            let total = pane.terminal.scrollbar().total;
+            let Some((header, scrollbar)) =
+                view.header_update(total, kitty_flags, mouse_tracking, &pane.title)
+            else {
+                return ViewOutcome::UpToDate;
+            };
+            dirty_frame_to_wire(
+                pane_id,
+                &header,
+                scrollbar,
+                kitty_flags,
+                mouse_tracking,
+                title,
+                None,
+            )
+        };
+        self.send_pane_frame_to_client(client_id, update);
+        ViewOutcome::Sent
+    }
+
+    /// Send the clients in `targets` that scrolled `pane_id` what their views need, and take
+    /// them out of `targets`: what is left are the pane's followers. Returns whether a view
+    /// frame was sent, and whether one of the followers was scrolled until now and so needs a
+    /// full frame.
+    fn send_view_frames(
+        &mut self,
+        pane_id: PaneId,
+        targets: &mut Vec<ClientId>,
+        refresh: ViewRefresh,
+    ) -> (bool, bool) {
+        let (mut sent, mut unscrolled) = (false, false);
+        let mut i = 0;
+        while let Some(&cid) = targets.get(i) {
+            let scrolled = self
+                .clients
+                .get(&cid)
+                .is_some_and(|c| c.scrolled.contains_key(&pane_id));
+            if !scrolled {
+                i += 1;
+                continue;
+            }
+            match self.send_view_frame(cid, pane_id, refresh) {
+                ViewOutcome::Sent => {
+                    sent = true;
+                    targets.swap_remove(i);
+                }
+                ViewOutcome::UpToDate => {
+                    targets.swap_remove(i);
+                }
+                ViewOutcome::Follows => {
+                    unscrolled = true;
+                    i += 1;
+                }
+            }
+        }
+        (sent, unscrolled)
+    }
+
+    /// Forget every client's scrolled view of a pane that is gone.
+    fn drop_views_of_pane(&mut self, pane_id: PaneId) {
+        if self.scrolled_views == 0 {
+            return;
+        }
+        for c in self.clients.values_mut() {
+            if c.scrolled.remove(&pane_id).is_some() {
+                self.scrolled_views = self.scrolled_views.saturating_sub(1);
             }
         }
     }
 
     /// Write the passthrough key to `pane` when its foreground program is one the client named
     /// (ADR-0020). Reads `/proc` only for requests that carry a passthrough key.
-    fn pass_key_through(&mut self, pane: PaneId, passthrough: Option<&WirePassthrough>) -> bool {
+    fn pass_key_through(
+        &mut self,
+        client_id: ClientId,
+        pane: PaneId,
+        passthrough: Option<&WirePassthrough>,
+    ) -> bool {
         let Some(pt) = passthrough.filter(|pt| !pt.programs.is_empty()) else {
             return false;
         };
@@ -3718,7 +3931,7 @@ impl ServerState {
             .and_then(|p| p.pty.foreground_process())
             .is_some_and(|comm| runs_program(&comm, &pt.programs));
         if wants_key {
-            self.write_key(pane, &pt.key);
+            self.write_key(client_id, pane, &pt.key);
         }
         wants_key
     }
@@ -3949,7 +4162,7 @@ impl ServerState {
                 turns: None,
                 listed_outputs: None,
                 notes: Vec::new(),
-                scrolled_up: false,
+                live_stale: false,
                 sync_deferred_since: None,
                 last_frame_sent_at: None,
                 output_settle_at: None,
@@ -6008,11 +6221,14 @@ impl ServerState {
         mode: FrameSnapshotMode,
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
-        let snapshot_full = mode != FrameSnapshotMode::Dirty;
+        let forced_full = mode == FrameSnapshotMode::ForcedFull;
+        // After a scrolled view borrowed the viewport every row is snapshotted, and `RowShadow`
+        // finds the ones that changed.
+        let snapshot_full = forced_full || std::mem::take(&mut pane.live_stale);
         let dirty = pane.terminal.snapshot_dirty(snapshot_full);
         let placements = pane
             .kitty
-            .refresh(&mut pane.terminal, dirty.is_some(), snapshot_full);
+            .refresh(&mut pane.terminal, dirty.is_some(), forced_full);
         let mut dirty = match dirty {
             Some(dirty) => dirty,
             // Placement-only change (e.g. image retransmitted under an existing placement):
@@ -6028,8 +6244,7 @@ impl ServerState {
         } else {
             Some(pane.title.clone())
         };
-        pane.row_shadow
-            .plan(&mut dirty, mode == FrameSnapshotMode::ForcedFull);
+        pane.row_shadow.plan(&mut dirty, forced_full);
         let wire = dirty_frame_to_wire(
             pane.id,
             &dirty,
@@ -6059,9 +6274,14 @@ impl ServerState {
             (self.panes.get(&pane_id), self.clients.get_mut(&client_id))
         {
             let stream = Rc::clone(&client.stream);
+            // A scrolled view references the images under it, not the ones on the active area.
+            let kitty = client
+                .scrolled
+                .get(&pane_id)
+                .map_or(&pane.kitty, |view| &view.kitty);
             match client.images.sync_pane_into_writer(
                 pane_id,
-                &pane.kitty,
+                kitty,
                 &pane.terminal,
                 &mut client.writer,
                 |writer| {
@@ -6160,14 +6380,18 @@ impl ServerState {
 
     /// Build a forced full frame for `pane_id` and send it to every client that views the pane.
     ///
-    /// A pane's dirty flags and `RowShadow` are shared by its viewers, so the full frame one
+    /// A pane's dirty flags and `RowShadow` are shared by its followers, so the full frame one
     /// new viewer needs goes to all of them (ADR-0015). Sent to that client alone, the others
     /// would miss the rows this snapshot marks clean and later apply `row_copies` to rows they
-    /// never received. Leaves the pane's pacing state alone.
+    /// never received. A viewer that scrolled is sent every row of its own view instead
+    /// (ADR-0027). Leaves the pane's pacing state alone.
     fn send_full_frame_to_viewers(&mut self, pane_id: PaneId) {
         let mut targets = std::mem::take(&mut self.targets_scratch);
         targets.clear();
         self.collect_pane_viewers(pane_id, &mut targets);
+        if self.scrolled_views > 0 {
+            self.send_view_frames(pane_id, &mut targets, ViewRefresh::Forced);
+        }
         if !targets.is_empty()
             && let Some(update) = self.build_frame_update(pane_id, FrameSnapshotMode::ForcedFull)
         {
@@ -6270,7 +6494,39 @@ impl ServerState {
             return;
         }
         let snap_t0 = self.debug_render.then(Instant::now);
-        let Some(update) = self.build_frame_update(pane_id, mode) else {
+        // Viewers that scrolled are sent their own views; the rest follow the pane and share
+        // one frame of its active area (ADR-0027).
+        let mut mode = mode;
+        let mut view_sent = false;
+        if self.scrolled_views > 0 {
+            let refresh = if mode == FrameSnapshotMode::ForcedFull {
+                ViewRefresh::Forced
+            } else {
+                ViewRefresh::PaneChanged
+            };
+            let (sent, unscrolled) = self.send_view_frames(pane_id, &mut targets, refresh);
+            view_sent = sent;
+            if unscrolled {
+                mode = FrameSnapshotMode::ForcedFull;
+            }
+        }
+        let update = if targets.is_empty() {
+            None
+        } else {
+            self.build_frame_update(pane_id, mode)
+        };
+        let Some(update) = update else {
+            // With nobody following, a view frame is the pane's frame as far as pacing goes.
+            if view_sent
+                && targets.is_empty()
+                && let Some(pane) = self.panes.get_mut(&pane_id)
+            {
+                pane.last_frame_sent_at = Some(Instant::now());
+                pane.immediate_flush_requested = false;
+                pane.output_settle_at = None;
+                pane.output_pending_since = None;
+            }
+            targets.clear();
             self.targets_scratch = targets;
             return;
         };
@@ -6334,6 +6590,7 @@ impl ServerState {
         let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
         };
+        self.drop_views_of_pane(pane_id);
         if !pane.notes.is_empty() {
             let msg = ServerMsg::PaneNotes {
                 pane: pane_id,
@@ -6573,6 +6830,7 @@ impl ServerState {
             }
             self.end_watches(pid);
             self.dirty_panes.remove(&pid);
+            self.drop_views_of_pane(pid);
             let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
                 if !pane.notes.is_empty() {
                     let msg = ServerMsg::PaneNotes {
@@ -10938,7 +11196,15 @@ mod tests {
         pane: PaneId,
         size: (u16, u16),
         rows: Vec<String>,
+        /// Absolute screen row of the top row shown, and the rows there are in all.
+        top: u64,
+        total: u64,
+        frames: usize,
         full_frames: usize,
+        /// Images whose pixels were sent and not dropped since.
+        images: Vec<u32>,
+        /// `(image id, row)` of the placements shown.
+        placements: Vec<(u32, i32)>,
         bells: usize,
         clipboard: Vec<String>,
         ended: bool,
@@ -10951,7 +11217,12 @@ mod tests {
                 pane,
                 size: (0, 0),
                 rows: Vec::new(),
+                top: 0,
+                total: 0,
+                frames: 0,
                 full_frames: 0,
+                images: Vec::new(),
+                placements: Vec::new(),
                 bells: 0,
                 clipboard: Vec::new(),
                 ended: false,
@@ -10981,6 +11252,18 @@ mod tests {
                     }
                     assert_eq!(self.rows.len(), rows, "partial frame for rows never sent");
                     self.size = (upd.cols, upd.rows);
+                    self.top = upd.scrollbar.offset;
+                    self.total = upd.scrollbar.total;
+                    self.frames += 1;
+                    if let Some(placements) = &upd.placements {
+                        self.placements = placements.iter().map(|p| (p.image_id, p.row)).collect();
+                        for (image, _) in &self.placements {
+                            assert!(
+                                self.images.contains(image),
+                                "placement of an image not sent"
+                            );
+                        }
+                    }
                     for &(dst, src) in &upd.row_copies {
                         self.rows[dst as usize] = self.rows[src as usize].clone();
                     }
@@ -11006,6 +11289,16 @@ mod tests {
                 }
                 ServerMsg::Bell { pane } if pane == self.pane => {
                     self.bells += 1;
+                    None
+                }
+                ServerMsg::ImageData(chunk) if chunk.pane == self.pane => {
+                    if !self.images.contains(&chunk.image_id) {
+                        self.images.push(chunk.image_id);
+                    }
+                    None
+                }
+                ServerMsg::ImageDrop { pane, image_id } if pane == self.pane => {
+                    self.images.retain(|i| *i != image_id);
                     None
                 }
                 ServerMsg::ClipboardSet { pane, text } if pane == self.pane => {
@@ -11247,6 +11540,257 @@ mod tests {
             }
             other => panic!("expected Sessions, got {other:?}"),
         }
+    }
+
+    /// The rows `mirror` holds, and the ones the terminal has at the mirror's scroll position.
+    fn mirror_and_terminal_rows(
+        mirror: &PaneMirror,
+        ctl: &mut UnixStream,
+    ) -> (Vec<String>, Vec<String>) {
+        let text = match rpc(
+            ctl,
+            &ClientMsg::ExtractRange {
+                pane: mirror.pane,
+                start_row: mirror.top,
+                start_col: 0,
+                end_row: mirror.top + u64::from(mirror.size.1) - 1,
+                end_col: 0,
+                mode: iskra_proto::WireSelectionMode::Line,
+            },
+        ) {
+            ServerMsg::ExtractedText { text, .. } => text,
+            other => panic!("expected ExtractedText, got {other:?}"),
+        };
+        let mut want: Vec<String> = text.split('\n').map(|r| r.trim_end().to_string()).collect();
+        want.resize(mirror.rows.len(), String::new());
+        let got = mirror.rows.iter().map(|r| r.trim_end().to_string());
+        (got.collect(), want)
+    }
+
+    fn assert_mirror_matches_terminal(mirror: &PaneMirror, ctl: &mut UnixStream, what: &str) {
+        let (got, want) = mirror_and_terminal_rows(mirror, ctl);
+        assert_eq!(got, want, "{what}");
+    }
+
+    /// Apply what arrives until `mirror` holds the terminal's rows, for a mirror that follows a
+    /// pane whose last output (a prompt) changes no number a frame carries.
+    fn pump_until_mirror_matches_terminal(
+        mirror: &mut PaneMirror,
+        ctl: &mut UnixStream,
+        what: &str,
+    ) {
+        loop {
+            let (got, want) = mirror_and_terminal_rows(mirror, ctl);
+            if got == want {
+                return;
+            }
+            mirror.step(what);
+        }
+    }
+
+    #[test]
+    fn each_viewer_scrolls_its_own_view_of_a_pane() {
+        const ROWS: u64 = 6;
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "views".to_string(),
+                cols: 40,
+                rows: ROWS as u16,
+                cwd: None,
+                command: Vec::new(),
+                pinned: true,
+                hidden: true,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let viewer = |what: &str| {
+            let mut v = PaneMirror::new(srv.connect(), pane);
+            v.send(&ClientMsg::WatchPane {
+                pane,
+                enabled: true,
+            });
+            assert_eq!(v.reply(what), ServerMsg::Ok);
+            v
+        };
+        let mut reader = viewer("reader's watch");
+        let mut typist = viewer("typist's watch");
+        // A reply follows every frame the server sent this client before it: a way to see that
+        // none was sent.
+        let settle = |v: &mut PaneMirror| {
+            v.send(&ClientMsg::ListSessions);
+            assert!(matches!(v.reply("settle"), ServerMsg::Sessions(_)));
+        };
+        let at_bottom = |v: &PaneMirror| v.total > ROWS && v.top == v.total - ROWS;
+
+        // A hyperlinked line, then enough output to push it far into history.
+        type_line(
+            &mut ctl,
+            pane,
+            "printf '\\033]8;;https://example.org/x\\033\\\\LINK_%s\\033]8;;\\033\\\\\\n' HERE",
+        );
+        type_line(
+            &mut ctl,
+            pane,
+            "i=1; while [ $i -le 30 ]; do echo row_$i; i=$((i+1)); done",
+        );
+        reader.pump_until("output", |v| v.shows("row_30") && at_bottom(v));
+        typist.pump_until("output", |v| v.shows("row_30") && at_bottom(v));
+
+        // The reader scrolls up a line at a time until the link shows. Nothing moves for the
+        // typist.
+        let typist_frames = typist.frames;
+        while !reader.shows("LINK_HERE") {
+            let top = reader.top;
+            reader.send(&ClientMsg::Scroll { pane, delta: -1 });
+            reader.pump_until("a line of history", |v| v.top + 1 == top);
+            assert_mirror_matches_terminal(&reader, &mut ctl, "the reader's rows after a scroll");
+        }
+        settle(&mut typist);
+        assert_eq!(typist.frames, typist_frames, "the typist was sent a frame");
+        assert!(typist.shows("row_30") && at_bottom(&typist));
+        // A capture is of the live screen, wherever anybody reads.
+        let captured = srv.wait_capture_contains(pane, "row_30");
+        assert!(!captured.contains("LINK_HERE"), "captured: {captured:?}");
+
+        // A row and column mean the cell each client is shown there.
+        let (link_row, link_col) = reader
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, r)| r.find("LINK_HERE").map(|x| (y as u16, x as u16)))
+            .expect("the link is on screen");
+        let link_at = |v: &mut PaneMirror| {
+            v.send(&ClientMsg::QueryHyperlink {
+                pane,
+                row: link_row,
+                col: link_col,
+                open: false,
+            });
+            match v.reply("hyperlink") {
+                ServerMsg::HyperlinkUri { uri, .. } => uri,
+                other => panic!("expected HyperlinkUri, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            link_at(&mut reader).as_deref(),
+            Some("https://example.org/x")
+        );
+        assert_eq!(link_at(&mut typist), None);
+
+        // New output reaches the typist. The reader stays on the rows it was reading and learns
+        // only that there are more rows now.
+        let reading = reader.rows.clone();
+        type_line(&mut ctl, pane, "echo fresh_$((40+2))");
+        typist.pump_until("new output", |v| v.shows("fresh_42") && at_bottom(v));
+        let total = typist.total;
+        reader.pump_until("the new row count", |v| v.total == total);
+        assert_eq!(reader.rows, reading);
+        assert_mirror_matches_terminal(&reader, &mut ctl, "the reader's rows after new output");
+
+        // Now the typist reads history too, somewhere else, and the reader pastes a command:
+        // only the reader is taken back to the bottom.
+        typist.send(&ClientMsg::Scroll { pane, delta: -12 });
+        typist.pump_until("history", |v| v.top + 12 == v.total - ROWS);
+        let typist_reading = typist.rows.clone();
+        reader.send(&ClientMsg::Paste {
+            pane,
+            text: "echo pasted_$((40+2))".to_string(),
+        });
+        reader.pump_until("the bottom after a paste", at_bottom);
+        type_line(&mut ctl, pane, "");
+        reader.pump_until("the pasted command's output", |v| {
+            v.shows("pasted_42") && at_bottom(v)
+        });
+        let total = reader.total;
+        typist.pump_until("the new row count", |v| v.total == total);
+        assert_eq!(typist.rows, typist_reading);
+        assert_mirror_matches_terminal(&typist, &mut ctl, "the typist's rows in history");
+
+        // Back at the bottom, both hold the same rows again, and keep doing so.
+        typist.send(&ClientMsg::ScrollBottom { pane });
+        typist.pump_until("the bottom", |v| v.shows("pasted_42") && at_bottom(v));
+        type_line(&mut ctl, pane, "echo both_$((40+2))");
+        reader.pump_until("shared output", |v| v.shows("both_42") && at_bottom(v));
+        typist.pump_until("shared output", |v| v.shows("both_42") && at_bottom(v));
+        pump_until_mirror_matches_terminal(&mut reader, &mut ctl, "the reader's last rows");
+        pump_until_mirror_matches_terminal(&mut typist, &mut ctl, "the typist's last rows");
+        assert_eq!(reader.rows, typist.rows);
+    }
+
+    #[test]
+    fn a_scrolled_view_shows_the_images_under_it() {
+        const ROWS: u64 = 6;
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "view-images".to_string(),
+                cols: 40,
+                rows: ROWS as u16,
+                cwd: None,
+                command: Vec::new(),
+                pinned: true,
+                hidden: true,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let viewer = |what: &str| {
+            let mut v = PaneMirror::new(srv.connect(), pane);
+            v.send(&ClientMsg::WatchPane {
+                pane,
+                enabled: true,
+            });
+            assert_eq!(v.reply(what), ServerMsg::Ok);
+            v
+        };
+        let mut reader = viewer("reader's watch");
+        let mut follower = viewer("follower's watch");
+        let at_bottom = |v: &PaneMirror| v.total > ROWS && v.top == v.total - ROWS;
+
+        // A 2x2 image, then enough output to push it off the screen.
+        type_line(
+            &mut ctl,
+            pane,
+            "printf '\\033_Ga=T,f=32,s=2,v=2,i=77,q=2;/wAA/wD/AP8AAP//////gA==\\033\\\\'",
+        );
+        reader.pump_until("the image", |v| v.placements.len() == 1);
+        follower.pump_until("the image", |v| v.placements.len() == 1);
+        type_line(
+            &mut ctl,
+            pane,
+            "i=1; while [ $i -le 20 ]; do echo row_$i; i=$((i+1)); done",
+        );
+        let scrolled_off =
+            |v: &PaneMirror| v.shows("row_20") && at_bottom(v) && v.placements.is_empty();
+        reader.pump_until("the image scrolled off", scrolled_off);
+        follower.pump_until("the image scrolled off", scrolled_off);
+
+        // The reader scrolls back to it: the image is placed in its view, and moves with it.
+        while reader.placements.is_empty() {
+            let top = reader.top;
+            reader.send(&ClientMsg::Scroll { pane, delta: -1 });
+            reader.pump_until("a line of history", |v| v.top + 1 == top);
+        }
+        assert_eq!(reader.placements, vec![(77, 0)]);
+        let top = reader.top;
+        reader.send(&ClientMsg::Scroll { pane, delta: -1 });
+        reader.pump_until("another line of history", |v| v.top + 1 == top);
+        assert_eq!(reader.placements, vec![(77, 1)]);
+
+        // The follower still has none, and neither has the reader once back at the bottom.
+        follower.send(&ClientMsg::ListSessions);
+        assert!(matches!(follower.reply("settle"), ServerMsg::Sessions(_)));
+        assert!(follower.placements.is_empty());
+        reader.send(&ClientMsg::ScrollBottom { pane });
+        reader.pump_until("the bottom", scrolled_off);
     }
 
     #[test]

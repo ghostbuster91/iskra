@@ -101,6 +101,18 @@ impl PaneKitty {
         &self.images
     }
 
+    /// The same published placements, for one client that holds them and is about to be shown
+    /// another part of the screen: the next [`Self::refresh`] recomputes them from the terminal.
+    pub fn fork(&self) -> Self {
+        Self {
+            generation_seen: 0,
+            storage_has_placements: false,
+            placements: self.placements.clone(),
+            images: self.images.clone(),
+            scratch: Vec::new(),
+        }
+    }
+
     /// Recompute placements if anything that can move or change them happened.
     ///
     /// Returns the value for `WireFrameUpdate::placements`: `Some` when the

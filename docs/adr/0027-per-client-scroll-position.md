@@ -1,0 +1,44 @@
+# ADR-0027: Each Client Has Its Own Scroll Position
+
+- **Status:** Accepted
+- **Date:** 2026-12-17
+
+## Context
+
+A pane's scroll position was the viewport of its `libghostty-vt` terminal, and there is one of those per pane. `ClientMsg::Scroll*` and `JumpPrompt` moved it, and the frame that followed went to every viewer. [ADR-0015](0015-pane-views-separate-from-layout.md) made it possible for several clients to view one pane and left this as a tradeoff: two viewers scrolled together.
+
+That is wrong for the cases views were added for. One window reading history pulled a second window showing the same session away from its prompt. Typing in either threw both back to the bottom. A dashboard that watched an agent's pane lost its place whenever somebody scrolled the agent's own window.
+
+The pieces that made scrolling shared are the same ones that make frames cheap. `libghostty-vt` keeps one render state per terminal, which tracks the dirty rows of the one viewport. The pane's `RowShadow` remembers the rows last published to all viewers, so that one frame can be built once and sent to all of them.
+
+## Decision
+
+1. **A scroll position belongs to a client and a pane.** A client either **follows** a pane or has a **scrolled view** of it: a place in its history, kept on the server per `(client, pane)`. `Scroll`, `ScrollTop`, `ScrollBottom`, `ScrollToRow` and `JumpPrompt` keep their wire form and now mean "move my view". Nothing a client does to its view reaches another client.
+2. **The terminal's viewport stays on the active area.** Followers are sent the pane's live frames, built once for all of them against the pane's shared `RowShadow`, as before.
+3. **A scrolled view is sent frames of its own.** Its rows are read by moving the terminal's viewport to the view, taking a full snapshot, and moving it back (`Terminal::with_viewport_at`), then diffed against a `RowShadow` that belongs to the view, so a wheel tick still ships as `row_copies`. The view also keeps its own Kitty placements. Because the move loses the terminal's record of which rows were dirty, the pane's next live frame snapshots every row and lets the shared `RowShadow` find the ones that changed.
+4. **A view stays on its rows.** Its top is a tracked row (a mark), so output, scrollback pruning and reflow leave it on the text it showed. History rows do not change, so a parked view is sent rows again only when it reaches into the active area. Otherwise it is sent a frame without rows when the scrollbar numbers, the title, the keyboard flags or mouse tracking changed, and nothing when they did not.
+5. **Leaving and joining the followers goes through a frame that says what the client holds.** A follower that scrolls starts its view from a copy of the pane's shared `RowShadow` and placements, which describe what it holds. A view that returns to the bottom is dropped and every follower is sent a forced full frame, as when a client starts viewing a pane.
+6. **Typing takes the typist back.** A key press or a paste returns the client that sent it to the bottom of the pane. Other clients stay where they are.
+7. **When a view has nowhere to be, the client follows.** That is the alternate screen, a cleared scrollback, or the bottom catching up with the view. When the rows under a view are pruned, the view goes to the top of what is left.
+8. **Coordinates a client sends are in what that client is shown.** `QueryHyperlink` takes a row of the client's screen, so the server resolves it against that client's view.
+9. **A view lives as long as its client is connected and the pane exists.** It survives a tab or session switch, and the client is sent every row of it when it views the pane again. It does not survive a reconnect.
+
+## Consequences
+
+- **Pros:**
+  - Two windows, or a window and a watcher, read different parts of one pane with one VT parse.
+  - `iskra capture` without `--lines` always returns the live screen. It used to return wherever some window had left the pane scrolled.
+  - The GUI did not change: it already drew what its frames said and scrolled by asking.
+  - With nobody scrolled the frame path is the old one plus one comparison.
+- **Tradeoffs:**
+  - A frame for a scrolled view costs a full snapshot, as a scroll always did, and makes the pane's next live frame a full snapshot too. That is CPU on the server thread; the wire carries the same rows.
+  - A view that reaches into the active area, or sits at the top of a scrollback that is being pruned, is rebuilt with every frame of output.
+  - A client returning to the bottom costs every follower of the pane one full frame.
+  - A view holds a second copy of a screen of rows (`RowShadow`) and one tracked row. Marks are limited per terminal and shared with agent turns; a view that cannot get one stays on a row number and drifts when pruning shifts the rows.
+  - Colors an application changes at run time (OSC 4, 10, 11) reach a parked view only when its rows are next sent.
+  - `PROTOCOL_VERSION` is unchanged: no message changed form. A daemon from before this change shares scroll position as it always did.
+- **Guardrails:**
+  - Outside `Terminal::with_viewport_at`, never move a pane terminal's viewport.
+  - After `with_viewport_at`, the next snapshot of the active area is a full one (`Pane::live_stale`).
+  - A frame built by `build_frame_update` goes to all of the pane's followers and to no scrolled viewer. A view's frame goes to its one client. This replaces the first guardrail of ADR-0015.
+  - A client moves between following and a scrolled view only together with a frame diffed against what it holds, or a full one.

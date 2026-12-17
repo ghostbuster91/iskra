@@ -58,7 +58,9 @@ Core invariant (ADR-0001): **VT is parsed exactly once, on the server.** There i
 - `iskra-cli` — the `iskra` binary: mux verbs, `events --json`, `status`/`wait`/`send`/`capture`, `input`/`pick`, `set-status`, config/theme, and `iskra wt` (git worktree automation lives only here, never in the daemon). Defaults `--session`/`--pane` from injected `ISKRA_SOCKET`/`ISKRA_SESSION`/`ISKRA_PANE`/`ISKRA_TAB`.
 - `iskra-bench` — headless benchmark + JSON regression gate that drives the real server/VT/IPC/shaping code.
 
-Pane views (ADR-0015): a pane's frames go to its viewers, the clients whose attached session shows the pane plus the clients watching it (`ClientMsg::WatchPane`). A pane's dirty flags and `RowShadow` are shared, so a frame is never sent to only some viewers. Route frames and pacing by viewers (`ClientConn::views`), not by `attached_session`.
+Pane views (ADR-0015): a pane's frames go to its viewers, the clients whose attached session shows the pane plus the clients watching it (`ClientMsg::WatchPane`). A pane's dirty flags and `RowShadow` are shared, so a frame is never sent to only some of the viewers that follow the pane. Route frames and pacing by viewers (`ClientConn::views`), not by `attached_session`.
+
+Scroll position (ADR-0027) is per client. The terminal's viewport stays on the live screen; a client that scrolled has a `ScrolledView` (`crates/iskra-server/src/view.rs`) with its own tracked row, `RowShadow` and Kitty placements, and is sent frames built for it alone. Read rows away from the live screen only through `Terminal::with_viewport_at`, and snapshot the live screen in full afterwards (`Pane::live_stale`).
 
 Layout model (ADR-0004, `crates/iskra-server/src/layout.rs`): `Session → Tab (sparse numbered slots; closing one renumbers the rest to `1..N` unless `[terminal] renumber_tabs = false`) → SplitNode` binary tree, plus one floating popup layer. `SplitAxis::Horizontal` = left/right, `Vertical` = top/bottom (tmux convention). The server computes all pane rects and resizes PTYs; the GUI never decides geometry.
 
