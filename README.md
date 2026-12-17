@@ -28,7 +28,7 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 
 ## What you get
 
-- **Sessions that outlive the window.** Sessions, tabs with stable slot numbers, split trees, zoom and a floating popup layer, all owned by a per-user daemon. Close the window and your shells keep running.
+- **Sessions that outlive the window.** Sessions, numbered tabs, split trees, zoom and a floating popup layer, all owned by a per-user daemon. Close the window and your shells keep running.
 - **Modern protocols that just work.** Kitty keyboard and graphics, hyperlinks, clipboard, shell prompt marks and synchronized output, with no passthrough hacks, because nothing sits between the program and the parser.
 - **Agents at a glance.** A sidebar shows each agent as `working`, `waiting`, `stalled`, `done` or `error`. One key jumps to the next agent that needs you, desktop notifications carry an **Approve** button, and an Inbox collects approvals, questions and finished turns.
 - **Fork, review, hand off.** Fork an agent's conversation into a split or a fresh git worktree, have a second agent review the changes, and merge the worktree back, each on one key.

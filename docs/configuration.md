@@ -30,6 +30,9 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 [keys.direct]
 # "ctrl+shift+p" = "command_palette"      # "none" unbinds a default
 
+[terminal]
+renumber_tabs = true                      # closing a tab renumbers the ones left; false keeps their numbers
+
 [sidebar]
 enabled = false                           # agent sidebar on startup
 

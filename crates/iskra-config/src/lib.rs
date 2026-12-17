@@ -506,6 +506,9 @@ pub struct TerminalConfig {
     pub scrollback_lines: usize,
     pub shell: Option<String>,
     pub new_tab_cwd: NewTabCwd,
+    /// Closing a tab renumbers the ones left to `1..=N`, so their numbers have no gaps. `false`
+    /// leaves every tab the number it had.
+    pub renumber_tabs: bool,
 }
 
 impl Default for TerminalConfig {
@@ -514,6 +517,7 @@ impl Default for TerminalConfig {
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             shell: None,
             new_tab_cwd: NewTabCwd::Session,
+            renumber_tabs: true,
         }
     }
 }
@@ -853,6 +857,7 @@ impl Config {
             scrollback_lines: self.terminal.scrollback_lines,
             shell: self.terminal.shell.clone(),
             new_tab_cwd: self.terminal.new_tab_cwd,
+            renumber_tabs: self.terminal.renumber_tabs,
             graphics: self.graphics,
             stall_after: self.agents.stall_after,
         }
@@ -1067,7 +1072,8 @@ impl Config {
 }
 
 /// What the daemon takes from a config: colors for terminal color queries, the scrollback limit,
-/// the shell new panes run, Kitty graphics and the agent stall timeout. A client that evaluated a
+/// the shell new panes run, where new tabs start, whether closing a tab renumbers the rest, Kitty
+/// graphics and the agent stall timeout. A client that evaluated a
 /// `config.lua` sends it as `ClientMsg::ApplyServerConfig`, so the daemon never runs Lua
 /// (ADR-0022).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1077,6 +1083,7 @@ pub struct ServerSettings {
     pub scrollback_lines: usize,
     pub shell: Option<String>,
     pub new_tab_cwd: NewTabCwd,
+    pub renumber_tabs: bool,
     pub graphics: GraphicsConfig,
     pub stall_after: Option<Duration>,
 }
@@ -1088,6 +1095,7 @@ impl ServerSettings {
             scrollback_lines: self.scrollback_lines as u64,
             shell: self.shell.clone(),
             new_tab_cwd: self.new_tab_cwd.to_wire(),
+            renumber_tabs: self.renumber_tabs,
             graphics: self.graphics.to_wire(),
             stall_after_ms: self
                 .stall_after
@@ -1109,6 +1117,7 @@ impl ServerSettings {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             new_tab_cwd: NewTabCwd::from_wire(wire.new_tab_cwd),
+            renumber_tabs: wire.renumber_tabs,
             graphics: GraphicsConfig::from_wire(&wire.graphics),
             stall_after: wire
                 .stall_after_ms
@@ -1500,6 +1509,10 @@ fn parse_terminal_section(
                 None => warnings.push(
                     "`terminal.new_tab_cwd` must be \"session\", \"pane\", or \"home\"".to_string(),
                 ),
+            },
+            "renumber_tabs" => match v.as_bool() {
+                Some(b) => out.renumber_tabs = b,
+                None => warnings.push("`terminal.renumber_tabs` must be a boolean".to_string()),
             },
             other => warnings.push(format!("unknown key `terminal.{other}`")),
         }
@@ -2872,6 +2885,7 @@ runs = "htop"
         let toml = r#"
 [terminal]
 new_tab_cwd = "home"
+renumber_tabs = false
 
 [projects]
 dirs = ["~/workspace", "~/work"]
@@ -2886,6 +2900,8 @@ R = "set_session_cwd"
         let (cfg, warnings) = Config::parse_toml(toml).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.terminal.new_tab_cwd, NewTabCwd::Home);
+        assert!(!cfg.terminal.renumber_tabs);
+        assert!(Config::default().terminal.renumber_tabs, "on by default");
         assert_eq!(cfg.projects.dirs, vec!["~/workspace", "~/work"]);
         assert_eq!(cfg.projects.depth, 2);
         assert!(!cfg.projects.git_only);
@@ -2893,17 +2909,17 @@ R = "set_session_cwd"
         assert_eq!(cfg.keys.leader_bindings[0].1, ConfigAction::OpenProject);
         assert_eq!(cfg.keys.leader_bindings[1].1, ConfigAction::SetSessionCwd);
 
-        // Wire round-trip via ServerSettings preserves `new_tab_cwd`.
+        // Wire round-trip via ServerSettings preserves both.
         let wire = cfg.server_settings().to_wire();
-        assert_eq!(
-            ServerSettings::from_wire(&wire).new_tab_cwd,
-            NewTabCwd::Home
-        );
+        let back = ServerSettings::from_wire(&wire);
+        assert_eq!(back.new_tab_cwd, NewTabCwd::Home);
+        assert!(!back.renumber_tabs);
 
-        let (_, bad_warnings) =
-            Config::parse_toml("[terminal]\nnew_tab_cwd = \"nowhere\"\n[projects]\ndepth = 9\n")
-                .unwrap();
-        assert_eq!(bad_warnings.len(), 2, "{bad_warnings:?}");
+        let (_, bad_warnings) = Config::parse_toml(
+            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\n[projects]\ndepth = 9\n",
+        )
+        .unwrap();
+        assert_eq!(bad_warnings.len(), 3, "{bad_warnings:?}");
     }
 
     #[test]

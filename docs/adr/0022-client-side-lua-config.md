@@ -20,7 +20,7 @@ Three things constrain where it may run:
   resolution, keybinding parsing, warnings). A second validator for Lua would drift from it.
 - **The daemon reads part of the config.** It needs the theme (for color queries and cell
   colors), the scrollback limit, the shell for new panes, Kitty graphics settings and
-  `[agents] stall_after`. Until now it read them from the file itself.
+  `[agents] stall_after` (later also `[terminal] new_tab_cwd` and `renumber_tabs`). Until now it read them from the file itself.
 
 ## Decision
 

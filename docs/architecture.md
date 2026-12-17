@@ -70,7 +70,7 @@ This document is the map: the design goals and how the processes and crates fit 
 
 A **session** holds **tabs**, and each tab holds a binary tree of **splits** with panes at the leaves, plus one floating **popup** layer ([ADR-0004](adr/0004-mux-domain-and-layout-model.md), `crates/iskra-server/src/layout.rs`).
 
-- Tabs live in sparse, stable slots (`1`–`9`, `0` for 10) that are never renumbered when another tab closes.
+- Tabs live in numbered, sparse slots (`1`–`9`, `0` for 10): `Alt+5` opens tab 5 whether or not there is a tab 4. Closing a tab renumbers the ones left in its session to `1..N`, and each one that changed number reports `tab.moved`. With `[terminal] renumber_tabs = false` a tab keeps its number until it is moved.
 - `SplitAxis::Horizontal` means left/right and `Vertical` means top/bottom, as in `tmux`.
 - Splits divide the window in pixels, and each pane's grid is what fits inside `window.padding` on every side, so neighbouring panes' text never touches ([ADR-0013](adr/0013-pixel-layout-with-per-pane-padding.md)). Other windows on the session scale that layout to their own cell size.
 - Sessions survive the GUI: closing the window detaches, and starting the GUI again reattaches.

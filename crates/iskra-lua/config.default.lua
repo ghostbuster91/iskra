@@ -54,6 +54,8 @@ return {
     -- shell = "/run/current-system/sw/bin/zsh",
     -- "session" (use session root dir when set, else focused pane), "pane", or "home".
     new_tab_cwd = "session",
+    -- Closing a tab renumbers the ones left (1, 2, 3 without 2 become 1, 2); false keeps 1, 3.
+    renumber_tabs = true,
   },
 
   theme = {

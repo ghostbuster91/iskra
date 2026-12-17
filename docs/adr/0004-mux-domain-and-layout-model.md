@@ -16,6 +16,7 @@ Slice 1 established a 1-session = 1-pane daemon. To replace `tmux` and support `
 1. **Hierarchy:**
    - `Session { id, name, tabs: Vec<Tab>, active_tab_idx, floating: Option<FloatingPane>, viewport }`
    - `Tab { id, slot, name, tree: SplitNode, active_pane: PaneId }` — tabs are kept sorted by ascending `slot` (`1..=N`, sparse). `SelectTab { index, create_if_missing: true }` creates only the requested slot if absent; `NewTab` allocates the lowest free slot `>= 1`; closing a tab never renumbers remaining slots.
+   - *Amended 2026-12-17: closing a tab now renumbers the session's remaining tabs to `1..=N`, in their order, and emits `TabMoved` for each one whose slot changed, as `tmux`'s `renumber-windows` does. `[terminal] renumber_tabs = false` (`ServerSettings` / `WireServerConfig`, `PROTOCOL_VERSION` 46 → 47) keeps the slots stable as described above. Slots stay sparse otherwise: `SelectTab` and `MoveTab` can still leave gaps, and a tab's `TabId` (`ISKRA_TAB`) never changes.*
    - `SplitNode` is a pure algebraic binary tree (`Leaf(PaneId)` | `Split { axis, ratio, first, second }`) in `crates/iskra-server/src/layout.rs`, with ratios clamped to `[0.1, 0.9]`.
 2. **Axis Naming Convention:**
    - `SplitAxis::Horizontal` splits **left/right** (matching `tmux split-window -h` and `workmux`'s `split: horizontal`).

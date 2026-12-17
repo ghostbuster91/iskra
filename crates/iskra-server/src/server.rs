@@ -252,7 +252,8 @@ fn is_shell_name(comm: &str, started_as: &str) -> bool {
 
 struct Tab {
     id: TabId,
-    /// Stable 1-based sparse slot number (never renumbered when other tabs close).
+    /// 1-based slot number, sparse: `SelectTab` and `MoveTab` can leave gaps. Closing another
+    /// tab changes it only with `[terminal] renumber_tabs` (see [`Session::close_slot_gaps`]).
     slot: usize,
     name: String,
     /// `true` when explicitly named via `NewTab { name: Some(_) }` or `RenameTab`.
@@ -387,6 +388,17 @@ impl Session {
         }
         slot
     }
+
+    /// Renumber the tabs to `1..=N` in the order they are in, and return `(tab, old slot, new
+    /// slot)` for each one whose number changed.
+    fn close_slot_gaps(&mut self) -> Vec<(TabId, usize, usize)> {
+        self.tabs
+            .iter_mut()
+            .zip(1usize..)
+            .filter(|(t, slot)| t.slot != *slot)
+            .map(|(t, slot)| (t.id, std::mem::replace(&mut t.slot, slot), slot))
+            .collect()
+    }
 }
 
 /// Upper bound on queued outbound bytes for an unattached event-stream subscriber before we drop
@@ -519,6 +531,8 @@ struct ServerState {
     scrollback_lines: usize,
     config_shell: Option<String>,
     new_tab_cwd: NewTabCwd,
+    /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left in its session.
+    renumber_tabs: bool,
     graphics: KittyGraphicsOptions,
     /// `[agents] stall_after`: a `working` pane with no status report for this long is stalled.
     stall_after: Option<Duration>,
@@ -621,6 +635,7 @@ impl ServerState {
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
         let new_tab_cwd = cfg.terminal.new_tab_cwd;
+        let renumber_tabs = cfg.terminal.renumber_tabs;
         let graphics = graphics_options(&cfg.graphics);
         let stall_after = cfg.agents.stall_after;
         Self {
@@ -633,6 +648,7 @@ impl ServerState {
             scrollback_lines,
             config_shell,
             new_tab_cwd,
+            renumber_tabs,
             graphics,
             stall_after,
             sessions: HashMap::new(),
@@ -3656,11 +3672,13 @@ impl ServerState {
             scrollback_lines,
             shell,
             new_tab_cwd,
+            renumber_tabs,
             graphics,
             stall_after,
         } = settings;
         self.config_shell = shell;
         self.new_tab_cwd = new_tab_cwd;
+        self.renumber_tabs = renumber_tabs;
         self.set_stall_after(stall_after);
         let graphics = graphics_options(&graphics);
         let graphics_changed = graphics != self.graphics;
@@ -6279,7 +6297,9 @@ impl ServerState {
         let mut session_empty = false;
         let mut was_floating = false;
         let mut closed_tab: Option<(TabId, usize, String)> = None;
+        let mut renumbered: Vec<(TabId, usize, usize)> = Vec::new();
         let mut layout_changed_tab: Option<TabId> = None;
+        let renumber_tabs = self.renumber_tabs;
         if let Some(s) = self.sessions.get_mut(&sid) {
             if s.floating.as_ref().is_some_and(|f| f.pane_id == pane_id) {
                 s.floating = None;
@@ -6291,6 +6311,9 @@ impl ServerState {
                     RemoveOutcome::Empty => {
                         let removed = s.tabs.remove(tab_idx);
                         closed_tab = Some((removed.id, removed.slot, removed.name));
+                        if renumber_tabs {
+                            renumbered = s.close_slot_gaps();
+                        }
                         if s.tabs.is_empty() {
                             session_empty = true;
                         } else if tab_idx <= s.active_tab_idx {
@@ -6356,6 +6379,13 @@ impl ServerState {
                 tab: tid,
                 slot,
                 name,
+            });
+        }
+        for (tab, old_slot, new_slot) in renumbered {
+            self.emit_session_event(sid, || WireEventKind::TabMoved {
+                tab,
+                old_slot,
+                new_slot,
             });
         }
 
@@ -7943,7 +7973,7 @@ mod tests {
 
     #[test]
     fn sparse_stable_tab_slots_preserve_order_and_numbers() {
-        let srv = TestServer::start();
+        let srv = TestServer::start_with_config("[terminal]\nrenumber_tabs = false\n");
 
         let mut ctl = srv.connect();
         write_frame_blocking(
@@ -8060,6 +8090,137 @@ mod tests {
             other => panic!("expected PaneCreated, got {other:?}"),
         }
         assert_eq!(get_slots(&mut c2), (vec![1, 2, 5, 10], 2));
+    }
+
+    #[test]
+    fn closing_a_tab_renumbers_the_tabs_left_unless_turned_off() {
+        let srv = TestServer::start();
+        let session = || Some("renum".to_string());
+
+        let mut gui = srv.connect();
+        assert!(matches!(
+            rpc(
+                &mut gui,
+                &ClientMsg::Attach {
+                    session: session(),
+                    viewport: WireViewport::for_grid(80, 24, 10, 20),
+                },
+            ),
+            ServerMsg::Attached { .. }
+        ));
+        let mut sub = srv.connect();
+        assert_eq!(
+            rpc(
+                &mut sub,
+                &ClientMsg::SubscribeEvents {
+                    enabled: true,
+                    session: None,
+                    filters: vec!["tab.moved".to_string()],
+                },
+            ),
+            ServerMsg::Ok
+        );
+        let mut moved = move || match read_frame_blocking::<_, ServerMsg>(&mut sub).unwrap() {
+            Some(ServerMsg::Event(ev)) => match ev.kind {
+                WireEventKind::TabMoved {
+                    tab,
+                    old_slot,
+                    new_slot,
+                } => (tab, old_slot, new_slot),
+                other => panic!("expected TabMoved, got {other:?}"),
+            },
+            other => panic!("expected an event, got {other:?}"),
+        };
+
+        let mut ctl = srv.connect();
+        // Every tab's id and slot, in order, and the active tab's slot.
+        let tabs = |conn: &mut UnixStream| -> (Vec<(TabId, usize)>, usize) {
+            match rpc(conn, &ClientMsg::GetLayout { session: session() }) {
+                ServerMsg::LayoutUpdate(l) => (
+                    l.tabs.iter().map(|t| (t.id, t.index)).collect(),
+                    l.tabs.iter().find(|t| t.active).unwrap().index,
+                ),
+                other => panic!("expected LayoutUpdate, got {other:?}"),
+            }
+        };
+        let open_slot = |conn: &mut UnixStream, index: usize| -> PaneId {
+            match rpc(
+                conn,
+                &ClientMsg::SelectTab {
+                    session: session(),
+                    index,
+                    create_if_missing: true,
+                },
+            ) {
+                ServerMsg::PaneCreated { pane, .. } => pane,
+                other => panic!("expected PaneCreated, got {other:?}"),
+            }
+        };
+        let close = |conn: &mut UnixStream, pane: PaneId| {
+            assert_eq!(
+                rpc(
+                    conn,
+                    &ClientMsg::ClosePane {
+                        session: session(),
+                        pane: Some(pane),
+                    },
+                ),
+                ServerMsg::Ok
+            );
+        };
+        let renumber = |conn: &mut UnixStream, on: bool| {
+            let mut cfg = Config::default();
+            cfg.terminal.renumber_tabs = on;
+            assert_eq!(
+                rpc(
+                    conn,
+                    &ClientMsg::ApplyServerConfig {
+                        config: cfg.server_settings().to_wire(),
+                        announce: false,
+                    },
+                ),
+                ServerMsg::Ok
+            );
+        };
+
+        // Tabs 1, 2, 5 and 10, with 10 on screen.
+        let pane_2 = open_slot(&mut ctl, 2);
+        open_slot(&mut ctl, 5);
+        let pane_10 = open_slot(&mut ctl, 10);
+        let (before, active) = tabs(&mut ctl);
+        let [first, _, fifth, tenth] = before[..] else {
+            panic!("expected four tabs, got {before:?}");
+        };
+        assert_eq!(
+            (before.iter().map(|t| t.1).collect::<Vec<_>>(), active),
+            (vec![1, 2, 5, 10], 10)
+        );
+
+        // Closing 2 leaves 1, 2, 3: the same tabs in the same order, the same one on screen.
+        close(&mut ctl, pane_2);
+        assert_eq!(
+            tabs(&mut ctl),
+            (vec![(first.0, 1), (fifth.0, 2), (tenth.0, 3)], 3)
+        );
+        assert_eq!(moved(), (fifth.0, 5, 2));
+        assert_eq!(moved(), (tenth.0, 10, 3));
+
+        // Turned off, a closed tab leaves its gap.
+        renumber(&mut ctl, false);
+        let pane_4 = open_slot(&mut ctl, 4);
+        open_slot(&mut ctl, 7);
+        close(&mut ctl, pane_4);
+        let slots =
+            |conn: &mut UnixStream| -> Vec<usize> { tabs(conn).0.iter().map(|t| t.1).collect() };
+        assert_eq!(slots(&mut ctl), vec![1, 2, 3, 7]);
+
+        // Turned on again, the next close takes the gaps out.
+        renumber(&mut ctl, true);
+        close(&mut ctl, pane_10);
+        assert_eq!(slots(&mut ctl), vec![1, 2, 3]);
+        let (tab, old_slot, new_slot) = moved();
+        assert_eq!((old_slot, new_slot), (7, 3));
+        assert_ne!(tab, tenth.0);
     }
 
     #[test]

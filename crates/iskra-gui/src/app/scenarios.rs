@@ -3609,3 +3609,58 @@ fn inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail() {
     h.key("escape");
     assert!(h.core().inbox.is_none());
 }
+
+/// Open tabs 1, 2 and 3, close tab 2 from inside it, and return the tab numbers left together
+/// with the tab that was number 3.
+fn close_the_middle_of_three_tabs(h: &mut Harness) -> (Vec<usize>, TabId) {
+    for tabs in 2..=3 {
+        h.key("ctrl+b");
+        h.key("c");
+        h.wait_until("another tab", |core, _| {
+            (core.layout.as_ref()?.tabs.len() == tabs).then_some(())
+        });
+    }
+    let third = h.core().layout.as_ref().expect("layout").active_tab;
+    h.key("alt+2");
+    h.wait_until("tab 2 on screen", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.tabs.iter().find(|t| t.active)?.index == 2).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("&");
+    let left = h.wait_until("two tabs left", |core, _| {
+        let tabs = &core.layout.as_ref()?.tabs;
+        (tabs.len() == 2).then(|| tabs.iter().map(|t| t.index).collect())
+    });
+    (left, third)
+}
+
+#[test]
+fn closing_a_tab_renumbers_the_tabs_after_it() {
+    let mut h = Harness::start("closing_a_tab_renumbers_the_tabs_after_it");
+    let (left, third) = close_the_middle_of_three_tabs(&mut h);
+    assert_eq!(left, vec![1, 2]);
+
+    // `Alt+2` now goes to what was tab 3, and opens nothing.
+    h.key("alt+2");
+    h.wait_until("the old tab 3 on screen", |core, _| {
+        (core.layout.as_ref()?.active_tab == third).then_some(())
+    });
+    assert_eq!(h.core().layout.as_ref().expect("layout").tabs.len(), 2);
+}
+
+#[test]
+fn tabs_keep_their_numbers_with_renumber_tabs_off() {
+    let mut h = Harness::start_with_server_config(
+        "tabs_keep_their_numbers_with_renumber_tabs_off",
+        "[terminal]\nrenumber_tabs = false\n",
+    );
+    let (left, third) = close_the_middle_of_three_tabs(&mut h);
+    assert_eq!(left, vec![1, 3]);
+
+    h.key("alt+3");
+    h.wait_until("tab 3 on screen", |core, _| {
+        (core.layout.as_ref()?.active_tab == third).then_some(())
+    });
+    assert_eq!(h.core().layout.as_ref().expect("layout").tabs.len(), 2);
+}

@@ -47,7 +47,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `n` / `p` | Next / Previous Tab |
 | `1` - `9`, `0` | Go to Tab Slot 1 - 10 |
 | `,` | Rename Tab |
-| `&` | Close Tab |
+| `&` | Close Tab (the tabs left are renumbered `1..N`; `[terminal] renumber_tabs = false` keeps their numbers) |
 | `w` | Session Switcher |
 | `d` | Detach |
 | `a` | Jump to Next Agent Needing Attention |

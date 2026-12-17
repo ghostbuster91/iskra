@@ -27,6 +27,9 @@ scrollback_lines = 100000
 #   "pane"     always the focused pane's directory
 #   "home"     always $HOME
 new_tab_cwd = "session"
+# Closing a tab renumbers the ones left, so 1, 2, 3 without 2 become 1, 2.
+# `false` leaves every tab the number it had (1, 3).
+renumber_tabs = true
 
 [theme]
 # Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,

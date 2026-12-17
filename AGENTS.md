@@ -60,7 +60,7 @@ Core invariant (ADR-0001): **VT is parsed exactly once, on the server.** There i
 
 Pane views (ADR-0015): a pane's frames go to its viewers, the clients whose attached session shows the pane plus the clients watching it (`ClientMsg::WatchPane`). A pane's dirty flags and `RowShadow` are shared, so a frame is never sent to only some viewers. Route frames and pacing by viewers (`ClientConn::views`), not by `attached_session`.
 
-Layout model (ADR-0004, `crates/iskra-server/src/layout.rs`): `Session → Tab (sparse stable slots, never renumbered) → SplitNode` binary tree, plus one floating popup layer. `SplitAxis::Horizontal` = left/right, `Vertical` = top/bottom (tmux convention). The server computes all pane rects and resizes PTYs; the GUI never decides geometry.
+Layout model (ADR-0004, `crates/iskra-server/src/layout.rs`): `Session → Tab (sparse numbered slots; closing one renumbers the rest to `1..N` unless `[terminal] renumber_tabs = false`) → SplitNode` binary tree, plus one floating popup layer. `SplitAxis::Horizontal` = left/right, `Vertical` = top/bottom (tmux convention). The server computes all pane rects and resizes PTYs; the GUI never decides geometry.
 
 Event stream (ADR-0005): `WireEvent`s are emitted from the server; when there are no subscribers, emission must stay a single branch with no allocation/clock read. Event-type filter names are validated against one shared table in `iskra-proto`.
 
