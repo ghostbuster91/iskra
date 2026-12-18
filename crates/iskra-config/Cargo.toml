@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+iskra-os.workspace = true
 iskra-proto.workspace = true
 
 [lints]

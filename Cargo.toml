@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/iskra-os",
     "crates/iskra-proto",
     "crates/iskra-config",
     "crates/iskra-lua",
@@ -20,6 +21,7 @@ publish = false
 license = "Apache-2.0"
 
 [workspace.dependencies]
+iskra-os = { path = "crates/iskra-os" }
 iskra-proto = { path = "crates/iskra-proto" }
 iskra-config = { path = "crates/iskra-config" }
 iskra-lua = { path = "crates/iskra-lua" }
@@ -33,14 +35,25 @@ iskra-gui = { path = "crates/iskra-gui" }
 # Every direct normal or build dependency of each workspace crate, internal or external. A new
 # dependency is added here first, where review sees it.
 [workspace.metadata.architecture.allowed-dependencies]
-iskra-proto = ["libc", "postcard", "serde"]
-iskra-config = ["iskra-proto"]
+# What differs between Linux and macOS below the GUI: peer credentials and process lookups.
+iskra-os = ["libc"]
+iskra-proto = ["iskra-os", "libc", "postcard", "serde"]
+iskra-config = ["iskra-os", "iskra-proto"]
 # Lua for `config.lua`, evaluated by the GUI and CLI only: the daemon never runs it (ADR-0022).
-iskra-lua = ["iskra-config", "iskra-proto", "mlua"]
-iskra-nvim = ["libc"]
+iskra-lua = ["iskra-config", "iskra-os", "iskra-proto", "mlua"]
+iskra-nvim = ["iskra-os", "libc"]
 iskra-vt = ["memchr", "pkg-config", "png"]
 # `zstd` compresses Kitty image chunks for clients on a slow link (ADR-0028).
-iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc", "zstd"]
+iskra-server = [
+    "calloop",
+    "iskra-config",
+    "iskra-nvim",
+    "iskra-os",
+    "iskra-proto",
+    "iskra-vt",
+    "libc",
+    "zstd",
+]
 iskra-gui = [
     "bytemuck",
     "calloop",
@@ -48,11 +61,18 @@ iskra-gui = [
     "cursor-icon",
     "iskra-config",
     "iskra-lua",
+    "iskra-os",
     "iskra-proto",
     "iskra-vt",
     "libc",
+    # AppKit, for the macOS shell only (ADR-0029).
+    "objc2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "objc2-foundation",
     "pollster",
     "raw-window-handle",
+    # Wayland and D-Bus, for the Linux shell only.
     "smithay-client-toolkit",
     "wayland-backend",
     "wgpu",
@@ -60,7 +80,7 @@ iskra-gui = [
     "zstd",
 ]
 # Git worktree automation lives here and nowhere else; the CLI never links the daemon or VT.
-iskra-cli = ["iskra-config", "iskra-lua", "iskra-nvim", "iskra-proto", "libc"]
+iskra-cli = ["iskra-config", "iskra-lua", "iskra-nvim", "iskra-os", "iskra-proto", "libc"]
 iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt"]
 iskra-wlinput = ["wayland-client", "wayland-protocols-misc", "wayland-protocols-wlr", "xkbcommon"]
 
@@ -79,6 +99,7 @@ iskra-server = [
     "iskra-lua",
     "cosmic-text",
     "mlua*",
+    "objc2*",
     "smithay-*",
     "wayland-*",
     "wgpu*",
@@ -86,7 +107,19 @@ iskra-server = [
     "zbus*",
 ]
 iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "wayland-*", "wgpu*"]
-iskra-proto = ["iskra-*", "mlua*"]
+# The wire contract sits on `iskra-os` and on nothing else of ours. A new crate goes on this list.
+iskra-proto = [
+    "iskra-bench",
+    "iskra-cli",
+    "iskra-config",
+    "iskra-gui",
+    "iskra-lua",
+    "iskra-nvim",
+    "iskra-server",
+    "iskra-vt",
+    "iskra-wlinput",
+    "mlua*",
+]
 
 [workspace.lints.clippy]
 all = "warn"

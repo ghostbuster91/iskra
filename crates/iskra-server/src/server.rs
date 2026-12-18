@@ -7313,13 +7313,13 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
-    /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
+    /// `runtime_dir` from the environment and `home` from `$HOME`; no shell or config
     /// override, and no log to look after.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
             config_path: None,
-            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            runtime_dir: iskra_nvim::runtime_dir_from_env(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             stderr_log: None,
         }
@@ -7337,31 +7337,14 @@ pub fn run_server(
 }
 
 fn verify_client_peer_uid(stream: &UnixStream) -> io::Result<()> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let euid = unsafe { libc::geteuid() };
-    if cred.uid != euid {
+    let peer = iskra_os::peer_cred(stream)?;
+    let euid = iskra_os::current_uid();
+    if peer.uid != euid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
                 "client peer uid {} does not match server uid {euid}",
-                cred.uid
+                peer.uid
             ),
         ));
     }

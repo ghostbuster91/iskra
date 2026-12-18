@@ -31,6 +31,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0026](0026-inbox-modal-ask-human-and-agent-mailbox.md) | Unified Inbox Modal (`Ctrl+b i`), Queued `ask-human`, `[agents.approvals]`, and Server-Side Agent Mailbox | Accepted |
 | [0027](0027-per-client-scroll-position.md) | Each Client Has Its Own Scroll Position | Accepted |
 | [0028](0028-compressed-image-chunks-for-remote-clients.md) | Compressed Kitty Image Chunks for Clients on a Slow Link | Accepted |
+| [0029](0029-macos-appkit-shell-and-os-crate.md) | macOS: an AppKit Shell Beside the Wayland One, and `iskra-os` Below Everything | Accepted |
 
 Numbers 0007–0009 are unused.
 

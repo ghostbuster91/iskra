@@ -2463,23 +2463,9 @@ pub fn default_socket_dir() -> PathBuf {
 }
 
 fn fallback_tmp_socket_dir() -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata("/proc/self") {
-            return PathBuf::from("/tmp").join(format!("iskra-{}", meta.uid()));
-        }
-    }
-    let user = std::env::var("USER")
-        .ok()
-        .map(|u| {
-            u.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                .collect::<String>()
-        })
-        .filter(|u| !u.is_empty() && u != "." && u != "..")
-        .unwrap_or_else(|| "user".to_string());
-    PathBuf::from("/tmp").join(format!("iskra-{user}"))
+    // `/tmp` and not `$TMPDIR`: macOS points that at a per-user path too long for a socket
+    // address (104 bytes).
+    PathBuf::from("/tmp").join(format!("iskra-{}", iskra_os::current_uid()))
 }
 
 #[cfg(test)]

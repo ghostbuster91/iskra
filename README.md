@@ -1,6 +1,6 @@
 # iskra
 
-**A GPU terminal for Linux/Wayland with `tmux` built in, that knows which of your coding agents is waiting for you.**
+**A GPU terminal for Linux/Wayland (and, experimentally, macOS) with `tmux` built in, that knows which of your coding agents is waiting for you.**
 
 One program instead of a terminal plus a multiplexer. Sessions, tabs, splits and popups live in a daemon that survives closing the window, every byte is parsed once, and the interface is drawn by the GPU instead of with box-drawing characters. Written in Rust on [`libghostty-vt`](https://ghostty.org) and `wgpu`.
 
@@ -58,7 +58,7 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 | Kitty keyboard / graphics under mux | ✅ / ✅ | partial / passthrough | ✅ / ✅ (no mux) | ✅ / ✅ | ✅ / ✅ (no mux) | ✅ / ❌ |
 | Agent status, attention queue, actionable notifications | ✅ (`OSC 7501`) | via plugins/scripts | ❌ | via Lua | ❌ | ❌ |
 | Extensibility | CLI `--json` + event stream + TOML or Lua config with actions | CLI / plugins (WASM in Zellij) | config file | embedded Lua | Python kittens + remote control | config file |
-| Platforms | Linux, Wayland only | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
+| Platforms | Linux (Wayland), macOS (experimental) | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
 
 The closest relatives are WezTerm (built-in multiplexer, but cross-platform and extended with embedded Lua) and [Superlogical Rex](https://www.superlogical.com/rex/docs/) (persistent server, native client, `libghostty`, `OSC 7501`, but macOS-first with multi-user and resume features `iskra` deliberately skips). The daemon runs no user code, and Lua actions run in the GUI in bounded steps that never wait on I/O, so user code can never stall the render or PTY loop. More in [docs/primitives.md](docs/primitives.md#2-how-iskra-differs-from-superlogical-rex).
 

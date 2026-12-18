@@ -4,6 +4,7 @@
 //! the window (the Wayland shell, or a test) carries them out and reports back.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub use cursor_icon::CursorIcon;
 use iskra_proto::PaneId;
@@ -11,6 +12,36 @@ use iskra_proto::PaneId;
 use crate::agent_cli::AgentCliKind;
 use crate::notify::Notification;
 use crate::titlebar::ResizeEdge;
+
+/// Hands a worker thread's result to the thread that owns the GUI and wakes its event loop.
+/// Which loop that is (calloop under Wayland and in tests, the AppKit run loop on macOS) is the
+/// host's business.
+pub struct LoopSender<T>(Arc<dyn Fn(T) + Send + Sync>);
+
+impl<T> LoopSender<T> {
+    pub fn new(deliver: impl Fn(T) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(deliver))
+    }
+
+    /// Never blocks. A value sent after the loop is gone is dropped.
+    pub fn send(&self, value: T) {
+        (self.0)(value);
+    }
+}
+
+impl<T> Clone for LoopSender<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Send + 'static> From<calloop::channel::Sender<T>> for LoopSender<T> {
+    fn from(tx: calloop::channel::Sender<T>) -> Self {
+        Self::new(move |value| {
+            let _ = tx.send(value);
+        })
+    }
+}
 
 /// A side effect outside the GUI's own state.
 #[derive(Debug, Clone, PartialEq)]

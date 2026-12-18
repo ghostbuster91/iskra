@@ -92,13 +92,24 @@ fn members(root: &Table) -> BTreeMap<String, Member> {
                 .and_then(Value::as_str)
                 .expect("package.name")
                 .to_string();
-            let mut normal = dep_names(table(&manifest, &["dependencies"]));
-            normal.extend(dep_names(table(&manifest, &["build-dependencies"])));
-            assert!(
-                table(&manifest, &["target"]).is_none(),
-                "{name}: target-specific dependencies are not checked yet; teach architecture.rs"
-            );
-            let dev = dep_names(table(&manifest, &["dev-dependencies"]));
+            // The top-level tables and every `[target.'cfg(..)'.*]` one: a dependency one
+            // platform needs is on the same list as the rest.
+            let scopes: Vec<&Table> = std::iter::once(&manifest)
+                .chain(
+                    table(&manifest, &["target"])
+                        .into_iter()
+                        .flat_map(|targets| targets.values().filter_map(Value::as_table)),
+                )
+                .collect();
+            let names = |kind: &str| -> BTreeSet<String> {
+                scopes
+                    .iter()
+                    .flat_map(|scope| dep_names(table(scope, &[kind])))
+                    .collect()
+            };
+            let mut normal = names("dependencies");
+            normal.extend(names("build-dependencies"));
+            let dev = names("dev-dependencies");
             (name, Member { normal, dev })
         })
         .collect()

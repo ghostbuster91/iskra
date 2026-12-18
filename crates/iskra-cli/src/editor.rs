@@ -401,7 +401,7 @@ fn perform_reveal(
     let abs = iskra_nvim::resolve_editor_path(&target.path, home.as_deref(), cwd.as_deref())
         .ok_or_else(|| format!("invalid editor path `{}`", target.path))?;
 
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+    let Some(runtime_dir) = iskra_nvim::runtime_dir_from_env() else {
         return Ok((None, abs));
     };
 

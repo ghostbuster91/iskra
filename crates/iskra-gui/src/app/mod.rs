@@ -58,7 +58,7 @@ use crate::palette::{
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
 use crate::pasted::Pasted;
-use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
+use crate::platform::{CursorIcon, LoopSender, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
     CURSOR_ALPHA_FOCUSED, CURSOR_ALPHA_UNFOCUSED, GpuRenderer, HoveredLink, SceneChrome,
@@ -489,9 +489,9 @@ pub struct AppCore {
     /// `Some(actions supported)` once the notification service answered.
     pub notifier_actions: Option<bool>,
     /// Off-thread context-file payload preparation for `deliver_agent_send`.
-    pub agent_send_tx: calloop::channel::Sender<AgentSendPrepared>,
+    pub agent_send_tx: LoopSender<AgentSendPrepared>,
     /// Off-thread theme catalog scans and external theme file loads.
-    pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
+    pub theme_events_tx: LoopSender<ThemeWorkerEvent>,
     /// Cached catalog of built-in + user + Ghostty themes (refreshed off-thread).
     pub theme_catalog: Vec<ThemeEntry>,
     /// Cached parsed external themes keyed by lowercase theme name (cleared on reload).
@@ -565,8 +565,8 @@ pub struct AppInit {
     pub initial_toast: Option<Toast>,
     /// Sending halves of loop channels whose receivers call
     /// [`AppCore::handle_agent_send_prepared`] and [`AppCore::handle_theme_worker_event`].
-    pub agent_send_tx: calloop::channel::Sender<AgentSendPrepared>,
-    pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
+    pub agent_send_tx: LoopSender<AgentSendPrepared>,
+    pub theme_events_tx: LoopSender<ThemeWorkerEvent>,
 }
 
 /// The message that hands the server a config's daemon settings, with its colors when `theme`
@@ -3752,7 +3752,7 @@ impl AppCore {
                     target.cwd.as_deref(),
                     &text,
                 );
-                let _ = tx.send(AgentSendPrepared {
+                tx.send(AgentSendPrepared {
                     target,
                     result,
                     notes,
@@ -5086,7 +5086,7 @@ impl AppCore {
             .name("iskra-theme-catalog".to_string())
             .spawn(move || {
                 let catalog = iskra_config::theme_file::theme_catalog();
-                let _ = tx.send(ThemeWorkerEvent::Catalog(catalog));
+                tx.send(ThemeWorkerEvent::Catalog(catalog));
             });
     }
 
@@ -5108,7 +5108,7 @@ impl AppCore {
             .name("iskra-theme-load".to_string())
             .spawn(move || {
                 let result = iskra_config::theme_file::resolve_theme(&name_owned);
-                let _ = tx.send(ThemeWorkerEvent::Loaded {
+                tx.send(ThemeWorkerEvent::Loaded {
                     name: name_owned,
                     result,
                 });

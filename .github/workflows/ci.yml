@@ -1,5 +1,6 @@
 # Tests every push and pull request with `nix flake check` (cargo test, fmt, clippy, the NixOS
-# module and zsh completion checks) on both Linux systems the flake supports. Builds from `main`
+# module and zsh completion checks) on every system the flake supports: both Linux ones, and macOS
+# on Apple Silicon (where the NixOS module check does not apply). Builds from `main`
 # and from `v*` tags are pushed to the Cachix cache below; pull requests only pull from it.
 #
 # Setup: create the cache on cachix.org and add a write token as the `CACHIX_AUTH_TOKEN`
@@ -31,6 +32,9 @@ jobs:
             runner: ubuntu-24.04
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
+          # The AppKit shell and the daemon's macOS paths (ADR-0029).
+          - system: aarch64-darwin
+            runner: macos-latest
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
