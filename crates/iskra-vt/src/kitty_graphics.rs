@@ -18,6 +18,7 @@ use std::io::Cursor;
 use std::ptr;
 use std::sync::Once;
 
+use crate::kitty_placeholder::VirtualPlacement;
 use crate::{Terminal, ffi};
 
 /// Default per-terminal image storage limit (matches Ghostty's default).
@@ -112,7 +113,8 @@ impl KittyImageFormat {
     }
 }
 
-/// A visible, non-virtual placement with fully resolved render geometry.
+/// A visible placement with fully resolved render geometry: one placed at a cell, or one run of
+/// Unicode placeholder cells showing a slice of a virtual placement's image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KittyPlacement {
     pub image_id: u32,
@@ -333,11 +335,13 @@ impl Terminal {
         generation
     }
 
-    /// Collect all visible, non-virtual placements of the active screen into
-    /// `out` (cleared first), in storage iteration order.
+    /// Collect the visible placements of the active screen into `out` (cleared first): the
+    /// ones placed at a cell, in storage iteration order, then one for each run of Unicode
+    /// placeholder cells in the viewport that shows a virtual placement (`U=1`), top to bottom.
     ///
     /// Returns `true` if storage contains any placement at all (including scrolled-off
-    /// placements that might re-enter the viewport on scrollback).
+    /// placements that might re-enter the viewport on scrollback, and virtual placements, which
+    /// show wherever placeholder cells are printed).
     pub fn kitty_placements(&mut self, out: &mut Vec<KittyPlacement>) -> bool {
         out.clear();
         let Some(storage) = self.kitty_storage() else {
@@ -367,26 +371,33 @@ impl Terminal {
         }
         let iter = self.kitty_iter;
 
-        const KEYS: [i32; 6] = [
+        const KEYS: [i32; 8] = [
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET,
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET,
             ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
+            ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS,
+            ffi::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS,
         ];
         let mut any_in_storage = false;
+        // Allocated only for a screen that has virtual placements.
+        let mut virtuals: Vec<VirtualPlacement> = Vec::new();
         while unsafe { ffi::ghostty_kitty_graphics_placement_next(iter) } {
             any_in_storage = true;
             let (mut image_id, mut placement_id, mut is_virtual) = (0u32, 0u32, false);
             let (mut x_offset, mut y_offset, mut z) = (0u32, 0u32, 0i32);
-            let mut values: [*mut c_void; 6] = [
+            let (mut columns, mut rows) = (0u32, 0u32);
+            let mut values: [*mut c_void; 8] = [
                 (&mut image_id as *mut u32).cast(),
                 (&mut placement_id as *mut u32).cast(),
                 (&mut is_virtual as *mut bool).cast(),
                 (&mut x_offset as *mut u32).cast(),
                 (&mut y_offset as *mut u32).cast(),
                 (&mut z as *mut i32).cast(),
+                (&mut columns as *mut u32).cast(),
+                (&mut rows as *mut u32).cast(),
             ];
             let res = unsafe {
                 ffi::ghostty_kitty_graphics_placement_get_multi(
@@ -397,7 +408,16 @@ impl Terminal {
                     ptr::null_mut(),
                 )
             };
-            if res != ffi::GHOSTTY_SUCCESS || is_virtual {
+            if res != ffi::GHOSTTY_SUCCESS {
+                continue;
+            }
+            if is_virtual {
+                virtuals.push(VirtualPlacement {
+                    image_id,
+                    placement_id,
+                    columns,
+                    rows,
+                });
                 continue;
             }
             let image = unsafe { ffi::ghostty_kitty_graphics_image(storage, image_id) };
@@ -432,6 +452,9 @@ impl Terminal {
                 source_width: info.source_width,
                 source_height: info.source_height,
             });
+        }
+        if !virtuals.is_empty() {
+            self.push_placeholder_placements(storage, &virtuals, out);
         }
         any_in_storage
     }
@@ -691,6 +714,159 @@ mod tests {
         let mut placements = Vec::new();
         term.kitty_placements(&mut placements);
         assert!(placements.is_empty());
+    }
+
+    /// Transmit `payload` in 4096-byte base64 chunks (`m=1`), as clients send large images.
+    fn transmit_chunked(term: &mut Terminal, control: &str, payload: &[u8]) {
+        let encoded = b64(payload);
+        let mut chunks = encoded.as_bytes().chunks(4096).peekable();
+        let mut first = true;
+        while let Some(chunk) = chunks.next() {
+            let more = u8::from(chunks.peek().is_some());
+            let ctrl = if first {
+                format!("{control},m={more}")
+            } else {
+                format!("m={more}")
+            };
+            first = false;
+            term.vt_write(format!("\x1b_G{ctrl};").as_bytes());
+            term.vt_write(chunk);
+            term.vt_write(b"\x1b\\");
+        }
+    }
+
+    /// A placeholder cell with the row and column diacritics for `row`/`col`.
+    fn placeholder(row: usize, col: usize) -> String {
+        const DIACRITICS: [char; 4] = ['\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}'];
+        format!("\u{10EEEE}{}{}", DIACRITICS[row], DIACRITICS[col])
+    }
+
+    fn placements_of(term: &mut Terminal) -> Vec<KittyPlacement> {
+        let mut out = Vec::new();
+        term.kitty_placements(&mut out);
+        out
+    }
+
+    #[test]
+    fn placeholder_rows_show_slices_of_the_fitted_image() {
+        // Ghostty's "dog 4x2" case: a 500x306 image fitted into 4x2 cells of 36x80 px is
+        // scaled to 144 px wide and centered vertically, so each row shows half of it.
+        let mut term = Terminal::new(20, 5, 36, 80).expect("terminal init");
+        transmit_chunked(
+            &mut term,
+            "a=t,f=24,s=500,v=306,i=1,q=2",
+            &vec![9u8; 500 * 306 * 3],
+        );
+        term.vt_write(b"\x1b_Ga=p,i=1,U=1,c=4,r=2,q=2\x1b\\");
+        let mut text = String::from("\x1b[38;5;1m");
+        for row in 0..2 {
+            for col in 0..4 {
+                text.push_str(&placeholder(row, col));
+            }
+            text.push_str("\r\n");
+        }
+        term.vt_write(text.as_bytes());
+
+        let placements = placements_of(&mut term);
+        let geometry: Vec<_> = placements
+            .iter()
+            .map(|p| {
+                (
+                    (p.viewport_col, p.viewport_row),
+                    (p.x_offset, p.y_offset),
+                    (p.source_x, p.source_y, p.source_width, p.source_height),
+                    (p.pixel_width, p.pixel_height),
+                )
+            })
+            .collect();
+        assert_eq!(
+            geometry,
+            vec![
+                ((0, 0), (0, 36), (0, 0, 500, 153), (144, 44)),
+                ((0, 1), (0, 0), (0, 153, 500, 153), (144, 44)),
+            ]
+        );
+        assert!(placements.iter().all(|p| p.image_id == 1
+            && p.layer == KittyLayer::BelowText
+            && p.image_generation == term.kitty_image(1).expect("stored").generation));
+    }
+
+    #[test]
+    fn placeholder_runs_continue_and_break_like_kitty() {
+        let mut term = Terminal::new(20, 5, 10, 20).expect("terminal init");
+        term.vt_write(&apc("a=t,f=32,s=2,v=2,i=7,q=2", &rgba_2x2()));
+        term.vt_write(b"\x1b_Ga=p,i=7,U=1,c=4,r=1,q=2\x1b\\");
+        // Row 0: three cells, the later two without diacritics, continue one run.
+        // Row 1: column 0 then column 2 is a jump, so two runs; text ends the second.
+        let row1 = format!("{}{}X", placeholder(0, 0), placeholder(0, 2));
+        term.vt_write(
+            format!(
+                "\x1b[38;5;7m{}\u{10EEEE}\u{10EEEE}\r\n{row1}",
+                placeholder(0, 0)
+            )
+            .as_bytes(),
+        );
+        let runs: Vec<_> = placements_of(&mut term)
+            .iter()
+            .map(|p| {
+                let at = (p.viewport_row, p.viewport_col);
+                (at, p.x_offset, p.source_x, p.source_width, p.pixel_width)
+            })
+            .collect();
+        // The 2x2 image is fitted into the 4x1 cells (40x20 px) at 20x20, 10 px in from either
+        // side: image column 0 is all padding, so the lone cell for it shows nothing.
+        assert_eq!(
+            runs,
+            vec![((0, 0), 10, 0, 2, 20), ((1, 1), 0, 1, 1, 10)],
+            "row 0: one run over image columns 0-2; row 1: column 0, then a run for column 2"
+        );
+    }
+
+    #[test]
+    fn placeholder_ids_come_from_colors_and_the_third_diacritic() {
+        let mut term = Terminal::new(20, 5, 10, 20).expect("terminal init");
+        // Image 33554474 = 42 | 2 << 24: low bits in the 256-color fg, high bits in the third
+        // diacritic. Two virtual placements of it; the underline color picks placement 21.
+        term.vt_write(&apc("a=t,f=32,s=2,v=2,i=33554474,q=2", &rgba_2x2()));
+        term.vt_write(b"\x1b_Ga=p,i=33554474,p=20,U=1,c=8,r=4,q=2\x1b\\");
+        term.vt_write(b"\x1b_Ga=p,i=33554474,p=21,U=1,c=1,r=1,q=2\x1b\\");
+        term.vt_write("\x1b[38;5;42;58;5;21m\u{10EEEE}\u{0305}\u{0305}\u{030E}".as_bytes());
+        let placements = placements_of(&mut term);
+        assert_eq!(placements.len(), 1);
+        let p = placements[0];
+        assert_eq!((p.image_id, p.placement_id), (33554474, 21));
+        // Placement 21 is one cell: the whole image, 10 px wide, centered in a 10x20 cell.
+        assert_eq!(
+            (
+                p.source_width,
+                p.source_height,
+                p.pixel_width,
+                p.pixel_height,
+                p.y_offset
+            ),
+            (2, 2, 10, 10, 5)
+        );
+    }
+
+    #[test]
+    fn placeholder_cells_without_a_placement_or_image_show_nothing() {
+        let mut term = Terminal::new(20, 5, 10, 20).expect("terminal init");
+        term.vt_write(&apc("a=t,f=32,s=2,v=2,i=7,q=2", &rgba_2x2()));
+        term.vt_write(b"\x1b_Ga=p,i=7,U=1,c=1,r=1,q=2\x1b\\");
+        // Image 8 has no virtual placement; image 7 is placed but its cells name placement 3.
+        term.vt_write("\x1b[38;5;8m\u{10EEEE}\x1b[38;5;7;58;5;3m\u{10EEEE}".as_bytes());
+        assert!(placements_of(&mut term).is_empty());
+    }
+
+    #[test]
+    fn placeholder_cells_are_blank_in_snapshots() {
+        let mut term = Terminal::new(20, 5, 10, 20).expect("terminal init");
+        term.vt_write("A\x1b[38;5;7m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}B".as_bytes());
+        let frame = term.snapshot_frame();
+        let text: Vec<&str> = (0..4)
+            .map(|col| frame.cell(0, col).expect("cell").text.as_str())
+            .collect();
+        assert_eq!(text, vec!["A", "", "", "B"]);
     }
 
     #[test]

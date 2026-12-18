@@ -3,15 +3,17 @@
 //!
 //! Pixels are never cached here: they are read from `libghostty-vt` storage at
 //! frame-build time (coalescing intermediate retransmissions for free under
-//! `FrameAck` pacing) and copied straight into outgoing `ImageData` chunks.
+//! `FrameAck` pacing) and copied straight into outgoing `ImageData` chunks, compressed
+//! first for a client that asked for that (ADR-0028).
 
 use std::collections::HashMap;
+use std::io;
 
 use iskra_config::GraphicsConfig;
 use iskra_proto::framing::FrameWriter;
 use iskra_proto::{
     IMAGE_CHUNK_BYTES, PaneId, ServerMsg, ServerMsgImageDataRef, WireImageChunk, WireImageChunkRef,
-    WireImageFormat, WireImageLayer, WirePlacement,
+    WireImageEncoding, WireImageFormat, WireImageLayer, WirePlacement,
 };
 use iskra_vt::{
     KittyGraphicsOptions, KittyImageFormat, KittyImageRef, KittyLayer, KittyPlacement, Terminal,
@@ -59,15 +61,91 @@ fn format_to_wire(f: KittyImageFormat) -> WireImageFormat {
     }
 }
 
-/// Split an image's pixels into in-order `ImageData` chunks.
-pub fn push_image_chunks(pane: PaneId, img: &KittyImageRef<'_>, out: &mut Vec<ServerMsg>) {
-    let Ok(total_len) = u32::try_from(img.data.len()) else {
-        return;
-    };
-    let format = format_to_wire(img.format);
+/// zstd level for image chunks: the fastest that still shrinks documents and diagrams 30-50x
+/// (measured in ADR-0028).
+const ZSTD_LEVEL: i32 = 1;
+
+/// Compresses one client's image chunks, reusing a zstd context and an output buffer.
+struct ChunkEncoder {
+    zstd: zstd::bulk::Compressor<'static>,
+    buf: Vec<u8>,
+}
+
+impl ChunkEncoder {
+    fn zstd() -> Option<Self> {
+        Some(Self {
+            zstd: zstd::bulk::Compressor::new(ZSTD_LEVEL).ok()?,
+            buf: Vec::new(),
+        })
+    }
+
+    /// The bytes to send for `pixels` and how they hold them: compressed, unless that would not
+    /// make them smaller.
+    fn encode<'a>(&'a mut self, pixels: &'a [u8]) -> (WireImageEncoding, &'a [u8]) {
+        self.buf.clear();
+        // Room for less than the pixels: output that would not be smaller fails and goes raw.
+        self.buf.reserve(pixels.len().saturating_sub(1));
+        match self.zstd.compress_to_buffer(pixels, &mut self.buf) {
+            Ok(_) if self.buf.len() < pixels.len() => (WireImageEncoding::Zstd, &self.buf),
+            _ => (WireImageEncoding::Raw, pixels),
+        }
+    }
+}
+
+/// Hand `f` an image's pixels in in-order chunks of [`IMAGE_CHUNK_BYTES`] as
+/// `(offset, encoding, bytes)`, compressed by `encoder` when there is one.
+fn for_each_chunk(
+    img: &KittyImageRef<'_>,
+    mut encoder: Option<&mut ChunkEncoder>,
+    mut f: impl FnMut(u32, WireImageEncoding, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut offset = 0usize;
     // `chunks` yields nothing for empty data; images always have >= 1 pixel.
     for chunk in img.data.chunks(IMAGE_CHUNK_BYTES) {
+        let Ok(at) = u32::try_from(offset) else {
+            return Ok(());
+        };
+        match encoder.as_deref_mut() {
+            Some(enc) => {
+                let (encoding, bytes) = enc.encode(chunk);
+                f(at, encoding, bytes)?;
+            }
+            None => f(at, WireImageEncoding::Raw, chunk)?,
+        }
+        offset += chunk.len();
+    }
+    Ok(())
+}
+
+/// What syncing a pane's images queued for one client.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncStats {
+    /// `ImageDrop` and `ImageData` messages.
+    pub msgs: usize,
+    /// Pixel bytes of the images sent.
+    pub pixel_bytes: usize,
+    /// Bytes of chunk payload queued for them (less than `pixel_bytes` when compressed).
+    pub wire_bytes: usize,
+}
+
+/// Split an image's pixels into in-order `ImageData` chunks, raw.
+pub fn push_image_chunks(pane: PaneId, img: &KittyImageRef<'_>, out: &mut Vec<ServerMsg>) {
+    push_encoded_chunks(pane, img, None, out);
+}
+
+fn push_encoded_chunks(
+    pane: PaneId,
+    img: &KittyImageRef<'_>,
+    encoder: Option<&mut ChunkEncoder>,
+    out: &mut Vec<ServerMsg>,
+) -> usize {
+    let Ok(total_len) = u32::try_from(img.data.len()) else {
+        return 0;
+    };
+    let format = format_to_wire(img.format);
+    let mut wire_bytes = 0;
+    let _ = for_each_chunk(img, encoder, |offset, encoding, bytes| {
+        wire_bytes += bytes.len();
         out.push(ServerMsg::ImageData(WireImageChunk {
             pane,
             image_id: img.id,
@@ -75,12 +153,14 @@ pub fn push_image_chunks(pane: PaneId, img: &KittyImageRef<'_>, out: &mut Vec<Se
             width: img.width,
             height: img.height,
             format,
+            encoding,
             total_len,
-            offset: offset as u32,
-            bytes: chunk.to_vec(),
+            offset,
+            bytes: bytes.to_vec(),
         }));
-        offset += chunk.len();
-    }
+        Ok(())
+    });
+    wire_bytes
 }
 
 /// Per-pane published Kitty state (what clients were last told).
@@ -161,15 +241,27 @@ impl PaneKitty {
     }
 }
 
-/// Per-client record of delivered images: pane -> (image id -> generation).
+/// Per-client record of delivered images (pane -> (image id -> generation)), and how that client
+/// wants their pixels sent.
 #[derive(Default)]
 pub struct ClientImages {
     sent: HashMap<PaneId, HashMap<u32, u64>>,
+    /// `None` sends pixels raw, which is free for a client on the same machine.
+    encoder: Option<ChunkEncoder>,
 }
 
 impl ClientImages {
     pub fn clear(&mut self) {
         self.sent.clear();
+    }
+
+    /// Send this client's image pixels with `encoding` from now on. Without a zstd context
+    /// (out of memory) they go raw.
+    pub fn set_encoding(&mut self, encoding: WireImageEncoding) {
+        self.encoder = match encoding {
+            WireImageEncoding::Raw => None,
+            WireImageEncoding::Zstd => self.encoder.take().or_else(ChunkEncoder::zstd),
+        };
     }
 
     /// Keep delivery records only for `keep` (e.g. watched panes across a session switch).
@@ -188,27 +280,28 @@ impl ClientImages {
     /// Append the messages that bring this client in sync with `kitty`'s
     /// referenced image set: `ImageDrop` for images no longer referenced, then
     /// `ImageData` chunks for images the client lacks (or has a stale
-    /// generation of). Returns the number of pixel bytes queued.
+    /// generation of).
     pub fn sync_pane(
         &mut self,
         pane: PaneId,
         kitty: &PaneKitty,
         term: &Terminal,
         out: &mut Vec<ServerMsg>,
-    ) -> usize {
+    ) -> SyncStats {
         let wanted = kitty.images();
+        let mut stats = SyncStats::default();
         if wanted.is_empty() && self.sent.get(&pane).is_none_or(|m| m.is_empty()) {
-            return 0;
+            return stats;
         }
         let sent = self.sent.entry(pane).or_default();
         sent.retain(|&image_id, _| {
             let keep = wanted.contains_key(&image_id);
             if !keep {
                 out.push(ServerMsg::ImageDrop { pane, image_id });
+                stats.msgs += 1;
             }
             keep
         });
-        let mut bytes = 0;
         for (&image_id, &generation) in wanted {
             if sent.get(&image_id) == Some(&generation) {
                 continue;
@@ -220,17 +313,18 @@ impl ClientImages {
             if img.generation != generation {
                 continue;
             }
-            push_image_chunks(pane, &img, out);
-            bytes += img.data.len();
+            let before = out.len();
+            stats.wire_bytes += push_encoded_chunks(pane, &img, self.encoder.as_mut(), out);
+            stats.msgs += out.len() - before;
+            stats.pixel_bytes += img.data.len();
             sent.insert(image_id, generation);
         }
-        bytes
+        stats
     }
 
     /// Zero-copy variant of [`Self::sync_pane`] that encodes `ImageDrop` and borrowed `ImageData`
     /// chunks directly into `writer`, flushing via `flush_fn` between chunks so large image sets
     /// (>64 MiB) do not trip the outbound buffer cap on healthy clients.
-    /// Returns `(msg_count, pixel_bytes)`.
     pub fn sync_pane_into_writer<F>(
         &mut self,
         pane: PaneId,
@@ -238,24 +332,24 @@ impl ClientImages {
         term: &Terminal,
         writer: &mut FrameWriter,
         mut flush_fn: F,
-    ) -> std::io::Result<(usize, usize)>
+    ) -> io::Result<SyncStats>
     where
-        F: FnMut(&mut FrameWriter) -> std::io::Result<()>,
+        F: FnMut(&mut FrameWriter) -> io::Result<()>,
     {
         let wanted = kitty.images();
+        let mut stats = SyncStats::default();
         if wanted.is_empty() && self.sent.get(&pane).is_none_or(|m| m.is_empty()) {
-            return Ok((0, 0));
+            return Ok(stats);
         }
         let sent = self.sent.entry(pane).or_default();
-        let mut msg_count = 0usize;
-        let mut encode_err: Option<std::io::Error> = None;
+        let mut encode_err: Option<io::Error> = None;
         sent.retain(|&image_id, _| {
             let keep = wanted.contains_key(&image_id);
             if !keep && encode_err.is_none() {
                 if let Err(e) = writer.enqueue(&ServerMsg::ImageDrop { pane, image_id }) {
                     encode_err = Some(e);
                 } else {
-                    msg_count += 1;
+                    stats.msgs += 1;
                 }
             }
             keep
@@ -263,7 +357,6 @@ impl ClientImages {
         if let Some(e) = encode_err {
             return Err(e);
         }
-        let mut bytes = 0usize;
         for (&image_id, &generation) in wanted {
             if sent.get(&image_id) == Some(&generation) {
                 continue;
@@ -278,9 +371,8 @@ impl ClientImages {
                 continue;
             };
             let format = format_to_wire(img.format);
-            let mut offset = 0usize;
-            for chunk in img.data.chunks(IMAGE_CHUNK_BYTES) {
-                writer.reserve(chunk.len() + 64);
+            for_each_chunk(&img, self.encoder.as_mut(), |offset, encoding, bytes| {
+                writer.reserve(bytes.len() + 64);
                 writer.enqueue(&ServerMsgImageDataRef(WireImageChunkRef {
                     pane,
                     image_id: img.id,
@@ -288,18 +380,20 @@ impl ClientImages {
                     width: img.width,
                     height: img.height,
                     format,
+                    encoding,
                     total_len,
-                    offset: offset as u32,
-                    bytes: chunk,
+                    offset,
+                    bytes,
                 }))?;
                 flush_fn(writer)?;
-                offset += chunk.len();
-                msg_count += 1;
-            }
-            bytes += img.data.len();
+                stats.msgs += 1;
+                stats.wire_bytes += bytes.len();
+                Ok(())
+            })?;
+            stats.pixel_bytes += img.data.len();
             sent.insert(image_id, generation);
         }
-        Ok((msg_count, bytes))
+        Ok(stats)
     }
 }
 
@@ -355,12 +449,22 @@ mod tests {
         transmit(&mut term, 5);
         kitty.refresh(&mut term, true, false);
         let mut out = Vec::new();
-        assert_eq!(client.sync_pane(PaneId(1), &kitty, &term, &mut out), 16);
+        assert_eq!(
+            client
+                .sync_pane(PaneId(1), &kitty, &term, &mut out)
+                .pixel_bytes,
+            16
+        );
         let first = image_msgs(&out);
         assert_eq!(first.len(), 1);
 
         out.clear();
-        assert_eq!(client.sync_pane(PaneId(1), &kitty, &term, &mut out), 0);
+        assert_eq!(
+            client
+                .sync_pane(PaneId(1), &kitty, &term, &mut out)
+                .pixel_bytes,
+            0
+        );
         assert!(out.is_empty(), "already delivered");
 
         // Same id, new pixels: `a=t` keeps the existing placement.
@@ -371,6 +475,25 @@ mod tests {
         assert_ne!(placements[0].image_generation, first[0].1);
         client.sync_pane(PaneId(1), &kitty, &term, &mut out);
         assert_eq!(image_msgs(&out), vec![(5, placements[0].image_generation)]);
+    }
+
+    #[test]
+    fn zstd_clients_get_raw_chunks_that_would_not_shrink() {
+        let mut term = Terminal::new(20, 5, 10, 20).unwrap();
+        let mut kitty = PaneKitty::default();
+        transmit(&mut term, 5);
+        kitty.refresh(&mut term, true, false);
+        let mut client = ClientImages::default();
+        client.set_encoding(WireImageEncoding::Zstd);
+        let mut out = Vec::new();
+        let stats = client.sync_pane(PaneId(1), &kitty, &term, &mut out);
+        // 16 bytes of pixels: a zstd frame around them is longer.
+        let [ServerMsg::ImageData(chunk)] = out.as_slice() else {
+            panic!("expected one chunk, got {out:?}");
+        };
+        assert_eq!(chunk.encoding, WireImageEncoding::Raw);
+        assert_eq!(chunk.bytes.len(), 16);
+        assert_eq!((stats.pixel_bytes, stats.wire_bytes), (16, 16));
     }
 
     #[test]

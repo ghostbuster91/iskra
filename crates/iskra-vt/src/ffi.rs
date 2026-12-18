@@ -415,6 +415,7 @@ pub const GHOSTTY_ROW_DATA_GRAPHEME: c_int = 3;
 pub const GHOSTTY_ROW_DATA_STYLED: c_int = 4;
 pub const GHOSTTY_ROW_DATA_HYPERLINK: c_int = 5;
 pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: c_int = 6;
+pub const GHOSTTY_ROW_DATA_KITTY_VIRTUAL_PLACEHOLDER: c_int = 7;
 pub const GHOSTTY_ROW_SEMANTIC_NONE: c_int = 0;
 pub const GHOSTTY_ROW_SEMANTIC_PROMPT: c_int = 1;
 pub const GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION: c_int = 2;
@@ -679,6 +680,10 @@ unsafe extern "C" {
         buf_len: usize,
         out_len: *mut usize,
     ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_style(
+        ref_: *const GhosttyGridRef,
+        out_style: *mut GhosttyStyle,
+    ) -> GhosttyResult;
 
     pub fn ghostty_formatter_terminal_new(
         allocator: *const GhosttyAllocator,
@@ -883,6 +888,8 @@ pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID: c_int = 2;
 pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL: c_int = 3;
 pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET: c_int = 4;
 pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET: c_int = 5;
+pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS: c_int = 10;
+pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS: c_int = 11;
 pub const GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z: c_int = 12;
 
 // GhosttyKittyPlacementLayer

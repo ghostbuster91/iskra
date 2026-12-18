@@ -24,10 +24,10 @@ use iskra_lua::{
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEvent, WireEventKind, WireInboxSnapshot, WireKeyAction, WireKeyEvent,
-    WireMailDelivery, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote,
-    WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
-    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireBlockedKind, WireEvent, WireEventKind, WireImageEncoding, WireInboxSnapshot, WireKeyAction,
+    WireKeyEvent, WireMailDelivery, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent,
+    WireNote, WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply,
+    WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -670,6 +670,13 @@ impl AppCore {
         client.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
         })?;
+        // Through `iskra remote` the pixels cross a network: ask for them compressed before the
+        // first frame brings any (ADR-0028). Locally raw pixels are cheaper than compressing.
+        if remote_host.is_some() {
+            client.send(&ClientMsg::SetImageEncoding {
+                encoding: WireImageEncoding::Zstd,
+            })?;
+        }
         // Before `Attach`, so a session's first pane already runs the config's shell.
         if send_server_config
             && let Some(msg) = server_config_msg(&config, true, remote_host.is_some())
@@ -3383,7 +3390,15 @@ impl AppCore {
                 }
             }
             ServerMsg::ImageData(chunk) => {
+                let (pane, image_id) = (chunk.pane, chunk.image_id);
                 if self.images.push_chunk(chunk) {
+                    if self.debug_render {
+                        let traffic = self.images.traffic();
+                        eprintln!(
+                            "[iskra:gui] kitty image pane={} id={image_id} received; total wire_bytes={} pixel_bytes={}",
+                            pane.0, traffic.wire_bytes, traffic.pixel_bytes
+                        );
+                    }
                     self.request_redraw();
                 }
             }

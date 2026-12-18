@@ -39,7 +39,8 @@ iskra-config = ["iskra-proto"]
 iskra-lua = ["iskra-config", "iskra-proto", "mlua"]
 iskra-nvim = ["libc"]
 iskra-vt = ["memchr", "pkg-config", "png"]
-iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc"]
+# `zstd` compresses Kitty image chunks for clients on a slow link (ADR-0028).
+iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc", "zstd"]
 iskra-gui = [
     "bytemuck",
     "calloop",
@@ -56,6 +57,7 @@ iskra-gui = [
     "wayland-backend",
     "wgpu",
     "zbus",
+    "zstd",
 ]
 # Git worktree automation lives here and nowhere else; the CLI never links the daemon or VT.
 iskra-cli = ["iskra-config", "iskra-lua", "iskra-nvim", "iskra-proto", "libc"]

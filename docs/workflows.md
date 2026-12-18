@@ -1001,6 +1001,9 @@ iskra remote build-box --close                 # end a --detach connection
 - **Window title:** `iskra [build-box:main]`.
 - **Network:** a dropped connection closes the window; the work continues on the remote. Each
   frame waits for the previous one's acknowledgement, so on a slow link the frame rate follows
-  the round-trip time. Input is sent immediately.
+  the round-trip time. Input is sent immediately. Images (Kitty graphics: `leaf`, `yazi`
+  previews, `icat`) come compressed with zstd, which shrinks screenshots and documents tens of
+  times and photos about 3× ([ADR-0028](adr/0028-compressed-image-chunks-for-remote-clients.md));
+  a local GUI gets them uncompressed.
 - `ISKRA_SSH` overrides the `ssh` program (the e2e smoke uses it with a test config).
 - **Direct stdio bridge (`iskra stdio`):** `iskra stdio [--socket PATH] [--no-spawn]` bridges raw `stdin`/`stdout` bytes directly to the local `iskra-server` Unix socket (auto-spawning a detached daemon unless `--no-spawn` is passed), for tools or custom transports speaking `iskra-proto` directly over `ssh -T <host> iskra stdio`.

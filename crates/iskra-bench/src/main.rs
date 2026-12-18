@@ -26,7 +26,9 @@ use iskra_gui::text::TextEngine;
 use iskra_proto::framing::{
     FrameReader, ReadStatus, encode_frame, read_frame_blocking, write_frame_blocking,
 };
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction, WireKeyEvent, WireViewport};
+use iskra_proto::{
+    ClientMsg, PaneId, ServerMsg, WireImageEncoding, WireKeyAction, WireKeyEvent, WireViewport,
+};
 use iskra_server::convert::dirty_frame_to_wire;
 use iskra_server::kitty::{ClientImages, PaneKitty};
 use iskra_server::rowcopy::RowShadow;
@@ -454,13 +456,122 @@ fn bench_kitty_retransmit(iters: usize) -> BenchResult {
         term.vt_write(&frames[i % 2]);
         let placements = kitty.refresh(&mut term, false, false);
         msgs.clear();
-        bytes = client.sync_pane(PaneId(1), &kitty, &term, &mut msgs);
+        bytes = client
+            .sync_pane(PaneId(1), &kitty, &term, &mut msgs)
+            .pixel_bytes;
         black_box((placements, &msgs));
     });
     BenchResult {
         note: format!("{}KiB RGBA vt+refresh+chunk", bytes / 1024),
         ..result
     }
+}
+
+/// A 1024x1024 RGBA page (one 4 MiB chunk) that looks like a rendered document: white, with
+/// dark runs of "words" on 24 px lines, as `leaf` or a PDF viewer sends.
+fn document_page_rgba(size: u32) -> Vec<u8> {
+    let mut rgba = vec![255u8; (size * size * 4) as usize];
+    for y in 0..size {
+        if y % 24 >= 14 {
+            continue;
+        }
+        let mut x = 40;
+        // Words are fixed per text line, so the glyph rows of a line repeat.
+        let mut line_seed = 0x2545_f491_u32 ^ (y / 24);
+        while x + 80 < size - 40 {
+            line_seed = line_seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let word = 20 + (line_seed >> 16) % 60;
+            for dx in 0..word {
+                if (dx + y) % 3 != 0 {
+                    let i = ((y * size + x + dx) * 4) as usize;
+                    rgba[i..i + 3].copy_from_slice(&[30, 30, 40]);
+                }
+            }
+            x += word + 10;
+        }
+    }
+    rgba
+}
+
+/// Remote delivery (ADR-0028): the cost of compressing one 4 MiB document page for a client that
+/// asked for zstd, against sending it raw. The client forgets the image each time, so every
+/// iteration builds its chunk messages again.
+fn bench_kitty_page_delivery(iters: usize, encoding: WireImageEncoding) -> BenchResult {
+    let size = 1024u32;
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    term.vt_write(&build_kitty_transmit(
+        1,
+        size,
+        size,
+        &document_page_rgba(size),
+        "T",
+    ));
+    let mut kitty = PaneKitty::default();
+    kitty.refresh(&mut term, true, true);
+    let mut client = ClientImages::default();
+    client.set_encoding(encoding);
+    let mut msgs = Vec::new();
+    let mut stats = client.sync_pane(PaneId(1), &kitty, &term, &mut msgs);
+    let name = match encoding {
+        WireImageEncoding::Raw => "kitty_page_delivery_raw",
+        WireImageEncoding::Zstd => "kitty_page_delivery_zstd",
+    };
+    let result = measure(name, 3, iters, String::new(), |_| {
+        client.clear();
+        msgs.clear();
+        stats = client.sync_pane(PaneId(1), &kitty, &term, &mut msgs);
+        black_box(&msgs);
+    });
+    BenchResult {
+        note: format!(
+            "{}KiB page -> {}KiB on the wire",
+            stats.pixel_bytes / 1024,
+            stats.wire_bytes / 1024
+        ),
+        ..result
+    }
+}
+
+/// Unicode placeholders (`U=1`): placement refresh with rows dirty on a pane with 5,000 rows of
+/// history where 20 rows of 40 placeholder cells show one image, which scans the viewport for
+/// placeholder runs.
+fn bench_kitty_placeholder_refresh(iters: usize) -> BenchResult {
+    const ROW_COL: [char; 4] = ['\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}'];
+    let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
+    for line in 0..5000 {
+        term.vt_write(format!("history line {line}\r\n").as_bytes());
+    }
+    term.vt_write(&build_kitty_transmit(
+        1,
+        64,
+        64,
+        &vec![128; 64 * 64 * 4],
+        "t",
+    ));
+    term.vt_write(b"\x1b_Ga=p,i=1,U=1,c=40,r=20,q=2\x1b\\");
+    let mut text = String::from("\x1b[38;5;1m");
+    for row in 0..20 {
+        // The first cell of a row names its image row; the rest continue it.
+        text.push('\u{10EEEE}');
+        text.push(ROW_COL[row % 4]);
+        text.push(ROW_COL[0]);
+        for _ in 1..40 {
+            text.push('\u{10EEEE}');
+        }
+        text.push_str("\r\n");
+    }
+    term.vt_write(text.as_bytes());
+    let mut kitty = PaneKitty::default();
+    let placements = kitty.refresh(&mut term, true, true).map_or(0, |p| p.len());
+    measure(
+        "kitty_placeholder_refresh",
+        10,
+        iters,
+        format!("{placements} runs, rows dirty"),
+        |_| {
+            black_box(kitty.refresh(&mut term, true, false));
+        },
+    )
 }
 
 /// Zero-overhead guard: placement refresh on a pane that never used Kitty graphics.
@@ -1955,6 +2066,18 @@ fn main() -> ExitCode {
     }
     if want("kitty_idle_refresh") {
         results.push(bench_kitty_idle_refresh(cfg.iters));
+    }
+    if want("kitty_page_delivery_raw") {
+        results.push(bench_kitty_page_delivery(cfg.iters, WireImageEncoding::Raw));
+    }
+    if want("kitty_page_delivery_zstd") {
+        results.push(bench_kitty_page_delivery(
+            cfg.iters,
+            WireImageEncoding::Zstd,
+        ));
+    }
+    if want("kitty_placeholder_refresh") {
+        results.push(bench_kitty_placeholder_refresh(cfg.iters));
     }
     if want("server_e2e_frame_ack_burst") {
         results.push(bench_server_e2e(cfg.iters));

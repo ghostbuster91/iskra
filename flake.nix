@@ -36,6 +36,9 @@
             fontconfig
             freetype
             harfbuzz
+            # Compresses Kitty image chunks for remote GUIs (ADR-0028); `zstd-sys` finds it
+            # through pkg-config.
+            zstd
           ];
 
           # Libraries loaded via dlopen at runtime by Wayland / wgpu / EGL stacks.
@@ -475,6 +478,8 @@
 
             # Expose dlopen'd Wayland/GPU/XKB libs to `cargo run` inside `nix develop`.
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs.runtimeLibs;
+            # Link the same libzstd as the package build, instead of compiling zstd-sys's copy.
+            ZSTD_SYS_USE_PKG_CONFIG = "1";
             # For bindgen if/when generating C FFI bindings against libghostty-vt or Wayland headers.
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";

@@ -16,6 +16,7 @@
 
 mod ffi;
 pub mod kitty_graphics;
+mod kitty_placeholder;
 pub mod osc133;
 pub mod osc7501;
 pub mod osc7502;
@@ -23,6 +24,7 @@ pub mod osc7502;
 pub use kitty_graphics::{
     KittyGraphicsOptions, KittyImageFormat, KittyImageRef, KittyLayer, KittyPlacement,
 };
+pub use kitty_placeholder::KITTY_PLACEHOLDER;
 pub use osc7501::{BlockedKind, ProgramStatusReport, ProgramStatusState};
 pub use osc7502::{MarkId, TurnFormat, TurnMessage};
 
@@ -3740,7 +3742,10 @@ impl Terminal {
                             };
 
                         let is_grapheme = content_tag != ffi::GHOSTTY_CELL_CONTENT_CODEPOINT;
-                        let text = if !is_grapheme {
+                        // A Kitty placeholder cell shows its image (a placement), not a glyph.
+                        let text = if codepoint == KITTY_PLACEHOLDER {
+                            CellText::empty()
+                        } else if !is_grapheme {
                             if codepoint == 0 {
                                 CellText::empty()
                             } else if codepoint < 0x80 {

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 49;
+pub const PROTOCOL_VERSION: u32 = 50;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1294,7 +1294,7 @@ pub struct WirePlacement {
     pub source_height: u32,
 }
 
-/// Pixel format of decoded image data (no PNG / compression on the wire).
+/// Pixel format of decoded image data (never PNG; see [`WireImageEncoding`] for compression).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WireImageFormat {
     Rgb,
@@ -1314,9 +1314,21 @@ impl WireImageFormat {
     }
 }
 
+/// How the `bytes` of a [`WireImageChunk`] hold its pixels. A client asks for an encoding with
+/// `ClientMsg::SetImageEncoding` (ADR-0028); the server may still send any chunk `Raw`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WireImageEncoding {
+    /// The pixels themselves.
+    #[default]
+    Raw,
+    /// One zstd frame that decompresses to the chunk's pixels.
+    Zstd,
+}
+
 /// A chunk of one image's decoded pixels. Chunks for a given `(pane, image_id, generation)`
-/// arrive in order with increasing `offset`; the image is complete when
-/// `offset + bytes.len() == total_len`.
+/// arrive in order with increasing `offset`; the image is complete when `offset` plus the
+/// chunk's pixel length (`bytes` once decoded, at most [`IMAGE_CHUNK_BYTES`]) reaches
+/// `total_len`. `offset` and `total_len` count pixel bytes, whatever the encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireImageChunk {
     pub pane: PaneId,
@@ -1325,6 +1337,7 @@ pub struct WireImageChunk {
     pub width: u32,
     pub height: u32,
     pub format: WireImageFormat,
+    pub encoding: WireImageEncoding,
     pub total_len: u32,
     pub offset: u32,
     #[serde(with = "serde_byte_buf")]
@@ -1341,6 +1354,7 @@ pub struct WireImageChunkRef<'a> {
     pub width: u32,
     pub height: u32,
     pub format: WireImageFormat,
+    pub encoding: WireImageEncoding,
     pub total_len: u32,
     pub offset: u32,
     #[serde(serialize_with = "serde_byte_buf::serialize")]
@@ -1927,6 +1941,12 @@ pub enum ClientMsg {
     /// Replies `MailReply` (or `Error` if `id` is unknown).
     WaitMailReply {
         id: MailId,
+    },
+    /// How this client wants Kitty image pixels sent from now on (ADR-0028). A GUI attached
+    /// through `iskra remote` asks for `Zstd`; every client starts with `Raw`, which costs the
+    /// daemon nothing. No reply.
+    SetImageEncoding {
+        encoding: WireImageEncoding,
     },
 }
 
@@ -2593,6 +2613,7 @@ mod tests {
             width: 128,
             height: 128,
             format: WireImageFormat::Rgba,
+            encoding: WireImageEncoding::Raw,
             total_len: 64 * 1024,
             offset: 0,
             bytes: bytes.clone(),
@@ -2612,6 +2633,7 @@ mod tests {
                 width: 128,
                 height: 128,
                 format: WireImageFormat::Rgba,
+                encoding: WireImageEncoding::Raw,
                 total_len: 64 * 1024,
                 offset: 0,
                 bytes: &bytes,

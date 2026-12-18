@@ -122,6 +122,7 @@ impl ClientMsg {
             Self::SetSessionCwd { .. } => "SetSessionCwd",
             Self::AskHuman { .. } => "AskHuman",
             Self::WaitMailReply { .. } => "WaitMailReply",
+            Self::SetImageEncoding { .. } => "SetImageEncoding",
         }
     }
 

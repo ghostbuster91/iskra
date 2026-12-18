@@ -2886,6 +2886,11 @@ impl ServerState {
                     self.dispatch_next_ui_prompt_for_gui(client_id);
                 }
             }
+            ClientMsg::SetImageEncoding { encoding } => {
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.images.set_encoding(encoding);
+                }
+            }
             ClientMsg::WatchPane { pane, enabled } => {
                 if enabled && !self.panes.contains_key(&pane) {
                     self.send_to_client(
@@ -6378,7 +6383,7 @@ impl ServerState {
         let pane_id = update.pane;
         let t0 = self.debug_render.then(Instant::now);
         let mut sync_failed: Option<String> = None;
-        let mut stats = (0usize, 0usize);
+        let mut stats = crate::kitty::SyncStats::default();
         if let (Some(pane), Some(client)) =
             (self.panes.get(&pane_id), self.clients.get_mut(&client_id))
         {
@@ -6412,15 +6417,16 @@ impl ServerState {
             self.disconnect_client(client_id, &reason);
             return 0;
         }
-        if stats.0 > 0
+        if stats.msgs > 0
             && let Some(t0) = t0
         {
             eprintln!(
-                "[iskra:srv] +{}ms pane={} kitty msgs={} image_bytes={} enqueue={:.2}ms",
+                "[iskra:srv] +{}ms pane={} kitty msgs={} image_bytes={} wire_bytes={} enqueue={:.2}ms",
                 self.start_time.elapsed().as_millis(),
                 pane_id.0,
-                stats.0,
-                stats.1,
+                stats.msgs,
+                stats.pixel_bytes,
+                stats.wire_bytes,
                 t0.elapsed().as_secs_f64() * 1000.0,
             );
         }
@@ -9093,6 +9099,104 @@ mod tests {
         let (mut gui_b, pane_b) = attach("kitty");
         assert_eq!(pane_b, pane);
         assert_eq!(wait_image_frame(&mut gui_b, pane, 77), generation_a);
+    }
+
+    /// Read until the first `ImageData` chunk of `image_id`, acknowledging frames on the way.
+    fn wait_image_chunk(stream: &mut UnixStream, image_id: u32) -> iskra_proto::WireImageChunk {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for image {image_id}"
+            );
+            match read_frame_blocking::<_, ServerMsg>(stream).unwrap() {
+                Some(ServerMsg::ImageData(c)) if c.image_id == image_id => return c,
+                Some(ServerMsg::FrameUpdate(upd)) => {
+                    write_frame_blocking(stream, &ClientMsg::FrameAck { seq: upd.seq }).unwrap();
+                }
+                Some(_) => {}
+                None => panic!("server disconnected unexpectedly"),
+            }
+        }
+    }
+
+    #[test]
+    fn each_client_gets_image_chunks_in_the_encoding_it_asked_for() {
+        let srv = TestServer::start();
+        let attach = |encoding: Option<iskra_proto::WireImageEncoding>| {
+            let mut gui = srv.connect();
+            if let Some(encoding) = encoding {
+                write_frame_blocking(&mut gui, &ClientMsg::SetImageEncoding { encoding }).unwrap();
+            }
+            write_frame_blocking(
+                &mut gui,
+                &ClientMsg::Attach {
+                    session: Some("pixels".to_string()),
+                    viewport: WireViewport::for_grid(80, 24, 10, 20),
+                },
+            )
+            .unwrap();
+            let pane = match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::Attached { pane, .. }) => pane,
+                other => panic!("expected Attached, got {other:?}"),
+            };
+            (gui, pane)
+        };
+        let (mut remote, pane) = attach(Some(iskra_proto::WireImageEncoding::Zstd));
+        let (mut local, _) = attach(None);
+
+        // A 64x64 transparent image (16 KiB of zero bytes, base64 `AAAA...`), sent in 4096-byte
+        // chunks by a real PTY child.
+        let payload = format!("{}AA==", "AAAA".repeat(16384 / 3));
+        let mut apc = String::new();
+        let parts: Vec<&str> = payload
+            .as_bytes()
+            .chunks(4096)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        for (i, part) in parts.iter().enumerate() {
+            let more = u8::from(i + 1 < parts.len());
+            let ctrl = if i == 0 {
+                format!("a=T,f=32,s=64,v=64,i=88,q=2,m={more}")
+            } else {
+                format!("m={more}")
+            };
+            apc.push_str(&format!("\x1b_G{ctrl};{part}\x1b\\"));
+        }
+        let file = srv.dir().join("image.apc");
+        std::fs::write(&file, apc).unwrap();
+        let mut ctl = srv.connect();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::SendText {
+                pane,
+                text: format!("cat '{}'\n", file.display()),
+                refuse_if_waiting: false,
+                bracketed: false,
+                require_bracketed: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+            Some(ServerMsg::Ok)
+        );
+
+        let zstd = wait_image_chunk(&mut remote, 88);
+        assert_eq!(zstd.encoding, iskra_proto::WireImageEncoding::Zstd);
+        assert!(
+            zstd.bytes.len() < 100,
+            "16 KiB of zeros compress to {}",
+            zstd.bytes.len()
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&zstd.bytes, 16384).unwrap(),
+            vec![0u8; 16384]
+        );
+        let raw = wait_image_chunk(&mut local, 88);
+        assert_eq!(raw.encoding, iskra_proto::WireImageEncoding::Raw);
+        assert_eq!(raw.bytes, vec![0u8; 16384]);
+        assert_eq!((raw.total_len, raw.offset), (zstd.total_len, zstd.offset));
     }
 
     #[test]

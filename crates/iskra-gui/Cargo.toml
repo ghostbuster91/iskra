@@ -22,6 +22,8 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 # `glsl` + `naga-ir`: custom shaders are GLSL, compiled once and handed over as a module.
 wgpu = { version = "25", features = ["glsl", "naga-ir"] }
 zbus = "5.19"
+# Decompresses image chunks a remote daemon compressed (ADR-0028).
+zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 iskra-server = { workspace = true, features = ["testing"] }

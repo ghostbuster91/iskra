@@ -69,7 +69,13 @@ Constraints:
   - Animations coalesce under the existing backpressure. A slow client holds back only its own pane frames, through the existing busy-writer check.
 - **Tradeoffs and guardrails:**
   - `PROTOCOL_VERSION` bumps from `14` to `15`.
-  - Pixels cross the socket decoded: RGBA is about 4 bytes per pixel, while PNG is often 5 to 20 times smaller. Each client receives its own copy. Remote (SSH) transport may want compression later.
-  - Unicode-placeholder (virtual) placements (`U+10EEEE`) are stored but **not drawn yet**. That is a follow-up: render placeholder cells by decoding the image and placement ids and the row/column diacritics per cell.
+  - Pixels cross the socket decoded: RGBA is about 4 bytes per pixel, while PNG is often 5 to 20 times smaller. Each client receives its own copy. *Amended 2026-12-18: a client on a slow link asks for zstd-compressed chunks ([ADR-0028](0028-compressed-image-chunks-for-remote-clients.md)).*
+  - *Amended 2026-12-18: Unicode-placeholder (virtual) placements (`U+10EEEE`, `a=p,U=1`) are drawn, and still need no wire change.*
+    - The server decodes them. `Terminal::kitty_placements` notes the virtual placements (with their `c=`/`r=`) while iterating storage. If there are any, it scans the viewport's rows that `libghostty-vt` flags as holding a placeholder (`GHOSTTY_ROW_DATA_KITTY_VIRTUAL_PLACEHOLDER`), through grid refs, so the scan follows a scrolled view's viewport too.
+    - A cell's foreground color is the image id (a 256-color index, or 24 bits of RGB), its underline color the placement id, and its first three diacritics the image row, the image column and the id's high 8 bits.
+    - Cells on one row that continue each other form a run, by kitty's rules: same ids, and a column that is the next one or left out. Each run becomes one ordinary `WirePlacement`: its slice of the image, fitted into the placement's cells with the aspect ratio kept and centered. The fitting is Ghostty's (`graphics_unicode.zig`), checked against its test values. The GUI draws it like any other placement.
+    - Placeholder images sit at `z = -1` (`BelowText`), as in Ghostty, so the cursor draws over them.
+    - The snapshot sends placeholder cells with no text, so no client draws the `U+10EEEE` glyph. `iskra capture` still reads them.
+    - Cost: none for a screen with no virtual placement. With one, each refresh that has dirty rows reads one row flag per viewport row, and the cells of the flagged rows (`kitty_placeholder_refresh`).
   - Images larger than the device's `max_texture_dimension_2d` are skipped. They are logged under `ISKRA_DEBUG_RENDER`.
   - Texture filtering happens on sRGB-encoded values. This is slightly gamma-incorrect when images are scaled, the same as most terminals.

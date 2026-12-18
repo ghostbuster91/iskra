@@ -4057,3 +4057,108 @@ fn a_long_command_that_finishes_out_of_view_is_reported() {
     h.wait_line("silenced");
     assert_eq!(notified(&h).len(), 1);
 }
+
+/// A file of escape sequences for a scenario's pane to `cat`, so it need not be typed. Returns its
+/// path.
+fn escape_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("iskra-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("seq.txt");
+    std::fs::write(&path, contents).expect("escape file");
+    path
+}
+
+/// The image upload the GUI has queued for `image_id` in `pane`.
+fn queued_upload(
+    core: &crate::app::AppCore,
+    pane: PaneId,
+    image_id: u32,
+) -> Option<crate::images::CompletedImage> {
+    core.images
+        .queued_ops()
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            crate::images::ImageOp::Upload(img) if img.key == (pane, image_id) => Some(img.clone()),
+            _ => None,
+        })
+}
+
+#[test]
+fn a_unicode_placeholder_shows_its_slice_of_the_image() {
+    let mut h = Harness::start("a_unicode_placeholder_shows_its_slice_of_the_image");
+    let pane = h.core().focused_pane.expect("a pane");
+    // A 2x2 image (id 7), a virtual placement of it two cells wide, and the two placeholder
+    // cells (image row 0, columns 0 and 1, the image id in the 256-color foreground) before a
+    // word, as tmux passes them on.
+    let seq = escape_file(
+        "placeholder",
+        concat!(
+            "\x1b_Ga=t,f=32,s=2,v=2,i=7,q=2;/wAA/wD/AP8AAP//////gA==\x1b\\",
+            "\x1b_Ga=p,i=7,U=1,c=2,r=1,q=2\x1b\\",
+            "\x1b[38;5;7m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m",
+            "placed\n",
+        ),
+    );
+    h.type_text(&format!("cat {}\n", seq.display()));
+    // The placeholders are blank cells, so the line reads as the word alone.
+    h.wait_line("placed");
+    let (row, _) = h.locate_line("placed");
+
+    let placement = h.wait_until("a placement for the placeholder cells", |core, _| {
+        core.pane_placements
+            .get(&pane)?
+            .iter()
+            .find(|p| p.image_id == 7)
+            .copied()
+    });
+    assert_eq!((placement.col, placement.row), (0, i32::from(row)));
+    assert_eq!(placement.layer, iskra_proto::WireImageLayer::BelowText);
+    assert_eq!(
+        (placement.source_width, placement.source_height),
+        (2, 2),
+        "two cells for a square image of one row: all of it"
+    );
+    let image = h.wait_until("the image's pixels", |core, _| queued_upload(core, pane, 7));
+    assert_eq!((image.width, image.height), (2, 2));
+}
+
+#[test]
+fn a_gui_attached_through_iskra_remote_gets_images_compressed() {
+    let mut h = Harness::start_remote(
+        "a_gui_attached_through_iskra_remote_gets_images_compressed",
+        "build-box",
+    );
+    let pane = h.core().focused_pane.expect("a pane");
+    // A 64x64 transparent image: 16 KiB of zero bytes, which zstd shrinks to a few bytes.
+    let payload = format!("{}AA==", "AAAA".repeat(16384 / 3));
+    let mut seq = String::new();
+    let parts: Vec<&str> = payload
+        .as_bytes()
+        .chunks(4096)
+        .map(|c| std::str::from_utf8(c).expect("base64"))
+        .collect();
+    for (i, part) in parts.iter().enumerate() {
+        let more = u8::from(i + 1 < parts.len());
+        let control = if i == 0 {
+            format!("a=T,f=32,s=64,v=64,i=88,q=2,m={more}")
+        } else {
+            format!("m={more}")
+        };
+        seq.push_str(&format!("\x1b_G{control};{part}\x1b\\"));
+    }
+    seq.push_str("\nsent\n");
+    let path = escape_file("remote-image", &seq);
+    h.type_text(&format!("cat {}\n", path.display()));
+
+    let image = h.wait_until("the image's pixels", |core, _| {
+        queued_upload(core, pane, 88)
+    });
+    assert_eq!(image.rgba, vec![0u8; 16384]);
+    let traffic = h.core().images.traffic();
+    assert_eq!(traffic.pixel_bytes, 16384);
+    assert!(
+        traffic.wire_bytes < 1024,
+        "compressed on the wire: {traffic:?}"
+    );
+}

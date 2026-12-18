@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use iskra_proto::{PaneId, WireImageChunk, WireImageFormat};
+use iskra_proto::{IMAGE_CHUNK_BYTES, PaneId, WireImageChunk, WireImageEncoding, WireImageFormat};
 
 /// Images are scoped per pane (Kitty image ids are per terminal).
 pub type ImageKey = (PaneId, u32);
@@ -42,11 +42,19 @@ struct Pending {
     data: Vec<u8>,
 }
 
+/// Image bytes received so far: on the wire, and as pixels once decompressed (ADR-0028).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTraffic {
+    pub wire_bytes: u64,
+    pub pixel_bytes: u64,
+}
+
 /// Reassembles `ServerMsg::ImageData` chunks into [`ImageOp`]s.
 #[derive(Debug, Default)]
 pub struct ImageAssembler {
     pending: HashMap<ImageKey, Pending>,
     ops: Vec<ImageOp>,
+    traffic: ImageTraffic,
 }
 
 impl ImageAssembler {
@@ -55,7 +63,7 @@ impl ImageAssembler {
     /// Malformed or out-of-order chunks discard the partial image (the server
     /// only marks an image delivered once all chunks are queued in order, so
     /// this only happens on protocol bugs).
-    pub fn push_chunk(&mut self, chunk: WireImageChunk) -> bool {
+    pub fn push_chunk(&mut self, mut chunk: WireImageChunk) -> bool {
         let key = (chunk.pane, chunk.image_id);
         let total_len = chunk.total_len as usize;
         let expected = (chunk.width as usize)
@@ -66,6 +74,26 @@ impl ImageAssembler {
             self.pending.remove(&key);
             return false;
         }
+        if chunk.encoding == WireImageEncoding::Zstd {
+            // A chunk holds at most `IMAGE_CHUNK_BYTES` of what is left of the image, which bounds
+            // what decompressing it may allocate.
+            let room = total_len
+                .saturating_sub(chunk.offset as usize)
+                .min(IMAGE_CHUNK_BYTES);
+            match zstd::bulk::decompress(&chunk.bytes, room) {
+                Ok(pixels) => {
+                    self.traffic.wire_bytes += chunk.bytes.len() as u64;
+                    chunk.bytes = pixels;
+                }
+                Err(_) => {
+                    self.pending.remove(&key);
+                    return false;
+                }
+            }
+        } else {
+            self.traffic.wire_bytes += chunk.bytes.len() as u64;
+        }
+        self.traffic.pixel_bytes += chunk.bytes.len() as u64;
         // Zero-copy fast path for single-chunk images (<= 4 MiB, the common case): move
         // `chunk.bytes` straight into `to_rgba` without touching `self.pending` or memcpying.
         if chunk.offset == 0 && chunk.bytes.len() == total_len {
@@ -132,6 +160,16 @@ impl ImageAssembler {
 
     pub fn has_ops(&self) -> bool {
         !self.ops.is_empty()
+    }
+
+    /// Texture changes not yet taken by a renderer, oldest first.
+    pub fn queued_ops(&self) -> &[ImageOp] {
+        &self.ops
+    }
+
+    /// Image bytes received since the GUI started.
+    pub fn traffic(&self) -> ImageTraffic {
+        self.traffic
     }
 
     pub fn take_ops(&mut self) -> Vec<ImageOp> {
@@ -251,10 +289,39 @@ mod tests {
             width: 2,
             height: 1,
             format: WireImageFormat::Rgb,
+            encoding: WireImageEncoding::Raw,
             total_len: 6,
             offset,
             bytes: bytes.to_vec(),
         }
+    }
+
+    #[test]
+    fn decompresses_zstd_chunks_in_place_of_raw_ones() {
+        let mut a = ImageAssembler::default();
+        let mut first = chunk(0, &zstd::bulk::compress(&[1, 2, 3, 4], 1).expect("zstd"), 5);
+        first.encoding = WireImageEncoding::Zstd;
+        assert!(!a.push_chunk(first));
+        // Chunks of one image may mix encodings: one that would not shrink is sent raw.
+        assert!(a.push_chunk(chunk(4, &[5, 6], 5)));
+        let ops = a.take_ops();
+        let [ImageOp::Upload(img)] = ops.as_slice() else {
+            panic!("expected one upload, got {ops:?}");
+        };
+        assert_eq!(img.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn discards_zstd_chunks_that_are_corrupt_or_too_long() {
+        let mut a = ImageAssembler::default();
+        let mut garbage = chunk(0, b"not zstd", 1);
+        garbage.encoding = WireImageEncoding::Zstd;
+        assert!(!a.push_chunk(garbage));
+        // Decompresses to more than the 6 bytes the image has.
+        let mut long = chunk(0, &zstd::bulk::compress(&[0; 7], 1).expect("zstd"), 1);
+        long.encoding = WireImageEncoding::Zstd;
+        assert!(!a.push_chunk(long));
+        assert!(!a.has_ops());
     }
 
     #[test]

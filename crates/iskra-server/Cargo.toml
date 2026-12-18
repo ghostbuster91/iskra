@@ -12,6 +12,9 @@ iskra-proto.workspace = true
 iskra-vt.workspace = true
 calloop = "0.14"
 libc = "0.2"
+# Level-1 compression of image chunks for remote clients only (ADR-0028). The C library (from
+# Nix, through pkg-config), because no pure-Rust encoder is close in speed.
+zstd = { version = "0.14", default-features = false }
 
 [features]
 # In-process `TestServer` fixture (`iskra_server::testing`) for other crates' tests and benchmarks.
