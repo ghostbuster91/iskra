@@ -1,10 +1,11 @@
 //! Talk to a Neovim already running in an iskra pane over its msgpack-rpc server socket.
 //!
-//! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default, where `<pid>` is the
-//! embedded server process: a child of the TUI process that owns the terminal's foreground
-//! process group. Connections and writes are non-blocking and verify the socket
-//! type and the peer's credentials, so a spoofed socket cannot hijack the caller. What Neovim
-//! is asked to do is a msgpack-rpc request, and the caller waits a bounded time for its answer.
+//! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default (under `$TMPDIR` where
+//! there is no runtime directory, see [`runtime_dir_from_env`]), where `<pid>` is the embedded
+//! server process: a child of the TUI process that owns the terminal's foreground process
+//! group. Connections and writes are non-blocking and verify the socket type and the peer's
+//! credentials, so a spoofed socket cannot hijack the caller. What Neovim is asked to do is a
+//! msgpack-rpc request, and the caller waits a bounded time for its answer.
 
 // A panic in the daemon ends every session at once, so code it links never unwraps or panics
 // (ADR-0017). Tests may; `clippy.toml` allows it there.
@@ -226,40 +227,66 @@ pub struct CandidateSockets {
     pub allowed_pids: Vec<u32>,
 }
 
-/// Neovim server sockets owned by the process group leader `pgid` or its direct children.
+/// Where Neovim puts its server sockets: `$XDG_RUNTIME_DIR`, or without one (macOS, or a Linux
+/// session with no runtime directory) the `nvim.<user>` directory it makes under `$TMPDIR`,
+/// which holds one more directory per Neovim instance.
+pub fn runtime_dir_from_env() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(dir) = var("XDG_RUNTIME_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let mut name = std::ffi::OsString::from("nvim.");
+    name.push(var("USER")?);
+    let tmp = var("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    Some(tmp.join(name))
+}
+
+/// A directory only we can write to: ours, a real directory, closed to group and others.
+fn is_private_dir(dir: &Path, euid: u32) -> bool {
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o022) == 0)
+}
+
+/// Neovim server sockets owned by the process group leader `pgid` or its direct children, in
+/// `runtime_dir` (see [`runtime_dir_from_env`]).
 /// Rejects symlinks, non-sockets, non-numeric suffixes, and sockets not owned by the current UID.
 pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
+    let none = |allowed_pids| CandidateSockets {
+        sockets: Vec::new(),
+        allowed_pids,
+    };
     if pgid <= 0 {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: Vec::new(),
-        };
+        return none(Vec::new());
     }
     let pgid_u32 = pgid as u32;
     let euid = iskra_os::current_uid();
-    let Ok(dir_meta) = std::fs::symlink_metadata(runtime_dir) else {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: Vec::new(),
-        };
-    };
-    if !dir_meta.is_dir() || dir_meta.uid() != euid || (dir_meta.mode() & 0o022) != 0 {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: Vec::new(),
-        };
+    if !is_private_dir(runtime_dir, euid) {
+        return none(Vec::new());
     }
 
     let pids: Vec<u32> = std::iter::once(pgid_u32)
         .chain(iskra_os::child_pids(pgid_u32))
         .collect();
-    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: pids,
+    // Neovim's own temporary directory keeps each instance's socket one level down.
+    let nested = runtime_dir
+        .file_name()
+        .is_some_and(|n| n.as_bytes().starts_with(b"nvim."));
+    let dirs: Vec<PathBuf> = if nested {
+        let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+            return none(pids);
         };
+        entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|dir| is_private_dir(dir, euid))
+            .collect()
+    } else {
+        vec![runtime_dir.to_path_buf()]
     };
-    let mut sockets: Vec<PathBuf> = entries
+    let mut sockets: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
         .filter_map(Result::ok)
         .filter(|e| {
             let name = e.file_name();

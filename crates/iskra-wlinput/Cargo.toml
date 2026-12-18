@@ -6,7 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 # Virtual keyboard and pointer for the Wayland smokes (`nix run .#e2e-wayland`, `.#e2e-mutter`).
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

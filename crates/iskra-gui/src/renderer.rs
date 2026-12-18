@@ -604,8 +604,8 @@ fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
 
 impl GpuRenderer {
     /// # Safety
-    /// The display and window the handles name (a `wl_display` and a `wl_surface`) must remain
-    /// valid until `GpuRenderer` is dropped.
+    /// The display and window (a `wl_surface`, an `NSView`) the handles name must remain valid
+    /// until `GpuRenderer` is dropped. On macOS this must be called on the main thread.
     ///
     /// # Errors
     /// No driver can draw to the window. After a GPU reset that can be so for a while.
@@ -617,7 +617,8 @@ impl GpuRenderer {
     ) -> Result<Self, String> {
         // One backend per `wgpu::Instance`, Vulkan first. An instance asked for both sets up EGL
         // even when Vulkan works, and `wgpu-hal` panics there when `libEGL` has no driver behind
-        // it (a Nix build on another distro with only Vulkan drivers wired up).
+        // it (a Nix build on another distro with only Vulkan drivers wired up). macOS has Metal
+        // and nothing else.
         let open = |backends: wgpu::Backends| -> BackendProbe {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
@@ -670,31 +671,41 @@ impl GpuRenderer {
         };
         let is_software =
             |opened: &Opened| opened.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-        let vulkan = open(wgpu::Backends::VULKAN);
-        let vulkan_found = found(&vulkan);
         let Opened {
             surface,
             adapter,
             device,
             queue,
-        } = match vulkan.opened {
-            Some(opened) if !is_software(&opened) => opened,
-            // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
-            software => {
-                let gl = catch_quietly(|| open(wgpu::Backends::GL));
-                let found = format!(
-                    "Vulkan: {vulkan_found}; GL: {}",
-                    gl.as_ref().map_or("no EGL driver".to_string(), found),
-                );
-                let opened = gl
-                    .and_then(|gl| gl.opened)
-                    .filter(|gl| software.is_none() || !is_software(gl))
-                    .or(software)
-                    .ok_or_else(|| format!("no GPU driver can draw to the window ({found})"))?;
-                if is_software(&opened) {
-                    eprintln!("iskra-gui: no hardware GPU driver, rendering on the CPU ({found})");
+        } = if cfg!(target_os = "macos") {
+            let metal = open(wgpu::Backends::METAL);
+            let found = found(&metal);
+            metal
+                .opened
+                .ok_or_else(|| format!("no Metal device can draw to the window ({found})"))?
+        } else {
+            let vulkan = open(wgpu::Backends::VULKAN);
+            let vulkan_found = found(&vulkan);
+            match vulkan.opened {
+                Some(opened) if !is_software(&opened) => opened,
+                // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
+                software => {
+                    let gl = catch_quietly(|| open(wgpu::Backends::GL));
+                    let found = format!(
+                        "Vulkan: {vulkan_found}; GL: {}",
+                        gl.as_ref().map_or("no EGL driver".to_string(), found),
+                    );
+                    let opened = gl
+                        .and_then(|gl| gl.opened)
+                        .filter(|gl| software.is_none() || !is_software(gl))
+                        .or(software)
+                        .ok_or_else(|| format!("no GPU driver can draw to the window ({found})"))?;
+                    if is_software(&opened) {
+                        eprintln!(
+                            "iskra-gui: no hardware GPU driver, rendering on the CPU ({found})"
+                        );
+                    }
+                    opened
                 }
-                opened
             }
         };
 

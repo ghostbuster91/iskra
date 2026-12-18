@@ -9755,13 +9755,13 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
-    /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
+    /// `runtime_dir` from the environment and `home` from `$HOME`; no shell or config
     /// override, no log to look after, and neither sessions nor history saved.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
             config_path: None,
-            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            runtime_dir: iskra_nvim::runtime_dir_from_env(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             stderr_log: None,
             saved_sessions: None,

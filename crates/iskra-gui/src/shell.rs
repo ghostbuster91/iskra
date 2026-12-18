@@ -1,8 +1,8 @@
 //! What every window shell does the same way: read the command line and the config, reach the
 //! server, start the [`AppCore`], and carry out the effects that need no window system.
 //!
-//! The Wayland shell (`wayland/`) owns the window, the event loop and the effects that touch the
-//! desktop.
+//! The Wayland shell (`wayland/`) and the AppKit shell (`macos/`) each own their window, their
+//! event loop and the effects that touch the desktop.
 
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
@@ -412,6 +412,21 @@ pub fn server_watch_fd(core: &AppCore, server: ServerId) -> Option<OwnedFd> {
 /// to be watched any more.
 pub fn server_ready(core: &mut AppCore, server: ServerId, readable: bool, writable: bool) -> bool {
     (!writable || core.flush_server(server)) && (!readable || core.read_server(server))
+}
+
+/// Run `cmd` with no input or output, and collect it when it ends.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn spawn_and_reap(mut cmd: std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("iskra-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 fn parse_args() -> (String, PathBuf, PathBuf, bool) {

@@ -1225,6 +1225,8 @@ fn pick_font_family(font_system: &FontSystem, override_name: Option<&str>) -> St
         "JetBrainsMono Nerd Font",
         "JetBrains Mono",
         "DejaVu Sans Mono",
+        // On every Mac, where "monospace" names no font.
+        "Menlo",
     ];
     for name in preferred {
         if font_system.db().faces().any(|f| {
