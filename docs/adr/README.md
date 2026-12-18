@@ -31,6 +31,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0026](0026-inbox-modal-ask-human-and-agent-mailbox.md) | Unified Inbox Modal (`Ctrl+b i`), Queued `ask-human`, `[agents.approvals]`, and Server-Side Agent Mailbox | Accepted |
 | [0027](0027-per-client-scroll-position.md) | Each Client Has Its Own Scroll Position | Accepted |
 | [0028](0028-compressed-image-chunks-for-remote-clients.md) | Compressed Kitty Image Chunks for Clients on a Slow Link | Accepted |
+| [0029](0029-one-window-several-servers.md) | One Window Shows Sessions from Several Servers | Proposed |
 
 Numbers 0007–0009 are unused.
 
