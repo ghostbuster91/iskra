@@ -487,7 +487,7 @@ fn perform_reveal(
         return Ok((Some(editor_pane), abs));
     }
 
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+    let Some(runtime_dir) = iskra_nvim::runtime_dir_from_env() else {
         return Ok((None, abs));
     };
 

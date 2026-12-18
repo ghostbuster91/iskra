@@ -17,13 +17,62 @@ cursor-icon = "1"
 libc = "0.2"
 pollster = "0.4"
 raw-window-handle = "0.6"
-smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
-wayland-backend = { version = "0.3", features = ["client_system"] }
 # `glsl` + `naga-ir`: custom shaders are GLSL, compiled once and handed over as a module.
 wgpu = { version = "25", features = ["glsl", "naga-ir"] }
-zbus = "5.19"
 # Decompresses image chunks a remote daemon compressed (ADR-0028).
 zstd = { version = "0.14", default-features = false }
+
+# The Wayland shell (`src/wayland/`).
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+zbus = "5.19"
+
+# The AppKit shell (`src/macos/`, ADR-0031).
+[target.'cfg(target_os = "macos")'.dependencies]
+iskra-os.workspace = true
+objc2 = "0.6"
+# Only the classes the shell touches; the defaults bind every framework AppKit mentions.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSCursor",
+    "NSEvent",
+    "NSGraphics",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTextInputClient",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2",
+    "CFCGTypes",
+    "CFDate",
+    "CFFileDescriptor",
+    "CFRunLoop",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSDictionary",
+    "NSGeometry",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSRange",
+    "NSString",
+    "NSUserDefaults",
+    "NSValue",
+] }
 
 [dev-dependencies]
 iskra-server = { workspace = true, features = ["testing"] }

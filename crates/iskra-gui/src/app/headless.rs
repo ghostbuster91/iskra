@@ -288,8 +288,8 @@ impl Harness {
             remote_host,
             server_log: Some(server_log_path(&server)),
             initial_toast: None,
-            agent_send_tx,
-            theme_events_tx,
+            agent_send_tx: agent_send_tx.into(),
+            theme_events_tx: theme_events_tx.into(),
         })
         .expect("attach");
 

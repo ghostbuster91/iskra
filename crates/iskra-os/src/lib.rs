@@ -1,0 +1,391 @@
+//! What iskra asks of the operating system beyond `std`: who is on the other end of a Unix
+//! socket, and what another process is (its working directory, name, binary and children).
+//!
+//! Linux answers from `SO_PEERCRED` and `/proc`; macOS from `getpeereid`/`LOCAL_PEERPID` and
+//! `libproc`. Every other crate goes through here, so this one is the whole list of places
+//! where the two differ below the GUI.
+
+// A panic in the daemon ends every session at once, so code it links never unwraps or panics
+// (ADR-0017). Tests may; `clippy.toml` allows it there.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+
+use std::ffi::CStr;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+/// `open(2)` flags that refuse a symlink at the leaf and never block on a FIFO.
+pub const O_NOFOLLOW_NONBLOCK: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+/// The process on the other end of a connected Unix socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub uid: u32,
+    /// `None` when the kernel does not say (the peer is gone).
+    pub pid: Option<u32>,
+}
+
+/// The effective user id of this process.
+pub fn current_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+/// The machine's host name.
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let name = CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// A non-blocking, close-on-exec Unix stream socket, not yet connected.
+pub fn nonblocking_unix_socket() -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    #[cfg(target_os = "linux")]
+    let ty = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let ty = libc::SOCK_STREAM;
+    // SAFETY: `socket` takes no pointers.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, ty, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a descriptor we just opened and own.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    #[cfg(not(target_os = "linux"))]
+    set_cloexec_nonblocking(raw)?;
+    Ok(fd)
+}
+
+/// A non-blocking, close-on-exec pipe as (read end, write end).
+pub fn nonblocking_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut fds: [libc::c_int; 2] = [-1; 2];
+    // SAFETY: `fds` is valid for writes of two descriptors.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    // SAFETY: as above.
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just opened and are owned by nobody else.
+    let ends = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in fds {
+        set_cloexec_nonblocking(fd)?;
+    }
+    Ok(ends)
+}
+
+/// Where `SOCK_CLOEXEC`/`pipe2` do not exist the flags are set after the fact. Another thread
+/// forking in between could leak the descriptor to its child, which then holds a pipe or an
+/// unconnected socket open a little longer: harmless for how these are used.
+#[cfg(not(target_os = "linux"))]
+fn set_cloexec_nonblocking(fd: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fcntl` with these commands takes an open descriptor and integer flags.
+    unsafe {
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+
+    pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` are valid for writes and `len` holds `cred`'s size, as
+        // `getsockopt(SO_PEERCRED)` requires; the fd is open for the life of `stream`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PeerCred {
+            uid: cred.uid,
+            pid: (cred.pid > 0).then(|| cred.pid.unsigned_abs()),
+        })
+    }
+
+    pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
+    pub fn process_name(pid: i32) -> Option<String> {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let comm = comm.trim();
+        (!comm.is_empty()).then(|| comm.to_string())
+    }
+
+    pub fn process_exe(pid: u32) -> Option<ProcessExe> {
+        let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        // The kernel marks a binary that was unlinked or written over since it started.
+        let raw = link.to_string_lossy();
+        Some(match raw.strip_suffix(" (deleted)") {
+            Some(path) => ProcessExe {
+                path: PathBuf::from(path),
+                replaced: true,
+            },
+            None => ProcessExe {
+                path: link,
+                replaced: false,
+            },
+        })
+    }
+
+    pub fn child_pids(pid: u32) -> Vec<u32> {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        tasks
+            .filter_map(Result::ok)
+            .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+            .flat_map(|s| {
+                s.split_whitespace()
+                    .filter_map(|p| p.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
+        let fd = stream.as_raw_fd();
+        let mut uid: libc::uid_t = u32::MAX;
+        let mut gid: libc::gid_t = u32::MAX;
+        // SAFETY: `uid` and `gid` are valid for writes; the fd is open for the life of `stream`.
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `pid` and `len` are valid for writes and `len` holds `pid`'s size, as
+        // `getsockopt(LOCAL_PEERPID)` requires.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&raw mut pid).cast(),
+                &mut len,
+            )
+        };
+        Ok(PeerCred {
+            uid,
+            pid: (rc == 0 && pid > 0).then(|| pid.unsigned_abs()),
+        })
+    }
+
+    /// The bytes before the first NUL as a path.
+    fn path_from(buf: &[u8]) -> Option<PathBuf> {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        (end > 0).then(|| PathBuf::from(std::ffi::OsString::from_vec(buf[..end].to_vec())))
+    }
+
+    pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+        // SAFETY: `proc_vnodepathinfo` is plain data; all-zero is a valid value.
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        // SAFETY: `info` is valid for writes of `size` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if n != size {
+            return None;
+        }
+        // `vip_path` is `MAXPATHLEN` bytes, which `libc` spells as a nested array.
+        let path = &info.pvi_cdir.vip_path;
+        // SAFETY: the nested array is `size_of_val(path)` contiguous bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), std::mem::size_of_val(path))
+        };
+        path_from(bytes)
+    }
+
+    pub fn process_name(pid: i32) -> Option<String> {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let n = usize::try_from(n).ok().filter(|&n| n > 0)?;
+        let name = String::from_utf8_lossy(buf.get(..n.min(buf.len()))?);
+        let name = name.trim_end_matches('\0').trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    pub fn process_exe(pid: u32) -> Option<ProcessExe> {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        let n = unsafe {
+            libc::proc_pidpath(
+                i32::try_from(pid).ok()?,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        let n = usize::try_from(n).ok().filter(|&n| n > 0)?;
+        let path = path_from(buf.get(..n.min(buf.len()))?)?;
+        // There is no `(deleted)` marker here, and a file written over in place cannot be told
+        // from the original, so only a missing file counts.
+        let replaced = !path.exists();
+        Some(ProcessExe { path, replaced })
+    }
+
+    pub fn child_pids(pid: u32) -> Vec<u32> {
+        const MAX_CHILDREN: usize = 1024;
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return Vec::new();
+        };
+        let mut buf = vec![0 as libc::pid_t; MAX_CHILDREN];
+        let bytes = (buf.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: `buf` is valid for writes of `bytes` bytes.
+        let n = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
+        let Ok(n) = usize::try_from(n) else {
+            return Vec::new();
+        };
+        // The return value is a count on some releases and a byte length on others; the buffer
+        // started zeroed, so the positive entries within either bound are the children.
+        buf.iter()
+            .take(n.min(MAX_CHILDREN))
+            .filter(|&&p| p > 0)
+            .map(|p| p.unsigned_abs())
+            .collect()
+    }
+}
+
+/// The binary a process runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessExe {
+    pub path: PathBuf,
+    /// The file at `path` is no longer the one the process started from (removed, or written
+    /// over by a new build), so whatever sits next to it belongs to another build.
+    pub replaced: bool,
+}
+
+/// Uid and pid of the process on the other end of `stream`.
+pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
+    imp::peer_cred(stream)
+}
+
+/// Working directory of `pid`. Never stats the result, so a stale network mount cannot stall
+/// the caller.
+pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+    (pid > 0).then(|| imp::process_cwd(pid)).flatten()
+}
+
+/// Short name of the program `pid` runs (`comm` on Linux).
+pub fn process_name(pid: i32) -> Option<String> {
+    (pid > 0).then(|| imp::process_name(pid)).flatten()
+}
+
+/// The binary `pid` runs.
+pub fn process_exe(pid: u32) -> Option<ProcessExe> {
+    imp::process_exe(pid)
+}
+
+/// Direct children of `pid`.
+pub fn child_pids(pid: u32) -> Vec<u32> {
+    imp::child_pids(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_process_is_described_and_a_socket_pair_names_it_as_its_own_peer() {
+        let me = std::process::id();
+        assert_eq!(
+            process_cwd(me as i32).unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap()
+        );
+        let exe = process_exe(me).unwrap();
+        assert!(!exe.replaced);
+        assert_eq!(
+            exe.path.canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+        assert!(!process_name(me as i32).unwrap().is_empty());
+        assert!(hostname().is_some());
+
+        let (a, _b) = UnixStream::pair().unwrap();
+        let cred = peer_cred(&a).unwrap();
+        assert_eq!(cred.uid, current_uid());
+        assert_eq!(cred.pid, Some(me));
+    }
+
+    #[test]
+    fn a_child_is_listed_until_it_is_reaped_and_dead_pids_have_no_answers() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(child_pids(std::process::id()).contains(&child.id()));
+        assert_eq!(
+            process_name(child.id() as i32).as_deref(),
+            Some("sleep"),
+            "a child's name is its program"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!child_pids(std::process::id()).contains(&child.id()));
+        assert_eq!(process_cwd(child.id() as i32), None);
+        assert_eq!(process_cwd(0), None);
+        assert_eq!(process_name(-1), None);
+    }
+
+    #[test]
+    fn pipes_and_sockets_come_back_non_blocking() {
+        use std::io::Read;
+        let (r, _w) = nonblocking_pipe().unwrap();
+        let mut r = std::fs::File::from(r);
+        let err = r.read(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        nonblocking_unix_socket().unwrap();
+    }
+}

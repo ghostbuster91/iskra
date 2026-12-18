@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -16,9 +15,7 @@ use iskra_proto::{
     WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
 };
 use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
-};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use wgpu::util::DeviceExt;
 
 use crate::copymode::CopyMode;
@@ -491,23 +488,18 @@ fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
 
 impl GpuRenderer {
     /// # Safety
-    /// `display_ptr` and `surface_ptr` must remain valid until `GpuRenderer` is dropped.
+    /// The display and window (a `wl_surface`, an `NSView`) the handles name must remain valid
+    /// until `GpuRenderer` is dropped. On macOS this must be called on the main thread.
     pub unsafe fn new(
-        display_ptr: *mut std::ffi::c_void,
-        surface_ptr: *mut std::ffi::c_void,
+        raw_display_handle: RawDisplayHandle,
+        raw_window_handle: RawWindowHandle,
         width: u32,
         height: u32,
     ) -> Self {
-        let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-            NonNull::new(display_ptr).expect("non-null wl_display"),
-        ));
-        let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
-            NonNull::new(surface_ptr).expect("non-null wl_surface"),
-        ));
-
         // One backend per `wgpu::Instance`, Vulkan first. An instance asked for both sets up EGL
         // even when Vulkan works, and `wgpu-hal` panics there when `libEGL` has no driver behind
-        // it (a Nix build on another distro with only Vulkan drivers wired up).
+        // it (a Nix build on another distro with only Vulkan drivers wired up). macOS has Metal
+        // and nothing else.
         let open = |backends: wgpu::Backends| -> BackendProbe {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
@@ -534,27 +526,41 @@ impl GpuRenderer {
         let is_software = |(_, adapter): &(wgpu::Surface<'static>, wgpu::Adapter)| {
             adapter.get_info().device_type == wgpu::DeviceType::Cpu
         };
-        let vulkan = open(wgpu::Backends::VULKAN);
-        let (surface, adapter) = match vulkan.opened {
-            Some(opened) if !is_software(&opened) => opened,
-            // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
-            software => {
-                let gl = catch_quietly(|| open(wgpu::Backends::GL));
-                let found = format!(
-                    "Vulkan: {}; GL: {}",
-                    devices(&vulkan.instance),
-                    gl.as_ref()
-                        .map_or("no EGL driver".to_string(), |gl| devices(&gl.instance)),
-                );
-                let opened = gl
-                    .and_then(|gl| gl.opened)
-                    .filter(|gl| software.is_none() || !is_software(gl))
-                    .or(software)
-                    .unwrap_or_else(|| panic!("no GPU driver can draw to the window ({found})"));
-                if is_software(&opened) {
-                    eprintln!("iskra-gui: no hardware GPU driver, rendering on the CPU ({found})");
+        let (surface, adapter) = if cfg!(target_os = "macos") {
+            let metal = open(wgpu::Backends::METAL);
+            metal.opened.unwrap_or_else(|| {
+                panic!(
+                    "no Metal device can draw to the window ({})",
+                    devices(&metal.instance)
+                )
+            })
+        } else {
+            let vulkan = open(wgpu::Backends::VULKAN);
+            match vulkan.opened {
+                Some(opened) if !is_software(&opened) => opened,
+                // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
+                software => {
+                    let gl = catch_quietly(|| open(wgpu::Backends::GL));
+                    let found = format!(
+                        "Vulkan: {}; GL: {}",
+                        devices(&vulkan.instance),
+                        gl.as_ref()
+                            .map_or("no EGL driver".to_string(), |gl| devices(&gl.instance)),
+                    );
+                    let opened = gl
+                        .and_then(|gl| gl.opened)
+                        .filter(|gl| software.is_none() || !is_software(gl))
+                        .or(software)
+                        .unwrap_or_else(|| {
+                            panic!("no GPU driver can draw to the window ({found})")
+                        });
+                    if is_software(&opened) {
+                        eprintln!(
+                            "iskra-gui: no hardware GPU driver, rendering on the CPU ({found})"
+                        );
+                    }
+                    opened
                 }
-                opened
             }
         };
 

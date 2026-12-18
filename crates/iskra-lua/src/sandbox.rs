@@ -459,9 +459,7 @@ fn iskra_module(lua: &Lua, dir: &Path) -> mlua::Result<Table> {
 
 /// The machine's host name, for configs that differ between machines.
 fn hostname() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|h| h.trim().to_string())
+    iskra_os::hostname()
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|h| !h.is_empty())
 }

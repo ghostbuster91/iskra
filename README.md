@@ -1,6 +1,6 @@
 # iskra
 
-**A GPU terminal for Linux/Wayland with `tmux` built in, that knows which of your coding agents is waiting for you.**
+**A GPU terminal for Linux/Wayland (and, experimentally, macOS) with `tmux` built in, that knows which of your coding agents is waiting for you.**
 
 One program instead of a terminal plus a multiplexer. Sessions, tabs, splits and popups live in a daemon that survives closing the window, every byte is parsed once, and the interface is drawn by the GPU instead of with box-drawing characters. Written in Rust on [`libghostty-vt`](https://ghostty.org) and `wgpu`.
 
@@ -58,7 +58,7 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 | Kitty keyboard / graphics under mux | ✅ / ✅ | partial / passthrough | ✅ / ✅ (no mux) | ✅ / ✅ | ✅ / ✅ (no mux) | ✅ / ❌ |
 | Agent status, attention queue, actionable notifications | ✅ (`OSC 7501`) | via plugins/scripts | ❌ | via Lua | ❌ | ❌ |
 | Extensibility | CLI `--json` + event stream + TOML or Lua config with actions | CLI / plugins (WASM in Zellij) | config file | embedded Lua | Python kittens + remote control | config file |
-| Platforms | Linux, Wayland only | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
+| Platforms | Linux (Wayland), macOS (experimental) | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
 
 Several newer projects share `iskra`'s idea, a daemon that keeps sessions alive and knows what your agents are doing. Most of them do more. `iskra` keeps to a small, deliberate set of features for one platform:
 

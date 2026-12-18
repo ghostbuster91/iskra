@@ -49,12 +49,6 @@ pub fn read_trusted_project_config(path: &Path) -> Result<Option<String>, String
     read_trusted_project_config_with_store(path, &store)
 }
 
-fn current_uid() -> Result<u32, String> {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .map_err(|e| format!("cannot determine current user id: {e}"))
-}
-
 /// Canonicalize `path`'s parent directory and keep `path`'s leaf filename without following a
 /// symlink at the leaf.
 fn canonical_leaf_location(path: &Path) -> Result<PathBuf, String> {
@@ -69,23 +63,6 @@ fn canonical_leaf_location(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("failed to canonicalize {}: {e}", parent.display()))?;
     Ok(canon_parent.join(file_name))
 }
-
-/// `O_NOFOLLOW | O_NONBLOCK` on Linux (prevents symlink swaps and FIFO open hangs).
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "mips",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-    ))
-))]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
 
 /// Open and read a regular, non-symlink file capped at `max_bytes`, verifying inode identity
 /// across `symlink_metadata` -> `open(O_NOFOLLOW|O_NONBLOCK)` -> `fstat` to prevent
@@ -108,8 +85,8 @@ fn read_regular_no_symlink(
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+    // Refuses a symlink swapped in since the `lstat` above, and never hangs on a FIFO.
+    opts.custom_flags(iskra_os::O_NOFOLLOW_NONBLOCK);
     let file = opts
         .open(path)
         .map_err(|e| format!("failed to open {label} {}: {e}", path.display()))?;
@@ -241,7 +218,7 @@ fn load_store(store_path: &Path) -> Result<BTreeMap<String, String>, String> {
     else {
         return Ok(BTreeMap::new());
     };
-    let uid = current_uid()?;
+    let uid = iskra_os::current_uid();
     if meta.uid() != uid {
         return Err(format!(
             "trust store {} is not owned by the current user",
@@ -268,7 +245,7 @@ fn load_store(store_path: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn save_store(store_path: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
-    let uid = current_uid()?;
+    let uid = iskra_os::current_uid();
     if let Some(parent) = store_path.parent()
         && !parent.as_os_str().is_empty()
     {

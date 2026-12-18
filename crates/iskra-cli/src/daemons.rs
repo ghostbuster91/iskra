@@ -14,19 +14,16 @@ use iskra_proto::{PROTOCOL_VERSION, default_socket_dir};
 use serde_json::{Value, json};
 
 /// The binaries that came with a daemon: its own build of `iskra-gui` and `iskra`, which still
-/// speak its protocol. Found next to `/proc/<pid>/exe`; `None` when that file was replaced since
-/// (a `cargo build` over it), because the siblings then belong to another build.
+/// speak its protocol. Found next to the daemon's binary; `None` when that file was replaced
+/// since (a `cargo build` over it), because the siblings then belong to another build.
 struct Companions {
     gui: Option<PathBuf>,
     cli: Option<PathBuf>,
 }
 
 fn companions(pid: u32) -> Option<Companions> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    if exe.to_string_lossy().ends_with(" (deleted)") {
-        return None;
-    }
-    let dir = exe.parent()?;
+    let exe = iskra_os::process_exe(pid).filter(|exe| !exe.replaced)?;
+    let dir = exe.path.parent()?;
     let existing = |name: &str| Some(dir.join(name)).filter(|p| p.is_file());
     Some(Companions {
         gui: existing("iskra-gui"),
@@ -37,11 +34,8 @@ fn companions(pid: u32) -> Option<Companions> {
 /// `true` when `pid` runs an `iskra-server` binary, so `stop` never signals anything else that
 /// happens to listen on a socket in our directory.
 fn is_iskra_server(pid: u32) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
-        exe.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "iskra-server" || n == "iskra-server (deleted)")
-    })
+    iskra_os::process_exe(pid)
+        .is_some_and(|exe| exe.path.file_name().is_some_and(|n| n == "iskra-server"))
 }
 
 /// Stderr note for `iskra status` / `iskra ls`: sessions left on other daemons, if any.

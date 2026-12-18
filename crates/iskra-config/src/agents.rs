@@ -324,12 +324,6 @@ fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-fn current_uid() -> Result<u32, String> {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .map_err(|e| format!("cannot determine current user id: {e}"))
-}
-
 enum ResolvedContextDir {
     Absolute(PathBuf),
     RelativeToCwd { base: PathBuf, dir: PathBuf },
@@ -343,14 +337,7 @@ fn resolve_context_dir_kind(
     let Some(raw) = cfg.context_dir.as_deref() else {
         let dir = match env("XDG_RUNTIME_DIR") {
             Some(rt) => Path::new(&rt).join("iskra").join("context"),
-            None => std::env::temp_dir().join(format!(
-                "iskra-context-{}",
-                current_uid()
-                    .ok()
-                    .map(|u| u.to_string())
-                    .or_else(|| env("USER"))
-                    .unwrap_or_else(|| "user".to_string())
-            )),
+            None => std::env::temp_dir().join(format!("iskra-context-{}", iskra_os::current_uid())),
         };
         return Ok(ResolvedContextDir::Absolute(dir));
     };
@@ -518,7 +505,7 @@ pub fn plan_payload(header: &str, output: &str, max_inline: usize) -> PayloadPla
 }
 
 fn ensure_private_dir(base: Option<&Path>, dir: &Path) -> Result<(), String> {
-    let uid = current_uid()?;
+    let uid = iskra_os::current_uid();
 
     // Verify any existing target before creating anything so a pre-existing symlink is never
     // traversed by recursive creation.
