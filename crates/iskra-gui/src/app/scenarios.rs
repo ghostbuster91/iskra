@@ -4162,3 +4162,52 @@ fn a_gui_attached_through_iskra_remote_gets_images_compressed() {
         "compressed on the wire: {traffic:?}"
     );
 }
+
+#[test]
+fn copy_mode_entered_scrolled_back_stays_there_as_output_arrives() {
+    let mut h = Harness::start("copy_mode_entered_scrolled_back_stays_there_as_output_arrives");
+    let pane = h.core().focused_pane.expect("attached");
+    // More output after a pause, which lands while the scenario reads history.
+    h.type_text("seq 1 300; read go; seq 1001 1040\n");
+    h.wait_line("300");
+    let (row, col) = h.locate_line("300");
+    let top = |screen: &str| {
+        screen
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse::<u32>().ok())
+    };
+
+    // Scrolled back with the wheel, then into copy mode: the keys that open it are no
+    // keystroke for the pane and leave the view where it is.
+    let reading_top = top(&h.screen()).expect("a number on the first row") - 15;
+    h.scroll(row, col, -5);
+    h.wait_screen("the view fifteen lines further back", |screen| {
+        top(screen) == Some(reading_top)
+    });
+    let reading = h.screen();
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.pump();
+    assert_eq!(h.screen(), reading, "entering copy mode moved the view");
+
+    // The output arrives. Copy mode reads on where it was.
+    let before = h.core().pane_scrollbars[&pane].total;
+    let reply = h.cli_request(&ClientMsg::SendText {
+        pane,
+        text: "\n".to_string(),
+        refuse_if_waiting: false,
+        bracketed: false,
+        require_bracketed: false,
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("the new rows", |core, _| {
+        (core.pane_scrollbars.get(&pane)?.total >= before + 40).then_some(())
+    });
+    assert!(h.core().copy_mode.is_some(), "copy mode stays open");
+    assert_eq!(h.screen(), reading, "the output moved the view");
+
+    // Leaving copy mode goes back to the bottom, where the output is.
+    h.key("escape");
+    h.wait_line("1040");
+}

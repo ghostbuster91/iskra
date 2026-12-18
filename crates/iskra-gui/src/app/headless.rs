@@ -618,14 +618,46 @@ impl Harness {
         self.pump();
     }
 
+    /// Press and release `key` with `mods` held, as a Wayland compositor reports it: each
+    /// modifier is a key of its own, pressed before the modifier state that includes it and
+    /// released before the state that drops it.
     fn press(&mut self, mods: InputMods, key: Key, ch: Option<char>) {
+        // Each held modifier's key, and the modifier state once it is down.
+        let mut held: Vec<(Key, InputMods)> = Vec::new();
+        let mut state = InputMods::default();
+        for (on, modifier, set) in [
+            (
+                mods.ctrl,
+                Key::ControlLeft,
+                (|m| m.ctrl = true) as fn(&mut InputMods),
+            ),
+            (mods.alt, Key::AltLeft, |m| m.alt = true),
+            (mods.shift, Key::ShiftLeft, |m| m.shift = true),
+            (mods.logo, Key::MetaLeft, |m| m.logo = true),
+        ] {
+            if on {
+                set(&mut state);
+                held.push((modifier, state));
+            }
+        }
         let core = &mut self.state.core;
-        core.on_modifiers(mods);
+        let modifier_key = |modifier| KeyInput::new(modifier, None, None);
+        for &(modifier, down) in &held {
+            core.handle_key_tagged(modifier_key(modifier), WireKeyAction::Press, "(headless)");
+            core.on_modifiers(down);
+        }
         for action in [WireKeyAction::Press, WireKeyAction::Release] {
             let input = KeyInput::new(key, ch, ch.map(String::from));
             core.handle_key_tagged(input, action, "(headless)");
         }
-        core.on_modifiers(InputMods::default());
+        for i in (0..held.len()).rev() {
+            let (modifier, _) = held[i];
+            core.handle_key_tagged(modifier_key(modifier), WireKeyAction::Release, "(headless)");
+            let up = i
+                .checked_sub(1)
+                .map_or_else(InputMods::default, |j| held[j].1);
+            core.on_modifiers(up);
+        }
     }
 }
 

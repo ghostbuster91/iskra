@@ -3711,23 +3711,30 @@ impl ServerState {
     }
 
     /// Encode `event` with `pane`'s live keyboard modes and write it to the PTY. `client_id`,
-    /// who pressed the key, is taken back to the bottom of the pane; nobody else is.
+    /// who pressed the key, is taken back to the bottom of the pane; nobody else is. A key the
+    /// pane is not sent, such as a lone Ctrl that starts a binding, moves nobody.
     fn write_key(&mut self, client_id: ClientId, pane: PaneId, event: &WireKeyEvent) {
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return;
+        };
+        let input = wire_to_key_input(event);
+        p.terminal
+            .encode_key_into(&input, &mut self.key_encode_scratch);
+        if self.key_encode_scratch.is_empty() {
+            return;
+        }
+        // Before the write: the way back sends a frame, which would clear the flush request
+        // that echoes this key at once.
         if self.scrolled_views > 0
             && matches!(event.action, WireKeyAction::Press | WireKeyAction::Repeat)
         {
             self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
         }
         if let Some(p) = self.panes.get_mut(&pane) {
-            let input = wire_to_key_input(event);
-            p.terminal
-                .encode_key_into(&input, &mut self.key_encode_scratch);
-            if !self.key_encode_scratch.is_empty() {
-                p.pty.queue_write(&self.key_encode_scratch);
-                p.immediate_flush_requested = true;
-                if self.debug_render {
-                    p.perf.key_inputs += 1;
-                }
+            p.pty.queue_write(&self.key_encode_scratch);
+            p.immediate_flush_requested = true;
+            if self.debug_render {
+                p.perf.key_inputs += 1;
             }
         }
     }
