@@ -310,12 +310,11 @@ impl Pane {
             return None;
         }
         let name = fg_name.unwrap_or_else(|| started_as.to_string());
-        // Between `fork` and `exec` the shell still has the name of the thread that forked it,
-        // this one: nothing runs yet.
+        // Between `fork` and `exec` the shell still has the name this thread gives a child it
+        // forks: nothing runs yet.
         let not_started = self.started_as_shell
             && foreground == self.pty.child_pid()
-            && std::fs::read_to_string("/proc/thread-self/comm")
-                .is_ok_and(|own| own.trim() == name);
+            && iskra_os::forked_child_name().is_some_and(|own| own == name);
         (!not_started).then_some(name)
     }
 }
