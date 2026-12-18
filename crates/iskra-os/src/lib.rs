@@ -152,6 +152,13 @@ mod imp {
         (!comm.is_empty()).then(|| comm.to_string())
     }
 
+    /// A child gets the `comm` of the thread that forked it.
+    pub fn forked_child_name() -> Option<String> {
+        let comm = std::fs::read_to_string("/proc/thread-self/comm").ok()?;
+        let comm = comm.trim();
+        (!comm.is_empty()).then(|| comm.to_string())
+    }
+
     pub fn process_exe(pid: u32) -> Option<ProcessExe> {
         let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
         // The kernel marks a binary that was unlinked or written over since it started.
@@ -258,6 +265,12 @@ mod imp {
         (!name.is_empty()).then(|| name.to_string())
     }
 
+    /// Threads have no names of their own here: a child gets its parent's.
+    pub fn forked_child_name() -> Option<String> {
+        // SAFETY: `getpid` has no preconditions and never fails.
+        process_name(unsafe { libc::getpid() })
+    }
+
     pub fn process_exe(pid: u32) -> Option<ProcessExe> {
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
@@ -323,6 +336,12 @@ pub fn process_name(pid: i32) -> Option<String> {
     (pid > 0).then(|| imp::process_name(pid)).flatten()
 }
 
+/// The [`process_name`] a child forked by the calling thread has until it execs. A process
+/// with that name and no `exec` behind it yet runs nothing of its own.
+pub fn forked_child_name() -> Option<String> {
+    imp::forked_child_name()
+}
+
 /// The binary `pid` runs.
 pub fn process_exe(pid: u32) -> Option<ProcessExe> {
     imp::process_exe(pid)
@@ -377,6 +396,27 @@ mod tests {
         assert_eq!(process_cwd(child.id() as i32), None);
         assert_eq!(process_cwd(0), None);
         assert_eq!(process_name(-1), None);
+    }
+
+    #[test]
+    fn a_forked_child_has_the_name_it_was_forked_with_until_it_execs() {
+        // SAFETY: the child only calls `pause`, which is async-signal-safe, until it is killed.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            loop {
+                // SAFETY: as above.
+                unsafe { libc::pause() };
+            }
+        }
+        let name = process_name(pid);
+        // SAFETY: `pid` is our child; it is killed and reaped here and nowhere else.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(name.is_some());
+        assert_eq!(name, forked_child_name());
     }
 
     #[test]
