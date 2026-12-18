@@ -4211,3 +4211,78 @@ fn copy_mode_entered_scrolled_back_stays_there_as_output_arrives() {
     h.key("escape");
     h.wait_line("1040");
 }
+
+#[test]
+fn copy_mode_holds_the_view_while_output_arrives() {
+    let mut h = Harness::start("copy_mode_holds_the_view_while_output_arrives");
+    let pane = h.core().focused_pane.expect("attached");
+    // Output in parts, each after a line the scenario sends.
+    h.type_text("seq 1 300; read a; seq 1001 1040; read b; seq 2001 2040; read c; seq 3001 3040\n");
+    h.wait_line("300");
+    fn more_output(h: &mut Harness, pane: PaneId) {
+        let before = h.core().pane_scrollbars[&pane].total;
+        let reply = h.cli_request(&ClientMsg::SendText {
+            pane,
+            text: "\n".to_string(),
+            refuse_if_waiting: false,
+            bracketed: false,
+            require_bracketed: false,
+        });
+        assert_eq!(reply, ServerMsg::Ok);
+        h.wait_until("the next part of the output", |core, _| {
+            (core.pane_scrollbars.get(&pane)?.total >= before + 40).then_some(())
+        });
+    }
+    let position = |core: &super::AppCore| {
+        crate::renderer::scroll_position_label(*core.pane_scrollbars.get(&pane)?)
+    };
+
+    // Copy mode opened at the bottom holds the text there. The output goes below it, and the
+    // status bar says how far.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    let reading = h.screen();
+    more_output(&mut h, pane);
+    assert_eq!(h.screen(), reading, "output moved the text in copy mode");
+    assert!(position(h.core()).is_some(), "no word of the output below");
+
+    // `G` goes to the bottom, and holds the text there too.
+    h.type_text("G");
+    h.wait_line("1040");
+    let reading = h.screen();
+    more_output(&mut h, pane);
+    assert_eq!(h.screen(), reading, "output moved the text after `G`");
+
+    // A yank leaves copy mode on the bottom it held, so the pane is followed again.
+    h.type_text("kVy");
+    h.wait_until("the line on the clipboard", |_, effects| {
+        clipboard_sets(effects)
+            .iter()
+            .any(|text| text.trim() == "1040")
+            .then_some(())
+    });
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+    h.wait_line("2040");
+    assert_eq!(position(h.core()), None);
+
+    // Scrolled back in copy mode, a yank leaves the view where it was: that is where the
+    // reader is, not at the bottom.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.key("ctrl+u");
+    h.wait_until("the view scrolled back", |core, _| {
+        position(core).map(|_| ())
+    });
+    let reading = h.screen();
+    more_output(&mut h, pane);
+    assert_eq!(h.screen(), reading, "output moved the text scrolled back");
+    h.type_text("Vy");
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+    h.pump();
+    assert_eq!(h.screen(), reading, "the yank took the view away");
+    assert!(position(h.core()).is_some());
+}

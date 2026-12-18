@@ -50,7 +50,7 @@ use crate::pty::{Pty, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
 use crate::turns::{DoneTurn, PaneTurns, TurnAt};
-use crate::view::{ScrolledView, ViewPlace};
+use crate::view::{Hold, ScrolledView, ViewPlace};
 
 type ClientId = u64;
 
@@ -1620,6 +1620,9 @@ impl ServerState {
             }
             ClientMsg::ScrollToRow { pane, row } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Row(row));
+            }
+            ClientMsg::HoldView { pane, hold } => {
+                self.hold_client_view(client_id, pane, hold);
             }
             ClientMsg::SearchScrollback {
                 pane,
@@ -3778,18 +3781,16 @@ impl ServerState {
             }
         }
         .min(bottom);
+        let hold = view.as_ref().map_or(Hold::Free, |v| v.hold);
 
-        if target >= bottom {
+        if target >= bottom && hold == Hold::Free {
             // Back to following the pane. A client that does not view it is sent every row
             // when it starts to.
-            let Some(mut view) = client.scrolled.remove(&pane_id) else {
+            let Some(view) = client.scrolled.remove(&pane_id) else {
                 return false;
             };
-            view.release(&mut pane.terminal);
             self.scrolled_views = self.scrolled_views.saturating_sub(1);
-            if viewing {
-                self.rejoin_followers(client_id, pane_id, view);
-            }
+            self.drop_client_view(client_id, pane_id, view, viewing);
             return true;
         }
 
@@ -3801,6 +3802,14 @@ impl ServerState {
                 let moved = target != from;
                 if moved {
                     view.set_top(&mut pane.terminal, target);
+                }
+                if hold != Hold::Free {
+                    // A held view stays at the bottom when it goes there.
+                    view.hold = if target >= bottom {
+                        Hold::FromBottom
+                    } else {
+                        Hold::Scrolled
+                    };
                 }
                 moved
             }
@@ -3824,6 +3833,88 @@ impl ServerState {
             self.send_view_frame(client_id, pane_id, ViewRefresh::Moved);
         }
         moved
+    }
+
+    /// Hold `client_id`'s view of `pane_id` where it is, or let go of it (`ClientMsg::HoldView`).
+    ///
+    /// A client that follows the pane is given a view on the live screen, which output then
+    /// leaves behind: the client is sent what that view shows, as when it scrolls. Let go, a view
+    /// held from the bottom follows the pane again; one the client scrolled stays.
+    fn hold_client_view(&mut self, client_id: ClientId, pane_id: PaneId, hold: bool) {
+        let viewing = self.panes.get(&pane_id).is_some_and(|p| {
+            let shown = self.is_pane_visible(p.session_id, pane_id);
+            self.clients
+                .get(&client_id)
+                .is_some_and(|c| c.views(pane_id, p.session_id, shown))
+        });
+        let (Some(pane), Some(client)) = (
+            self.panes.get_mut(&pane_id),
+            self.clients.get_mut(&client_id),
+        ) else {
+            return;
+        };
+        if !hold {
+            let Some(view) = client.scrolled.get_mut(&pane_id) else {
+                return;
+            };
+            let was = std::mem::replace(&mut view.hold, Hold::Free);
+            let place = view.place(&mut pane.terminal);
+            if was == Hold::FromBottom || place == ViewPlace::Gone {
+                if let Some(view) = client.scrolled.remove(&pane_id) {
+                    self.scrolled_views = self.scrolled_views.saturating_sub(1);
+                    self.drop_client_view(client_id, pane_id, view, viewing);
+                }
+            } else if place == ViewPlace::Moved && viewing {
+                self.send_view_frame(client_id, pane_id, ViewRefresh::Moved);
+            }
+            return;
+        }
+        let sb = pane.terminal.scrollbar();
+        let bottom = sb.total.saturating_sub(sb.len);
+        if let Some(view) = client.scrolled.get_mut(&pane_id) {
+            if view.hold == Hold::Free {
+                view.hold = if view.top(&pane.terminal) >= bottom {
+                    Hold::FromBottom
+                } else {
+                    Hold::Scrolled
+                };
+            }
+            return;
+        }
+        // A viewer was sent the pane's shared frames until now, so it holds the rows and
+        // placements those describe. Anyone else holds nothing.
+        let (shadow, kitty) = if viewing {
+            (pane.row_shadow.fork(), pane.kitty.fork())
+        } else {
+            (RowShadow::default(), PaneKitty::default())
+        };
+        let mut view = ScrolledView::new(&mut pane.terminal, bottom, shadow, kitty);
+        view.hold = Hold::FromBottom;
+        client.scrolled.insert(pane_id, view);
+        self.scrolled_views += 1;
+        // Brings the client up to the rows under the view, and gives the view a frame to
+        // send later scrollbar changes against.
+        if viewing {
+            self.send_view_frame(client_id, pane_id, ViewRefresh::Moved);
+        }
+    }
+
+    /// Let go of `client_id`'s scrolled `view` of `pane_id`, already taken out of the client's
+    /// views: the client follows the pane again. A client that does not view the pane is sent
+    /// every row when it starts to.
+    fn drop_client_view(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        mut view: ScrolledView,
+        viewing: bool,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            view.release(&mut pane.terminal);
+        }
+        if viewing {
+            self.rejoin_followers(client_id, pane_id, view);
+        }
     }
 
     /// Make `client_id`, whose scrolled `view` of `pane_id` was just dropped, one of the pane's
@@ -11933,6 +12024,76 @@ mod tests {
         pump_until_mirror_matches_terminal(&mut reader, &mut ctl, "the reader's last rows");
         pump_until_mirror_matches_terminal(&mut typist, &mut ctl, "the typist's last rows");
         assert_eq!(reader.rows, typist.rows);
+    }
+
+    #[test]
+    fn a_held_view_keeps_its_rows_at_the_bottom_and_lands_on_the_bottom_of_another_screen() {
+        const ROWS: u64 = 6;
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "held".to_string(),
+                cols: 40,
+                rows: ROWS as u16,
+                cwd: None,
+                command: Vec::new(),
+                pinned: true,
+                hidden: true,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let mut reader = PaneMirror::new(srv.connect(), pane);
+        reader.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(reader.reply("watch"), ServerMsg::Ok);
+        let at_bottom = |v: &PaneMirror| v.total >= ROWS && v.top == v.total - ROWS;
+        // A row of output, not the command line that asked for it.
+        let line = |v: &PaneMirror, text: &str| v.rows.iter().any(|r| r.trim_end() == text);
+        // Each part of the output waits for a line typed into the pane.
+        type_line(
+            &mut ctl,
+            pane,
+            "seq 1 30; read a; seq 101 120; read b; printf '\\033[?1049hALT_%s\\n' SCREEN; \
+             read c; printf '\\033[?1049l'; read d; seq 201 220",
+        );
+        reader.pump_until("output", |v| line(v, "30") && at_bottom(v));
+
+        // Held at the bottom, the rows stay as output arrives below them.
+        reader.send(&ClientMsg::HoldView { pane, hold: true });
+        reader.send(&ClientMsg::ListSessions);
+        while !matches!(reader.step("the hold"), Some(ServerMsg::Sessions(_))) {}
+        let (reading, top, total) = (reader.rows.clone(), reader.top, reader.total);
+        type_line(&mut ctl, pane, "");
+        reader.pump_until("the new row count", |v| v.total >= total + 20);
+        assert_eq!((reader.rows.clone(), reader.top), (reading, top));
+        assert_mirror_matches_terminal(&reader, &mut ctl, "the held rows");
+
+        // The other screen has no history: the view shows its live screen. Back on the first
+        // screen it is at the bottom, not at the top of the history, and held there.
+        type_line(&mut ctl, pane, "");
+        reader.pump_until("the alternate screen", |v| v.shows("ALT_SCREEN"));
+        type_line(&mut ctl, pane, "");
+        reader.pump_until("the first screen's bottom", |v| {
+            line(v, "120") && at_bottom(v)
+        });
+        let (reading, total) = (reader.rows.clone(), reader.total);
+        type_line(&mut ctl, pane, "");
+        reader.pump_until("the last row count", |v| v.total >= total + 20);
+        assert_eq!(reader.rows, reading);
+
+        // Let go, the client follows the pane again.
+        reader.send(&ClientMsg::HoldView { pane, hold: false });
+        type_line(&mut ctl, pane, "echo after_$((40+2))");
+        reader.pump_until("output after the hold", |v| {
+            v.shows("after_42") && at_bottom(v)
+        });
+        pump_until_mirror_matches_terminal(&mut reader, &mut ctl, "the followed rows");
     }
 
     #[test]

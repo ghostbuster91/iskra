@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 50;
+pub const PROTOCOL_VERSION: u32 = 51;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1947,6 +1947,15 @@ pub enum ClientMsg {
     /// daemon nothing. No reply.
     SetImageEncoding {
         encoding: WireImageEncoding,
+    },
+    /// Hold this client's view of `pane` where it is (ADR-0027), as copy mode does while it is
+    /// open: output arriving in the pane no longer moves the rows the client is shown, even at
+    /// the bottom. Scrolling moves a held view as usual, and to the bottom it stays held there.
+    /// Releasing the hold makes the client follow the pane again if the view is at the bottom
+    /// or was left there; a view scrolled into history stays where it is. No reply.
+    HoldView {
+        pane: PaneId,
+        hold: bool,
     },
 }
 

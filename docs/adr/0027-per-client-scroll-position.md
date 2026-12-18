@@ -19,9 +19,10 @@ The pieces that made scrolling shared are the same ones that make frames cheap. 
 4. **A view stays on its rows.** Its top is a tracked row (a mark), so output, scrollback pruning and reflow leave it on the text it showed. History rows do not change, so a parked view is sent rows again only when it reaches into the active area. Otherwise it is sent a frame without rows when the scrollbar numbers, the title, the keyboard flags or mouse tracking changed, and nothing when they did not.
 5. **Leaving and joining the followers goes through a frame that says what the client holds.** A follower that scrolls starts its view from a copy of the pane's shared `RowShadow` and placements, which describe what it holds. A client that returns to the bottom is sent the shared rows as a diff against the rows its view left it with, after those shared rows were brought up to the terminal: with the frame the other followers were due anyway, or silently when there are none. So coming back down a few lines is row copies, and no other client is sent anything on the returning one's account. Only when the shared rows are not all known (nobody has been sent the pane at its size) is every follower sent a forced full frame.
 6. **Typing takes the typist back.** A key press that writes to the pane, or a paste, returns the client that sent it to the bottom of the pane. A key that writes nothing, such as the lone Ctrl or Shift a compositor reports before a binding's key, leaves the view alone, so a GUI binding such as entering copy mode keeps the place it was pressed on. Other clients stay where they are.
-7. **When a view has nowhere to be, the client follows.** That is the alternate screen, a cleared scrollback, or the bottom catching up with the view. When the rows under a view are pruned, the view goes to the top of what is left.
+7. **When a view has nowhere to be, the client follows.** That is the alternate screen, a cleared scrollback, or the bottom catching up with the view. When the rows under a view are pruned, the view goes to the top of what is left. A held view (point 10) is never dropped this way.
 8. **Coordinates a client sends are in what that client is shown.** `QueryHyperlink` takes a row of the client's screen, so the server resolves it against that client's view.
 9. **A view lives as long as its client is connected and the pane exists.** It survives a tab or session switch, and the client is sent every row of it when it views the pane again. It does not survive a reconnect.
+10. **A client can hold its view** (`ClientMsg::HoldView`, added 2026-12-18). The GUI holds the view of the pane its copy mode is in, because text that moves under a copy mode cursor cannot be read or selected. Output does not move a held view, even one held from the bottom: a client following the pane is given a view on the live screen, and the output arrives below it. Scrolling moves a held view as usual, and to the bottom it stays held there. Where point 7 would drop a free view, a held one shows the live screen; one whose screen switched lands on the bottom of the other screen. Let go, a view held from the bottom, or moved back there, follows the pane again, and one scrolled into history stays where it is. The GUI reconciles the hold with its copy mode once per turn, and lets go first before a paste, a key for the pane or a return to the bottom, so that output in between cannot leave the client short of the bottom.
 
 ## Consequences
 
@@ -32,11 +33,11 @@ The pieces that made scrolling shared are the same ones that make frames cheap. 
   - With nobody scrolled the frame path is the old one plus one comparison.
 - **Tradeoffs:**
   - A frame for a scrolled view costs a full snapshot, as a scroll always did, and makes the pane's next live frame a full snapshot too. That is CPU on the server thread; the wire carries the same rows.
-  - A view that reaches into the active area, or sits at the top of a scrollback that is being pruned, is rebuilt with every frame of output.
+  - A view that reaches into the active area, or sits at the top of a scrollback that is being pruned, is rebuilt with every frame of output. So is a view held from the bottom, until enough output has gone below it.
   - A client whose view is dropped under it (point 7) costs every follower of the pane one full frame.
   - A view holds a second copy of a screen of rows (`RowShadow`) and one tracked row. Marks are limited per terminal and shared with agent turns; a view that cannot get one stays on a row number and drifts when pruning shifts the rows.
   - Colors an application changes at run time (OSC 4, 10, 11) reach a parked view only when its rows are next sent.
-  - `PROTOCOL_VERSION` is unchanged: no message changed form. A daemon from before this change shares scroll position as it always did.
+  - The views themselves changed no message's form. `HoldView` (point 10) raised `PROTOCOL_VERSION` to 51.
 - **Guardrails:**
   - Outside `Terminal::with_viewport_at`, never move a pane terminal's viewport.
   - After `with_viewport_at`, the next snapshot of the active area is a full one (`Pane::live_stale`).

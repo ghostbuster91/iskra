@@ -123,6 +123,7 @@ impl ClientMsg {
             Self::AskHuman { .. } => "AskHuman",
             Self::WaitMailReply { .. } => "WaitMailReply",
             Self::SetImageEncoding { .. } => "SetImageEncoding",
+            Self::HoldView { .. } => "HoldView",
         }
     }
 

@@ -20,8 +20,23 @@ pub(crate) enum ViewPlace {
     /// left, on other rows.
     Moved,
     /// There is no history left above the active area to be in (alternate screen, cleared
-    /// scrollback, or the active area caught up with it).
+    /// scrollback, or the active area caught up with it). Never a held view, which shows the
+    /// live screen then.
     Gone,
+}
+
+/// Whether a client holds its view where it is (`ClientMsg::HoldView`, sent while copy mode is
+/// open), and where the client goes when it lets go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// Not held: the client follows the pane again once the view reaches the bottom.
+    Free,
+    /// Held on rows the client scrolled to. Let go, the view stays there.
+    Scrolled,
+    /// Held from the bottom, where the client was or went back to while holding. Output that
+    /// arrives since moves the bottom away from the view, not the view. Let go, the client
+    /// follows the pane again.
+    FromBottom,
 }
 
 /// The part of the last frame sent for a view that is not rows.
@@ -45,10 +60,14 @@ pub(crate) struct ScrolledView {
     mark: Option<MarkId>,
     /// Absolute screen row of the view's top when it was last placed.
     top_row: u64,
+    /// Whether `mark` is on the alternate screen. A mark is lost when the terminal switches
+    /// screens as well as when its row is discarded.
+    alternate: bool,
     /// The rows the client holds for the pane.
     pub(crate) shadow: RowShadow,
     /// The Kitty placements the client holds for the pane.
     pub(crate) kitty: PaneKitty,
+    pub(crate) hold: Hold,
     sent: Option<SentHeader>,
 }
 
@@ -59,8 +78,10 @@ impl ScrolledView {
         Self {
             mark: term.mark_screen_row(top),
             top_row: top,
+            alternate: term.is_alternate_screen(),
             shadow,
             kitty,
+            hold: Hold::Free,
             sent: None,
         }
     }
@@ -70,6 +91,7 @@ impl ScrolledView {
         self.release(term);
         self.mark = term.mark_screen_row(top);
         self.top_row = top;
+        self.alternate = term.is_alternate_screen();
     }
 
     /// Stop tracking the view's row. Call before dropping the view while its terminal lives.
@@ -86,7 +108,9 @@ impl ScrolledView {
             .unwrap_or(self.top_row)
     }
 
-    /// Find the view again after the terminal changed.
+    /// Find the view again after the terminal changed. A held view that has no history left
+    /// to be in, is on the other screen now, or ended up below the top of the active area (the
+    /// screen grew taller) is put on the live screen.
     pub(crate) fn place(&mut self, term: &mut Terminal) -> ViewPlace {
         let sb = term.scrollbar();
         let bottom = sb.total.saturating_sub(sb.len);
@@ -96,16 +120,23 @@ impl ScrolledView {
                 Some(row) => self.top_row = row,
                 None => {
                     self.release(term);
-                    self.top_row = 0;
+                    // Rows discarded from under the view leave it at the top of what is left.
+                    // On the other screen it starts from that screen's bottom.
+                    let switched = self.alternate != term.is_alternate_screen();
+                    self.top_row = if switched { bottom } else { 0 };
                     moved = true;
                 }
             }
         }
-        if self.top_row >= bottom {
+        if self.hold == Hold::Free && self.top_row >= bottom {
             return ViewPlace::Gone;
         }
+        if self.top_row > bottom {
+            self.set_top(term, bottom);
+            return ViewPlace::Moved;
+        }
         if moved {
-            self.mark = term.mark_screen_row(self.top_row);
+            self.set_top(term, self.top_row);
             return ViewPlace::Moved;
         }
         ViewPlace::Kept {

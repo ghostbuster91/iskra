@@ -446,6 +446,9 @@ pub struct AppCore {
     pub last_title: String,
     pub mouse_drag: Option<MouseDrag>,
     pub copy_mode: Option<CopyMode>,
+    /// The pane whose view the server was asked to hold (`ClientMsg::HoldView`): the one Copy
+    /// Mode is in, once [`Self::sync_held_view`] has caught up with it.
+    pub held_view: Option<PaneId>,
     /// The pane a flash or hint pick moved Copy Mode to while asking the server to focus it.
     /// Copy Mode on it survives layouts that still name the old focus.
     pub copy_mode_focus_pending: Option<PaneId>,
@@ -789,6 +792,7 @@ impl AppCore {
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
+            held_view: None,
             copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
@@ -942,6 +946,32 @@ impl AppCore {
         }
         self.tick_agent_clock();
         self.sync_lua_prompts();
+        self.sync_held_view();
+    }
+
+    /// Ask the server to hold this client's view of the pane Copy Mode is in, so output does
+    /// not move the text being read, and to let go of a pane Copy Mode left. Runs every turn.
+    /// Call it sooner, before sending anything that takes the view to the bottom (a paste, a
+    /// key for the pane, leaving Copy Mode for the bottom): the bottom is held otherwise, and
+    /// output arriving before the hold ends would leave the client short of it.
+    fn sync_held_view(&mut self) {
+        let want = self.copy_mode.as_ref().map(|cm| cm.pane);
+        if want == self.held_view {
+            return;
+        }
+        if let Some(pane) = self.held_view {
+            let _ = self.client.send(&ClientMsg::HoldView { pane, hold: false });
+        }
+        if let Some(pane) = want {
+            let _ = self.client.send(&ClientMsg::HoldView { pane, hold: true });
+        }
+        self.held_view = want;
+    }
+
+    /// Paste `text` into `pane`, which takes this client back to its bottom.
+    fn paste_into_pane(&mut self, pane: PaneId, text: String) {
+        self.sync_held_view();
+        let _ = self.client.send(&ClientMsg::Paste { pane, text });
     }
 
     /// The server socket is readable: handle everything it sent. Returns `false` once the
@@ -4605,6 +4635,7 @@ impl AppCore {
             CopyCommand::Exit { scroll_bottom } => {
                 self.copy_mode = None;
                 self.mouse_drag = None;
+                self.sync_held_view();
                 if scroll_bottom {
                     let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
                 }
@@ -4788,10 +4819,7 @@ impl AppCore {
         self.mouse_drag = None;
         let text = text.trim_end_matches(['\r', '\n']);
         if !text.is_empty() {
-            let _ = self.client.send(&ClientMsg::Paste {
-                pane: dest,
-                text: text.to_string(),
-            });
+            self.paste_into_pane(dest, text.to_string());
             let preview: String = text.chars().take(42).collect();
             self.show_toast("Pasted", preview, Duration::from_millis(1400));
         }
@@ -4885,10 +4913,7 @@ impl AppCore {
             HintAction::Paste => {
                 self.copy_mode = None;
                 if !text.is_empty() {
-                    let _ = self.client.send(&ClientMsg::Paste {
-                        pane: origin,
-                        text: text.clone(),
-                    });
+                    self.paste_into_pane(origin, text.clone());
                     let preview: String = text.chars().take(42).collect();
                     self.show_toast("Pasted hint", preview, Duration::from_millis(1400));
                 }
@@ -5705,6 +5730,7 @@ impl AppCore {
             return;
         }
         let wire_event = to_wire_key_event(&event, &self.modifiers, action);
+        self.sync_held_view();
         let _ = self.client.send(&ClientMsg::KeyInput {
             pane,
             event: wire_event,
@@ -6611,7 +6637,7 @@ impl AppCore {
         };
         match target {
             PasteTarget::Pane(pane) => {
-                let _ = self.client.send(&ClientMsg::Paste { pane, text });
+                self.paste_into_pane(pane, text);
                 let _ = self.client.flush();
             }
             PasteTarget::Modal => {
