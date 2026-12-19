@@ -143,6 +143,8 @@ pub enum PendingRequest {
     InboxAction(&'static str),
     /// A close that goes ahead only when nothing is running in its target.
     Close(CloseTarget),
+    /// A command started in a new pane (`[commands.*]`, `Popup: Run Command…`).
+    SpawnCommand,
 }
 
 /// What Lua actions changed about this window's look (`iskra.window.*`), over the config's.
@@ -2065,7 +2067,8 @@ impl AppCore {
                     | PendingRequest::Lua(_)
                     | PendingRequest::QueryInbox
                     | PendingRequest::InboxAction(_)
-                    | PendingRequest::Close(_) => true,
+                    | PendingRequest::Close(_)
+                    | PendingRequest::SpawnCommand => true,
                 });
                 if self.inbox.is_some() {
                     self.refresh_inbox();
@@ -3921,6 +3924,11 @@ impl AppCore {
                     self.ask_to_close(target, &running);
                 }
             }
+            PendingRequest::SpawnCommand => {
+                if let WireReply::Error { message } = reply {
+                    self.show_toast("Command not started", message, Duration::from_millis(2600));
+                }
+            }
         }
     }
 
@@ -5505,13 +5513,7 @@ impl AppCore {
                         if let Some(raw) = values.first() {
                             let argv = split_shell_words(raw);
                             if !argv.is_empty() {
-                                let _ = self.client.send(&ClientMsg::OpenPopup {
-                                    session: None,
-                                    width_pct: 85,
-                                    height_pct: 80,
-                                    cwd: None,
-                                    command: Some(argv),
-                                });
+                                self.spawn_command(argv, CommandTarget::Popup);
                             }
                         }
                     }
@@ -6138,33 +6140,48 @@ impl AppCore {
         let Some(named) = self.config.commands.get(index) else {
             return;
         };
-        let command = Some(named.argv.clone());
-        let msg = match named.target {
-            CommandTarget::Popup => ClientMsg::OpenPopup {
+        let (argv, target) = (named.argv.clone(), named.target);
+        self.spawn_command(argv, target);
+    }
+
+    /// Start `argv` in a new pane where `target` says. The pane gets `ISKRA_SOURCE_PANE`, the pane
+    /// that had the focus, so a script started from a key knows which pane it was started on.
+    fn spawn_command(&mut self, argv: Vec<String>, target: CommandTarget) {
+        let env: Vec<(String, String)> = self
+            .focused_pane
+            .map(|p| ("ISKRA_SOURCE_PANE".to_string(), p.0.to_string()))
+            .into_iter()
+            .collect();
+        let command = Some(argv);
+        let request = match target {
+            CommandTarget::Popup => WireRequest::OpenPopup {
                 session: None,
                 width_pct: 85,
                 height_pct: 80,
                 cwd: None,
                 command,
+                env,
             },
-            CommandTarget::Split(axis) => ClientMsg::SplitPane {
+            CommandTarget::Split(axis) => WireRequest::SplitPane {
                 session: None,
                 pane: None,
                 axis,
                 ratio: 0.5,
                 cwd: None,
                 command,
+                env,
                 focus: true,
             },
-            CommandTarget::Tab => ClientMsg::NewTab {
+            CommandTarget::Tab => WireRequest::NewTab {
                 session: None,
                 name: None,
                 cwd: None,
                 command,
+                env,
                 focus: true,
             },
         };
-        let _ = self.client.send(&msg);
+        self.request(request, PendingRequest::SpawnCommand);
     }
 
     /// Start a run of the Lua action at `index` of the config's `lua_actions` (ADR-0023).

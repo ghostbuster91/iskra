@@ -622,6 +622,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
            iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
+           iskra turns <target> [--json]             List the agent replies a pane keeps, newest first (--json adds each reply's text)\n  \
            iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
            iskra wt <add|list|open|close|remove|merge|finish|path> ...  Native git worktree manager\n  \
            iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
@@ -2855,6 +2856,11 @@ fn main() {
         }
         Some("set-turn") => {
             if let Err(e) = turn::run_set_turn(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
+            }
+        }
+        Some("turns") => {
+            if let Err(e) = turn::run_turns(&socket, &args[1..]) {
                 fail_code(e.code, e.message);
             }
         }

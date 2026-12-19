@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -210,6 +210,11 @@ impl Harness {
     pub fn stop_server(&mut self) {
         let _ = writeln!(self.transcript, "stop the server");
         self.server.stop();
+    }
+
+    /// The server's private directory, removed with it: a place for a scenario's own files.
+    pub fn server_dir(&self) -> &Path {
+        self.server.dir()
     }
 
     pub fn core(&self) -> &AppCore {
@@ -452,6 +457,12 @@ impl Harness {
     /// Type text on a US keyboard; `\n` is Enter.
     pub fn type_text(&mut self, text: &str) {
         self.wait_for_shell();
+        self.type_in_program(text);
+    }
+
+    /// [`Self::type_text`] into a program that is not a shell (an editor, a TUI): typed at once,
+    /// with no shell prompt to wait for.
+    pub fn type_in_program(&mut self, text: &str) {
         let _ = writeln!(self.transcript, "type {text:?}");
         for ch in text.chars() {
             if ch == '\n' {

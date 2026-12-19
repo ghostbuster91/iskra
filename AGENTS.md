@@ -32,6 +32,7 @@ CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-li
 - Keep boundary tests for pure input → output code: parsers and codecs (`iskra-proto`, `iskra-vt`, `iskra-config`), layout, path/symlink security checks, geometry. Test through the public boundary.
 - Don't test private helpers, restate the implementation, or mock internal modules. A test that breaks on a refactor that changed no behaviour gets rewritten at a boundary or deleted.
 - Scenarios wait on conditions, never sleep. Fake only what lives outside the repo (agent CLIs, the desktop); use the real PTY, server, git and Neovim.
+- A scenario that runs the `iskra` CLI (`workspace_cli()`, e.g. a `contrib/nvim` script in Neovim) uses the one in `target/<profile>/`: run `cargo build -p iskra-cli` first. It refuses a binary older than the CLI's sources.
 - Finish a feature by running its scenario (`cargo test -p iskra-gui scenarios::<name>`) and pointing at the artifact, `target/e2e/<scenario>/transcript.txt`.
 - Changes to the Wayland shell (`main.rs`, `src/wayland/`: keyboard, clipboard, pointer, window, config watcher) get `nix run .#e2e-wayland`: the real `iskra-gui` under headless sway, driven by `iskra-wlinput`, with screenshots and logs in `target/e2e-wayland/`. Don't drive iskra with `wtype`/`wlrctl`; their synthetic keymaps break shortcuts.
 

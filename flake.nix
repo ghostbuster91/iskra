@@ -98,10 +98,11 @@
             inherit (libs) buildInputs;
 
             # `iskra-cli` tests build throwaway git repos and worktrees (fork / review), and carry
-            # direnv permissions between them.
+            # direnv permissions between them. A GUI scenario runs `contrib/nvim` scripts in Neovim.
             nativeCheckInputs = [
               pkgs.git
               pkgs.direnv
+              pkgs.neovim-unwrapped
             ];
 
             # The GUI's headless scenarios and text-shaping tests need a font, and the sandbox
@@ -122,7 +123,7 @@
               install -Dm644 contrib/shell/site-functions/_iskra \
                 "$out/share/zsh/site-functions/_iskra"
 
-              # Neovim integration shims (follow mode, smart-splits, claudecode bridge).
+              # Neovim integration shims (follow mode, smart-splits, claudecode bridge, annotate).
               for f in contrib/nvim/*.lua; do
                 install -Dm644 "$f" "$out/share/iskra/nvim/$(basename "$f")"
               done
@@ -501,6 +502,7 @@
               pkgs.clang
               pkgs.git
               pkgs.direnv
+              pkgs.neovim-unwrapped
               pkgs.vtebench
               pkgs.notcurses
             ]

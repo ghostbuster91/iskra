@@ -2280,7 +2280,7 @@ fn a_bound_key_and_the_palette_run_a_named_command_in_its_own_pane() {
     h.edit_config(
         r#"
 [commands.where]
-run = ["sh", "-c", "echo popup-in:$PWD; read _"]
+run = ["sh", "-c", "echo popup-in:$PWD from:$ISKRA_SOURCE_PANE; read _"]
 
 [commands.greet]
 run = "sh -c 'echo hello-from-the-palette; read _'"
@@ -2293,7 +2293,8 @@ g = "run:where"
     h.type_text("cd / && echo moved\n");
     h.wait_line("moved");
 
-    // The bound key opens the popup, and the command starts in the shell's directory.
+    // The bound key opens the popup, and the command starts in the shell's directory, told
+    // which pane it was started from.
     h.key("ctrl+b");
     h.key("g");
     let popup = h.wait_until("a focused popup", |core, _| {
@@ -2302,7 +2303,7 @@ g = "run:where"
         Some(placed.pane)
     });
     assert_ne!(popup, shell);
-    h.wait_line("popup-in:/");
+    h.wait_line(&format!("popup-in:/ from:{}", shell.0));
 
     // The popup goes away with its command.
     h.key("enter");
@@ -2322,6 +2323,191 @@ g = "run:where"
     h.wait_until("the split to close", |core, _| {
         let layout = core.layout.as_ref()?;
         (layout.panes.len() == 1 && core.focused_pane == Some(shell)).then_some(())
+    });
+}
+
+/// The `iskra` CLI this workspace built, in `target/<profile>/` above the test binary's `deps/`,
+/// where `cargo build` and the Nix build leave it. Never one from `PATH`, which is some other
+/// build. Refuses one older than the CLI's or the wire contract's sources, which would test old
+/// code without saying so.
+fn workspace_cli() -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let cli = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("a test binary in target/<profile>/deps")
+        .join("iskra");
+    let built = std::fs::metadata(&cli)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; run `cargo build -p iskra-cli` first",
+                cli.display()
+            )
+        });
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for src in ["iskra-cli/src", "iskra-proto/src"] {
+        for entry in std::fs::read_dir(crates.join(src)).expect("the crate's sources") {
+            let path = entry.expect("a source file").path();
+            let changed = std::fs::metadata(&path).and_then(|m| m.modified());
+            assert!(
+                changed.is_ok_and(|t| t <= built),
+                "{} is newer than {}; run `cargo build -p iskra-cli` first",
+                path.display(),
+                cli.display()
+            );
+        }
+    }
+    cli
+}
+
+/// TOML's basic string for `s`; Rust's escapes agree with it for the paths used here.
+fn toml_str(s: &str) -> String {
+    format!("{s:?}")
+}
+
+#[test]
+fn notes_written_in_neovim_on_an_agent_reply_reach_the_agents_prompt() {
+    let mut h = Harness::start("notes_written_in_neovim_on_an_agent_reply_reach_the_agents_prompt");
+    let agent = h.wait_until("a focused pane", |core, _| core.focused_pane);
+    // An agent that shows what reaches its prompt: escapes as `^[`, no echo, and a line only once
+    // it ends, so a paste that was not submitted leaves its closing `^[[201~` unprinted.
+    h.type_text(concat!(
+        "printf '\\033]7501;state=idle:app=claude-code\\033\\\\\\033[?2004h'; ",
+        "stty -echo; clear; cat -v\n",
+    ));
+    h.wait_until("the server to report the agent", |core, _| {
+        let layout = core.layout.as_ref()?;
+        layout
+            .panes
+            .iter()
+            .find(|p| p.pane == agent)?
+            .agent
+            .as_ref()
+            .map(|_| ())
+    });
+    let reply = "# Migration plan\n\nDrop the old table after the migration.\n\n- backfill in batches\n- verify counts\n";
+    for op in [
+        WireTurnOp::Begin {
+            app: Some("claude-code".to_string()),
+            prompt: Some("plan the migration".to_string()),
+        },
+        WireTurnOp::End {
+            app: None,
+            text: reply.to_string(),
+        },
+    ] {
+        assert_eq!(
+            h.cli_request(&ClientMsg::SetTurn { pane: agent, op }),
+            ServerMsg::Ok
+        );
+    }
+
+    // The contrib script in a Neovim with no user config, keeping its files in the test's
+    // directory, run on a key as the docs suggest.
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/nvim/iskra-annotate.lua");
+    let open = format!(
+        "lua dofile('{}').setup({{ iskra = '{}' }}).open()",
+        script.display(),
+        workspace_cli().display()
+    );
+    let mut run = vec!["env".to_string()];
+    for var in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        run.push(format!("{var}={}", h.server_dir().join("nvim").display()));
+    }
+    run.extend(["nvim", "--clean", "-c", &open].map(str::to_string));
+    let run: Vec<String> = run.iter().map(|a| toml_str(a)).collect();
+    h.edit_config(&format!(
+        "[commands.annotate]\nrun = [{}]\n\n[keys.leader_bindings]\nr = \"run:annotate\"\n",
+        run.join(", ")
+    ));
+    let annotate = |h: &mut Harness| {
+        h.key("ctrl+b");
+        h.key("r");
+        h.wait_until("a focused popup", |core, _| {
+            let layout = core.layout.as_ref()?;
+            layout
+                .panes
+                .iter()
+                .any(|p| p.floating && p.focused)
+                .then_some(())
+        });
+        h.wait_screen("the newest reply in Neovim", |screen| {
+            screen.contains("Drop the old table after the migration.")
+                && screen.contains("reply 1/1")
+        });
+    };
+    let popup_closed = |h: &mut Harness| {
+        h.wait_until("Neovim to quit and its popup to close", |core, _| {
+            (!core.has_floating_popup() && core.focused_pane == Some(agent)).then_some(())
+        });
+    };
+
+    // A note on the line under the cursor, then one on a selection of two lines with the `?`
+    // shorthand. Each shows under what it quotes.
+    annotate(&mut h);
+    h.key("j");
+    h.key("j");
+    h.key("enter");
+    h.wait_screen("the note editor", |screen| screen.contains("<CR> save"));
+    h.type_in_program("keep it until the backfill is verified");
+    h.key("enter");
+    h.wait_screen("the note under its line", |screen| {
+        screen.contains("▎ keep it until the backfill is verified")
+    });
+    h.key("j");
+    h.key("j");
+    h.key("V");
+    h.key("j");
+    h.key("enter");
+    h.wait_screen("the note editor", |screen| screen.contains("<CR> save"));
+    h.key("?");
+    h.key("enter");
+    h.wait_screen("the expanded shorthand under the selection", |screen| {
+        screen.contains("▎ explain this to me")
+    });
+
+    // Shift+Enter pastes both into the agent's prompt without submitting them.
+    h.key("shift+enter");
+    popup_closed(&mut h);
+    let notes = [
+        "^[[200~Notes on your reply:",
+        "1. > Drop the old table after the migration.",
+        "   keep it until the backfill is verified",
+        "2. > - backfill in batches",
+        "   > - verify counts",
+        "   explain this to me",
+    ];
+    h.wait_pane(agent, "the notes in the agent's prompt", |text| {
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        notes.iter().all(|n| lines.contains(n))
+    });
+    assert!(
+        !h.screen().contains("^[[201~"),
+        "Shift+Enter submitted the paste:\n{}",
+        h.screen()
+    );
+
+    // Ctrl+Enter submits: the agent gets Enter after the paste.
+    annotate(&mut h);
+    h.key("enter");
+    h.wait_screen("the note editor", |screen| screen.contains("<CR> save"));
+    h.key("y");
+    h.key("enter");
+    h.wait_screen("the note", |screen| screen.contains("▎ yes"));
+    h.key("ctrl+enter");
+    popup_closed(&mut h);
+    h.wait_pane(agent, "the submitted notes", |text| {
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        lines.contains(&"1. > # Migration plan")
+            && lines.contains(&"   yes")
+            && lines.last() == Some(&"^[[201~")
     });
 }
 

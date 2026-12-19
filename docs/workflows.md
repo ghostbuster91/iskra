@@ -387,6 +387,8 @@ Markdown, never the TUI's spinners, tool boxes or hard wraps.
 ```bash
 iskra capture 12 --last-turn            # the last reply, byte for byte
 iskra capture 12 --last-turn --json     # {"pane":12,"turn":{"app":…,"prompt":…,"bytes":…,"lines":…},"text":…}
+iskra turns 12                          # every reply pane 12 keeps, newest first: N, app, lines, prompt, first line
+iskra turns 12 --json                   # {"pane":12,"turns":[{"n":1,"app":…,"prompt":…,"first_line":…,"lines":…,"text":…}]}
 iskra send codex --from-last-turn 12    # pane 12's last reply into the Codex pane
 iskra events --json --filter agent.turn_finished   # an orchestrator's trigger: on a turn, capture, send
 ```
@@ -444,6 +446,38 @@ answer back in one paste.
 Notes belong to the pane and live on the server: every window shows the same ones, they survive
 closing the window, and they go away when the pane exits. A pane keeps up to 1 MiB of them. Palette actions use the focused
 pane's notes, or the only pane that has any.
+
+### In Neovim (`contrib/nvim/iskra-annotate.lua`)
+
+Copy mode notes the rows the agent's TUI drew. To annotate the Markdown the agent reported instead,
+with your own Neovim (render-markdown.nvim, motions, search), bind
+[iskra-annotate.lua](../contrib/nvim/iskra-annotate.lua) to a key:
+
+```toml
+[commands.annotate]
+run = ["nvim", "-c", "IskraAnnotate"]   # with .setup() in your Neovim config (§5)
+# or, without it:
+# run = ["nvim", "-c", "lua dofile('/path/to/iskra/contrib/nvim/iskra-annotate.lua').open()"]
+
+[keys.leader_bindings]
+r = "run:annotate"
+```
+
+Press it on the agent's pane. A popup opens Neovim on the newest reply (`iskra turns`); `Esc` picks
+another one through `vim.ui.select`, keeping the notes taken so far.
+
+- **Note:** `Enter` on a line, or on a `v` / `V` selection, opens a note editor; `Enter` saves and
+  `Shift+Enter` adds a line. `y`, `n`, `?` and `~` alone expand as in copy mode. `Enter` on a noted
+  line edits its note, `x` drops it, `]n` / `[n` jump between notes.
+- **Send:** `p` previews the paste, `Shift+Enter` pastes the notes into the agent's prompt without
+  submitting, `Ctrl+Enter` submits them too (`:IskraAnnotateInsert` / `:IskraAnnotateSend` where a
+  terminal can't tell those keys from `Enter`). The paste has copy mode's format and goes through
+  `iskra send --bracketed`, so it is refused while the agent waits on a permission prompt; the notes
+  then stay. After a delivery, Neovim quits and the popup closes. `q` quits, asking first while
+  notes are unsent.
+
+These notes live in that Neovim, not on the server. `:IskraAnnotate 12` opens pane 12's replies
+in a new tab page of a Neovim you already run.
 
 ---
 
@@ -546,7 +580,7 @@ g = "run:lazygit"
 
 - The command runs on the server in a new pane, like `Popup: Run Command…`, so it works the same over `iskra remote`. The pane starts in the focused pane's directory and closes when the command exits.
 - `run` as a string is split into words (quotes group, nothing is expanded) and run with no shell. For a pipe, a redirect or `$VAR`, give the argv as an array that starts a shell.
-- The pane has the usual `ISKRA_SOCKET` / `ISKRA_SESSION` / `ISKRA_PANE`, so the command can be a script that calls `iskra` back. `ISKRA_PANE` is the new pane, not the one that was focused.
+- The pane has the usual `ISKRA_SOCKET` / `ISKRA_SESSION` / `ISKRA_PANE`, so the command can be a script that calls `iskra` back. `ISKRA_PANE` is the new pane; `ISKRA_SOURCE_PANE` is the one that had the focus when the command started, so a script can act on it (§3.9 uses it). `Popup: Run Command…` sets it as well.
 - Opening a popup replaces one that is already open.
 - A binding to a name with no `[commands.<name>]` is reported as a config warning and ignored.
 - Commands and keys are read only from your own `config.toml`. A project `.iskra.toml` cannot define either.
@@ -934,6 +968,7 @@ Drop-in Lua shims are included under `contrib/nvim/` (and installed to `$out/sha
 - **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, and `statusline()` helper. (Works standalone too with `:let g:iskra_follow = 1`.)
 - **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`); `setup({ keys = "arrows" })` uses iskra's `Alt+Arrows` / `Ctrl+Arrows` instead (with `[keys] passthrough`).
 - **[contrib/nvim/claudecode-iskra.lua](../contrib/nvim/claudecode-iskra.lua):** `:IskraAgentSplit`, `:IskraAgentPopup`, `:IskraSendSelection`, and `:IskraStatus` commands wired directly to `iskra` CLI (`--json` layout lookup + `iskra send`).
+- **[contrib/nvim/iskra-annotate.lua](../contrib/nvim/iskra-annotate.lua):** `:IskraAnnotate [pane]`, `:IskraAnnotateInsert` and `:IskraAnnotateSend`: notes on an agent's replies in Neovim, sent back in one paste (§3.9).
 
 ### Installing the Neovim shims
 
@@ -948,6 +983,7 @@ programs.neovim.extraLuaConfig = ''
   })
   dofile("${inputs.iskra}/contrib/nvim/smart-splits-iskra.lua").setup()
   dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
+  dofile("${inputs.iskra}/contrib/nvim/iskra-annotate.lua").setup()
 '';
 ```
 
@@ -963,6 +999,7 @@ Then in your Neovim config (`init.lua` or plugin spec):
 require("iskra-nvim.iskra-follow").setup({ enabled = false, keymap = "<leader>if" })
 require("iskra-nvim.smart-splits-iskra").setup()
 require("iskra-nvim.claudecode-iskra").setup({ agent = "claude" })
+require("iskra-nvim.iskra-annotate").setup()
 ```
 
 **NixOS (system-wide, `programs.neovim.configure.customRC`):**
@@ -973,6 +1010,7 @@ programs.neovim.configure.customRC = ''
   dofile("${inputs.iskra}/contrib/nvim/iskra-follow.lua").setup({ enabled = false })
   dofile("${inputs.iskra}/contrib/nvim/smart-splits-iskra.lua").setup()
   dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
+  dofile("${inputs.iskra}/contrib/nvim/iskra-annotate.lua").setup()
   EOF
 '';
 ```
@@ -988,6 +1026,7 @@ dofile(iskra_nvim .. "/iskra-follow.lua").setup({
 })
 dofile(iskra_nvim .. "/smart-splits-iskra.lua").setup()
 dofile(iskra_nvim .. "/claudecode-iskra.lua").setup({ agent = "claude" })
+dofile(iskra_nvim .. "/iskra-annotate.lua").setup()
 ```
 
 ---

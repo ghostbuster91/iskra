@@ -40,6 +40,7 @@ iskra attention --json       # agents waiting for the user, then errored, stalle
 iskra capture 42 -n 80       # the last 80 lines of a pane, scrollback included
 iskra capture 42 --last-output   # output of the last finished shell command (needs OSC 133 prompts)
 iskra capture 42 --last-turn     # the last reply of the agent in pane 42, as clean text (add --json for metadata)
+iskra turns 42 --json            # every reply pane 42 still keeps (up to 32), newest first, with its text
 ```
 
 In `iskra status --json`, each pane has `id`, `process`, `cwd`, `focused`, and an `agent` object
