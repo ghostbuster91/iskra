@@ -574,6 +574,30 @@ printf 'prod\tProduction\tus-east-1\nstaging\tStaging\teu-west-1\n' \
 # `iskra ui input` / `iskra ui pick` are accepted as aliases.
 ```
 
+## 3d. Agent-made TUIs and Live Dashboards (`iskra-tui`)
+
+Claude Code can open a terminal UI it writes for the task in a pane beside its own: buttons to approve a merge, a list or table to pick from, a form, or a dashboard with meters, sparklines and charts that fills in while a benchmark or test run goes. You use it with the keys or the mouse, and Claude gets back what you chose when it closes. While it is open, Claude can read it and press its controls over MCP, when you ask. It works like [rex-stack's](https://github.com/tornikegomareli/rex-stack#agent-made-tuis) agent-made TUIs, on iskra's own `split` / `wait`.
+
+The UI is a [json-render](https://github.com/vercel-labs/json-render) spec, drawn by `@json-render/tui`. `contrib/tui/` is a separate Claude Code plugin, `iskra-tui`, because it needs Node.js 24 or later, which iskra itself never depends on. It brings the `tui` skill and the `iskra-tui` MCP server (`snapshot`, `act`), and it is built around the `iskra-tui` helper:
+
+```bash
+iskra-tui prompt                         # components, props, actions and the spec format
+iskra-tui check spec.json                # the spec's problems, exit 1 if any
+iskra-tui preview spec.json --size 100x30   # the first screen as text, drawn off-screen
+iskra-tui open spec.json [--feed feed.jsonl] [--down|--popup]
+                                         # split right of $ISKRA_PANE, focus it, wait for it to close,
+                                         # print {"exitCode","result","state"}; exit 1 if the pane closed first
+echo '{"op":"add","path":"/state/rows/-","value":{"value":"t1","cells":["cargo test","ok"]}}' >> feed.jsonl
+```
+
+- **Live data:** with `--feed`, every JSON patch line appended to the file while the TUI runs is applied to its state or its elements. Any program can write it: Claude, a shell `>>`, the benchmark itself. Values you changed in the TUI are not overwritten.
+- **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until the feed fills it.
+- **Each agent reaches only its own TUI:** the TUI and the MCP server find each other through a socket named after the daemon and `$ISKRA_PANE`, in a directory only you can open.
+- **Waiting:** the helper waits with `iskra wait <pane>`, which returns when the TUI's pane exits (code 7), so there is no polling. Claude runs `open` as a background command and is told when it ends.
+- For one question or one pick, `iskra input` / `iskra pick` above are lighter: they need no Node.js and draw as GPU chrome.
+
+Install: `nix build .#tui` gives `iskra-tui` and the plugin at `$out/share/iskra/tui-plugin` (`claude --plugin-dir …`), with Node.js and `iskra` pinned to the store. The NixOS module adds it to its `claude` wrapper with `programs.iskra.claudeCode.tui.enable = true`. Without Nix, `claude plugin install iskra-tui@iskra` from the repository's marketplace, then run `npm ci --omit=dev` in the installed plugin's folder (the helper says where if you don't).
+
 ---
 
 ## 4. Declarative Layouts, Project Sessions & Native Git Worktrees (`iskra projects`, `iskra wt`)

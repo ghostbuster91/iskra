@@ -2,3 +2,4 @@
 /result
 /result-*
 .direnv/
+contrib/tui/node_modules/

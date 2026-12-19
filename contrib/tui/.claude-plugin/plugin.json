@@ -1,0 +1,16 @@
+{
+  "name": "iskra-tui",
+  "description": "Agent-made TUIs for the iskra terminal: Claude writes a json-render spec, it opens in a pane beside Claude's, can be fed live data, and Claude gets back what you chose and can read and press its controls over MCP. Needs Node.js 24 or later.",
+  "version": "0.1.0",
+  "author": {
+    "name": "iskra"
+  },
+  "license": "Apache-2.0",
+  "keywords": ["terminal", "iskra", "tui", "dashboard", "json-render", "mcp"],
+  "mcpServers": {
+    "iskra-tui": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/iskra-tui",
+      "args": ["mcp"]
+    }
+  }
+}

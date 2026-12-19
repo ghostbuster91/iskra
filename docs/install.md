@@ -110,6 +110,7 @@ Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / 
 - **Home Manager / Nix:** use `inputs.iskra.packages.<system>.claude-plugin` (or `${iskra}/share/iskra/claude-plugin`), which pins every hook to that build's `iskra` binary (pass via `claude --plugin-dir`, symlink via `xdg.dataFile`, or reference its `hooks/*.sh` in `~/.claude/settings.json`).
 - **Non-Nix (plugin):** `claude plugin marketplace add /path/to/iskra && claude plugin install iskra@iskra` (or `claude --plugin-dir /path/to/iskra/contrib/claude-plugin`).
 - **Manual `~/.claude/settings.json`:** see [docs/workflows.md §4.6](workflows.md#46-claude-code-plugin--hooks).
+- **Agent-made TUIs (optional, needs Node.js 24):** the separate `iskra-tui` plugin lets Claude open TUIs and live dashboards beside its pane. Use `packages.<system>.tui` (`$out/share/iskra/tui-plugin`), `programs.iskra.claudeCode.tui.enable = true` in the NixOS module, or `claude plugin install iskra-tui@iskra`; see [docs/workflows.md §3d](workflows.md#3d-agent-made-tuis-and-live-dashboards-iskra-tui).
 
 ### Neovim shims
 

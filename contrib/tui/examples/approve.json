@@ -1,0 +1,49 @@
+{
+  "root": "main",
+  "state": { "branch": "", "checks": [] },
+  "elements": {
+    "main": {
+      "type": "Stack",
+      "props": { "direction": "vertical", "gap": 1, "padding": 1, "border": "rounded", "title": "Merge" },
+      "children": ["what", "checks", "none", "buttons"]
+    },
+    "what": {
+      "type": "Text",
+      "props": { "content": { "$template": "Merge ${/branch} into main?" }, "bold": true },
+      "children": []
+    },
+    "checks": {
+      "type": "Table",
+      "props": {
+        "label": "Checks",
+        "columns": [{ "label": "Check", "width": 30 }, { "label": "Result", "width": 10 }],
+        "rows": { "$state": "/checks" }
+      },
+      "visible": { "$state": "/checks/0" },
+      "children": []
+    },
+    "none": {
+      "type": "Text",
+      "props": { "content": "No checks have run yet.", "tone": "muted" },
+      "visible": { "$state": "/checks/0", "not": true },
+      "children": []
+    },
+    "buttons": {
+      "type": "Stack",
+      "props": { "direction": "horizontal", "gap": 2 },
+      "children": ["merge", "cancel"]
+    },
+    "merge": {
+      "type": "Button",
+      "props": { "label": "Merge", "tone": "success" },
+      "on": { "press": { "action": "exit", "params": { "result": "merge" } } },
+      "children": []
+    },
+    "cancel": {
+      "type": "Button",
+      "props": { "label": "Cancel", "tone": "destructive" },
+      "on": { "press": { "action": "exit", "params": { "code": 1, "result": "cancel" } } },
+      "children": []
+    }
+  }
+}

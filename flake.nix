@@ -169,6 +169,12 @@
           claude-plugin = pkgs.runCommand "iskra-claude-plugin" { } ''
             cp -r ${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/share/iskra/claude-plugin $out
           '';
+
+          # Agent-made TUIs (`contrib/tui`): `iskra-tui` and its Claude Code plugin at
+          # `$out/share/iskra/tui-plugin`. Separate, so `iskra` never pulls in Node.js.
+          tui = pkgs.callPackage ./nix/tui.nix {
+            iskra = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
+          };
         }
       );
 
@@ -376,6 +382,7 @@
                   claudeCode = {
                     enable = true;
                     package = fakeClaude;
+                    tui.enable = true;
                   };
                 };
               }
@@ -413,7 +420,8 @@
 
               # `claude` loads the plugin from this build and passes the user's arguments on.
               args=$(${claudeWrapper}/bin/claude -p hello)
-              test "$args" = "--plugin-dir ${pkg}/share/iskra/claude-plugin -p hello"
+              tui=${moduleConfig.programs.iskra.claudeCode.tui.package}
+              test "$args" = "--plugin-dir ${pkg}/share/iskra/claude-plugin --plugin-dir $tui/share/iskra/tui-plugin -p hello"
               touch $out
             '';
 
@@ -431,6 +439,28 @@
                 zsh -f ${./contrib/shell/test-completion.zsh} ${pkg}/share/zsh/site-functions
                 touch $out
               '';
+
+          # The packaged helper checks and draws a spec off-screen, and the prompt it gives agents
+          # asks for real data, not json-render's made-up samples.
+          tui =
+            let
+              tui = self.packages.${pkgs.stdenv.hostPlatform.system}.tui;
+            in
+            pkgs.runCommand "iskra-tui-check" { } ''
+              set -eu
+              ${tui}/bin/iskra-tui check ${./contrib/tui/examples/approve.json}
+              ${tui}/bin/iskra-tui preview ${./contrib/tui/examples/approve.json} --size 60x12 > screen
+              grep -q 'No checks have run yet.' screen
+              grep -q '\[ Merge \]' screen
+              ${tui}/bin/iskra-tui prompt > prompt
+              grep -q 'Show only real data' prompt
+              ! grep -qi 'realistic sample data' prompt
+              echo '{"root":"x","elements":{"x":{"type":"Nope","props":{},"children":[]}}}' > bad.json
+              ! ${tui}/bin/iskra-tui check bad.json 2>/dev/null
+              test -f ${tui}/share/iskra/tui-plugin/.claude-plugin/plugin.json
+              test -f ${tui}/share/iskra/tui-plugin/skills/tui/SKILL.md
+              touch $out
+            '';
 
           iskra-fmt = pkgs.runCommand "iskra-fmt" { nativeBuildInputs = [ pkgs.rustfmt ]; } ''
             cd ${./.}

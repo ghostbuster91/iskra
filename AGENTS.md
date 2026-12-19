@@ -75,4 +75,4 @@ Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `
 
 - Significant architectural choices get a new ADR in `docs/adr/` (`NNNN-short-kebab-title.md`: Status & Date, Context, Decision, Consequences) — see `docs/adr/README.md`.
 - Work is organized in "slices". Update the docs a feature touches (`architecture.md`, `workflows.md`, `performance.md`) alongside it; the history of what each slice added lives in git, not in the docs.
-- `contrib/` holds user-facing integrations (Claude Code status hook, Neovim `smart-splits`/`claudecode` glue) that depend on CLI behavior — keep them in sync with CLI changes.
+- `contrib/` holds user-facing integrations (Claude Code status hook, Neovim `smart-splits`/`claudecode` glue, the `iskra-tui` plugin in `contrib/tui`, packaged by `nix/tui.nix`) that depend on CLI behavior — keep them in sync with CLI changes.

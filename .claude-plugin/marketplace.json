@@ -11,6 +11,11 @@
       "name": "iskra",
       "source": "./contrib/claude-plugin",
       "description": "Agent status, session tracking and /iskra:merge for the iskra terminal"
+    },
+    {
+      "name": "iskra-tui",
+      "source": "./contrib/tui",
+      "description": "TUIs and live dashboards Claude writes as json-render specs, opened beside its pane (needs Node.js 24)"
     }
   ]
 }

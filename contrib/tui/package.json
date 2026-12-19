@@ -1,0 +1,17 @@
+{
+  "name": "iskra-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent-made TUIs for iskra: draws a json-render spec in a pane and serves it to the agent over MCP",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@json-render/core": "0.24.0",
+    "@json-render/tui": "0.24.0",
+    "tui": "0.2.1",
+    "zod": "4.6.7"
+  }
+}

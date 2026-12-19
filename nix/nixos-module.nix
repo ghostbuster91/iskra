@@ -25,7 +25,9 @@ let
     postBuild = ''
       wrapProgram "$out/bin/claude" \
         --add-flag "--plugin-dir" \
-        --add-flag "${share}/iskra/claude-plugin"
+        --add-flag "${share}/iskra/claude-plugin"${lib.optionalString cfg.claudeCode.tui.enable '' \
+        --add-flag "--plugin-dir" \
+        --add-flag "${cfg.claudeCode.tui.package}/share/iskra/tui-plugin"''}
     '';
     meta.mainProgram = "claude";
   };
@@ -71,6 +73,21 @@ in
         default = pkgs.claude-code;
         defaultText = lib.literalExpression "pkgs.claude-code";
         description = "The Claude Code package to wrap (unfree in nixpkgs).";
+      };
+
+      tui = {
+        enable = lib.mkEnableOption ''
+          the `iskra-tui` plugin as well: Claude opens TUIs and live dashboards it writes as
+          json-render specs in a pane beside its own, and reads and presses them over MCP. It
+          brings Node.js 24 into the wrapper's closure
+        '';
+
+        package = lib.mkOption {
+          type = lib.types.package;
+          default = pkgs.callPackage ./tui.nix { iskra = cfg.package; };
+          defaultText = lib.literalExpression "pkgs.callPackage \"\${inputs.iskra}/nix/tui.nix\" { iskra = config.programs.iskra.package; }";
+          description = "The `iskra-tui` package whose plugin the `claude` wrapper loads.";
+        };
       };
     };
   };
