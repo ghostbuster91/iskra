@@ -4334,7 +4334,12 @@ fn a_gui_attached_through_iskra_remote_gets_images_compressed() {
         "build-box",
     );
     let pane = h.core().focused_pane.expect("a pane");
-    // A 64x64 transparent image: 16 KiB of zero bytes, which zstd shrinks to a few bytes.
+    assert_image_arrives_compressed(&mut h, pane, "remote-image");
+}
+
+/// `cat` a 64x64 transparent image (id 88, 16 KiB of zero bytes, which zstd shrinks to a few
+/// bytes) in `pane`, and check that its pixels arrived compressed.
+fn assert_image_arrives_compressed(h: &mut Harness, pane: PaneId, name: &str) {
     let payload = format!("{}AA==", "AAAA".repeat(16384 / 3));
     let mut seq = String::new();
     let parts: Vec<&str> = payload
@@ -4352,7 +4357,7 @@ fn a_gui_attached_through_iskra_remote_gets_images_compressed() {
         seq.push_str(&format!("\x1b_G{control};{part}\x1b\\"));
     }
     seq.push_str("\nsent\n");
-    let path = escape_file("remote-image", &seq);
+    let path = escape_file(name, &seq);
     h.type_text(&format!("cat {}\n", path.display()));
 
     let image = h.wait_until("the image's pixels", |core, _| {
@@ -4981,6 +4986,22 @@ fn a_switch_given_up_before_the_host_answers_leaves_nothing_attached_there() {
     assert!(core.shown_notice.is_none());
     assert_eq!(attached_on(&remote, "work"), 0, "box was told to let go");
     assert_eq!(attached_on(h.home_server(), "main"), 1);
+}
+
+#[test]
+fn a_host_added_beside_home_sends_its_images_compressed() {
+    let mut h = Harness::start_with_hosts(
+        "a_host_added_beside_home_sends_its_images_compressed",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    // Not only an `iskra remote` window's own server: every other host's pixels cross a
+    // network (ADR-0028).
+    show_host_session(&mut h, "box", box_id, "work");
+    h.wait_prompt();
+    assert_image_arrives_compressed(&mut h, work, "host-image");
 }
 
 #[test]
