@@ -418,11 +418,11 @@ fn ask_handoff_target(
                 options.push(WirePickOption {
                     value: format!("pane:{}", p.id.0),
                     label: format!(
-                        "%{} {} in {}:{}",
-                        p.id.0,
+                        "{} in {}:{} · pane {}",
                         app.unwrap_or_default(),
                         s.name,
-                        t.name
+                        t.name,
+                        p.id.0
                     ),
                     detail: p.cwd.clone(),
                 });
@@ -436,7 +436,7 @@ fn ask_handoff_target(
         socket,
         &src.session_name,
         WireUiPromptKind::Pick {
-            title: format!("Hand off %{} to…", src.pane.0),
+            title: format!("Hand off pane {} to…", src.pane.0),
             placeholder: Some("agent or pane".to_string()),
             initial_query: String::new(),
             options,

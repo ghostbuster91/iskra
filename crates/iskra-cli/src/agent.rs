@@ -1049,7 +1049,7 @@ pub fn fork_into_worktree(
             Some(ask_branch(
                 socket,
                 &src.session_name,
-                &format!("Fork %{} into a new worktree: branch", src.pane.0),
+                &format!("Fork pane {} into a new worktree: branch", src.pane.0),
                 &default,
             )?)
         }
@@ -1151,7 +1151,7 @@ pub(crate) fn new_worktree_from_pane(
                 ask_branch(
                     socket,
                     &src.session_name,
-                    &format!("New worktree from %{}: branch", src.pane.0),
+                    &format!("New worktree from pane {}: branch", src.pane.0),
                     &default,
                 )?
             } else {

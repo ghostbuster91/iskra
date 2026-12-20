@@ -651,7 +651,7 @@ impl UiModal {
             .map(|c| WirePickOption {
                 value: c.pane.0.to_string(),
                 label: format!("{} — {}", c.location, c.app),
-                detail: Some(format!("%{} · {}", c.pane.0, c.state)),
+                detail: Some(format!("pane {} · {}", c.pane.0, c.state)),
             })
             .collect();
         Self {

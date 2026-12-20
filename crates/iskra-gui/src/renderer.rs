@@ -4123,7 +4123,7 @@ impl GpuRenderer {
                                     .unwrap_or_else(|| mail.body.lines().next().unwrap_or(""));
                                 let to_str = mail
                                     .to_pane
-                                    .map(|p| format!(" → %{}", p.0))
+                                    .map(|p| format!(" → pane {}", p.0))
                                     .unwrap_or_default();
                                 (
                                     mail_badge(mail),
@@ -4196,7 +4196,7 @@ impl GpuRenderer {
                     match selected {
                         InboxItem::Attention(it) => {
                             let header = format!(
-                                "pane %{} · {}:{} · {}",
+                                "pane {} · {}:{} · {}",
                                 it.pane.0,
                                 it.session_name,
                                 it.tab_name,

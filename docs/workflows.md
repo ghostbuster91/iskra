@@ -770,7 +770,7 @@ prompt says so and stays open; `Esc` cancels.
 
 `Ctrl+b W` (`fork_agent_worktree`) runs `iskra fork --wt --ask --or-new`: on an
 agent pane it forks the conversation into the worktree; on a pane with no agent (a shell, an editor)
-it opens a fresh worktree and agent instead, and the prompt reads "New worktree" rather than "Fork %N".
+it opens a fresh worktree and agent instead, and the prompt reads "New worktree" rather than "Fork pane N".
 A pane whose agent reports status but no session record is still refused, since starting over there
 would silently drop the conversation you meant to fork.
 
