@@ -1,5 +1,6 @@
 //! Native GPU Inbox modal (`Ctrl+b i`): unified triage queue over attention agents,
-//! queued `ask-human` questions, and server-side agent mailbox messages.
+//! queued `ask-human` questions, and server-side agent mailbox messages, of every server the
+//! window talks to (ADR-0029). Each item keeps its server, and what is done with it goes there.
 //!
 //! Pure state machine with zero I/O or Wayland dependencies.
 
@@ -12,6 +13,7 @@ use iskra_vt::Key;
 
 use crate::input::InputMods;
 use crate::palette::TextField;
+use crate::servers::ServerId;
 use crate::sidebar::preview_lines;
 
 /// Most preview lines rendered for a highlighted `Waiting` agent inside the Inbox card.
@@ -19,12 +21,35 @@ pub const INBOX_PREVIEW_LINES: usize = 8;
 
 const MAX_REPLY_CHARS: usize = 4096;
 
-/// Stable identity of one row in the Inbox, used to keep selection anchored across refreshes.
+/// Stable identity of one row in the Inbox, used to keep selection anchored across refreshes,
+/// within its server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxKey {
     Attention(PaneId),
     Question(QuestionId),
     Mail(MailId),
+}
+
+/// One item of the Inbox, and the server it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxEntry {
+    pub server: ServerId,
+    /// Its host, shown with the item; `None` for the window's own server.
+    pub host: Option<String>,
+    pub item: InboxItem,
+}
+
+impl InboxEntry {
+    fn key(&self) -> (ServerId, InboxKey) {
+        (self.server, self.item.key())
+    }
+
+    /// The waiting pane to preview, with its server, as [`InboxItem::waiting_pane`].
+    pub fn waiting_pane(&self) -> Option<(ServerId, PaneId, u64)> {
+        self.item
+            .waiting_pane()
+            .map(|(pane, since)| (self.server, pane, since))
+    }
 }
 
 /// One unified item displayed in the Inbox list.
@@ -103,16 +128,19 @@ pub enum InboxInputMode {
     Browse,
     /// Forwarding every keystroke directly to a waiting agent pane until `Esc`.
     ReplyWaiting {
+        server: ServerId,
         pane: PaneId,
         state_since_ms: u64,
     },
     /// Typing a free-text / custom answer for a queued `ask-human` question.
     AnswerText {
+        server: ServerId,
         question_id: QuestionId,
         field: TextField,
     },
     /// Typing a human-verified reply to a mailbox message.
     ReplyMail {
+        server: ServerId,
         mail_id: MailId,
         to_pane: Option<PaneId>,
         field: TextField,
@@ -126,42 +154,51 @@ pub enum InboxCommand {
     Redraw,
     Close,
     JumpToPane {
+        server: ServerId,
         session_name: String,
         pane: PaneId,
     },
     ApproveWaiting {
+        server: ServerId,
         pane: PaneId,
         state_since_ms: u64,
         expected_kind: Option<WireBlockedKind>,
         key: ApprovalKey,
     },
     DenyWaiting {
+        server: ServerId,
         pane: PaneId,
         state_since_ms: u64,
         expected_kind: Option<WireBlockedKind>,
         key: ApprovalKey,
     },
     ReplyWaitingKey {
+        server: ServerId,
         pane: PaneId,
         state_since_ms: u64,
     },
     AnswerQuestion {
+        server: ServerId,
         id: QuestionId,
         value: String,
         option_index: Option<usize>,
     },
     DismissQuestion {
+        server: ServerId,
         id: QuestionId,
     },
     SendMailReply {
+        server: ServerId,
         reply_to: MailId,
         to_pane: Option<PaneId>,
         body: String,
     },
     MarkMailRead {
+        server: ServerId,
         id: MailId,
     },
     DismissMail {
+        server: ServerId,
         id: MailId,
     },
 }
@@ -178,14 +215,14 @@ pub struct InboxHitbox {
 
 #[derive(Debug, Clone)]
 pub struct InboxState {
-    pub items: Vec<InboxItem>,
+    pub items: Vec<InboxEntry>,
     pub selected: usize,
     /// Highlighted choice index when the selected item is a fixed-option `Question`.
     pub selected_option: usize,
     pub mode: InboxInputMode,
     /// Trailing lines of the highlighted waiting pane's screen.
-    pub preview: Option<(PaneId, Vec<String>)>,
-    /// True before the first `WireInboxSnapshot` arrives from the server.
+    pub preview: Option<((ServerId, PaneId), Vec<String>)>,
+    /// True before the first `WireInboxSnapshot` arrives from a server.
     pub loading: bool,
 }
 
@@ -208,7 +245,18 @@ impl InboxState {
     }
 
     pub fn selected_item(&self) -> Option<&InboxItem> {
+        self.selected_entry().map(|e| &e.item)
+    }
+
+    pub fn selected_entry(&self) -> Option<&InboxEntry> {
         self.items.get(self.selected)
+    }
+
+    /// The waiting pane of the highlighted item, with its server.
+    fn selected_waiting(&self) -> Option<(ServerId, PaneId)> {
+        self.selected_entry()
+            .and_then(InboxEntry::waiting_pane)
+            .map(|(srv, p, _)| (srv, p))
     }
 
     /// Summary counts `(waiting, questions, mail, other)` for the modal header.
@@ -217,8 +265,8 @@ impl InboxState {
         let mut questions = 0;
         let mut mail = 0;
         let mut other = 0;
-        for item in &self.items {
-            match item {
+        for entry in &self.items {
+            match &entry.item {
                 InboxItem::Attention(it) if it.status.state == WireAgentState::Waiting => {
                     waiting += 1;
                 }
@@ -230,27 +278,43 @@ impl InboxState {
         (waiting, questions, mail, other)
     }
 
-    /// Replace items from a fresh server snapshot while preserving selection and cancelling
+    /// Replace the items with the merge of each server's latest snapshot (its id, its host when
+    /// it is not the window's own, and what it answered), keeping the selection and cancelling
     /// any input mode whose target vanished or changed state.
-    pub fn apply_snapshot(&mut self, snap: WireInboxSnapshot) {
-        let prev_key = self.selected_item().map(InboxItem::key);
-        let mut items =
-            Vec::with_capacity(snap.attention.len() + snap.questions.len() + snap.mail.len());
-        for it in snap.attention {
-            items.push(InboxItem::Attention(it));
+    pub fn apply_snapshots<'a>(
+        &mut self,
+        parts: impl IntoIterator<Item = (ServerId, Option<&'a str>, &'a WireInboxSnapshot)>,
+    ) {
+        let prev_key = self.selected_entry().map(InboxEntry::key);
+        let mut items = Vec::new();
+        for (server, host, snap) in parts {
+            let entry = |item| InboxEntry {
+                server,
+                host: host.map(str::to_string),
+                item,
+            };
+            items.extend(
+                snap.attention
+                    .iter()
+                    .cloned()
+                    .map(InboxItem::Attention)
+                    .map(entry),
+            );
+            items.extend(
+                snap.questions
+                    .iter()
+                    .cloned()
+                    .map(InboxItem::Question)
+                    .map(entry),
+            );
+            items.extend(snap.mail.iter().cloned().map(InboxItem::Mail).map(entry));
         }
-        for q in snap.questions {
-            items.push(InboxItem::Question(q));
-        }
-        for m in snap.mail {
-            items.push(InboxItem::Mail(m));
-        }
-        items.sort_by_key(InboxItem::sort_key);
+        items.sort_by_key(|e: &InboxEntry| e.item.sort_key());
         self.items = items;
         self.loading = false;
 
         if let Some(key) = prev_key
-            && let Some(pos) = self.items.iter().position(|it| it.key() == key)
+            && let Some(pos) = self.items.iter().position(|e| e.key() == key)
         {
             self.selected = pos;
         } else if self.items.is_empty() {
@@ -261,66 +325,55 @@ impl InboxState {
         self.clamp_selected_option();
 
         // Drop stale preview if highlighted waiting pane changed.
-        let want_preview = self
-            .selected_item()
-            .and_then(InboxItem::waiting_pane)
-            .map(|(p, _)| p);
+        let want_preview = self.selected_waiting();
         if self.preview.as_ref().map(|(p, _)| *p) != want_preview {
             self.preview = None;
         }
 
         // Exit inline input modes if their target disappeared or moved on.
-        match &self.mode {
-            InboxInputMode::Browse => {}
+        let still_there = match &self.mode {
+            InboxInputMode::Browse => true,
             InboxInputMode::ReplyWaiting {
+                server,
                 pane,
                 state_since_ms,
-            } => {
-                let still_waiting = self.items.iter().any(|it| {
-                    matches!(
-                        it,
+            } => self.items.iter().any(|e| {
+                e.server == *server
+                    && matches!(
+                        &e.item,
                         InboxItem::Attention(a)
                             if a.pane == *pane
                                 && a.status.state == WireAgentState::Waiting
                                 && a.status.state_since_ms == *state_since_ms
                     )
-                });
-                if !still_waiting {
-                    self.mode = InboxInputMode::Browse;
-                }
-            }
-            InboxInputMode::AnswerText { question_id, .. } => {
-                let still_exists = self
-                    .items
-                    .iter()
-                    .any(|it| matches!(it, InboxItem::Question(q) if q.id == *question_id));
-                if !still_exists {
-                    self.mode = InboxInputMode::Browse;
-                }
-            }
-            InboxInputMode::ReplyMail { mail_id, .. } => {
-                let still_exists = self
-                    .items
-                    .iter()
-                    .any(|it| matches!(it, InboxItem::Mail(m) if m.id == *mail_id));
-                if !still_exists {
-                    self.mode = InboxInputMode::Browse;
-                }
-            }
+            }),
+            InboxInputMode::AnswerText {
+                server,
+                question_id,
+                ..
+            } => self.items.iter().any(|e| {
+                e.server == *server
+                    && matches!(&e.item, InboxItem::Question(q) if q.id == *question_id)
+            }),
+            InboxInputMode::ReplyMail {
+                server, mail_id, ..
+            } => self.items.iter().any(|e| {
+                e.server == *server && matches!(&e.item, InboxItem::Mail(m) if m.id == *mail_id)
+            }),
+        };
+        if !still_there {
+            self.mode = InboxInputMode::Browse;
         }
     }
 
-    pub fn set_preview(&mut self, pane: PaneId, raw_text: &str) {
-        if self
-            .selected_item()
-            .and_then(InboxItem::waiting_pane)
-            .is_some_and(|(p, _)| p == pane)
-        {
+    /// `raw_text` was captured from `pane` of `server`: show it if that pane is highlighted.
+    pub fn set_preview(&mut self, server: ServerId, pane: PaneId, raw_text: &str) {
+        if self.selected_waiting() == Some((server, pane)) {
             let mut lines = preview_lines(raw_text);
             if lines.len() > INBOX_PREVIEW_LINES {
                 lines.drain(..lines.len() - INBOX_PREVIEW_LINES);
             }
-            self.preview = Some((pane, lines));
+            self.preview = Some(((server, pane), lines));
         }
     }
 
@@ -334,10 +387,7 @@ impl InboxState {
             self.selected = next;
             self.selected_option = 0;
             self.mode = InboxInputMode::Browse;
-            let want_preview = self
-                .selected_item()
-                .and_then(InboxItem::waiting_pane)
-                .map(|(p, _)| p);
+            let want_preview = self.selected_waiting();
             if self.preview.as_ref().map(|(p, _)| *p) != want_preview {
                 self.preview = None;
             }
@@ -366,6 +416,7 @@ impl InboxState {
     ) -> InboxCommand {
         // 1. Live pass-through reply mode to a waiting agent pane.
         if let InboxInputMode::ReplyWaiting {
+            server,
             pane,
             state_since_ms,
         } = self.mode
@@ -375,6 +426,7 @@ impl InboxState {
                 return InboxCommand::Redraw;
             }
             return InboxCommand::ReplyWaitingKey {
+                server,
                 pane,
                 state_since_ms,
             };
@@ -422,7 +474,7 @@ impl InboxState {
             return InboxCommand::Redraw;
         }
 
-        let Some(item) = self.selected_item().cloned() else {
+        let Some(InboxEntry { server, item, .. }) = self.selected_entry().cloned() else {
             return InboxCommand::None;
         };
 
@@ -431,7 +483,11 @@ impl InboxState {
         // `g` jumps to the item's pane from any item type that has one.
         if plain && utf8 == Some("g") {
             if let Some((session_name, pane)) = item.jump_target() {
-                return InboxCommand::JumpToPane { session_name, pane };
+                return InboxCommand::JumpToPane {
+                    server,
+                    session_name,
+                    pane,
+                };
             }
             return InboxCommand::None;
         }
@@ -440,6 +496,7 @@ impl InboxState {
             InboxItem::Attention(it) => {
                 if key == Key::Enter || key == Key::NumpadEnter {
                     return InboxCommand::JumpToPane {
+                        server,
                         session_name: it.session_name,
                         pane: it.pane,
                     };
@@ -450,6 +507,7 @@ impl InboxState {
                         && let Some(app_key) = approvals.approve
                     {
                         return InboxCommand::ApproveWaiting {
+                            server,
                             pane: it.pane,
                             state_since_ms: it.status.state_since_ms,
                             expected_kind: it.status.kind,
@@ -460,6 +518,7 @@ impl InboxState {
                         && let Some(deny_key) = approvals.deny
                     {
                         return InboxCommand::DenyWaiting {
+                            server,
                             pane: it.pane,
                             state_since_ms: it.status.state_since_ms,
                             expected_kind: it.status.kind,
@@ -468,6 +527,7 @@ impl InboxState {
                     }
                     if utf8 == Some("r") {
                         self.mode = InboxInputMode::ReplyWaiting {
+                            server,
                             pane: it.pane,
                             state_since_ms: it.status.state_since_ms,
                         };
@@ -480,6 +540,7 @@ impl InboxState {
                     }) && (matches!(ch, '1'..='9') || ch == 'y')
                     {
                         return InboxCommand::ReplyWaitingKey {
+                            server,
                             pane: it.pane,
                             state_since_ms: it.status.state_since_ms,
                         };
@@ -489,7 +550,7 @@ impl InboxState {
             }
             InboxItem::Question(q) => {
                 if plain && matches!(utf8, Some("d") | Some("x")) {
-                    return InboxCommand::DismissQuestion { id: q.id };
+                    return InboxCommand::DismissQuestion { server, id: q.id };
                 }
                 // Cycle fixed options with Tab / Left / Right / h / l.
                 if !q.options.is_empty() {
@@ -518,6 +579,7 @@ impl InboxState {
                         let idx = (n - 1) as usize;
                         if let Some(opt) = q.options.get(idx) {
                             return InboxCommand::AnswerQuestion {
+                                server,
                                 id: q.id,
                                 value: opt.value.clone(),
                                 option_index: Some(idx),
@@ -528,12 +590,14 @@ impl InboxState {
                 if key == Key::Enter || key == Key::NumpadEnter {
                     if let Some(opt) = q.options.get(self.selected_option) {
                         return InboxCommand::AnswerQuestion {
+                            server,
                             id: q.id,
                             value: opt.value.clone(),
                             option_index: Some(self.selected_option),
                         };
                     }
                     self.mode = InboxInputMode::AnswerText {
+                        server,
                         question_id: q.id,
                         field: TextField::default(),
                     };
@@ -541,6 +605,7 @@ impl InboxState {
                 }
                 if plain && utf8 == Some("r") && (q.options.is_empty() || q.allow_custom) {
                     self.mode = InboxInputMode::AnswerText {
+                        server,
                         question_id: q.id,
                         field: TextField::default(),
                     };
@@ -550,10 +615,11 @@ impl InboxState {
             }
             InboxItem::Mail(m) => {
                 if plain && matches!(utf8, Some("d") | Some("x")) {
-                    return InboxCommand::DismissMail { id: m.id };
+                    return InboxCommand::DismissMail { server, id: m.id };
                 }
                 if plain && utf8 == Some("r") {
                     self.mode = InboxInputMode::ReplyMail {
+                        server,
                         mail_id: m.id,
                         to_pane: m.from_pane,
                         field: TextField::default(),
@@ -562,10 +628,14 @@ impl InboxState {
                 }
                 if key == Key::Enter || key == Key::NumpadEnter {
                     if let Some((session_name, pane)) = InboxItem::Mail(m.clone()).jump_target() {
-                        return InboxCommand::JumpToPane { session_name, pane };
+                        return InboxCommand::JumpToPane {
+                            server,
+                            session_name,
+                            pane,
+                        };
                     }
                     if !m.read {
-                        return InboxCommand::MarkMailRead { id: m.id };
+                        return InboxCommand::MarkMailRead { server, id: m.id };
                     }
                 }
                 InboxCommand::None
@@ -585,19 +655,29 @@ impl InboxState {
         }
         if key == Key::Enter || key == Key::NumpadEnter {
             match std::mem::replace(&mut self.mode, InboxInputMode::Browse) {
-                InboxInputMode::AnswerText { question_id, field } => {
+                InboxInputMode::AnswerText {
+                    server,
+                    question_id,
+                    field,
+                } => {
                     let trimmed = field.value.trim().to_string();
                     if trimmed.is_empty() {
-                        self.mode = InboxInputMode::AnswerText { question_id, field };
+                        self.mode = InboxInputMode::AnswerText {
+                            server,
+                            question_id,
+                            field,
+                        };
                         return InboxCommand::Redraw;
                     }
                     return InboxCommand::AnswerQuestion {
+                        server,
                         id: question_id,
                         value: trimmed,
                         option_index: None,
                     };
                 }
                 InboxInputMode::ReplyMail {
+                    server,
                     mail_id,
                     to_pane,
                     field,
@@ -605,6 +685,7 @@ impl InboxState {
                     let trimmed = field.value.trim().to_string();
                     if trimmed.is_empty() {
                         self.mode = InboxInputMode::ReplyMail {
+                            server,
                             mail_id,
                             to_pane,
                             field,
@@ -612,6 +693,7 @@ impl InboxState {
                         return InboxCommand::Redraw;
                     }
                     return InboxCommand::SendMailReply {
+                        server,
                         reply_to: mail_id,
                         to_pane,
                         body: trimmed,
@@ -789,16 +871,17 @@ mod tests {
             created_at_ms: 50,
         };
 
-        inbox.apply_snapshot(WireInboxSnapshot {
+        let snap = WireInboxSnapshot {
             attention: vec![done, sample_waiting(2, "claude-code", 100)],
             questions: vec![q],
             mail: vec![],
-        });
+        };
+        inbox.apply_snapshots([(ServerId::HOME, None, &snap)]);
 
         assert_eq!(inbox.items.len(), 3);
-        assert_eq!(inbox.items[0].key(), InboxKey::Attention(PaneId(2)));
-        assert_eq!(inbox.items[1].key(), InboxKey::Question(QuestionId(3)));
-        assert_eq!(inbox.items[2].key(), InboxKey::Attention(PaneId(9)));
+        assert_eq!(inbox.items[0].item.key(), InboxKey::Attention(PaneId(2)));
+        assert_eq!(inbox.items[1].item.key(), InboxKey::Question(QuestionId(3)));
+        assert_eq!(inbox.items[2].item.key(), InboxKey::Attention(PaneId(9)));
 
         let cfg = Config::default();
         let mods = InputMods::default();
@@ -806,6 +889,7 @@ mod tests {
         assert_eq!(
             inbox.handle_key(Key::KeyA, Some("a"), &mods, &cfg),
             InboxCommand::ApproveWaiting {
+                server: ServerId::HOME,
                 pane: PaneId(2),
                 state_since_ms: 100,
                 expected_kind: Some(WireBlockedKind::Permission),
@@ -821,10 +905,83 @@ mod tests {
         assert_eq!(
             inbox.handle_key(Key::Digit2, Some("2"), &mods, &cfg),
             InboxCommand::AnswerQuestion {
+                server: ServerId::HOME,
                 id: QuestionId(3),
                 value: "postgres".to_string(),
                 option_index: Some(1),
             }
         );
+    }
+
+    /// Pane 2 waits on two machines: each item keeps its server, the selection stays on the one
+    /// it was on when the other's snapshot changes, and what is done with it goes to its server.
+    #[test]
+    fn items_of_two_servers_with_the_same_pane_keep_their_server() {
+        let remote = ServerId(1);
+        let home_snap = WireInboxSnapshot {
+            attention: vec![sample_waiting(2, "claude-code", 100)],
+            questions: vec![],
+            mail: vec![],
+        };
+        let remote_snap = WireInboxSnapshot {
+            attention: vec![sample_waiting(2, "codex", 50)],
+            questions: vec![],
+            mail: vec![],
+        };
+        let mut inbox = InboxState::new();
+        inbox.apply_snapshots([
+            (ServerId::HOME, None, &home_snap),
+            (remote, Some("box"), &remote_snap),
+        ]);
+        // Oldest first: the remote one waited longer.
+        assert_eq!(inbox.items[0].server, remote);
+        assert_eq!(inbox.items[0].host.as_deref(), Some("box"));
+        assert_eq!(inbox.items[1].server, ServerId::HOME);
+
+        let cfg = Config::default();
+        let mods = InputMods::default();
+        inbox.handle_key(Key::KeyJ, Some("j"), &mods, &cfg);
+        assert_eq!(
+            inbox.selected_entry().map(|e| e.server),
+            Some(ServerId::HOME)
+        );
+        // The remote agent's prompt moves on; the home one stays selected.
+        let mut moved = remote_snap.clone();
+        moved.attention[0].status.state_since_ms = 500;
+        inbox.apply_snapshots([
+            (ServerId::HOME, None, &home_snap),
+            (remote, Some("box"), &moved),
+        ]);
+        assert_eq!(
+            inbox.selected_entry().map(|e| e.server),
+            Some(ServerId::HOME)
+        );
+
+        // A preview captured from the other server's pane 2 is not this one's.
+        inbox.set_preview(remote, PaneId(2), "elsewhere");
+        assert_eq!(inbox.preview, None);
+        inbox.set_preview(ServerId::HOME, PaneId(2), "here");
+        assert_eq!(
+            inbox.preview,
+            Some(((ServerId::HOME, PaneId(2)), vec!["here".to_string()]))
+        );
+
+        // Reply mode ends when its own server's prompt goes, not the other's.
+        inbox.handle_key(Key::KeyR, Some("r"), &mods, &cfg);
+        assert!(
+            matches!(inbox.mode, InboxInputMode::ReplyWaiting { server, .. } if server == ServerId::HOME)
+        );
+        inbox.apply_snapshots([(ServerId::HOME, None, &home_snap)]);
+        assert!(matches!(inbox.mode, InboxInputMode::ReplyWaiting { .. }));
+        assert_eq!(
+            inbox.handle_key(Key::KeyY, Some("y"), &mods, &cfg),
+            InboxCommand::ReplyWaitingKey {
+                server: ServerId::HOME,
+                pane: PaneId(2),
+                state_since_ms: 100,
+            }
+        );
+        inbox.apply_snapshots([(remote, Some("box"), &remote_snap)]);
+        assert_eq!(inbox.mode, InboxInputMode::Browse);
     }
 }

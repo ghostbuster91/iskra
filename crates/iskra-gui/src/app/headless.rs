@@ -2,33 +2,38 @@
 //! IPC, but no window, no GPU and a scripted keyboard. Scenarios in `scenarios.rs` use it to
 //! prove a user flow end to end and leave a transcript in `target/e2e/<scenario>/`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::net::Shutdown;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, Mode, PostAction};
+use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use iskra_config::Config;
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction};
 use iskra_server::testing::{TestServer, WAIT_TIMEOUT};
 use iskra_vt::Key;
 
 use super::{AppCore, AppInit};
+use crate::agent_cli::CliRunner;
 use crate::client::ServerClient;
 use crate::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::notify::NotifierEvent;
 use crate::pasted::Pasted;
-use crate::platform::{PlatformEffect, WindowInfo};
+use crate::platform::{PasteTarget, PlatformEffect, WindowInfo};
+use crate::servers::{ServerId, TunnelReady};
 
 /// The pieces the event loop's callbacks reach.
 struct State {
     core: AppCore,
-    socket: PathBuf,
+    /// The loop sources watching each server's connection, as the Wayland shell keeps them.
+    sources: HashMap<ServerId, RegistrationToken>,
 }
 
 /// One GUI attached to one private server. Dropping it writes the transcript.
@@ -47,6 +52,14 @@ pub struct Harness {
     shells_ready: HashSet<PaneId>,
     event_loop: EventLoop<'static, State>,
     state: State,
+    /// Other hosts' servers, by host, which `OpenTunnel` reaches: each a real server of its
+    /// own, as a daemon on another machine is ([`Self::add_host_server`]).
+    hosts: HashMap<String, Rc<TestServer>>,
+    /// Hosts whose tunnel fails to open, with what ssh would say.
+    unreachable: HashMap<String, String>,
+    /// Pastes asked for and not answered yet, while [`Self::hold_pastes`] holds them, as a
+    /// clipboard owner that answers slowly does.
+    held_pastes: Option<Vec<PasteTarget>>,
     /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
     /// before its server stops.
     server: Rc<TestServer>,
@@ -69,6 +82,75 @@ impl Harness {
         Self::attach(name, Rc::new(server), None, None)
     }
 
+    /// [`Self::start`] for a window whose `[remote] hosts` are `hosts`, each served by a server
+    /// of its own that its tunnel reaches (ADR-0029). They connect in the background.
+    pub fn start_with_hosts(name: &str, hosts: &[&str]) -> Self {
+        let server = TestServer::start();
+        drop(server.connect());
+        let mut remotes = HashMap::new();
+        for host in hosts {
+            let remote = TestServer::start();
+            drop(remote.connect());
+            remotes.insert(host.to_string(), Rc::new(remote));
+        }
+        let mut config = Config::default();
+        config.remote.hosts = hosts.iter().map(|h| h.to_string()).collect();
+        Self::attach_with(name, Rc::new(server), None, None, Some(config), remotes)
+    }
+
+    /// Serve `host` with a new server, reachable from now on; nothing connects to it yet.
+    pub fn add_host_server(&mut self, host: &str) -> Rc<TestServer> {
+        let remote = Rc::new(TestServer::start());
+        drop(remote.connect());
+        let _ = writeln!(
+            self.transcript,
+            "host {host} serves {}",
+            remote.socket().display()
+        );
+        self.unreachable.remove(host);
+        self.hosts.insert(host.to_string(), Rc::clone(&remote));
+        remote
+    }
+
+    /// The server serving `host`.
+    pub fn host_server(&self, host: &str) -> Rc<TestServer> {
+        Rc::clone(
+            self.hosts
+                .get(host)
+                .unwrap_or_else(|| panic!("no server for host {host}")),
+        )
+    }
+
+    /// Make the tunnel to `host` fail with `reason` from now on, as ssh would.
+    pub fn make_unreachable(&mut self, host: &str, reason: &str) {
+        let _ = writeln!(self.transcript, "host {host} unreachable: {reason}");
+        self.unreachable
+            .insert(host.to_string(), reason.to_string());
+    }
+
+    /// Cut the window's connection to `host`, as a dropped ssh link does: the window reads
+    /// its end, and the server there drops the client and keeps its sessions.
+    pub fn drop_link(&mut self, host: &str) {
+        let _ = writeln!(self.transcript, "drop the link to {host}");
+        let id = self
+            .state
+            .core
+            .servers
+            .find_host(host)
+            .unwrap_or_else(|| panic!("the window has no host {host}"));
+        let fd = self
+            .state
+            .core
+            .server_fd(id)
+            .unwrap_or_else(|| panic!("{host} is not connected"));
+        // SAFETY: the fd is the window's open connection; only a duplicate is shut down.
+        let dup = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .expect("duplicate the connection");
+        let _ = UnixStream::from(dup).shutdown(Shutdown::Both);
+        self.pump();
+    }
+
     /// [`Self::start`] for a window that reached its server through `iskra remote <host>`. The
     /// server is this machine's all the same; only the GUI is told it is elsewhere.
     pub fn start_remote(name: &str, host: &str) -> Self {
@@ -82,13 +164,39 @@ impl Harness {
     /// `main` does; the server is told to use the same file, as a daemon the GUI starts is, and
     /// so starts with the defaults until the GUI sends it the settings (ADR-0022).
     pub fn start_with_lua_config(name: &str, lua: &str, modules: &[(&str, &str)]) -> Self {
+        Self::start_with_lua_config_on_hosts(name, lua, modules, &[])
+    }
+
+    /// [`Self::start_with_lua_config`] with a server of its own for each of `hosts`, which the
+    /// config can list in `remote.hosts`.
+    pub fn start_with_lua_config_on_hosts(
+        name: &str,
+        lua: &str,
+        modules: &[(&str, &str)],
+        hosts: &[&str],
+    ) -> Self {
         let server = TestServer::start_with_lua_config(lua);
         for (rel, contents) in modules {
             write_file(&server.dir().join(rel), contents);
         }
         drop(server.connect());
         let config_path = server.lua_config_path();
-        Self::attach(name, Rc::new(server), Some(config_path), None)
+        let remotes = hosts
+            .iter()
+            .map(|host| {
+                let remote = TestServer::start();
+                drop(remote.connect());
+                (host.to_string(), Rc::new(remote))
+            })
+            .collect();
+        Self::attach_with(
+            name,
+            Rc::new(server),
+            Some(config_path),
+            None,
+            None,
+            remotes,
+        )
     }
 
     /// A second GUI on this one's server and session, as a second window would be. It has
@@ -105,6 +213,17 @@ impl Harness {
         config_path: Option<PathBuf>,
         remote_host: Option<String>,
     ) -> Self {
+        Self::attach_with(name, server, config_path, remote_host, None, HashMap::new())
+    }
+
+    fn attach_with(
+        name: &str,
+        server: Rc<TestServer>,
+        config_path: Option<PathBuf>,
+        remote_host: Option<String>,
+        config: Option<Config>,
+        hosts: HashMap<String, Rc<TestServer>>,
+    ) -> Self {
         let client = ServerClient::connect(server.socket()).expect("connect GUI client");
         // A `config.lua` is sent to the server, which never reads one (ADR-0022).
         let (config, lua, config_path, config_files, send_server_config) = match config_path {
@@ -114,7 +233,8 @@ impl Harness {
             }
             None => {
                 let path = server.dir().join(format!("{name}.toml"));
-                (Config::default(), None, path.clone(), vec![path], false)
+                let config = config.unwrap_or_default();
+                (config, None, path.clone(), vec![path], false)
             }
         };
 
@@ -144,6 +264,11 @@ impl Harness {
             config_files: config_files.clone(),
             send_server_config,
             client,
+            socket: server.socket().to_path_buf(),
+            runner: CliRunner::Local {
+                cli: PathBuf::from("iskra"),
+                socket: server.socket().to_path_buf(),
+            },
             session_name: "main".to_string(),
             remote_host,
             server_log: Some(server_log_path(&server)),
@@ -153,22 +278,8 @@ impl Harness {
         })
         .expect("attach");
 
-        let fd = core.client.as_fd().as_raw_fd();
-        // The fd lives in `core.client`, which outlives the loop's use of it (see field order).
-        let source = Generic::new(
-            unsafe { BorrowedFd::borrow_raw(fd) },
-            Interest::READ,
-            Mode::Level,
-        );
-        handle
-            .insert_source(source, |_, _, st: &mut State| {
-                Ok(if st.core.read_server(&st.socket) {
-                    PostAction::Continue
-                } else {
-                    PostAction::Remove
-                })
-            })
-            .expect("server socket source");
+        let mut sources = HashMap::new();
+        watch_server(&handle, &core, &mut sources, ServerId::HOME);
 
         // What a compositor's first configure does: a window with server-side decorations.
         core.on_configure(
@@ -191,14 +302,19 @@ impl Harness {
             next_notification_id: 1,
             shells_ready: HashSet::new(),
             event_loop,
-            state: State {
-                core,
-                socket: server.socket().to_path_buf(),
-            },
+            state: State { core, sources },
+            hosts,
+            unreachable: HashMap::new(),
+            held_pastes: None,
             server,
         };
         harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
         harness
+    }
+
+    /// The window's home server.
+    pub fn home_server(&self) -> &Rc<TestServer> {
+        &self.server
     }
 
     /// Where a GUI that had started this server itself would have put its log.
@@ -252,7 +368,7 @@ impl Harness {
         self.state.core.tick(Instant::now());
         self.run_effects();
         self.note_toast();
-        let _ = self.state.core.client.flush();
+        self.state.core.flush_servers();
         // Without a renderer this only acknowledges the frame, which keeps the server sending.
         // A compositor answers the frame callback asked for with a draw; here it is at once.
         let frame_callback = self.state.core.will_draw() && self.state.core.wants_frame_callback();
@@ -276,10 +392,13 @@ impl Harness {
                     PlatformEffect::SetClipboard(text) => {
                         self.clipboard = Pasted::Text(text.clone());
                     }
-                    PlatformEffect::RequestPaste(target) => {
-                        let pasted = self.clipboard.clone();
-                        self.state.core.on_paste(*target, pasted);
-                    }
+                    PlatformEffect::RequestPaste(target) => match self.held_pastes.as_mut() {
+                        Some(held) => held.push(*target),
+                        None => {
+                            let pasted = self.clipboard.clone();
+                            self.state.core.on_paste(*target, pasted);
+                        }
+                    },
                     PlatformEffect::WatchConfigFiles(files) => {
                         self.watched_config_files = files.clone();
                     }
@@ -290,6 +409,34 @@ impl Harness {
                             self.state
                                 .core
                                 .handle_notifier_event(NotifierEvent::Shown { tag, id });
+                        }
+                    }
+                    // As `iskra remote <host> --detach --batch` would, at once.
+                    PlatformEffect::OpenTunnel { server, host } => {
+                        let result = match (self.unreachable.get(host), self.hosts.get(host)) {
+                            (Some(reason), _) => Err(reason.clone()),
+                            (None, Some(remote)) => Ok(TunnelReady {
+                                socket: remote.socket().to_path_buf(),
+                                target: RemoteTarget {
+                                    host: host.clone(),
+                                    control: remote.dir().join("ssh.ctl"),
+                                    ssh: "ssh".to_string(),
+                                    remote_bin: "iskra".to_string(),
+                                },
+                            }),
+                            (None, None) => Err(format!(
+                                "ssh: Could not resolve hostname {host}: Name or service not known"
+                            )),
+                        };
+                        self.state.core.tunnel_opened(*server, result);
+                    }
+                    PlatformEffect::WatchServer(server) => {
+                        let handle = self.event_loop.handle();
+                        watch_server(&handle, &self.state.core, &mut self.state.sources, *server);
+                    }
+                    PlatformEffect::UnwatchServer(server) => {
+                        if let Some(token) = self.state.sources.remove(server) {
+                            self.event_loop.handle().remove(token);
                         }
                     }
                     _ => {}
@@ -428,6 +575,17 @@ impl Harness {
         self.pump();
     }
 
+    /// Press `chords` one after another before the loop turns once: a user faster than any
+    /// server's answer.
+    pub fn keys_in_one_turn(&mut self, chords: &[&str]) {
+        for chord in chords {
+            let _ = writeln!(self.transcript, "key {chord} (same turn)");
+            let (mods, key, utf8) = parse_chord(chord);
+            self.press(mods, key, utf8);
+        }
+        self.pump();
+    }
+
     /// Before the first text typed into a pane, wait for its shell's first prompt. A pane
     /// exists before its shell is running, and what is typed until then is echoed by the tty
     /// and run later with its output on the prompt's own row, where no scenario looks for it.
@@ -487,10 +645,11 @@ impl Harness {
         self.pump();
     }
 
-    /// Deliver an asynchronous reply from the `iskra projects` worker.
+    /// Deliver an asynchronous reply from the `iskra projects` worker, run for the shown server.
     pub fn deliver_project_event(&mut self, ev: crate::projects::ProjectWorkerEvent) {
         let _ = writeln!(self.transcript, "project_event {ev:?}");
-        self.state.core.handle_project_worker_event(ev);
+        let server = self.state.core.servers.shown;
+        self.state.core.handle_project_worker_event(server, ev);
         self.pump();
     }
 
@@ -519,6 +678,23 @@ impl Harness {
             .unwrap_or_else(|| panic!("no screen line {line:?}\n{}", self.screen()));
         let col = text.chars().take_while(|c| *c == ' ').count();
         (row as u16, col as u16)
+    }
+
+    /// Answer pastes only on [`Self::release_pastes`], as a slow clipboard owner would.
+    pub fn hold_pastes(&mut self) {
+        let _ = writeln!(self.transcript, "hold pastes");
+        self.held_pastes = Some(Vec::new());
+    }
+
+    /// Answer the pastes held since [`Self::hold_pastes`] with the clipboard, and answer the
+    /// next ones at once again.
+    pub fn release_pastes(&mut self) {
+        let _ = writeln!(self.transcript, "release pastes");
+        for target in self.held_pastes.take().unwrap_or_default() {
+            let pasted = self.clipboard.clone();
+            self.state.core.on_paste(target, pasted);
+        }
+        self.pump();
     }
 
     /// Another program put `pasted` on the clipboard, as a file manager does with copied files.
@@ -683,6 +859,38 @@ impl Drop for Harness {
             let _ = std::fs::write(dir.join("transcript.txt"), &self.transcript);
         }
     }
+}
+
+/// Read `server`'s connection when it has something, as the Wayland shell does. The source owns
+/// a duplicate of the descriptor, so it stays valid until the source goes.
+fn watch_server(
+    handle: &LoopHandle<'static, State>,
+    core: &AppCore,
+    sources: &mut HashMap<ServerId, RegistrationToken>,
+    server: ServerId,
+) {
+    if let Some(token) = sources.remove(&server) {
+        handle.remove(token);
+    }
+    let Some(fd) = core.server_fd(server) else {
+        return;
+    };
+    // SAFETY: `fd` is the connection `core` holds open right now; it is only duplicated.
+    let owned: OwnedFd = unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .expect("duplicate the server connection");
+    let source = Generic::new(owned, Interest::READ, Mode::Level);
+    let token = handle
+        .insert_source(source, move |_, _, st: &mut State| {
+            Ok(if st.core.read_server(server) {
+                PostAction::Continue
+            } else {
+                st.sources.remove(&server);
+                PostAction::Remove
+            })
+        })
+        .expect("server socket source");
+    sources.insert(server, token);
 }
 
 fn write_file(path: &std::path::Path, contents: &str) {

@@ -1,7 +1,8 @@
 //! `iskra-gui` Slice 4A entrypoint: configurable, themed multi-pane Wayland + `wgpu` client attached to `iskra-server`.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use iskra_gui::pasted::{self, Pasted, PastedKind};
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::renderer::GpuRenderer;
+use iskra_gui::servers::{self, ServerId, TunnelReady};
 use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
 
@@ -98,13 +100,15 @@ struct App {
     config_watcher: Option<ConfigWatcher>,
     /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
     notifier: DesktopNotifier,
-    /// Runs `iskra` CLI children (Slice 8F): locally against this GUI's socket, or on the remote
-    /// host when attached through `iskra remote` (ADR-0014).
-    cli: CliRunner,
     /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
     agent_cli_tx: loop_channel::Sender<AgentCliDone>,
-    /// Outcomes of `iskra projects` runs, delivered back onto the event loop.
-    project_worker_tx: loop_channel::Sender<ProjectWorkerEvent>,
+    /// Outcomes of `iskra projects` runs for a server, delivered back onto the event loop.
+    project_worker_tx: loop_channel::Sender<(ServerId, ProjectWorkerEvent)>,
+    /// Outcomes of `iskra remote <host> --detach --batch` for a server (ADR-0029).
+    tunnel_tx: loop_channel::Sender<(ServerId, Result<TunnelReady, String>)>,
+    /// The event loop sources watching each server's connection.
+    server_sources:
+        HashMap<ServerId, smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     activation: Option<ActivationState>,
     /// Whether a `wl_surface.frame` callback is already in flight on `self.window`.
     frame_callback_pending: bool,
@@ -171,9 +175,13 @@ impl App {
             }
             PlatformEffect::CloseNotification(id) => self.notifier.close(id),
             PlatformEffect::Window(op) => self.run_window_op(op),
-            PlatformEffect::RunAgentCli { kind, pane } => {
+            PlatformEffect::RunAgentCli { server, kind, pane } => {
+                // Work for a server that is gone is dropped (ADR-0029, point 11).
+                let Some(runner) = self.core.runner(server).cloned() else {
+                    return;
+                };
                 let tx = self.agent_cli_tx.clone();
-                agent_cli::spawn(&self.cli, kind, pane, move |done| {
+                agent_cli::spawn(&runner, kind, pane, move |done| {
                     let _ = tx.send(done);
                 });
             }
@@ -184,23 +192,52 @@ impl App {
                     eprintln!("iskra-gui: failed to watch the config's files: {err}");
                 }
             }
-            PlatformEffect::ListProjects => {
+            PlatformEffect::ListProjects { server } => {
+                let Some(runner) = self.core.runner(server).cloned() else {
+                    return;
+                };
                 let tx = self.project_worker_tx.clone();
-                projects::spawn_list(&self.cli, Some(&self.core.config_path), move |ev| {
-                    let _ = tx.send(ev);
+                projects::spawn_list(&runner, Some(&self.core.config_path), move |ev| {
+                    let _ = tx.send((server, ev));
                 });
             }
-            PlatformEffect::CreateProjectDir { query } => {
+            PlatformEffect::CreateProjectDir { server, query } => {
+                let Some(runner) = self.core.runner(server).cloned() else {
+                    return;
+                };
                 let tx = self.project_worker_tx.clone();
-                projects::spawn_create(&self.cli, Some(&self.core.config_path), query, move |ev| {
-                    let _ = tx.send(ev);
+                projects::spawn_create(&runner, Some(&self.core.config_path), query, move |ev| {
+                    let _ = tx.send((server, ev));
                 });
+            }
+            PlatformEffect::OpenTunnel { server, host } => {
+                let tx = self.tunnel_tx.clone();
+                let cli = find_sibling_binary("iskra");
+                let spawned = std::thread::Builder::new()
+                    .name("iskra-tunnel".to_string())
+                    .spawn(move || {
+                        let _ = tx.send((server, servers::open_tunnel(&cli, &host)));
+                    });
+                if let Err(e) = spawned {
+                    let failed = Err(format!("cannot start a thread for ssh: {e}"));
+                    self.core.tunnel_opened(server, failed);
+                }
+            }
+            PlatformEffect::WatchServer(server) => self.watch_server(server),
+            PlatformEffect::UnwatchServer(server) => {
+                if let Some(token) = self.server_sources.remove(&server) {
+                    self.loop_handle.remove(token);
+                }
             }
             PlatformEffect::ApplyLayout {
+                server,
                 layout,
                 session,
                 cwd,
             } => {
+                let Some(runner) = self.core.runner(server).cloned() else {
+                    return;
+                };
                 let mut args = vec!["layout-apply".to_string(), "--session".into(), session];
                 if let Some(cwd) = cwd {
                     args.push("--cwd".into());
@@ -208,12 +245,47 @@ impl App {
                 }
                 args.push("--".into());
                 args.push(layout);
-                let mut cmd = self.cli.command(&args);
-                if matches!(self.cli, CliRunner::Local { .. }) {
+                let mut cmd = runner.command(&args);
+                if matches!(runner, CliRunner::Local { .. }) {
                     cmd.env("ISKRA_CONFIG", &self.core.config_path);
                 }
                 spawn_and_reap(cmd);
             }
+        }
+    }
+
+    /// Read `server`'s connection when it is readable, and flush it when it is writable. The
+    /// source owns a duplicate of the descriptor, so what it polls stays open until the source
+    /// is removed, whatever becomes of the connection meanwhile.
+    fn watch_server(&mut self, server: ServerId) {
+        if let Some(token) = self.server_sources.remove(&server) {
+            self.loop_handle.remove(token);
+        }
+        let Some(fd) = self.core.server_fd(server) else {
+            return;
+        };
+        // SAFETY: `fd` is the connection `core` holds open right now; it is only duplicated.
+        let Ok(owned) = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() else {
+            return;
+        };
+        let source = Generic::new(owned, Interest::BOTH, Mode::Edge);
+        let token = self
+            .loop_handle
+            .insert_source(source, move |readiness, _, app: &mut App| {
+                let open = (!readiness.writable || app.core.flush_server(server))
+                    && (!readiness.readable || app.core.read_server(server));
+                if open {
+                    Ok(PostAction::Continue)
+                } else {
+                    app.server_sources.remove(&server);
+                    Ok(PostAction::Remove)
+                }
+            });
+        match token {
+            Ok(token) => {
+                self.server_sources.insert(server, token);
+            }
+            Err(err) => eprintln!("iskra-gui: cannot watch a server connection: {err}"),
         }
     }
 
@@ -1124,10 +1196,17 @@ fn main() -> std::process::ExitCode {
             app.core.handle_agent_cli_done(done);
         }
     });
-    let (project_worker_tx, project_worker_rx) = loop_channel::channel::<ProjectWorkerEvent>();
+    let (project_worker_tx, project_worker_rx) =
+        loop_channel::channel::<(ServerId, ProjectWorkerEvent)>();
     let _ = loop_handle.insert_source(project_worker_rx, |event, _, app: &mut App| {
-        if let loop_channel::Event::Msg(ev) = event {
-            app.core.handle_project_worker_event(ev);
+        if let loop_channel::Event::Msg((server, ev)) = event {
+            app.core.handle_project_worker_event(server, ev);
+        }
+    });
+    let (tunnel_tx, tunnel_rx) = loop_channel::channel::<(ServerId, Result<TunnelReady, String>)>();
+    let _ = loop_handle.insert_source(tunnel_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg((server, result)) = event {
+            app.core.tunnel_opened(server, result);
         }
     });
     let (agent_send_tx, agent_send_rx) = loop_channel::channel::<AgentSendPrepared>();
@@ -1186,6 +1265,13 @@ fn main() -> std::process::ExitCode {
             expires_at: Instant::now() + Duration::from_secs(12),
         })
     });
+    let runner = match &remote {
+        Some(r) => CliRunner::Remote(r.clone()),
+        None => CliRunner::Local {
+            cli: find_sibling_binary("iskra"),
+            socket: socket_path.clone(),
+        },
+    };
     let core = AppCore::start(AppInit {
         config,
         lua,
@@ -1193,6 +1279,8 @@ fn main() -> std::process::ExitCode {
         config_files: config_files.clone(),
         send_server_config,
         client,
+        socket: socket_path.clone(),
+        runner,
         session_name,
         remote_host: remote.as_ref().map(|r| r.host.clone()),
         // A remote daemon's log is on its own host.
@@ -1235,29 +1323,6 @@ fn main() -> std::process::ExitCode {
         });
     }
 
-    let server_raw_fd = core.client.as_fd().as_raw_fd();
-    let server_source = Generic::new(
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(server_raw_fd) },
-        Interest::BOTH,
-        Mode::Edge,
-    );
-    let socket_path_log = socket_path.clone();
-    loop_handle
-        .insert_source(server_source, move |readiness, _, app: &mut App| {
-            if readiness.writable
-                && app.core.client.has_pending_writes()
-                && let Err(err) = app.core.client.flush()
-            {
-                app.core.server_write_failed(&socket_path_log, &err);
-                return Ok(PostAction::Remove);
-            }
-            if readiness.readable && !app.core.read_server(&socket_path_log) {
-                return Ok(PostAction::Remove);
-            }
-            Ok(PostAction::Continue)
-        })
-        .expect("register server socket source");
-
     WaylandSource::new(conn.clone(), event_queue)
         .insert(loop_handle.clone())
         .expect("register Wayland source");
@@ -1297,18 +1362,14 @@ fn main() -> std::process::ExitCode {
         loop_handle,
         config_watcher,
         notifier,
-        cli: match remote {
-            Some(r) => CliRunner::Remote(r),
-            None => CliRunner::Local {
-                cli: find_sibling_binary("iskra"),
-                socket: socket_path.clone(),
-            },
-        },
         agent_cli_tx,
         project_worker_tx,
+        tunnel_tx,
+        server_sources: HashMap::new(),
         activation,
         frame_callback_pending: false,
     };
+    app.watch_server(ServerId::HOME);
     let mut last_log_check = Instant::now();
     while !app.core.exit {
         let timeout = app.core.next_idle_timeout();
@@ -1325,8 +1386,8 @@ fn main() -> std::process::ExitCode {
             log.maintain();
         }
         app.run_effects();
-        if let Err(err) = app.core.client.flush() {
-            app.core.server_write_failed(&socket_path, &err);
+        app.core.flush_servers();
+        if app.core.exit {
             break;
         }
         if app.core.will_draw() {
@@ -1337,14 +1398,14 @@ fn main() -> std::process::ExitCode {
     }
 
     // Best-effort flush (e.g. `Detach`) before tearing down.
-    let _ = app.core.client.flush();
+    app.core.flush_servers();
     if app.core.exit_error {
         // The window goes without a word otherwise: let the notification that says why out.
         app.run_effects();
         app.notifier.finish(Duration::from_secs(1));
     }
-    // Unregister `BorrowedFd` sources (`server_source`, `watch_source`) before `app` drops and
-    // closes their underlying fds!
+    // Unregister `BorrowedFd` sources (`watch_source`) before `app` drops and closes their
+    // underlying fds!
     drop(event_loop);
     // Drop GPU surface before wl_surface/window!
     app.core.renderer.take();

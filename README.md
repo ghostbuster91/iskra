@@ -34,7 +34,7 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 - **Fork, review, hand off.** Fork an agent's conversation into a split or a fresh git worktree, have a second agent review the changes, and merge the worktree back, each on one key.
 - **Everything on the keyboard.** Command palette, fuzzy pickers, Vi copy mode, `flash.nvim`-style jump labels, and hints that pick URLs, `path:line:col`, git SHAs and Nix store paths off the screen.
 - **Scriptable from outside.** Every operation is a CLI verb with `--json` output, `iskra events --json` streams every state change, and the config can be Lua with your own actions and event handlers.
-- **Remote attach.** `iskra remote <host>` runs the window against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go.
+- **Remote attach.** `iskra remote <host>` runs the window against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go. With `[remote] hosts`, one window shows sessions of several machines, and its sidebar, attention queue and Inbox cover the agents on all of them.
 - **Fast by design.** Zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md)).
 - **Yours to restyle.** Live-reloaded config, 10 built-in themes plus any Ghostty or iTerm2 theme, and Ghostty-compatible shaders.
 

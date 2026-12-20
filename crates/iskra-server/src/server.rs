@@ -568,8 +568,12 @@ struct ClientConn {
     writer: FrameWriter,
     handshaked: bool,
     attached_session: Option<SessionId>,
-    /// Attached at least once, so it is a window and is sent `ServerMsg::PaneNotes`.
+    /// Sent the pane notes on attach and told of every change since, until it leaves
+    /// (`ServerMsg::PaneNotes`).
     follows_notes: bool,
+    /// A window with a person at it (`IdentifyWindow`, `Attach` or `SwitchSession`, ADR-0029),
+    /// attached now or not: its Inbox answers and mail are the human's.
+    is_window: bool,
     window_focused: bool,
     last_focus_seq: u64,
     subscribed_overview: bool,
@@ -819,6 +823,7 @@ impl ServerState {
                 handshaked: false,
                 attached_session: None,
                 follows_notes: false,
+                is_window: false,
                 window_focused: true,
                 last_focus_seq: 0,
                 subscribed_overview: false,
@@ -1009,6 +1014,7 @@ impl ServerState {
             .and_then(|c| c.attached_session);
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.attached_session = Some(session_id);
+            client.is_window = true;
             client.in_flight_frame = None;
             client.images.retain_panes(&client.watched);
         }
@@ -1058,6 +1064,24 @@ impl ServerState {
             .filter(|s| !s.hidden)
             .max_by_key(|s| (s.last_attached, std::cmp::Reverse(s.id.0)))
             .map(|s| s.id)
+    }
+
+    /// Stop showing a client its attached session (`Detach`, `Leave`): its UI prompts are
+    /// cancelled and the session hears that one window fewer shows it.
+    fn leave_session(&mut self, client_id: ClientId) {
+        self.cancel_ui_prompts_for_client(client_id, true);
+        let prev_session = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|c| c.attached_session.take());
+        if let Some(sid) = prev_session
+            && self.sessions.contains_key(&sid)
+        {
+            self.sync_session_window_focus(sid);
+            let attached_clients = self.attached_client_count(sid);
+            self.emit_session_event(sid, || WireEventKind::ClientDetached { attached_clients });
+            self.broadcast_overview_if_needed();
+        }
     }
 
     fn bump_client_focus_seq(&mut self, client_id: ClientId, focused: bool) {
@@ -1217,8 +1241,7 @@ impl ServerState {
         let msg = ServerMsg::Event(Box::new(ev));
         for cid in targets {
             let overloaded = self.clients.get(&cid).is_some_and(|c| {
-                c.attached_session.is_none()
-                    && c.writer.pending_bytes() >= MAX_EVENT_SUBSCRIBER_BUFFER_BYTES
+                !c.is_window && c.writer.pending_bytes() >= MAX_EVENT_SUBSCRIBER_BUFFER_BYTES
             });
             if overloaded {
                 self.disconnect_client(cid, "event subscriber fell behind");
@@ -1485,6 +1508,7 @@ impl ServerState {
                     .and_then(|c| c.attached_session);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
+                    client.is_window = true;
                     client.in_flight_frame = None;
                     // The GUI drops session textures on `Attached`; preserve watched panes.
                     client.images.retain_panes(&client.watched);
@@ -1535,23 +1559,22 @@ impl ServerState {
                 self.broadcast_layout_and_frames(session_id, true);
             }
             ClientMsg::Detach => {
-                self.cancel_ui_prompts_for_client(client_id, true);
-                let prev_session = self
-                    .clients
-                    .get_mut(&client_id)
-                    .and_then(|c| c.attached_session.take());
-                if let Some(sid) = prev_session
-                    && self.sessions.contains_key(&sid)
-                {
-                    self.sync_session_window_focus(sid);
-                    let attached_clients = self.attached_client_count(sid);
-                    self.emit_session_event(sid, || WireEventKind::ClientDetached {
-                        attached_clients,
-                    });
-                    self.broadcast_overview_if_needed();
-                }
+                self.leave_session(client_id);
                 self.send_to_client(client_id, &ServerMsg::Ok);
                 return false;
+            }
+            ClientMsg::Leave => {
+                self.leave_session(client_id);
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.follows_notes = false;
+                    client.in_flight_frame = None;
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
+            ClientMsg::IdentifyWindow => {
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.is_window = true;
+                }
             }
             ClientMsg::ResizeViewport { viewport } => {
                 if let Some(sid) = self
@@ -3388,10 +3411,7 @@ impl ServerState {
                 value,
                 option_index,
             } => {
-                let verified = self
-                    .clients
-                    .get(&client_id)
-                    .is_some_and(|c| c.attached_session.is_some());
+                let verified = self.clients.get(&client_id).is_some_and(|c| c.is_window);
                 match self
                     .inbox
                     .answer_question(id, value, option_index, verified)
@@ -6114,10 +6134,7 @@ impl ServerState {
         reply_to: Option<MailId>,
         deliver_to_pty: bool,
     ) -> Result<WireMailMessage, String> {
-        let from_human = self
-            .clients
-            .get(&client_id)
-            .is_some_and(|c| c.attached_session.is_some());
+        let from_human = self.clients.get(&client_id).is_some_and(|c| c.is_window);
 
         // For a reply with no explicit `to_pane`, default to the original message's sender pane.
         let to_pane = to_pane.or_else(|| {
@@ -13141,5 +13158,215 @@ mod tests {
         let reply = reply.expect("reply message");
         assert!(reply.from_human);
         assert_eq!(reply.body, "VERIFIED_ANSWER");
+    }
+
+    #[test]
+    fn a_window_that_leaves_keeps_its_connection_notes_and_provenance() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut gui = srv.connect();
+        let mut probe = srv.connect();
+        let viewport = WireViewport::for_grid(80, 24, 8, 16);
+
+        // Read until `want` matches, acknowledging frames so the next one is sent.
+        fn read_until<T>(
+            stream: &mut UnixStream,
+            mut seen: impl FnMut(&ServerMsg),
+            mut want: impl FnMut(&ServerMsg) -> Option<T>,
+        ) -> T {
+            loop {
+                let msg = read_frame_blocking::<_, ServerMsg>(stream)
+                    .unwrap()
+                    .expect("server closed the connection");
+                if let ServerMsg::FrameUpdate(u) = &msg {
+                    write_frame_blocking(stream, &ClientMsg::FrameAck { seq: u.seq }).unwrap();
+                }
+                seen(&msg);
+                if let Some(t) = want(&msg) {
+                    return t;
+                }
+            }
+        }
+        let attach = |stream: &mut UnixStream| -> PaneId {
+            write_frame_blocking(
+                stream,
+                &ClientMsg::Attach {
+                    session: Some("work".to_string()),
+                    viewport,
+                },
+            )
+            .unwrap();
+            read_until(
+                stream,
+                |_| {},
+                |m| match m {
+                    ServerMsg::Attached { pane, .. } => Some(*pane),
+                    _ => None,
+                },
+            )
+        };
+        let mail_from_human = |stream: &mut UnixStream, id: u64| -> bool {
+            write_frame_blocking(
+                stream,
+                &ClientMsg::Request {
+                    id: iskra_proto::RequestId(id),
+                    request: WireRequest::SendMail {
+                        from_pane: None,
+                        from_app: None,
+                        to_pane: None,
+                        kind: WireMailKind::Message,
+                        subject: None,
+                        body: "hi".to_string(),
+                        reply_to: None,
+                        deliver_to_pty: false,
+                    },
+                },
+            )
+            .unwrap();
+            read_until(
+                stream,
+                |_| {},
+                |m| match m {
+                    ServerMsg::Reply {
+                        id: rid,
+                        reply: WireReply::MailSent(sent),
+                    } if rid.0 == id => Some(sent.from_human),
+                    ServerMsg::Reply { id: rid, reply } if rid.0 == id => {
+                        panic!("expected MailSent, got {reply:?}")
+                    }
+                    _ => None,
+                },
+            )
+        };
+
+        // A window that never attached answers as the human once it says it is a window.
+        assert!(
+            !mail_from_human(&mut gui, 1),
+            "a bare connection is not the human"
+        );
+        write_frame_blocking(&mut gui, &ClientMsg::IdentifyWindow).unwrap();
+        assert!(mail_from_human(&mut gui, 2));
+
+        let pane = attach(&mut gui);
+        assert_eq!(attach(&mut probe), pane);
+        let reply = rpc(
+            &mut ctl,
+            &ClientMsg::Request {
+                id: iskra_proto::RequestId(1),
+                request: WireRequest::AddNote {
+                    pane,
+                    quote: "q".to_string(),
+                    note: "remember".to_string(),
+                },
+            },
+        );
+        assert!(
+            matches!(
+                reply,
+                ServerMsg::Reply {
+                    reply: WireReply::Ok,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        read_until(
+            &mut gui,
+            |_| {},
+            |m| matches!(m, ServerMsg::PaneNotes { .. }).then_some(()),
+        );
+
+        // `Leave` keeps the connection; the session counts one window fewer.
+        write_frame_blocking(&mut gui, &ClientMsg::Leave).unwrap();
+        read_until(
+            &mut gui,
+            |_| {},
+            |m| matches!(m, ServerMsg::Ok).then_some(()),
+        );
+        let ServerMsg::Sessions(list) = rpc(&mut ctl, &ClientMsg::ListSessions) else {
+            panic!("expected Sessions");
+        };
+        assert_eq!(
+            list.iter()
+                .find(|s| s.name == "work")
+                .unwrap()
+                .attached_clients,
+            1
+        );
+
+        // Output the remaining viewer is shown never reaches the window that left: the frame
+        // is built once for every viewer, so it would be queued before the reply below.
+        type_line(&mut ctl, pane, "echo LEFT_BEHIND_$((6*7))");
+        read_until(
+            &mut probe,
+            |_| {},
+            |m| match m {
+                ServerMsg::FrameUpdate(u)
+                    if u.pane == pane && frame_text(u).contains("LEFT_BEHIND_42") =>
+                {
+                    Some(())
+                }
+                _ => None,
+            },
+        );
+        let mut framed = false;
+        write_frame_blocking(&mut gui, &ClientMsg::ListSessions).unwrap();
+        read_until(
+            &mut gui,
+            |m| framed |= matches!(m, ServerMsg::FrameUpdate(_) | ServerMsg::LayoutUpdate(_)),
+            |m| matches!(m, ServerMsg::Sessions(_)).then_some(()),
+        );
+        assert!(!framed, "a window that left was sent the session's frames");
+
+        // Still a window: its mail is the human's.
+        assert!(mail_from_human(&mut gui, 3));
+
+        // Going back to an existing session never creates one, and the notes come again.
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::SwitchSession {
+                session: "gone".to_string(),
+                create_if_missing: false,
+                cwd: None,
+                viewport,
+            },
+        )
+        .unwrap();
+        read_until(
+            &mut gui,
+            |_| {},
+            |m| matches!(m, ServerMsg::Error { .. }).then_some(()),
+        );
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::SwitchSession {
+                session: "work".to_string(),
+                create_if_missing: false,
+                cwd: None,
+                viewport,
+            },
+        )
+        .unwrap();
+        let mut noted = false;
+        read_until(
+            &mut gui,
+            |m| noted |= matches!(m, ServerMsg::PaneNotes { pane: p, .. } if *p == pane),
+            |m| matches!(m, ServerMsg::LayoutUpdate(_)).then_some(()),
+        );
+        assert!(
+            noted,
+            "a window that came back was not sent the notes again"
+        );
+        let ServerMsg::Sessions(list) = rpc(&mut ctl, &ClientMsg::ListSessions) else {
+            panic!("expected Sessions");
+        };
+        assert!(list.iter().all(|s| s.name != "gone"));
+        assert_eq!(
+            list.iter()
+                .find(|s| s.name == "work")
+                .unwrap()
+                .attached_clients,
+            2
+        );
     }
 }

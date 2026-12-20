@@ -70,6 +70,11 @@ Shared helpers (paths, shell quoting, the `ensure-server` line) live in `iskra_p
   link feels like any remote terminal; this ADR doesn't add prediction.
 - **A dropped connection ends the GUI** (the server closes on EOF). The remote sessions keep
   running in the daemon; run `iskra remote <host>` again to reattach.
+  *(Amended 2026-12-18: every master gets `ServerAliveInterval=15`/`ServerAliveCountMax=3`, so a
+  dead link ends within a minute. `--batch` opens one that never prompts (`BatchMode`,
+  `ConnectTimeout=10`) and ends by itself a minute after its last channel (`ControlPersist=60`);
+  a window that shows other hosts too opens them that way, [ADR-0029](0029-one-window-several-servers.md).
+  There, a lost host is retried and the window stays.)*
 - **Host-local GUI features stay local:** opening a hinted file path or `file://` URL, desktop
   notifications and the clipboard act on the machine with the window. That is right for the
   clipboard and notifications; opening remote file paths locally is a known limitation.

@@ -70,3 +70,6 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `?`, `o` | Toggle Diagnostic Overlay |
 | `Ctrl+b` | Send literal `Ctrl+b` to the terminal |
 
+`connect_host` and `disconnect_host` (the palette's `Host: Connect…` / `Host: Disconnect…`) have no
+default key; bind them under `[keys.leader_bindings]` or `[keys.direct]` to use them often. See
+[workflows §6.1](workflows.md#61-several-hosts-in-one-window).

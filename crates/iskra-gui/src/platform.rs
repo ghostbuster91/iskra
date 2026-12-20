@@ -10,6 +10,7 @@ use iskra_proto::PaneId;
 
 use crate::agent_cli::AgentCliKind;
 use crate::notify::Notification;
+use crate::servers::ServerId;
 use crate::titlebar::ResizeEdge;
 
 /// A side effect outside the GUI's own state.
@@ -28,13 +29,17 @@ pub enum PlatformEffect {
     Notify(Notification),
     CloseNotification(u32),
     Window(WindowOp),
-    /// Run an `iskra` agent verb for `pane` and report how it ended.
+    /// Run an `iskra` agent verb for `pane` of `server` and report how it ended. Work that
+    /// finishes later always names the server it was queued for (ADR-0029), never the one shown
+    /// when it finishes.
     RunAgentCli {
+        server: ServerId,
         kind: AgentCliKind,
         pane: PaneId,
     },
-    /// Run `iskra layout-apply`.
+    /// Run `iskra layout-apply` for `server`.
     ApplyLayout {
+        server: ServerId,
         layout: String,
         session: String,
         cwd: Option<String>,
@@ -42,13 +47,28 @@ pub enum PlatformEffect {
     /// Watch these files, and only these, for changes, and reload the config when one changes:
     /// a `config.lua` and the modules it requires, which change as the config is edited.
     WatchConfigFiles(Vec<PathBuf>),
-    /// Run `iskra projects list --json` in the background and return `ProjectWorkerEvent::Listed`.
-    ListProjects,
-    /// Run `iskra projects mkdir --json -- <query>` in the background and return
+    /// Run `iskra projects list --json` for `server` in the background and return
+    /// `ProjectWorkerEvent::Listed`.
+    ListProjects {
+        server: ServerId,
+    },
+    /// Run `iskra projects mkdir --json -- <query>` for `server` in the background and return
     /// `ProjectWorkerEvent::Created`.
     CreateProjectDir {
+        server: ServerId,
         query: String,
     },
+    /// Run `iskra remote <host> --detach --batch` and hand the outcome to
+    /// `AppCore::tunnel_opened` (ADR-0029). ssh may not prompt: there is no terminal.
+    OpenTunnel {
+        server: ServerId,
+        host: String,
+    },
+    /// `server` has a new connection (`AppCore::server_fd`): read it when it is readable, with
+    /// `AppCore::read_server`, and flush it when it is writable.
+    WatchServer(ServerId),
+    /// Stop watching `server`'s connection, which is closed or about to be.
+    UnwatchServer(ServerId),
 }
 
 /// A request to the window manager about our window.
@@ -79,7 +99,8 @@ pub enum WindowOp {
 /// Where pasted text goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteTarget {
-    Pane(PaneId),
+    /// A pane of a server: the clipboard arrives later, maybe after the window showed another.
+    Pane(ServerId, PaneId),
     /// The text field of the open modal.
     Modal,
 }
@@ -88,7 +109,7 @@ impl PasteTarget {
     /// The most clipboard text worth reading for this target.
     pub fn max_bytes(self) -> usize {
         match self {
-            PasteTarget::Pane(_) => 16 * 1024 * 1024,
+            PasteTarget::Pane(..) => 16 * 1024 * 1024,
             PasteTarget::Modal => 64 * 1024,
         }
     }

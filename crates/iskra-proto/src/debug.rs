@@ -124,6 +124,8 @@ impl ClientMsg {
             Self::WaitMailReply { .. } => "WaitMailReply",
             Self::SetImageEncoding { .. } => "SetImageEncoding",
             Self::HoldView { .. } => "HoldView",
+            Self::IdentifyWindow => "IdentifyWindow",
+            Self::Leave => "Leave",
         }
     }
 

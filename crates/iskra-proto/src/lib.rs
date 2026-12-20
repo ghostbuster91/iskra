@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 51;
+pub const PROTOCOL_VERSION: u32 = 52;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1957,6 +1957,14 @@ pub enum ClientMsg {
         pane: PaneId,
         hold: bool,
     },
+    /// This connection is a window with a person at it (ADR-0029), attached or not: the daemon
+    /// stamps the Inbox answers and mail it sends as the human's. `Attach` and `SwitchSession`
+    /// imply it. No reply.
+    IdentifyWindow,
+    /// Stop showing the attached session and keep the connection (ADR-0029): what `Detach` does,
+    /// except that subscriptions, watches and scrolled views stay and the connection stays open.
+    /// The client is sent pane notes again on its next attach. Replies `Ok`.
+    Leave,
 }
 
 /// Requests that can be sent with a [`RequestId`] via [`ClientMsg::Request`] (ADR-0018).

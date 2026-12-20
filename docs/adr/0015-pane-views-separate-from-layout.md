@@ -41,3 +41,7 @@ Rex gets this flexibility by shipping the raw PTY stream and making every client
 - **Guardrails:**
   - Never send a frame built by `build_frame_update` to a subset of the pane's viewers. (Amended 2026-12-17: to a subset of the viewers that follow the pane. A viewer that scrolled is sent its own view, [ADR-0027](0027-per-client-scroll-position.md).)
   - Keep new frame routing in terms of viewers (`ClientConn::views`), not `attached_session`.
+- *Amended 2026-12-18 ([ADR-0029](0029-one-window-several-servers.md)):* `ClientMsg::Leave` stops a
+  client viewing its attached session and keeps the connection, its watches, subscriptions and
+  scrolled views. A window that shows several servers is attached on one of them and has left the
+  others.

@@ -620,6 +620,14 @@ impl Default for ProjectsConfig {
     }
 }
 
+/// `[remote]`: other machines whose `iskra-server` this window shows beside its own (ADR-0029).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteConfig {
+    /// Hosts connected in the background at startup, each as `ssh` takes it (so
+    /// `~/.ssh/config` applies), in the order given and without repeats.
+    pub hosts: Vec<String>,
+}
+
 /// Modifier flags for a configured key combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ModSpec {
@@ -745,6 +753,10 @@ pub enum ConfigAction {
     SessionSwitcher,
     /// Open the project directory picker to switch to or create a project session.
     OpenProject,
+    /// Ask for a host and show its sessions in this window too (ADR-0029).
+    ConnectHost,
+    /// Pick a connected host and stop showing it.
+    DisconnectHost,
     /// Pin the focused pane's current directory as this session's root directory.
     SetSessionCwd,
     CommandPalette,
@@ -814,6 +826,7 @@ pub struct Config {
     pub shader: ShaderConfig,
     pub worktree: WorktreeConfig,
     pub projects: ProjectsConfig,
+    pub remote: RemoteConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
     /// `[commands.*]`, sorted by name.
     pub commands: Vec<NamedCommand>,
@@ -840,6 +853,7 @@ impl Default for Config {
             shader: ShaderConfig::default(),
             worktree: WorktreeConfig::default(),
             projects: ProjectsConfig::default(),
+            remote: RemoteConfig::default(),
             layouts: BTreeMap::new(),
             commands: Vec::new(),
             lua_actions: Vec::new(),
@@ -1088,6 +1102,13 @@ impl Config {
                         continue;
                     };
                     parse_projects_section(tbl, &mut cfg.projects, &mut warnings);
+                }
+                "remote" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`remote` must be a table".to_string());
+                        continue;
+                    };
+                    parse_remote_section(tbl, &mut cfg.remote, &mut warnings);
                 }
                 "layouts" => {
                     let Some(tbl) = value.as_table() else {
@@ -1481,6 +1502,8 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "handoff_agent" | "handoff" => Ok(ConfigAction::HandoffAgent),
         "finish_worktree" | "merge_worktree" => Ok(ConfigAction::FinishWorktree),
         "open_project" | "projects" | "project_picker" => Ok(ConfigAction::OpenProject),
+        "connect_host" => Ok(ConfigAction::ConnectHost),
+        "disconnect_host" => Ok(ConfigAction::DisconnectHost),
         "set_session_cwd" | "pin_session_cwd" => Ok(ConfigAction::SetSessionCwd),
         "session_switcher" | "switcher" | "choose_tree" => Ok(ConfigAction::SessionSwitcher),
         "command_palette" | "palette" | "commands" => Ok(ConfigAction::CommandPalette),
@@ -2198,6 +2221,32 @@ fn parse_projects_section(
                 None => warnings.push("`projects.default_dir` must be a string".to_string()),
             },
             other => warnings.push(format!("unknown key `projects.{other}`")),
+        }
+    }
+}
+
+fn parse_remote_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut RemoteConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "hosts" => {
+                if let Some(items) = parse_string_array("remote.hosts", v, warnings) {
+                    out.hosts.clear();
+                    for host in items {
+                        let host = host.trim();
+                        // ssh would read a leading `-` as an option.
+                        if host.is_empty() || host.starts_with('-') {
+                            warnings.push(format!("`remote.hosts`: `{host}` is not a host"));
+                        } else if !out.hosts.iter().any(|h| h == host) {
+                            out.hosts.push(host.to_string());
+                        }
+                    }
+                }
+            }
+            other => warnings.push(format!("unknown key `remote.{other}`")),
         }
     }
 }
@@ -3058,6 +3107,35 @@ R = "set_session_cwd"
         )
         .unwrap();
         assert_eq!(bad_warnings.len(), 3, "{bad_warnings:?}");
+    }
+
+    #[test]
+    fn parses_remote_hosts_once_each_and_the_host_actions() {
+        let toml = r#"
+[remote]
+hosts = ["build-box", " gpu ", "build-box", "-oProxyCommand=x", ""]
+
+[keys.leader_bindings]
+H = "connect_host"
+D = "disconnect_host"
+"#;
+        let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+        assert_eq!(cfg.remote.hosts, vec!["build-box", "gpu"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("is not a host")),
+            "{warnings:?}"
+        );
+        let bound = |key: &str| {
+            cfg.keys
+                .leader_bindings
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, a)| *a)
+        };
+        assert_eq!(bound("H"), Some(ConfigAction::ConnectHost));
+        assert_eq!(bound("D"), Some(ConfigAction::DisconnectHost));
+        assert!(Config::default().remote.hosts.is_empty());
     }
 
     #[test]

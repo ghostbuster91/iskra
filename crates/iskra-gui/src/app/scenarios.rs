@@ -1,6 +1,8 @@
 //! End-to-end scenarios: a user flow through PTY → server → IPC → GUI logic, asserted on what the
 //! GUI decoded and on the platform effects it asked for.
 
+use std::rc::Rc;
+
 use iskra_proto::{
     ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireTurnOp, WireUiPromptKind,
     WireUiPromptResult,
@@ -9,12 +11,14 @@ use iskra_proto::{
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
 use crate::flash::{FlashMode, HintAction};
+use crate::inbox::InboxItem;
 use crate::input::InputMods;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
 use crate::pasted::Pasted;
 use crate::platform::{PlatformEffect, WindowOp};
-use crate::sidebar::SidebarTarget;
+use crate::servers::ServerId;
+use crate::sidebar::{SidebarRow, SidebarTarget};
 
 /// The clipboard texts the GUI has set so far.
 fn clipboard_sets(effects: &[PlatformEffect]) -> Vec<&str> {
@@ -716,7 +720,7 @@ fn agent_keys_in_the_sidebar_act_on_the_selected_tab() {
         effects
             .iter()
             .filter_map(|e| match e {
-                PlatformEffect::RunAgentCli { kind, pane } => Some((*kind, *pane)),
+                PlatformEffect::RunAgentCli { kind, pane, .. } => Some((*kind, *pane)),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -864,6 +868,7 @@ fn close_keys_in_the_sidebar_close_the_selected_tab_or_session() {
 
     // A session is asked about first, and `Esc` keeps it.
     let main = SidebarTarget::Session {
+        server: ServerId::HOME,
         name: "main".to_string(),
     };
     select(&mut h, "session main", &|t| *t == main);
@@ -1891,8 +1896,11 @@ fn the_last_pane_key_goes_back_and_forth_across_tabs_and_sessions() {
     h.wait_line("in-42");
 
     // A tab picked in another session: the pane that session showed before was never focused.
-    let target = h.core().focus_history.last_before(Some(work));
-    assert_eq!(target, Some((right, "main")));
+    let target = h
+        .core()
+        .focus_history
+        .last_before(Some((ServerId::HOME, work)));
+    assert_eq!(target, Some((ServerId::HOME, right, "main")));
     h.key("ctrl+b");
     h.key("B");
     let is_second_tab = |core: &super::AppCore| {
@@ -1928,7 +1936,10 @@ fn the_last_pane_key_goes_back_and_forth_across_tabs_and_sessions() {
         target: "work".to_string(),
     });
     h.wait_until("the pane of work to be forgotten", |core, _| {
-        core.focus_history.rank(work).is_none().then_some(())
+        core.focus_history
+            .rank(ServerId::HOME, work)
+            .is_none()
+            .then_some(())
     });
     last_pane(&mut h, "main", right);
 
@@ -2517,7 +2528,11 @@ fn an_agent_pane_can_ask_for_a_new_worktree_instead_of_a_fork() {
     become_agent(&mut h, "idle");
     let agent = h.core().focused_pane.expect("attached");
     let runs = |effects: &[PlatformEffect], kind: AgentCliKind| {
-        let run = PlatformEffect::RunAgentCli { kind, pane: agent };
+        let run = PlatformEffect::RunAgentCli {
+            server: ServerId::HOME,
+            kind,
+            pane: agent,
+        };
         effects.iter().filter(|e| **e == run).count()
     };
     let new = AgentCliKind::NewWorktree;
@@ -3469,7 +3484,7 @@ fn lua_no_handlers_keeps_baseline_event_subscription() {
         "no persistent Lua state without actions or handlers"
     );
     assert_eq!(
-        h.core().subscribed_event_filters,
+        h.core().servers.home().expect("home server").event_filters,
         vec![
             "inbox".to_string(),
             "mail".to_string(),
@@ -3615,7 +3630,7 @@ fn project_sessions_and_new_tab_cwd() {
     h.wait_until("ListProjects effect queued", |_, effects| {
         effects
             .iter()
-            .any(|e| matches!(e, PlatformEffect::ListProjects))
+            .any(|e| matches!(e, PlatformEffect::ListProjects { .. }))
             .then_some(())
     });
 
@@ -3641,7 +3656,7 @@ fn project_sessions_and_new_tab_cwd() {
     h.deliver_project_event(ProjectWorkerEvent::Listed(Ok(project_list.clone())));
     assert!(matches!(
         h.core().modal.as_ref().map(|m| &m.origin),
-        Some(ModalOrigin::OpenProject(_))
+        Some(ModalOrigin::OpenProject { .. })
     ));
     h.type_text("alpha");
     h.key("enter");
@@ -3702,7 +3717,9 @@ fn project_sessions_and_new_tab_cwd() {
     h.wait_until("CreateProjectDir effect queued", |_, effects| {
         effects
             .iter()
-            .any(|e| matches!(e, PlatformEffect::CreateProjectDir { query } if query == "gamma"))
+            .any(
+                |e| matches!(e, PlatformEffect::CreateProjectDir { query, .. } if query == "gamma"),
+            )
             .then_some(())
     });
 
@@ -3846,22 +3863,23 @@ fn inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail() {
         (!inbox.loading
             && inbox.items.len() == 3
             && inbox.preview.as_ref().is_some_and(|(p, lines)| {
-                *p == worker_pane && lines.iter().any(|l| l.contains("PERMISSION_PROMPT_READY"))
+                *p == (ServerId::HOME, worker_pane)
+                    && lines.iter().any(|l| l.contains("PERMISSION_PROMPT_READY"))
             }))
         .then_some(())
     });
     {
         let inbox = h.core().inbox.as_ref().expect("inbox open");
         assert!(matches!(
-            inbox.items[0],
+            inbox.items[0].item,
             crate::inbox::InboxItem::Attention(ref it) if it.pane == worker_pane
         ));
         assert!(matches!(
-            inbox.items[1],
+            inbox.items[1].item,
             crate::inbox::InboxItem::Question(_)
         ));
         assert!(matches!(
-            inbox.items[2],
+            inbox.items[2].item,
             crate::inbox::InboxItem::Mail(ref m) if m.id == sent_mail.id
         ));
     }
@@ -4081,7 +4099,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     fn asked(core: &super::AppCore) -> Option<String> {
         match core.modal.as_ref()? {
             crate::palette::UiModal {
-                origin: ModalOrigin::ConfirmClose(_),
+                origin: ModalOrigin::ConfirmClose { .. },
                 kind: ModalKind::Pick(pick),
             } => Some(pick.title.clone()),
             _ => None,
@@ -4471,4 +4489,601 @@ fn copy_mode_holds_the_view_while_output_arrives() {
     h.pump();
     assert_eq!(h.screen(), reading, "the yank took the view away");
     assert!(position(h.core()).is_some());
+}
+
+// ---- One window, several servers (ADR-0029) ---------------------------------------------------
+
+/// The window's server for `host`, once it is connected.
+fn wait_host_up(h: &mut Harness, host: &str) -> ServerId {
+    h.wait_until(&format!("{host} to connect"), |core, _| {
+        let id = core.servers.find_host(host)?;
+        core.servers.get(id)?.is_up().then_some(id)
+    })
+}
+
+/// A new session `name` on `remote`, and its pane.
+fn new_session_on(remote: &iskra_server::testing::TestServer, name: &str) -> PaneId {
+    let mut ctl = remote.connect();
+    let reply = Harness::cli_reply(&mut {
+        iskra_proto::framing::write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: name.to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            },
+        )
+        .expect("ask for a session");
+        ctl
+    });
+    match reply {
+        ServerMsg::PaneCreated { pane, .. } => pane,
+        other => panic!("expected PaneCreated, got {other:?}"),
+    }
+}
+
+/// What `remote` says it holds in `pane` now.
+fn capture_on(remote: &iskra_server::testing::TestServer, pane: PaneId) -> String {
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::CapturePane { pane, lines: None },
+    )
+    .expect("ask for the pane's text");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::CapturedText { text, .. } => text,
+        other => panic!("expected CapturedText, got {other:?}"),
+    }
+}
+
+/// How many windows `server` says show its session `name`.
+fn attached_on(server: &iskra_server::testing::TestServer, name: &str) -> u32 {
+    let mut ctl = server.connect();
+    iskra_proto::framing::write_frame_blocking(&mut ctl, &ClientMsg::ListSessions)
+        .expect("list sessions");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::Sessions(list) => list
+            .iter()
+            .find(|s| s.name == name)
+            .map_or(0, |s| s.attached_clients),
+        other => panic!("expected Sessions, got {other:?}"),
+    }
+}
+
+/// Focus the sidebar and move its cursor onto the first row `is` picks.
+fn select_sidebar_row(h: &mut Harness, what: &str, is: impl Fn(&SidebarRow) -> bool) {
+    if !h.core().sidebar.dock_focused() {
+        h.key("ctrl+b");
+        h.key("B");
+    }
+    h.wait_until(&format!("{what} in the sidebar"), |core, _| {
+        core.sidebar
+            .visible_rows(&core.session_name)
+            .iter()
+            .position(&is)
+    });
+    // Rows come and go while servers report: look for the row again at every step.
+    for _ in 0..40 {
+        let core = h.core();
+        let rows = core.sidebar.visible_rows(&core.session_name);
+        if rows.get(core.sidebar.selected_idx).is_some_and(&is) {
+            return;
+        }
+        h.key("j");
+    }
+    panic!("could not reach the row for {what}");
+}
+
+/// Show `session` of `host` through the sidebar, and wait until the window shows it.
+fn show_host_session(h: &mut Harness, host: &str, server: ServerId, session: &str) {
+    select_sidebar_row(h, &format!("{host}:{session}"), |r| {
+        matches!(r, SidebarRow::Session { server: s, host: Some(h), name, .. }
+            if *s == server && h == host && name == session)
+    });
+    h.key("enter");
+    h.wait_until(
+        &format!("the window to show {host}:{session}"),
+        |core, _| {
+            (core.servers.shown == server
+                && core.session_name == session
+                && core.shown_notice.is_none()
+                && core
+                    .focused_pane
+                    .is_some_and(|p| core.frames.contains_key(&p)))
+            .then_some(())
+        },
+    );
+}
+
+#[test]
+fn the_window_shows_a_session_of_another_host_and_comes_back() {
+    let mut h = Harness::start_with_hosts(
+        "the_window_shows_a_session_of_another_host_and_comes_back",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+
+    // The sidebar lists both machines; the other one's sessions are `box:work`.
+    show_host_session(&mut h, "box", box_id, "work");
+    assert_eq!(h.core().focused_pane, Some(work));
+    assert!(
+        h.core().window_title.contains("box:work"),
+        "{}",
+        h.core().window_title
+    );
+    // The window left its home session for box's, which now has it.
+    let home = Rc::clone(h.home_server());
+    h.wait_until("home to count one window fewer", |_, _| {
+        (attached_on(&home, "main") == 0).then_some(())
+    });
+    assert_eq!(attached_on(&remote, "work"), 1);
+
+    // Keys reach box's pane, and only it.
+    h.wait_prompt();
+    h.type_text("echo ON_$((40+2))_BOX\n");
+    h.wait_line("ON_42_BOX");
+    assert!(capture_on(&remote, work).contains("ON_42_BOX"));
+    assert!(!capture_on(&home, home_pane).contains("ON_42_BOX"));
+
+    // Back to the home session through the sidebar.
+    select_sidebar_row(&mut h, "the home session", |r| {
+        matches!(r, SidebarRow::Session { server, host: None, name, .. }
+            if *server == ServerId::HOME && name == "main")
+    });
+    h.key("enter");
+    h.wait_until("the window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.focused_pane == Some(home_pane)).then_some(())
+    });
+    h.wait_until("box to count one window fewer", |_, _| {
+        (attached_on(&remote, "work") == 0).then_some(())
+    });
+    assert_eq!(attached_on(&home, "main"), 1);
+}
+
+#[test]
+fn a_lost_host_keeps_its_last_frames_and_takes_no_keys_until_it_is_back() {
+    let mut h = Harness::start_with_hosts(
+        "a_lost_host_keeps_its_last_frames_and_takes_no_keys_until_it_is_back",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    h.wait_prompt();
+    h.type_text("echo BEFORE_$((1+1))\n");
+    h.wait_line("BEFORE_2");
+
+    h.drop_link("box");
+    h.wait_until("the window to say box is gone", |core, _| {
+        core.shown_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("box is gone"))
+            .then_some(())
+    });
+    assert_eq!(
+        h.core().servers.shown,
+        box_id,
+        "the window stays on the lost host"
+    );
+    assert!(
+        h.screen().contains("BEFORE_2"),
+        "its last frames stay:\n{}",
+        h.screen()
+    );
+
+    // What is typed meanwhile goes nowhere: not to box, never to the home server.
+    h.type_text("echo LOST_$((3+3))\n");
+
+    // The window reaches box again and asks for the session it showed.
+    h.wait_until("box back, showing work", |core, _| {
+        (core.servers.shown == box_id
+            && core.shown_notice.is_none()
+            && core.focused_pane == Some(work)
+            && core.frames.contains_key(&work))
+        .then_some(())
+    });
+    h.type_text("echo AFTER_$((4+4))\n");
+    h.wait_line("AFTER_8");
+    assert!(!capture_on(&remote, work).contains("LOST_6"));
+    let home = Rc::clone(h.home_server());
+    assert!(!capture_on(&home, home_pane).contains("LOST_6"));
+}
+
+#[test]
+fn the_inbox_answers_a_question_on_a_host_the_window_never_showed() {
+    let mut h = Harness::start_with_hosts(
+        "the_inbox_answers_a_question_on_a_host_the_window_never_showed",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    let mut asker = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut asker,
+        &ClientMsg::AskHuman {
+            pane: Some(work),
+            app: Some("codex".to_string()),
+            title: Some("Deploy target".to_string()),
+            question: "Which environment?".to_string(),
+            options: vec![
+                iskra_proto::WirePickOption {
+                    value: "staging".to_string(),
+                    label: "Staging".to_string(),
+                    detail: None,
+                },
+                iskra_proto::WirePickOption {
+                    value: "prod".to_string(),
+                    label: "Production".to_string(),
+                    detail: None,
+                },
+            ],
+            allow_custom: false,
+        },
+    )
+    .expect("ask the human");
+
+    h.wait_until("the badge to count box's question", |core, _| {
+        (core.inbox_badge_count == 1).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("i");
+    h.wait_until("box's question in the Inbox", |core, _| {
+        let entry = core.inbox.as_ref()?.selected_entry()?;
+        (entry.server == box_id
+            && entry.host.as_deref() == Some("box")
+            && matches!(entry.item, InboxItem::Question(_)))
+        .then_some(())
+    });
+    h.key("1");
+    // The window never showed box, yet its answer is the human's (ADR-0029, point 4).
+    let answer = Harness::cli_reply(&mut asker);
+    assert!(
+        matches!(
+            answer,
+            ServerMsg::HumanQuestionAnswered {
+                answer: iskra_proto::WireHumanAnswer::Answered {
+                    ref value,
+                    option_index: Some(0),
+                    verified: true,
+                },
+                ..
+            } if value == "staging"
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+}
+
+#[test]
+fn an_agent_on_another_host_notifies_with_its_host_and_its_click_shows_it() {
+    let mut h = Harness::start_with_hosts(
+        "an_agent_on_another_host_notifies_with_its_host_and_its_click_shows_it",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.set_focus(false);
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::SetAgentStatus {
+            pane: work,
+            id: None,
+            state: Some(WireAgentState::Waiting),
+            kind: Some(iskra_proto::WireBlockedKind::Permission),
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: None,
+            message: "approve?".to_string(),
+        },
+    )
+    .expect("report the agent waiting");
+    let notification = h.wait_until("a notification for box's agent", |_, effects| {
+        effects.iter().find_map(|e| match e {
+            PlatformEffect::Notify(n) if n.tag.is_some() => Some(n.clone()),
+            _ => None,
+        })
+    });
+    assert!(notification.body.contains("box:work"), "{notification:?}");
+
+    // Its click shows box's session, focused on the agent.
+    h.notification_action(1, "default");
+    h.wait_until("the window to show box's agent", |core, _| {
+        (core.servers.shown == box_id && core.focused_pane == Some(work)).then_some(())
+    });
+
+    // `Ctrl+b a` finds it from home too: back home, then jump.
+    h.set_focus(true);
+    select_sidebar_row(&mut h, "the home session", |r| {
+        matches!(r, SidebarRow::Session { server, name, .. }
+            if *server == ServerId::HOME && name == "main")
+    });
+    h.key("enter");
+    h.wait_until("the window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the attention jump to reach box", |core, _| {
+        (core.servers.shown == box_id && core.focused_pane == Some(work)).then_some(())
+    });
+}
+
+#[test]
+fn a_hosts_last_session_ending_keeps_the_window_and_disconnecting_goes_home() {
+    let mut h = Harness::start_with_hosts(
+        "a_hosts_last_session_ending_keeps_the_window_and_disconnecting_goes_home",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    h.wait_prompt();
+    h.type_text("exit\n");
+    h.wait_until("the window to say box has no sessions", |core, _| {
+        core.shown_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("box has no sessions"))
+            .then_some(())
+    });
+    assert!(
+        !h.core().exit,
+        "another host's last session does not close the window"
+    );
+    assert_eq!(h.core().servers.shown, box_id);
+
+    run_from_palette(&mut h, "disconnect", "Host: Disconnect");
+    h.wait_until("the host picker", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::DisconnectHost).then_some(())
+    });
+    h.key("enter");
+    h.wait_until("the window home, without box", |core, _| {
+        (core.servers.shown == ServerId::HOME
+            && core.focused_pane == Some(home_pane)
+            && core.servers.find_host("box").is_none())
+        .then_some(())
+    });
+}
+
+#[test]
+fn an_unreachable_host_says_why_in_the_sidebar_and_connects_once_it_answers() {
+    let mut h =
+        Harness::start("an_unreachable_host_says_why_in_the_sidebar_and_connects_once_it_answers");
+    h.make_unreachable("gpu", "ssh: Permission denied (publickey)");
+    run_from_palette(&mut h, "connect", "Host: Connect");
+    h.wait_until("the host prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ConnectHost).then_some(())
+    });
+    h.type_text("gpu");
+    h.key("enter");
+    wait_toast(&mut h, "Cannot reach gpu");
+    select_sidebar_row(&mut h, "gpu's status", |r| {
+        matches!(r, SidebarRow::Host { host, status, .. }
+            if host == "gpu" && status.contains("Permission denied"))
+    });
+
+    // The window tries again by itself; once ssh gets in, gpu's sessions are listed.
+    let remote = h.add_host_server("gpu");
+    let id = wait_host_up(&mut h, "gpu");
+    new_session_on(&remote, "train");
+    h.wait_until("gpu's session in the sidebar", |core, _| {
+        core.sidebar
+            .visible_rows(&core.session_name)
+            .iter()
+            .any(|r| {
+                matches!(r, SidebarRow::Session { server, name, .. }
+                if *server == id && name == "train")
+            })
+            .then_some(())
+    });
+}
+
+#[test]
+fn a_switch_to_a_session_gone_meanwhile_leaves_the_window_where_it_was() {
+    let mut h = Harness::start_with_hosts(
+        "a_switch_to_a_session_gone_meanwhile_leaves_the_window_where_it_was",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    new_session_on(&remote, "keep");
+    new_session_on(&remote, "work");
+    select_sidebar_row(
+        &mut h,
+        "box:work",
+        |r| matches!(r, SidebarRow::Session { server, name, .. } if *server == box_id && name == "work"),
+    );
+    // The session ends on box before the window's request gets there.
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::KillSession {
+            target: "work".to_string(),
+        },
+    )
+    .expect("end the session");
+    assert_eq!(Harness::cli_reply(&mut ctl), ServerMsg::Ok);
+    h.key("enter");
+    wait_toast(&mut h, "Not switched");
+    let core = h.core();
+    assert_eq!(core.servers.shown, ServerId::HOME, "the window stays");
+    assert_eq!(core.focused_pane, Some(home_pane));
+    assert!(core.pending_switch.is_none());
+    // Going to a session never makes one under an old name.
+    assert_eq!(attached_on(&remote, "work"), 0);
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(&mut ctl, &ClientMsg::ListSessions)
+        .expect("list sessions");
+    let ServerMsg::Sessions(list) = Harness::cli_reply(&mut ctl) else {
+        panic!("expected Sessions");
+    };
+    assert!(list.iter().all(|s| s.name != "work"), "{list:?}");
+}
+
+#[test]
+fn a_switch_given_up_before_the_host_answers_leaves_nothing_attached_there() {
+    let mut h = Harness::start_with_hosts(
+        "a_switch_given_up_before_the_host_answers_leaves_nothing_attached_there",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    new_session_on(&remote, "work");
+    let is_work = |r: &SidebarRow| matches!(r, SidebarRow::Session { server, name, .. } if *server == box_id && name == "work");
+    select_sidebar_row(&mut h, "box:work", is_work);
+    // Both servers' rows are in, so focusing the sidebar finds the tab the window shows.
+    h.wait_until("home's tab in the sidebar", |core, _| {
+        core.sidebar
+            .visible_rows(&core.session_name)
+            .iter()
+            .any(|r| {
+                matches!(
+                    r,
+                    SidebarRow::Tab {
+                        is_current: true,
+                        ..
+                    }
+                )
+            })
+            .then_some(())
+    });
+    select_sidebar_row(&mut h, "box:work", is_work);
+    // Picks box:work, then, before box answers, the home session again: the sidebar opens on
+    // the tab the window shows.
+    h.keys_in_one_turn(&["enter", "ctrl+b", "B", "enter"]);
+
+    h.wait_until("box to have no window on work", |_, _| {
+        (attached_on(&remote, "work") == 0).then_some(())
+    });
+    // Keys still go home once box's late answer is in.
+    h.wait_prompt();
+    h.type_text("echo STAYED_$((40+2))\n");
+    h.wait_line("STAYED_42");
+    let core = h.core();
+    assert_eq!(core.servers.shown, ServerId::HOME, "the latest pick wins");
+    assert_eq!(core.focused_pane, Some(home_pane));
+    assert!(core.pending_switch.is_none());
+    assert!(core.shown_notice.is_none());
+    assert_eq!(attached_on(&remote, "work"), 0, "box was told to let go");
+    assert_eq!(attached_on(h.home_server(), "main"), 1);
+}
+
+#[test]
+fn a_paste_asked_for_before_a_switch_lands_in_the_pane_it_was_asked_for() {
+    let mut h = Harness::start_with_hosts(
+        "a_paste_asked_for_before_a_switch_lands_in_the_pane_it_was_asked_for",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.wait_prompt();
+    h.copy_elsewhere(Pasted::Text("echo PASTED_$((5*5))".to_string()));
+    h.hold_pastes();
+    h.key("ctrl+shift+v");
+    show_host_session(&mut h, "box", box_id, "work");
+    // The clipboard answers only now, with box on screen.
+    h.release_pastes();
+    let home = Rc::clone(h.home_server());
+    h.wait_until("the paste in the home pane", |_, _| {
+        capture_on(&home, home_pane)
+            .contains("PASTED_$((5*5))")
+            .then_some(())
+    });
+    assert!(!capture_on(&remote, work).contains("PASTED_"));
+}
+
+#[test]
+fn a_lua_action_keeps_acting_on_the_host_it_started_on() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("later", function(ctx)
+  local text = iskra.ui.input({ prompt = "Send" })
+  if text then
+    ctx.pane:send("echo " .. text .. "\n")
+  end
+end)
+return { remote = { hosts = { "box" } }, keys = { leader_bindings = { y = "lua:later" } } }
+"#;
+    let mut h = Harness::start_with_lua_config_on_hosts(
+        "a_lua_action_keeps_acting_on_the_host_it_started_on",
+        config,
+        &[],
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.wait_prompt();
+    h.key("ctrl+b");
+    h.key("y");
+    h.wait_until("the action's prompt", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+        .then_some(())
+    });
+
+    // While it waits, a notification from box's agent moves the window there.
+    h.set_focus(false);
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::SetAgentStatus {
+            pane: work,
+            id: None,
+            state: Some(WireAgentState::Waiting),
+            kind: Some(iskra_proto::WireBlockedKind::Question),
+            progress: None,
+            app: Some("codex".to_string()),
+            title: None,
+            message: "which one?".to_string(),
+        },
+    )
+    .expect("report the agent waiting");
+    h.wait_until("a notification for box's agent", |_, effects| {
+        effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::Notify(n) if n.tag.is_some()))
+            .then_some(())
+    });
+    h.notification_action(1, "default");
+    h.wait_until("the window on box", |core, _| {
+        (core.servers.shown == box_id && core.focused_pane == Some(work)).then_some(())
+    });
+    assert!(
+        matches!(
+            h.core().modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        ),
+        "the action's prompt stays open"
+    );
+
+    // Answered there, the action still acts on the pane it started on, at home.
+    h.set_focus(true);
+    h.type_text("LUA_$((2*3))");
+    h.key("enter");
+    let home = Rc::clone(h.home_server());
+    h.wait_until("the action's command in the home pane", |_, _| {
+        capture_on(&home, home_pane).contains("LUA_6").then_some(())
+    });
+    assert!(!capture_on(&remote, work).contains("LUA_"));
 }

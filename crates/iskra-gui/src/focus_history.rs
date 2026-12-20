@@ -1,27 +1,35 @@
-//! The panes this window has focused, in every tab and session, by how recently.
+//! The panes this window has focused, in every tab, session and server, by how recently.
 
 use iskra_proto::{PaneId, SessionId};
 
+use crate::servers::ServerId;
+
 #[derive(Debug, Default)]
 pub struct FocusHistory {
-    /// Each pane once, with its session id and latest known session name, most recent last.
-    panes: Vec<(PaneId, SessionId, String)>,
+    /// Each pane once, with its server, its session id and latest known session name, most
+    /// recent last. Pane and session ids are a server's own, so each is kept with its server.
+    panes: Vec<(ServerId, PaneId, SessionId, String)>,
 }
 
 impl FocusHistory {
-    pub fn record(&mut self, pane: PaneId, session_id: SessionId, session: &str) {
-        self.rename_session(session_id, session);
-        if self.panes.last().is_some_and(|(p, _, _)| *p == pane) {
+    pub fn record(&mut self, server: ServerId, pane: PaneId, session_id: SessionId, session: &str) {
+        self.rename_session(server, session_id, session);
+        if self
+            .panes
+            .last()
+            .is_some_and(|(s, p, _, _)| *s == server && *p == pane)
+        {
             return;
         }
-        self.forget(pane);
-        self.panes.push((pane, session_id, session.to_string()));
+        self.forget(server, pane);
+        self.panes
+            .push((server, pane, session_id, session.to_string()));
     }
 
     /// Update stored session names whenever a session is renamed so `last_pane` keeps working.
-    pub fn rename_session(&mut self, session_id: SessionId, session: &str) {
-        for (_, sid, name) in &mut self.panes {
-            if *sid == session_id && name != session {
+    pub fn rename_session(&mut self, server: ServerId, session_id: SessionId, session: &str) {
+        for (s, _, sid, name) in &mut self.panes {
+            if *s == server && *sid == session_id && name != session {
                 name.clear();
                 name.push_str(session);
             }
@@ -29,21 +37,33 @@ impl FocusHistory {
     }
 
     /// Drop a pane that exited.
-    pub fn forget(&mut self, pane: PaneId) {
-        self.panes.retain(|(p, _, _)| *p != pane);
+    pub fn forget(&mut self, server: ServerId, pane: PaneId) {
+        self.panes
+            .retain(|(s, p, _, _)| !(*s == server && *p == pane));
     }
 
-    /// The pane focused most recently other than `current`, and its session's name.
-    pub fn last_before(&self, current: Option<PaneId>) -> Option<(PaneId, &str)> {
+    /// Drop every pane of a server the window no longer shows.
+    pub fn forget_server(&mut self, server: ServerId) {
+        self.panes.retain(|(s, _, _, _)| *s != server);
+    }
+
+    /// The pane focused most recently other than `current`, with its server and its session's
+    /// name.
+    pub fn last_before(
+        &self,
+        current: Option<(ServerId, PaneId)>,
+    ) -> Option<(ServerId, PaneId, &str)> {
         self.panes
             .iter()
             .rev()
-            .find(|(p, _, _)| Some(*p) != current)
-            .map(|(p, _, session)| (*p, session.as_str()))
+            .find(|(s, p, _, _)| Some((*s, *p)) != current)
+            .map(|(s, p, _, session)| (*s, *p, session.as_str()))
     }
 
     /// Orders panes by focus: higher is more recent, `None` (the lowest) is never focused.
-    pub fn rank(&self, pane: PaneId) -> Option<usize> {
-        self.panes.iter().position(|(p, _, _)| *p == pane)
+    pub fn rank(&self, server: ServerId, pane: PaneId) -> Option<usize> {
+        self.panes
+            .iter()
+            .position(|(s, p, _, _)| *s == server && *p == pane)
     }
 }

@@ -26,6 +26,7 @@ pub mod platform;
 pub mod projects;
 pub mod renderer;
 pub mod selection;
+pub mod servers;
 pub mod sidebar;
 pub mod text;
 pub mod titlebar;

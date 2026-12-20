@@ -579,6 +579,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra attach [session]                   Open GUI attached to session (default: main)\n  \
            iskra remote <host> [--session S] [--remote-bin PATH] [-- cmd...]  Attach the GUI (or run cmd) to iskra-server on <host> over ssh\n  \
            iskra remote <host> --detach | --close  Keep the ssh connection open for other shells (prints exports) / close it\n  \
+           iskra remote <host> --batch ...         Never let ssh prompt; the connection ends a minute after its last user (used by the GUI)\n  \
            iskra ensure-server                      Start iskra-server if needed; print its socket (used by `iskra remote`)\n  \
            iskra ls [--json]                        List active sessions\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \

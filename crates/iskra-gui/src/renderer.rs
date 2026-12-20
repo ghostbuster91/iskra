@@ -188,6 +188,9 @@ pub struct SceneChrome<'a> {
     pub progress: Option<(WireProgressState, Option<u8>)>,
     pub hovered_link: Option<&'a HoveredLink>,
     pub toast: Option<(&'a str, &'a str)>,
+    /// The shown server is unreachable or has no session (ADR-0029): what to say over its last
+    /// frames, which are dimmed.
+    pub shown_notice: Option<&'a str>,
     /// Wall-clock now (Unix ms) for "time in state" labels.
     pub now_ms: u64,
     /// Client-side title bar; the whole scene is shifted below it.
@@ -2600,7 +2603,27 @@ impl GpuRenderer {
                         let is_selected =
                             chrome.sidebar.dock_focused() && idx == chrome.sidebar.selected_idx;
                         match row {
+                            SidebarRow::Host { host, status, .. } => {
+                                if is_selected {
+                                    self.instances.push(Instance::solid(
+                                        4.0,
+                                        y,
+                                        (sidebar_w - 10.0).max(0.0),
+                                        row_h,
+                                        colors.sidebar_item_selected_bg,
+                                    ));
+                                }
+                                let label = format!("⇄ {host} · {status}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&label, max_cols),
+                                    (8.0, y + 2.0),
+                                    false,
+                                    colors.tab_inactive_fg,
+                                    &mut sb_glyphs,
+                                );
+                            }
                             SidebarRow::Session {
+                                host,
                                 name,
                                 active,
                                 tab_count,
@@ -2623,6 +2646,7 @@ impl GpuRenderer {
                                         colors.sidebar_item_active_bg,
                                     ));
                                 }
+                                let name = SidebarRow::session_label(host.as_deref(), name);
                                 let label = format!("▾ {name} ({tab_count})");
                                 text.shape_label(
                                     &Self::truncate_chars(&label, max_cols),
@@ -3240,6 +3264,42 @@ impl GpuRenderer {
                 );
             }
 
+            // 4a. The shown server is gone or empty: its last frames, dimmed, under one line
+            // saying so. Its panes take no input meanwhile.
+            if let Some(notice) = chrome.shown_notice {
+                self.instances.push(Instance::solid(
+                    sidebar_w,
+                    0.0,
+                    (vw - sidebar_w).max(0.0),
+                    bar_y,
+                    colors.overlay_backdrop,
+                ));
+                let line: String = notice.chars().take(72).collect();
+                let box_w =
+                    (text.measure_label(&line, true) + 32.0).min((vw - sidebar_w).max(64.0));
+                let box_h = m.height * 1.6 + 12.0;
+                let box_x = sidebar_w + ((vw - sidebar_w - box_w) / 2.0).max(0.0);
+                let box_y = ((bar_y - box_h) / 2.0).max(0.0);
+                self.instances.push(Instance::rounded(
+                    box_x,
+                    box_y,
+                    box_w,
+                    box_h,
+                    colors.toast_bg,
+                ));
+                let mut notice_glyphs = Vec::new();
+                text.shape_label(
+                    &line,
+                    (box_x + 16.0, box_y + 6.0 + m.height * 0.3),
+                    true,
+                    colors.toast_title_fg,
+                    &mut notice_glyphs,
+                );
+                for g in &notice_glyphs {
+                    self.instances.push(Instance::glyph(g));
+                }
+            }
+
             // 4b. Native GPU notification toast (OSC 9 / OSC 777 / font zoom / config reload), top-right.
             if let Some((title, body)) = chrome.toast {
                 let title_trim: String = title.chars().take(48).collect();
@@ -3401,13 +3461,26 @@ impl GpuRenderer {
                             ));
                         }
                         match row {
+                            SidebarRow::Host { host, status, .. } => {
+                                let line = format!("⇄ {host} · {status}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols),
+                                    (card_x + 18.0, y + 3.0),
+                                    false,
+                                    colors.overlay_muted_fg,
+                                    &mut sw_glyphs,
+                                );
+                            }
                             SidebarRow::Session {
+                                host,
                                 name,
                                 active,
                                 tab_count,
                                 attached_clients,
+                                ..
                             } => {
                                 let tag = if *active { " (current)" } else { "" };
+                                let name = SidebarRow::session_label(host.as_deref(), name);
                                 let line = format!(
                                     "▾ {name}{tag}  [{tab_count} tab(s) · {attached_clients} client(s)]"
                                 );
@@ -4013,13 +4086,14 @@ impl GpuRenderer {
                     } else {
                         0
                     };
-                    for (idx, item) in inbox
+                    for (idx, entry) in inbox
                         .items
                         .iter()
                         .enumerate()
                         .skip(start_idx)
                         .take(visible_rows)
                     {
+                        let item = &entry.item;
                         if y + row_h > list_bottom {
                             break;
                         }
@@ -4152,6 +4226,11 @@ impl GpuRenderer {
                         let avail_cols = (((age_x - (tag_x + tag_w) - 10.0) / m.width)
                             .floor()
                             .max(6.0)) as usize;
+                        // An item of another host says which (ADR-0029).
+                        let title_line = match entry.host.as_deref() {
+                            Some(host) => format!("{host} · {title_line}"),
+                            None => title_line,
+                        };
                         text.shape_label(
                             &Self::truncate_chars(&title_line, avail_cols),
                             (tag_x + tag_w, y + 3.0),
@@ -4211,7 +4290,7 @@ impl GpuRenderer {
                             );
                             dy += m.height + 4.0;
                             if it.status.state == WireAgentState::Waiting {
-                                if let Some((p, ref lines)) = inbox.preview
+                                if let Some(((_, p), ref lines)) = inbox.preview
                                     && p == it.pane
                                 {
                                     for line in lines {

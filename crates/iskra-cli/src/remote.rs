@@ -73,28 +73,79 @@ fn wait_until(timeout: Duration, mut ok: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// The `-o` options of a new master. Keepalives make a link that died (suspend, network change)
+/// end the master within a minute, instead of leaving connections that never answer. A `batch`
+/// master is opened for a window with no terminal: ssh may not prompt, and the master ends on
+/// its own a minute after its last connection closed, since several windows may share it and
+/// none knows when the last is done.
+fn master_options(batch: bool) -> Vec<&'static str> {
+    let mut opts = vec![
+        "StreamLocalBindUnlink=yes",
+        "ExitOnForwardFailure=yes",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+    ];
+    if batch {
+        opts.extend(["BatchMode=yes", "ConnectTimeout=10", "ControlPersist=60"]);
+    } else {
+        opts.push("ControlPersist=no");
+    }
+    opts
+}
+
 impl Tunnel {
     /// Open the master if none is running, make sure the remote server runs, and forward `local`
-    /// to its socket. ssh prompts (passwords, host keys) use this process's terminal.
-    pub(crate) fn open(target: RemoteTarget, local: PathBuf) -> Result<Self, String> {
+    /// to its socket. ssh prompts (passwords, host keys) use this process's terminal, unless
+    /// `batch`, when ssh may not prompt at all.
+    pub(crate) fn open(target: RemoteTarget, local: PathBuf, batch: bool) -> Result<Self, String> {
         let host = target.host.clone();
         let owned = if master_alive(&target) {
             false
         } else {
             // `-f` returns once authenticated, leaving the master in the background.
-            let status = ssh(&target)
-                .args(["-f", "-N", "-M", "-S"])
-                .arg(&target.control)
-                .args(["-o", "ControlPersist=no"])
-                .args(["-o", "StreamLocalBindUnlink=yes"])
-                .args(["-o", "ExitOnForwardFailure=yes"])
+            let mut cmd = ssh(&target);
+            cmd.args(["-f", "-N", "-M", "-S"]).arg(&target.control);
+            for opt in master_options(batch) {
+                cmd.args(["-o", opt]);
+            }
+            // A batch caller reads our stderr through a pipe until it closes. An OpenSSH older
+            // than 8.7 keeps stderr open in the background master, so that caller would wait for
+            // the master to end; it writes to a file instead, read back when ssh fails.
+            let ssh_log = target.control.with_extension("ssh.log");
+            let stderr = if batch {
+                std::fs::File::create(&ssh_log)
+                    .map(Stdio::from)
+                    .map_err(|e| format!("cannot write {}: {e}", ssh_log.display()))?
+            } else {
+                Stdio::inherit()
+            };
+            let status = cmd
                 .arg("--")
                 .arg(&host)
+                .stdin(if batch {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                })
                 .stdout(Stdio::null())
+                .stderr(stderr)
                 .status()
                 .map_err(|e| format!("cannot run {}: {e}", target.ssh))?;
             if !status.success() {
-                return Err(format!("ssh to {host} failed ({status})"));
+                return Err(if batch {
+                    let said = std::fs::read_to_string(&ssh_log).unwrap_or_default();
+                    let said = said
+                        .lines()
+                        .map(str::trim)
+                        .rfind(|l| !l.is_empty())
+                        .map_or_else(String::new, |l| format!(": {l}"));
+                    format!(
+                        "ssh to {host} failed ({status}){said}; if it asks for a password or a \
+                         host key, run `iskra remote {host} --detach` in a terminal first"
+                    )
+                } else {
+                    format!("ssh to {host} failed ({status})")
+                });
             }
             if !wait_until(Duration::from_secs(5), || master_alive(&target)) {
                 return Err(format!(
@@ -102,7 +153,8 @@ impl Tunnel {
                     target.control.display()
                 ));
             }
-            true
+            // A batch master is left to end on its own once idle.
+            !batch
         };
         // From here on, dropping `tunnel` closes a master we started.
         let tunnel = Self {
@@ -258,6 +310,7 @@ struct Opts {
     remote_bin: String,
     detach: bool,
     close: bool,
+    batch: bool,
     command: Vec<String>,
 }
 
@@ -268,6 +321,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         remote_bin: remote::remote_bin(),
         detach: false,
         close: false,
+        batch: false,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -284,6 +338,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--detach" => opts.detach = true,
             "--close" => opts.close = true,
+            "--batch" => opts.batch = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if opts.host.is_empty() => opts.host = s.to_string(),
             s => return Err(format!("unexpected argument {s}")),
@@ -291,7 +346,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     }
     if opts.host.is_empty() {
         return Err(
-            "usage: iskra remote <host> [--session S] [--remote-bin PATH] [--detach | --close] [-- cmd...]"
+            "usage: iskra remote <host> [--session S] [--remote-bin PATH] [--batch] [--detach | --close] [-- cmd...]"
                 .to_string(),
         );
     }
@@ -330,7 +385,7 @@ pub(crate) fn main(args: &[String]) -> ! {
         std::process::exit(0);
     }
 
-    let mut tunnel = Tunnel::open(target, local).unwrap_or_else(|e| fail(e));
+    let mut tunnel = Tunnel::open(target, local, opts.batch).unwrap_or_else(|e| fail(e));
 
     if opts.detach {
         // Leave the master and the forward running for other shells.
@@ -485,7 +540,7 @@ exec sh -c "$*"
     #[test]
     fn tunnel_reaches_the_remote_server_and_closes_its_own_master() {
         let fx = Fixture::new("open", PROTOCOL_VERSION);
-        let tunnel = Tunnel::open(fx.target(), fx.local()).expect("open tunnel");
+        let tunnel = Tunnel::open(fx.target(), fx.local(), false).expect("open tunnel");
         assert!(tunnel.owned);
         match crate::rpc(&fx.local(), ClientMsg::ListSessions) {
             Ok(ServerMsg::Sessions(_)) => {}
@@ -493,7 +548,7 @@ exec sh -c "$*"
         }
 
         // A second `iskra remote` reuses the master and the forward and leaves them open.
-        let again = Tunnel::open(fx.target(), fx.local()).expect("reuse tunnel");
+        let again = Tunnel::open(fx.target(), fx.local(), false).expect("reuse tunnel");
         assert!(!again.owned);
         drop(again);
         assert!(master_alive(&fx.target()));
@@ -504,6 +559,9 @@ exec sh -c "$*"
         assert!(!fx.local().exists());
         let log = std::fs::read_to_string(fx.dir.join("ssh.log")).unwrap();
         assert!(log.contains("-O forward -L"), "{log}");
+        assert!(log.contains("ServerAliveInterval=15"), "{log}");
+        assert!(log.contains("ControlPersist=no"), "{log}");
+        assert!(!log.contains("BatchMode"), "{log}");
         assert!(
             log.contains("-- "),
             "remote command went through ssh: {log}"
@@ -511,9 +569,42 @@ exec sh -c "$*"
     }
 
     #[test]
+    fn a_batch_tunnel_never_prompts_and_leaves_its_master_to_end_when_idle() {
+        let fx = Fixture::new("batch", PROTOCOL_VERSION);
+        let tunnel = Tunnel::open(fx.target(), fx.local(), true).expect("open tunnel");
+        assert!(
+            !tunnel.owned,
+            "a batch master is shared by windows; none closes it"
+        );
+        assert!(crate::rpc(&fx.local(), ClientMsg::ListSessions).is_ok());
+        drop(tunnel);
+        assert!(master_alive(&fx.target()));
+        let log = std::fs::read_to_string(fx.dir.join("ssh.log")).unwrap();
+        for opt in ["BatchMode=yes", "ConnectTimeout=10", "ControlPersist=60"] {
+            assert!(log.contains(opt), "{opt} missing: {log}");
+        }
+        close_master(&fx.target(), &fx.local());
+    }
+
+    #[test]
+    fn a_batch_tunnel_that_cannot_log_in_says_why_and_how_to_open_it() {
+        let fx = Fixture::new("batchfail", PROTOCOL_VERSION);
+        std::fs::write(
+            fx.dir.join("ssh"),
+            "#!/bin/sh\necho 'box: Permission denied (publickey).' >&2\nexit 255\n",
+        )
+        .unwrap();
+        let err = Tunnel::open(fx.target(), fx.local(), true)
+            .err()
+            .expect("must fail");
+        assert!(err.contains("Permission denied (publickey)"), "{err}");
+        assert!(err.contains("iskra remote box --detach"), "{err}");
+    }
+
+    #[test]
     fn refuses_a_remote_with_another_protocol_and_closes_the_master() {
         let fx = Fixture::new("version", PROTOCOL_VERSION + 1);
-        let err = Tunnel::open(fx.target(), fx.local())
+        let err = Tunnel::open(fx.target(), fx.local(), false)
             .err()
             .expect("must refuse");
         assert!(
@@ -546,5 +637,7 @@ exec sh -c "$*"
         assert!(parse(&args(&[])).is_err());
         assert!(parse(&args(&["box", "--detach", "--", "x"])).is_err());
         assert!(parse(&args(&["box", "--bogus"])).is_err());
+        let o = parse(&args(&["box", "--detach", "--batch"])).unwrap();
+        assert!(o.detach && o.batch);
     }
 }

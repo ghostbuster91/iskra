@@ -1,19 +1,68 @@
 //! Native GPU collapsible Agent Sidebar (`PinnedDock`) and fuzzy Session/Workspace Switcher.
 //!
-//! Pure state machine + row projection over server-pushed `Vec<SessionOverview>` snapshots.
-//! Zero I/O, zero PTYs — every interaction emits a typed `SidebarCommand`.
+//! Pure state machine + row projection over the `SessionOverview` snapshots each server the
+//! window talks to pushes (ADR-0029). Zero I/O, zero PTYs — every interaction emits a typed
+//! `SidebarCommand`.
 
 use crate::input::InputMods;
+use crate::servers::ServerId;
 use iskra_config::{MAX_SIDEBAR_WIDTH_COLS, MIN_SIDEBAR_WIDTH_COLS};
 use iskra_proto::{PaneId, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus};
 use iskra_vt::Key;
 
+/// One server's part of the sidebar: its sessions, grouped under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSessions {
+    pub server: ServerId,
+    /// The host shown before its session names; `None` for the window's home server.
+    pub host: Option<String>,
+    /// Why it shows no sessions (connecting, lost, refused); `None` while it is connected.
+    pub status: Option<String>,
+    pub sessions: Vec<SessionOverview>,
+}
+
+impl ServerSessions {
+    /// The window's own server, connected, with `sessions`.
+    pub fn home(sessions: Vec<SessionOverview>) -> Vec<Self> {
+        vec![Self {
+            server: ServerId::HOME,
+            host: None,
+            status: None,
+            sessions,
+        }]
+    }
+
+    /// A row for the server itself: a host with nothing to show says why.
+    fn host_row_status(&self) -> Option<String> {
+        self.host.as_ref()?;
+        match &self.status {
+            Some(status) => Some(status.clone()),
+            None if self.sessions.is_empty() => Some("no sessions".to_string()),
+            None => None,
+        }
+    }
+
+    fn host_matches(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self
+                .host
+                .as_deref()
+                .is_some_and(|h| contains_ascii_icase(h, needle))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarTarget {
+    /// A host with nothing to show; selecting it tries to reach it again.
+    Host {
+        server: ServerId,
+    },
     Session {
+        server: ServerId,
         name: String,
     },
     Tab {
+        server: ServerId,
         session_name: String,
         tab_id: TabId,
         tab_index: usize,
@@ -25,13 +74,23 @@ pub enum SidebarTarget {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
+    /// A host that shows no sessions, and why.
+    Host {
+        server: ServerId,
+        host: String,
+        status: String,
+    },
     Session {
+        server: ServerId,
+        /// Shown before `name` for a server other than the window's own.
+        host: Option<String>,
         name: String,
         active: bool,
         tab_count: usize,
         attached_clients: u32,
     },
     Tab {
+        server: ServerId,
         session_name: String,
         tab_id: TabId,
         tab_index: usize,
@@ -49,13 +108,19 @@ pub enum SidebarRow {
 impl SidebarRow {
     pub fn target(&self) -> SidebarTarget {
         match self {
-            Self::Session { name, .. } => SidebarTarget::Session { name: name.clone() },
+            Self::Host { server, .. } => SidebarTarget::Host { server: *server },
+            Self::Session { server, name, .. } => SidebarTarget::Session {
+                server: *server,
+                name: name.clone(),
+            },
             Self::Tab {
+                server,
                 session_name,
                 tab_id,
                 tab_index,
                 ..
             } => SidebarTarget::Tab {
+                server: *server,
                 session_name: session_name.clone(),
                 tab_id: *tab_id,
                 tab_index: *tab_index,
@@ -63,10 +128,28 @@ impl SidebarRow {
         }
     }
 
-    pub fn session_name(&self) -> &str {
+    pub fn server(&self) -> ServerId {
         match self {
-            Self::Session { name, .. } => name,
-            Self::Tab { session_name, .. } => session_name,
+            Self::Host { server, .. } | Self::Session { server, .. } | Self::Tab { server, .. } => {
+                *server
+            }
+        }
+    }
+
+    /// The session the row belongs to; none for a host row.
+    pub fn session_name(&self) -> Option<&str> {
+        match self {
+            Self::Host { .. } => None,
+            Self::Session { name, .. } => Some(name),
+            Self::Tab { session_name, .. } => Some(session_name),
+        }
+    }
+
+    /// A session row's name as shown: `host:name` on a server other than the window's own.
+    pub fn session_label(host: Option<&str>, name: &str) -> String {
+        match host {
+            Some(host) => format!("{host}:{name}"),
+            None => name.to_string(),
         }
     }
 }
@@ -91,6 +174,7 @@ pub enum SidebarCommand {
     SelectTarget(SidebarTarget),
     CreateSession(String),
     NewTab {
+        server: ServerId,
         session: String,
     },
     /// Close the selected tab or session.
@@ -100,6 +184,7 @@ pub enum SidebarCommand {
     /// Encode the key being handled and send it to this waiting agent's pane, verified against
     /// the observed `state_since_ms` so a late keystroke never answers a newer prompt.
     ReplyKey {
+        server: ServerId,
         pane: PaneId,
         state_since_ms: u64,
     },
@@ -274,18 +359,21 @@ pub struct SidebarState {
     /// Changed only by [`Self::focus_dock`], [`Self::open_switcher`] and [`Self::focus_pane`].
     focus: KeyFocus,
     pub width_cols: u16,
-    pub overview: Vec<SessionOverview>,
+    /// Each server's sessions, the window's own first.
+    pub overview: Vec<ServerSessions>,
+    /// The server whose session the window shows; `current_session` arguments name one of its.
+    pub shown: ServerId,
     pub selected_idx: usize,
     /// `focus_dock`/`open_switcher` was called before a fresh `OverviewUpdate` arrived; jump to
     /// the active tab on the next non-empty overview unless the user already moved the cursor.
     pending_select_current: bool,
     pub filter: String,
     pub filtering: bool,
-    /// Pane (and its observed `state_since_ms`) receiving every key (`r` on a waiting agent)
-    /// until `Escape`.
-    pub replying: Option<(PaneId, u64)>,
+    /// Pane (its server, and its observed `state_since_ms`) receiving every key (`r` on a
+    /// waiting agent) until `Escape`.
+    pub replying: Option<(ServerId, PaneId, u64)>,
     /// Captured tail of the selected waiting agent's screen.
-    pub preview: Option<(PaneId, Vec<String>)>,
+    pub preview: Option<((ServerId, PaneId), Vec<String>)>,
 }
 
 impl SidebarState {
@@ -295,6 +383,7 @@ impl SidebarState {
             focus: KeyFocus::Pane,
             width_cols: width_cols.clamp(MIN_SIDEBAR_WIDTH_COLS, MAX_SIDEBAR_WIDTH_COLS),
             overview: Vec::new(),
+            shown: ServerId::HOME,
             selected_idx: 0,
             pending_select_current: false,
             filter: String::new(),
@@ -304,12 +393,22 @@ impl SidebarState {
         }
     }
 
-    /// Waiting agent pane (and its `state_since_ms`) under the cursor while the dock has
-    /// keyboard focus.
+    /// Every session of every server, with its server.
+    pub fn sessions(&self) -> impl Iterator<Item = (ServerId, &SessionOverview)> {
+        self.overview
+            .iter()
+            .flat_map(|srv| srv.sessions.iter().map(move |s| (srv.server, s)))
+    }
+
+    /// Waiting agent pane (its server, and its `state_since_ms`) under the cursor while the dock
+    /// has keyboard focus.
     ///
     /// Walks `self.overview` without allocating `SidebarRow`s because the event loop checks this
-    /// on every tick while the dock is focused.
-    pub fn selected_waiting_target(&self, _current_session: &str) -> Option<(PaneId, u64)> {
+    /// on every tick while the dock is focused. It counts rows as [`Self::visible_rows`] does.
+    pub fn selected_waiting_target(
+        &self,
+        _current_session: &str,
+    ) -> Option<(ServerId, PaneId, u64)> {
         if !self.dock_focused() {
             return None;
         }
@@ -322,40 +421,53 @@ impl SidebarState {
             &needle_owned
         };
         let mut row_idx = 0usize;
-        for s in &self.overview {
-            let sess_matches = needle.is_empty() || contains_ascii_icase(&s.name, needle);
-            let mut session_emitted = false;
-            if sess_matches {
-                if row_idx == self.selected_idx {
-                    return None;
+        for srv in &self.overview {
+            if srv.host_row_status().is_some() {
+                if srv.host_matches(needle) {
+                    if row_idx == self.selected_idx {
+                        return None;
+                    }
+                    row_idx += 1;
                 }
-                row_idx += 1;
-                session_emitted = true;
+                continue;
             }
-            for t in &s.tabs {
-                if !tab_matches_filter(t, sess_matches, needle) {
-                    continue;
-                }
-                if !session_emitted {
+            let host_matches = !needle.is_empty() && srv.host.is_some() && srv.host_matches(needle);
+            for s in &srv.sessions {
+                let sess_matches =
+                    needle.is_empty() || host_matches || contains_ascii_icase(&s.name, needle);
+                let mut session_emitted = false;
+                if sess_matches {
                     if row_idx == self.selected_idx {
                         return None;
                     }
                     row_idx += 1;
                     session_emitted = true;
                 }
-                if row_idx == self.selected_idx {
-                    return tab_waiting_target(t);
+                for t in &s.tabs {
+                    if !tab_matches_filter(t, sess_matches, needle) {
+                        continue;
+                    }
+                    if !session_emitted {
+                        if row_idx == self.selected_idx {
+                            return None;
+                        }
+                        row_idx += 1;
+                        session_emitted = true;
+                    }
+                    if row_idx == self.selected_idx {
+                        return tab_waiting_target(t).map(|(p, since)| (srv.server, p, since));
+                    }
+                    row_idx += 1;
                 }
-                row_idx += 1;
             }
         }
         None
     }
 
-    /// Waiting agent pane under the cursor while the dock has keyboard focus.
-    pub fn selected_waiting_pane(&self, current_session: &str) -> Option<PaneId> {
+    /// Waiting agent pane, and its server, under the cursor while the dock has keyboard focus.
+    pub fn selected_waiting_pane(&self, current_session: &str) -> Option<(ServerId, PaneId)> {
         self.selected_waiting_target(current_session)
-            .map(|(p, _)| p)
+            .map(|(srv, p, _)| (srv, p))
     }
 
     pub fn selected_row(&self, current_session: &str) -> Option<SidebarRow> {
@@ -364,15 +476,18 @@ impl SidebarState {
             .nth(self.selected_idx)
     }
 
-    /// The tab whose row is selected; `None` on a session row.
-    pub fn selected_tab(&self, current_session: &str) -> Option<&TabOverview> {
+    /// The tab whose row is selected, and its server; `None` on a session or host row.
+    pub fn selected_tab(&self, current_session: &str) -> Option<(ServerId, &TabOverview)> {
         match self.selected_row(current_session)? {
-            SidebarRow::Tab { tab_id, .. } => self
+            SidebarRow::Tab { server, tab_id, .. } => self
                 .overview
                 .iter()
+                .filter(|srv| srv.server == server)
+                .flat_map(|srv| &srv.sessions)
                 .flat_map(|s| &s.tabs)
-                .find(|t| t.id == tab_id),
-            SidebarRow::Session { .. } => None,
+                .find(|t| t.id == tab_id)
+                .map(|t| (server, t)),
+            SidebarRow::Session { .. } | SidebarRow::Host { .. } => None,
         }
     }
 
@@ -382,7 +497,7 @@ impl SidebarState {
         if self.replying.is_some() && self.replying != target {
             self.replying = None;
         }
-        if self.preview.as_ref().map(|(p, _)| *p) != target.map(|(p, _)| p) {
+        if self.preview.as_ref().map(|(p, _)| *p) != target.map(|(srv, p, _)| (srv, p)) {
             self.preview = None;
         }
     }
@@ -431,14 +546,15 @@ impl SidebarState {
         std::mem::replace(&mut self.width_cols, next) != next
     }
 
-    pub fn set_overview(&mut self, overview: Vec<SessionOverview>, current_session: &str) {
+    pub fn set_overview(&mut self, overview: Vec<ServerSessions>, current_session: &str) {
         let prev_target = self
             .visible_rows(current_session)
             .get(self.selected_idx)
             .map(SidebarRow::target);
         self.overview = overview;
         let rows = self.visible_rows(current_session);
-        if self.pending_select_current && !rows.is_empty() {
+        if self.pending_select_current && rows.iter().any(|r| !matches!(r, SidebarRow::Host { .. }))
+        {
             let _ = self.select_current(current_session);
             self.pending_select_current = false;
         } else if let Some(prev) = prev_target
@@ -507,37 +623,57 @@ impl SidebarState {
         }
     }
 
+    /// The rows, server by server: a host with nothing to show is one row saying why; a session
+    /// row heads its tabs. `current_session` is a session of [`Self::shown`].
     pub fn visible_rows(&self, current_session: &str) -> Vec<SidebarRow> {
         let needle = self.filter.trim().to_ascii_lowercase();
         let mut rows = Vec::new();
-        for s in &self.overview {
-            let is_cur_sess = s.name == current_session;
-            let sess_matches = needle.is_empty() || contains_ascii_icase(&s.name, &needle);
-            let mut matching_tabs = Vec::new();
-            for t in &s.tabs {
-                if tab_matches_filter(t, sess_matches, &needle) {
-                    matching_tabs.push(SidebarRow::Tab {
-                        session_name: s.name.clone(),
-                        tab_id: t.id,
-                        tab_index: t.index,
-                        name: t.name.clone(),
-                        pane_count: t.panes.len(),
-                        active_in_session: t.active,
-                        is_current: is_cur_sess && t.active,
-                        agent: t.agent.clone(),
-                        process: tab_process(t).map(str::to_string),
-                        waiting_pane: tab_waiting_pane(t),
+        for srv in &self.overview {
+            if let Some(status) = srv.host_row_status() {
+                if srv.host_matches(&needle) {
+                    rows.push(SidebarRow::Host {
+                        server: srv.server,
+                        host: srv.host.clone().unwrap_or_default(),
+                        status,
                     });
                 }
+                continue;
             }
-            if sess_matches || !matching_tabs.is_empty() {
-                rows.push(SidebarRow::Session {
-                    name: s.name.clone(),
-                    active: is_cur_sess,
-                    tab_count: s.tabs.len(),
-                    attached_clients: s.attached_clients,
-                });
-                rows.extend(matching_tabs);
+            let host_matches =
+                !needle.is_empty() && srv.host.is_some() && srv.host_matches(&needle);
+            for s in &srv.sessions {
+                let is_cur_sess = srv.server == self.shown && s.name == current_session;
+                let sess_matches =
+                    needle.is_empty() || host_matches || contains_ascii_icase(&s.name, &needle);
+                let mut matching_tabs = Vec::new();
+                for t in &s.tabs {
+                    if tab_matches_filter(t, sess_matches, &needle) {
+                        matching_tabs.push(SidebarRow::Tab {
+                            server: srv.server,
+                            session_name: s.name.clone(),
+                            tab_id: t.id,
+                            tab_index: t.index,
+                            name: t.name.clone(),
+                            pane_count: t.panes.len(),
+                            active_in_session: t.active,
+                            is_current: is_cur_sess && t.active,
+                            agent: t.agent.clone(),
+                            process: tab_process(t).map(str::to_string),
+                            waiting_pane: tab_waiting_pane(t),
+                        });
+                    }
+                }
+                if sess_matches || !matching_tabs.is_empty() {
+                    rows.push(SidebarRow::Session {
+                        server: srv.server,
+                        host: srv.host.clone(),
+                        name: s.name.clone(),
+                        active: is_cur_sess,
+                        tab_count: s.tabs.len(),
+                        attached_clients: s.attached_clients,
+                    });
+                    rows.extend(matching_tabs);
+                }
             }
         }
         rows
@@ -557,7 +693,7 @@ impl SidebarState {
                 }
             }
         };
-        for s in &self.overview {
+        for (_, s) in self.sessions() {
             for t in &s.tabs {
                 for p in &t.panes {
                     count_agent(p.agent.as_ref());
@@ -696,7 +832,7 @@ impl SidebarState {
 
         let no_mods = !mods.ctrl && !mods.alt && !mods.logo && !mods.shift;
         let waiting_target = self.selected_waiting_target(current_session);
-        if let Some((pane, state_since_ms)) = self.replying {
+        if let Some((server, pane, state_since_ms)) = self.replying {
             if key == Key::Escape {
                 self.replying = None;
                 return SidebarCommand::Redraw;
@@ -705,11 +841,12 @@ impl SidebarState {
                 return SidebarCommand::None;
             }
             return SidebarCommand::ReplyKey {
+                server,
                 pane,
                 state_since_ms,
             };
         }
-        if let Some((pane, state_since_ms)) = waiting_target
+        if let Some((server, pane, state_since_ms)) = waiting_target
             && no_mods
         {
             match key {
@@ -724,12 +861,13 @@ impl SidebarState {
                 | Key::Digit9
                 | Key::KeyY => {
                     return SidebarCommand::ReplyKey {
+                        server,
                         pane,
                         state_since_ms,
                     };
                 }
                 Key::KeyR => {
-                    self.replying = Some((pane, state_since_ms));
+                    self.replying = Some((server, pane, state_since_ms));
                     return SidebarCommand::Redraw;
                 }
                 _ => {}
@@ -808,13 +946,19 @@ impl SidebarState {
                     SidebarCommand::Unfocus
                 }
             }
-            Key::KeyN if no_mods => {
-                let sess = rows
-                    .get(self.selected_idx)
-                    .map(|r| r.session_name().to_string())
-                    .unwrap_or_else(|| current_session.to_string());
-                SidebarCommand::NewTab { session: sess }
-            }
+            Key::KeyN if no_mods => match rows.get(self.selected_idx) {
+                Some(row) => match row.session_name() {
+                    Some(session) => SidebarCommand::NewTab {
+                        server: row.server(),
+                        session: session.to_string(),
+                    },
+                    None => SidebarCommand::None,
+                },
+                None => SidebarCommand::NewTab {
+                    server: self.shown,
+                    session: current_session.to_string(),
+                },
+            },
             Key::KeyM if mods.shift && !mods.ctrl && !mods.alt && !mods.logo => {
                 SidebarCommand::MergeWorktree
             }
@@ -826,8 +970,29 @@ impl SidebarState {
 
 fn same_row_identity(a: &SidebarTarget, b: &SidebarTarget) -> bool {
     match (a, b) {
-        (SidebarTarget::Session { name: a }, SidebarTarget::Session { name: b }) => a == b,
-        (SidebarTarget::Tab { tab_id: a, .. }, SidebarTarget::Tab { tab_id: b, .. }) => a == b,
+        (SidebarTarget::Host { server: a }, SidebarTarget::Host { server: b }) => a == b,
+        (
+            SidebarTarget::Session {
+                server: sa,
+                name: a,
+            },
+            SidebarTarget::Session {
+                server: sb,
+                name: b,
+            },
+        ) => sa == sb && a == b,
+        (
+            SidebarTarget::Tab {
+                server: sa,
+                tab_id: a,
+                ..
+            },
+            SidebarTarget::Tab {
+                server: sb,
+                tab_id: b,
+                ..
+            },
+        ) => sa == sb && a == b,
         _ => false,
     }
 }
@@ -955,7 +1120,7 @@ mod tests {
     #[test]
     fn filters_rows_and_jumps_between_agent_tabs() {
         let mut sb = SidebarState::new(true, 28);
-        sb.set_overview(sample_overview(), "iskra");
+        sb.set_overview(ServerSessions::home(sample_overview()), "iskra");
         sb.focus_dock("iskra");
         assert_eq!(sb.visible_rows("iskra").len(), 5);
         assert_eq!(sb.agent_summary_counts(), (0, 1, 1, 0));
@@ -969,6 +1134,7 @@ mod tests {
         assert_eq!(
             sb.visible_rows("iskra")[sb.selected_idx].target(),
             SidebarTarget::Tab {
+                server: ServerId::HOME,
                 session_name: "iskra".to_string(),
                 tab_id: TabId(2),
                 tab_index: 2,
@@ -988,7 +1154,7 @@ mod tests {
     #[test]
     fn digits_reply_to_selected_waiting_agent_and_r_enters_reply_mode() {
         let mut sb = SidebarState::new(true, 28);
-        sb.set_overview(sample_overview(), "iskra");
+        sb.set_overview(ServerSessions::home(sample_overview()), "iskra");
         sb.focus_dock("iskra");
         let mods = InputMods::default();
 
@@ -1000,10 +1166,14 @@ mod tests {
         );
 
         sb.handle_key(Key::Tab, None, &mods, "iskra");
-        assert_eq!(sb.selected_waiting_pane("iskra"), Some(PaneId(2)));
+        assert_eq!(
+            sb.selected_waiting_pane("iskra"),
+            Some((ServerId::HOME, PaneId(2)))
+        );
         assert_eq!(
             sb.handle_key(Key::Digit2, Some("2"), &mods, "iskra"),
             SidebarCommand::ReplyKey {
+                server: ServerId::HOME,
                 pane: PaneId(2),
                 state_since_ms: 100,
             }
@@ -1011,10 +1181,11 @@ mod tests {
 
         // `r` forwards every key (including `j`, normally navigation) until Escape.
         sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");
-        assert_eq!(sb.replying, Some((PaneId(2), 100)));
+        assert_eq!(sb.replying, Some((ServerId::HOME, PaneId(2), 100)));
         assert_eq!(
             sb.handle_key(Key::KeyJ, Some("j"), &mods, "iskra"),
             SidebarCommand::ReplyKey {
+                server: ServerId::HOME,
                 pane: PaneId(2),
                 state_since_ms: 100,
             }
@@ -1029,7 +1200,7 @@ mod tests {
         // A newer prompt (`state_since_ms` changed) also exits reply mode so keystrokes don't
         // bleed into a different prompt.
         sb.handle_key(Key::KeyR, Some("r"), &mods, "iskra");
-        assert_eq!(sb.replying, Some((PaneId(2), 100)));
+        assert_eq!(sb.replying, Some((ServerId::HOME, PaneId(2), 100)));
         let mut newer = sample_overview();
         newer[0].tabs[1].agent.as_mut().unwrap().state_since_ms = 200;
         newer[0].tabs[1].panes[0]
@@ -1037,7 +1208,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .state_since_ms = 200;
-        sb.set_overview(newer, "iskra");
+        sb.set_overview(ServerSessions::home(newer), "iskra");
         assert_eq!(sb.replying, None);
 
         // Once the agent stops waiting, reply mode ends on the next overview push.
@@ -1045,8 +1216,92 @@ mod tests {
         let mut ov = sample_overview();
         ov[0].tabs[1].agent = None;
         ov[0].tabs[1].panes[0].agent = None;
-        sb.set_overview(ov, "iskra");
+        sb.set_overview(ServerSessions::home(ov), "iskra");
         assert_eq!(sb.replying, None);
+    }
+
+    /// Two servers with sessions of the same names: each row keeps its server, only the shown
+    /// server's session is current, and a host with nothing to show is one row saying why.
+    #[test]
+    fn rows_of_several_servers_keep_their_server() {
+        let remote = ServerId(1);
+        let down = ServerId(2);
+        let mut overview = ServerSessions::home(sample_overview());
+        overview.push(ServerSessions {
+            server: remote,
+            host: Some("box".to_string()),
+            status: None,
+            sessions: sample_overview(),
+        });
+        overview.push(ServerSessions {
+            server: down,
+            host: Some("gpu".to_string()),
+            status: Some("ssh failed".to_string()),
+            sessions: Vec::new(),
+        });
+        let mut sb = SidebarState::new(true, 28);
+        sb.set_overview(overview, "iskra");
+        let current = |sb: &SidebarState| -> Vec<ServerId> {
+            sb.visible_rows("iskra")
+                .iter()
+                .filter_map(|r| match r {
+                    SidebarRow::Tab {
+                        is_current: true,
+                        server,
+                        ..
+                    } => Some(*server),
+                    _ => None,
+                })
+                .collect()
+        };
+        let rows = sb.visible_rows("iskra");
+        assert_eq!(rows.len(), 11, "{rows:#?}");
+        assert_eq!(current(&sb), vec![ServerId::HOME]);
+        assert!(
+            matches!(&rows[5], SidebarRow::Session { server, host: Some(h), name, .. }
+                if *server == remote && h == "box" && name == "iskra"),
+            "{:?}",
+            rows[5]
+        );
+        assert_eq!(
+            rows[10],
+            SidebarRow::Host {
+                server: down,
+                host: "gpu".to_string(),
+                status: "ssh failed".to_string(),
+            }
+        );
+        assert_eq!(sb.agent_summary_counts(), (0, 2, 2, 0));
+
+        sb.shown = remote;
+        assert_eq!(current(&sb), vec![remote]);
+
+        // The waiting agent under the cursor is the one of the row's server.
+        sb.focus_dock("iskra");
+        for filter in ["", "box", "gpu", "auth", "nope"] {
+            sb.filter = filter.to_string();
+            let rows = sb.visible_rows("iskra");
+            if filter == "box" {
+                assert!(rows.iter().all(|r| r.server() == remote), "{rows:#?}");
+                assert_eq!(rows.len(), 5);
+            }
+            for idx in 0..=rows.len() {
+                sb.selected_idx = idx;
+                let expected = match rows.get(idx) {
+                    Some(SidebarRow::Tab {
+                        server,
+                        waiting_pane,
+                        ..
+                    }) => waiting_pane.map(|p| (*server, p)),
+                    _ => None,
+                };
+                assert_eq!(
+                    sb.selected_waiting_pane("iskra"),
+                    expected,
+                    "mismatch for filter={filter:?} idx={idx}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1083,7 +1338,7 @@ mod tests {
     #[test]
     fn selected_waiting_pane_matches_visible_rows_unfiltered_and_filtered() {
         let mut sb = SidebarState::new(true, 28);
-        sb.set_overview(sample_overview(), "iskra");
+        sb.set_overview(ServerSessions::home(sample_overview()), "iskra");
         sb.focus_dock("iskra");
 
         for filter in ["", "AUTH", "waiting", "ops", "nope"] {
@@ -1092,7 +1347,11 @@ mod tests {
             for idx in 0..=rows.len() {
                 sb.selected_idx = idx;
                 let expected = match rows.get(idx) {
-                    Some(SidebarRow::Tab { waiting_pane, .. }) => *waiting_pane,
+                    Some(SidebarRow::Tab {
+                        server,
+                        waiting_pane,
+                        ..
+                    }) => waiting_pane.map(|p| (*server, p)),
                     _ => None,
                 };
                 assert_eq!(
@@ -1113,7 +1372,7 @@ mod tests {
 
         // First overview lands on the current tab (`TabId(1)`), not row 0 (the session header).
         let ov = sample_overview();
-        sb.set_overview(ov.clone(), "iskra");
+        sb.set_overview(ServerSessions::home(ov.clone()), "iskra");
         assert!(matches!(
             sb.selected_row("iskra"),
             Some(SidebarRow::Tab {
@@ -1135,7 +1394,7 @@ mod tests {
         ));
         let mut shrunk = ov;
         shrunk[0].tabs.remove(0);
-        sb.set_overview(shrunk, "iskra");
+        sb.set_overview(ServerSessions::home(shrunk), "iskra");
         assert!(matches!(
             sb.selected_row("iskra"),
             Some(SidebarRow::Tab {
@@ -1148,12 +1407,15 @@ mod tests {
     #[test]
     fn docked_sidebar_rejects_modified_chords_for_plain_actions() {
         let mut sb = SidebarState::new(true, 28);
-        sb.set_overview(sample_overview(), "iskra");
+        sb.set_overview(ServerSessions::home(sample_overview()), "iskra");
         sb.focus_dock("iskra");
         let plain = InputMods::default();
         // Move to waiting tab (`TabId(2)`).
         sb.handle_key(Key::KeyJ, Some("j"), &plain, "iskra");
-        assert_eq!(sb.selected_waiting_pane("iskra"), Some(PaneId(2)));
+        assert_eq!(
+            sb.selected_waiting_pane("iskra"),
+            Some((ServerId::HOME, PaneId(2)))
+        );
 
         let shift = InputMods {
             shift: true,

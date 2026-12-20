@@ -1062,11 +1062,62 @@ iskra remote build-box --close                 # end a --detach connection
   The clipboard and desktop notifications are on your machine. Opening a hinted file path or
   `file://` link opens it locally, which is a known gap.
 - **Window title:** `iskra [build-box:main]`.
-- **Network:** a dropped connection closes the window; the work continues on the remote. Each
-  frame waits for the previous one's acknowledgement, so on a slow link the frame rate follows
-  the round-trip time. Input is sent immediately. Images (Kitty graphics: `leaf`, `yazi`
-  previews, `icat`) come compressed with zstd, which shrinks screenshots and documents tens of
-  times and photos about 3× ([ADR-0028](adr/0028-compressed-image-chunks-for-remote-clients.md));
-  a local GUI gets them uncompressed.
+- **Network:** a dropped connection closes the window; the work continues on the remote. The
+  master sends keepalives, so a link that died (a laptop suspend, a network change) ends within a
+  minute instead of hanging. Each frame waits for the previous one's acknowledgement, so on a slow
+  link the frame rate follows the round-trip time. Input is sent immediately. Images (Kitty
+  graphics: `leaf`, `yazi` previews, `icat`) come compressed with zstd, which shrinks screenshots
+  and documents tens of times and photos about 3×
+  ([ADR-0028](adr/0028-compressed-image-chunks-for-remote-clients.md)); a local GUI gets them
+  uncompressed.
 - `ISKRA_SSH` overrides the `ssh` program (the e2e smoke uses it with a test config).
+- **`--batch`:** ssh may not prompt (`BatchMode`, a 10 s connect timeout), and the master it
+  opens ends by itself a minute after its last connection closes. The GUI opens other hosts this
+  way (§6.1). A host that needs a password or has an unknown key fails with what to run instead.
 - **Direct stdio bridge (`iskra stdio`):** `iskra stdio [--socket PATH] [--no-spawn]` bridges raw `stdin`/`stdout` bytes directly to the local `iskra-server` Unix socket (auto-spawning a detached daemon unless `--no-spawn` is passed), for tools or custom transports speaking `iskra-proto` directly over `ssh -T <host> iskra stdio`.
+
+### 6.1 Several hosts in one window
+
+One window can show sessions of several machines: its own server, plus the servers of other hosts
+([ADR-0029](adr/0029-one-window-several-servers.md)). One session is on screen at a time; the
+sidebar, the session switcher, the attention queue (`Ctrl+b a`) and the Inbox (`Ctrl+b i`) cover
+every host, so one window watches every agent.
+
+```toml
+[remote]
+hosts = ["build-box", "gpu"]          # connected in the background when the window starts
+```
+
+- **Adding and dropping hosts:** `[remote] hosts`, or at run time the palette's
+  `Host: Connect…` (`connect_host`, asks for a host as `ssh` takes it) and `Host: Disconnect…`
+  (`disconnect_host`). A config reload connects hosts added to the list and drops removed ones;
+  hosts added with `connect_host` stay. A window started with `iskra remote <host>` has that host
+  alone, unless you connect more.
+- **How:** the window runs `iskra remote <host> --detach --batch` for each host and talks to its
+  forwarded socket, so ssh never prompts. Open a host that needs a password or a new host key once
+  from a terminal (`iskra remote <host> --detach`); the window reuses that master. Windows that
+  list the same host share one master. Each host needs the same iskra version as this machine; one
+  on another version is listed with the reason and left alone.
+- **In the sidebar and switcher:** this machine's sessions first, then each host's, named
+  `host:session`. A host that shows nothing has one row saying why (`connecting…`, `lost`, ssh's
+  error, `no sessions`); `Enter` on a host that is lost or unreachable tries again at once. Picking another host's session moves
+  the window there: the window asks that host first and moves only once it answers, so keys keep
+  going where they went until then; picking something else meanwhile gives that switch up. The
+  title reads `iskra [host:session]`.
+- **Which machine an action is on:** a sidebar row's actions (close, new tab, merge worktree,
+  reply keys) and an Inbox item's (approve, answer, reply) go to that row's host. Everything else
+  acts on the host on screen: new sessions, `Open Project…`, fork, review, handoff and `wt finish`
+  (run on that host), send-to-agent (only to an agent on the same host) and Lua actions (each run
+  stays with the host it started on). Agent notifications name the host (`box:work`).
+- **What a host that is not on screen cannot do:** its programs cannot open an `iskra input` /
+  `iskra pick` prompt in the window, set the clipboard (OSC 52), or raise an OSC 9/777
+  notification; they reach you through their agent status, the attention queue and
+  `iskra ask-human`. Answers you give in the Inbox are verified as yours on every host.
+- **When a host goes away:** a lost host is retried with a growing delay (1 s up to 30 s). If it
+  is the one on screen, its last frames stay, dimmed, under a line saying it is gone, and nothing
+  you type goes anywhere; once it is back the window asks for the session it showed. A host's last
+  session ending leaves the window showing that the host has none. Only the window's own server
+  (this machine's, or the host `iskra remote <host>` opened it on) going away, or its last session
+  ending, closes the window. `disconnect_host` on the host on
+  screen takes the window back to its own server first.
+

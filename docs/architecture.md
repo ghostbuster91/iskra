@@ -43,6 +43,8 @@ This document is the map: the design goals and how the processes and crates fit 
 
 **The GUI** (`iskra-gui`) is a thin Wayland client with no PTYs. It receives dirty rows, layout updates and events, shapes and draws them, and sends back raw key events. The server encodes keys with the pane's live Kitty keyboard flags, so the GUI never needs to know what mode a program is in. The GUI starts the server if none is running.
 
+One window can talk to several servers: its own, and the daemons of other hosts reached through `iskra remote` ([ADR-0029](adr/0029-one-window-several-servers.md)). It is attached to one of them, the one whose session is on screen, and is sent frames by that one alone; the others give it their overview, events and Inbox for the sidebar, the attention queue and the Inbox. A server id exists only in the GUI (`servers::ServerId`), never on the wire, and no daemon knows of another. A message about the session on screen (frames, layout, prompts, clipboard) is dropped unless it came from the shown server (`app::hosts::delivery`).
+
 **Geometry belongs to the server.** It computes every pane rectangle and resizes PTYs; the GUI only draws what it is told.
 
 **What a client sees is separate from the layout** ([ADR-0015](adr/0015-pane-views-separate-from-layout.md)). A pane is a PTY, a terminal and a grid of one size; the layout arranges and sizes panes; a view is the set of panes one client is sent frames for. The GUI's view is whatever the layout of its attached session shows. Any client can also watch single panes (`ClientMsg::WatchPane`) and size a session without a window (`ClientMsg::ResizeSession`), with no attach. Every frame built for a pane's live screen goes to all the viewers that follow it.

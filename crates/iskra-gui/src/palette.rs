@@ -17,6 +17,7 @@ use crate::agent_cli::AgentCliKind;
 use crate::input::InputMods;
 use crate::keys::LocalAction;
 use crate::projects::{ProjectEntry, ProjectList, create_preview};
+use crate::servers::ServerId;
 
 /// Clickable row hitbox inside an open `UiModal` (in physical surface pixels).
 #[derive(Debug, Clone, Copy)]
@@ -70,8 +71,12 @@ pub enum ModalOrigin {
     CommandPalette(Vec<PaletteAction>),
     SwitchTheme,
     NewSession,
-    /// Open an existing project session or create a new project directory (ADR-0025).
-    OpenProject(Vec<ProjectEntry>),
+    /// Open an existing project session or create a new project directory (ADR-0025), on the
+    /// server the projects were listed for.
+    OpenProject {
+        server: ServerId,
+        projects: Vec<ProjectEntry>,
+    },
     RenameTab(TabId),
     PopupCommand,
     /// Pick the agent pane that receives a pending "send to agent" payload.
@@ -80,10 +85,20 @@ pub enum ModalOrigin {
     ReplyNote,
     /// Mark notes on this pane to drop.
     ReviewNotes(PaneId),
-    /// Confirm closing this session and everything in it.
-    CloseSession(String),
-    /// Confirm closing this pane or tab (`[terminal] confirm_close`).
-    ConfirmClose(CloseTarget),
+    /// Confirm closing this session of this server, and everything in it.
+    CloseSession {
+        server: ServerId,
+        name: String,
+    },
+    /// Confirm closing this pane or tab of this server (`[terminal] confirm_close`).
+    ConfirmClose {
+        server: ServerId,
+        target: CloseTarget,
+    },
+    /// Type a host to show the sessions of (ADR-0029).
+    ConnectHost,
+    /// Pick a connected host to stop showing; values are server ids.
+    DisconnectHost,
     /// Pick a past toast to copy; values are the toasts' full text.
     ToastHistory,
     /// Pick a past command output or agent reply of `pane` to copy, from the server's listing `list`.
@@ -707,8 +722,9 @@ impl UiModal {
         }
     }
 
-    /// Ask before closing session `name`; the submitted value is `close` to go ahead.
-    pub fn close_session_confirm(name: &str, tabs: usize) -> Self {
+    /// Ask before closing session `name` of `server`, shown as `label`; the submitted value is
+    /// `close` to go ahead.
+    pub fn close_session_confirm(server: ServerId, name: &str, label: &str, tabs: usize) -> Self {
         let what = match tabs {
             1 => "its tab".to_string(),
             n => format!("its {n} tabs"),
@@ -719,9 +735,12 @@ impl UiModal {
             detail: None,
         };
         Self {
-            origin: ModalOrigin::CloseSession(name.to_string()),
+            origin: ModalOrigin::CloseSession {
+                server,
+                name: name.to_string(),
+            },
             kind: ModalKind::Pick(PickModalState::new(
-                format!("Close session “{name}” and {what}?"),
+                format!("Close session “{label}” and {what}?"),
                 None,
                 String::new(),
                 vec![option("close", "Close session"), option("keep", "Keep it")],
@@ -733,7 +752,12 @@ impl UiModal {
 
     /// Ask before closing `target`; the submitted value is `close` to go ahead. `tab` is the
     /// label of the tab to close, and `running` the programs that would end with it, when known.
-    pub fn close_confirm(target: CloseTarget, tab: Option<&str>, running: &[String]) -> Self {
+    pub fn close_confirm(
+        server: ServerId,
+        target: CloseTarget,
+        tab: Option<&str>,
+        running: &[String],
+    ) -> Self {
         let (what, close) = match (target, tab) {
             (CloseTarget::Pane(_), _) => ("pane".to_string(), "Close pane"),
             (CloseTarget::Tab(_), Some(label)) => (format!("tab “{label}”"), "Close tab"),
@@ -760,7 +784,7 @@ impl UiModal {
             detail: None,
         };
         Self {
-            origin: ModalOrigin::ConfirmClose(target),
+            origin: ModalOrigin::ConfirmClose { server, target },
             kind: ModalKind::Pick(PickModalState::new(
                 title,
                 None,
@@ -842,7 +866,8 @@ impl UiModal {
         }
     }
 
-    pub fn open_project_picker(list: ProjectList) -> Self {
+    /// Picker over the projects `list` holds, listed on `server`.
+    pub fn open_project_picker(server: ServerId, list: ProjectList) -> Self {
         let options: Vec<WirePickOption> = list
             .projects
             .iter()
@@ -874,8 +899,51 @@ impl UiModal {
         pick.create_project_base = Some(list.default_dir_display);
         pick.recompute_filter();
         Self {
-            origin: ModalOrigin::OpenProject(list.projects),
+            origin: ModalOrigin::OpenProject {
+                server,
+                projects: list.projects,
+            },
             kind: ModalKind::Pick(pick),
+        }
+    }
+
+    /// Ask for a host to show the sessions of, as `ssh` takes it.
+    pub fn connect_host_input() -> Self {
+        Self {
+            origin: ModalOrigin::ConnectHost,
+            kind: ModalKind::Input(InputModalState {
+                title: "Connect Host".to_string(),
+                placeholder: Some("host, or user@host, as ssh takes it".to_string()),
+                field: TextField::default(),
+                confirm_label: Some("Connect".to_string()),
+                password: false,
+                required: true,
+                refused: false,
+            }),
+        }
+    }
+
+    /// Picker over the hosts the window shows besides its own (`(id, host, state)`); the
+    /// submitted value is the picked one's id.
+    pub fn disconnect_host_picker(hosts: &[(ServerId, String, String)]) -> Self {
+        let options = hosts
+            .iter()
+            .map(|(id, host, state)| WirePickOption {
+                value: id.0.to_string(),
+                label: host.clone(),
+                detail: Some(state.clone()),
+            })
+            .collect();
+        Self {
+            origin: ModalOrigin::DisconnectHost,
+            kind: ModalKind::Pick(PickModalState::new(
+                "Disconnect Host".to_string(),
+                Some("Filter hosts…".to_string()),
+                String::new(),
+                options,
+                false,
+                false,
+            )),
         }
     }
 
@@ -1341,6 +1409,16 @@ fn build_command_palette_entries(
         "Session: Detach".to_string(),
         l("d"),
         PaletteAction::Local(LocalAction::Detach),
+    );
+    push(
+        "Host: Connect…".to_string(),
+        Some("input".to_string()),
+        PaletteAction::Local(LocalAction::ConnectHost),
+    );
+    push(
+        "Host: Disconnect…".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::DisconnectHost),
     );
 
     // Agent Sidebar

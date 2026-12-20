@@ -72,6 +72,10 @@ pub enum LocalAction {
     SessionSwitcher,
     OpenProject,
     SetSessionCwd,
+    /// Ask for a host and show its sessions in this window too (ADR-0029).
+    ConnectHost,
+    /// Pick a connected host and stop showing it.
+    DisconnectHost,
     CommandPalette,
     /// List the toasts shown so far; Enter copies one.
     ToastHistory,
@@ -152,6 +156,8 @@ impl LocalAction {
             | Self::SessionSwitcher
             | Self::OpenProject
             | Self::SetSessionCwd
+            | Self::ConnectHost
+            | Self::DisconnectHost
             | Self::CommandPalette
             | Self::OpenInbox
             | Self::Equalize => Unchanged,
@@ -226,6 +232,8 @@ pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::FinishWorktree => Some(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
         ConfigAction::SessionSwitcher => Some(LocalAction::SessionSwitcher),
         ConfigAction::OpenProject => Some(LocalAction::OpenProject),
+        ConfigAction::ConnectHost => Some(LocalAction::ConnectHost),
+        ConfigAction::DisconnectHost => Some(LocalAction::DisconnectHost),
         ConfigAction::SetSessionCwd => Some(LocalAction::SetSessionCwd),
         ConfigAction::CommandPalette => Some(LocalAction::CommandPalette),
         ConfigAction::ToastHistory => Some(LocalAction::ToastHistory),

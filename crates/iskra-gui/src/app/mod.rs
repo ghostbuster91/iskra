@@ -1,7 +1,8 @@
 //! The GUI's state and behaviour, independent of any window system.
 //!
-//! [`AppCore`] owns the connection to `iskra-server`, the decoded frames, layout, chrome state
-//! and all input handling. It is driven by plain data ([`KeyInput`], [`PointerInput`],
+//! [`AppCore`] owns the connections to the `iskra-server`s the window shows sessions of (its own,
+//! and those of other hosts, ADR-0029), the decoded frames, layout, chrome state and all input
+//! handling. It is driven by plain data ([`KeyInput`], [`PointerInput`],
 //! `ServerMsg`) and asks for anything outside itself (clipboard, window operations,
 //! notifications, child processes) by queueing a [`PlatformEffect`]. The Wayland shell in the
 //! binary feeds it events and carries those effects out.
@@ -24,19 +25,20 @@ use iskra_lua::{
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEvent, WireEventKind, WireImageEncoding, WireInboxSnapshot, WireKeyAction,
-    WireKeyEvent, WireMailDelivery, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireNote, WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply,
-    WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireBlockedKind, WireEvent, WireEventKind, WireImageEncoding, WireKeyAction, WireKeyEvent,
+    WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WireOpenOutcome,
+    WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar,
+    WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
 #[cfg(test)]
 mod headless;
+mod hosts;
 #[cfg(test)]
 mod scenarios;
 
-use crate::agent_cli::{AgentCliDone, AgentCliKind, AgentCliOutcome};
+use crate::agent_cli::{AgentCliDone, AgentCliKind, AgentCliOutcome, CliRunner};
 use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
@@ -44,7 +46,7 @@ use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, Shader
 use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
 use crate::focus_history::FocusHistory;
 use crate::images::ImageAssembler;
-use crate::inbox::{InboxCommand, InboxHitbox, InboxItem, InboxState};
+use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxState};
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, config_action_to_local,
@@ -66,6 +68,7 @@ use crate::renderer::{
     tab_bar_height,
 };
 use crate::selection::SelectionMode;
+use crate::servers::{ServerId, Servers};
 use crate::sidebar::{
     SidebarCommand, SidebarHitbox, SidebarRow, SidebarState, SidebarTarget, preview_lines,
     tab_agent_pane,
@@ -130,22 +133,43 @@ pub enum PendingRequest {
     AddNote { pane: PaneId },
     /// Notes dropped from a pane.
     DropNotes { pane: PaneId },
-    /// A paste into an agent pane.
+    /// A paste into an agent pane of `server`.
     AgentSend {
+        server: ServerId,
         target: agent_send::AgentCandidate,
         notes: Option<NotesSend>,
     },
     /// A run of a Lua action waits for this answer (ADR-0023).
     Lua(TaskId),
-    /// Refresh the Inbox modal and/or bottom-bar badge count.
-    QueryInbox,
-    /// Mutation triggered from the Inbox modal (answer/dismiss question, mail reply/dismiss/read).
-    InboxAction(&'static str),
-    /// A close that goes ahead only when nothing is running in its target.
-    Close(CloseTarget),
+    /// This server's part of the Inbox modal and the bottom-bar badge count.
+    QueryInbox(ServerId),
+    /// Mutation triggered from the Inbox modal (answer/dismiss question, mail reply/dismiss/read)
+    /// on an item of this server.
+    InboxAction(ServerId, &'static str),
+    /// A close on this server that goes ahead only when nothing is running in its target.
+    Close(ServerId, CloseTarget),
     /// A command started in a new pane (`[commands.*]`, `Popup: Run Command…`).
     SpawnCommand,
 }
+
+/// The window asked another server (or the shown one, after its connection came back) for a
+/// session and waits for its `Attached` before it shows that server (ADR-0029, point 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSwitch {
+    pub server: ServerId,
+    pub session: String,
+}
+
+/// `Ctrl+b a` asked every connected server for its attention queue; it goes on with the answers
+/// it has, and each silent server's last known queue, at `deadline`.
+#[derive(Debug, Clone)]
+pub struct AttentionCollect {
+    pub waiting: Vec<ServerId>,
+    pub deadline: Instant,
+}
+
+/// How long `Ctrl+b a` waits for a slow server's attention queue before using its last one.
+pub const ATTENTION_WAIT: Duration = Duration::from_millis(400);
 
 /// What Lua actions changed about this window's look (`iskra.window.*`), over the config's.
 /// A config reload clears it.
@@ -155,9 +179,9 @@ pub struct WindowOverride {
     pub theme_base: Option<ThemePalette>,
     /// Whether this window changed the daemon's global theme since `theme_base` was captured.
     pub theme_global_dirty: bool,
-    /// Session name if the active theme override was applied with `scope = "session"`;
-    /// `None` when no per-session override is held.
-    pub theme_session: Option<String>,
+    /// The server and session name if the active theme override was applied with
+    /// `scope = "session"`; `None` when no per-session override is held.
+    pub theme_session: Option<(ServerId, String)>,
     /// Laid over the config's `[theme.chrome]`.
     pub chrome: ChromeOverrides,
     /// The shader file in place of the config's (`Some(None)`: none).
@@ -266,6 +290,7 @@ const SIDEBAR_RESIZE_STEP_COLS: i16 = 2;
 /// A desktop notification shown for an agent, kept until clicked, closed, or stale.
 #[derive(Debug, Clone)]
 pub struct AgentNotice {
+    pub server: ServerId,
     pub pane: PaneId,
     pub session_name: String,
     pub state: WireAgentState,
@@ -274,7 +299,9 @@ pub struct AgentNotice {
 }
 
 /// Notifications only fire for state changes this recent, so the first status event after
-/// the GUI starts doesn't announce an agent that has been waiting for an hour.
+/// the GUI starts doesn't announce an agent that has been waiting for an hour. The age is taken
+/// on the server's own clock (the event's time against the state's), so a machine whose clock is
+/// off does not lose its notifications (ADR-0029, point 16).
 pub const AGENT_NOTIFY_MAX_AGE_MS: u64 = 10_000;
 
 /// Theme in effect before the theme picker opened, and the theme currently previewed.
@@ -325,6 +352,8 @@ pub enum ThemeWorkerEvent {
 }
 
 pub struct AgentSendPrepared {
+    /// The server shown when the send started: the paste goes there, also after a switch.
+    pub server: ServerId,
     pub target: agent_send::AgentCandidate,
     pub result: Result<String, String>,
     pub notes: Option<NotesSend>,
@@ -391,8 +420,6 @@ pub struct AppCore {
     /// Runs of actions waiting for the answer to a prompt they opened; only one can be the
     /// open modal.
     pub lua_prompts: Vec<TaskId>,
-    /// Server-side event filters currently subscribed via `ClientMsg::SubscribeEvents`.
-    pub subscribed_event_filters: Vec<String>,
     /// Sliding 1-second window `(start, count)` bounding Lua event handler bursts.
     lua_event_burst: (Instant, u32),
     /// When the rate-limited `"Lua events busy"` toast was last shown.
@@ -411,13 +438,25 @@ pub struct AppCore {
     /// The compositor asked for that frame sooner than `[shader] max_fps` allows: draw it then.
     pub shader_frame_due: Option<Instant>,
     pub text: TextEngine,
-    pub client: ServerClient,
+    /// The servers the window shows sessions of, and which one is on screen (ADR-0029). A bare
+    /// `PaneId`, `TabId` or session name in `AppCore` is one of the shown server's.
+    pub servers: Servers,
+    /// A session on another server was asked for and its `Attached` has not come yet.
+    pub pending_switch: Option<PendingSwitch>,
+    /// The shown server is unreachable or has no session to show: what the window says over its
+    /// last frames, which take no input meanwhile.
+    pub shown_notice: Option<String>,
+    /// The server `disconnect_host` was asked to drop while it was shown: it goes once the window
+    /// shows another.
+    pub pending_disconnect: Option<ServerId>,
+    /// `Ctrl+b a` waiting for the servers' attention queues.
+    pub attention_collect: Option<AttentionCollect>,
+    /// The server each running Lua action belongs to: the one shown when it started
+    /// (ADR-0029, point 15).
+    lua_task_server: HashMap<TaskId, ServerId>,
     pub session_name: String,
     /// Optional root directory of the attached session (ADR-0025).
     pub session_cwd: Option<String>,
-    /// Set when attached through `iskra remote <host>` (ADR-0014): shown in the window title,
-    /// and send-to-agent never spills into local context files the remote agent can't read.
-    pub remote_host: Option<String>,
     /// See [`AppInit::server_log`].
     pub server_log: Option<PathBuf>,
     pub focused_pane: Option<PaneId>,
@@ -440,8 +479,10 @@ pub struct AppCore {
     pub modal: Option<UiModal>,
     /// Unified Inbox modal (`Ctrl+b i`), when open.
     pub inbox: Option<InboxState>,
-    /// Count of queued human questions + unread/pending mail shown in the bottom bar when > 0.
+    /// Count of queued human questions + unread/pending mail shown in the bottom bar when > 0,
+    /// over every server.
     pub inbox_badge_count: usize,
+    /// The sidebar or switcher wants every server's `OverviewUpdate`s.
     pub overview_subscribed: bool,
     pub pending_focus_moves: VecDeque<bool>,
     pub kitty_flags: u8,
@@ -481,14 +522,13 @@ pub struct AppCore {
     pub toast: Option<Toast>,
     /// Every toast shown so far (capped), for the history picker.
     pub toast_log: ToastLog,
-    /// `NextAttention` sent `QueryAttention`; the next `AttentionQueue` reply is ours to act on.
-    pub attention_jump_pending: bool,
     /// "Send to agent" in flight: waiting for the output text, an overview, or the picker.
     pub agent_send: Option<PendingAgentSend>,
     /// For `LastPane`, and to prefer the last-used agent.
     pub focus_history: FocusHistory,
-    /// Last waiting-agent preview capture requested `(pane, when)` (refreshed about once a second).
-    pub preview_captured: Option<(PaneId, Instant)>,
+    /// Last waiting-agent preview capture requested `((server, pane), when)` (refreshed about once
+    /// a second).
+    pub preview_captured: Option<((ServerId, PaneId), Instant)>,
     /// Last redraw driven only by "time in state" labels ageing.
     pub agent_clock_tick: Instant,
     /// `Some(actions supported)` once the notification service answered.
@@ -508,11 +548,11 @@ pub struct AppCore {
     pub theme_commit_pending: Option<(String, ThemePalette)>,
     /// Avoids spamming `RequestResync` when multiple partial frames arrive for an absent pane.
     pub resync_requested: bool,
-    /// Last effective `(state, state_since_ms)` per pane seen on the event stream.
-    pub agent_seen: HashMap<PaneId, (WireAgentState, u64)>,
-    /// Shown agent notifications by server id, and the one per pane.
+    /// Last effective `(state, state_since_ms)` per pane of each server seen on the event stream.
+    pub agent_seen: HashMap<(ServerId, PaneId), (WireAgentState, u64)>,
+    /// Shown agent notifications by notification id, and the one per pane of each server.
     pub agent_notices: HashMap<u32, AgentNotice>,
-    pub pane_notice: HashMap<PaneId, u32>,
+    pub pane_notice: HashMap<(ServerId, PaneId), u32>,
     /// Notifications sent but not yet assigned an id, by local tag.
     pub pending_notices: HashMap<u64, AgentNotice>,
     pub next_notice_tag: u64,
@@ -558,10 +598,14 @@ pub struct AppInit {
     /// have read this file (it was named explicitly) or cannot (a `config.lua`, ADR-0022).
     /// Never for a config that failed to load, whose defaults would replace good settings.
     pub send_server_config: bool,
-    /// A fresh connection; `start` performs the handshake on it.
+    /// A fresh connection to the window's home server; `start` performs the handshake on it.
     pub client: ServerClient,
+    /// The socket `client` is connected to.
+    pub socket: PathBuf,
+    /// How `iskra` CLI work for the home server runs.
+    pub runner: CliRunner,
     pub session_name: String,
-    /// The host when attached through `iskra remote` ([`AppCore::remote_host`]).
+    /// The host when attached through `iskra remote` (ADR-0014): the home server is there.
     pub remote_host: Option<String>,
     /// The log of the daemon behind `client` when it is on this machine and iskra started it
     /// (ADR-0021); named when the daemon goes away.
@@ -594,9 +638,9 @@ fn server_config_msg(config: &Config, theme: bool, remote: bool) -> Option<Clien
     })
 }
 
-/// Server event filters the GUI subscribes to: its own baseline (`status.changed`,
-/// `status.stalled`, `pane.exited`, `inbox`, `mail`) plus any extra filters registered by
-/// `iskra.on(...)` in `config.lua`.
+/// Server event filters the GUI subscribes to on a server: its own baseline (`status.changed`,
+/// `status.stalled`, `pane.exited`, `inbox`, `mail`), plus, on the shown server only, any extra
+/// filters registered by `iskra.on(...)` in `config.lua` (ADR-0029, point 15).
 fn compute_event_filters(lua: Option<&LuaRuntime>) -> Vec<String> {
     let mut set = std::collections::BTreeSet::from([
         "inbox".to_string(),
@@ -642,6 +686,8 @@ impl AppCore {
             config_files,
             send_server_config,
             mut client,
+            socket,
+            runner,
             session_name,
             remote_host,
             server_log,
@@ -675,6 +721,7 @@ impl AppCore {
         client.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
         })?;
+        let _ = client.send(&ClientMsg::IdentifyWindow);
         // Through `iskra remote` the pixels cross a network: ask for them compressed before the
         // first frame brings any (ADR-0028). Locally raw pixels are cheaper than compressing.
         if remote_host.is_some() {
@@ -694,12 +741,17 @@ impl AppCore {
         })?;
         // Agent status changes across every session drive desktop notifications, plus any extra
         // filters registered by `iskra.on(...)` in `config.lua`.
-        let subscribed_event_filters = compute_event_filters(lua.as_ref());
+        let event_filters = compute_event_filters(lua.as_ref());
         let _ = client.send(&ClientMsg::SubscribeEvents {
             enabled: true,
             session: None,
-            filters: subscribed_event_filters.clone(),
+            filters: event_filters.clone(),
         });
+        let mut servers = Servers::new(client, socket, remote_host.clone(), runner);
+        if let Some(home) = servers.get_mut(ServerId::HOME) {
+            home.event_filters = event_filters;
+            home.last_session = Some(session_name.clone());
+        }
 
         let (init_cols, init_rows) = init_viewport.grid(init_viewport.bounds());
         let fallback_frame = Frame::blank(
@@ -734,7 +786,6 @@ impl AppCore {
             lua_generation: 0,
             next_lua_task: 0,
             lua_prompts: Vec::new(),
-            subscribed_event_filters,
             lua_event_burst: (Instant::now(), 0),
             lua_event_busy_toast_at: None,
             window_override: WindowOverride::default(),
@@ -746,10 +797,14 @@ impl AppCore {
             shader_frame_pending: false,
             shader_frame_due: None,
             text,
-            client,
+            servers,
+            pending_switch: None,
+            shown_notice: None,
+            pending_disconnect: None,
+            attention_collect: None,
+            lua_task_server: HashMap::new(),
             session_name,
             session_cwd: None,
-            remote_host,
             server_log,
             focused_pane: None,
             layout: None,
@@ -761,7 +816,6 @@ impl AppCore {
             fallback_frame,
             tab_hitboxes: Vec::new(),
             sidebar_hitboxes: Vec::new(),
-            attention_jump_pending: false,
             agent_send: None,
             focus_history: FocusHistory::default(),
             preview_captured: None,
@@ -842,6 +896,11 @@ impl AppCore {
         };
         core.spawn_theme_catalog_refresh();
         core.load_custom_shader();
+        if core.uses_config_hosts() {
+            for host in core.config.remote.hosts.clone() {
+                core.add_host(host, true);
+            }
+        }
         Ok(core)
     }
 
@@ -853,7 +912,7 @@ impl AppCore {
             self.keys.cancel_leader();
             self.on_modifiers(InputMods::default());
         }
-        let _ = self.client.send(&ClientMsg::WindowFocus { focused });
+        self.send(&ClientMsg::WindowFocus { focused });
         self.request_redraw();
         if changed {
             let session = self.layout.as_ref().map(|l| l.session.0);
@@ -949,101 +1008,33 @@ impl AppCore {
         self.tick_agent_clock();
         self.sync_lua_prompts();
         self.sync_held_view();
+        self.retry_servers(now);
     }
 
-    /// Ask the server to hold this client's view of the pane Copy Mode is in, so output does
-    /// not move the text being read, and to let go of a pane Copy Mode left. Runs every turn.
-    /// Call it sooner, before sending anything that takes the view to the bottom (a paste, a
-    /// key for the pane, leaving Copy Mode for the bottom): the bottom is held otherwise, and
-    /// output arriving before the hold ends would leave the client short of it.
+    /// Ask the shown server to hold this client's view of the pane Copy Mode is in, so output
+    /// does not move the text being read, and to let go of a pane Copy Mode left. Runs every
+    /// turn. Call it sooner, before sending anything that takes the view to the bottom (a
+    /// paste, a key for the pane, leaving Copy Mode for the bottom): the bottom is held
+    /// otherwise, and output arriving before the hold ends would leave the client short of it.
+    /// A hold is let go of before the window leaves its server (`complete_switch`).
     fn sync_held_view(&mut self) {
         let want = self.copy_mode.as_ref().map(|cm| cm.pane);
         if want == self.held_view {
             return;
         }
         if let Some(pane) = self.held_view {
-            let _ = self.client.send(&ClientMsg::HoldView { pane, hold: false });
+            self.send(&ClientMsg::HoldView { pane, hold: false });
         }
         if let Some(pane) = want {
-            let _ = self.client.send(&ClientMsg::HoldView { pane, hold: true });
+            self.send(&ClientMsg::HoldView { pane, hold: true });
         }
         self.held_view = want;
     }
 
-    /// Paste `text` into `pane`, which takes this client back to its bottom.
+    /// Paste `text` into `pane` of the shown server, which takes this client back to its bottom.
     fn paste_into_pane(&mut self, pane: PaneId, text: String) {
         self.sync_held_view();
-        let _ = self.client.send(&ClientMsg::Paste { pane, text });
-    }
-
-    /// The server socket is readable: handle everything it sent. Returns `false` once the
-    /// connection is finished (closed or broken) and `exit` is set; `socket_path` is only
-    /// for the message printed then.
-    pub fn read_server(&mut self, socket_path: &Path) -> bool {
-        let ipc_t0 = if self.debug_render {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        self.incoming.clear();
-        match self.client.read_messages(&mut self.incoming) {
-            Ok(eof) => {
-                let mut msgs = std::mem::take(&mut self.incoming);
-                let count = msgs.len();
-                for msg in msgs.drain(..) {
-                    self.handle_server_msg(msg);
-                }
-                self.incoming = msgs;
-                if let Some(t0) = ipc_t0 {
-                    self.last_ipc_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    self.last_ipc_msgs += count;
-                }
-                if eof {
-                    if !self.detach_requested && !self.exit {
-                        self.report_server_gone(socket_path, None);
-                        self.exit_error = true;
-                    }
-                    self.exit = true;
-                    return false;
-                }
-                true
-            }
-            // A daemon that dies with our frames unread resets the connection instead of
-            // closing it, so this is how a crash usually arrives.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::UnexpectedEof
-                ) =>
-            {
-                if !self.detach_requested && !self.exit {
-                    self.report_server_gone(socket_path, Some(&err));
-                    self.exit_error = true;
-                }
-                self.exit = true;
-                false
-            }
-            Err(err) => {
-                eprintln!(
-                    "iskra-gui: IPC error on {}: {err} (protocol mismatch with running iskra-server?)",
-                    socket_path.display()
-                );
-                self.exit_error = true;
-                self.exit = true;
-                false
-            }
-        }
-    }
-
-    /// Writing to the server failed, which ends the GUI like a failed read does.
-    pub fn server_write_failed(&mut self, socket_path: &Path, err: &io::Error) {
-        if !self.detach_requested && !self.exit {
-            self.report_server_gone(socket_path, Some(err));
-        }
-        self.exit_error = true;
-        self.exit = true;
+        self.send(&ClientMsg::Paste { pane, text });
     }
 
     /// The server closed the connection without being asked to. The window is about to go,
@@ -1060,7 +1051,8 @@ impl AppCore {
             "iskra-gui: server at {} closed the connection unexpectedly{cause}.{log_hint}",
             socket_path.display()
         );
-        let (summary, body) = match &self.remote_host {
+        let home_host = self.servers.home().and_then(|h| h.host.clone());
+        let (summary, body) = match &home_host {
             Some(host) => (
                 format!("iskra lost its server on {host}"),
                 "The connection closed. Sessions keep running if the daemon is still up."
@@ -1246,12 +1238,22 @@ impl AppCore {
                     self.mouse_drag = None;
                     self.send_resize();
                 }
-                if sync_server
-                    && let Some(msg) =
-                        server_config_msg(&self.config, theme_changed, self.remote_host.is_some())
-                {
-                    let _ = self.client.send(&msg);
+                if sync_server {
+                    // Every server that has this window's config gets the change: a remote
+                    // daemon only the colors, when they changed.
+                    let configured: Vec<(ServerId, bool)> = self
+                        .servers
+                        .iter()
+                        .filter(|srv| srv.configured)
+                        .map(|srv| (srv.id, srv.host.is_some()))
+                        .collect();
+                    for (id, remote) in configured {
+                        if let Some(msg) = server_config_msg(&self.config, theme_changed, remote) {
+                            self.send_to(id, &msg);
+                        }
+                    }
                 }
+                self.sync_config_hosts();
                 let warn_note = if warnings.is_empty() {
                     String::new()
                 } else {
@@ -1535,7 +1537,7 @@ impl AppCore {
     /// Closing the window detaches; the session keeps running in the server.
     pub fn close_window(&mut self) {
         self.detach_requested = true;
-        let _ = self.client.send(&ClientMsg::Detach);
+        self.send(&ClientMsg::Detach);
         self.exit = true;
     }
 
@@ -1803,7 +1805,7 @@ impl AppCore {
                 }
                 if self.last_link_query != Some((pane, row, query_col)) {
                     self.last_link_query = Some((pane, row, query_col));
-                    let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                    self.send(&ClientMsg::QueryHyperlink {
                         pane,
                         row,
                         col: query_col,
@@ -1836,13 +1838,19 @@ impl AppCore {
         self.update_pointer_cursor();
     }
 
+    /// Subscribe every connected server to its overview while the sidebar or switcher shows
+    /// them, and only then.
     pub fn sync_overview_subscription(&mut self) {
         let wanted = self.sidebar.needs_subscription();
-        if wanted != self.overview_subscribed {
-            self.overview_subscribed = wanted;
-            let _ = self
-                .client
-                .send(&ClientMsg::SubscribeOverview { enabled: wanted });
+        self.overview_subscribed = wanted;
+        for id in self.servers.up() {
+            let changed = self
+                .servers
+                .get_mut(id)
+                .is_some_and(|s| std::mem::replace(&mut s.overview_subscribed, wanted) != wanted);
+            if changed {
+                self.send_to(id, &ClientMsg::SubscribeOverview { enabled: wanted });
+            }
         }
     }
 
@@ -1873,7 +1881,7 @@ impl AppCore {
     /// the sidebar. A session row names no
     /// tab, and must not stand for the pane the focus came from.
     fn dispatch_on_selected_tab(&mut self, local: LocalAction) {
-        let Some(tab) = self.sidebar.selected_tab(&self.session_name) else {
+        let Some((server, tab)) = self.sidebar.selected_tab(&self.session_name) else {
             self.show_toast(
                 "Sidebar",
                 "select a tab, not a session",
@@ -1884,11 +1892,29 @@ impl AppCore {
         let active = tab.active_pane;
         let agent = tab_agent_pane(tab);
         let notes = self.notes_pane_in(tab);
+        // Output and notes go to an agent of the same machine (ADR-0029, point 14).
+        let pastes = matches!(
+            local,
+            LocalAction::SendLastOutputToAgent
+                | LocalAction::SendReplyNotes
+                | LocalAction::ReviewReplyNotes
+                | LocalAction::ClearReplyNotes
+        );
+        if pastes && server != self.servers.shown {
+            self.show_toast(
+                "Sidebar",
+                "that tab is on another host; show it first",
+                Duration::from_millis(2200),
+            );
+            return;
+        }
         match local {
             LocalAction::CloseTab => self.close_selected_row(),
-            LocalAction::AgentCli(kind) => self
-                .effects
-                .push(PlatformEffect::RunAgentCli { kind, pane: agent }),
+            LocalAction::AgentCli(kind) => self.effects.push(PlatformEffect::RunAgentCli {
+                server,
+                kind,
+                pane: agent,
+            }),
             LocalAction::SendLastOutputToAgent => self.start_agent_send(active, None, None),
             LocalAction::SendReplyNotes => self.send_reply_notes(notes),
             LocalAction::ReviewReplyNotes => self.review_reply_notes(notes),
@@ -1900,16 +1926,22 @@ impl AppCore {
     /// Close the tab selected in the sidebar, or ask whether to close the selected session.
     fn close_selected_row(&mut self) {
         match self.sidebar.selected_row(&self.session_name) {
-            Some(SidebarRow::Tab { tab_id, .. }) => {
-                self.request_close(CloseTarget::Tab(tab_id));
+            Some(SidebarRow::Tab { server, tab_id, .. }) => {
+                self.request_close(server, CloseTarget::Tab(tab_id));
             }
             Some(SidebarRow::Session {
-                name, tab_count, ..
+                server,
+                name,
+                tab_count,
+                ..
             }) => {
-                self.modal = Some(UiModal::close_session_confirm(&name, tab_count));
+                let label = self.session_label(server, &name);
+                self.modal = Some(UiModal::close_session_confirm(
+                    server, &name, &label, tab_count,
+                ));
                 self.request_redraw();
             }
-            None => {}
+            Some(SidebarRow::Host { .. }) | None => {}
         }
     }
 
@@ -1929,12 +1961,15 @@ impl AppCore {
         }
     }
 
-    /// Focus the agent after the current one in the server's attention order (wrapping),
-    /// switching sessions when it lives elsewhere.
-    pub fn jump_to_attention(&mut self, items: &[AttentionItem]) {
-        let current = self
-            .focused_pane
-            .and_then(|fp| items.iter().position(|it| it.pane == fp));
+    /// Focus the agent after the current one in the attention order of every server (wrapping),
+    /// switching sessions, or servers, when it lives elsewhere.
+    pub fn jump_to_attention(&mut self, items: &[(ServerId, AttentionItem)]) {
+        let shown = self.servers.shown;
+        let current = self.focused_pane.and_then(|fp| {
+            items
+                .iter()
+                .position(|(srv, it)| *srv == shown && it.pane == fp)
+        });
         let next = match current {
             Some(i) => items
                 .iter()
@@ -1953,17 +1988,18 @@ impl AppCore {
             self.show_toast("Agents", body, Duration::from_millis(1400));
             return;
         };
-        let (session, pane) = (target.session_name.clone(), target.pane);
-        self.focus_pane_in(&session, pane);
+        let (server, session, pane) = (target.0, target.1.session_name.clone(), target.1.pane);
+        self.focus_pane_on(server, &session, pane);
     }
 
     /// Focus the pane focused before this one, in whichever tab or session it is.
     fn focus_last_pane(&mut self) {
+        let shown = self.servers.shown;
         let last = self
             .focus_history
-            .last_before(self.focused_pane)
-            .map(|(pane, session)| (pane, session.to_string()));
-        let Some((pane, session)) = last else {
+            .last_before(self.focused_pane.map(|p| (shown, p)))
+            .map(|(server, pane, session)| (server, pane, session.to_string()));
+        let Some((server, pane, session)) = last else {
             self.show_toast(
                 "Last pane",
                 "No other pane yet",
@@ -1972,33 +2008,47 @@ impl AppCore {
             return;
         };
         // A popup keeps the focus over every tab of its session.
-        if session == self.session_name && self.has_floating_popup() {
+        if server == shown && session == self.session_name && self.has_floating_popup() {
             self.show_toast("Last pane", "Close the popup first", Duration::from_secs(2));
             return;
         }
-        self.focus_pane_in(&session, pane);
+        self.focus_pane_on(server, &session, pane);
     }
 
     /// Send `ClientMsg::FocusPane` while keeping `pending_focus_moves` aligned with the server's
     /// `ServerMsg::FocusMoved` reply.
     fn send_focus_pane(&mut self, pane: PaneId) {
         self.pending_focus_moves.push_back(false);
-        let _ = self.client.send(&ClientMsg::FocusPane { pane });
+        self.send(&ClientMsg::FocusPane { pane });
     }
 
-    /// Show `pane` (in `session`) in this window, switching session when needed.
+    /// Show `pane` (in `session` of the shown server) in this window, switching session when
+    /// needed.
     pub fn focus_pane_in(&mut self, session: &str, pane: PaneId) {
+        let shown = self.servers.shown;
+        self.focus_pane_on(shown, session, pane);
+    }
+
+    /// Show `pane` (in `session` of `server`) in this window, switching session, or server,
+    /// when needed.
+    pub fn focus_pane_on(&mut self, server: ServerId, session: &str, pane: PaneId) {
         self.mouse_drag = None;
         self.copy_mode = None;
         if self.sidebar.captures_keys() {
             self.sidebar.focus_pane();
             self.sync_overview_subscription();
         }
+        if server != self.servers.shown || self.shown_notice.is_some() {
+            self.show_session_on(server, session.to_string(), false, None, Some(pane));
+            self.request_redraw();
+            return;
+        }
+        self.cancel_pending_switch();
         // Focus first so the session arrives already showing the target pane.
         self.send_focus_pane(pane);
         if session != self.session_name {
             let viewport = self.viewport();
-            let _ = self.client.send(&ClientMsg::SwitchSession {
+            self.send(&ClientMsg::SwitchSession {
                 session: session.to_string(),
                 create_if_missing: false,
                 cwd: None,
@@ -2008,7 +2058,8 @@ impl AppCore {
         self.request_redraw();
     }
 
-    pub fn handle_server_event(&mut self, ev: WireEvent) {
+    /// An event `from` a server. Lua handlers hear only the shown server's (ADR-0029, point 15).
+    pub fn handle_server_event(&mut self, from: ServerId, ev: WireEvent) {
         match &ev.kind {
             // Hidden (test-harness) sessions never notify.
             WireEventKind::ProgramStatusChanged { .. } if ev.session_hidden => {}
@@ -2016,29 +2067,34 @@ impl AppCore {
                 pane, effective, ..
             } => {
                 let session = ev.session_name.clone().unwrap_or_default();
-                self.on_agent_status(*pane, session, effective.as_deref().cloned());
+                let effective = effective.as_deref().cloned();
+                self.on_agent_status(from, *pane, session, effective, ev.timestamp_ms);
                 if self.inbox.is_some() {
-                    self.refresh_inbox();
+                    self.refresh_inbox_on(from);
                 }
             }
             WireEventKind::ProgramStatusStalled { .. } if !ev.session_hidden => {
                 if self.inbox.is_some() {
-                    self.refresh_inbox();
+                    self.refresh_inbox_on(from);
                 }
             }
             WireEventKind::HumanQuestionAdded {
                 title, question, ..
             } => {
-                self.refresh_inbox();
+                self.refresh_inbox_on(from);
                 if !self.focused && self.config.notifications.agents {
                     let summary = title
                         .as_deref()
                         .filter(|t| !t.is_empty())
                         .map(|t| format!("Question: {t}"))
                         .unwrap_or_else(|| "Agent has a question".to_string());
+                    let body = match self.servers.prefix(from) {
+                        Some(host) => format!("{question}\non {host}"),
+                        None => question.clone(),
+                    };
                     self.effects.push(PlatformEffect::Notify(Notification {
                         summary,
-                        body: question.clone(),
+                        body,
                         actions: vec![("default".to_string(), "Show".to_string())],
                         urgency: Urgency::Critical,
                         tag: None,
@@ -2049,10 +2105,21 @@ impl AppCore {
             | WireEventKind::MailSent { .. }
             | WireEventKind::MailDelivered { .. }
             | WireEventKind::MailUpdated { .. } => {
-                self.refresh_inbox();
+                self.refresh_inbox_on(from);
             }
             WireEventKind::PaneExited { pane, .. } => {
                 let pane = *pane;
+                // Kept per server: forget this server's pane alone.
+                self.agent_seen.remove(&(from, pane));
+                self.focus_history.forget(from, pane);
+                self.close_agent_notice(from, pane);
+                if self.inbox.is_some() {
+                    self.refresh_inbox_on(from);
+                }
+                if from != self.servers.shown {
+                    return;
+                }
+                // Kept for the session on screen.
                 self.reply_notes.remove(&pane);
                 self.notes_sending.remove(&pane);
                 self.pending_requests.retain(|_, r| match r {
@@ -2065,14 +2132,11 @@ impl AppCore {
                     // The action hears of it from the daemon.
                     PendingRequest::AgentSend { .. }
                     | PendingRequest::Lua(_)
-                    | PendingRequest::QueryInbox
-                    | PendingRequest::InboxAction(_)
-                    | PendingRequest::Close(_)
+                    | PendingRequest::QueryInbox(_)
+                    | PendingRequest::InboxAction(..)
+                    | PendingRequest::Close(..)
                     | PendingRequest::SpawnCommand => true,
                 });
-                if self.inbox.is_some() {
-                    self.refresh_inbox();
-                }
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
                     if self
@@ -2092,47 +2156,48 @@ impl AppCore {
                     self.modal = None;
                     self.request_redraw();
                 }
-                self.agent_seen.remove(&pane);
-                self.focus_history.forget(pane);
                 self.pane_progress.remove(&pane);
-                self.close_agent_notice(pane);
             }
             _ => {}
         }
-        if !ev.session_hidden {
+        if from == self.servers.shown && !ev.session_hidden {
             self.dispatch_lua_server_event(&ev);
         }
     }
 
-    pub fn close_agent_notice(&mut self, pane: PaneId) {
-        if let Some(id) = self.pane_notice.remove(&pane) {
+    pub fn close_agent_notice(&mut self, server: ServerId, pane: PaneId) {
+        if let Some(id) = self.pane_notice.remove(&(server, pane)) {
             self.agent_notices.remove(&id);
             self.activation_tokens.remove(&id);
             self.effects.push(PlatformEffect::CloseNotification(id));
         }
-        self.pending_notices.retain(|_, n| n.pane != pane);
+        self.pending_notices
+            .retain(|_, n| !(n.server == server && n.pane == pane));
     }
 
-    /// Track each pane's effective agent state; on entering a notifying state while the window
-    /// is unfocused, show a desktop notification. Any state change retires the previous one.
+    /// Track the effective agent state of each pane of each server; on entering a notifying
+    /// state while the window is unfocused, show a desktop notification. Any state change
+    /// retires the previous one. `event_ms` is when the server saw the change, on its clock.
     pub fn on_agent_status(
         &mut self,
+        server: ServerId,
         pane: PaneId,
         session_name: String,
         effective: Option<WireAgentStatus>,
+        event_ms: u64,
     ) {
         let now = effective
             .as_ref()
             .filter(|st| st.state != WireAgentState::Idle)
             .map(|st| (st.state, st.state_since_ms));
         let prev = match now {
-            Some(v) => self.agent_seen.insert(pane, v),
-            None => self.agent_seen.remove(&pane),
+            Some(v) => self.agent_seen.insert((server, pane), v),
+            None => self.agent_seen.remove(&(server, pane)),
         };
         if prev == now {
             return;
         }
-        self.close_agent_notice(pane);
+        self.close_agent_notice(server, pane);
         let (Some(st), Some((state, since_ms))) = (effective, now) else {
             return;
         };
@@ -2140,7 +2205,7 @@ impl AppCore {
         if self.focused
             || !cfg.agents
             || !cfg.agent_states.contains(&state)
-            || unix_now_ms().saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS
+            || event_ms.saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS
         {
             return;
         }
@@ -2148,7 +2213,8 @@ impl AppCore {
             && st.kind == Some(WireBlockedKind::Permission))
         .then(|| self.config.approval_keys(st.app.as_deref()).approve)
         .flatten();
-        let (summary, body) = agent_notification_text(&st, &session_name);
+        let label = self.session_label(server, &session_name);
+        let (summary, body) = agent_notification_text(&st, &label);
         let mut actions = vec![
             ("default".to_string(), "Show".to_string()),
             ("focus".to_string(), "Show".to_string()),
@@ -2173,6 +2239,7 @@ impl AppCore {
         self.pending_notices.insert(
             tag,
             AgentNotice {
+                server,
                 pane,
                 session_name,
                 state,
@@ -2196,24 +2263,23 @@ impl AppCore {
         self.request_redraw();
     }
 
-    /// Handle an asynchronous reply from `iskra projects list` / `iskra projects mkdir`.
-    pub fn handle_project_worker_event(&mut self, ev: ProjectWorkerEvent) {
+    /// Handle an asynchronous reply from `iskra projects list` / `iskra projects mkdir`, run for
+    /// `server`.
+    pub fn handle_project_worker_event(&mut self, server: ServerId, ev: ProjectWorkerEvent) {
+        if self.servers.get(server).is_none() {
+            return;
+        }
         match ev {
             ProjectWorkerEvent::Listed(Ok(list)) => {
-                self.modal = Some(UiModal::open_project_picker(list));
+                self.modal = Some(UiModal::open_project_picker(server, list));
             }
             ProjectWorkerEvent::Listed(Err(msg)) => {
                 self.show_toast("Open project failed", msg, Duration::from_secs(5));
             }
             ProjectWorkerEvent::Created(Ok(created)) => {
-                let session = self.pick_project_session_name(&created.name);
-                let viewport = self.viewport();
-                let _ = self.client.send(&ClientMsg::SwitchSession {
-                    session,
-                    create_if_missing: true,
-                    cwd: Some(created.path.clone()),
-                    viewport,
-                });
+                let session = self.pick_project_session_name(server, &created.name);
+                let cwd = Some(created.path.clone());
+                self.show_session_on(server, session, true, cwd, None);
                 if created.created_dir {
                     self.show_toast("Project created", created.path, Duration::from_secs(3));
                 }
@@ -2225,7 +2291,8 @@ impl AppCore {
         self.request_redraw();
     }
 
-    fn pick_project_session_name(&self, raw: &str) -> String {
+    /// A free session name on `server` for a project called `raw`.
+    fn pick_project_session_name(&self, server: ServerId, raw: &str) -> String {
         let trimmed = raw.trim();
         let base = if trimmed.is_empty() {
             "project".to_string()
@@ -2235,8 +2302,11 @@ impl AppCore {
             trimmed.to_string()
         };
         let in_use = |candidate: &str| {
-            self.session_name == candidate
-                || self.sidebar.overview.iter().any(|s| s.name == candidate)
+            (server == self.servers.shown && self.session_name == candidate)
+                || self
+                    .servers
+                    .get(server)
+                    .is_some_and(|s| s.overview.iter().any(|o| o.name == candidate))
         };
         if !in_use(&base) {
             return base;
@@ -2252,6 +2322,7 @@ impl AppCore {
 
     fn handle_open_project_pick(
         &mut self,
+        server: ServerId,
         projects: &[ProjectEntry],
         values: &[String],
         indices: &[usize],
@@ -2259,22 +2330,12 @@ impl AppCore {
         if let Some(&idx) = indices.first()
             && let Some(proj) = projects.get(idx)
         {
-            let viewport = self.viewport();
             if let Some(existing) = &proj.session {
-                let _ = self.client.send(&ClientMsg::SwitchSession {
-                    session: existing.clone(),
-                    create_if_missing: false,
-                    cwd: None,
-                    viewport,
-                });
+                self.show_session_on(server, existing.clone(), false, None, None);
             } else {
-                let session = self.pick_project_session_name(&proj.name);
-                let _ = self.client.send(&ClientMsg::SwitchSession {
-                    session,
-                    create_if_missing: true,
-                    cwd: Some(proj.path.clone()),
-                    viewport,
-                });
+                let session = self.pick_project_session_name(server, &proj.name);
+                let cwd = Some(proj.path.clone());
+                self.show_session_on(server, session, true, cwd, None);
             }
             return;
         }
@@ -2283,6 +2344,7 @@ impl AppCore {
             let trimmed = query.trim();
             if !trimmed.is_empty() {
                 self.effects.push(PlatformEffect::CreateProjectDir {
+                    server,
                     query: trimmed.to_string(),
                 });
             }
@@ -2298,11 +2360,12 @@ impl AppCore {
                     self.effects.push(PlatformEffect::CloseNotification(id));
                     return;
                 };
-                if self.agent_seen.get(&notice.pane) != Some(&(notice.state, notice.since_ms)) {
+                let key = (notice.server, notice.pane);
+                if self.agent_seen.get(&key) != Some(&(notice.state, notice.since_ms)) {
                     self.effects.push(PlatformEffect::CloseNotification(id));
                     return;
                 }
-                if let Some(old) = self.pane_notice.insert(notice.pane, id) {
+                if let Some(old) = self.pane_notice.insert(key, id) {
                     self.agent_notices.remove(&old);
                     self.effects.push(PlatformEffect::CloseNotification(old));
                 }
@@ -2321,25 +2384,28 @@ impl AppCore {
                 let Some(notice) = self.agent_notices.remove(&id) else {
                     return;
                 };
-                self.pane_notice.remove(&notice.pane);
+                self.pane_notice.remove(&(notice.server, notice.pane));
                 if key == "approve" {
                     if let Some(app_key) = notice.approve_key {
-                        let _ = self.client.send(&ClientMsg::ReplyToWaiting {
-                            pane: notice.pane,
-                            event: approval_key_event(app_key),
-                            expected_state_since_ms: Some(notice.since_ms),
-                            expected_kind: Some(WireBlockedKind::Permission),
-                        });
+                        self.send_to(
+                            notice.server,
+                            &ClientMsg::ReplyToWaiting {
+                                pane: notice.pane,
+                                event: approval_key_event(app_key),
+                                expected_state_since_ms: Some(notice.since_ms),
+                                expected_kind: Some(WireBlockedKind::Permission),
+                            },
+                        );
                     }
                 } else {
-                    self.focus_pane_in(&notice.session_name, notice.pane);
+                    self.focus_pane_on(notice.server, &notice.session_name, notice.pane);
                     self.raise_window(token);
                 }
             }
             NotifierEvent::Closed { id } => {
                 self.activation_tokens.remove(&id);
                 if let Some(notice) = self.agent_notices.remove(&id) {
-                    self.pane_notice.remove(&notice.pane);
+                    self.pane_notice.remove(&(notice.server, notice.pane));
                 }
             }
         }
@@ -2350,14 +2416,14 @@ impl AppCore {
             .push(PlatformEffect::Window(WindowOp::Raise { token }));
     }
 
-    /// Active waiting pane whose live preview should be captured (Inbox modal takes precedence
-    /// over the sidebar when open).
-    fn active_preview_pane(&self) -> Option<PaneId> {
+    /// Active waiting pane, and its server, whose live preview should be captured (Inbox modal
+    /// takes precedence over the sidebar when open).
+    fn active_preview_pane(&self) -> Option<(ServerId, PaneId)> {
         if let Some(ref inbox) = self.inbox {
             return inbox
-                .selected_item()
-                .and_then(InboxItem::waiting_pane)
-                .map(|(p, _)| p);
+                .selected_entry()
+                .and_then(InboxEntry::waiting_pane)
+                .map(|(srv, p, _)| (srv, p));
         }
         self.sidebar.selected_waiting_pane(&self.session_name)
     }
@@ -2375,10 +2441,14 @@ impl AppCore {
             .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(1));
         if force || fresh_target || stale {
             self.preview_captured = Some((pane, Instant::now()));
-            let _ = self.client.send(&ClientMsg::CapturePane {
-                pane,
-                lines: Some(60),
-            });
+            let (server, pane) = pane;
+            self.send_to(
+                server,
+                &ClientMsg::CapturePane {
+                    pane,
+                    lines: Some(60),
+                },
+            );
         }
     }
 
@@ -2424,6 +2494,12 @@ impl AppCore {
                     .max(Duration::from_millis(1)),
             );
         }
+        if let Some(due) = self.next_server_deadline() {
+            clamp(
+                due.saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            );
+        }
         // If a frame is still pending after the previous draw (e.g. a failed swapchain present
         // set `needs_redraw = true` without committing), wake promptly to retry so `FrameAck`
         // backpressure and custom shader animations never stall indefinitely.
@@ -2446,9 +2522,8 @@ impl AppCore {
         self.sidebar.open
             && self
                 .sidebar
-                .overview
-                .iter()
-                .flat_map(|s| &s.tabs)
+                .sessions()
+                .flat_map(|(_, s)| &s.tabs)
                 .filter_map(|t| t.agent.as_ref())
                 .any(|st| st.state != WireAgentState::Idle)
     }
@@ -2474,9 +2549,8 @@ impl AppCore {
         }
         if self.sidebar.open {
             self.sidebar
-                .overview
-                .iter()
-                .flat_map(|s| &s.tabs)
+                .sessions()
+                .flat_map(|(_, s)| &s.tabs)
                 .filter_map(|t| t.agent.as_ref())
                 .for_each(&mut note);
         }
@@ -2513,10 +2587,45 @@ impl AppCore {
         self.mouse_drag = None;
         self.copy_mode = None;
         let viewport = self.viewport();
+        // Another server, or the shown one while it shows nothing, is asked first.
+        let (shown, showing_nothing) = (self.servers.shown, self.shown_notice.is_some());
+        let elsewhere = |server: ServerId| server != shown || showing_nothing;
+        let here = match &target {
+            SidebarTarget::Host { .. } => false,
+            SidebarTarget::Session { server, .. } | SidebarTarget::Tab { server, .. } => {
+                !elsewhere(*server)
+            }
+        };
+        if here {
+            self.cancel_pending_switch();
+        }
         match target {
-            SidebarTarget::Session { name } => {
+            SidebarTarget::Host { server } => self.reconnect_now(server),
+            SidebarTarget::Session { server, name } if elsewhere(server) => {
+                self.show_session_on(server, name, false, None, None);
+            }
+            SidebarTarget::Tab {
+                server,
+                session_name,
+                tab_id,
+                ..
+            } if elsewhere(server) => {
+                // Its active pane, focused first, brings the tab with it.
+                let pane = self
+                    .servers
+                    .get(server)
+                    .and_then(|s| {
+                        s.overview
+                            .iter()
+                            .flat_map(|o| &o.tabs)
+                            .find(|t| t.id == tab_id)
+                    })
+                    .map(|t| t.active_pane);
+                self.show_session_on(server, session_name, false, None, pane);
+            }
+            SidebarTarget::Session { name, .. } => {
                 if name != self.session_name {
-                    let _ = self.client.send(&ClientMsg::SwitchSession {
+                    self.send(&ClientMsg::SwitchSession {
                         session: name,
                         create_if_missing: false,
                         cwd: None,
@@ -2532,18 +2641,18 @@ impl AppCore {
                 if session_name != self.session_name {
                     // Select first so the session arrives already showing the tab: the pane it
                     // showed before must not flash by, or count as the last one focused.
-                    let _ = self.client.send(&ClientMsg::SelectTabById {
+                    self.send(&ClientMsg::SelectTabById {
                         session: Some(session_name.clone()),
                         tab: tab_id,
                     });
-                    let _ = self.client.send(&ClientMsg::SwitchSession {
+                    self.send(&ClientMsg::SwitchSession {
                         session: session_name,
                         create_if_missing: false,
                         cwd: None,
                         viewport,
                     });
                 } else {
-                    let _ = self.client.send(&ClientMsg::SelectTabById {
+                    self.send(&ClientMsg::SelectTabById {
                         session: None,
                         tab: tab_id,
                     });
@@ -2572,7 +2681,7 @@ impl AppCore {
             return;
         }
         let viewport = self.viewport();
-        let _ = self.client.send(&ClientMsg::ResizeViewport { viewport });
+        self.send(&ClientMsg::ResizeViewport { viewport });
     }
 
     pub fn request_redraw(&mut self) {
@@ -2589,7 +2698,9 @@ impl AppCore {
         }
         if millihertz != self.reported_refresh_mhz {
             self.reported_refresh_mhz = millihertz;
-            let _ = self.client.send(&ClientMsg::DisplayRefresh { millihertz });
+            for id in self.servers.up() {
+                self.send_to(id, &ClientMsg::DisplayRefresh { millihertz });
+            }
         }
     }
 
@@ -2705,6 +2816,7 @@ impl AppCore {
             progress: active_progress,
             hovered_link,
             toast: active_toast,
+            shown_notice: self.shown_notice.as_deref(),
             now_ms,
             titlebar: Some(TitlebarScene {
                 decorations: self.decorations(),
@@ -2756,8 +2868,9 @@ impl AppCore {
 
         if let Some(seq) = self.pending_frame_ack.take() {
             self.last_frame_seq = seq;
-            let _ = self.client.send(&ClientMsg::FrameAck { seq });
-            let _ = self.client.flush();
+            self.send(&ClientMsg::FrameAck { seq });
+            let shown = self.servers.shown;
+            self.flush_now(shown);
         }
 
         if let Some(start) = t0 {
@@ -2973,7 +3086,8 @@ impl AppCore {
             _ => "Command finished".to_string(),
         };
         let took = format!("after {}", duration_label(ran));
-        let body = match tab.and_then(|t| self.tab_label(t)) {
+        let shown = self.servers.shown;
+        let body = match tab.and_then(|t| self.tab_label(shown, t)) {
             Some(label) => format!("tab {label} · {took}"),
             None => took,
         };
@@ -2989,10 +3103,20 @@ impl AppCore {
         self.show_toast(title, body, Duration::from_secs(4));
     }
 
-    pub fn handle_server_msg(&mut self, msg: ServerMsg) {
+    /// Handle one message `from` a server. One about the session on screen is dropped unless it
+    /// came from the shown server ([`hosts::delivery`], ADR-0029 point 12).
+    pub fn handle_server_msg(&mut self, from: ServerId, msg: ServerMsg) {
+        let shown = self.servers.shown;
+        if from != shown && hosts::delivery(&msg) == hosts::Delivery::Shown {
+            return;
+        }
         match msg {
-            ServerMsg::Welcome { .. }
-            | ServerMsg::Inventory(_)
+            ServerMsg::Welcome { .. } => {
+                if let Some(s) = self.servers.get_mut(from) {
+                    s.welcomed = true;
+                }
+            }
+            ServerMsg::Inventory(_)
             | ServerMsg::Ok
             | ServerMsg::ExtractedText { .. }
             | ServerMsg::Sessions(_)
@@ -3035,16 +3159,23 @@ impl AppCore {
             ServerMsg::OverviewUpdate(mut overview) => {
                 // Hidden (test-harness) sessions stay out of the sidebar and session switcher,
                 // unless this window is attached to one to watch it.
-                overview.retain(|s| !s.hidden || s.name == self.session_name);
+                let current = (from == shown).then(|| self.session_name.clone());
+                overview.retain(|s| !s.hidden || current.as_deref() == Some(s.name.as_str()));
                 for s in &overview {
-                    self.focus_history.rename_session(s.id, &s.name);
+                    self.focus_history.rename_session(from, s.id, &s.name);
                 }
-                self.resolve_agent_send(&overview);
-                self.sidebar.set_overview(overview, &self.session_name);
+                // An agent receives output only from its own machine (ADR-0029, point 14).
+                if from == shown {
+                    self.resolve_agent_send(&overview);
+                }
+                if let Some(srv) = self.servers.get_mut(from) {
+                    srv.overview = overview;
+                }
+                self.sync_sidebar_overview();
                 self.refresh_reply_preview(true);
                 self.request_redraw();
             }
-            ServerMsg::Event(ev) => self.handle_server_event(*ev),
+            ServerMsg::Event(ev) => self.handle_server_event(from, *ev),
             ServerMsg::EditorOpenResult { outcome, location } => {
                 let preview: String = location.chars().take(48).collect();
                 // What nothing took is copied instead, under a title saying why.
@@ -3071,24 +3202,20 @@ impl AppCore {
                     );
                 }
             }
-            ServerMsg::AttentionQueue(items) => {
-                if std::mem::take(&mut self.attention_jump_pending) {
-                    self.jump_to_attention(&items);
-                }
-            }
+            ServerMsg::AttentionQueue(items) => self.on_attention_queue(from, items),
             ServerMsg::CapturedText { pane, text } => {
                 let mut updated = false;
                 if let Some(ref mut inbox) = self.inbox
                     && inbox
-                        .selected_item()
-                        .and_then(InboxItem::waiting_pane)
-                        .is_some_and(|(p, _)| p == pane)
+                        .selected_entry()
+                        .and_then(InboxEntry::waiting_pane)
+                        .is_some_and(|(s, p, _)| s == from && p == pane)
                 {
-                    inbox.set_preview(pane, &text);
+                    inbox.set_preview(from, pane, &text);
                     updated = true;
                 }
-                if self.sidebar.selected_waiting_pane(&self.session_name) == Some(pane) {
-                    self.sidebar.preview = Some((pane, preview_lines(&text)));
+                if self.sidebar.selected_waiting_pane(&self.session_name) == Some((from, pane)) {
+                    self.sidebar.preview = Some(((from, pane), preview_lines(&text)));
                     updated = true;
                 }
                 if updated {
@@ -3103,6 +3230,25 @@ impl AppCore {
                 pane,
                 ..
             } => {
+                // Another server, or the shown one come back or given a session after it had
+                // none, answering: it is shown from now on. Any other `Attached` from elsewhere
+                // is stale.
+                if self
+                    .pending_switch
+                    .as_ref()
+                    .is_some_and(|p| p.server == from)
+                    || (from == shown && self.shown_notice.is_some())
+                {
+                    self.complete_switch(from);
+                } else if from != shown {
+                    // A switch given up (the user picked something else first): that server
+                    // must not keep this window attached.
+                    self.send_to(from, &ClientMsg::Leave);
+                    return;
+                }
+                if let Some(s) = self.servers.get_mut(from) {
+                    s.last_session = Some(session_name.clone());
+                }
                 self.session_name = session_name.clone();
                 self.session_cwd = session_cwd.clone();
                 self.focused_pane = Some(pane);
@@ -3114,8 +3260,9 @@ impl AppCore {
                         r,
                         PendingRequest::AgentSend { .. }
                             | PendingRequest::Lua(_)
-                            | PendingRequest::QueryInbox
-                            | PendingRequest::InboxAction(_)
+                            | PendingRequest::QueryInbox(_)
+                            | PendingRequest::InboxAction(..)
+                            | PendingRequest::Close(..)
                     )
                 });
                 self.pending_hyperlink_hint = None;
@@ -3134,10 +3281,8 @@ impl AppCore {
                 self.last_title.clear();
                 self.images.clear();
                 self.pane_placements.clear();
-                self.set_window_title(initial_window_title(
-                    &self.session_name,
-                    self.remote_host.as_deref(),
-                ));
+                self.set_window_title(initial_window_title(&self.session_name, self.shown_host()));
+                self.sync_sidebar_overview();
                 self.sync_overview_subscription();
                 if self.configured {
                     self.send_resize();
@@ -3155,10 +3300,14 @@ impl AppCore {
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
                 self.session_cwd = layout.session_cwd.clone();
+                if let Some(s) = self.servers.get_mut(from) {
+                    s.last_session = Some(layout.session_name.clone());
+                }
                 if let Some(lua) = self.lua.as_ref() {
                     lua.set_window_session(Some((layout.session.0, layout.session_name.clone())));
                 }
                 self.focus_history.record(
+                    from,
                     layout.focused_pane,
                     layout.session,
                     &layout.session_name,
@@ -3462,8 +3611,7 @@ impl AppCore {
                         && *title != self.last_title
                     {
                         self.last_title = title.clone();
-                        let tag =
-                            initial_window_title(&self.session_name, self.remote_host.as_deref());
+                        let tag = initial_window_title(&self.session_name, self.shown_host());
                         self.set_window_title(format!("{title} — {tag}"));
                     }
                 }
@@ -3472,11 +3620,11 @@ impl AppCore {
                     // Partial update (possibly with `row_copies`) for a pane we don't have yet:
                     // skip decoding entirely, ack backpressure, and ask for a resync.
                     if let Some(seq) = self.pending_frame_ack.take() {
-                        let _ = self.client.send(&ClientMsg::FrameAck { seq });
+                        self.send(&ClientMsg::FrameAck { seq });
                     }
                     if !self.resync_requested {
                         self.resync_requested = true;
-                        let _ = self.client.send(&ClientMsg::RequestResync);
+                        self.send(&ClientMsg::RequestResync);
                     }
                     return;
                 }
@@ -3505,16 +3653,63 @@ impl AppCore {
                 self.request_redraw();
             }
             ServerMsg::SessionClosed { .. } => {
-                self.exit = true;
+                // The home server's last session ends the window. Another host's leaves it
+                // showing that host has none, until the user picks another (ADR-0029, point 8).
+                if shown == ServerId::HOME {
+                    self.exit = true;
+                } else {
+                    let label = self
+                        .servers
+                        .get(shown)
+                        .map_or_else(String::new, |s| s.label().to_string());
+                    if let Some(s) = self.servers.get_mut(shown) {
+                        s.last_session = None;
+                    }
+                    self.reset_shown_state();
+                    self.shown_notice = Some(format!("{label} has no sessions"));
+                }
             }
             ServerMsg::ConfigReloaded => {
                 self.reload_config(false);
             }
             ServerMsg::Error { message } => {
+                // A server that answers `Hello` with an error speaks another protocol version.
+                if from != ServerId::HOME && !self.servers.get(from).is_some_and(|s| s.welcomed) {
+                    self.server_refused(from, message);
+                    return;
+                }
+                let label = self
+                    .servers
+                    .get(from)
+                    .map_or_else(String::new, |s| s.label().to_string());
+                // The server the window asked for a session has none by that name.
+                if let Some(pending) = self.pending_switch.take_if(|p| p.server == from) {
+                    // Leaving a host for home, whose last session is gone: home's `main`.
+                    if from == ServerId::HOME
+                        && self.pending_disconnect.is_some()
+                        && pending.session != "main"
+                    {
+                        self.show_session_on(ServerId::HOME, "main".to_string(), true, None, None);
+                        return;
+                    }
+                    self.pending_disconnect = None;
+                    if from == shown && self.shown_notice.is_some() {
+                        // The shown server came back without the session it showed.
+                        self.reset_shown_state();
+                        self.shown_notice = Some(format!("{label}: {} is gone", pending.session));
+                    } else {
+                        let body = format!("{label}: {message}");
+                        self.show_toast("Not switched", body, Duration::from_secs(4));
+                    }
+                    return;
+                }
+                if from != shown {
+                    eprintln!("iskra-server error ({label}): {message}");
+                    return;
+                }
                 // Errors to `ClientMsg::Request`s arrive wrapped in their `Reply`, never here.
                 self.pending_focus_moves.clear();
                 self.agent_send = None;
-                self.attention_jump_pending = false;
                 self.pending_hyperlink_hint = None;
                 eprintln!("iskra-server error: {message}");
             }
@@ -3532,7 +3727,7 @@ impl AppCore {
         let cur_pos = layout.tabs.iter().position(|t| t.active).unwrap_or(0) as isize;
         let next_pos = (cur_pos + delta).rem_euclid(count as isize) as usize;
         let next_index = layout.tabs[next_pos].index;
-        let _ = self.client.send(&ClientMsg::SelectTab {
+        self.send(&ClientMsg::SelectTab {
             session: None,
             index: next_index,
             create_if_missing: false,
@@ -3555,9 +3750,7 @@ impl AppCore {
                 if let Some((tab, name)) = self.rename_tab.take() {
                     let trimmed = name.trim().to_string();
                     if !trimmed.is_empty() {
-                        let _ = self
-                            .client
-                            .send(&ClientMsg::RenameTab { tab, name: trimmed });
+                        self.send(&ClientMsg::RenameTab { tab, name: trimmed });
                     }
                 }
                 self.keys.swallow_release(event.key);
@@ -3642,14 +3835,14 @@ impl AppCore {
             notes: None,
         });
         if is_output {
-            let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+            self.send(&ClientMsg::QueryCommandOutput {
                 pane: source,
                 at_row,
                 yank: true,
                 source: WireBlockSource::Any,
             });
         } else {
-            let _ = self.client.send(&ClientMsg::GetOverview);
+            self.send(&ClientMsg::GetOverview);
         }
     }
 
@@ -3669,7 +3862,7 @@ impl AppCore {
                     p.text = Some(t);
                     p.turn = turn;
                 }
-                let _ = self.client.send(&ClientMsg::GetOverview);
+                self.send(&ClientMsg::GetOverview);
             }
             None => {
                 self.agent_send = None;
@@ -3700,10 +3893,11 @@ impl AppCore {
             })
             .find(|pane| pane.id == p.source)
             .and_then(|pane| pane.cwd.clone());
+        let shown = self.servers.shown;
         let choice = if p.notes.is_some() {
-            agent_send::choose_notes_target(overview, p.source, &self.focus_history)
+            agent_send::choose_notes_target(overview, shown, p.source, &self.focus_history)
         } else {
-            agent_send::choose_target(overview, p.source, &self.focus_history)
+            agent_send::choose_target(overview, shown, p.source, &self.focus_history)
         };
         match choice {
             agent_send::TargetChoice::One(target) => self.deliver_agent_send(target),
@@ -3712,7 +3906,7 @@ impl AppCore {
                 if let Some(prev) = self.modal.take()
                     && let Some(prev_id) = prev.remote_id()
                 {
-                    let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                    self.send(&ClientMsg::RespondUiPrompt {
                         id: prev_id,
                         result: WireUiPromptResult::Cancelled {
                             reason: "replaced".to_string(),
@@ -3745,14 +3939,15 @@ impl AppCore {
         let text = p.text.unwrap_or_default();
         let source = p.source;
         let notes = p.notes;
+        let server = self.servers.shown;
         if !p.is_output && notes.is_none() {
-            self.finish_agent_send(target, Ok(format!("{text} ")), None);
+            self.finish_agent_send(server, target, Ok(format!("{text} ")), None);
             return;
         }
         // Build the context payload off the Wayland thread so large outputs that spill to disk
         // (creating/pruning/writing context files) never stall rendering or input.
         let mut cfg = self.config.agents.clone();
-        if self.remote_host.is_some() {
+        if self.shown_host().is_some() {
             // Context files would land on this machine, out of the remote agent's reach.
             cfg.send_inline_max_bytes = usize::MAX;
         }
@@ -3786,6 +3981,7 @@ impl AppCore {
                     &text,
                 );
                 let _ = tx.send(AgentSendPrepared {
+                    server,
                     target,
                     result,
                     notes,
@@ -3804,11 +4000,13 @@ impl AppCore {
     }
 
     pub fn handle_agent_send_prepared(&mut self, done: AgentSendPrepared) {
-        self.finish_agent_send(done.target, done.result, done.notes);
+        self.finish_agent_send(done.server, done.target, done.result, done.notes);
     }
 
+    /// Paste the prepared `payload` into `target` on `server`, the server it was chosen on.
     pub fn finish_agent_send(
         &mut self,
+        server: ServerId,
         target: agent_send::AgentCandidate,
         payload: Result<String, String>,
         notes: Option<NotesSend>,
@@ -3824,7 +4022,8 @@ impl AppCore {
             }
         };
         let pane = target.pane;
-        self.request(
+        self.request_on(
+            server,
             WireRequest::SendText {
                 pane,
                 text: payload,
@@ -3832,25 +4031,46 @@ impl AppCore {
                 bracketed: true,
                 require_bracketed: true,
             },
-            PendingRequest::AgentSend { target, notes },
+            PendingRequest::AgentSend {
+                server,
+                target,
+                notes,
+            },
         );
     }
 
-    /// Send `request` as a `ClientMsg::Request`; [`Self::handle_reply`] finishes `pending` when
-    /// the server answers it.
+    /// Send `request` to the shown server as a `ClientMsg::Request`; [`Self::handle_reply`]
+    /// finishes `pending` when the server answers it.
     pub fn request(&mut self, request: WireRequest, pending: PendingRequest) {
+        let shown = self.servers.shown;
+        self.request_on(shown, request, pending);
+    }
+
+    /// [`Self::request`] to `server`. Request ids are unique in the window, so the reply finds
+    /// `pending` whichever server is shown by then (ADR-0029, point 11).
+    pub fn request_on(&mut self, server: ServerId, request: WireRequest, pending: PendingRequest) {
         let id = RequestId(self.next_request_id);
         self.next_request_id += 1;
-        if let Err(err) = self.client.send(&ClientMsg::Request { id, request }) {
-            if let PendingRequest::AgentSend { notes, .. } = pending {
-                if let Some(n) = notes {
-                    self.notes_sending.remove(&n.source);
+        let sent = match self.servers.client_mut(server) {
+            Some(client) => client
+                .send(&ClientMsg::Request { id, request })
+                .map_err(|e| e.to_string()),
+            None => Err("its host is not connected".to_string()),
+        };
+        if let Err(err) = sent {
+            match pending {
+                PendingRequest::AgentSend { notes, .. } => {
+                    if let Some(n) = notes {
+                        self.notes_sending.remove(&n.source);
+                    }
+                    self.show_toast("Not sent to agent", err, Duration::from_millis(2600));
                 }
-                self.show_toast(
-                    "Not sent to agent",
-                    err.to_string(),
-                    Duration::from_millis(2600),
-                );
+                PendingRequest::QueryInbox(server) => {
+                    if let Some(s) = self.servers.get_mut(server) {
+                        s.inbox_pending = false;
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -3885,9 +4105,11 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
-            PendingRequest::AgentSend { target, notes } => {
-                self.finish_agent_paste(&target, notes, reply)
-            }
+            PendingRequest::AgentSend {
+                server,
+                target,
+                notes,
+            } => self.finish_agent_paste(server, &target, notes, reply),
             PendingRequest::Lua(task) => self.resume_lua(task, Resume::Reply(reply)),
             PendingRequest::PromptJump { pane, delta, .. } => {
                 if let WireReply::PromptRow { row, .. } = reply {
@@ -3905,23 +4127,24 @@ impl AppCore {
                 }
                 _ => {}
             },
-            PendingRequest::QueryInbox => {
-                if let WireReply::Inbox(snap) = reply {
-                    self.apply_inbox_snapshot(snap);
+            PendingRequest::QueryInbox(server) => {
+                if let Some(s) = self.servers.get_mut(server) {
+                    s.inbox_pending = false;
+                    if let WireReply::Inbox(snap) = reply {
+                        s.inbox = Some(snap);
+                    }
                 }
+                self.apply_inbox_parts();
             }
-            PendingRequest::InboxAction(label) => match reply {
-                WireReply::Error { message } => {
+            PendingRequest::InboxAction(server, label) => {
+                if let WireReply::Error { message } = reply {
                     self.show_toast(label, message, Duration::from_millis(2600));
-                    self.refresh_inbox();
                 }
-                _ => {
-                    self.refresh_inbox();
-                }
-            },
-            PendingRequest::Close(target) => {
+                self.refresh_inbox_on(server);
+            }
+            PendingRequest::Close(server, target) => {
                 if let WireReply::CloseBlocked { running } = reply {
-                    self.ask_to_close(target, &running);
+                    self.ask_to_close(server, target, &running);
                 }
             }
             PendingRequest::SpawnCommand => {
@@ -3932,12 +4155,12 @@ impl AppCore {
         }
     }
 
-    /// Close `target` as `[terminal] confirm_close` says: at once, after asking, or after
-    /// asking only when the server finds a program running in it.
-    fn request_close(&mut self, target: CloseTarget) {
+    /// Close `target` of `server` as `[terminal] confirm_close` says: at once, after asking, or
+    /// after asking only when the server finds a program running in it.
+    fn request_close(&mut self, server: ServerId, target: CloseTarget) {
         match self.config.terminal.confirm_close {
-            ConfirmClose::Never => self.close_now(target),
-            ConfirmClose::Always => self.ask_to_close(target, &[]),
+            ConfirmClose::Never => self.close_now(server, target),
+            ConfirmClose::Always => self.ask_to_close(server, target, &[]),
             ConfirmClose::Running => {
                 let request = match target {
                     CloseTarget::Pane(pane) => WireRequest::ClosePane {
@@ -3951,12 +4174,12 @@ impl AppCore {
                         if_idle: true,
                     },
                 };
-                self.request(request, PendingRequest::Close(target));
+                self.request_on(server, request, PendingRequest::Close(server, target));
             }
         }
     }
 
-    fn close_now(&mut self, target: CloseTarget) {
+    fn close_now(&mut self, server: ServerId, target: CloseTarget) {
         let msg = match target {
             CloseTarget::Pane(pane) => ClientMsg::ClosePane {
                 session: None,
@@ -3967,26 +4190,47 @@ impl AppCore {
                 tab: Some(tab),
             },
         };
-        let _ = self.client.send(&msg);
+        self.send_to(server, &msg);
     }
 
-    fn ask_to_close(&mut self, target: CloseTarget, running: &[String]) {
+    fn ask_to_close(&mut self, server: ServerId, target: CloseTarget, running: &[String]) {
         let tab = match target {
-            CloseTarget::Tab(id) => self.tab_label(id),
+            CloseTarget::Tab(id) => self.tab_label(server, id),
             CloseTarget::Pane(_) => None,
         };
         self.mouse_drag = None;
-        self.modal = Some(UiModal::close_confirm(target, tab.as_deref(), running));
+        self.modal = Some(UiModal::close_confirm(
+            server,
+            target,
+            tab.as_deref(),
+            running,
+        ));
         self.request_redraw();
     }
 
-    /// A tab of this window's session as its pill shows it: `2`, or `2:name` once it has a name.
-    fn tab_label(&self, tab: TabId) -> Option<String> {
-        let t = self.layout.as_ref()?.tabs.iter().find(|t| t.id == tab)?;
-        Some(if t.name == t.index.to_string() {
-            t.index.to_string()
+    /// A tab of `server` as its pill shows it: `2`, or `2:name` once it has a name.
+    fn tab_label(&self, server: ServerId, tab: TabId) -> Option<String> {
+        let (index, name) = if server == self.servers.shown
+            && let Some(t) = self
+                .layout
+                .as_ref()
+                .and_then(|l| l.tabs.iter().find(|t| t.id == tab))
+        {
+            (t.index, t.name.clone())
         } else {
-            format!("{}:{}", t.index, t.name)
+            let t = self
+                .servers
+                .get(server)?
+                .overview
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .find(|t| t.id == tab)?;
+            (t.index, t.name.clone())
+        };
+        Some(if name == index.to_string() {
+            index.to_string()
+        } else {
+            format!("{index}:{name}")
         })
     }
 
@@ -3999,7 +4243,16 @@ impl AppCore {
             self.sidebar.focus_pane();
             self.sync_overview_subscription();
         }
-        self.inbox = Some(InboxState::new());
+        let mut inbox = InboxState::new();
+        // What every server answered last, until their fresh answers come.
+        if self.servers.iter().any(|s| s.inbox.is_some()) {
+            inbox.apply_snapshots(
+                self.servers
+                    .iter()
+                    .filter_map(|s| Some((s.id, s.prefix(), s.inbox.as_ref()?))),
+            );
+        }
+        self.inbox = Some(inbox);
         self.refresh_inbox();
         self.request_redraw();
     }
@@ -4013,33 +4266,11 @@ impl AppCore {
         }
     }
 
+    /// Ask every connected server for its part of the Inbox. Each answers on its own, so a
+    /// slow link delays its own rows and nobody else's (ADR-0029, point 13).
     pub fn refresh_inbox(&mut self) {
-        // Avoid stacking redundant in-flight `QueryInbox` requests.
-        if self
-            .pending_requests
-            .values()
-            .any(|p| matches!(p, PendingRequest::QueryInbox))
-        {
-            return;
-        }
-        self.request(WireRequest::QueryInbox, PendingRequest::QueryInbox);
-    }
-
-    fn apply_inbox_snapshot(&mut self, snap: WireInboxSnapshot) {
-        let unread_mail = snap
-            .mail
-            .iter()
-            .filter(|m| !m.read || matches!(m.delivery, WireMailDelivery::Pending))
-            .count();
-        let next_badge = snap.questions.len() + unread_mail;
-        let badge_changed = next_badge != self.inbox_badge_count;
-        self.inbox_badge_count = next_badge;
-        if let Some(ref mut inbox) = self.inbox {
-            inbox.apply_snapshot(snap);
-            self.refresh_reply_preview(false);
-            self.request_redraw();
-        } else if badge_changed {
-            self.request_redraw();
+        for id in self.servers.up() {
+            self.refresh_inbox_on(id);
         }
     }
 
@@ -4080,87 +4311,106 @@ impl AppCore {
                 self.request_redraw();
             }
             InboxCommand::Close => self.close_inbox(),
-            InboxCommand::JumpToPane { session_name, pane } => {
+            InboxCommand::JumpToPane {
+                server,
+                session_name,
+                pane,
+            } => {
                 // If jumping from an unread mail item, mark it read too.
                 if let Some(InboxItem::Mail(m)) =
                     self.inbox.as_ref().and_then(InboxState::selected_item)
                     && !m.read
                 {
                     let id = m.id;
-                    self.request(
+                    self.request_on(
+                        server,
                         WireRequest::ReadMail {
                             id,
                             mark_read: true,
                         },
-                        PendingRequest::InboxAction("Read mail failed"),
+                        PendingRequest::InboxAction(server, "Read mail failed"),
                     );
                 }
                 self.close_inbox();
-                self.focus_pane_in(&session_name, pane);
+                self.focus_pane_on(server, &session_name, pane);
             }
             InboxCommand::ApproveWaiting {
+                server,
                 pane,
                 state_since_ms,
                 expected_kind,
                 key,
             } => {
-                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
-                    pane,
-                    event: approval_key_event(key),
-                    expected_state_since_ms: Some(state_since_ms),
-                    expected_kind,
-                });
+                self.send_to(
+                    server,
+                    &ClientMsg::ReplyToWaiting {
+                        pane,
+                        event: approval_key_event(key),
+                        expected_state_since_ms: Some(state_since_ms),
+                        expected_kind,
+                    },
+                );
                 self.show_toast(
                     "Approved",
                     format!("Sent `{}` to pane {}", key.display_label(), pane.0),
                     Duration::from_millis(1600),
                 );
-                self.refresh_inbox();
+                self.refresh_inbox_on(server);
             }
             InboxCommand::DenyWaiting {
+                server,
                 pane,
                 state_since_ms,
                 expected_kind,
                 key,
             } => {
-                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
-                    pane,
-                    event: approval_key_event(key),
-                    expected_state_since_ms: Some(state_since_ms),
-                    expected_kind,
-                });
+                self.send_to(
+                    server,
+                    &ClientMsg::ReplyToWaiting {
+                        pane,
+                        event: approval_key_event(key),
+                        expected_state_since_ms: Some(state_since_ms),
+                        expected_kind,
+                    },
+                );
                 self.show_toast(
                     "Denied",
                     format!("Sent `{}` to pane {}", key.display_label(), pane.0),
                     Duration::from_millis(1600),
                 );
-                self.refresh_inbox();
+                self.refresh_inbox_on(server);
             }
             InboxCommand::ReplyWaitingKey {
+                server,
                 pane,
                 state_since_ms,
             } => {
                 let wire = to_wire_key_event(event, &self.modifiers, action);
-                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
-                    pane,
-                    event: wire,
-                    expected_state_since_ms: Some(state_since_ms),
-                    expected_kind: None,
-                });
+                self.send_to(
+                    server,
+                    &ClientMsg::ReplyToWaiting {
+                        pane,
+                        event: wire,
+                        expected_state_since_ms: Some(state_since_ms),
+                        expected_kind: None,
+                    },
+                );
                 self.refresh_reply_preview(true);
             }
             InboxCommand::AnswerQuestion {
+                server,
                 id,
                 value,
                 option_index,
             } => {
-                self.request(
+                self.request_on(
+                    server,
                     WireRequest::AnswerHumanQuestion {
                         id,
                         value,
                         option_index,
                     },
-                    PendingRequest::InboxAction("Answer failed"),
+                    PendingRequest::InboxAction(server, "Answer failed"),
                 );
                 self.show_toast(
                     "Answered",
@@ -4168,21 +4418,24 @@ impl AppCore {
                     Duration::from_millis(1600),
                 );
             }
-            InboxCommand::DismissQuestion { id } => {
-                self.request(
+            InboxCommand::DismissQuestion { server, id } => {
+                self.request_on(
+                    server,
                     WireRequest::DismissHumanQuestion {
                         id,
                         reason: "dismissed".to_string(),
                     },
-                    PendingRequest::InboxAction("Dismiss failed"),
+                    PendingRequest::InboxAction(server, "Dismiss failed"),
                 );
             }
             InboxCommand::SendMailReply {
+                server,
                 reply_to,
                 to_pane,
                 body,
             } => {
-                self.request(
+                self.request_on(
+                    server,
                     WireRequest::SendMail {
                         from_pane: None,
                         from_app: None,
@@ -4193,14 +4446,15 @@ impl AppCore {
                         reply_to: Some(reply_to),
                         deliver_to_pty: to_pane.is_some(),
                     },
-                    PendingRequest::InboxAction("Mail reply failed"),
+                    PendingRequest::InboxAction(server, "Mail reply failed"),
                 );
-                self.request(
+                self.request_on(
+                    server,
                     WireRequest::ReadMail {
                         id: reply_to,
                         mark_read: true,
                     },
-                    PendingRequest::InboxAction("Read mail failed"),
+                    PendingRequest::InboxAction(server, "Read mail failed"),
                 );
                 self.show_toast(
                     "Reply sent",
@@ -4208,19 +4462,21 @@ impl AppCore {
                     Duration::from_millis(1800),
                 );
             }
-            InboxCommand::MarkMailRead { id } => {
-                self.request(
+            InboxCommand::MarkMailRead { server, id } => {
+                self.request_on(
+                    server,
                     WireRequest::ReadMail {
                         id,
                         mark_read: true,
                     },
-                    PendingRequest::InboxAction("Read mail failed"),
+                    PendingRequest::InboxAction(server, "Read mail failed"),
                 );
             }
-            InboxCommand::DismissMail { id } => {
-                self.request(
+            InboxCommand::DismissMail { server, id } => {
+                self.request_on(
+                    server,
                     WireRequest::DismissMail { id },
-                    PendingRequest::InboxAction("Dismiss mail failed"),
+                    PendingRequest::InboxAction(server, "Dismiss mail failed"),
                 );
             }
         }
@@ -4306,17 +4562,20 @@ impl AppCore {
     /// pane (notes added or dropped meanwhile are untouched); otherwise they all stay.
     fn finish_agent_paste(
         &mut self,
+        server: ServerId,
         target: &agent_send::AgentCandidate,
         notes: Option<NotesSend>,
         reply: WireReply,
     ) {
-        if let Some(n) = &notes {
+        if let Some(n) = &notes
+            && server == self.servers.shown
+        {
             self.notes_sending.remove(&n.source);
         }
         match reply {
             WireReply::Ok => {
                 if let Some(n) = notes {
-                    self.drop_notes(n.source, n.ids);
+                    self.drop_notes_on(server, n.source, n.ids);
                 }
                 self.show_toast(
                     "Sent to agent",
@@ -4449,13 +4708,22 @@ impl AppCore {
 
     /// Drop notes from `pane` on the server, and here at once so they can't be sent twice.
     fn drop_notes(&mut self, pane: PaneId, ids: Vec<u64>) {
-        if let Some(list) = self.reply_notes.get_mut(&pane) {
+        self.drop_notes_on(self.servers.shown, pane, ids);
+    }
+
+    /// Drop notes `ids` from `pane` of `server`. The window keeps notes of the shown server's
+    /// panes only, so another server's are dropped there alone.
+    fn drop_notes_on(&mut self, server: ServerId, pane: PaneId, ids: Vec<u64>) {
+        if server == self.servers.shown
+            && let Some(list) = self.reply_notes.get_mut(&pane)
+        {
             list.retain(|n| !ids.contains(&n.id));
             if list.is_empty() {
                 self.reply_notes.remove(&pane);
             }
         }
-        self.request(
+        self.request_on(
+            server,
             WireRequest::DropNotes { pane, ids },
             PendingRequest::DropNotes { pane },
         );
@@ -4531,7 +4799,7 @@ impl AppCore {
             candidates: Vec::new(),
             notes: Some(ids),
         });
-        let _ = self.client.send(&ClientMsg::GetOverview);
+        self.send(&ClientMsg::GetOverview);
     }
 
     pub fn review_reply_notes(&mut self, source: Option<PaneId>) {
@@ -4645,26 +4913,26 @@ impl AppCore {
                 self.mouse_drag = None;
                 self.sync_held_view();
                 if scroll_bottom {
-                    let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+                    self.send(&ClientMsg::ScrollBottom { pane });
                 }
                 self.request_redraw();
             }
             CopyCommand::ScrollDelta(delta) => {
-                let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+                self.send(&ClientMsg::Scroll { pane, delta });
             }
             CopyCommand::ScrollTop => {
-                let _ = self.client.send(&ClientMsg::ScrollTop { pane });
+                self.send(&ClientMsg::ScrollTop { pane });
             }
             CopyCommand::ScrollBottom => {
-                let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+                self.send(&ClientMsg::ScrollBottom { pane });
                 self.request_redraw();
             }
             CopyCommand::ScrollToRow(row) => {
-                let _ = self.client.send(&ClientMsg::ScrollToRow { pane, row });
+                self.send(&ClientMsg::ScrollToRow { pane, row });
             }
             CopyCommand::JumpPrompt(delta) => self.start_prompt_jump(pane, delta),
             CopyCommand::YankCommandOutput { at_row } => {
-                let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                self.send(&ClientMsg::QueryCommandOutput {
                     pane,
                     at_row,
                     yank: true,
@@ -4672,7 +4940,7 @@ impl AppCore {
                 });
             }
             CopyCommand::SelectCommandOutput { at_row } => {
-                let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                self.send(&ClientMsg::QueryCommandOutput {
                     pane,
                     at_row,
                     yank: false,
@@ -4680,7 +4948,7 @@ impl AppCore {
                 });
             }
             CopyCommand::SearchScrollback { query } => {
-                let _ = self.client.send(&ClientMsg::SearchScrollback {
+                self.send(&ClientMsg::SearchScrollback {
                     pane,
                     query,
                     case_sensitive: None,
@@ -4841,7 +5109,7 @@ impl AppCore {
     /// action runs on the `HyperlinkUri` reply.
     fn resolve_hyperlink_hint(&mut self, pending: PendingHyperlinkHint) {
         self.copy_mode = None;
-        let _ = self.client.send(&ClientMsg::QueryHyperlink {
+        self.send(&ClientMsg::QueryHyperlink {
             pane: pending.pane,
             row: pending.row,
             col: pending.col,
@@ -4937,7 +5205,7 @@ impl AppCore {
                     // File and Nix store paths: a file goes to this tab's Neovim, a directory
                     // is entered with `cd` in `origin`. The reply focuses the editor, or falls
                     // back to yanking (`EditorOpenResult`).
-                    let _ = self.client.send(&ClientMsg::OpenInEditor {
+                    self.send(&ClientMsg::OpenInEditor {
                         pane: shown_in,
                         location: text,
                         cd_pane: origin,
@@ -5043,15 +5311,20 @@ impl AppCore {
         self.refresh_reply_preview(false);
         match cmd {
             SidebarCommand::ReplyKey {
+                server,
                 pane,
                 state_since_ms,
             } => {
-                let _ = self.client.send(&ClientMsg::ReplyToWaiting {
-                    pane,
-                    event: to_wire_key_event(event, &self.modifiers, action),
-                    expected_state_since_ms: Some(state_since_ms),
-                    expected_kind: None,
-                });
+                let event = to_wire_key_event(event, &self.modifiers, action);
+                self.send_to(
+                    server,
+                    &ClientMsg::ReplyToWaiting {
+                        pane,
+                        event,
+                        expected_state_since_ms: Some(state_since_ms),
+                        expected_kind: None,
+                    },
+                );
                 // Show the agent's reaction without waiting for the next periodic capture.
                 self.preview_captured = None;
             }
@@ -5078,23 +5351,20 @@ impl AppCore {
             SidebarCommand::CreateSession(name) => {
                 self.keys.swallow_release(event.key);
                 self.sync_overview_subscription();
-                let viewport = self.viewport();
-                let _ = self.client.send(&ClientMsg::SwitchSession {
-                    session: name,
-                    create_if_missing: true,
-                    cwd: None,
-                    viewport,
-                });
+                self.show_session_on(self.servers.shown, name, true, None, None);
                 self.request_redraw();
             }
-            SidebarCommand::NewTab { session } => {
-                let _ = self.client.send(&ClientMsg::NewTab {
-                    session: Some(session),
-                    name: None,
-                    cwd: None,
-                    command: None,
-                    focus: true,
-                });
+            SidebarCommand::NewTab { server, session } => {
+                self.send_to(
+                    server,
+                    &ClientMsg::NewTab {
+                        session: Some(session),
+                        name: None,
+                        cwd: None,
+                        command: None,
+                        focus: true,
+                    },
+                );
             }
             SidebarCommand::MergeWorktree => {
                 // A held key must not ask twice.
@@ -5169,7 +5439,7 @@ impl AppCore {
                                 // A new picker opened while the commit was loading: update its
                                 // rollback base so cancelling returns to the committed theme.
                                 preview.original = palette.clone();
-                                let _ = self.client.send(&ClientMsg::SetTheme {
+                                self.send(&ClientMsg::SetTheme {
                                     session: None,
                                     theme: Some(iskra_proto::WireTheme {
                                         foreground: palette.foreground,
@@ -5278,25 +5548,41 @@ impl AppCore {
         // A theme picked by hand is the one `iskra.window.reset_theme` returns to from now on.
         self.window_override.theme_base = None;
         self.window_override.theme_global_dirty = false;
-        if let Some(prev) = self.window_override.theme_session.take()
-            && prev != self.session_name
+        if let Some((server, prev)) = self.window_override.theme_session.take()
+            && (server != self.servers.shown || prev != self.session_name)
         {
-            let _ = self.client.send(&ClientMsg::SetTheme {
-                session: Some(prev),
-                theme: None,
-            });
+            self.send_to(
+                server,
+                &ClientMsg::SetTheme {
+                    session: Some(prev),
+                    theme: None,
+                },
+            );
         }
         // Clear any per-session override on the attached session so the global pick reaches its
         // panes too (no-op on the server when no override exists).
-        let _ = self.client.send(&ClientMsg::SetTheme {
+        self.send(&ClientMsg::SetTheme {
             session: Some(self.session_name.clone()),
             theme: None,
         });
         self.apply_local_theme(palette);
-        let _ = self.client.send(&ClientMsg::SetTheme {
-            session: None,
-            theme: Some(self.config.wire_theme()),
-        });
+        // Every server with this window's config gets the window's theme.
+        let theme = self.config.wire_theme();
+        let configured: Vec<ServerId> = self
+            .servers
+            .iter()
+            .filter(|s| s.configured)
+            .map(|s| s.id)
+            .collect();
+        for id in configured {
+            self.send_to(
+                id,
+                &ClientMsg::SetTheme {
+                    session: None,
+                    theme: Some(theme.clone()),
+                },
+            );
+        }
         let theme_name = self.config.theme.name.clone();
         self.show_toast("Theme", theme_name, Duration::from_millis(1600));
     }
@@ -5309,6 +5595,7 @@ impl AppCore {
                 .and_then(|p| p.cwd.clone())
         });
         self.effects.push(PlatformEffect::ApplyLayout {
+            server: self.servers.shown,
             layout: layout_name.to_string(),
             session: self.session_name.clone(),
             cwd: focused_cwd,
@@ -5339,7 +5626,7 @@ impl AppCore {
                 self.modal = None;
                 match origin {
                     ModalOrigin::Remote(id) => {
-                        let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                        self.send(&ClientMsg::RespondUiPrompt {
                             id,
                             result: WireUiPromptResult::Submitted { values, indices },
                         });
@@ -5443,14 +5730,24 @@ impl AppCore {
                         let typed = values.first().map(String::as_str).unwrap_or("");
                         self.add_note(typed);
                     }
-                    ModalOrigin::CloseSession(name) => {
+                    ModalOrigin::CloseSession { server, name } => {
                         if values.first().is_some_and(|v| v == "close") {
-                            let _ = self.client.send(&ClientMsg::KillSession { target: name });
+                            self.send_to(server, &ClientMsg::KillSession { target: name });
                         }
                     }
-                    ModalOrigin::ConfirmClose(target) => {
+                    ModalOrigin::ConfirmClose { server, target } => {
                         if values.first().is_some_and(|v| v == "close") {
-                            self.close_now(target);
+                            self.close_now(server, target);
+                        }
+                    }
+                    ModalOrigin::ConnectHost => {
+                        if let Some(host) = values.first() {
+                            self.connect_host(host);
+                        }
+                    }
+                    ModalOrigin::DisconnectHost => {
+                        if let Some(id) = values.first().and_then(|v| v.parse().ok()) {
+                            self.disconnect_host(ServerId(id));
                         }
                     }
                     ModalOrigin::ToastHistory => {
@@ -5486,26 +5783,18 @@ impl AppCore {
                         if let Some(raw) = values.first() {
                             let name = raw.trim().to_string();
                             if !name.is_empty() {
-                                let viewport = self.viewport();
-                                let _ = self.client.send(&ClientMsg::SwitchSession {
-                                    session: name,
-                                    create_if_missing: true,
-                                    cwd: None,
-                                    viewport,
-                                });
+                                self.show_session_on(self.servers.shown, name, true, None, None);
                             }
                         }
                     }
-                    ModalOrigin::OpenProject(projects) => {
-                        self.handle_open_project_pick(&projects, &values, &indices);
+                    ModalOrigin::OpenProject { server, projects } => {
+                        self.handle_open_project_pick(server, &projects, &values, &indices);
                     }
                     ModalOrigin::RenameTab(tab) => {
                         if let Some(raw) = values.first() {
                             let trimmed = raw.trim().to_string();
                             if !trimmed.is_empty() {
-                                let _ = self
-                                    .client
-                                    .send(&ClientMsg::RenameTab { tab, name: trimmed });
+                                self.send(&ClientMsg::RenameTab { tab, name: trimmed });
                             }
                         }
                     }
@@ -5597,7 +5886,7 @@ impl AppCore {
     }
 
     pub fn swap_panes(&mut self, a: PaneId, b: PaneId) {
-        let _ = self.client.send(&ClientMsg::SwapPanes { a, b });
+        self.send(&ClientMsg::SwapPanes { a, b });
     }
 
     /// Finish the picker on `target` (or cancel with `None`).
@@ -5733,7 +6022,7 @@ impl AppCore {
         }
         let wire_event = to_wire_key_event(&event, &self.modifiers, action);
         self.sync_held_view();
-        let _ = self.client.send(&ClientMsg::KeyInput {
+        self.send(&ClientMsg::KeyInput {
             pane,
             event: wire_event,
         });
@@ -5799,33 +6088,34 @@ impl AppCore {
             }
             LocalAction::Detach if action == WireKeyAction::Press => {
                 self.detach_requested = true;
-                let _ = self.client.send(&ClientMsg::Detach);
+                self.send(&ClientMsg::Detach);
                 self.exit = true;
             }
             LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
                 if let Some(pane) = self.focused_pane {
-                    let _ = self.client.send(&ClientMsg::Scroll { pane, delta: d });
+                    self.send(&ClientMsg::Scroll { pane, delta: d });
                 }
             }
             LocalAction::ScrollTop if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    let _ = self.client.send(&ClientMsg::ScrollTop { pane });
+                    self.send(&ClientMsg::ScrollTop { pane });
                 }
             }
             LocalAction::ScrollBottom if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    let _ = self.client.send(&ClientMsg::ScrollBottom { pane });
+                    self.send(&ClientMsg::ScrollBottom { pane });
                 }
             }
             LocalAction::JumpPrompt(delta) => {
                 if let Some(pane) = self.focused_pane {
-                    let _ = self.client.send(&ClientMsg::JumpPrompt { pane, delta });
+                    self.send(&ClientMsg::JumpPrompt { pane, delta });
                 }
             }
             LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
+                    let server = self.servers.shown;
                     self.effects
-                        .push(PlatformEffect::RunAgentCli { kind, pane });
+                        .push(PlatformEffect::RunAgentCli { server, kind, pane });
                 }
             }
             LocalAction::SendLastOutputToAgent if action == WireKeyAction::Press => {
@@ -5844,7 +6134,7 @@ impl AppCore {
             }
             LocalAction::YankLastOutput if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                    self.send(&ClientMsg::QueryCommandOutput {
                         pane,
                         at_row: None,
                         yank: true,
@@ -5854,7 +6144,7 @@ impl AppCore {
             }
             LocalAction::SelectLastOutput if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    let _ = self.client.send(&ClientMsg::QueryCommandOutput {
+                    self.send(&ClientMsg::QueryCommandOutput {
                         pane,
                         at_row: None,
                         yank: false,
@@ -5872,7 +6162,7 @@ impl AppCore {
                 }
             }
             LocalAction::NewTab if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::NewTab {
+                self.send(&ClientMsg::NewTab {
                     session: None,
                     name: None,
                     cwd: None,
@@ -5890,14 +6180,14 @@ impl AppCore {
                 index,
                 create_if_missing,
             } if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::SelectTab {
+                self.send(&ClientMsg::SelectTab {
                     session: None,
                     index,
                     create_if_missing,
                 });
             }
             LocalAction::Split(axis) if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::SplitPane {
+                self.send(&ClientMsg::SplitPane {
                     session: None,
                     pane: None,
                     axis,
@@ -5909,11 +6199,12 @@ impl AppCore {
             }
             LocalAction::ClosePane if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    self.request_close(CloseTarget::Pane(pane));
+                    let shown = self.servers.shown;
+                    self.request_close(shown, CloseTarget::Pane(pane));
                 }
             }
             LocalAction::ToggleZoom if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::ToggleZoom { session: None });
+                self.send(&ClientMsg::ToggleZoom { session: None });
             }
             LocalAction::StartRenameTab if action == WireKeyAction::Press => {
                 if let Some(layout) = self.layout.as_ref() {
@@ -5931,7 +6222,7 @@ impl AppCore {
                 let try_sidebar =
                     dir == Direction::Left && self.sidebar.open && !self.has_floating_popup();
                 self.pending_focus_moves.push_back(try_sidebar);
-                let _ = self.client.send(&ClientMsg::FocusDirection {
+                self.send(&ClientMsg::FocusDirection {
                     session: None,
                     dir,
                     passthrough,
@@ -5939,7 +6230,7 @@ impl AppCore {
             }
             LocalAction::LastPane if action == WireKeyAction::Press => self.focus_last_pane(),
             LocalAction::ResizeDir(dir) => {
-                let _ = self.client.send(&ClientMsg::ResizePane {
+                self.send(&ClientMsg::ResizePane {
                     session: None,
                     pane: self.focused_pane,
                     dir,
@@ -5949,9 +6240,9 @@ impl AppCore {
             }
             LocalAction::TogglePopup if action == WireKeyAction::Press => {
                 if self.has_floating_popup() {
-                    let _ = self.client.send(&ClientMsg::ClosePopup { session: None });
+                    self.send(&ClientMsg::ClosePopup { session: None });
                 } else {
-                    let _ = self.client.send(&ClientMsg::OpenPopup {
+                    self.send(&ClientMsg::OpenPopup {
                         session: None,
                         width_pct: 85,
                         height_pct: 80,
@@ -6055,8 +6346,7 @@ impl AppCore {
                 }
             }
             LocalAction::NextAttention if action == WireKeyAction::Press => {
-                self.attention_jump_pending = true;
-                let _ = self.client.send(&ClientMsg::QueryAttention);
+                self.start_attention_jump();
             }
             LocalAction::OpenInbox if action == WireKeyAction::Press => {
                 self.open_inbox();
@@ -6075,15 +6365,49 @@ impl AppCore {
             LocalAction::SessionSwitcher if action == WireKeyAction::Press => {
                 self.sidebar.open_switcher(&self.session_name);
                 self.sync_overview_subscription();
-                let _ = self.client.send(&ClientMsg::GetOverview);
+                for id in self.servers.up() {
+                    self.send_to(id, &ClientMsg::GetOverview);
+                }
                 self.request_redraw();
             }
             LocalAction::OpenProject if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
-                self.effects.push(PlatformEffect::ListProjects);
+                let server = self.servers.shown;
+                self.effects.push(PlatformEffect::ListProjects { server });
+            }
+            LocalAction::ConnectHost if action == WireKeyAction::Press => {
+                self.mouse_drag = None;
+                self.modal = Some(UiModal::connect_host_input());
+                self.request_redraw();
+            }
+            LocalAction::DisconnectHost if action == WireKeyAction::Press => {
+                let hosts: Vec<(ServerId, String, String)> = self
+                    .servers
+                    .iter()
+                    .filter(|s| s.id != ServerId::HOME)
+                    .map(|s| {
+                        let state = match (s.id == self.servers.shown, s.status()) {
+                            (true, _) => "shown".to_string(),
+                            (false, Some(status)) => status,
+                            (false, None) => "connected".to_string(),
+                        };
+                        (s.id, s.label().to_string(), state)
+                    })
+                    .collect();
+                if hosts.is_empty() {
+                    self.show_toast(
+                        "Disconnect host",
+                        "this window shows no other host",
+                        Duration::from_secs(2),
+                    );
+                } else {
+                    self.mouse_drag = None;
+                    self.modal = Some(UiModal::disconnect_host_picker(&hosts));
+                    self.request_redraw();
+                }
             }
             LocalAction::SetSessionCwd if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::SetSessionCwd {
+                self.send(&ClientMsg::SetSessionCwd {
                     session: None,
                     cwd: iskra_proto::WireSessionCwd::FromPane(None),
                 });
@@ -6105,20 +6429,21 @@ impl AppCore {
             }
             LocalAction::CloseTab if action == WireKeyAction::Press => {
                 if let Some(tab) = self.layout.as_ref().map(|l| l.active_tab) {
-                    self.request_close(CloseTarget::Tab(tab));
+                    let shown = self.servers.shown;
+                    self.request_close(shown, CloseTarget::Tab(tab));
                 }
             }
             LocalAction::SwapPick if action == WireKeyAction::Press => {
                 self.start_pane_pick();
             }
             LocalAction::Equalize if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::EqualizePanes {
+                self.send(&ClientMsg::EqualizePanes {
                     session: None,
                     tab: None,
                 });
             }
             LocalAction::SwapPane(dir) if action == WireKeyAction::Press => {
-                let _ = self.client.send(&ClientMsg::SwapPane {
+                self.send(&ClientMsg::SwapPane {
                     session: None,
                     pane: self.focused_pane,
                     dir,
@@ -6201,6 +6526,7 @@ impl AppCore {
             None => return,
         };
         self.next_lua_task += 1;
+        self.lua_task_server.insert(task, self.servers.shown);
         self.lua_step(task, step);
     }
 
@@ -6263,23 +6589,41 @@ impl AppCore {
             self.sync_lua_event_subscriptions();
         }
         match step {
-            Step::Finished => {}
+            Step::Finished => {
+                self.lua_task_server.remove(&task);
+            }
             Step::Failed(message) => {
+                self.lua_task_server.remove(&task);
                 eprintln!("iskra-gui: Lua error: {message}");
                 self.show_toast("Lua error", message, Duration::from_secs(5));
             }
             Step::Waiting(HostRequest::Server(request)) => {
+                // A run asks the server that was shown when it started, also after the window
+                // moved on, and ends once that server is lost: every run gets one when it starts,
+                // and it is taken away only then (ADR-0029, point 15).
                 let id = RequestId(self.next_request_id);
                 self.next_request_id += 1;
-                match self.client.send(&ClientMsg::Request { id, request }) {
+                let client = self
+                    .lua_task_server
+                    .get(&task)
+                    .copied()
+                    .and_then(|server| self.servers.client_mut(server));
+                let sent = match client {
+                    Some(client) => client
+                        .send(&ClientMsg::Request { id, request })
+                        .map_err(|e| e.to_string()),
+                    None => Err("its host is gone".to_string()),
+                };
+                match sent {
                     Ok(()) => {
                         self.pending_requests.insert(id, PendingRequest::Lua(task));
                     }
                     Err(err) => {
+                        self.lua_task_server.remove(&task);
                         if let Some(lua) = self.lua.as_mut() {
                             lua.cancel(task);
                         }
-                        self.show_toast("Lua error", err.to_string(), Duration::from_secs(5));
+                        self.show_toast("Lua error", err, Duration::from_secs(5));
                     }
                 }
             }
@@ -6290,6 +6634,7 @@ impl AppCore {
             Step::Waiting(
                 HostRequest::Wait(_) | HostRequest::OpenEvents(_) | HostRequest::NextEvent { .. },
             ) => {
+                self.lua_task_server.remove(&task);
                 if let Some(lua) = self.lua.as_mut() {
                     lua.cancel(task);
                 }
@@ -6338,7 +6683,7 @@ impl AppCore {
         };
         match origin {
             ModalOrigin::Remote(id) => {
-                let _ = self.client.send(&ClientMsg::RespondUiPrompt {
+                self.send(&ClientMsg::RespondUiPrompt {
                     id,
                     result: cancelled,
                 });
@@ -6392,6 +6737,7 @@ impl AppCore {
         self.lua_generation += 1;
         self.pending_requests
             .retain(|_, r| !matches!(r, PendingRequest::Lua(_)));
+        self.lua_task_server.clear();
         self.lua_prompts.clear();
         if matches!(
             self.modal.as_ref().map(|m| &m.origin),
@@ -6399,32 +6745,28 @@ impl AppCore {
         ) {
             self.modal = None;
         }
-        // If a Lua action set a per-session theme override on the attached session, clear it on
-        // reload so the config's palette comes back on its panes.
+        // If a Lua action set a per-session theme override, clear it on reload so the config's
+        // palette comes back on that session's panes, on whichever server it is.
         if self.window_override.theme_base.is_some()
-            && self.window_override.theme_session.as_deref() == Some(self.session_name.as_str())
+            && let Some((server, session)) = self.window_override.theme_session.clone()
         {
-            let _ = self.client.send(&ClientMsg::SetTheme {
-                session: Some(self.session_name.clone()),
-                theme: None,
-            });
+            self.send_to(
+                server,
+                &ClientMsg::SetTheme {
+                    session: Some(session),
+                    theme: None,
+                },
+            );
         }
         // The reload brings the config's theme, chrome and shader back.
         self.window_override = WindowOverride::default();
         self.sync_lua_event_subscriptions();
     }
 
-    /// Keep the daemon's `SubscribeEvents` filters matched to our baseline plus `iskra.on(...)`.
+    /// Keep each server's `SubscribeEvents` filters matched to our baseline, plus `iskra.on(...)`
+    /// on the shown server.
     fn sync_lua_event_subscriptions(&mut self) {
-        let desired = compute_event_filters(self.lua.as_ref());
-        if desired != self.subscribed_event_filters {
-            self.subscribed_event_filters = desired.clone();
-            let _ = self.client.send(&ClientMsg::SubscribeEvents {
-                enabled: true,
-                session: None,
-                filters: desired,
-            });
-        }
+        self.sync_event_subscriptions();
     }
 
     /// Guardrail against runaway event storms (e.g. `layout.changed` triggering `split()`).
@@ -6473,6 +6815,7 @@ impl AppCore {
             }
             let task = TaskId(self.next_lua_task);
             self.next_lua_task += 1;
+            self.lua_task_server.insert(task, self.servers.shown);
             if let Some(step) = self
                 .lua
                 .as_mut()
@@ -6503,6 +6846,7 @@ impl AppCore {
             }
             let task = TaskId(self.next_lua_task);
             self.next_lua_task += 1;
+            self.lua_task_server.insert(task, self.servers.shown);
             if let Some(step) = self
                 .lua
                 .as_mut()
@@ -6539,21 +6883,25 @@ impl AppCore {
                     ThemeScope::Global => {
                         // Clear any earlier per-session override set by this window so the
                         // global theme actually applies to its panes.
-                        if let Some(prev) = self.window_override.theme_session.take() {
-                            let _ = self.client.send(&ClientMsg::SetTheme {
-                                session: Some(prev),
-                                theme: None,
-                            });
+                        if let Some((server, prev)) = self.window_override.theme_session.take() {
+                            self.send_to(
+                                server,
+                                &ClientMsg::SetTheme {
+                                    session: Some(prev),
+                                    theme: None,
+                                },
+                            );
                         }
                         self.window_override.theme_global_dirty = true;
                         None
                     }
                     ThemeScope::Session => {
-                        self.window_override.theme_session = Some(self.session_name.clone());
+                        self.window_override.theme_session =
+                            Some((self.servers.shown, self.session_name.clone()));
                         Some(self.session_name.clone())
                     }
                 };
-                let _ = self.client.send(&ClientMsg::SetTheme {
+                self.send(&ClientMsg::SetTheme {
                     session,
                     theme: Some(self.config.wire_theme()),
                 });
@@ -6568,16 +6916,17 @@ impl AppCore {
                         preview.shown = base.name.clone();
                     }
                     self.apply_local_theme(base);
-                    if let Some(s) = prev_session
-                        && s == self.session_name
-                    {
-                        let _ = self.client.send(&ClientMsg::SetTheme {
-                            session: Some(s),
-                            theme: None,
-                        });
+                    if let Some((server, s)) = prev_session {
+                        self.send_to(
+                            server,
+                            &ClientMsg::SetTheme {
+                                session: Some(s),
+                                theme: None,
+                            },
+                        );
                     }
                     if global_dirty {
-                        let _ = self.client.send(&ClientMsg::SetTheme {
+                        self.send(&ClientMsg::SetTheme {
                             session: None,
                             theme: Some(self.config.wire_theme()),
                         });
@@ -6609,13 +6958,7 @@ impl AppCore {
                 create,
                 cwd,
             } => {
-                let viewport = self.viewport();
-                let _ = self.client.send(&ClientMsg::SwitchSession {
-                    session,
-                    create_if_missing: create,
-                    cwd,
-                    viewport,
-                });
+                self.show_session_on(self.servers.shown, session, create, cwd, None);
             }
             WindowCommand::Run(action) => {
                 if let Some(local) = config_action_to_local(action) {
@@ -6642,20 +6985,33 @@ impl AppCore {
 
     pub fn paste_from_clipboard(&mut self) {
         if let Some(pane) = self.focused_pane {
+            let server = self.servers.shown;
             self.effects
-                .push(PlatformEffect::RequestPaste(PasteTarget::Pane(pane)));
+                .push(PlatformEffect::RequestPaste(PasteTarget::Pane(
+                    server, pane,
+                )));
         }
     }
 
     /// What the clipboard held, asked for with `PlatformEffect::RequestPaste`, has arrived.
     pub fn on_paste(&mut self, target: PasteTarget, pasted: Pasted) {
-        let Some(text) = self.paste_text(pasted) else {
+        let server = match target {
+            PasteTarget::Pane(server, _) => server,
+            PasteTarget::Modal => self.servers.shown,
+        };
+        let Some(text) = self.paste_text(server, pasted) else {
             return;
         };
         match target {
-            PasteTarget::Pane(pane) => {
-                self.paste_into_pane(pane, text);
-                let _ = self.client.flush();
+            // Into the pane it was asked for, on its server, even if the window shows another
+            // by now; nowhere if that server is gone.
+            PasteTarget::Pane(server, pane) => {
+                if server == self.servers.shown {
+                    self.sync_held_view();
+                }
+                if self.send_to(server, &ClientMsg::Paste { pane, text }) {
+                    self.flush_now(server);
+                }
             }
             PasteTarget::Modal => {
                 if self.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
@@ -6680,15 +7036,17 @@ impl AppCore {
         if self.focused_pane != Some(pane) {
             self.send_focus_pane(pane);
         }
-        self.on_paste(PasteTarget::Pane(pane), pasted);
+        let server = self.servers.shown;
+        self.on_paste(PasteTarget::Pane(server, pane), pasted);
     }
 
     /// The text `pasted` stands for, or `None` when there is nothing to paste: files of this
-    /// machine are not pasted into a daemon on another one, where their paths lead nowhere.
-    fn paste_text(&mut self, pasted: Pasted) -> Option<String> {
+    /// machine are not pasted into `server` when it runs on another one, where their paths
+    /// lead nowhere.
+    fn paste_text(&mut self, server: ServerId, pasted: Pasted) -> Option<String> {
         let paste = pasted.into_text();
         if paste.local_files
-            && let Some(host) = self.remote_host.clone()
+            && let Some(host) = self.servers.get(server).and_then(|s| s.host.clone())
         {
             self.show_toast(
                 "Files not pasted",
@@ -6805,7 +7163,7 @@ impl AppCore {
                     self.mouse_drag = None;
                     self.copy_mode = None;
                     self.sidebar.focus_pane();
-                    let _ = self.client.send(&ClientMsg::SelectTab {
+                    self.send(&ClientMsg::SelectTab {
                         session: None,
                         index: hit.index,
                         create_if_missing: false,
@@ -6853,7 +7211,7 @@ impl AppCore {
                         .get(&pane)
                         .and_then(|f| flash::osc8_span_at(f, row, col))
                     {
-                        let _ = self.client.send(&ClientMsg::QueryHyperlink {
+                        self.send(&ClientMsg::QueryHyperlink {
                             pane,
                             row,
                             col: query_col,
@@ -6894,7 +7252,7 @@ impl AppCore {
                         self.mouse_captured_pane = Some(pane);
                         self.mouse_drag = None;
                         let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
-                        let _ = self.client.send(&ClientMsg::MouseInput {
+                        self.send(&ClientMsg::MouseInput {
                             pane,
                             event: WireMouseEvent {
                                 action: WireMouseAction::Press,
@@ -6977,7 +7335,7 @@ impl AppCore {
                 if let Some(pane) = self.mouse_captured_pane {
                     if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
                         let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
-                        let _ = self.client.send(&ClientMsg::MouseInput {
+                        self.send(&ClientMsg::MouseInput {
                             pane,
                             event: WireMouseEvent {
                                 action: WireMouseAction::Motion,
@@ -7035,7 +7393,7 @@ impl AppCore {
                 {
                     // Forward hover motion when app requested any-event tracking (mode 1003).
                     let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
-                    let _ = self.client.send(&ClientMsg::MouseInput {
+                    self.send(&ClientMsg::MouseInput {
                         pane,
                         event: WireMouseEvent {
                             action: WireMouseAction::Motion,
@@ -7069,7 +7427,7 @@ impl AppCore {
                             );
                         }
                         let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
-                        let _ = self.client.send(&ClientMsg::MouseInput {
+                        self.send(&ClientMsg::MouseInput {
                             pane,
                             event: WireMouseEvent {
                                 action: WireMouseAction::Release,
@@ -7169,7 +7527,7 @@ impl AppCore {
                                 WireMouseButton::WheelDown
                             };
                             for _ in 0..v_steps.unsigned_abs().min(5) {
-                                let _ = self.client.send(&ClientMsg::MouseInput {
+                                self.send(&ClientMsg::MouseInput {
                                     pane,
                                     event: WireMouseEvent {
                                         action: WireMouseAction::Press,
@@ -7189,7 +7547,7 @@ impl AppCore {
                                 WireMouseButton::WheelRight
                             };
                             for _ in 0..h_steps.unsigned_abs().min(5) {
-                                let _ = self.client.send(&ClientMsg::MouseInput {
+                                self.send(&ClientMsg::MouseInput {
                                     pane,
                                     event: WireMouseEvent {
                                         action: WireMouseAction::Press,
@@ -7204,7 +7562,7 @@ impl AppCore {
                         }
                     } else if v_steps != 0 {
                         let delta = v_steps as isize * 3;
-                        let _ = self.client.send(&ClientMsg::Scroll { pane, delta });
+                        self.send(&ClientMsg::Scroll { pane, delta });
                     }
                 }
             }

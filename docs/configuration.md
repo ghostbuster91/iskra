@@ -46,6 +46,9 @@ scope = "window"                          # flash jump and hints label every vis
 [notifications]
 agents = true                             # notify when an agent needs you
 command_finished_after = "10s"            # notify when a command this long finishes out of view; "off" never does
+
+[remote]
+# hosts = ["build-box"]                   # other machines whose sessions this window shows too (workflows §6.1)
 ```
 
 ## Lua
