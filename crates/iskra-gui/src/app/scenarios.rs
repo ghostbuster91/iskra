@@ -4984,6 +4984,185 @@ fn a_switch_given_up_before_the_host_answers_leaves_nothing_attached_there() {
 }
 
 #[test]
+fn row_and_inbox_actions_on_another_host_act_there_though_its_ids_match_homes() {
+    let mut h = Harness::start_with_hosts(
+        "row_and_inbox_actions_on_another_host_act_there_though_its_ids_match_homes",
+        &["box"],
+    );
+    let home = Rc::clone(h.home_server());
+    let home_pane = h.core().focused_pane.expect("attached");
+    let home_tab = h.wait_until("home's layout", |core, _| {
+        core.layout.as_ref().map(|l| l.active_tab)
+    });
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    // An agent on box in a session also called `main`, in a pane and tab with home's ids: an
+    // action that lost its server would land on home's.
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::NewSession {
+            name: "main".to_string(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo PERMISSION_PROMPT_READY; cat".into(),
+            ],
+            pinned: false,
+            hidden: false,
+        },
+    )
+    .expect("ask for a session");
+    let agent = match Harness::cli_reply(&mut ctl) {
+        ServerMsg::PaneCreated { pane, .. } => pane,
+        other => panic!("expected PaneCreated, got {other:?}"),
+    };
+    assert_eq!(
+        agent, home_pane,
+        "both daemons number their first pane alike"
+    );
+    iskra_server::testing::wait_until("box's agent to be ready", || {
+        capture_on(&remote, agent)
+            .contains("PERMISSION_PROMPT_READY")
+            .then_some(())
+    });
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::SetAgentStatus {
+            pane: agent,
+            id: None,
+            state: Some(WireAgentState::Waiting),
+            kind: Some(iskra_proto::WireBlockedKind::Permission),
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: Some("Bash".to_string()),
+            message: "Allow cargo test?".to_string(),
+        },
+    )
+    .expect("make it wait");
+    assert_eq!(Harness::cli_reply(&mut ctl), ServerMsg::Ok);
+    h.wait_prompt();
+    let home_screen = capture_on(&home, home_pane);
+
+    // The Inbox approves box's agent: claude-code's key goes to box's pane, not home's.
+    h.key("ctrl+b");
+    h.key("i");
+    h.wait_until("box's waiting agent in the Inbox", |core, _| {
+        let entry = core.inbox.as_ref()?.selected_entry()?;
+        (entry.server == box_id
+            && matches!(&entry.item, InboxItem::Attention(it) if it.pane == agent))
+        .then_some(())
+    });
+    h.key("a");
+    iskra_server::testing::wait_until("the approval to reach box's agent", || {
+        let text = capture_on(&remote, agent);
+        let (_, after) = text.split_once("PERMISSION_PROMPT_READY")?;
+        after.contains('1').then_some(())
+    });
+    h.key("escape");
+    assert!(h.core().inbox.is_none());
+
+    // Shift+M on box's tab asks box's agent to merge, with box's CLI.
+    select_sidebar_row(&mut h, "box's agent tab", |r| {
+        matches!(r, SidebarRow::Tab { server, session_name, .. }
+            if *server == box_id && session_name == "main")
+    });
+    h.key("M");
+    h.wait_until("a merge asked of box's agent", |_, effects| {
+        effects
+            .iter()
+            .any(|e| {
+                *e == PlatformEffect::RunAgentCli {
+                    server: box_id,
+                    kind: AgentCliKind::FinishWorktree,
+                    pane: agent,
+                }
+            })
+            .then_some(())
+    });
+
+    // `n` on box's session opens a tab in box's `main`, not in home's.
+    select_sidebar_row(
+        &mut h,
+        "box:main",
+        |r| matches!(r, SidebarRow::Session { server, name, .. } if *server == box_id && name == "main"),
+    );
+    h.key("n");
+    let box_tabs = |core: &super::AppCore| -> Option<Vec<TabId>> {
+        let main = core
+            .servers
+            .get(box_id)?
+            .overview
+            .iter()
+            .find(|s| s.name == "main")?;
+        Some(main.tabs.iter().map(|t| t.id).collect())
+    };
+    h.wait_until("a second tab in box's main", |core, _| {
+        (box_tabs(core)?.len() == 2).then_some(())
+    });
+
+    // `x` on box's agent tab, which has home's tab id: cat runs there, so it asks first, and
+    // closes box's tab.
+    assert!(box_tabs(h.core()).expect("box's tabs").contains(&home_tab));
+    select_sidebar_row(
+        &mut h,
+        "box's agent tab",
+        |r| matches!(r, SidebarRow::Tab { server, tab_id, .. } if *server == box_id && *tab_id == home_tab),
+    );
+    h.key("x");
+    h.wait_until("asked before closing box's tab", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::ConfirmClose { server, .. }) if *server == box_id
+        )
+        .then_some(())
+    });
+    h.key("enter");
+    h.wait_until("box's agent tab to close", |core, _| {
+        (!box_tabs(core)?.contains(&home_tab)).then_some(())
+    });
+
+    // `x` on box's session closes box's `main` after asking.
+    select_sidebar_row(
+        &mut h,
+        "box:main",
+        |r| matches!(r, SidebarRow::Session { server, name, .. } if *server == box_id && name == "main"),
+    );
+    h.key("x");
+    assert!(
+        matches!(
+            h.core().modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::CloseSession { server, .. }) if *server == box_id
+        ),
+        "asks before closing box's session"
+    );
+    h.key("enter");
+    h.wait_until("box's main to close", |core, _| {
+        core.servers
+            .get(box_id)?
+            .overview
+            .iter()
+            .all(|s| s.name != "main")
+            .then_some(())
+    });
+
+    // Home's session, tab and pane never saw any of it.
+    let core = h.core();
+    assert_eq!(core.servers.shown, ServerId::HOME);
+    assert_eq!(core.session_name, "main");
+    assert_eq!(core.focused_pane, Some(home_pane));
+    let layout = core.layout.as_ref().expect("layout");
+    assert_eq!(layout.tabs.len(), 1);
+    assert_eq!(layout.active_tab, home_tab);
+    assert_eq!(capture_on(&home, home_pane), home_screen);
+    assert_eq!(attached_on(&home, "main"), 1);
+}
+
+#[test]
 fn a_paste_asked_for_before_a_switch_lands_in_the_pane_it_was_asked_for() {
     let mut h = Harness::start_with_hosts(
         "a_paste_asked_for_before_a_switch_lands_in_the_pane_it_was_asked_for",
