@@ -185,6 +185,7 @@ impl WireRequest {
             Self::ListMail { .. } => "ListMail",
             Self::ReadMail { .. } => "ReadMail",
             Self::DismissMail { .. } => "DismissMail",
+            Self::LocatePath { .. } => "LocatePath",
         }
     }
 }
@@ -208,6 +209,7 @@ impl WireReply {
             Self::MailList(_) => "MailList",
             Self::MailMessage(_) => "MailMessage",
             Self::CloseBlocked { .. } => "CloseBlocked",
+            Self::Located { .. } => "Located",
         }
     }
 
@@ -230,7 +232,8 @@ impl WireReply {
             | Self::MailSent(_)
             | Self::MailList(_)
             | Self::MailMessage(_)
-            | Self::CloseBlocked { .. } => None,
+            | Self::CloseBlocked { .. }
+            | Self::Located { .. } => None,
         }
     }
 }

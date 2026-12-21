@@ -938,6 +938,24 @@ your laptop through `iskra remote <host> --detach` (§6).
 
 **Open hinted paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path opens it in a Neovim that is already running in the same tab (only that tab; a floating popup counts as the active tab) and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed. With no Neovim in the tab, the path is copied instead.
 
+**Open a path with a click (`[editor]`):** `Shift`+click on a file path such as `src/server.rs:120`, underlined while the key is held, opens it in a new Neovim in a floating popup, on that line. The key, the editor and the place are yours to choose:
+
+```toml
+[mouse]
+path_modifier = "shift"   # or "ctrl", "alt", "super"; "none" turns it off
+
+[editor]
+run = "nvim"              # a command line, or an argv array
+in = "popup"              # or "split_horizontal" (to the side), "split_vertical" (below), "tab"
+```
+
+- iskra adds `+<line>` and the path after `run`. An editor that wants them another way names them: `run = "hx {path}:{line}:{col}"`. For the column in Neovim: `run = ["nvim", "+call cursor({line}, {col})", "{path}"]`.
+- A path is what hints label as one, so it has a `/` in it; a bare `README.md` is not. A link to a file (OSC 8, as `ls --hyperlink` prints) opens as well.
+- A relative path is looked up in the directory of the pane showing it, on the machine the pane runs on, so this works over `iskra remote`. A toast says so when there is no such file.
+- The path opens when the button comes up. Dragging from it with `Shift` still selects text, also in a program that takes the mouse; such a program does not see a click that opens a path.
+- With `in = "popup"`, a path clicked inside a popup is not opened: the editor would take the place of the program you clicked in.
+- When `link_modifier` and `path_modifier` are the same key, a URL or an OSC 8 link opens as a link and the rest as paths.
+
 **Open a hinted directory with `cd`:** `OPEN` on a directory types `cd <directory>` and Enter at the shell prompt of the pane you started the hints from. The path is resolved the same way, so `./build` printed in the pane next door takes this shell to that pane's `build`. Nothing is typed unless your pane is at a shell prompt: not while a program is in its foreground (an editor, an agent, a running command), and never into a pane that was started with a command instead of a shell (a `[commands.*]` entry, a layout pane, a forked agent). The path is copied instead, and a toast says the pane is busy. Whatever is already on the prompt's line stays there, in front of the `cd`.
 
 **Neovim follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. The server only returns the same-tab pane PIDs (`FindEditor`); the CLI probes the Neovim socket and sends one non-blocking msgpack-rpc notification directly so high-frequency edits never touch the daemon loop:

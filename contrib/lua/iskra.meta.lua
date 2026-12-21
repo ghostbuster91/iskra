@@ -18,6 +18,7 @@
 ---@field sidebar? iskra.SidebarConfig
 ---@field copy_mode? iskra.CopyModeConfig
 ---@field mouse? iskra.MouseConfig
+---@field editor? iskra.EditorConfig
 ---@field flash? iskra.FlashConfig
 ---@field notifications? iskra.NotificationsConfig
 ---@field agents? iskra.AgentsConfig
@@ -97,6 +98,11 @@
 
 ---@class iskra.MouseConfig
 ---@field link_modifier? "ctrl"|"alt"|"shift"|"super" Held while clicking a link to open it.
+---@field path_modifier? "ctrl"|"alt"|"shift"|"super"|"none" Held while clicking a file path to open it in `editor`.
+
+---@class iskra.EditorConfig
+---@field run? string|string[] A command line, or an argv list. `{path}`, `{line}` and `{col}` are replaced.
+---@field ["in"]? "popup"|"split_horizontal"|"split_vertical"|"tab"
 
 ---@class iskra.FlashConfig
 ---@field scope? "window"|"pane"

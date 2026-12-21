@@ -113,6 +113,16 @@ exit_on_mouse_copy = false
 # The modifier to hold while clicking a link (OSC 8 or a plain URL) to open it:
 # "ctrl", "alt", "shift" or "super".
 link_modifier = "ctrl"
+# The modifier to hold while clicking a file path (`src/main.rs:42`) to open it in the editor
+# below: one of the same, or "none".
+path_modifier = "shift"
+
+[editor]
+# What a clicked file path opens in. `run` is a command line or an argv array. `{path}`, `{line}`
+# and `{col}` in it are replaced; without them `+<line>` and the path are added at the end.
+run = "nvim"
+# "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
+in = "popup"
 
 [flash]
 # Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).

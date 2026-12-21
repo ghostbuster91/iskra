@@ -1016,7 +1016,7 @@ impl AppCore {
         self.pane_pick = None;
         self.hovered_link = None;
         self.last_link_query = None;
-        self.pending_hyperlink_hint = None;
+        self.pending_hyperlink = None;
         self.yank_highlight = None;
         self.agent_send = None;
         self.pending_focus_moves.clear();

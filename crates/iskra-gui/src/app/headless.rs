@@ -806,9 +806,13 @@ impl Harness {
     }
 
     /// Press the left button on one cell of the focused pane, move to another on the same
-    /// row, and release.
-    pub fn drag(&mut self, row: u16, from_col: u16, to_col: u16) {
-        let _ = writeln!(self.transcript, "drag row {row} col {from_col} -> {to_col}");
+    /// row, and release, holding `mods`.
+    pub fn drag(&mut self, row: u16, from_col: u16, to_col: u16, mods: InputMods) {
+        let _ = writeln!(
+            self.transcript,
+            "drag row {row} col {from_col} -> {to_col} {mods:?}"
+        );
+        self.state.core.on_modifiers(mods);
         self.pointer(row, from_col, PointerKind::Motion);
         self.pointer(row, from_col, PointerKind::Press(PointerButton::Left));
         let step: i32 = if to_col >= from_col { 1 } else { -1 };
@@ -818,6 +822,7 @@ impl Harness {
             self.pointer(row, col as u16, PointerKind::Motion);
         }
         self.pointer(row, to_col, PointerKind::Release(PointerButton::Left));
+        self.state.core.on_modifiers(InputMods::default());
         self.pump();
     }
 

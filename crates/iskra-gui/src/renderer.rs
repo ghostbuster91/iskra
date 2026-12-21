@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_config::{ChromeColors, Config, ThemePalette};
+use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireImageLayer,
     WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
@@ -199,14 +199,18 @@ pub struct SceneChrome<'a> {
     pub custom_shader: Option<(ShaderTarget, &'a Globals)>,
 }
 
-/// Active `Ctrl+hover` link (OSC 8 hyperlink or plain-text URL) to underline and preview.
+/// What a click opens under the pointer while its modifier is held (an OSC 8 hyperlink, a
+/// plain-text URL or a file path), to underline and preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoveredLink {
     pub pane: PaneId,
     pub row: u16,
     pub start_col: u16,
     pub end_col: u16,
+    /// The URI, or the path as shown.
     pub uri: String,
+    /// The key held for it.
+    pub modifier: ClickModifier,
 }
 
 /// Client-side title bar state (see `crate::titlebar`).
@@ -1657,7 +1661,7 @@ impl GpuRenderer {
             image_clip,
         );
 
-        // Full-span hover underline for Ctrl+hover on OSC 8 hyperlinks and plain-text URLs.
+        // Full-span underline of what a click would open.
         if let Some(link) = hovered_link
             && link.pane == pane_id
             && (link.row as usize) < vis_rows
@@ -3143,7 +3147,7 @@ impl GpuRenderer {
                         } else {
                             uri.to_string()
                         };
-                        let modifier = chrome.config.mouse.link_modifier.label();
+                        let modifier = link.modifier.label();
                         format!("{modifier}+click: {truncated}")
                     } else {
                         format!(

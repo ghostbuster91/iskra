@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 53;
+pub const PROTOCOL_VERSION: u32 = 54;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2160,6 +2160,9 @@ pub enum WireRequest {
     ReadMail { id: MailId, mark_read: bool },
     /// Mark a mailbox message dismissed (hides it from the Inbox) and read. Answered with `Ok` or `Error`.
     DismissMail { id: MailId },
+    /// Find the file `location` (`path[:line[:col]]`, relative to `pane`'s cwd) names on the
+    /// server's machine. Answered with [`WireReply::Located`], or `Error` when there is none.
+    LocatePath { pane: PaneId, location: String },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -2243,6 +2246,13 @@ pub enum WireReply {
     CloseBlocked {
         running: Vec<String>,
     },
+    /// An existing file or directory, by its absolute path, and the 1-based position the location
+    /// gave (0 where it gave none).
+    Located {
+        path: String,
+        line: u32,
+        col: u32,
+    },
 }
 
 impl WireReply {
@@ -2265,7 +2275,8 @@ impl WireReply {
             | Self::MailSent(_)
             | Self::MailList(_)
             | Self::MailMessage(_)
-            | Self::CloseBlocked { .. } => ServerMsg::Error {
+            | Self::CloseBlocked { .. }
+            | Self::Located { .. } => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }

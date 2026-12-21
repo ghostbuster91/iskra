@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
-    ApprovalKey, BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, CommandTarget, Config,
-    ConfirmClose, LinkModifier, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope,
+    ApprovalKey, BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, ClickModifier, CommandTarget,
+    Config, ConfirmClose, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope,
     ThemePalette, split_shell_words,
 };
 use iskra_lua::{
@@ -59,7 +59,7 @@ use crate::palette::{
 };
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
-use crate::pasted::Pasted;
+use crate::pasted::{Pasted, split_file_uri};
 use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
@@ -148,8 +148,10 @@ pub enum PendingRequest {
     InboxAction(ServerId, &'static str),
     /// A close on this server that goes ahead only when nothing is running in its target.
     Close(ServerId, CloseTarget),
-    /// A command started in a new pane (`[commands.*]`, `Popup: Run Command…`).
+    /// A command started in a new pane (`[commands.*]`, `[editor]`, `Popup: Run Command…`).
     SpawnCommand,
+    /// The file a clicked path names, to open in the editor.
+    LocateForEditor,
 }
 
 /// The window asked another server (or the shown one, after its connection came back) for a
@@ -311,16 +313,42 @@ pub struct ThemePreview {
     pub shown: String,
 }
 
-/// An OSC 8 hyperlink picked in Hints mode, waiting for `ServerMsg::HyperlinkUri` before applying `action`.
-pub struct PendingHyperlinkHint {
+/// An OSC 8 hyperlink that was picked, waiting for `ServerMsg::HyperlinkUri` to say what it links.
+pub struct PendingHyperlink {
     /// The pane showing the link.
     pub pane: PaneId,
     pub row: u16,
     pub col: u16,
-    pub action: HintAction,
-    pub fallback: String,
-    /// The pane the hints were started from (see [`AppCore::apply_hint_text`]).
-    pub origin: PaneId,
+    pub purpose: HyperlinkFor,
+}
+
+/// What a [`PendingHyperlink`] was picked for.
+pub enum HyperlinkFor {
+    /// A hint: apply `action` to the URI, or to `fallback` if there is none.
+    Hint {
+        action: HintAction,
+        fallback: String,
+        /// The pane the hints were started from (see [`AppCore::apply_hint_text`]).
+        origin: PaneId,
+    },
+    /// A click with `[mouse] path_modifier`: open the file it links in the editor.
+    Editor,
+}
+
+/// A file path the left button went down on with `[mouse] path_modifier` held. It opens when the
+/// button comes up on the same cell; a drag from it selects text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PressedPath {
+    /// A path in the text (`path[:line[:col]]`).
+    Shown(String),
+    /// An OSC 8 hyperlink at this row and column, which may link a file.
+    Linked { row: u16, col: u16 },
+}
+
+/// The path of a link to a file. The host it names is not looked at: programs put their own
+/// machine's there (`ls --hyperlink`), which is where the server looks for the file.
+fn linked_path(uri: &str) -> Option<String> {
+    split_file_uri(uri).map(|(_, path)| path)
 }
 
 /// The other visible panes a window-wide flash or hint session labels besides `host`, in layout
@@ -521,7 +549,8 @@ pub struct AppCore {
     pub hovered_link: Option<HoveredLink>,
     pub last_link_query: Option<(PaneId, u16, u16)>,
     pub last_pointer_pos: Option<(f32, f32)>,
-    pub pending_hyperlink_hint: Option<PendingHyperlinkHint>,
+    pub pending_hyperlink: Option<PendingHyperlink>,
+    pub pressed_path: Option<PressedPath>,
     pub toast: Option<Toast>,
     /// Every toast shown so far (capped), for the history picker.
     pub toast_log: ToastLog,
@@ -873,7 +902,8 @@ impl AppCore {
             hovered_link: None,
             last_link_query: None,
             last_pointer_pos: None,
-            pending_hyperlink_hint: None,
+            pending_hyperlink: None,
+            pressed_path: None,
             toast: initial_toast,
             toast_log,
             logical_width: init_w,
@@ -944,9 +974,12 @@ impl AppCore {
     }
 
     pub fn on_modifiers(&mut self, mods: InputMods) {
-        let was_held = self.link_modifier_held();
+        let held = |app: &Self| (app.link_modifier_held(), app.path_modifier_held());
+        let was_held = held(self);
         self.modifiers = mods;
-        if was_held != self.link_modifier_held() {
+        if was_held != held(self) {
+            // An OSC 8 link asked about for one modifier may be one for the other.
+            self.last_link_query = None;
             self.refresh_hovered_link();
         }
     }
@@ -954,11 +987,24 @@ impl AppCore {
     /// Whether the modifier that makes a click open the link under the pointer is held
     /// (`[mouse] link_modifier`). Links show as links only while it is.
     fn link_modifier_held(&self) -> bool {
-        match self.config.mouse.link_modifier {
-            LinkModifier::Ctrl => self.modifiers.ctrl,
-            LinkModifier::Alt => self.modifiers.alt,
-            LinkModifier::Shift => self.modifiers.shift,
-            LinkModifier::Super => self.modifiers.logo,
+        self.modifier_held(self.config.mouse.link_modifier)
+    }
+
+    /// Whether the modifier that makes a click open the file path under the pointer in the
+    /// editor is held (`[mouse] path_modifier`).
+    fn path_modifier_held(&self) -> bool {
+        self.config
+            .mouse
+            .path_modifier
+            .is_some_and(|modifier| self.modifier_held(modifier))
+    }
+
+    fn modifier_held(&self, modifier: ClickModifier) -> bool {
+        match modifier {
+            ClickModifier::Ctrl => self.modifiers.ctrl,
+            ClickModifier::Alt => self.modifiers.alt,
+            ClickModifier::Shift => self.modifiers.shift,
+            ClickModifier::Super => self.modifiers.logo,
         }
     }
 
@@ -1188,8 +1234,7 @@ impl AppCore {
                     .map_or(&self.config.theme, |p| &p.original);
                 let theme_changed = new_cfg.theme != *base_theme;
                 let titlebar_changed = new_cfg.window.titlebar != self.config.window.titlebar;
-                let link_modifier_changed =
-                    new_cfg.mouse.link_modifier != self.config.mouse.link_modifier;
+                let click_modifiers_changed = new_cfg.mouse != self.config.mouse;
                 if titlebar_changed {
                     self.effects
                         .push(PlatformEffect::Window(WindowOp::RequestDecorations {
@@ -1202,8 +1247,9 @@ impl AppCore {
                 }
 
                 self.config = new_cfg;
-                if link_modifier_changed {
+                if click_modifiers_changed {
                     // A link shown for the old modifier, still held, is one no longer.
+                    self.last_link_query = None;
                     self.refresh_hovered_link();
                 }
                 self.theme_cache.clear();
@@ -1776,7 +1822,8 @@ impl AppCore {
     }
 
     pub fn refresh_hovered_link(&mut self) {
-        if !self.link_modifier_held()
+        let (link_held, path_held) = (self.link_modifier_held(), self.path_modifier_held());
+        if !(link_held || path_held)
             || self.show_overlay
             || self.modal.is_some()
             || self.pane_pick.is_some()
@@ -1823,10 +1870,18 @@ impl AppCore {
                         open: false,
                     });
                 }
-            } else if let Some((start_col, end_col, uri)) = self
-                .frames
-                .get(&pane)
-                .and_then(|f| flash::plain_url_at(f, row, col))
+            } else if let Some(((start_col, end_col, uri), modifier)) =
+                self.frames.get(&pane).and_then(|f| {
+                    let mouse = &self.config.mouse;
+                    let url = link_held
+                        .then(|| flash::plain_url_at(f, row, col))
+                        .flatten()
+                        .map(|url| (url, mouse.link_modifier));
+                    url.or_else(|| {
+                        let modifier = mouse.path_modifier.filter(|_| path_held)?;
+                        Some((flash::plain_path_at(f, row, col)?, modifier))
+                    })
+                })
             {
                 self.last_link_query = None;
                 let next = Some(HoveredLink {
@@ -1835,6 +1890,7 @@ impl AppCore {
                     start_col,
                     end_col,
                     uri,
+                    modifier,
                 });
                 if self.hovered_link != next {
                     self.hovered_link = next;
@@ -2146,7 +2202,8 @@ impl AppCore {
                     | PendingRequest::QueryInbox(_)
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
-                    | PendingRequest::SpawnCommand => true,
+                    | PendingRequest::SpawnCommand
+                    | PendingRequest::LocateForEditor => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
@@ -3278,7 +3335,7 @@ impl AppCore {
                             | PendingRequest::Close(..)
                     )
                 });
-                self.pending_hyperlink_hint = None;
+                self.pending_hyperlink = None;
                 self.mouse_drag = None;
                 self.mouse_captured_pane = None;
                 self.pointer_buttons_down = 0;
@@ -3464,13 +3521,25 @@ impl AppCore {
             } => {
                 if open {
                     if self
-                        .pending_hyperlink_hint
+                        .pending_hyperlink
                         .as_ref()
                         .is_some_and(|p| p.pane == pane && p.row == row && p.col == col)
                     {
-                        if let Some(pending) = self.pending_hyperlink_hint.take() {
-                            let text = uri.unwrap_or(pending.fallback);
-                            self.apply_hint_text(pane, pending.origin, pending.action, text);
+                        match self.pending_hyperlink.take().map(|p| p.purpose) {
+                            Some(HyperlinkFor::Hint {
+                                action,
+                                fallback,
+                                origin,
+                            }) => {
+                                let text = uri.unwrap_or(fallback);
+                                self.apply_hint_text(pane, origin, action, text);
+                            }
+                            Some(HyperlinkFor::Editor) => {
+                                if let Some(path) = uri.as_deref().and_then(linked_path) {
+                                    self.locate_for_editor(pane, path);
+                                }
+                            }
+                            None => {}
                         }
                     } else if let Some(url) = uri
                         && flash::is_openable_url(&url)
@@ -3479,10 +3548,21 @@ impl AppCore {
                         let preview: String = url.chars().take(48).collect();
                         self.show_toast("Opened URL", preview, Duration::from_millis(1600));
                     }
-                } else if self.link_modifier_held()
+                } else if (self.link_modifier_held() || self.path_modifier_held())
                     && self.last_link_query == Some((pane, row, col))
                 {
-                    if let Some(u) = uri {
+                    // A link that names a file opens with either modifier, any other only with
+                    // the links' own.
+                    let mouse = &self.config.mouse;
+                    let link = uri.and_then(|u| {
+                        let modifier = if self.link_modifier_held() {
+                            mouse.link_modifier
+                        } else {
+                            linked_path(&u).and(mouse.path_modifier)?
+                        };
+                        Some((u, modifier))
+                    });
+                    if let Some((u, modifier)) = link {
                         let (_, start_col, end_col) = self
                             .frames
                             .get(&pane)
@@ -3494,6 +3574,7 @@ impl AppCore {
                             start_col,
                             end_col,
                             uri: u,
+                            modifier,
                         });
                     } else {
                         self.hovered_link = None;
@@ -3654,11 +3735,10 @@ impl AppCore {
                 });
                 apply_wire_update(frame, upd);
                 self.refresh_copy_mode(pane_id);
-                if self.link_modifier_held()
-                    && self
-                        .hovered_link
-                        .as_ref()
-                        .is_some_and(|l| l.pane == pane_id)
+                if self
+                    .hovered_link
+                    .as_ref()
+                    .is_some_and(|l| l.pane == pane_id)
                 {
                     self.last_link_query = None;
                     self.refresh_hovered_link();
@@ -3723,7 +3803,7 @@ impl AppCore {
                 // Errors to `ClientMsg::Request`s arrive wrapped in their `Reply`, never here.
                 self.pending_focus_moves.clear();
                 self.agent_send = None;
-                self.pending_hyperlink_hint = None;
+                self.pending_hyperlink = None;
                 eprintln!("iskra-server error: {message}");
             }
         }
@@ -4165,6 +4245,17 @@ impl AppCore {
                     self.show_toast("Command not started", message, Duration::from_millis(2600));
                 }
             }
+            PendingRequest::LocateForEditor => match reply {
+                WireReply::Located { path, line, col } => {
+                    let editor = &self.config.editor;
+                    let (argv, target) = (editor.command_for(&path, line, col), editor.target);
+                    self.spawn_command(argv, target);
+                }
+                WireReply::Error { message } => {
+                    self.show_toast("Not opened", message, Duration::from_millis(2600));
+                }
+                _ => {}
+            },
         }
     }
 
@@ -4610,7 +4701,8 @@ impl AppCore {
             | WireReply::MailSent(_)
             | WireReply::MailList(_)
             | WireReply::MailMessage(_)
-            | WireReply::CloseBlocked { .. } => {}
+            | WireReply::CloseBlocked { .. }
+            | WireReply::Located { .. } => {}
         }
         self.request_redraw();
     }
@@ -5071,13 +5163,15 @@ impl AppCore {
                 action,
                 fallback,
             } => {
-                self.resolve_hyperlink_hint(PendingHyperlinkHint {
+                self.resolve_hyperlink(PendingHyperlink {
                     pane,
                     row,
                     col,
-                    action,
-                    fallback,
-                    origin: pane,
+                    purpose: HyperlinkFor::Hint {
+                        action,
+                        fallback,
+                        origin: pane,
+                    },
                 });
             }
             CopyCommand::PickInPane { target, mode } => {
@@ -5118,9 +5212,9 @@ impl AppCore {
         self.request_redraw();
     }
 
-    /// Leave hints and ask the server for the target of the OSC 8 link `pending` points at; its
-    /// action runs on the `HyperlinkUri` reply.
-    fn resolve_hyperlink_hint(&mut self, pending: PendingHyperlinkHint) {
+    /// Leave hints and ask the server for the target of the OSC 8 link `pending` points at; the
+    /// `HyperlinkUri` reply carries out its purpose.
+    fn resolve_hyperlink(&mut self, pending: PendingHyperlink) {
         self.copy_mode = None;
         self.send(&ClientMsg::QueryHyperlink {
             pane: pending.pane,
@@ -5128,7 +5222,7 @@ impl AppCore {
             col: pending.col,
             open: true,
         });
-        self.pending_hyperlink_hint = Some(pending);
+        self.pending_hyperlink = Some(pending);
         self.request_redraw();
     }
 
@@ -5164,13 +5258,15 @@ impl AppCore {
             }
         };
         if target.hint_kind == Some(HintKind::Hyperlink) {
-            self.resolve_hyperlink_hint(PendingHyperlinkHint {
+            self.resolve_hyperlink(PendingHyperlink {
                 pane,
                 row: target.row,
                 col: target.start_col,
-                action,
-                fallback: target.text,
-                origin,
+                purpose: HyperlinkFor::Hint {
+                    action,
+                    fallback: target.text,
+                    origin,
+                },
             });
         } else {
             self.apply_hint_text(pane, origin, action, target.text);
@@ -6482,6 +6578,47 @@ impl AppCore {
         self.spawn_command(argv, target);
     }
 
+    /// The path under a cell of `pane` that a click opens in the editor.
+    fn path_at(&self, pane: PaneId, row: u16, col: u16) -> Option<PressedPath> {
+        let frame = self.frames.get(&pane)?;
+        if let Some((col, _, _)) = flash::osc8_span_at(frame, row, col) {
+            return Some(PressedPath::Linked { row, col });
+        }
+        flash::plain_path_at(frame, row, col).map(|(_, _, path)| PressedPath::Shown(path))
+    }
+
+    /// Open the path clicked in `pane` in a new pane running the editor (`[editor]`).
+    fn open_clicked_path(&mut self, pane: PaneId, path: PressedPath) {
+        // A popup takes the place of the one that is open, and the program in it would end: it
+        // may be the editor itself, with changes not saved.
+        if self.config.editor.target == CommandTarget::Popup && self.has_floating_popup() {
+            self.show_toast(
+                "Not opened",
+                "close this popup first",
+                Duration::from_millis(2600),
+            );
+            return;
+        }
+        match path {
+            PressedPath::Shown(location) => self.locate_for_editor(pane, location),
+            PressedPath::Linked { row, col } => self.resolve_hyperlink(PendingHyperlink {
+                pane,
+                row,
+                col,
+                purpose: HyperlinkFor::Editor,
+            }),
+        }
+    }
+
+    /// Ask the server which file `location`, shown in `pane`, names. The editor starts on the
+    /// reply.
+    fn locate_for_editor(&mut self, pane: PaneId, location: String) {
+        self.request(
+            WireRequest::LocatePath { pane, location },
+            PendingRequest::LocateForEditor,
+        );
+    }
+
     /// Start `argv` in a new pane where `target` says. The pane gets `ISKRA_SOURCE_PANE`, the pane
     /// that had the focus, so a script started from a key knows which pane it was started on.
     fn spawn_command(&mut self, argv: Vec<String>, target: CommandTarget) {
@@ -7244,8 +7381,12 @@ impl AppCore {
                     }
                 }
 
+                self.pressed_path = (button == PointerButton::Left && self.path_modifier_held())
+                    .then(|| self.path_at(pane, row, col))
+                    .flatten();
                 let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
                 let app_wants_mouse = !in_copy_mode
+                    && self.pressed_path.is_none()
                     && self
                         .pane_mouse_tracking
                         .get(&pane)
@@ -7454,8 +7595,14 @@ impl AppCore {
                     }
                 } else if button == PointerButton::Left
                     && let Some(drag) = self.mouse_drag.take()
-                    && drag.active
                 {
+                    let pressed_path = self.pressed_path.take();
+                    if !drag.active {
+                        if let Some(path) = pressed_path {
+                            self.open_clicked_path(drag.pane, path);
+                        }
+                        return;
+                    }
                     if let Some((_, _, row, col)) = self.cell_in_pane_clamped(drag.pane, px, py)
                         && let Some(frame) = self.frames.get(&drag.pane)
                     {

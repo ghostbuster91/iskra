@@ -708,6 +708,31 @@ fn scan_row_osc8_spans(frame: &Frame, row: u16) -> Vec<(u16, u16, String)> {
 /// `frame`, or `None` if the cell is not inside an openable URL. The URL is whole even when a
 /// soft wrap splits it over rows; the columns are the part of it on `row`.
 pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, String)> {
+    token_at(frame, row, col, |text| {
+        scan_row_urls(text, OPENABLE_URL_SCHEMES)
+    })
+}
+
+/// [`plain_url_at`] for a file path, with its `:line[:col]` when it has one: the tokens hints
+/// label as paths.
+pub fn plain_path_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, String)> {
+    token_at(frame, row, col, |text| {
+        scan_row_hints(text)
+            .into_iter()
+            .filter(|(_, _, kind)| matches!(kind, HintKind::Path | HintKind::NixPath))
+            .map(|(b0, b1, _)| (b0, b1))
+            .collect()
+    })
+}
+
+/// The token covering `(row, col)` among those `scan` finds, as byte ranges, in the line there:
+/// its columns on `row`, and its text, whole.
+fn token_at(
+    frame: &Frame,
+    row: u16,
+    col: u16,
+    scan: impl Fn(&str) -> Vec<(usize, usize)>,
+) -> Option<(u16, u16, String)> {
     if row >= frame.rows || col >= frame.cols {
         return None;
     }
@@ -715,20 +740,18 @@ pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, Stri
         .into_iter()
         .find(|&(first, last)| (first..=last).contains(&row))?;
     let map = build_text_map(frame, first, last);
-    scan_row_urls(&map.text, OPENABLE_URL_SCHEMES)
-        .into_iter()
-        .find_map(|(b0, b1)| {
-            let (start, end) = map.span(b0, b1)?;
-            let (c0, c1) = span_cols_on_row(
-                (start.row, start.start_col),
-                (end.row, end.end_col),
-                row,
-                frame.cols,
-            )?;
-            (c0..=c1)
-                .contains(&col)
-                .then(|| (c0, c1, map.text[b0..b1].to_string()))
-        })
+    scan(&map.text).into_iter().find_map(|(b0, b1)| {
+        let (start, end) = map.span(b0, b1)?;
+        let (c0, c1) = span_cols_on_row(
+            (start.row, start.start_col),
+            (end.row, end.end_col),
+            row,
+            frame.cols,
+        )?;
+        (c0..=c1)
+            .contains(&col)
+            .then(|| (c0, c1, map.text[b0..b1].to_string()))
+    })
 }
 
 /// Detect structured terminal tokens (OSC 8 hyperlinks, URLs, Nix SRI hashes, Nix store paths,
@@ -957,6 +980,7 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
             continue;
         }
         let tok = &line[start..end];
+        let location = &tok[..location_len(tok)];
 
         if is_uuid(tok) {
             candidates.push((start, end, 8, HintKind::Uuid));
@@ -964,8 +988,8 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
             candidates.push((start, end, 7, HintKind::Email));
         } else if is_ipv4_token(tok) {
             candidates.push((start, end, 7, HintKind::Ip));
-        } else if is_file_path(tok) {
-            candidates.push((start, end, 6, HintKind::Path));
+        } else if is_file_path(location) {
+            candidates.push((start, start + location.len(), 6, HintKind::Path));
         } else if is_git_sha(tok) {
             candidates.push((start, end, 5, HintKind::GitSha));
         }
@@ -1123,6 +1147,21 @@ fn is_ipv4_token(s: &str) -> bool {
         count += 1;
     }
     count == 4
+}
+
+/// How much of `tok` is a location. A line of `grep -n` output goes on into the text it matched
+/// (`src/a.rs:12:fn`), which is no part of `path:line[:col]`.
+fn location_len(tok: &str) -> usize {
+    let is_number = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = tok.split(':');
+    let Some(path) = parts.next().filter(|path| path.contains('/')) else {
+        return tok.len();
+    };
+    let numbers: Vec<&str> = parts.take(2).take_while(is_number).collect();
+    if numbers.is_empty() {
+        return tok.len();
+    }
+    path.len() + numbers.iter().map(|n| n.len() + 1).sum::<usize>()
 }
 
 fn is_file_path(s: &str) -> bool {
@@ -1518,6 +1557,35 @@ mod tests {
         assert_eq!(plain_url_at(&frame, 1, 2), Some((0, 9, url)));
         assert_eq!(plain_url_at(&frame, 0, 1), None);
         assert_eq!(plain_url_at(&frame, 1, 12), None);
+    }
+
+    #[test]
+    fn a_plain_path_under_the_pointer_comes_with_its_position_and_nothing_else() {
+        let frame = frame_from_lines(
+            &[
+                "error in (crates/a/src/lib.rs:42:7).",
+                "src/a.rs:12:fn main",
+                "see https://example.org/a/b.html",
+            ],
+            40,
+        );
+        let path_at = |row, col| plain_path_at(&frame, row, col);
+        assert_eq!(
+            path_at(0, 12),
+            Some((10, 33, "crates/a/src/lib.rs:42:7".to_string()))
+        );
+        assert_eq!(path_at(0, 3), None);
+        // `grep -n` runs the location into the text it matched.
+        assert_eq!(path_at(1, 0), Some((0, 10, "src/a.rs:12".to_string())));
+        assert_eq!(path_at(1, 12), None);
+        // The path of a URL is the URL's.
+        assert_eq!(path_at(2, 25), None);
+
+        // Over a soft wrap it is whole on either row.
+        let frame = wrapped_frame(&["see crates/a/s", "rc/lib.rs:4 ok"], 14, &[1]);
+        let path = "crates/a/src/lib.rs:4".to_string();
+        assert_eq!(plain_path_at(&frame, 0, 8), Some((4, 13, path.clone())));
+        assert_eq!(plain_path_at(&frame, 1, 3), Some((0, 10, path)));
     }
 
     #[test]

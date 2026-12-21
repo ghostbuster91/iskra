@@ -1038,7 +1038,7 @@ fn double_click_and_drag_copy_what_they_select() {
     );
 
     // A drag selects by character.
-    h.drag(row, col, col + 8);
+    h.drag(row, col, col + 8, InputMods::default());
     h.wait_until("the dragged text on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&"alphaword").then_some(())
     });
@@ -1113,6 +1113,149 @@ fn a_click_opens_a_link_with_the_modifier_the_config_names() {
     h.wait_until("the URL to be opened by Ctrl+click", |_, effects| {
         (opened(effects) == 2).then_some(())
     });
+}
+
+/// Neovim with no user config that keeps its files in the test's directory, as an argv.
+fn clean_nvim(h: &Harness) -> Vec<String> {
+    let mut argv = vec!["env".to_string()];
+    for var in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        argv.push(format!("{var}={}", h.server_dir().join("nvim").display()));
+    }
+    argv.extend(["nvim", "--clean"].map(str::to_string));
+    argv
+}
+
+#[test]
+fn shift_click_opens_a_path_at_its_line_in_a_neovim_popup() {
+    let mut h = Harness::start("shift_click_opens_a_path_at_its_line_in_a_neovim_popup");
+    let shell = h.core().focused_pane.expect("attached");
+    let dir = dir_with_nested("click-path", "notes.txt");
+    std::fs::write(
+        dir.join("nested/notes.txt"),
+        "first line\n./nested/notes.txt\nthird line\n",
+    )
+    .expect("write notes");
+    // The popup is the default place.
+    let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
+    h.edit_config(&format!("[editor]\nrun = [{}]\n", run.join(", ")));
+    let shift = InputMods {
+        shift: true,
+        ..InputMods::default()
+    };
+
+    // A program that takes the mouse shows the path: Shift is what gets past it.
+    let path = "./nested/notes.txt:3";
+    h.type_text(&format!(
+        "cd {} && printf '\\033[?1000h' && echo {path}\n",
+        dir.display()
+    ));
+    h.wait_line(path);
+    let (row, col) = h.locate_line(path);
+
+    // Dragging with Shift from a path still selects text.
+    h.drag(row, col, col + 7, shift);
+    h.wait_until("the dragged text on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&"./nested").then_some(())
+    });
+    h.key("escape");
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+    assert!(!h.core().has_floating_popup(), "a drag opens nothing");
+
+    h.click(row, col + 3, 1, shift);
+    let popup = h.wait_until("a focused popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let placed = layout.panes.iter().find(|p| p.floating && p.focused)?;
+        Some(placed.pane)
+    });
+    h.wait_screen("the file in Neovim, on its third line", |screen| {
+        screen.contains("first line") && screen.contains("3,1")
+    });
+
+    // A path in the popup itself would replace the editor, so it is refused.
+    let (row, col) = h.locate_line("./nested/notes.txt");
+    h.click(row, col + 3, 1, shift);
+    wait_toast(&mut h, "Not opened");
+    assert_eq!(h.core().focused_pane, Some(popup), "the editor stays");
+
+    h.type_in_program(":q");
+    h.key("enter");
+    h.wait_until("the popup to close with Neovim", |core, _| {
+        (!core.has_floating_popup() && core.focused_pane == Some(shell)).then_some(())
+    });
+}
+
+#[test]
+fn a_clicked_path_opens_with_the_key_the_editor_and_the_place_the_config_names() {
+    let mut h = Harness::start(
+        "a_clicked_path_opens_with_the_key_the_editor_and_the_place_the_config_names",
+    );
+    let shell = h.core().focused_pane.expect("attached");
+    let dir = dir_with_nested("click-path-config", "notes.txt");
+    h.edit_config(
+        r#"
+[mouse]
+path_modifier = "alt"
+
+[editor]
+run = ["sh", "-c", 'echo "editing ${1##*/} at $2"; read _', "sh", "{path}", "{line}"]
+in = "split_horizontal"
+"#,
+    );
+    let alt = InputMods {
+        alt: true,
+        ..InputMods::default()
+    };
+    let shift = InputMods {
+        shift: true,
+        ..InputMods::default()
+    };
+    // The program takes the mouse, and a click with Alt on a path is still iskra's.
+    h.type_text(&format!(
+        "cd {} && printf '\\033[?1000h' && echo ./nested/gone.txt && echo ./nested/notes.txt:42\n",
+        dir.display()
+    ));
+    h.wait_line("./nested/notes.txt:42");
+
+    let (row, col) = h.locate_line("./nested/gone.txt");
+    h.click(row, col + 3, 1, alt);
+    wait_toast(&mut h, "Not opened");
+
+    let editor_opens_and_closes = |h: &mut Harness, line: &str| {
+        h.wait_until("a focused split", |core, _| {
+            let layout = core.layout.as_ref()?;
+            let tiled = layout.panes.iter().filter(|p| !p.floating).count();
+            (tiled == 2 && core.focused_pane != Some(shell)).then_some(())
+        });
+        h.wait_line(line);
+        h.key("enter");
+        h.wait_until("the split to close", |core, _| {
+            let layout = core.layout.as_ref()?;
+            (layout.panes.len() == 1 && core.focused_pane == Some(shell)).then_some(())
+        });
+    };
+    let (row, col) = h.locate_line("./nested/notes.txt:42");
+    // Shift is the default no more: were it still, there would be two panes with an editor. The
+    // clicks are on two cells, so they are not a double-click.
+    h.click(row, col + 3, 1, shift);
+    h.click(row, col + 8, 1, alt);
+    editor_opens_and_closes(&mut h, "editing notes.txt at 42");
+
+    // A link to a file opens too, whatever its text says and whatever host it names.
+    h.type_text(&format!(
+        "clear; printf '\\033]8;;file://some-host{}/nested/notes.txt\\033\\\\the-notes\\033]8;;\\033\\\\\\n'\n",
+        dir.display()
+    ));
+    h.wait_line("the-notes");
+    let (row, col) = h.locate_line("the-notes");
+    h.click(row, col + 3, 1, alt);
+    editor_opens_and_closes(&mut h, "editing notes.txt at 1");
 }
 
 #[test]
@@ -1540,7 +1683,7 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     // the whole line under the cursor.
     h.key("ctrl+shift+x");
     h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
-    h.drag(row, col, col + 8);
+    h.drag(row, col, col + 8, InputMods::default());
     h.wait_until("the dragged text on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&"alpha-one").then_some(())
     });
@@ -1550,7 +1693,7 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     h.type_text("first\n");
     // A single click elsewhere after a drag forgets the drag selection: `c` notes only the
     // clicked line, not the span from the old drag anchor to the click.
-    h.drag(row, col + 10, col + 17);
+    h.drag(row, col + 10, col + 17, InputMods::default());
     let (gamma_row, gamma_col) = h.locate_line("gamma-three");
     h.click(gamma_row, gamma_col, 1, InputMods::default());
     h.type_text("c");
@@ -2423,16 +2566,8 @@ fn notes_written_in_neovim_on_an_agent_reply_reach_the_agents_prompt() {
         script.display(),
         workspace_cli().display()
     );
-    let mut run = vec!["env".to_string()];
-    for var in [
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-    ] {
-        run.push(format!("{var}={}", h.server_dir().join("nvim").display()));
-    }
-    run.extend(["nvim", "--clean", "-c", &open].map(str::to_string));
+    let mut run = clean_nvim(&h);
+    run.extend(["-c", &open].map(str::to_string));
     let run: Vec<String> = run.iter().map(|a| toml_str(a)).collect();
     h.edit_config(&format!(
         "[commands.annotate]\nrun = [{}]\n\n[keys.leader_bindings]\nr = \"run:annotate\"\n",

@@ -100,25 +100,25 @@ fn has_scheme(uri: &str) -> bool {
 /// The path a `file:` URI names (`file:///a%20b`, `file://localhost/a`, `file:/a`). Another
 /// scheme, or a file on a named host, has none.
 fn file_uri_path(uri: &str) -> Option<String> {
+    let (host, path) = split_file_uri(uri)?;
+    (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(path)
+}
+
+/// The host, empty when it names none, and the path of a `file:` URI.
+pub fn split_file_uri(uri: &str) -> Option<(&str, String)> {
     let (scheme, rest) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
         return None;
     }
-    let path = match rest.strip_prefix("//") {
-        Some(with_host) => {
-            let slash = with_host.find('/')?;
-            let host = &with_host[..slash];
-            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-                return None;
-            }
-            &with_host[slash..]
-        }
-        None => rest,
+    let (host, path) = match rest.strip_prefix("//") {
+        Some(with_host) => with_host.split_at(with_host.find('/')?),
+        None => ("", rest),
     };
     if !path.starts_with('/') {
         return None;
     }
-    Some(String::from_utf8_lossy(&percent_decode(path)).into_owned())
+    let path = String::from_utf8_lossy(&percent_decode(path)).into_owned();
+    Some((host, path))
 }
 
 fn percent_decode(s: &str) -> Vec<u8> {
