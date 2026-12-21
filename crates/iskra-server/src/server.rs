@@ -6620,6 +6620,9 @@ impl ServerState {
     }
 
     fn build_overview(&self) -> Vec<SessionOverview> {
+        let last_used = self
+            .most_recent_client(None)
+            .and_then(|cid| self.clients.get(&cid)?.attached_session);
         let mut sessions: Vec<SessionOverview> = self
             .sessions
             .values()
@@ -6668,6 +6671,7 @@ impl ServerState {
                     rows,
                     attached_clients: attached,
                     hidden: s.hidden,
+                    last_used: last_used == Some(s.id),
                     tabs,
                     floating,
                 }

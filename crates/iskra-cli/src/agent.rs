@@ -19,7 +19,7 @@ use iskra_proto::{
 };
 
 use crate::wt::{self, WtCreateOpts};
-use crate::{AgentLaunch, env_pane, json, json_parse, resolve_single_pane, rpc};
+use crate::{AgentLaunch, env_pane, json, json_parse, pane_option, resolve_single_pane, rpc};
 
 /// Exit code for "the source pane has no agent session / no such capability" (as `send` uses 3
 /// for a refused delivery: the request was understood but can't be done in the current state).
@@ -179,12 +179,7 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
         match args[i].as_str() {
             "--pane" | "-p" => {
                 let raw = take_value(args, &mut i)?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(&raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, &raw)?);
             }
             "--app" | "-a" => app = Some(take_value(args, &mut i)?),
             "--id" => id = Some(take_value(args, &mut i)?),

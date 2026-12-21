@@ -24,6 +24,9 @@ settings (or to allow Unix sockets), or to run the command themselves.
 Verbs that act on another pane take a target:
 
 - a pane id: `42` or `%42` (ids come from `iskra status`)
+- `@focused`: the pane the user has focused in your session; `work:@focused` for session `work`.
+  Focus moves while you work, so for more than one command look the pane id up once
+  (`focused_pane` in `iskra status --json`) and use that
 - a tab name: `api-tests`
 - a tab name or 1-based slot in a specific session: `work:api-tests`, `work:3`
 

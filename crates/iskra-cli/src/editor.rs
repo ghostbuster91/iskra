@@ -14,7 +14,7 @@ use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireEditorCandidate};
 use crate::agent::{CliError, take_value};
 use crate::json;
 use crate::json_parse::{self, Value};
-use crate::{env_pane, rpc};
+use crate::{env_pane, pane_option, rpc};
 
 /// Cap on hook JSON read from stdin.
 const MAX_HOOK_BYTES: u64 = 16 * 1024 * 1024;
@@ -265,12 +265,7 @@ fn run_reveal(socket: &Path, args: &[String]) -> Result<(), CliError> {
         match args[i].as_str() {
             "--pane" | "-p" => {
                 let raw = take_value(args, &mut i)?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(&raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, &raw)?);
             }
             "--line" | "-l" => {
                 let raw = take_value(args, &mut i)?;

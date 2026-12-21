@@ -199,7 +199,64 @@ fn parse_direction(s: &str) -> Result<Direction, String> {
     }
 }
 
-/// Resolve a target string (`42`, `%42`, `session:tab`, or `tab_name`) to one or more pane IDs.
+/// The target naming the focused pane, alone or as `session:@focused`.
+const FOCUSED: &str = "@focused";
+
+/// The session part of a `@focused` target (`None` in it when there is none), or `None` when
+/// `target` names something else.
+fn focused_target(target: &str) -> Option<Option<&str>> {
+    let session = target.strip_suffix(FOCUSED)?;
+    if session.is_empty() {
+        return Some(None);
+    }
+    session.strip_suffix(':').map(Some)
+}
+
+/// The focused pane of `session`, or of the session the most recently used window shows when
+/// `None`. An open popup is the focused pane. With no window open there is nothing to go by, and
+/// guessing could type into the wrong pane, so that is an error.
+fn focused_pane(
+    overview: &[SessionOverview],
+    session: Option<&str>,
+) -> Result<PaneId, (i32, String)> {
+    let found = match session {
+        Some(name) => overview
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| format!("session `{name}` not found")),
+        None => overview.iter().find(|s| s.last_used).ok_or_else(|| {
+            "no iskra window shows a session; name one as `session:@focused`".to_string()
+        }),
+    };
+    found
+        .map(|s| s.focused_pane)
+        .map_err(|why| (5, format!("agent_not_found: {FOCUSED}: {why}")))
+}
+
+/// The pane an argument that takes one pane (`--pane`, `close-pane`, `swap`, `focus`) names: an
+/// id or `@focused`. `None` for anything else; a tab name is not enough to pick a pane here.
+fn pane_arg(socket: &Path, raw: &str) -> Result<Option<PaneId>, agent::CliError> {
+    if let Ok(id) = raw.strip_prefix('%').unwrap_or(raw).parse::<u64>() {
+        return Ok(Some(PaneId(id)));
+    }
+    if focused_target(raw).is_none() {
+        return Ok(None);
+    }
+    let overview = agent::get_overview(socket)?;
+    resolve_single_pane(&overview, raw)
+        .map(Some)
+        .map_err(|(code, message)| agent::CliError { code, message })
+}
+
+/// The value of a `--pane` option, see [`pane_arg`].
+pub(crate) fn pane_option(socket: &Path, raw: &str) -> Result<PaneId, agent::CliError> {
+    pane_arg(socket, raw)?
+        .ok_or_else(|| format!("invalid pane `{raw}` (expected a pane id or {FOCUSED})").into())
+}
+
+/// Resolve a target string (`42`, `%42`, `@focused`, `session:@focused`, `session:tab`, or
+/// `tab_name`) to one or more pane IDs. A bare `@focused` means the calling pane's session
+/// (`$ISKRA_SESSION`) when there is one.
 pub(crate) fn resolve_target_panes(
     overview: &[SessionOverview],
     target: &str,
@@ -215,6 +272,10 @@ pub(crate) fn resolve_target_panes(
             return Ok(vec![pid]);
         }
         return Err((5, format!("agent_not_found: pane {id} not found")));
+    }
+    if let Some(session) = focused_target(target) {
+        let own = env_session();
+        return focused_pane(overview, session.or(own.as_deref())).map(|p| vec![p]);
     }
 
     let (req_sess, tab_name) = match target.split_once(':') {
@@ -641,7 +702,10 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra daemons stop <vN|old> [--yes]      Stop an older daemon and end its sessions (asks first)\n  \
            iskra daemons prune                      Remove socket files of daemons that are gone\n  \
            iskra stdio [--socket PATH] [--no-spawn] Bridge stdin/stdout to the local iskra-server socket\n  \
-           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground";
+           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground\n\n\
+           A <target> is a pane id (42 or %42), @focused, a tab name or slot, or session:tab.\n\
+           @focused is the focused pane of this pane's session, or outside iskra of the window used last;\n\
+           session:@focused is that session's. It also works wherever a pane id does (--pane, focus, swap, close-pane).";
 
 fn format_event_human(ev: &WireEvent) -> String {
     let sess = ev.session_name.as_deref().unwrap_or("-");
@@ -1545,12 +1609,10 @@ fn main() {
                         let raw = args
                             .get(i)
                             .unwrap_or_else(|| fail("missing value after --pane"));
-                        let id = raw
-                            .strip_prefix('%')
-                            .unwrap_or(raw)
-                            .parse::<u64>()
-                            .unwrap_or_else(|_| fail(format!("invalid pane id `{raw}`")));
-                        pane = Some(PaneId(id));
+                        pane = Some(
+                            pane_option(&socket, raw)
+                                .unwrap_or_else(|e| fail_code(e.code, e.message)),
+                        );
                     }
                     "--id" => {
                         i += 1;
@@ -2226,11 +2288,12 @@ fn main() {
                     }
                     "--pane" | "-p" => {
                         i += 1;
+                        let raw = args
+                            .get(i)
+                            .unwrap_or_else(|| fail("missing value after -p/--pane"));
                         pane = Some(
-                            args.get(i)
-                                .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u64>().ok())
-                                .map(PaneId)
-                                .unwrap_or_else(|| fail("invalid pane id after -p/--pane")),
+                            pane_option(&socket, raw)
+                                .unwrap_or_else(|e| fail_code(e.code, e.message)),
                         );
                     }
                     "--cwd" => {
@@ -2272,7 +2335,8 @@ fn main() {
             let target = args
                 .get(1)
                 .unwrap_or_else(|| fail("usage: iskra swap <left|right|up|down|pane_id>"));
-            let msg = if let Ok(pid) = target.strip_prefix('%').unwrap_or(target).parse::<u64>() {
+            let other = pane_arg(&socket, target).unwrap_or_else(|e| fail_code(e.code, e.message));
+            let msg = if let Some(other) = other {
                 let source = env_pane().unwrap_or_else(|| {
                     match rpc(
                         &socket,
@@ -2288,7 +2352,7 @@ fn main() {
                 });
                 ClientMsg::SwapPanes {
                     a: source,
-                    b: PaneId(pid),
+                    b: other,
                 }
             } else {
                 ClientMsg::SwapPane {
@@ -2322,8 +2386,9 @@ fn main() {
             let target = args
                 .get(1)
                 .unwrap_or_else(|| fail("usage: iskra focus <left|right|up|down|pane_id>"));
-            if let Ok(pid) = target.strip_prefix('%').unwrap_or(target).parse::<u64>() {
-                match rpc(&socket, ClientMsg::FocusPane { pane: PaneId(pid) }) {
+            let pane = pane_arg(&socket, target).unwrap_or_else(|e| fail_code(e.code, e.message));
+            if let Some(pane) = pane {
+                match rpc(&socket, ClientMsg::FocusPane { pane }) {
                     Ok(ServerMsg::FocusMoved { moved, pane, .. }) => {
                         println!("moved={moved} pane={}", pane.0);
                     }
@@ -2395,16 +2460,7 @@ fn main() {
             }
             let pane = match args.get(1) {
                 Some(raw) => {
-                    let id = raw
-                        .strip_prefix('%')
-                        .unwrap_or(raw)
-                        .parse::<u64>()
-                        .unwrap_or_else(|_| {
-                            fail(format!(
-                                "invalid pane id `{raw}` (usage: iskra close-pane [%N])"
-                            ))
-                        });
-                    Some(PaneId(id))
+                    Some(pane_option(&socket, raw).unwrap_or_else(|e| fail_code(e.code, e.message)))
                 }
                 None => env_pane(),
             };
@@ -3349,6 +3405,7 @@ mod tests {
             rows: 24,
             attached_clients: 1,
             hidden: false,
+            last_used: true,
             tabs: vec![
                 TabOverview {
                     id: TabId(1),
@@ -3377,5 +3434,19 @@ mod tests {
         assert_eq!(err.0, 4);
         assert!(err.1.contains("ambiguous_target"));
         assert_eq!(resolve_single_pane(&overview, "%20"), Ok(PaneId(20)));
+
+        // `@focused`: the named session's focused pane, else that of the window used last.
+        assert_eq!(
+            resolve_single_pane(&overview, "main:@focused"),
+            Ok(PaneId(10))
+        );
+        assert_eq!(focused_pane(&overview, None), Ok(PaneId(10)));
+        assert_eq!(
+            resolve_single_pane(&overview, "gone:@focused").map_err(|e| e.0),
+            Err(5)
+        );
+        let mut unseen = overview;
+        unseen[0].last_used = false;
+        assert_eq!(focused_pane(&unseen, None).map_err(|e| e.0), Err(5));
     }
 }

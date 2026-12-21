@@ -6185,3 +6185,114 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { z = "lua:s
         "Lua switch_session must not create a session on box: {box_sessions:?}"
     );
 }
+
+/// Run the workspace's `iskra` on `h`'s server from inside `session`, or from outside any pane
+/// when `None`: its exit code and what it printed.
+fn run_cli(
+    server: &iskra_server::testing::TestServer,
+    session: Option<&str>,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let mut cmd = std::process::Command::new(workspace_cli());
+    cmd.args(args).env("ISKRA_SOCKET", server.socket());
+    for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
+        cmd.env_remove(var);
+    }
+    if let Some(session) = session {
+        cmd.env("ISKRA_SESSION", session);
+    }
+    let out = cmd.output().expect("run the iskra CLI");
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), text)
+}
+
+#[test]
+fn focused_target_is_the_pane_in_front_of_the_user() {
+    let mut h = Harness::start("focused_target_is_the_pane_in_front_of_the_user");
+    let server = Rc::clone(h.home_server());
+    let left = h.wait_until("a focused pane", |core, _| core.focused_pane);
+
+    // `split --pane @focused` splits it, and the new pane takes the focus and the target.
+    let (code, out) = run_cli(&server, None, &["split", "-h", "--pane", "@focused"]);
+    assert_eq!(code, Some(0), "{out}");
+    let right = PaneId(out.trim().parse().expect("the new pane's id"));
+    h.wait_until("focus on the new pane", |core, _| {
+        (core.focused_pane == Some(right)).then_some(())
+    });
+    h.wait_prompt();
+    let send = |session, target: &str, text: &str| {
+        run_cli(&server, session, &["send", target, text, "--enter"])
+    };
+    assert_eq!(send(None, "@focused", "echo to-the-right").0, Some(0));
+    h.wait_line("to-the-right");
+
+    h.key("ctrl+b");
+    h.key("h");
+    h.wait_until("focus back on the left", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    assert_eq!(send(None, "@focused", "echo to-the-left").0, Some(0));
+    h.wait_line("to-the-left");
+    assert!(!h.pane_screen(right).contains("to-the-left"));
+
+    // An open popup has the focus.
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("a focused popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let popup = layout.panes.iter().find(|p| p.floating && p.focused)?;
+        (core.focused_pane == Some(popup.pane)).then_some(())
+    });
+    h.wait_prompt();
+    assert_eq!(send(None, "@focused", "echo to-the-popup").0, Some(0));
+    h.wait_line("to-the-popup");
+    let (code, out) = run_cli(&server, None, &["close-pane", "@focused"]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("the popup to close", |core, _| {
+        (!core.has_floating_popup() && core.focused_pane == Some(left)).then_some(())
+    });
+
+    // Another session: by name, and as the one the command runs in, whatever the window shows.
+    let work = new_session_on(&server, "work");
+    assert_eq!(send(None, "work:@focused", "echo by-name").0, Some(0));
+    server.wait_capture_contains(work, "by-name");
+    assert_eq!(
+        send(Some("work"), "@focused", "echo from-inside").0,
+        Some(0)
+    );
+    server.wait_capture_contains(work, "from-inside");
+    assert!(!h.pane_screen(left).contains("from-inside"));
+
+    // From outside, the session shown by the window used last.
+    let mut second = h.attach_another("focused_target_is_the_pane__second_window");
+    select_sidebar_row(
+        &mut second,
+        "work",
+        |r| matches!(r, SidebarRow::Session { name, .. } if name == "work"),
+    );
+    second.key("enter");
+    second.wait_until("the second window to show work", |core, _| {
+        (core.focused_pane == Some(work)).then_some(())
+    });
+    h.set_focus(false);
+    second.set_focus(true);
+    second.wait_until("the server to know which window is in use", |_, _| {
+        let (code, out) = run_cli(&server, None, &["capture", "@focused"]);
+        assert_eq!(code, Some(0), "{out}");
+        out.contains("from-inside").then_some(())
+    });
+
+    // A tab name does not pick a pane to close, and with no window open nothing is guessed.
+    let (code, out) = run_cli(&server, None, &["close-pane", "work"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("expected a pane id or @focused"), "{out}");
+    drop(second);
+    drop(h);
+    iskra_server::testing::wait_until("the windows to be gone", || {
+        let (code, out) = run_cli(&server, None, &["send", "@focused", "echo nowhere"]);
+        (code == Some(5) && out.contains("no iskra window")).then_some(())
+    });
+    assert_eq!(send(Some("work"), "@focused", "echo no-window").0, Some(0));
+    server.wait_capture_contains(work, "no-window");
+}

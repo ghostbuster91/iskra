@@ -228,7 +228,22 @@ iskra send-keys feat-auth C-c
 iskra capture feat-auth -n 80
 ```
 
-Targets accept numeric pane IDs (`42` or `%42`), `tab_name`, or `session:tab_name`.
+Targets accept numeric pane IDs (`42` or `%42`), `@focused`, `tab_name`, or `session:tab_name`.
+
+`@focused` is the pane that has the focus, an open popup included:
+
+```bash
+iskra capture @focused -n 80                        # the pane in front of you
+iskra split -h --pane @focused -- cargo test        # next to it
+iskra send work:@focused "run the tests" --enter    # the focused pane of session `work`
+```
+
+- In an iskra pane, a bare `@focused` means that pane's own session (`$ISKRA_SESSION`).
+- Anywhere else (a desktop shortcut, cron) it means the session shown by the window you used last.
+  With no window open it fails with exit code 5 instead of guessing.
+- `--pane`, `focus`, `swap` and `close-pane` take it in place of a pane ID.
+- It is looked up on every call, so a script that does several things to one pane should keep the
+  ID: focus can move in between.
 
 ### Sessions left on an older daemon (`iskra daemons`)
 

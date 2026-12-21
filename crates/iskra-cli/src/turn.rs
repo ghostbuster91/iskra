@@ -19,7 +19,7 @@ use iskra_proto::{
 use crate::agent::{CliError, take_value};
 use crate::handoff::claude_turns;
 use crate::{connect_handshake, env_pane, json, rpc};
-use crate::{json_parse, resolve_single_pane};
+use crate::{json_parse, pane_option, resolve_single_pane};
 
 /// Largest reply read from stdin or a transcript; the server keeps at most 1 MiB anyway.
 const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -250,12 +250,7 @@ pub fn run_set_turn(socket: &Path, args: &[String]) -> Result<(), CliError> {
         match args[i].as_str() {
             "--pane" | "-p" => {
                 let raw = take_value(args, &mut i)?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(&raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, &raw)?);
             }
             "--app" | "-a" => app = Some(take_value(args, &mut i)?),
             "--prompt" => prompt = Some(take_value(args, &mut i)?),

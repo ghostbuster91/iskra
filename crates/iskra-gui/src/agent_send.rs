@@ -192,6 +192,7 @@ mod tests {
             rows: 24,
             attached_clients: 1,
             hidden,
+            last_used: false,
             tabs,
             floating: None,
         }

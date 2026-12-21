@@ -90,7 +90,7 @@ _iskra_wt() {
             "--no-file-ops[don't copy or symlink files]" \
             '--headless[create the worktree without a tab]' \
             '--json[print JSON]' \
-            "--fork=-[fork a pane's agent conversation into it]::pane: " \
+            "--fork=-[fork a pane's agent conversation into it]::pane:(@focused)" \
             '1:branch:_iskra_branches'
           ;;
         list|ls) _arguments '--json[print JSON]' ;;
@@ -113,7 +113,7 @@ _iskra_wt() {
           ;;
         finish)
           _arguments \
-            '(-p --pane)'{-p,--pane}'[pane of the agent to ask]:pane: ' \
+            '(-p --pane)'{-p,--pane}'[pane of the agent to ask]:pane:(@focused)' \
             '(-k --keep)'{-k,--keep}'[keep the worktree afterwards]' \
             '1:worktree:_iskra_linked_worktrees'
           ;;
@@ -274,28 +274,28 @@ _iskra_mail() {
         send)
           _arguments \
             '(-s --subject)'{-s,--subject}'[message subject]:subject: ' \
-            '--from[sender pane]:pane: ' \
+            '--from[sender pane]:pane:(@focused)' \
             '--app[sender app]:app: ' \
             '--no-deliver[store in mailbox only, do not paste into PTY]' \
             '--json[print JSON]' \
-            '1:target:(human inbox)' \
+            '1:target:(human inbox @focused)' \
             '2:message: '
           ;;
         ask)
           _arguments \
             '(-s --subject)'{-s,--subject}'[question subject]:subject: ' \
-            '--from[sender pane]:pane: ' \
+            '--from[sender pane]:pane:(@focused)' \
             '--app[sender app]:app: ' \
             '--no-deliver[store in mailbox only]' \
             '--timeout[timeout in seconds]:seconds: ' \
             '--json[print JSON]' \
-            '1:target: ' \
+            '1:target:(@focused)' \
             '2:question: '
           ;;
         reply)
           _arguments \
-            '--to[target pane or human]:target: ' \
-            '--from[sender pane]:pane: ' \
+            '--to[target pane or human]:target:(human inbox @focused)' \
+            '--from[sender pane]:pane:(@focused)' \
             '--app[sender app]:app: ' \
             '--no-deliver[store in mailbox only]' \
             '--json[print JSON]' \
@@ -304,7 +304,7 @@ _iskra_mail() {
           ;;
         list|ls)
           _arguments \
-            '--pane[filter by target pane]:pane: ' \
+            '--pane[filter by target pane]:pane:(@focused)' \
             '--unread[only unread messages]' \
             '--all[include dismissed messages]' \
             '--json[print JSON]'

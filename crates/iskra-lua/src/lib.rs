@@ -1051,6 +1051,7 @@ return {}
             rows: 24,
             attached_clients: 1,
             hidden: false,
+            last_used: false,
             tabs: vec![TabOverview {
                 id: TabId(2),
                 index: 1,
@@ -1531,6 +1532,7 @@ return {}
             rows: 24,
             attached_clients: 1,
             hidden: false,
+            last_used: false,
             tabs: Vec::new(),
             floating: None,
         }]));

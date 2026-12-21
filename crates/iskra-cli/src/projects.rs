@@ -625,6 +625,7 @@ mod tests {
             cwd: cwd.map(str::to_string),
             active_tab: TabId(1),
             focused_pane: PaneId(1),
+            last_used: false,
             cols: 80,
             rows: 24,
             attached_clients: 0,

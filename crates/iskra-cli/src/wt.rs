@@ -12,7 +12,7 @@ use iskra_config::agents::expand_path;
 use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, WorktreeConfig};
 use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
 
-use crate::{AgentLaunch, json, rpc, spawn_layout_tab};
+use crate::{AgentLaunch, json, pane_option, rpc, spawn_layout_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -1626,12 +1626,7 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
             "--pane" | "-p" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --pane")?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, raw).map_err(|e| e.message)?);
             }
             "--keep" | "-k" => keep = true,
             other if !other.starts_with('-') && target.is_none() => {
@@ -1956,6 +1951,7 @@ branch refs/heads/feat/auth
             rows: 24,
             attached_clients: 1,
             hidden: false,
+            last_used: false,
             tabs: vec![
                 mk_tab(1, "other", "/w/repo__worktrees/feat-2"),
                 mk_tab(2, "inside", "/w/repo__worktrees/feat/src"),
