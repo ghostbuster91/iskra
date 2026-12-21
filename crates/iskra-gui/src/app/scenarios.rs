@@ -5462,3 +5462,196 @@ fn a_window_opened_on_another_host_takes_no_host_requests_from_it() {
     }
     assert!(h.core().servers.find_host("gpu").is_none());
 }
+
+#[test]
+fn connect_host_retries_when_an_earlier_attempt_was_already_in_flight() {
+    let mut h =
+        Harness::start("connect_host_retries_when_an_earlier_attempt_was_already_in_flight");
+    h.make_unreachable("box", "ssh: Permission denied (publickey)");
+    h.hold_tunnels();
+    // An earlier batch attempt starts before `iskra connect-host` logs in.
+    run_from_palette(&mut h, "connect", "Host: Connect");
+    h.wait_until("the host prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ConnectHost).then_some(())
+    });
+    h.type_text("box");
+    h.key("enter");
+
+    // `iskra connect-host box` opens the master, making `box` reachable, and asks the window.
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    let mut cli = h.cli_send(&ClientMsg::RequestHost {
+        host: "box".to_string(),
+        op: WireHostOp::Connect,
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Harness::cli_reply(&mut cli));
+    });
+    h.wait_until("the window to queue the host request", |core, _| {
+        (!core.host_requests.is_empty()).then_some(())
+    });
+
+    // The earlier batch attempt fails, which triggers one retry against the now-open master.
+    h.release_tunnels();
+    let reply = h.wait_until("connect-host reply after retry", |_, _| rx.try_recv().ok());
+    assert_eq!(reply, ServerMsg::Ok);
+    wait_host_up(&mut h, "box");
+}
+
+#[test]
+fn disconnect_host_recreates_main_when_home_main_was_deleted_while_away() {
+    let mut h =
+        Harness::start("disconnect_host_recreates_main_when_home_main_was_deleted_while_away");
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    let id = wait_host_up(&mut h, "box");
+    show_host_session(&mut h, "box", id, "work");
+    // Close the sidebar so home stops pushing overview updates (leaving `main` in its last
+    // cached overview), then create another session and end `main` on home.
+    h.key("ctrl+b");
+    h.key("b");
+    h.wait_until("sidebar closed", |core, _| {
+        (!core.sidebar.open && !core.overview_subscribed).then_some(())
+    });
+    // Ensure HOME processed the `SubscribeOverview { enabled: false }` before killing `main`.
+    assert!(matches!(
+        h.cli_request(&ClientMsg::ListSessions),
+        ServerMsg::Sessions(_)
+    ));
+    let home = Rc::clone(h.home_server());
+    new_session_on(&home, "other");
+    let mut ctl = home.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::KillSession {
+            target: "main".to_string(),
+        },
+    )
+    .expect("kill main on home");
+    assert_eq!(Harness::cli_reply(&mut ctl), ServerMsg::Ok);
+
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Disconnect),
+        ServerMsg::Ok
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+    assert_eq!(h.core().session_name, "main");
+    assert!(h.core().servers.find_host("box").is_none());
+}
+
+#[test]
+fn cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_later() {
+    let mut h = Harness::start(
+        "cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_later",
+    );
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    new_session_on(&remote, "other");
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    let id = wait_host_up(&mut h, "box");
+    show_host_session(&mut h, "box", id, "work");
+
+    // Highlight `box:other` in the sidebar so one `enter` chooses to stay on `box`.
+    select_sidebar_row(
+        &mut h,
+        "box:other",
+        |r| matches!(r, SidebarRow::Session { server, name, .. } if *server == id && name == "other"),
+    );
+
+    // Queue a disconnect, a racing connect, and a fence (`ListSessions`) on one connection so
+    // the server writes both `HostRequest` frames to the GUI socket before we read them.
+    let mut cli = h.cli_send(&ClientMsg::RequestHost {
+        host: "box".to_string(),
+        op: WireHostOp::Disconnect,
+    });
+    iskra_proto::framing::write_frame_blocking(
+        &mut cli,
+        &ClientMsg::RequestHost {
+            host: "box".to_string(),
+            op: WireHostOp::Connect,
+        },
+    )
+    .expect("queue racing connect");
+    iskra_proto::framing::write_frame_blocking(&mut cli, &ClientMsg::ListSessions)
+        .expect("queue fence");
+    assert!(matches!(
+        Harness::cli_reply(&mut cli),
+        ServerMsg::Sessions(_)
+    ));
+
+    // One read pulls both `HostRequest`s into `AppCore` before HOME answers `SwitchSession`.
+    assert!(h.read_home_now());
+    assert_eq!(h.core().pending_disconnect, Some(id));
+    assert_eq!(h.core().host_requests.len(), 2);
+
+    // Staying on `box` (`other`) cancels the pending switch to HOME and the pending disconnect.
+    h.key("enter");
+    h.wait_until("box:other attached", |core, _| {
+        (core.servers.shown == id && core.session_name == "other").then_some(())
+    });
+
+    let disc_reply = Harness::cli_reply(&mut cli);
+    assert!(
+        matches!(disc_reply, ServerMsg::Error { .. }),
+        "expected cancelled error, got {disc_reply:?}"
+    );
+    let conn_reply = Harness::cli_reply(&mut cli);
+    assert_eq!(conn_reply, ServerMsg::Ok);
+    assert!(h.core().pending_disconnect.is_none());
+    assert_eq!(h.core().servers.shown, id);
+    assert_eq!(h.core().servers.find_host("box"), Some(id));
+
+    // Later switching back home voluntarily must NOT drop `box`.
+    select_sidebar_row(
+        &mut h,
+        "home session",
+        |r| matches!(r, SidebarRow::Session { server, host: None, .. } if *server == ServerId::HOME),
+    );
+    h.key("enter");
+    h.wait_until("window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.focused_pane.is_some()).then_some(())
+    });
+    assert_eq!(h.core().servers.find_host("box"), Some(id));
+
+    // When a shown disconnect completes with a racing connect queued behind it, the connect
+    // reports that the host was disconnected rather than falsely succeeding right before removal.
+    show_host_session(&mut h, "box", id, "other");
+    let mut cli2 = h.cli_send(&ClientMsg::RequestHost {
+        host: "box".to_string(),
+        op: WireHostOp::Disconnect,
+    });
+    iskra_proto::framing::write_frame_blocking(
+        &mut cli2,
+        &ClientMsg::RequestHost {
+            host: "box".to_string(),
+            op: WireHostOp::Connect,
+        },
+    )
+    .expect("queue racing connect");
+    iskra_proto::framing::write_frame_blocking(&mut cli2, &ClientMsg::ListSessions)
+        .expect("queue fence");
+    assert!(matches!(
+        Harness::cli_reply(&mut cli2),
+        ServerMsg::Sessions(_)
+    ));
+    assert!(h.read_home_now());
+    assert_eq!(h.core().pending_disconnect, Some(id));
+    assert_eq!(h.core().host_requests.len(), 2);
+    h.wait_until("disconnect finishes and removes box", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.servers.find_host("box").is_none())
+            .then_some(())
+    });
+    assert_eq!(Harness::cli_reply(&mut cli2), ServerMsg::Ok);
+    match Harness::cli_reply(&mut cli2) {
+        ServerMsg::Error { message } => assert!(message.contains("disconnected"), "{message}"),
+        other => panic!("expected disconnected error, got {other:?}"),
+    }
+}

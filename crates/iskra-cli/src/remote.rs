@@ -19,7 +19,7 @@ use iskra_proto::remote::{
 };
 use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, default_socket_path, logs};
 
-use crate::{connect_handshake, fail, find_sibling_binary, rpc_with_timeout};
+use crate::{connect_handshake, fail, fail_code, find_sibling_binary, rpc_with_timeout};
 
 /// How long a window may take to connect or drop a host. Connecting rides a master already open.
 const HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -397,6 +397,20 @@ fn target_for(host: &str, remote_bin: String) -> Result<(RemoteTarget, PathBuf),
     Ok((target, local))
 }
 
+fn parse_host_arg<'a>(verb: &str, args: &'a [String]) -> Result<&'a str, String> {
+    match args {
+        [raw] => {
+            let host = raw.trim();
+            if host.is_empty() || host.starts_with('-') {
+                Err(format!("usage: iskra {verb} <host>"))
+            } else {
+                Ok(host)
+            }
+        }
+        _ => Err(format!("usage: iskra {verb} <host>")),
+    }
+}
+
 /// `iskra connect-host <host>` and `iskra disconnect-host <host>`: have the open window show
 /// `host`'s sessions too, or stop. Connecting logs in from here first, where ssh can ask for a
 /// password or about a host key; the window then reuses that master.
@@ -405,10 +419,7 @@ pub(crate) fn host_main(op: WireHostOp, socket: &Path, args: &[String]) -> ! {
         WireHostOp::Connect => "connect-host",
         WireHostOp::Disconnect => "disconnect-host",
     };
-    let host = match args {
-        [host] if !host.trim().is_empty() && !host.starts_with('-') => host.trim(),
-        _ => fail(format!("usage: iskra {verb} <host>")),
-    };
+    let host = parse_host_arg(verb, args).unwrap_or_else(|e| fail(e));
     // The window asked would be one of that host's, not this machine's.
     if let Ok(remote) = std::env::var(ENV_REMOTE)
         && !remote.is_empty()
@@ -419,6 +430,10 @@ pub(crate) fn host_main(op: WireHostOp, socket: &Path, args: &[String]) -> ! {
         ));
     }
     if op == WireHostOp::Connect {
+        // Fail before prompting over ssh if no local daemon is running.
+        if let Err(e) = connect_handshake(socket) {
+            fail(e);
+        }
         let (target, local) = target_for(host, remote::remote_bin()).unwrap_or_else(|e| fail(e));
         if let Err(e) = Tunnel::open(target, local, MasterMode::Shared) {
             fail(e);
@@ -438,7 +453,7 @@ pub(crate) fn host_main(op: WireHostOp, socket: &Path, args: &[String]) -> ! {
         }
         Ok(ServerMsg::Error { message }) => fail(message),
         Ok(other) => fail(format!("unexpected reply: {other:?}")),
-        Err((124, _)) => fail("the window did not answer in time"),
+        Err((124, _)) => fail_code(124, "the window did not answer in time"),
         Err((_, e)) => fail(e),
     }
 }
@@ -729,5 +744,28 @@ exec sh -c "$*"
         assert!(parse(&args(&["box", "--bogus"])).is_err());
         let o = parse(&args(&["box", "--detach", "--batch"])).unwrap();
         assert!(o.detach && o.batch);
+    }
+
+    #[test]
+    fn parses_host_arguments() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_host_arg("connect-host", &args(&["box"])), Ok("box"));
+        assert_eq!(
+            parse_host_arg("connect-host", &args(&["  box  "])),
+            Ok("box")
+        );
+        for bad in [
+            &[][..],
+            &[""],
+            &["   "],
+            &["-oProxyCommand=x"],
+            &[" -oProxyCommand=x"],
+            &["box", "extra"],
+        ] {
+            assert!(
+                parse_host_arg("connect-host", &args(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

@@ -158,6 +158,7 @@ pub enum PendingRequest {
 pub struct PendingSwitch {
     pub server: ServerId,
     pub session: String,
+    pub create: bool,
 }
 
 /// `Ctrl+b a` asked every connected server for its attention queue; it goes on with the answers
@@ -3699,14 +3700,12 @@ impl AppCore {
                     // Leaving a host for home, whose last session is gone: home's `main`.
                     if from == ServerId::HOME
                         && self.pending_disconnect.is_some()
-                        && pending.session != "main"
+                        && !pending.create
                     {
                         self.show_session_on(ServerId::HOME, "main".to_string(), true, None, None);
                         return;
                     }
-                    if let Some(kept) = self.pending_disconnect.take() {
-                        self.answer_host_requests(kept, WireHostOp::Disconnect, Some(&message));
-                    }
+                    self.cancel_pending_disconnect(&message);
                     if from == shown && self.shown_notice.is_some() {
                         // The shown server came back without the session it showed.
                         self.reset_shown_state();

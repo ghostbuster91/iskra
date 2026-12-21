@@ -364,14 +364,14 @@ impl AppCore {
                 .servers
                 .find_host(host)
                 .and_then(|s| self.servers.get(s))
-                .map(|s| (s.welcomed, s.state.clone()));
+                .map(|s| (s.id, s.welcomed, s.state.clone()));
             match state {
-                Some((true, LinkState::Up)) => {
+                Some((srv, true, LinkState::Up)) if self.pending_disconnect != Some(srv) => {
                     self.host_request_done(from, id, None);
                     return;
                 }
-                Some((_, LinkState::Up | LinkState::Connecting)) => {}
-                Some((_, LinkState::Down { .. })) | None => self.connect_host(host),
+                Some((_, _, LinkState::Up | LinkState::Connecting)) => {}
+                Some((_, _, LinkState::Down { .. })) | None => self.connect_host(host),
             }
             let Some(server) = self.servers.find_host(host) else {
                 self.host_request_done(from, id, Some(format!("`{host}` is not a host")));
@@ -381,7 +381,7 @@ impl AppCore {
                 id,
                 server,
                 op,
-                mid_attempt: matches!(state, Some((_, LinkState::Connecting))),
+                mid_attempt: matches!(state, Some((_, _, LinkState::Connecting))),
             });
             return;
         }
@@ -601,6 +601,7 @@ impl AppCore {
                 self.pending_switch = Some(PendingSwitch {
                     server,
                     session: session.clone(),
+                    create: false,
                 });
             }
             let viewport = self.viewport();
@@ -892,7 +893,7 @@ impl AppCore {
             .as_ref()
             .is_some_and(|p| p.server != server)
         {
-            self.cancel_pending_switch();
+            self.leave_pending_switch();
         }
         self.configure_server(server);
         if let Some(pane) = focus {
@@ -903,6 +904,7 @@ impl AppCore {
         self.pending_switch = Some(PendingSwitch {
             server,
             session: session.clone(),
+            create,
         });
         self.send_to(
             server,
@@ -915,14 +917,39 @@ impl AppCore {
         );
     }
 
-    /// Give up a switch still waiting for its answer: the user asked for something since. A
-    /// server other than the shown one is told to `Leave`, which it reads after the switch,
-    /// so the window is attached there for a moment at most.
-    pub(super) fn cancel_pending_switch(&mut self) {
+    /// Give up a switch to another server without cancelling a pending disconnect (used when
+    /// replacing it with a switch to a third server, which will still leave the shown one).
+    fn leave_pending_switch(&mut self) {
         if let Some(p) = self.pending_switch.take()
             && p.server != self.servers.shown
         {
             self.send_to(p.server, &ClientMsg::Leave);
+        }
+    }
+
+    /// Give up a switch still waiting for its answer because the user chose to stay on the shown
+    /// server. A server other than the shown one is told to `Leave`, which it reads after the
+    /// switch, so the window is attached there for a moment at most; any pending disconnect of
+    /// the shown server is also cancelled so waiting `disconnect-host` commands do not hang.
+    pub(super) fn cancel_pending_switch(&mut self) {
+        self.leave_pending_switch();
+        self.cancel_pending_disconnect("cancelled by a session switch");
+    }
+
+    /// Abandon a pending disconnect whose leave did not happen: answer waiting `disconnect-host`
+    /// requests with `reason`, and release any `connect-host` that was waiting to see whether the
+    /// host survived.
+    pub(super) fn cancel_pending_disconnect(&mut self, reason: &str) {
+        let Some(kept) = self.pending_disconnect.take() else {
+            return;
+        };
+        self.answer_host_requests(kept, WireHostOp::Disconnect, Some(reason));
+        let up = self
+            .servers
+            .get(kept)
+            .is_some_and(|s| s.welcomed && s.state == LinkState::Up);
+        if up {
+            self.answer_host_requests(kept, WireHostOp::Connect, None);
         }
     }
 

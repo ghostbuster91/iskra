@@ -60,6 +60,9 @@ pub struct Harness {
     /// Pastes asked for and not answered yet, while [`Self::hold_pastes`] holds them, as a
     /// clipboard owner that answers slowly does.
     held_pastes: Option<Vec<PasteTarget>>,
+    /// Tunnel outcomes captured while [`Self::hold_tunnels`] holds them, as a slow ssh process
+    /// would be while another command logs in.
+    held_tunnels: Option<Vec<(ServerId, Result<TunnelReady, String>)>>,
     /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
     /// before its server stops.
     server: Rc<TestServer>,
@@ -306,6 +309,7 @@ impl Harness {
             hosts,
             unreachable: HashMap::new(),
             held_pastes: None,
+            held_tunnels: None,
             server,
         };
         harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
@@ -335,6 +339,12 @@ impl Harness {
 
     pub fn core(&self) -> &AppCore {
         &self.state.core
+    }
+
+    /// Read what is already queued on the home server's socket into `AppCore` without pumping
+    /// another turn yet, for ordering a host request against a user action on the same turn.
+    pub fn read_home_now(&mut self) -> bool {
+        self.state.core.read_server(ServerId::HOME)
     }
 
     /// Ask the server something from outside this window, as the `iskra` CLI does.
@@ -411,24 +421,13 @@ impl Harness {
                                 .handle_notifier_event(NotifierEvent::Shown { tag, id });
                         }
                     }
-                    // As `iskra remote <host> --detach --batch` would, at once.
+                    // As `iskra remote <host> --detach --batch` would, at once (or later while held).
                     PlatformEffect::OpenTunnel { server, host } => {
-                        let result = match (self.unreachable.get(host), self.hosts.get(host)) {
-                            (Some(reason), _) => Err(reason.clone()),
-                            (None, Some(remote)) => Ok(TunnelReady {
-                                socket: remote.socket().to_path_buf(),
-                                target: RemoteTarget {
-                                    host: host.clone(),
-                                    control: remote.dir().join("ssh.ctl"),
-                                    ssh: "ssh".to_string(),
-                                    remote_bin: "iskra".to_string(),
-                                },
-                            }),
-                            (None, None) => Err(format!(
-                                "ssh: Could not resolve hostname {host}: Name or service not known"
-                            )),
-                        };
-                        self.state.core.tunnel_opened(*server, result);
+                        let result = self.resolve_tunnel(host);
+                        match self.held_tunnels.as_mut() {
+                            Some(held) => held.push((*server, result)),
+                            None => self.state.core.tunnel_opened(*server, result),
+                        }
                     }
                     PlatformEffect::WatchServer(server) => {
                         let handle = self.event_loop.handle();
@@ -693,6 +692,41 @@ impl Harness {
         for target in self.held_pastes.take().unwrap_or_default() {
             let pasted = self.clipboard.clone();
             self.state.core.on_paste(target, pasted);
+        }
+        self.pump();
+    }
+
+    fn resolve_tunnel(&self, host: &str) -> Result<TunnelReady, String> {
+        match (self.unreachable.get(host), self.hosts.get(host)) {
+            (Some(reason), _) => Err(reason.clone()),
+            (None, Some(remote)) => Ok(TunnelReady {
+                socket: remote.socket().to_path_buf(),
+                target: RemoteTarget {
+                    host: host.to_string(),
+                    control: remote.dir().join("ssh.ctl"),
+                    ssh: "ssh".to_string(),
+                    remote_bin: "iskra".to_string(),
+                },
+            }),
+            (None, None) => Err(format!(
+                "ssh: Could not resolve hostname {host}: Name or service not known"
+            )),
+        }
+    }
+
+    /// Hold `OpenTunnel` outcomes until [`Self::release_tunnels`], capturing what ssh would have
+    /// returned when the attempt began.
+    pub fn hold_tunnels(&mut self) {
+        let _ = writeln!(self.transcript, "hold tunnels");
+        self.held_tunnels = Some(Vec::new());
+    }
+
+    /// Deliver the `OpenTunnel` outcomes held since [`Self::hold_tunnels`], and answer the next
+    /// ones at once again.
+    pub fn release_tunnels(&mut self) {
+        let _ = writeln!(self.transcript, "release tunnels");
+        for (server, result) in self.held_tunnels.take().unwrap_or_default() {
+            self.state.core.tunnel_opened(server, result);
         }
         self.pump();
     }
