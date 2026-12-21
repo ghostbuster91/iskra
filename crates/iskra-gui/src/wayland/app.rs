@@ -24,7 +24,8 @@ use super::pointer::pointer_input;
 use super::watch::ConfigWatcher;
 use super::window::{window_info, xdg_resize_edge};
 use crate::shell::{
-    Housekeeping, Startup, WorkerEvent, Workers, apply_scale_factor, server_ready, server_watch_fd,
+    Housekeeping, ShellEffect, Startup, WorkerEvent, Workers, apply_scale_factor, server_ready,
+    server_watch_fd,
 };
 
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
@@ -157,11 +158,11 @@ impl App {
             return;
         };
         match effect {
-            PlatformEffect::SetTitle(title) => self.window.set_title(title),
-            PlatformEffect::SetCursor(icon) => self.apply_cursor(icon),
-            PlatformEffect::SetClipboard(text) => self.set_selection(text),
-            PlatformEffect::RequestPaste(target) => self.start_paste(target),
-            PlatformEffect::Notify(notification) => {
+            ShellEffect::SetTitle(title) => self.window.set_title(title),
+            ShellEffect::SetCursor(icon) => self.apply_cursor(icon),
+            ShellEffect::SetClipboard(text) => self.set_selection(text),
+            ShellEffect::RequestPaste(target) => self.start_paste(target),
+            ShellEffect::Notify(notification) => {
                 let tag = notification.tag;
                 if !self.notifier.show(notification)
                     && let Some(tag) = tag
@@ -170,19 +171,17 @@ impl App {
                         .handle_notifier_event(NotifierEvent::Failed { tag });
                 }
             }
-            PlatformEffect::CloseNotification(id) => self.notifier.close(id),
-            PlatformEffect::Window(op) => self.run_window_op(op),
-            PlatformEffect::WatchConfigFiles(files) => {
+            ShellEffect::CloseNotification(id) => self.notifier.close(id),
+            ShellEffect::Window(op) => self.run_window_op(op),
+            ShellEffect::WatchConfigFiles(files) => {
                 if let Some(watcher) = self.config_watcher.as_mut()
                     && let Err(err) = watcher.watch(&files)
                 {
                     eprintln!("iskra-gui: failed to watch the config's files: {err}");
                 }
             }
-            PlatformEffect::WatchServer(server) => self.watch_server(server),
-            PlatformEffect::UnwatchServer(server) => self.unwatch_server(server),
-            // The rest is `Workers::run_effect`'s.
-            _ => {}
+            ShellEffect::WatchServer(server) => self.watch_server(server),
+            ShellEffect::UnwatchServer(server) => self.unwatch_server(server),
         }
     }
 

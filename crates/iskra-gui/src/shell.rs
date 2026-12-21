@@ -15,7 +15,8 @@ use iskra_gui::app::{
 };
 use iskra_gui::client::{ServerClient, find_sibling_binary};
 use iskra_gui::links;
-use iskra_gui::platform::{LoopSender, PlatformEffect};
+use iskra_gui::notify::Notification;
+use iskra_gui::platform::{CursorIcon, LoopSender, PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
 use iskra_lua::LuaRuntime;
@@ -221,6 +222,23 @@ pub struct Workers {
     events: LoopSender<WorkerEvent>,
 }
 
+/// Effects that touch the window system or event loop: everything [`Workers::run_effect`] does
+/// not handle itself. Keeping this separate from [`PlatformEffect`] lets each shell match every
+/// remaining effect exhaustively with no catch-all arm.
+pub enum ShellEffect {
+    SetTitle(String),
+    SetCursor(CursorIcon),
+    SetClipboard(String),
+    RequestPaste(PasteTarget),
+    Notify(Notification),
+    /// The AppKit shell has no way to close a notification, so it never reads the id.
+    CloseNotification(#[cfg_attr(target_os = "macos", allow(dead_code))] u32),
+    Window(WindowOp),
+    WatchConfigFiles(Vec<PathBuf>),
+    WatchServer(ServerId),
+    UnwatchServer(ServerId),
+}
+
 impl Workers {
     pub fn new(events: LoopSender<WorkerEvent>) -> Self {
         Self { events }
@@ -235,9 +253,9 @@ impl Workers {
         )
     }
 
-    /// Carry out `effect` if it needs no window system, and hand it back if it does. Work for a
-    /// server that is gone is dropped (ADR-0029, point 11).
-    pub fn run_effect(&self, core: &AppCore, effect: PlatformEffect) -> Option<PlatformEffect> {
+    /// Carry out `effect` if it needs no window system, and hand it back as a [`ShellEffect`] if
+    /// it does. Work for a server that is gone is dropped (ADR-0029, point 11).
+    pub fn run_effect(&self, core: &AppCore, effect: PlatformEffect) -> Option<ShellEffect> {
         match effect {
             PlatformEffect::OpenUrl(url) => {
                 if !links::is_openable_url(&url) {
@@ -305,7 +323,22 @@ impl Workers {
                 }
                 spawn_and_reap(cmd);
             }
-            other => return Some(other),
+            PlatformEffect::SetTitle(title) => return Some(ShellEffect::SetTitle(title)),
+            PlatformEffect::SetCursor(icon) => return Some(ShellEffect::SetCursor(icon)),
+            PlatformEffect::SetClipboard(text) => return Some(ShellEffect::SetClipboard(text)),
+            PlatformEffect::RequestPaste(target) => return Some(ShellEffect::RequestPaste(target)),
+            PlatformEffect::Notify(n) => return Some(ShellEffect::Notify(n)),
+            PlatformEffect::CloseNotification(id) => {
+                return Some(ShellEffect::CloseNotification(id));
+            }
+            PlatformEffect::Window(op) => return Some(ShellEffect::Window(op)),
+            PlatformEffect::WatchConfigFiles(files) => {
+                return Some(ShellEffect::WatchConfigFiles(files));
+            }
+            PlatformEffect::WatchServer(server) => return Some(ShellEffect::WatchServer(server)),
+            PlatformEffect::UnwatchServer(server) => {
+                return Some(ShellEffect::UnwatchServer(server));
+            }
         }
         None
     }

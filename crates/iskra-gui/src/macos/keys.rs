@@ -72,6 +72,20 @@ pub fn text_source(flags: usize) -> TextSource {
     }
 }
 
+/// Whether a `performKeyEquivalent:` event belongs to iskra's own key handler rather than the
+/// menu bar (`Cmd+H`, `Cmd+Q`) or AppKit's default responder path.
+///
+/// In AppKit, key presses with Command held are dispatched through `performKeyEquivalent:` and
+/// never reach `keyDown:`. The window gets first crack before the main menu, so returning `false`
+/// here for bare `Cmd+H`/`Cmd+Q` lets the menu handle them while every other `Cmd+...` chord
+/// goes through `key_down` into `AppCore`.
+pub fn claim_key_equivalent(flags: usize, ignoring_modifiers: Option<&str>) -> bool {
+    let bare = flags & (CONTROL | OPTION | SHIFT) == 0;
+    let menu_key = ignoring_modifiers
+        .is_some_and(|s| s.eq_ignore_ascii_case("h") || s.eq_ignore_ascii_case("q"));
+    flags & COMMAND != 0 && !(bare && menu_key)
+}
+
 /// AppKit reports arrows, function keys and the like as private-use characters
 /// (`NSUpArrowFunctionKey` is U+F700), which are neither text nor a layout's character.
 fn is_function_key_char(ch: char) -> bool {
@@ -339,5 +353,31 @@ mod tests {
         assert_eq!(modifier_key(0x36, 0), Some((Key::MetaRight, false)));
         assert_eq!(modifier_key(0x39, CAPS_LOCK), Some((Key::CapsLock, true)));
         assert_eq!(modifier_key(0x00, 0), None);
+    }
+
+    #[test]
+    fn key_equivalents_leave_bare_cmd_h_and_cmd_q_to_the_menu() {
+        // Bare Cmd+H and Cmd+Q (with or without Caps Lock) belong to the app menu.
+        assert!(!claim_key_equivalent(COMMAND, Some("h")));
+        assert!(!claim_key_equivalent(COMMAND, Some("q")));
+        assert!(!claim_key_equivalent(COMMAND | CAPS_LOCK, Some("H")));
+        assert!(!claim_key_equivalent(COMMAND | CAPS_LOCK, Some("Q")));
+
+        // Every other Cmd chord belongs to iskra's keybindings / Kitty keyboard.
+        assert!(claim_key_equivalent(COMMAND, Some("c")));
+        assert!(claim_key_equivalent(COMMAND, Some("v")));
+        assert!(claim_key_equivalent(COMMAND, Some("1")));
+        assert!(claim_key_equivalent(COMMAND | SHIFT, Some("H")));
+        assert!(claim_key_equivalent(COMMAND | SHIFT, Some("Q")));
+        assert!(claim_key_equivalent(COMMAND | CONTROL, Some("q")));
+        assert!(claim_key_equivalent(
+            COMMAND | OPTION | RIGHT_OPTION,
+            Some("h")
+        ));
+        assert!(claim_key_equivalent(COMMAND, None));
+
+        // Events without Command are left to AppKit's normal responder chain.
+        assert!(!claim_key_equivalent(0, Some("c")));
+        assert!(!claim_key_equivalent(CONTROL, Some("c")));
     }
 }

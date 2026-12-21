@@ -39,11 +39,11 @@ use raw_window_handle::{
 };
 
 use super::runloop::{self, FdSource, Timer};
-use super::view::{IskraView, WindowDelegate};
+use super::view::{AppDelegate, IskraView, WindowDelegate};
 use super::watch::ConfigWatcher;
 use crate::shell::{
-    Housekeeping, Startup, WorkerEvent, Workers, apply_scale_factor, server_ready, server_watch_fd,
-    spawn_and_reap,
+    Housekeeping, ShellEffect, Startup, WorkerEvent, Workers, apply_scale_factor, server_ready,
+    server_watch_fd, spawn_and_reap,
 };
 
 /// The frame rate assumed for a display that does not say.
@@ -62,17 +62,19 @@ pub(super) struct App {
     workers: Workers,
     /// What the workers finished, with a byte in `wake` for each.
     worker_rx: mpsc::Receiver<WorkerEvent>,
-    wake: File,
-    window: Retained<NSWindow>,
-    view: Retained<IskraView>,
-    /// The window holds its delegate weakly.
-    _delegate: Retained<WindowDelegate>,
-    config_watcher: Option<ConfigWatcher>,
-    /// The run loop sources watching each server's connection.
+    /// Run-loop sources declared before `wake` and `config_watcher` so `CFFileDescriptor`s are
+    /// invalidated before the descriptors they watch are closed on drop.
     server_watches: HashMap<ServerId, ServerWatch>,
     _wake_source: FdSource,
     _watch_source: Option<FdSource>,
     timer: Timer,
+    wake: File,
+    config_watcher: Option<ConfigWatcher>,
+    window: Retained<NSWindow>,
+    view: Retained<IskraView>,
+    /// The window and application hold their delegates weakly.
+    _delegate: Retained<WindowDelegate>,
+    _app_delegate: Retained<AppDelegate>,
     /// When the display wants the next frame of a custom shader's animation: the stand-in
     /// for a Wayland frame callback.
     frame_due: Option<Instant>,
@@ -130,17 +132,27 @@ impl App {
             self.core.set_display_refresh(fps.saturating_mul(1000));
         }
         self.core.after_configure();
+        self.schedule_shader_frame();
     }
 
-    /// The effects that touch no window. The ones that do are [`run_window_op`]'s.
-    fn run_effect(&mut self, effect: PlatformEffect) {
-        let Some(effect) = self.workers.run_effect(&self.core, effect) else {
-            return;
-        };
-        match effect {
-            PlatformEffect::SetTitle(title) => self.window.setTitle(&NSString::from_str(&title)),
-            PlatformEffect::SetCursor(icon) => self.view.set_cursor(icon),
-            PlatformEffect::SetClipboard(text) => {
+    /// Arm the next shader animation tick after a draw, unless the window is minimized.
+    fn schedule_shader_frame(&mut self) {
+        if self.core.wants_frame_callback()
+            && self.frame_due.is_none()
+            && !self.window.isMiniaturized()
+        {
+            let frame = Duration::from_secs(1) / self.fps.max(1);
+            self.frame_due = Some(Instant::now() + frame);
+        }
+    }
+
+    /// Carry out `effect` if it touches no window, and hand it back for [`run_window_op`] if it
+    /// does.
+    fn run_effect(&mut self, effect: PlatformEffect) -> Option<WindowOp> {
+        match self.workers.run_effect(&self.core, effect)? {
+            ShellEffect::SetTitle(title) => self.window.setTitle(&NSString::from_str(&title)),
+            ShellEffect::SetCursor(icon) => self.view.set_cursor(icon),
+            ShellEffect::SetClipboard(text) => {
                 let pasteboard = NSPasteboard::generalPasteboard();
                 pasteboard.clearContents();
                 // SAFETY: the extern static is a constant string.
@@ -148,8 +160,8 @@ impl App {
                     NSPasteboardTypeString
                 });
             }
-            PlatformEffect::RequestPaste(target) => self.paste(target),
-            PlatformEffect::Notify(notification) => {
+            ShellEffect::RequestPaste(target) => self.paste(target),
+            ShellEffect::Notify(notification) => {
                 spawn_and_reap(notification_command(&notification));
                 // No id to follow it by: it is not ours to close, and a click on it is not
                 // reported.
@@ -158,21 +170,21 @@ impl App {
                         .handle_notifier_event(NotifierEvent::Failed { tag });
                 }
             }
-            PlatformEffect::CloseNotification(_) => {}
-            PlatformEffect::WatchConfigFiles(files) => {
+            ShellEffect::CloseNotification(_) => {}
+            ShellEffect::WatchConfigFiles(files) => {
                 if let Some(watcher) = self.config_watcher.as_mut()
                     && let Err(err) = watcher.watch(&files)
                 {
                     eprintln!("iskra-gui: failed to watch the config's files: {err}");
                 }
             }
-            PlatformEffect::WatchServer(server) => self.watch_server(server),
-            PlatformEffect::UnwatchServer(server) => {
+            ShellEffect::WatchServer(server) => self.watch_server(server),
+            ShellEffect::UnwatchServer(server) => {
                 self.server_watches.remove(&server);
             }
-            // `Window` is taken out before this, and the rest is `Workers::run_effect`'s.
-            _ => {}
+            ShellEffect::Window(op) => return Some(op),
         }
+        None
     }
 
     /// Read `server`'s connection when it is readable, and flush it when it is writable.
@@ -233,9 +245,8 @@ impl App {
         }
         let drew = self.core.will_draw();
         self.core.draw_if_needed();
-        if drew && self.core.wants_frame_callback() && self.frame_due.is_none() {
-            let frame = Duration::from_secs(1) / self.fps.max(1);
-            self.frame_due = Some(Instant::now() + frame);
+        if drew {
+            self.schedule_shader_frame();
         }
         let until_frame = self
             .frame_due
@@ -259,11 +270,9 @@ pub(super) fn run_effects() {
             return;
         }
         for effect in batch {
-            match effect {
-                PlatformEffect::Window(op) => run_window_op(op),
-                effect => {
-                    with_app(|app| app.run_effect(effect));
-                }
+            // Outside `with_app`: a window operation can call back into the delegate.
+            if let Some(op) = with_app(|app| app.run_effect(effect)).flatten() {
+                run_window_op(op);
             }
         }
     }
@@ -477,8 +486,9 @@ fn install_menu(ns_app: &NSApplication, mtm: MainThreadMarker) {
     };
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("iskra"));
     app_menu.addItem(&item("Hide iskra", sel!(hide:), "h"));
-    // Closing the window is how iskra quits: it detaches, and the sessions stay.
-    app_menu.addItem(&item("Quit iskra", sel!(performClose:), "q"));
+    // `AppDelegate::applicationShouldTerminate:` detaches and lets `shutdown` exit cleanly,
+    // whether triggered from Cmd+Q (including while minimized) or the Dock.
+    app_menu.addItem(&item("Quit iskra", sel!(terminate:), "q"));
     let app_item = NSMenuItem::new(mtm);
     app_item.setSubmenu(Some(&app_menu));
     let bar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
@@ -492,6 +502,8 @@ pub fn run(startup: Startup) -> std::process::ExitCode {
     let ns_app = NSApplication::sharedApplication(mtm);
     // A plain binary is not an app until it says so: no Dock icon, no menu bar, no focus.
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let app_delegate = AppDelegate::new(mtm);
+    ns_app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
     install_menu(&ns_app, mtm);
     // A held key repeats, as in every terminal. The system default for apps that take text
     // is a menu of accented letters instead.
@@ -576,15 +588,16 @@ pub fn run(startup: Startup) -> std::process::ExitCode {
             housekeeping,
             workers,
             worker_rx,
-            wake,
-            window: window.clone(),
-            view,
-            _delegate: delegate,
-            config_watcher,
             server_watches: HashMap::new(),
             _wake_source: wake_source,
             _watch_source: watch_source,
             timer,
+            wake,
+            config_watcher,
+            window: window.clone(),
+            view,
+            _delegate: delegate,
+            _app_delegate: app_delegate,
             frame_due: None,
             fps: FALLBACK_FPS,
             presented: false,

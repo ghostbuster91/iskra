@@ -16,7 +16,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSCursor, NSEvent, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSCursor, NSEvent,
+    NSEventType, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate,
 };
 use objc2_foundation::{
@@ -68,6 +69,21 @@ define_class!(
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
             self.addCursorRect_cursor(self.bounds(), &ns_cursor(self.ivars().cursor.get()));
+        }
+
+        /// AppKit routes `Cmd+<key>` here instead of `keyDown:`: claim everything except the
+        /// menu bar's bare `Cmd+H` and `Cmd+Q` so `super`/`cmd` bindings reach `AppCore`.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            // Only a key event has characters to ask for.
+            let claimed = event.r#type() == NSEventType::KeyDown && {
+                let ignoring = event.charactersIgnoringModifiers().map(|s| s.to_string());
+                keys::claim_key_equivalent(event.modifierFlags().0, ignoring.as_deref())
+            };
+            if claimed {
+                self.keyDown(event);
+            }
+            claimed
         }
 
         #[unsafe(method(keyDown:))]
@@ -439,8 +455,8 @@ define_class!(
     unsafe impl NSObjectProtocol for WindowDelegate {}
 
     unsafe impl NSWindowDelegate for WindowDelegate {
-        /// The close button, Cmd+Q and the Dock all end up here: detach and let the event
-        /// loop wind the window down, so the server hears of it first.
+        /// The close button ends up here: detach and let the event loop wind the window down,
+        /// so the server hears of it first. (`Cmd+Q` and Dock Quit go through `AppDelegate`.)
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> bool {
             with_app(|app| app.core.close_window());
@@ -463,6 +479,21 @@ define_class!(
             app::sync_window();
         }
 
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
+            app::sync_window();
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
+            app::sync_window();
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
+            app::sync_window();
+        }
+
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             with_app(|app| app.core.on_focus(true));
@@ -476,6 +507,42 @@ define_class!(
 );
 
 impl WindowDelegate {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: `init` is `NSObject`'s designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements, and `AppDelegate` does not
+    // implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "IskraAppDelegate"]
+    pub struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        /// `Cmd+Q` and Dock → Quit end up here (even while the window is minimized): detach
+        /// and let the run loop exit cleanly through `shutdown` instead of letting AppKit
+        /// terminate the process immediately.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(
+            &self,
+            _sender: &NSApplication,
+        ) -> NSApplicationTerminateReply {
+            if with_app(|app| app.core.close_window()).is_some() {
+                NSApplicationTerminateReply::TerminateCancel
+            } else {
+                NSApplicationTerminateReply::TerminateNow
+            }
+        }
+    }
+);
+
+impl AppDelegate {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
         // SAFETY: `init` is `NSObject`'s designated initializer.
