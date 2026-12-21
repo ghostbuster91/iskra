@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use iskra_proto::{
-    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult,
+    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireHostOp, WireTurnOp,
+    WireUiPromptKind, WireUiPromptResult,
 };
 
 use super::headless::Harness;
@@ -5286,4 +5286,179 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { y = "lua:l
         capture_on(&home, home_pane).contains("LUA_6").then_some(())
     });
     assert!(!capture_on(&remote, work).contains("LUA_"));
+}
+
+/// The daemon's answer to `iskra connect-host` / `disconnect-host` for `host`, asked directly.
+fn request_host(h: &mut Harness, host: &str, op: WireHostOp) -> ServerMsg {
+    let mut cli = h.cli_send(&ClientMsg::RequestHost {
+        host: host.to_string(),
+        op,
+    });
+    // The window answers, so it has to keep running while the reply is awaited.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Harness::cli_reply(&mut cli));
+    });
+    h.wait_until(&format!("the answer about {host}"), |_, _| {
+        rx.try_recv().ok()
+    })
+}
+
+#[test]
+fn connect_host_typed_in_a_pane_adds_the_host_and_disconnect_host_drops_it() {
+    let mut h =
+        Harness::start("connect_host_typed_in_a_pane_adds_the_host_and_disconnect_host_drops_it");
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+
+    // ssh stands in for OpenSSH as in `iskra-cli`'s tests: the master is a file, a forward is a
+    // symlink, and what runs on the host answers for `box`'s server.
+    let dir = h.home_server().dir().join("hosts");
+    let script = |name: &str, body: String| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::create_dir_all(&dir).expect("a directory for the scripts");
+        std::fs::write(&path, body).expect("write a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        path
+    };
+    let ssh = script(
+        "ssh",
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+ctl=""; op=""; fwd=""; master=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) ctl="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    -L) fwd="$2"; shift 2 ;;
+    -o) shift 2 ;;
+    -M) master=1; shift ;;
+    --) break ;;
+    *) shift ;;
+  esac
+done
+case "$op" in
+  check) [ -f "$ctl" ]; exit $? ;;
+  forward) ln -s "${{fwd#*:}}" "${{fwd%%:*}}"; exit $? ;;
+esac
+if [ "$master" = 1 ]; then : > "$ctl"; exit 0; fi
+echo 'socket={socket} protocol={protocol}'
+"#,
+            log = dir.join("ssh.log").display(),
+            socket = remote.socket().display(),
+            protocol = iskra_proto::PROTOCOL_VERSION,
+        ),
+    );
+    script(
+        "i",
+        format!(
+            "#!/bin/sh\nexport ISKRA_SSH='{}' XDG_RUNTIME_DIR='{}'\nexec '{}' \"$@\"\n",
+            ssh.display(),
+            dir.display(),
+            workspace_cli().display()
+        ),
+    );
+
+    h.type_text(&format!("PATH=$PATH:{}\n", dir.display()));
+    h.wait_prompt();
+    h.type_text("i connect-host box\n");
+    h.wait_line("box connected");
+    let id = h
+        .core()
+        .servers
+        .find_host("box")
+        .expect("box is a host now");
+    assert_eq!(
+        h.core().servers.shown,
+        ServerId::HOME,
+        "connecting a host does not move the window there"
+    );
+    show_host_session(&mut h, "box", id, "work");
+    let log = std::fs::read_to_string(dir.join("ssh.log")).expect("ssh ran");
+    assert!(
+        !log.contains("BatchMode"),
+        "ssh may ask in the terminal: {log}"
+    );
+
+    select_sidebar_row(
+        &mut h,
+        "the home session",
+        |r| matches!(r, SidebarRow::Session { server, host: None, .. } if *server == ServerId::HOME),
+    );
+    h.key("enter");
+    h.wait_until("the window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.focused_pane.is_some()).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("i disconnect-host box\n");
+    h.wait_line("box disconnected");
+    assert!(h.core().servers.find_host("box").is_none());
+}
+
+#[test]
+fn a_host_request_is_answered_with_what_became_of_it() {
+    let mut h = Harness::start("a_host_request_is_answered_with_what_became_of_it");
+    h.make_unreachable("gpu", "ssh: Permission denied (publickey)");
+    match request_host(&mut h, "gpu", WireHostOp::Connect) {
+        ServerMsg::Error { message } => assert!(message.contains("Permission denied"), "{message}"),
+        other => panic!("expected why gpu is unreachable, got {other:?}"),
+    }
+    match request_host(&mut h, "nas", WireHostOp::Disconnect) {
+        ServerMsg::Error { message } => assert_eq!(message, "nas is not in this window"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    let id = wait_host_up(&mut h, "box");
+    // Asking again for a host that is connected is no error, and adds no second one.
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    assert_eq!(h.core().servers.find_host("box"), Some(id));
+
+    // The window still hears its own server while it shows another host. A program on that host
+    // cannot ask it for anything.
+    show_host_session(&mut h, "box", id, "work");
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::RequestHost {
+            host: "evil".to_string(),
+            op: WireHostOp::Connect,
+        },
+    )
+    .expect("ask box's server");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::Error { message } => assert!(message.contains("no iskra window"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(h.core().servers.find_host("evil").is_none());
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Disconnect),
+        ServerMsg::Ok
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+    assert!(h.core().servers.find_host("box").is_none());
+}
+
+#[test]
+fn a_window_opened_on_another_host_takes_no_host_requests_from_it() {
+    let mut h = Harness::start_remote(
+        "a_window_opened_on_another_host_takes_no_host_requests_from_it",
+        "box",
+    );
+    match request_host(&mut h, "gpu", WireHostOp::Connect) {
+        ServerMsg::Error { message } => assert!(message.contains("no iskra window"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(h.core().servers.find_host("gpu").is_none());
 }

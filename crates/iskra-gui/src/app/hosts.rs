@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use iskra_lua::Resume;
 use iskra_proto::{
-    AttentionItem, ClientMsg, PROTOCOL_VERSION, PaneId, RequestId, ServerMsg, WireImageEncoding,
-    WireMailDelivery, WireReply, WireRequest,
+    AttentionItem, ClientMsg, HostRequestId, PROTOCOL_VERSION, PaneId, RequestId, ServerMsg,
+    WireHostOp, WireImageEncoding, WireMailDelivery, WireReply, WireRequest,
 };
 
 use super::{
@@ -48,6 +48,7 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::Reply { .. }
         | ServerMsg::CapturedText { .. }
         | ServerMsg::SendRefused { .. }
+        | ServerMsg::HostRequest { .. }
         | ServerMsg::Attached { .. } => Any,
         ServerMsg::LayoutUpdate(_)
         | ServerMsg::FrameUpdate(_)
@@ -79,6 +80,17 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::MailReply { .. }
         | ServerMsg::CommandFinished { .. } => Shown,
     }
+}
+
+/// `iskra connect-host` / `disconnect-host` waiting for the window to do it.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitingHostRequest {
+    id: HostRequestId,
+    server: ServerId,
+    op: WireHostOp,
+    /// It came while an attempt to reach the host was under way. The command may have logged in
+    /// since that attempt started, so its failure says nothing yet: one more is made.
+    mid_attempt: bool,
 }
 
 impl AppCore {
@@ -330,6 +342,83 @@ impl AppCore {
         self.show_session_on(ServerId::HOME, session, create, None, None);
     }
 
+    /// `iskra connect-host` / `disconnect-host` asked, through the home server, for what
+    /// `connect_host` / `disconnect_host` do. The answer goes back once the host is connected or
+    /// gone. Taken only from a home server on this machine: a program on another host must not
+    /// make this window run `ssh` (ADR-0029, point 17).
+    pub(super) fn host_requested(
+        &mut self,
+        from: ServerId,
+        id: HostRequestId,
+        host: &str,
+        op: WireHostOp,
+    ) {
+        let host = host.trim();
+        if from != ServerId::HOME || !self.uses_config_hosts() {
+            let error = "this window takes hosts from its own machine only".to_string();
+            self.host_request_done(from, id, Some(error));
+            return;
+        }
+        if op == WireHostOp::Connect {
+            let state = self
+                .servers
+                .find_host(host)
+                .and_then(|s| self.servers.get(s))
+                .map(|s| (s.welcomed, s.state.clone()));
+            match state {
+                Some((true, LinkState::Up)) => {
+                    self.host_request_done(from, id, None);
+                    return;
+                }
+                Some((_, LinkState::Up | LinkState::Connecting)) => {}
+                Some((_, LinkState::Down { .. })) | None => self.connect_host(host),
+            }
+            let Some(server) = self.servers.find_host(host) else {
+                self.host_request_done(from, id, Some(format!("`{host}` is not a host")));
+                return;
+            };
+            self.host_requests.push(WaitingHostRequest {
+                id,
+                server,
+                op,
+                mid_attempt: matches!(state, Some((_, LinkState::Connecting))),
+            });
+            return;
+        }
+        let Some(server) = self.servers.find_host(host) else {
+            self.host_request_done(from, id, Some(format!("{host} is not in this window")));
+            return;
+        };
+        self.host_requests.push(WaitingHostRequest {
+            id,
+            server,
+            op,
+            mid_attempt: false,
+        });
+        self.disconnect_host(server);
+    }
+
+    fn host_request_done(&mut self, to: ServerId, id: HostRequestId, error: Option<String>) {
+        self.send_to(to, &ClientMsg::HostRequestDone { id, error });
+    }
+
+    /// Answer the requests to `op` `server` that were waiting for this.
+    pub(super) fn answer_host_requests(
+        &mut self,
+        server: ServerId,
+        op: WireHostOp,
+        error: Option<&str>,
+    ) {
+        let done: Vec<HostRequestId> = self
+            .host_requests
+            .extract_if(.., |r| r.server == server && r.op == op)
+            .map(|r| r.id)
+            .collect();
+        for id in done {
+            self.host_request_done(ServerId::HOME, id, error.map(str::to_string));
+        }
+    }
+
     /// Forget `server`: close its connection and everything the window kept about it.
     pub(super) fn remove_server(&mut self, server: ServerId) {
         let Some(gone) = self.servers.remove(server) else {
@@ -347,6 +436,8 @@ impl AppCore {
         }
         self.sync_sidebar_overview();
         self.apply_inbox_parts();
+        self.answer_host_requests(server, WireHostOp::Disconnect, None);
+        self.answer_host_requests(server, WireHostOp::Connect, Some("it was disconnected"));
     }
 
     /// What the window kept about `server`'s panes and runs, when its connection goes.
@@ -540,6 +631,17 @@ impl AppCore {
             reason: reason.clone(),
             retry_at: Some(Instant::now() + retry_delay(srv.attempts)),
         };
+        let mut again = false;
+        for r in &mut self.host_requests {
+            if r.server == server {
+                again |= std::mem::take(&mut r.mid_attempt);
+            }
+        }
+        if again {
+            self.reconnect_now(server);
+            return;
+        }
+        self.answer_host_requests(server, WireHostOp::Connect, Some(&reason));
         if first {
             self.show_toast(
                 format!("Cannot reach {label}"),
@@ -569,6 +671,7 @@ impl AppCore {
             retry_at: Some(Instant::now() + retry_delay(srv.attempts)),
         };
         self.forget_server_state(server);
+        self.answer_host_requests(server, WireHostOp::Connect, Some(&reason));
         if server == self.servers.shown {
             self.shown_notice = Some(format!("{label} is gone · reconnecting…"));
             self.request_redraw();
@@ -598,6 +701,7 @@ impl AppCore {
             retry_at: None,
         };
         self.forget_server_state(server);
+        self.answer_host_requests(server, WireHostOp::Connect, Some(&message));
         self.show_toast(
             format!("{label} refused this window"),
             message,

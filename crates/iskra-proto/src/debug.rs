@@ -126,6 +126,9 @@ impl ClientMsg {
             Self::HoldView { .. } => "HoldView",
             Self::IdentifyWindow => "IdentifyWindow",
             Self::Leave => "Leave",
+            Self::TakeHostRequests => "TakeHostRequests",
+            Self::RequestHost { .. } => "RequestHost",
+            Self::HostRequestDone { .. } => "HostRequestDone",
         }
     }
 
@@ -277,6 +280,7 @@ impl ServerMsg {
             Self::HumanQuestionAnswered { .. } => "HumanQuestionAnswered",
             Self::MailReply { .. } => "MailReply",
             Self::CommandFinished { .. } => "CommandFinished",
+            Self::HostRequest { .. } => "HostRequest",
         }
     }
 

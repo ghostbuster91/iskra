@@ -36,7 +36,7 @@ use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind,
-    WirePickOption, WireTheme, WireTurnMeta, WireUiPromptKind, WireUiPromptResult,
+    WireHostOp, WirePickOption, WireTheme, WireTurnMeta, WireUiPromptKind, WireUiPromptResult,
     default_socket_path,
 };
 
@@ -580,6 +580,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra remote <host> [--session S] [--remote-bin PATH] [-- cmd...]  Attach the GUI (or run cmd) to iskra-server on <host> over ssh\n  \
            iskra remote <host> --detach | --close  Keep the ssh connection open for other shells (prints exports) / close it\n  \
            iskra remote <host> --batch ...         Never let ssh prompt; the connection ends a minute after its last user (used by the GUI)\n  \
+           iskra connect-host <host>                Show <host>'s sessions in the open window too, over ssh (asks for a password here if it needs one)\n  \
+           iskra disconnect-host <host>             Stop showing <host>'s sessions in the open window; they keep running\n  \
            iskra ensure-server                      Start iskra-server if needed; print its socket (used by `iskra remote`)\n  \
            iskra ls [--json]                        List active sessions\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
@@ -3188,6 +3190,8 @@ fn main() {
             std::process::exit(status.code().unwrap_or(1));
         }
         Some("remote") => remote::main(&args[1..]),
+        Some("connect-host") => remote::host_main(WireHostOp::Connect, &socket, &args[1..]),
+        Some("disconnect-host") => remote::host_main(WireHostOp::Disconnect, &socket, &args[1..]),
         Some("ensure-server") => remote::ensure_server_main(),
         Some("stdio") => {
             if let Err(e) = stdio::run_stdio(&socket, &args[1..]) {

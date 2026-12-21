@@ -6,7 +6,8 @@
 # labels drawn on the pane next door, the custom shader pass on a real GPU (ADR-0019), live config
 # reload, detach on close, the log files of a window started with nobody reading its stderr and of
 # the daemon it starts (ADR-0021), attaching through `iskra remote` over a real loopback sshd
-# (ADR-0014), and a window that shows another host's session beside its own (ADR-0029).
+# (ADR-0014), and a window that shows another host's session beside its own, added by its config or
+# by `iskra connect-host` (ADR-0029).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -493,10 +494,21 @@ K 'type:echo on-the-other-host-$((6*7))' key:enter
 check "typing reaches the other host's shell" \
   until_true bash -c "ISKRA_SOCKET='$RUN/other.sock' '$BIN/iskra' capture 1 2>&1 | grep -qF on-the-other-host-42"
 shot 10-several-hosts
+# `iskra disconnect-host` / `connect-host` from a shell of this machine, which has to open a master
+# of its own once the window's is closed.
+host_cli() { ISKRA_SSH="$RUN/bin/ssh-e2e" ISKRA_REMOTE_BIN="$RUN/bin/other-iskra" "$BIN/iskra" "$@" >> "$OUT/host-cli.log" 2>&1; }
+check "disconnect-host drops the host on screen" host_cli disconnect-host e2ehost
+check "and the window goes back home" until_true bash -c "! swaymsg -t get_tree | grep -qF 'iskra [e2ehost:'"
+check "the batch master is left to end by itself" ctl_open
+host_cli remote e2ehost --close
+check "connect-host opens a master and the window connects" host_cli connect-host e2ehost
+check "the master is up" ctl_open
+K key:ctrl+shift+s 'type:hostwork' sleep:800 key:enter
+check "the host's session is there again" until_true title_is "iskra [e2ehost:hostwork]"
 swaymsg kill > /dev/null
 wait "$MULTI_PID" 2>/dev/null
 MULTI_PID=
-check "the window leaves the batch master to end by itself" ctl_open
+check "the window leaves connect-host's master to end by itself" ctl_open
 ISKRA_SSH="$RUN/bin/ssh-e2e" "$BIN/iskra" remote e2ehost --close >/dev/null 2>&1
 
 log "$PASS passed, $FAIL failed; artifacts in $OUT"

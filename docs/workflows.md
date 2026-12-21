@@ -1088,14 +1088,20 @@ every host, so one window watches every agent.
 hosts = ["build-box", "gpu"]          # connected in the background when the window starts
 ```
 
-- **Adding and dropping hosts:** `[remote] hosts`, or at run time the palette's
-  `Host: Connect…` (`connect_host`, asks for a host as `ssh` takes it) and `Host: Disconnect…`
-  (`disconnect_host`). A config reload connects hosts added to the list and drops removed ones;
+- **Adding and dropping hosts:** `[remote] hosts`, or at run time `iskra connect-host <host>` and
+  `iskra disconnect-host <host>` in a shell, or the palette's `Host: Connect…` (`connect_host`,
+  asks for a host as `ssh` takes it) and `Host: Disconnect…` (`disconnect_host`). A config reload connects hosts added to the list and drops removed ones;
   hosts added with `connect_host` stay. A window started with `iskra remote <host>` has that host
   alone, unless you connect more.
+- **From a shell:** `iskra connect-host <host>` logs in there first, so ssh can ask for a password
+  or about a new host key, then has the most recently used window connect over the same master. It
+  returns once the host is connected, or prints why it is not; the window stays on the session it
+  shows. `iskra disconnect-host <host>` returns once the window dropped the host. Run them on the
+  machine the window is on: a window started with `iskra remote <host>` does not take them, and
+  neither does any window from a program on another host.
 - **How:** the window runs `iskra remote <host> --detach --batch` for each host and talks to its
-  forwarded socket, so ssh never prompts. Open a host that needs a password or a new host key once
-  from a terminal (`iskra remote <host> --detach`); the window reuses that master. Windows that
+  forwarded socket, so ssh never prompts. A host that needs a password or a new host key is opened
+  with `iskra connect-host <host>`; the window reuses that master. Windows that
   list the same host share one master. Each host needs the same iskra version as this machine; one
   on another version is listed with the reason and left alone.
 - **In the sidebar and switcher:** this machine's sessions first, then each host's, named

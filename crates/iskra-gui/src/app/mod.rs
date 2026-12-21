@@ -25,10 +25,10 @@ use iskra_lua::{
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEvent, WireEventKind, WireImageEncoding, WireKeyAction, WireKeyEvent,
-    WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WireOpenOutcome,
-    WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar,
-    WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireBlockedKind, WireEvent, WireEventKind, WireHostOp, WireImageEncoding, WireKeyAction,
+    WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote,
+    WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
+    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -449,6 +449,8 @@ pub struct AppCore {
     /// The server `disconnect_host` was asked to drop while it was shown: it goes once the window
     /// shows another.
     pub pending_disconnect: Option<ServerId>,
+    /// `iskra connect-host` / `disconnect-host` commands waiting for their answer.
+    host_requests: Vec<hosts::WaitingHostRequest>,
     /// `Ctrl+b a` waiting for the servers' attention queues.
     pub attention_collect: Option<AttentionCollect>,
     /// The server each running Lua action belongs to: the one shown when it started
@@ -722,6 +724,9 @@ impl AppCore {
             protocol_version: PROTOCOL_VERSION,
         })?;
         let _ = client.send(&ClientMsg::IdentifyWindow);
+        if remote_host.is_none() {
+            let _ = client.send(&ClientMsg::TakeHostRequests);
+        }
         // Through `iskra remote` the pixels cross a network: ask for them compressed before the
         // first frame brings any (ADR-0028). Locally raw pixels are cheaper than compressing.
         if remote_host.is_some() {
@@ -801,6 +806,7 @@ impl AppCore {
             pending_switch: None,
             shown_notice: None,
             pending_disconnect: None,
+            host_requests: Vec::new(),
             attention_collect: None,
             lua_task_server: HashMap::new(),
             session_name,
@@ -913,6 +919,10 @@ impl AppCore {
             self.on_modifiers(InputMods::default());
         }
         self.send(&ClientMsg::WindowFocus { focused });
+        if self.servers.shown != ServerId::HOME {
+            // Home picks the window used last for `iskra connect-host`, whatever it shows.
+            self.send_to(ServerId::HOME, &ClientMsg::WindowFocus { focused });
+        }
         self.request_redraw();
         if changed {
             let session = self.layout.as_ref().map(|l| l.session.0);
@@ -3115,7 +3125,9 @@ impl AppCore {
                 if let Some(s) = self.servers.get_mut(from) {
                     s.welcomed = true;
                 }
+                self.answer_host_requests(from, WireHostOp::Connect, None);
             }
+            ServerMsg::HostRequest { id, host, op } => self.host_requested(from, id, &host, op),
             ServerMsg::Inventory(_)
             | ServerMsg::Ok
             | ServerMsg::ExtractedText { .. }
@@ -3692,7 +3704,9 @@ impl AppCore {
                         self.show_session_on(ServerId::HOME, "main".to_string(), true, None, None);
                         return;
                     }
-                    self.pending_disconnect = None;
+                    if let Some(kept) = self.pending_disconnect.take() {
+                        self.answer_host_requests(kept, WireHostOp::Disconnect, Some(&message));
+                    }
                     if from == shown && self.shown_notice.is_some() {
                         // The shown server came back without the session it showed.
                         self.reset_shown_state();

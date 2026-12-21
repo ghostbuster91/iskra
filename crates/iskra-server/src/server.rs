@@ -23,14 +23,14 @@ use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
-    AttentionItem, ClientMsg, Inventory, InventorySession, LayoutSnapshot, MailId,
+    AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot, MailId,
     PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PxRect, ServerMsg, SessionId,
     SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
     WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind,
-    WireEditorCandidate, WireEvent, WireEventKind, WireInboxSnapshot, WireKeyAction, WireKeyEvent,
-    WireMailDelivery, WireMailKind, WireMailMessage, WireNote, WireOpenOutcome, WirePassthrough,
-    WireReply, WireRequest, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult, WireViewport, check_pane_env,
+    WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot, WireKeyAction,
+    WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage, WireNote, WireOpenOutcome,
+    WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta, WireTurnOp,
+    WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
@@ -562,6 +562,13 @@ struct PendingUiPrompt {
     dispatched: bool,
 }
 
+/// `iskra connect-host` / `disconnect-host` waiting for the window that was asked.
+struct PendingHostRequest {
+    id: HostRequestId,
+    caller_id: ClientId,
+    window_id: ClientId,
+}
+
 struct ClientConn {
     stream: Rc<UnixStream>,
     reader: FrameReader,
@@ -574,6 +581,8 @@ struct ClientConn {
     /// A window with a person at it (`IdentifyWindow`, `Attach` or `SwitchSession`, ADR-0029),
     /// attached now or not: its Inbox answers and mail are the human's.
     is_window: bool,
+    /// Carries out `HostRequest`s (`TakeHostRequests`).
+    takes_host_requests: bool,
     window_focused: bool,
     last_focus_seq: u64,
     subscribed_overview: bool,
@@ -631,8 +640,10 @@ struct ServerState {
     clients: HashMap<ClientId, ClientConn>,
     waiters: Vec<StatusWaiter>,
     ui_prompts: Vec<PendingUiPrompt>,
+    host_requests: Vec<PendingHostRequest>,
     inbox: InboxStore,
     next_ui_prompt_id: u64,
+    next_host_request_id: u64,
     next_focus_seq: u64,
     next_note_id: u64,
     next_attach_seq: u64,
@@ -749,8 +760,10 @@ impl ServerState {
             clients: HashMap::new(),
             waiters: Vec::new(),
             ui_prompts: Vec::new(),
+            host_requests: Vec::new(),
             inbox: InboxStore::default(),
             next_ui_prompt_id: 1,
+            next_host_request_id: 1,
             next_focus_seq: 1,
             next_note_id: 1,
             next_attach_seq: 1,
@@ -824,6 +837,7 @@ impl ServerState {
                 attached_session: None,
                 follows_notes: false,
                 is_window: false,
+                takes_host_requests: false,
                 window_focused: true,
                 last_focus_seq: 0,
                 subscribed_overview: false,
@@ -929,6 +943,7 @@ impl ServerState {
         }
         self.waiters.retain(|w| w.client_id != client_id);
         self.cancel_ui_prompts_for_client(client_id, false);
+        self.cancel_host_requests_for_client(client_id);
         self.cleanup_inbox_for_client(client_id);
         let detached_session = if let Some(client) = self.clients.remove(&client_id) {
             if client.event_sub.is_some() {
@@ -1182,6 +1197,52 @@ impl ServerState {
         for (gui_id, id) in cancel_guis {
             self.send_to_client(gui_id, &ServerMsg::UiPromptCancel { id });
             self.dispatch_next_ui_prompt_for_gui(gui_id);
+        }
+    }
+
+    /// Pass a host request to the most recently used window that takes them, attached here or
+    /// showing another host.
+    fn request_host(&mut self, caller_id: ClientId, host: String, op: WireHostOp) {
+        let window = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.takes_host_requests)
+            .max_by_key(|&(&cid, c)| (c.window_focused, c.last_focus_seq, cid))
+            .map(|(&cid, _)| cid);
+        let Some(window_id) = window else {
+            self.send_to_client(
+                caller_id,
+                &ServerMsg::Error {
+                    message: "no iskra window of this machine is open".to_string(),
+                },
+            );
+            return;
+        };
+        let id = HostRequestId(self.next_host_request_id);
+        self.next_host_request_id = self.next_host_request_id.wrapping_add(1).max(1);
+        self.host_requests.push(PendingHostRequest {
+            id,
+            caller_id,
+            window_id,
+        });
+        self.send_to_client(window_id, &ServerMsg::HostRequest { id, host, op });
+    }
+
+    /// Forget the requests a client that is gone made, and fail the ones it was to carry out.
+    fn cancel_host_requests_for_client(&mut self, client_id: ClientId) {
+        self.host_requests.retain(|r| r.caller_id != client_id);
+        let orphaned: Vec<ClientId> = self
+            .host_requests
+            .extract_if(.., |r| r.window_id == client_id)
+            .map(|r| r.caller_id)
+            .collect();
+        for caller_id in orphaned {
+            self.send_to_client(
+                caller_id,
+                &ServerMsg::Error {
+                    message: "the window closed before it answered".to_string(),
+                },
+            );
         }
     }
 
@@ -2910,6 +2971,26 @@ impl ServerState {
                         &ServerMsg::UiPromptResponse { id, result },
                     );
                     self.dispatch_next_ui_prompt_for_gui(client_id);
+                }
+            }
+            ClientMsg::TakeHostRequests => {
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.takes_host_requests = true;
+                }
+            }
+            ClientMsg::RequestHost { host, op } => self.request_host(client_id, host, op),
+            ClientMsg::HostRequestDone { id, error } => {
+                if let Some(pos) = self
+                    .host_requests
+                    .iter()
+                    .position(|r| r.id == id && r.window_id == client_id)
+                {
+                    let caller_id = self.host_requests.remove(pos).caller_id;
+                    let reply = match error {
+                        None => ServerMsg::Ok,
+                        Some(message) => ServerMsg::Error { message },
+                    };
+                    self.send_to_client(caller_id, &reply);
                 }
             }
             ClientMsg::SetImageEncoding { encoding } => {
@@ -13368,5 +13449,77 @@ mod tests {
                 .attached_clients,
             2
         );
+    }
+
+    #[test]
+    fn a_host_request_goes_to_the_window_used_last_and_fails_when_it_closes() {
+        let srv = TestServer::start();
+        let request = ClientMsg::RequestHost {
+            host: "box".to_string(),
+            op: WireHostOp::Connect,
+        };
+        let asked = |window: &mut UnixStream| loop {
+            match read_frame_blocking::<_, ServerMsg>(window).unwrap() {
+                Some(ServerMsg::HostRequest { id, host, op }) => {
+                    assert_eq!((host.as_str(), op), ("box", WireHostOp::Connect));
+                    return id;
+                }
+                Some(_) => {}
+                None => panic!("server closed the connection"),
+            }
+        };
+        // Both are used, `last` after `first`; a window of another machine never takes requests.
+        let open = |takes: bool| {
+            let mut window = srv.connect();
+            write_frame_blocking(&mut window, &ClientMsg::IdentifyWindow).unwrap();
+            if takes {
+                write_frame_blocking(&mut window, &ClientMsg::TakeHostRequests).unwrap();
+            }
+            for focused in [true, false] {
+                write_frame_blocking(&mut window, &ClientMsg::WindowFocus { focused }).unwrap();
+            }
+            // Answered once everything above was read.
+            assert!(matches!(
+                rpc(&mut window, &ClientMsg::ListSessions),
+                ServerMsg::Sessions(_)
+            ));
+            window
+        };
+        let mut first = open(true);
+        let mut last = open(true);
+        let _elsewhere = open(false);
+
+        let mut cli = srv.connect();
+        write_frame_blocking(&mut cli, &request).unwrap();
+        let id = asked(&mut last);
+        // Only the window that was asked can answer.
+        let forged = ClientMsg::HostRequestDone { id, error: None };
+        write_frame_blocking(&mut first, &forged).unwrap();
+        assert!(matches!(
+            rpc(&mut first, &ClientMsg::ListSessions),
+            ServerMsg::Sessions(_)
+        ));
+        write_frame_blocking(
+            &mut last,
+            &ClientMsg::HostRequestDone {
+                id,
+                error: Some("no route".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap(),
+            Some(ServerMsg::Error {
+                message: "no route".to_string()
+            })
+        );
+
+        write_frame_blocking(&mut cli, &request).unwrap();
+        asked(&mut last);
+        drop(last);
+        match read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap() {
+            Some(ServerMsg::Error { message }) => assert!(message.contains("closed"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 }

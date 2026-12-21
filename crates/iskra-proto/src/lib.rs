@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1484,6 +1484,10 @@ pub struct SessionInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UiPromptId(pub u64);
 
+/// A `ServerMsg::HostRequest` its window has yet to answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostRequestId(pub u64);
+
 /// Single selectable option inside `WireUiPromptKind::Pick`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WirePickOption {
@@ -1965,6 +1969,30 @@ pub enum ClientMsg {
     /// except that subscriptions, watches and scrolled views stay and the connection stays open.
     /// The client is sent pane notes again on its next attach. Replies `Ok`.
     Leave,
+    /// This window adds and drops hosts when `iskra connect-host` / `disconnect-host` ask
+    /// (ADR-0029): the daemon may send it `ServerMsg::HostRequest`. Sent by a window whose own
+    /// server is on its machine, and to that server alone, so no other host can make a window
+    /// run `ssh`. No reply.
+    TakeHostRequests,
+    /// Ask the most recently used window that sent `TakeHostRequests` to add `host` to the hosts
+    /// it shows sessions of, or to drop it. The daemon only passes it on. Replies `Ok` once the
+    /// window did it, or `Error` saying why not.
+    RequestHost {
+        host: String,
+        op: WireHostOp,
+    },
+    /// A window's answer to `ServerMsg::HostRequest`: done, or why not. No reply.
+    HostRequestDone {
+        id: HostRequestId,
+        error: Option<String>,
+    },
+}
+
+/// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireHostOp {
+    Connect,
+    Disconnect,
 }
 
 /// Requests that can be sent with a [`RequestId`] via [`ClientMsg::Request`] (ADR-0018).
@@ -2434,6 +2462,13 @@ pub enum ServerMsg {
         tab: Option<TabId>,
         exit_code: Option<i32>,
         duration_ms: u64,
+    },
+    /// A `ClientMsg::RequestHost` for this window to carry out and answer with
+    /// `ClientMsg::HostRequestDone`.
+    HostRequest {
+        id: HostRequestId,
+        host: String,
+        op: WireHostOp,
     },
 }
 

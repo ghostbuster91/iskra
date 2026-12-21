@@ -226,9 +226,10 @@ git_only = true
 # Other machines whose sessions this window shows too, beside its own (ADR-0029): their agents
 # are in the sidebar, the attention queue and the Inbox. Each is reached in the background through
 # `iskra remote <host> --detach --batch`, as `ssh` takes the host (so `~/.ssh/config` applies).
-# ssh may not prompt there: open a host that needs a password once with `iskra remote <host>
-# --detach` in a terminal. Each needs the same iskra version. Not used by a window started with
-# `iskra remote <host>`. Add more at run time with `connect_host`, drop them with `disconnect_host`.
+# ssh may not prompt there: open a host that needs a password with `iskra connect-host <host>` in
+# a terminal. Each needs the same iskra version. Not used by a window started with
+# `iskra remote <host>`. Add more at run time with `connect_host` or `iskra connect-host`,
+# drop them with `disconnect_host` or `iskra disconnect-host`.
 # hosts = ["build-box", "gpu"]
 
 # Named commands, run from a key bound to "run:<name>" or from the command palette. Each runs in
