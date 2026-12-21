@@ -17,7 +17,10 @@ pub const OPENABLE_URL_SCHEMES: &[&str] = &[
 /// Whether `uri` has a scheme allowed to reach `xdg-open`, and nothing in it that is not part of
 /// an address.
 pub fn is_openable_url(uri: &str) -> bool {
-    OPENABLE_URL_SCHEMES.iter().any(|s| uri.starts_with(s)) && !has_hidden_chars(uri)
+    OPENABLE_URL_SCHEMES
+        .iter()
+        .any(|s| uri.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
+        && !has_hidden_chars(uri)
 }
 
 /// Whether `uri` has blanks or control characters, which an address never does.
@@ -37,11 +40,23 @@ pub fn linked_pane(uri: &str) -> Option<PaneId> {
 }
 
 /// What the hover label says a click on `uri` opens: the pane it links to, or the address itself.
+/// Control characters and line breaks are escaped so the single-line bar stays readable.
 pub fn describe(uri: &str) -> String {
-    match linked_pane(uri) {
-        Some(pane) => format!("go to pane {}", pane.0),
-        None => uri.to_string(),
+    if let Some(pane) = linked_pane(uri) {
+        return format!("go to pane {}", pane.0);
     }
+    if !has_hidden_chars(uri) {
+        return uri.to_string();
+    }
+    let mut out = String::with_capacity(uri.len());
+    for c in uri.chars() {
+        if c.is_control() || (c.is_whitespace() && c != ' ') {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// An opener that fails this soon did not open the link. One that ends later was the browser
@@ -130,6 +145,9 @@ mod tests {
             assert!(is_openable_url(ok), "{ok}");
         }
         for bad in [
+            "https://",
+            "mailto:",
+            "file://",
             "javascript:alert(1)",
             "data:text/html,x",
             "vscode://file/x",
@@ -140,5 +158,18 @@ mod tests {
         ] {
             assert!(!is_openable_url(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn describe_escapes_control_characters_and_names_panes() {
+        assert_eq!(describe("iskra://pane/7"), "go to pane 7");
+        assert_eq!(
+            describe("https://pl.wikipedia.org/wiki/Żółw"),
+            "https://pl.wikipedia.org/wiki/Żółw"
+        );
+        assert_eq!(
+            describe("https://example.org/a\nb\t\u{1b}[2J"),
+            r"https://example.org/a\nb\t\u{1b}[2J"
+        );
     }
 }

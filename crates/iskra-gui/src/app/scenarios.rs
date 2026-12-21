@@ -1205,10 +1205,50 @@ fn a_link_to_a_pane_goes_to_it_in_another_tab_or_session() {
 fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
     let mut h =
         Harness::start("a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard");
+    let pane = h.core().focused_pane.expect("attached");
     let app_link = "vscode://file/tmp/x";
     click_osc8_link(&mut h, app_link, "an-app-link");
     h.wait_until("the address on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&app_link).then_some(())
+    });
+    wait_toast(&mut h, "Link copied, not opened");
+
+    // An address with blanks or control characters is refused without touching the clipboard.
+    let bad_link = "https://example.org/a b";
+    click_osc8_link(&mut h, bad_link, "a-bad-link");
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert!(why.contains("blanks or control"), "{why}");
+
+    // Hint OPEN follows the same rules: an unopenable scheme (OSC 8 or plain URL) is copied,
+    // not sent to Neovim, and a link with blanks or control characters is refused.
+    let app_link_2 = "vscode://file/tmp/y";
+    h.type_text(&format!(
+        "printf '\\033]8;;{app_link_2}\\033\\\\%s\\033]8;;\\033\\\\\\n' another-app-link\n"
+    ));
+    h.wait_line("another-app-link");
+    let label = start_hints(&mut h, HintAction::Open, pane, "another-app-link");
+    h.type_text(&label);
+    h.wait_until("the hinted app link on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&app_link_2).then_some(())
+    });
+    wait_toast(&mut h, "Link copied, not opened");
+
+    let label = start_hints(&mut h, HintAction::Open, pane, "a-bad-link");
+    h.type_text(&label);
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert!(why.contains("blanks or control"), "{why}");
+    assert!(
+        !clipboard_sets(h.effects()).contains(&bad_link),
+        "refused links never reach the clipboard"
+    );
+
+    let ssh_link = "ssh://host/repo";
+    h.type_text(&format!("echo {ssh_link}\n"));
+    h.wait_line(ssh_link);
+    let label = start_hints(&mut h, HintAction::Open, pane, ssh_link);
+    h.type_text(&label);
+    h.wait_until("the hinted ssh link on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&ssh_link).then_some(())
     });
     wait_toast(&mut h, "Link copied, not opened");
     assert!(

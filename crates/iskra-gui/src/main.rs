@@ -166,6 +166,9 @@ impl App {
             PlatformEffect::SetClipboard(text) => self.set_selection(text),
             PlatformEffect::RequestPaste(target) => self.start_paste(target),
             PlatformEffect::OpenUrl(url) => {
+                if !links::is_openable_url(&url) {
+                    return;
+                }
                 let tx = self.link_failed_tx.clone();
                 let failed = url.clone();
                 links::open("xdg-open", &url, move |reason| {

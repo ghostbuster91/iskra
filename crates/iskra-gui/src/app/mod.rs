@@ -3621,6 +3621,20 @@ impl AppCore {
                     {
                         match self.pending_hyperlink.take().map(|p| p.purpose) {
                             Some(HyperlinkFor::Hint {
+                                action: HintAction::Open,
+                                fallback,
+                                origin,
+                            }) => match uri {
+                                Some(uri) => {
+                                    self.copy_mode = None;
+                                    self.open_clicked_link(uri);
+                                    self.request_redraw();
+                                }
+                                None => {
+                                    self.apply_hint_text(pane, origin, HintAction::Open, fallback);
+                                }
+                            },
+                            Some(HyperlinkFor::Hint {
                                 action,
                                 fallback,
                                 origin,
@@ -4244,6 +4258,9 @@ impl AppCore {
                 }
                 PendingRequest::SetSessionCwd(_) => {
                     self.show_toast("Session root not updated", err, Duration::from_secs(3));
+                }
+                PendingRequest::PaneLink(..) => {
+                    self.show_toast("Link not opened", err, Duration::from_millis(2600));
                 }
                 _ => {}
             }
@@ -5344,8 +5361,14 @@ impl AppCore {
             CopyCommand::HintPaste(text) => {
                 self.apply_hint_text(pane, pane, HintAction::Paste, text);
             }
-            CopyCommand::HintOpen(text) => {
-                self.apply_hint_text(pane, pane, HintAction::Open, text);
+            CopyCommand::HintOpen { text, is_url } => {
+                if is_url {
+                    self.copy_mode = None;
+                    self.open_clicked_link(text);
+                    self.request_redraw();
+                } else {
+                    self.apply_hint_text(pane, pane, HintAction::Open, text);
+                }
             }
             CopyCommand::HintHyperlink {
                 row,
@@ -5458,6 +5481,10 @@ impl AppCore {
                     origin,
                 },
             });
+        } else if action == HintAction::Open && target.hint_kind == Some(HintKind::Url) {
+            self.copy_mode = None;
+            self.open_clicked_link(target.text);
+            self.request_redraw();
         } else {
             self.apply_hint_text(pane, origin, action, target.text);
         }
@@ -5561,7 +5588,7 @@ impl AppCore {
                 | CopyCommand::YankRange { .. }
                 | CopyCommand::HintYank(_)
                 | CopyCommand::HintPaste(_)
-                | CopyCommand::HintOpen(_)
+                | CopyCommand::HintOpen { .. }
                 | CopyCommand::HintSend(_)
                 | CopyCommand::HintHyperlink { .. }
                 | CopyCommand::PickInPane { .. }

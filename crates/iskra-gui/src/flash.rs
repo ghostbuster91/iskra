@@ -899,7 +899,9 @@ fn scan_row_urls(line: &str) -> Vec<(usize, usize)> {
         while let Some(rel) = line[search_from..].find(scheme) {
             let start = search_from + rel;
             let end = trim_url_tail(line, start, url_end(bytes, start + scheme.len()));
-            if end > start + scheme.len() {
+            if end > start + scheme.len()
+                && (*scheme != PANE_LINK_PREFIX || linked_pane(&line[start..end]).is_some())
+            {
                 raw.push((start, end));
             }
             search_from = end.max(start + 1);
@@ -1020,19 +1022,20 @@ fn is_url_byte(b: u8) -> bool {
     b > 0x20 && b < 0x7F && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'|')
 }
 
-/// Where the URL whose scheme ends at `from` ends: at the first byte no URL has, or at a `)` or
-/// `]` that it did not open itself. So `[![x](https://a/b.svg)](https://a/c)` has two URLs, and
-/// `https://en.wikipedia.org/wiki/Go_(language)` is one.
+/// Where the URL whose scheme ends at `from` ends: at the first byte no URL has, or at a `)`,
+/// `]` or `}` that it did not open itself. So `[![x](https://a/b.svg)](https://a/c)` has two
+/// URLs, and `https://en.wikipedia.org/wiki/Go_(language)` is one.
 fn url_end(bytes: &[u8], from: usize) -> usize {
-    let (mut parens, mut brackets) = (0usize, 0usize);
+    let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
     for (at, &b) in bytes.iter().enumerate().skip(from) {
         let open = match b {
             b'(' | b')' => &mut parens,
             b'[' | b']' => &mut brackets,
+            b'{' | b'}' => &mut braces,
             _ if is_url_byte(b) => continue,
             _ => return at,
         };
-        if matches!(b, b'(' | b'[') {
+        if matches!(b, b'(' | b'[' | b'{') {
             *open += 1;
         } else if *open == 0 {
             return at;
@@ -1045,27 +1048,8 @@ fn url_end(bytes: &[u8], from: usize) -> usize {
 
 fn trim_url_tail(line: &str, start: usize, mut end: usize) -> usize {
     let bytes = line.as_bytes();
-    while end > start {
-        let last = bytes[end - 1];
-        if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?') {
-            end -= 1;
-        } else if let Some(open) = match last {
-            b')' => Some(b'('),
-            b']' => Some(b'['),
-            b'}' => Some(b'{'),
-            _ => None,
-        } {
-            let slice = &bytes[start..end];
-            let opens = slice.iter().filter(|&&c| c == open).count();
-            let closes = slice.iter().filter(|&&c| c == last).count();
-            if closes > opens {
-                end -= 1;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
+    while end > start && matches!(bytes[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
+        end -= 1;
     }
     end
 }
@@ -1291,11 +1275,21 @@ mod tests {
                 "http://[::1]:80/a[0]"
             ]
         );
-        // A pane's address is a link, one that names no pane is only text.
         assert_eq!(
-            urls("build in iskra://pane/42, not iskra://pane/x or ssh://host"),
-            ["iskra://pane/42"]
+            urls("{https://a.example/b},{https://a.example/items/{id}}"),
+            ["https://a.example/b", "https://a.example/items/{id}"]
         );
+        // A pane's address is a link, one that names no pane is only text — for clicks and hints.
+        let line =
+            "build in iskra://pane/42, not iskra://pane/x or iskra://pane/42/close or ssh://host";
+        assert_eq!(urls(line), ["iskra://pane/42"]);
+        let frame = frame_from_lines(&[line], 120);
+        let hinted_urls: Vec<String> = compute_hint_targets(&one_pane(&frame))
+            .into_iter()
+            .filter(|t| t.hint_kind == Some(HintKind::Url))
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(hinted_urls, ["iskra://pane/42", "ssh://host"]);
     }
 
     #[test]

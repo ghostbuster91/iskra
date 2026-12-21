@@ -84,7 +84,10 @@ pub enum CopyCommand {
     },
     HintYank(String),
     HintPaste(String),
-    HintOpen(String),
+    HintOpen {
+        text: String,
+        is_url: bool,
+    },
     /// Send the OSC 133 output block enclosing `at_row` to an agent pane (`a`).
     SendCommandOutput {
         at_row: Option<u64>,
@@ -1010,7 +1013,10 @@ impl CopyMode {
                         match action {
                             HintAction::Yank => CopyCommand::HintYank(target.text),
                             HintAction::Paste => CopyCommand::HintPaste(target.text),
-                            HintAction::Open => CopyCommand::HintOpen(target.text),
+                            HintAction::Open => CopyCommand::HintOpen {
+                                text: target.text,
+                                is_url: target.hint_kind == Some(HintKind::Url),
+                            },
                             HintAction::Send => CopyCommand::HintSend(target.text),
                             HintAction::Select => {
                                 // A token that a soft wrap carried over ends on a later row.
