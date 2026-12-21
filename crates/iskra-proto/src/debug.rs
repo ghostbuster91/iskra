@@ -186,6 +186,7 @@ impl WireRequest {
             Self::ReadMail { .. } => "ReadMail",
             Self::DismissMail { .. } => "DismissMail",
             Self::LocatePath { .. } => "LocatePath",
+            Self::SwitchSession { .. } => "SwitchSession",
         }
     }
 }

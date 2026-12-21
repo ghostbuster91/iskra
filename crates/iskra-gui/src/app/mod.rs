@@ -148,6 +148,8 @@ pub enum PendingRequest {
     InboxAction(ServerId, &'static str),
     /// A close on this server that goes ahead only when nothing is running in its target.
     Close(ServerId, CloseTarget),
+    /// A request-correlated switch to a session on this server (ADR-0029, point 7).
+    SwitchSession(ServerId),
     /// A command started in a new pane (`[commands.*]`, `[editor]`, `Popup: Run Command…`).
     SpawnCommand,
     /// The file a clicked path names, to open in the editor.
@@ -155,9 +157,10 @@ pub enum PendingRequest {
 }
 
 /// The window asked another server (or the shown one, after its connection came back) for a
-/// session and waits for its `Attached` before it shows that server (ADR-0029, point 7).
+/// session and waits for its reply before it shows that server (ADR-0029, point 7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSwitch {
+    pub id: RequestId,
     pub server: ServerId,
     pub session: String,
     pub create: bool,
@@ -180,8 +183,8 @@ pub const ATTENTION_WAIT: Duration = Duration::from_millis(400);
 pub struct WindowOverride {
     /// The theme the config gave, while an action shows another.
     pub theme_base: Option<ThemePalette>,
-    /// Whether this window changed the daemon's global theme since `theme_base` was captured.
-    pub theme_global_dirty: bool,
+    /// Servers whose global theme this window changed since `theme_base` was captured.
+    pub theme_global_servers: HashSet<ServerId>,
     /// The server and session name if the active theme override was applied with
     /// `scope = "session"`; `None` when no per-session override is held.
     pub theme_session: Option<(ServerId, String)>,
@@ -2075,11 +2078,21 @@ impl AppCore {
             return;
         };
         // A popup keeps the focus over every tab of its session.
-        if server == shown && session == self.session_name && self.has_floating_popup() {
+        if server == shown
+            && session == self.session_name
+            && self.has_live_session()
+            && self.has_floating_popup()
+        {
             self.show_toast("Last pane", "Close the popup first", Duration::from_secs(2));
             return;
         }
         self.focus_pane_on(server, &session, pane);
+    }
+
+    /// Whether the shown server is currently showing a live session this window is attached to.
+    /// False while the shown host is lost, reconnecting, or has no sessions (ADR-0029, point 8).
+    pub(super) fn has_live_session(&self) -> bool {
+        self.shown_notice.is_none()
     }
 
     /// Send `ClientMsg::FocusPane` while keeping `pending_focus_moves` aligned with the server's
@@ -2202,6 +2215,7 @@ impl AppCore {
                     | PendingRequest::QueryInbox(_)
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
+                    | PendingRequest::SwitchSession(_)
                     | PendingRequest::SpawnCommand
                     | PendingRequest::LocateForEditor => true,
                 });
@@ -3300,20 +3314,21 @@ impl AppCore {
                 pane,
                 ..
             } => {
-                // Another server, or the shown one come back or given a session after it had
-                // none, answering: it is shown from now on. Any other `Attached` from elsewhere
-                // is stale.
-                if self
-                    .pending_switch
-                    .as_ref()
-                    .is_some_and(|p| p.server == from)
-                    || (from == shown && self.shown_notice.is_some())
-                {
-                    self.complete_switch(from);
-                } else if from != shown {
-                    // A switch given up (the user picked something else first): that server
-                    // must not keep this window attached.
-                    self.send_to(from, &ClientMsg::Leave);
+                // Moving between servers (and recovering from `shown_notice`) commits on the
+                // matching `WireRequest::SwitchSession` reply right before this message. Any
+                // `Attached` from another server is stale: tell it to `Leave` unless another
+                // switch to that same server is already in flight behind it.
+                if from != shown {
+                    if !self
+                        .pending_switch
+                        .as_ref()
+                        .is_some_and(|p| p.server == from)
+                    {
+                        self.send_to(from, &ClientMsg::Leave);
+                    }
+                    return;
+                }
+                if self.shown_notice.is_some() {
                     return;
                 }
                 if let Some(s) = self.servers.get_mut(from) {
@@ -3333,6 +3348,7 @@ impl AppCore {
                             | PendingRequest::QueryInbox(_)
                             | PendingRequest::InboxAction(..)
                             | PendingRequest::Close(..)
+                            | PendingRequest::SwitchSession(_)
                     )
                 });
                 self.pending_hyperlink = None;
@@ -3758,6 +3774,11 @@ impl AppCore {
                     if let Some(s) = self.servers.get_mut(shown) {
                         s.last_session = None;
                     }
+                    self.session_name.clear();
+                    self.session_cwd = None;
+                    if let Some(lua) = self.lua.as_ref() {
+                        lua.set_window_session(None);
+                    }
                     self.reset_shown_state();
                     self.shown_notice = Some(format!("{label} has no sessions"));
                 }
@@ -3771,36 +3792,16 @@ impl AppCore {
                     self.server_refused(from, message);
                     return;
                 }
-                let label = self
-                    .servers
-                    .get(from)
-                    .map_or_else(String::new, |s| s.label().to_string());
-                // The server the window asked for a session has none by that name.
-                if let Some(pending) = self.pending_switch.take_if(|p| p.server == from) {
-                    // Leaving a host for home, whose last session is gone: home's `main`.
-                    if from == ServerId::HOME
-                        && self.pending_disconnect.is_some()
-                        && !pending.create
-                    {
-                        self.show_session_on(ServerId::HOME, "main".to_string(), true, None, None);
-                        return;
-                    }
-                    self.cancel_pending_disconnect(&message);
-                    if from == shown && self.shown_notice.is_some() {
-                        // The shown server came back without the session it showed.
-                        self.reset_shown_state();
-                        self.shown_notice = Some(format!("{label}: {} is gone", pending.session));
-                    } else {
-                        let body = format!("{label}: {message}");
-                        self.show_toast("Not switched", body, Duration::from_secs(4));
-                    }
-                    return;
-                }
                 if from != shown {
+                    let label = self
+                        .servers
+                        .get(from)
+                        .map_or_else(String::new, |s| s.label().to_string());
                     eprintln!("iskra-server error ({label}): {message}");
                     return;
                 }
-                // Errors to `ClientMsg::Request`s arrive wrapped in their `Reply`, never here.
+                // Errors to `ClientMsg::Request`s (including `WireRequest::SwitchSession`) arrive
+                // wrapped in their `Reply`, never here.
                 self.pending_focus_moves.clear();
                 self.agent_send = None;
                 self.pending_hyperlink = None;
@@ -4152,8 +4153,10 @@ impl AppCore {
         };
         if let Err(err) = sent {
             match pending {
-                PendingRequest::AgentSend { notes, .. } => {
-                    if let Some(n) = notes {
+                PendingRequest::AgentSend { server, notes, .. } => {
+                    if let Some(n) = notes
+                        && server == self.servers.shown
+                    {
                         self.notes_sending.remove(&n.source);
                     }
                     self.show_toast("Not sent to agent", err, Duration::from_millis(2600));
@@ -4240,6 +4243,7 @@ impl AppCore {
                     self.ask_to_close(server, target, &running);
                 }
             }
+            PendingRequest::SwitchSession(server) => self.finish_switch_reply(id, server, reply),
             PendingRequest::SpawnCommand => {
                 if let WireReply::Error { message } = reply {
                     self.show_toast("Command not started", message, Duration::from_millis(2600));
@@ -5548,14 +5552,11 @@ impl AppCore {
                                 // A new picker opened while the commit was loading: update its
                                 // rollback base so cancelling returns to the committed theme.
                                 preview.original = palette.clone();
-                                self.send(&ClientMsg::SetTheme {
-                                    session: None,
-                                    theme: Some(iskra_proto::WireTheme {
-                                        foreground: palette.foreground,
-                                        background: palette.background,
-                                        cursor: palette.cursor,
-                                        ansi_16: palette.ansi_16,
-                                    }),
+                                self.send_global_theme_to_configured(iskra_proto::WireTheme {
+                                    foreground: palette.foreground,
+                                    background: palette.background,
+                                    cursor: palette.cursor,
+                                    ansi_16: palette.ansi_16,
                                 });
                             } else {
                                 self.commit_theme(palette);
@@ -5652,31 +5653,8 @@ impl AppCore {
         );
     }
 
-    /// Commit `palette` as the active theme locally and on the daemon (once).
-    pub fn commit_theme(&mut self, palette: ThemePalette) {
-        // A theme picked by hand is the one `iskra.window.reset_theme` returns to from now on.
-        self.window_override.theme_base = None;
-        self.window_override.theme_global_dirty = false;
-        if let Some((server, prev)) = self.window_override.theme_session.take()
-            && (server != self.servers.shown || prev != self.session_name)
-        {
-            self.send_to(
-                server,
-                &ClientMsg::SetTheme {
-                    session: Some(prev),
-                    theme: None,
-                },
-            );
-        }
-        // Clear any per-session override on the attached session so the global pick reaches its
-        // panes too (no-op on the server when no override exists).
-        self.send(&ClientMsg::SetTheme {
-            session: Some(self.session_name.clone()),
-            theme: None,
-        });
-        self.apply_local_theme(palette);
-        // Every server with this window's config gets the window's theme.
-        let theme = self.config.wire_theme();
+    /// Send a global theme update to every server that has received this window's config.
+    fn send_global_theme_to_configured(&mut self, theme: iskra_proto::WireTheme) {
         let configured: Vec<ServerId> = self
             .servers
             .iter()
@@ -5692,11 +5670,44 @@ impl AppCore {
                 },
             );
         }
+    }
+
+    /// Commit `palette` as the active theme locally and on the daemon (once).
+    pub fn commit_theme(&mut self, palette: ThemePalette) {
+        // A theme picked by hand is the one `iskra.window.reset_theme` returns to from now on.
+        self.window_override.theme_base = None;
+        self.window_override.theme_global_servers.clear();
+        if let Some((server, prev)) = self.window_override.theme_session.take()
+            && (server != self.servers.shown || prev != self.session_name)
+        {
+            self.send_to(
+                server,
+                &ClientMsg::SetTheme {
+                    session: Some(prev),
+                    theme: None,
+                },
+            );
+        }
+        // Clear any per-session override on the attached session so the global pick reaches its
+        // panes too (no-op on the server when no override exists).
+        if !self.session_name.is_empty() {
+            self.send(&ClientMsg::SetTheme {
+                session: Some(self.session_name.clone()),
+                theme: None,
+            });
+        }
+        self.apply_local_theme(palette);
+        // Every server with this window's config gets the window's theme.
+        let theme = self.config.wire_theme();
+        self.send_global_theme_to_configured(theme);
         let theme_name = self.config.theme.name.clone();
         self.show_toast("Theme", theme_name, Duration::from_millis(1600));
     }
 
     pub fn spawn_layout_from_palette(&mut self, layout_name: &str) {
+        if !self.has_live_session() || self.session_name.is_empty() {
+            return;
+        }
         let focused_cwd = self.layout.as_ref().and_then(|l| {
             l.panes
                 .iter()
@@ -6121,6 +6132,9 @@ impl AppCore {
             }
         }
 
+        if !self.has_live_session() {
+            return;
+        }
         let Some(pane) = self.focused_pane else {
             return;
         };
@@ -6179,6 +6193,61 @@ impl AppCore {
                     self.request_redraw();
                 }
                 WithSidebarFocus::LeavesSidebar | WithSidebarFocus::Unchanged => {}
+            }
+        }
+        // While the shown server is lost, reconnecting, or has no sessions, pane and session
+        // actions for it go nowhere (ADR-0029, point 8). Window-level actions (switcher, sidebar,
+        // Inbox, attention jump, host connect/disconnect, palette, detach) still work.
+        if !self.has_live_session() {
+            let pane_or_session_action = matches!(
+                local,
+                LocalAction::CopySelection
+                    | LocalAction::PasteClipboard
+                    | LocalAction::ScrollUp(_)
+                    | LocalAction::ScrollDown(_)
+                    | LocalAction::ScrollTop
+                    | LocalAction::ScrollBottom
+                    | LocalAction::JumpPrompt(_)
+                    | LocalAction::AgentCli(_)
+                    | LocalAction::SendLastOutputToAgent
+                    | LocalAction::SendReplyNotes
+                    | LocalAction::ReviewReplyNotes
+                    | LocalAction::ClearReplyNotes
+                    | LocalAction::YankLastOutput
+                    | LocalAction::SelectLastOutput
+                    | LocalAction::OutputHistory
+                    | LocalAction::NewTab
+                    | LocalAction::NextTab
+                    | LocalAction::PrevTab
+                    | LocalAction::SelectTab { .. }
+                    | LocalAction::Split(_)
+                    | LocalAction::ClosePane
+                    | LocalAction::ToggleZoom
+                    | LocalAction::StartRenameTab
+                    | LocalAction::ResizeDir(_)
+                    | LocalAction::TogglePopup
+                    | LocalAction::EnterCopyMode
+                    | LocalAction::EnterCopyModeMoving(_)
+                    | LocalAction::StartFlash
+                    | LocalAction::StartSearch
+                    | LocalAction::StartHints
+                    | LocalAction::SetSessionCwd
+                    | LocalAction::CloseTab
+                    | LocalAction::SwapPick
+                    | LocalAction::Equalize
+                    | LocalAction::SwapPane(_)
+                    | LocalAction::RunCommand(_)
+            );
+            if pane_or_session_action {
+                return;
+            }
+            if let LocalAction::FocusDir(dir) = local {
+                if action == WireKeyAction::Press && dir == Direction::Left && self.sidebar.open {
+                    self.sidebar.focus_dock(&self.session_name);
+                    self.sync_overview_subscription();
+                    self.request_redraw();
+                }
+                return;
             }
         }
         match local {
@@ -6461,11 +6530,11 @@ impl AppCore {
                 self.open_inbox();
             }
             LocalAction::FocusSidebar if action == WireKeyAction::Press => {
-                if !self.has_floating_popup() {
+                if !(self.has_live_session() && self.has_floating_popup()) {
                     let was_open = self.sidebar.open;
                     self.sidebar.focus_dock(&self.session_name);
                     self.sync_overview_subscription();
-                    if !was_open {
+                    if !was_open && self.has_live_session() {
                         self.send_resize();
                     }
                     self.request_redraw();
@@ -6482,7 +6551,19 @@ impl AppCore {
             LocalAction::OpenProject if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
                 let server = self.servers.shown;
-                self.effects.push(PlatformEffect::ListProjects { server });
+                if self.servers.get(server).is_some_and(|s| s.is_up()) {
+                    self.effects.push(PlatformEffect::ListProjects { server });
+                } else {
+                    let label = self
+                        .servers
+                        .get(server)
+                        .map_or_else(String::new, |s| s.label().to_string());
+                    self.show_toast(
+                        "Not connected",
+                        format!("{label} is not connected"),
+                        Duration::from_secs(3),
+                    );
+                }
             }
             LocalAction::ConnectHost if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
@@ -6719,13 +6800,18 @@ impl AppCore {
     /// waits for.
     fn lua_step(&mut self, task: TaskId, step: Step) {
         let generation = self.lua_generation;
+        let task_server = self
+            .lua_task_server
+            .get(&task)
+            .copied()
+            .unwrap_or(self.servers.shown);
         let commands = self
             .lua
             .as_mut()
             .map(LuaRuntime::take_commands)
             .unwrap_or_default();
         for command in commands {
-            self.apply_window_command(command);
+            self.apply_window_command(task_server, command);
             // A command reloaded the config: stop running commands from the replaced state.
             if self.lua_generation != generation {
                 return;
@@ -7007,8 +7093,9 @@ impl AppCore {
         }
     }
 
-    /// Carry out a change to the window a Lua action asked for (`iskra.window.*`).
-    fn apply_window_command(&mut self, command: WindowCommand) {
+    /// Carry out a change to the window a Lua action asked for (`iskra.window.*`), scoped to
+    /// `task_server`, the server that was shown when the Lua run started (ADR-0029, point 15).
+    fn apply_window_command(&mut self, task_server: ServerId, command: WindowCommand) {
         match command {
             WindowCommand::Toast {
                 title,
@@ -7042,25 +7129,56 @@ impl AppCore {
                                 },
                             );
                         }
-                        self.window_override.theme_global_dirty = true;
+                        self.window_override
+                            .theme_global_servers
+                            .insert(task_server);
                         None
                     }
                     ThemeScope::Session => {
-                        self.window_override.theme_session =
-                            Some((self.servers.shown, self.session_name.clone()));
-                        Some(self.session_name.clone())
+                        let target_session = if task_server == self.servers.shown {
+                            (!self.session_name.is_empty()).then(|| self.session_name.clone())
+                        } else {
+                            self.servers
+                                .get(task_server)
+                                .and_then(|s| s.last_session.clone())
+                        };
+                        if let Some((prev_srv, prev_sess)) =
+                            self.window_override.theme_session.take()
+                            && (prev_srv != task_server
+                                || target_session.as_deref() != Some(prev_sess.as_str()))
+                        {
+                            self.send_to(
+                                prev_srv,
+                                &ClientMsg::SetTheme {
+                                    session: Some(prev_sess),
+                                    theme: None,
+                                },
+                            );
+                        }
+                        if let Some(sess) = target_session {
+                            self.window_override.theme_session = Some((task_server, sess.clone()));
+                            Some(sess)
+                        } else {
+                            None
+                        }
                     }
                 };
-                self.send(&ClientMsg::SetTheme {
-                    session,
-                    theme: Some(self.config.wire_theme()),
-                });
+                if scope == ThemeScope::Global || session.is_some() {
+                    self.send_to(
+                        task_server,
+                        &ClientMsg::SetTheme {
+                            session,
+                            theme: Some(self.config.wire_theme()),
+                        },
+                    );
+                }
                 self.request_redraw();
             }
             WindowCommand::ResetTheme => {
                 if let Some(base) = self.window_override.theme_base.take() {
                     let prev_session = self.window_override.theme_session.take();
-                    let global_dirty = std::mem::take(&mut self.window_override.theme_global_dirty);
+                    let global_servers =
+                        std::mem::take(&mut self.window_override.theme_global_servers);
                     if let Some(preview) = self.theme_preview.as_mut() {
                         preview.original = base.clone();
                         preview.shown = base.name.clone();
@@ -7075,11 +7193,17 @@ impl AppCore {
                             },
                         );
                     }
-                    if global_dirty {
-                        self.send(&ClientMsg::SetTheme {
-                            session: None,
-                            theme: Some(self.config.wire_theme()),
-                        });
+                    if !global_servers.is_empty() {
+                        let wire = self.config.wire_theme();
+                        for server in global_servers {
+                            self.send_to(
+                                server,
+                                &ClientMsg::SetTheme {
+                                    session: None,
+                                    theme: Some(wire.clone()),
+                                },
+                            );
+                        }
                     }
                     self.request_redraw();
                 }
@@ -7108,7 +7232,7 @@ impl AppCore {
                 create,
                 cwd,
             } => {
-                self.show_session_on(self.servers.shown, session, create, cwd, None);
+                self.show_session_on(task_server, session, create, cwd, None);
             }
             WindowCommand::Run(action) => {
                 if let Some(local) = config_action_to_local(action) {
@@ -7134,6 +7258,9 @@ impl AppCore {
     }
 
     pub fn paste_from_clipboard(&mut self) {
+        if !self.has_live_session() {
+            return;
+        }
         if let Some(pane) = self.focused_pane {
             let server = self.servers.shown;
             self.effects
@@ -7154,9 +7281,12 @@ impl AppCore {
         };
         match target {
             // Into the pane it was asked for, on its server, even if the window shows another
-            // by now; nowhere if that server is gone.
+            // by now; nowhere if that server is gone or waiting to reattach.
             PasteTarget::Pane(server, pane) => {
                 if server == self.servers.shown {
+                    if !self.has_live_session() {
+                        return;
+                    }
                     self.sync_held_view();
                 }
                 if self.send_to(server, &ClientMsg::Paste { pane, text }) {
@@ -7176,6 +7306,9 @@ impl AppCore {
     pub fn on_drop(&mut self, x: f64, y: f64, pasted: Pasted) {
         if self.modal.is_some() {
             return self.on_paste(PasteTarget::Modal, pasted);
+        }
+        if !self.has_live_session() {
+            return;
         }
         let scale = self.scale_factor.max(1) as f32;
         let px = x as f32 * scale;
@@ -7301,9 +7434,10 @@ impl AppCore {
                     self.finish_pane_pick(target);
                     return;
                 }
-                let popup_open = self.has_floating_popup();
+                let popup_open = self.has_live_session() && self.has_floating_popup();
                 // Check bottom tab pills first on left click (blocked while a floating popup is open).
-                if !popup_open
+                if self.has_live_session()
+                    && !popup_open
                     && button == PointerButton::Left
                     && let Some(hit) = self
                         .tab_hitboxes
@@ -7333,6 +7467,9 @@ impl AppCore {
                 {
                     self.sidebar.focus_pane();
                     self.execute_sidebar_target(target);
+                    return;
+                }
+                if !self.has_live_session() {
                     return;
                 }
                 if self.sidebar.dock_focused() {
@@ -7482,7 +7619,11 @@ impl AppCore {
                 self.refresh_hovered_link();
             }
             PointerKind::Motion => {
-                if self.show_overlay || self.modal.is_some() || self.sidebar.switcher_open() {
+                if self.show_overlay
+                    || self.modal.is_some()
+                    || self.sidebar.switcher_open()
+                    || !self.has_live_session()
+                {
                     return;
                 }
                 self.refresh_hovered_link();
@@ -7561,6 +7702,12 @@ impl AppCore {
                 }
             }
             PointerKind::Release(button) => {
+                if !self.has_live_session() {
+                    self.mouse_drag = None;
+                    self.mouse_captured_pane = None;
+                    self.pointer_buttons_down = 0;
+                    return;
+                }
                 if let Some((wbtn, bit)) = button_to_wire(button)
                     && (self.pointer_buttons_down & bit) != 0
                 {
@@ -7660,6 +7807,9 @@ impl AppCore {
                             self.request_redraw();
                         }
                     }
+                    return;
+                }
+                if !self.has_live_session() {
                     return;
                 }
                 let h_steps = if horizontal.discrete != 0 {

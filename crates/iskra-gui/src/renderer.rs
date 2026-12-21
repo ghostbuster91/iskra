@@ -4275,13 +4275,15 @@ impl GpuRenderer {
                 let mut dy = detail_y + 8.0;
                 let dy_limit = detail_y + box_h - m.height - 4.0;
 
-                if let Some(selected) = inbox.selected_item() {
-                    match selected {
+                if let Some(entry) = inbox.selected_entry() {
+                    match &entry.item {
                         InboxItem::Attention(it) => {
+                            let session_label =
+                                SidebarRow::session_label(entry.host.as_deref(), &it.session_name);
                             let header = format!(
                                 "pane {} · {}:{} · {}",
                                 it.pane.0,
-                                it.session_name,
+                                session_label,
                                 it.tab_name,
                                 it.status.display_state()
                             );
@@ -4294,7 +4296,8 @@ impl GpuRenderer {
                             );
                             dy += m.height + 4.0;
                             if it.status.state == WireAgentState::Waiting {
-                                if let Some(((_, p), ref lines)) = inbox.preview
+                                if let Some(((s, p), ref lines)) = inbox.preview
+                                    && s == entry.server
                                     && p == it.pane
                                 {
                                     for line in lines {

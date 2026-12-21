@@ -108,6 +108,37 @@ fn master_options(mode: MasterMode) -> Vec<&'static str> {
     opts
 }
 
+/// Why [`Tunnel::open`] failed.
+#[derive(Debug)]
+pub(crate) enum TunnelOpenError {
+    /// Transient ssh/network/forward failure.
+    Failed(String),
+    /// The remote host runs another wire protocol version (ADR-0029, point 21).
+    ProtocolMismatch(String),
+}
+
+impl TunnelOpenError {
+    fn fail(self) -> ! {
+        match self {
+            Self::Failed(msg) => fail(msg),
+            Self::ProtocolMismatch(msg) => fail_code(remote::EXIT_PROTOCOL_MISMATCH, msg),
+        }
+    }
+
+    #[cfg(test)]
+    fn message(&self) -> &str {
+        match self {
+            Self::Failed(msg) | Self::ProtocolMismatch(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for TunnelOpenError {
+    fn from(msg: String) -> Self {
+        Self::Failed(msg)
+    }
+}
+
 impl Tunnel {
     /// Open the master if none is running, make sure the remote server runs, and forward `local`
     /// to its socket. ssh prompts (passwords, host keys) use this process's terminal, where
@@ -116,7 +147,7 @@ impl Tunnel {
         target: RemoteTarget,
         local: PathBuf,
         mode: MasterMode,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, TunnelOpenError> {
         let batch = mode == MasterMode::Batch;
         let host = target.host.clone();
         let owned = if master_alive(&target) {
@@ -130,8 +161,10 @@ impl Tunnel {
             }
             // A batch caller reads our stderr through a pipe until it closes. An OpenSSH older
             // than 8.7 keeps stderr open in the background master, so that caller would wait for
-            // the master to end; it writes to a file instead, read back when ssh fails.
-            let ssh_log = target.control.with_extension("ssh.log");
+            // the master to end; it writes to a per-process file instead, read back when ssh fails.
+            let ssh_log = target
+                .control
+                .with_extension(format!("ssh.{}.log", std::process::id()));
             let stderr = if batch {
                 std::fs::File::create(&ssh_log)
                     .map(Stdio::from)
@@ -152,26 +185,33 @@ impl Tunnel {
                 .status()
                 .map_err(|e| format!("cannot run {}: {e}", target.ssh))?;
             if !status.success() {
-                return Err(if batch {
-                    let said = std::fs::read_to_string(&ssh_log).unwrap_or_default();
-                    let said = said
-                        .lines()
+                let said = if batch {
+                    let raw = std::fs::read_to_string(&ssh_log).unwrap_or_default();
+                    let _ = std::fs::remove_file(&ssh_log);
+                    raw.lines()
                         .map(str::trim)
                         .rfind(|l| !l.is_empty())
-                        .map_or_else(String::new, |l| format!(": {l}"));
+                        .map_or_else(String::new, |l| format!(": {l}"))
+                } else {
+                    String::new()
+                };
+                return Err(TunnelOpenError::Failed(if batch {
                     format!(
                         "ssh to {host} failed ({status}){said}; if it asks for a password or a \
                          host key, run `iskra connect-host {host}` in a terminal"
                     )
                 } else {
                     format!("ssh to {host} failed ({status})")
-                });
+                }));
+            }
+            if batch {
+                let _ = std::fs::remove_file(&ssh_log);
             }
             if !wait_until(Duration::from_secs(5), || master_alive(&target)) {
-                return Err(format!(
+                return Err(TunnelOpenError::Failed(format!(
                     "ssh to {host} connected but its control socket {} never answered",
                     target.control.display()
-                ));
+                )));
             }
             // A master for windows is left to end on its own once idle.
             mode == MasterMode::Own
@@ -187,7 +227,7 @@ impl Tunnel {
         Ok(tunnel)
     }
 
-    fn ensure_remote_server(&self) -> Result<EnsuredServer, String> {
+    fn ensure_remote_server(&self) -> Result<EnsuredServer, TunnelOpenError> {
         let t = &self.target;
         let out = ssh(t)
             .args(t.iskra_args(&["ensure-server"]))
@@ -204,11 +244,11 @@ impl Tunnel {
             )
         })?;
         if ensured.protocol != PROTOCOL_VERSION {
-            return Err(format!(
+            return Err(TunnelOpenError::ProtocolMismatch(format!(
                 "{} runs iskra protocol v{}, this machine v{PROTOCOL_VERSION}: install the same \
                  iskra version on both",
                 t.host, ensured.protocol
-            ));
+            )));
         }
         Ok(ensured)
     }
@@ -436,7 +476,7 @@ pub(crate) fn host_main(op: WireHostOp, socket: &Path, args: &[String]) -> ! {
         }
         let (target, local) = target_for(host, remote::remote_bin()).unwrap_or_else(|e| fail(e));
         if let Err(e) = Tunnel::open(target, local, MasterMode::Shared) {
-            fail(e);
+            e.fail();
         }
     }
     let request = ClientMsg::RequestHost {
@@ -480,7 +520,7 @@ pub(crate) fn main(args: &[String]) -> ! {
     } else {
         MasterMode::Own
     };
-    let mut tunnel = Tunnel::open(target, local, mode).unwrap_or_else(|e| fail(e));
+    let mut tunnel = Tunnel::open(target, local, mode).unwrap_or_else(|e| e.fail());
 
     if opts.detach {
         // Leave the master and the forward running for other shells.
@@ -702,8 +742,12 @@ exec sh -c "$*"
         let err = Tunnel::open(fx.target(), fx.local(), MasterMode::Batch)
             .err()
             .expect("must fail");
-        assert!(err.contains("Permission denied (publickey)"), "{err}");
-        assert!(err.contains("iskra connect-host box"), "{err}");
+        assert!(matches!(err, TunnelOpenError::Failed(_)), "{err:?}");
+        assert!(
+            err.message().contains("Permission denied (publickey)"),
+            "{err:?}"
+        );
+        assert!(err.message().contains("iskra connect-host box"), "{err:?}");
     }
 
     #[test]
@@ -713,8 +757,13 @@ exec sh -c "$*"
             .err()
             .expect("must refuse");
         assert!(
-            err.contains(&format!("protocol v{}", PROTOCOL_VERSION + 1)),
-            "{err}"
+            matches!(err, TunnelOpenError::ProtocolMismatch(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.message()
+                .contains(&format!("protocol v{}", PROTOCOL_VERSION + 1)),
+            "{err:?}"
         );
         assert!(!master_alive(&fx.target()));
     }

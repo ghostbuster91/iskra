@@ -5790,3 +5790,275 @@ fn cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_late
         other => panic!("expected disconnected error, got {other:?}"),
     }
 }
+
+#[test]
+fn a_protocol_mismatched_host_is_not_retried_until_the_user_asks() {
+    let mut h = Harness::start("a_protocol_mismatched_host_is_not_retried_until_the_user_asks");
+    h.make_protocol_mismatch(
+        "oldbox",
+        "oldbox runs iskra protocol v1, this machine v54: install the same iskra version on both",
+    );
+    run_from_palette(&mut h, "connect", "Host: Connect");
+    h.wait_until("the host prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ConnectHost).then_some(())
+    });
+    h.type_text("oldbox");
+    h.key("enter");
+    wait_toast(&mut h, "oldbox refused this window");
+
+    let id = h.core().servers.find_host("oldbox").expect("oldbox listed");
+    assert!(
+        matches!(
+            &h.core().servers.get(id).expect("oldbox").state,
+            crate::servers::LinkState::Down { retry_at: None, reason }
+                if reason.contains("protocol v1")
+        ),
+        "protocol mismatch must not schedule automatic retries: {:?}",
+        h.core().servers.get(id).map(|s| &s.state)
+    );
+    assert!(
+        h.core().next_server_deadline().is_none(),
+        "no retry timer armed for a protocol-mismatched host"
+    );
+
+    // Once upgraded, pressing Enter on its sidebar row tries again and connects.
+    let remote = h.add_host_server("oldbox");
+    new_session_on(&remote, "work");
+    select_sidebar_row(&mut h, "oldbox's refused row", |r| {
+        matches!(r, SidebarRow::Host { server, status, .. }
+            if *server == id && status.contains("protocol v1"))
+    });
+    h.key("enter");
+    assert_eq!(wait_host_up(&mut h, "oldbox"), id);
+}
+
+#[test]
+fn a_reconnecting_host_drops_keys_and_pastes_and_lets_sidebar_focus_past_a_stale_popup() {
+    let mut h = Harness::start_with_hosts(
+        "a_reconnecting_host_drops_keys_and_pastes_and_lets_sidebar_focus_past_a_stale_popup",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    h.wait_prompt();
+
+    // Open a floating popup on box before the link drops.
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("floating popup on box", |core, _| {
+        core.has_floating_popup().then_some(())
+    });
+    let popup_pane = h.core().focused_pane.expect("popup focused");
+
+    h.hold_tunnels();
+    h.drop_link("box");
+    h.wait_until("box is gone", |core, _| {
+        core.shown_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("box is gone"))
+            .then_some(())
+    });
+    // The stale popup from box's last layout must not trap the user out of the sidebar.
+    assert!(h.core().has_floating_popup());
+    h.key("ctrl+b");
+    h.key("B");
+    assert!(
+        h.core().sidebar.dock_focused(),
+        "Ctrl+b B must reach the sidebar while the shown host is lost"
+    );
+    h.key("escape");
+    assert!(!h.core().sidebar.dock_focused());
+
+    // Paste while lost must not queue a RequestPaste effect.
+    let pastes_before = h
+        .effects()
+        .iter()
+        .filter(|e| matches!(e, PlatformEffect::RequestPaste(_)))
+        .count();
+    h.copy_elsewhere(Pasted::Text("echo SHOULD_NOT_PASTE\n".to_string()));
+    h.key("ctrl+shift+v");
+    let pastes_after = h
+        .effects()
+        .iter()
+        .filter(|e| matches!(e, PlatformEffect::RequestPaste(_)))
+        .count();
+    assert_eq!(pastes_before, pastes_after);
+
+    // Let the retry request OpenTunnel, then reconnect and immediately type/paste before
+    // `SwitchSession` answers: `shown_notice` must keep gating input until `Attached`.
+    h.core_mut().reconnect_now(box_id);
+    h.pump();
+    h.release_tunnels_without_pump();
+    assert!(
+        h.core().shown_notice.is_some(),
+        "still waiting for SwitchSession reply"
+    );
+    h.keys_in_one_turn(&["x", "y", "z", "enter", "ctrl+shift+v"]);
+
+    h.wait_until("box reattached", |core, _| {
+        (core.servers.shown == box_id && core.shown_notice.is_none()).then_some(())
+    });
+    let cap = capture_on(&remote, popup_pane);
+    assert!(!cap.contains("xyz"), "keys leaked before Attached:\n{cap}");
+    assert!(
+        !cap.contains("SHOULD_NOT_PASTE"),
+        "paste leaked before Attached:\n{cap}"
+    );
+    assert!(!capture_on(&remote, work).contains("SHOULD_NOT_PASTE"));
+}
+
+#[test]
+fn a_missing_session_or_bare_error_does_not_abort_a_newer_switch_to_the_same_host() {
+    let mut h = Harness::start_with_hosts(
+        "a_missing_session_or_bare_error_does_not_abort_a_newer_switch_to_the_same_host",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.wait_prompt();
+
+    // Queue a failing switch (`missing`), an unrelated bare `CapturePane` error, and a valid
+    // switch (`work`) to the same host before it replies. The newer switch must win cleanly.
+    h.core_mut()
+        .show_session_on(box_id, "missing".to_string(), false, None, None);
+    h.core_mut().send_to(
+        box_id,
+        &ClientMsg::CapturePane {
+            pane: PaneId(9999),
+            lines: Some(5),
+        },
+    );
+    h.core_mut()
+        .show_session_on(box_id, "work".to_string(), false, None, None);
+
+    h.wait_until("box:work shown despite earlier errors", |core, _| {
+        (core.servers.shown == box_id
+            && core.session_name == "work"
+            && core.focused_pane == Some(work))
+        .then_some(())
+    });
+    let home = Rc::clone(h.home_server());
+    h.wait_until("home detached", |_, _| {
+        (attached_on(&home, "main") == 0).then_some(())
+    });
+    assert_eq!(attached_on(&remote, "work"), 1);
+
+    // Go back home, then queue a valid switch (`work`) immediately superseded by a missing one:
+    // the window must stay home and leave `box` detached.
+    show_home_session(&mut h, "main");
+    h.core_mut()
+        .show_session_on(box_id, "work".to_string(), false, None, None);
+    h.core_mut()
+        .show_session_on(box_id, "missing".to_string(), false, None, None);
+    wait_toast(&mut h, "Not switched");
+    h.wait_until(
+        "box left detached after superseded switch failed",
+        |_, _| (attached_on(&remote, "work") == 0).then_some(()),
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+    assert_eq!(attached_on(&home, "main"), 1);
+}
+
+fn show_home_session(h: &mut Harness, session: &str) {
+    select_sidebar_row(h, &format!("home:{session}"), |r| {
+        matches!(r, SidebarRow::Session { server, host: None, name, .. }
+            if *server == ServerId::HOME && name == session)
+    });
+    h.key("enter");
+    h.wait_until(&format!("home:{session} shown"), |core, _| {
+        (core.servers.shown == ServerId::HOME
+            && core.session_name == session
+            && core.shown_notice.is_none()
+            && core.focused_pane.is_some())
+        .then_some(())
+    });
+}
+
+#[test]
+fn a_lua_action_window_commands_stay_on_the_host_it_started_on() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("switch_after_prompt", function(ctx)
+  iskra.window.set_theme("nord", { scope = "global" })
+  local name = iskra.ui.input({ prompt = "Session" })
+  if name then
+    iskra.window.reset_theme()
+    iskra.switch_session(name, { create = true })
+  end
+end)
+return { remote = { hosts = { "box" } }, keys = { leader_bindings = { z = "lua:switch_after_prompt" } } }
+"#;
+    let mut h = Harness::start_with_lua_config_on_hosts(
+        "a_lua_action_window_commands_stay_on_the_host_it_started_on",
+        config,
+        &[],
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.wait_prompt();
+
+    // Start the Lua action on HOME (sets global theme on HOME and opens prompt).
+    h.key("ctrl+b");
+    h.key("z");
+    h.wait_until("the Lua prompt", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+        .then_some(())
+    });
+
+    // Move the window to box via a notification while the prompt is open.
+    h.set_focus(false);
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::SetAgentStatus {
+            pane: work,
+            id: None,
+            state: Some(WireAgentState::Waiting),
+            kind: Some(iskra_proto::WireBlockedKind::Question),
+            progress: None,
+            app: Some("codex".to_string()),
+            title: None,
+            message: "check?".to_string(),
+        },
+    )
+    .expect("report waiting");
+    h.wait_until("notification from box", |_, effects| {
+        effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::Notify(n) if n.tag.is_some()))
+            .then_some(())
+    });
+    h.notification_action(1, "default");
+    h.wait_until("window moved to box", |core, _| {
+        (core.servers.shown == box_id && core.focused_pane == Some(work)).then_some(())
+    });
+
+    // Answer the prompt while on box: `switch_session` must act on HOME (where the Lua run
+    // started), creating `fromlua` on HOME and never on box.
+    h.set_focus(true);
+    h.type_text("fromlua");
+    h.key("enter");
+    h.wait_until("window switched to HOME:fromlua", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.session_name == "fromlua").then_some(())
+    });
+    assert!(h.core().window_override.theme_global_servers.is_empty());
+
+    let mut box_ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(&mut box_ctl, &ClientMsg::ListSessions)
+        .expect("list box sessions");
+    let ServerMsg::Sessions(box_sessions) = Harness::cli_reply(&mut box_ctl) else {
+        panic!("expected Sessions");
+    };
+    assert!(
+        box_sessions.iter().all(|s| s.name != "fromlua"),
+        "Lua switch_session must not create a session on box: {box_sessions:?}"
+    );
+}

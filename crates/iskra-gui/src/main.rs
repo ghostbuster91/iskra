@@ -18,7 +18,7 @@ use iskra_gui::pasted::{self, Pasted, PastedKind};
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::renderer::GpuRenderer;
-use iskra_gui::servers::{self, ServerId, TunnelReady};
+use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
 use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
 
@@ -105,7 +105,7 @@ struct App {
     /// Outcomes of `iskra projects` runs for a server, delivered back onto the event loop.
     project_worker_tx: loop_channel::Sender<(ServerId, ProjectWorkerEvent)>,
     /// Outcomes of `iskra remote <host> --detach --batch` for a server (ADR-0029).
-    tunnel_tx: loop_channel::Sender<(ServerId, Result<TunnelReady, String>)>,
+    tunnel_tx: loop_channel::Sender<(ServerId, Result<TunnelReady, TunnelError>)>,
     /// The event loop sources watching each server's connection.
     server_sources:
         HashMap<ServerId, smithay_client_toolkit::reexports::calloop::RegistrationToken>,
@@ -219,7 +219,9 @@ impl App {
                         let _ = tx.send((server, servers::open_tunnel(&cli, &host)));
                     });
                 if let Err(e) = spawned {
-                    let failed = Err(format!("cannot start a thread for ssh: {e}"));
+                    let failed = Err(TunnelError::Unreachable(format!(
+                        "cannot start a thread for ssh: {e}"
+                    )));
                     self.core.tunnel_opened(server, failed);
                 }
             }
@@ -1203,7 +1205,8 @@ fn main() -> std::process::ExitCode {
             app.core.handle_project_worker_event(server, ev);
         }
     });
-    let (tunnel_tx, tunnel_rx) = loop_channel::channel::<(ServerId, Result<TunnelReady, String>)>();
+    let (tunnel_tx, tunnel_rx) =
+        loop_channel::channel::<(ServerId, Result<TunnelReady, TunnelError>)>();
     let _ = loop_handle.insert_source(tunnel_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg((server, result)) = event {
             app.core.tunnel_opened(server, result);

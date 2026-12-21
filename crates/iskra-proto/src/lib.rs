@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 54;
+pub const PROTOCOL_VERSION: u32 = 55;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2163,6 +2163,16 @@ pub enum WireRequest {
     /// Find the file `location` (`path[:line[:col]]`, relative to `pane`'s cwd) names on the
     /// server's machine. Answered with [`WireReply::Located`], or `Error` when there is none.
     LocatePath { pane: PaneId, location: String },
+    /// Attach this client to `session`, creating it only when `create_if_missing` is true
+    /// (ADR-0029, point 7). Answered with `Ok` (immediately followed by `ServerMsg::Attached`,
+    /// notes, layout and frames) or `Error` under this request's [`RequestId`], so another
+    /// message's error cannot be taken for a refused switch.
+    SwitchSession {
+        session: String,
+        create_if_missing: bool,
+        cwd: Option<String>,
+        viewport: WireViewport,
+    },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.

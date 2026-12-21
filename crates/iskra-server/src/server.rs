@@ -384,6 +384,11 @@ enum AfterReply {
         full_frames: bool,
     },
     Overview,
+    SwitchSession {
+        client_id: ClientId,
+        session: SessionId,
+        viewport: WireViewport,
+    },
 }
 
 struct Session {
@@ -2334,59 +2339,19 @@ impl ServerState {
                 viewport,
             } => {
                 let viewport = viewport.sanitized();
-
-                let existing = self
-                    .sessions
-                    .values()
-                    .find(|s| s.name == session || s.id.0.to_string() == session)
-                    .map(|s| s.id);
-
-                let session_id = match existing {
-                    Some(sid) => sid,
-                    None if create_if_missing => {
-                        if let Err(message) = validate_session_name(&session) {
-                            self.send_to_client(client_id, &ServerMsg::Error { message });
-                            return true;
-                        }
-                        let cwd = match sanitize_session_cwd(cwd) {
-                            Ok(c) => c,
-                            Err(message) => {
-                                self.send_to_client(client_id, &ServerMsg::Error { message });
-                                return true;
-                            }
-                        };
-                        let spawn = SessionSpawn {
-                            cwd,
-                            ..SessionSpawn::default()
-                        };
-                        match self.create_session_with(session, viewport, spawn) {
-                            Ok(sid) => sid,
-                            Err(e) => {
-                                self.send_to_client(
-                                    client_id,
-                                    &ServerMsg::Error {
-                                        message: format!("failed to spawn session: {e}"),
-                                    },
-                                );
-                                return true;
-                            }
-                        }
+                match self.resolve_or_create_switch_session(
+                    session,
+                    create_if_missing,
+                    cwd,
+                    viewport,
+                ) {
+                    Ok(session_id) => {
+                        self.switch_client_session(client_id, session_id, Some(viewport));
                     }
-                    None => {
-                        self.send_to_client(
-                            client_id,
-                            &ServerMsg::Error {
-                                message: format!(
-                                    "session not found: {}",
-                                    iskra_proto::truncate_for_error(&session, 64)
-                                ),
-                            },
-                        );
-                        return true;
+                    Err(message) => {
+                        self.send_to_client(client_id, &ServerMsg::Error { message });
                     }
-                };
-
-                self.switch_client_session(client_id, session_id, Some(viewport));
+                }
             }
             ClientMsg::GetOverview => self.answer_bare(client_id, WireRequest::GetOverview),
             ClientMsg::SubscribeOverview { enabled } => {
@@ -3140,6 +3105,37 @@ impl ServerState {
         self.finish_request(after);
     }
 
+    fn resolve_or_create_switch_session(
+        &mut self,
+        session: String,
+        create_if_missing: bool,
+        cwd: Option<String>,
+        viewport: WireViewport,
+    ) -> Result<SessionId, String> {
+        if let Some(sid) = self
+            .sessions
+            .values()
+            .find(|s| s.name == session || s.id.0.to_string() == session)
+            .map(|s| s.id)
+        {
+            return Ok(sid);
+        }
+        if !create_if_missing {
+            return Err(format!(
+                "session not found: {}",
+                iskra_proto::truncate_for_error(&session, 64)
+            ));
+        }
+        validate_session_name(&session)?;
+        let cwd = sanitize_session_cwd(cwd)?;
+        let spawn = SessionSpawn {
+            cwd,
+            ..SessionSpawn::default()
+        };
+        self.create_session_with(session, viewport, spawn)
+            .map_err(|e| format!("failed to spawn session: {e}"))
+    }
+
     fn finish_request(&mut self, after: AfterReply) {
         match after {
             AfterReply::Nothing => {}
@@ -3148,6 +3144,11 @@ impl ServerState {
                 full_frames,
             } => self.broadcast_layout_and_frames(session, full_frames),
             AfterReply::Overview => self.broadcast_overview_if_needed(),
+            AfterReply::SwitchSession {
+                client_id,
+                session,
+                viewport,
+            } => self.switch_client_session(client_id, session, Some(viewport)),
         }
     }
 
@@ -3618,6 +3619,30 @@ impl ServerState {
                 }
                 Err(message) => error(message),
             },
+            WireRequest::SwitchSession {
+                session,
+                create_if_missing,
+                cwd,
+                viewport,
+            } => {
+                let viewport = viewport.sanitized();
+                match self.resolve_or_create_switch_session(
+                    session,
+                    create_if_missing,
+                    cwd,
+                    viewport,
+                ) {
+                    Ok(session_id) => (
+                        WireReply::Ok,
+                        AfterReply::SwitchSession {
+                            client_id,
+                            session: session_id,
+                            viewport,
+                        },
+                    ),
+                    Err(message) => error(message),
+                }
+            }
             pane_request @ (WireRequest::ExtractRange { .. }
             | WireRequest::SendText { .. }
             | WireRequest::ListCommandOutputs { .. }
@@ -3704,7 +3729,8 @@ impl ServerState {
             | WireRequest::ListMail { .. }
             | WireRequest::ReadMail { .. }
             | WireRequest::DismissMail { .. }
-            | WireRequest::LocatePath { .. } => WireReply::Error {
+            | WireRequest::LocatePath { .. }
+            | WireRequest::SwitchSession { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {

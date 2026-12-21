@@ -27,7 +27,7 @@ use crate::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, 
 use crate::notify::NotifierEvent;
 use crate::pasted::Pasted;
 use crate::platform::{PasteTarget, PlatformEffect, WindowInfo};
-use crate::servers::{ServerId, TunnelReady};
+use crate::servers::{ServerId, TunnelError, TunnelReady};
 
 /// The pieces the event loop's callbacks reach.
 struct State {
@@ -55,14 +55,14 @@ pub struct Harness {
     /// Other hosts' servers, by host, which `OpenTunnel` reaches: each a real server of its
     /// own, as a daemon on another machine is ([`Self::add_host_server`]).
     hosts: HashMap<String, Rc<TestServer>>,
-    /// Hosts whose tunnel fails to open, with what ssh would say.
-    unreachable: HashMap<String, String>,
+    /// Hosts whose tunnel fails to open, with what `iskra remote` would report.
+    unreachable: HashMap<String, TunnelError>,
     /// Pastes asked for and not answered yet, while [`Self::hold_pastes`] holds them, as a
     /// clipboard owner that answers slowly does.
     held_pastes: Option<Vec<PasteTarget>>,
     /// Tunnel outcomes captured while [`Self::hold_tunnels`] holds them, as a slow ssh process
     /// would be while another command logs in.
-    held_tunnels: Option<Vec<(ServerId, Result<TunnelReady, String>)>>,
+    held_tunnels: Option<Vec<(ServerId, Result<TunnelReady, TunnelError>)>>,
     /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
     /// before its server stops.
     server: Rc<TestServer>,
@@ -127,8 +127,20 @@ impl Harness {
     /// Make the tunnel to `host` fail with `reason` from now on, as ssh would.
     pub fn make_unreachable(&mut self, host: &str, reason: &str) {
         let _ = writeln!(self.transcript, "host {host} unreachable: {reason}");
-        self.unreachable
-            .insert(host.to_string(), reason.to_string());
+        self.unreachable.insert(
+            host.to_string(),
+            TunnelError::Unreachable(reason.to_string()),
+        );
+    }
+
+    /// Make the tunnel to `host` fail with a protocol mismatch, as `iskra remote` does when the
+    /// remote runs another protocol version (ADR-0029, point 21).
+    pub fn make_protocol_mismatch(&mut self, host: &str, reason: &str) {
+        let _ = writeln!(self.transcript, "host {host} protocol mismatch: {reason}");
+        self.unreachable.insert(
+            host.to_string(),
+            TunnelError::ProtocolMismatch(reason.to_string()),
+        );
     }
 
     /// Cut the window's connection to `host`, as a dropped ssh link does: the window reads
@@ -339,6 +351,10 @@ impl Harness {
 
     pub fn core(&self) -> &AppCore {
         &self.state.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut AppCore {
+        &mut self.state.core
     }
 
     /// Read what is already queued on the home server's socket into `AppCore` without pumping
@@ -696,9 +712,9 @@ impl Harness {
         self.pump();
     }
 
-    fn resolve_tunnel(&self, host: &str) -> Result<TunnelReady, String> {
+    fn resolve_tunnel(&self, host: &str) -> Result<TunnelReady, TunnelError> {
         match (self.unreachable.get(host), self.hosts.get(host)) {
-            (Some(reason), _) => Err(reason.clone()),
+            (Some(err), _) => Err(err.clone()),
             (None, Some(remote)) => Ok(TunnelReady {
                 socket: remote.socket().to_path_buf(),
                 target: RemoteTarget {
@@ -708,9 +724,9 @@ impl Harness {
                     remote_bin: "iskra".to_string(),
                 },
             }),
-            (None, None) => Err(format!(
+            (None, None) => Err(TunnelError::Unreachable(format!(
                 "ssh: Could not resolve hostname {host}: Name or service not known"
-            )),
+            ))),
         }
     }
 
@@ -724,11 +740,19 @@ impl Harness {
     /// Deliver the `OpenTunnel` outcomes held since [`Self::hold_tunnels`], and answer the next
     /// ones at once again.
     pub fn release_tunnels(&mut self) {
+        self.release_tunnels_without_pump();
+        self.pump();
+    }
+
+    /// Deliver held `OpenTunnel` outcomes without pumping the loop yet, leaving any resulting
+    /// `SwitchSession` in flight so a test can inject input before `Attached` arrives.
+    pub fn release_tunnels_without_pump(&mut self) {
         let _ = writeln!(self.transcript, "release tunnels");
         for (server, result) in self.held_tunnels.take().unwrap_or_default() {
             self.state.core.tunnel_opened(server, result);
         }
-        self.pump();
+        self.run_effects();
+        self.state.core.flush_servers();
     }
 
     /// Another program put `pasted` on the clipboard, as a file manager does with copied files.
