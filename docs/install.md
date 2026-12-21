@@ -66,6 +66,7 @@ programs.neovim.extraLuaConfig = let nvim = "${osConfig.programs.iskra.package}/
   dofile("${nvim}/smart-splits-iskra.lua").setup()
   dofile("${nvim}/iskra-follow.lua").setup({ keymap = "<leader>if" })
   dofile("${nvim}/claudecode-iskra.lua").setup({ agent = "claude" })
+  dofile("${nvim}/iskra-annotate.lua").setup()
 '';
 ```
 
@@ -114,18 +115,19 @@ Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / 
 
 ### Neovim shims
 
-Drop-in Lua shims in [`contrib/nvim/`](../contrib/nvim): `iskra-follow.lua` (`:IskraFollow` live edit following + flash), `smart-splits-iskra.lua` (`Ctrl+h/j/k/l` navigation + `Alt+h/j/k/l` resize across Neovim and iskra panes), and `claudecode-iskra.lua`. (Hint `OPEN` works with zero Neovim config.)
+Drop-in Lua shims in [`contrib/nvim/`](../contrib/nvim): `iskra-follow.lua` (`:IskraFollow` live edit following + flash), `iskra-annotate.lua` (`:IskraAnnotate` line-by-line agent reply notes), `smart-splits-iskra.lua` (`Ctrl+h/j/k/l` navigation + `Alt+h/j/k/l` resize across Neovim and iskra panes), and `claudecode-iskra.lua`. (Hint `OPEN` works with zero Neovim config.)
 
 - **Home Manager (`programs.neovim.extraLuaConfig`):**
   ```nix
   programs.neovim.extraLuaConfig = ''
     dofile("${inputs.iskra}/contrib/nvim/iskra-follow.lua").setup({ enabled = false, keymap = "<leader>if" })
+    dofile("${inputs.iskra}/contrib/nvim/iskra-annotate.lua").setup()
     dofile("${inputs.iskra}/contrib/nvim/smart-splits-iskra.lua").setup()
     dofile("${inputs.iskra}/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
   '';
   ```
 - **NixOS (`programs.neovim.configure.customRC`):** wrap the same `dofile(...)` calls in `lua << EOF ... EOF`, with `${config.programs.iskra.package}/share/iskra/nvim/...` as the path.
-- **Non-Nix (`init.lua`):** `dofile("/path/to/iskra/contrib/nvim/iskra-follow.lua").setup({ enabled = false })` (and same for `smart-splits-iskra.lua` / `claudecode-iskra.lua`).
+- **Non-Nix (`init.lua`):** `dofile("/path/to/iskra/contrib/nvim/iskra-follow.lua").setup({ enabled = false })` (and same for `iskra-annotate.lua` / `smart-splits-iskra.lua` / `claudecode-iskra.lua`).
 
 ### Custom shaders
 

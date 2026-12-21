@@ -48,6 +48,7 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::Reply { .. }
         | ServerMsg::CapturedText { .. }
         | ServerMsg::SendRefused { .. }
+        | ServerMsg::CommandFinished { .. }
         | ServerMsg::HostRequest { .. }
         | ServerMsg::Attached { .. } => Any,
         ServerMsg::LayoutUpdate(_)
@@ -77,8 +78,7 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::UiPromptCancel { .. }
         | ServerMsg::UiPromptResponse { .. }
         | ServerMsg::HumanQuestionAnswered { .. }
-        | ServerMsg::MailReply { .. }
-        | ServerMsg::CommandFinished { .. } => Shown,
+        | ServerMsg::MailReply { .. } => Shown,
     }
 }
 
@@ -464,6 +464,21 @@ impl AppCore {
             self.close_agent_notice(server, pane);
         }
         self.pending_notices.retain(|_, n| n.server != server);
+        if self.project_list_pending == Some(server) {
+            self.project_list_pending = None;
+        }
+        self.project_known_sessions.remove(&server);
+        if matches!(
+            self.modal.as_ref().map(|m| &m.origin),
+            Some(
+                ModalOrigin::ConfirmClose { server: s, .. }
+                    | ModalOrigin::CloseSession { server: s, .. }
+                    | ModalOrigin::OpenProject { server: s, .. }
+            ) if *s == server
+        ) {
+            self.modal = None;
+            self.request_redraw();
+        }
         if self.preview_captured.is_some_and(|((s, _), _)| s == server) {
             self.preview_captured = None;
         }
@@ -513,7 +528,9 @@ impl AppCore {
             PendingRequest::QueryInbox(s)
             | PendingRequest::InboxAction(s, _)
             | PendingRequest::Close(s, _)
-            | PendingRequest::SwitchSession(s) => *s != server,
+            | PendingRequest::SwitchSession(s)
+            | PendingRequest::SpawnCommand(s)
+            | PendingRequest::SetSessionCwd(s) => *s != server,
             _ => true,
         });
     }

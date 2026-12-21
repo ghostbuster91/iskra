@@ -789,7 +789,7 @@ impl UiModal {
                 title,
                 None,
                 String::new(),
-                vec![option("close", close), option("keep", "Keep it")],
+                vec![option("keep", "Keep it"), option("close", close)],
                 false,
                 false,
             )),

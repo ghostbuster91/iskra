@@ -53,6 +53,7 @@ Direct and leader bindings also work inside Vi Copy Mode (switching panes or tab
 | `,` | Rename Tab |
 | `&` | Close Tab, asking first as `x` does (the tabs left are renumbered `1..N`; `[terminal] renumber_tabs = false` keeps their numbers) |
 | `w` | Session Switcher |
+| `O` | Open Project Picker (`[projects]`) |
 | `d` | Detach |
 | `a` | Jump to Next Agent Needing Attention |
 | `i` | Open Unified Inbox Modal (approvals, queued questions, agent mail, errors, finished turns) |

@@ -151,7 +151,9 @@ pub enum PendingRequest {
     /// A request-correlated switch to a session on this server (ADR-0029, point 7).
     SwitchSession(ServerId),
     /// A command started in a new pane (`[commands.*]`, `[editor]`, `Popup: Run Command…`).
-    SpawnCommand,
+    SpawnCommand(ServerId),
+    /// Pinning the session's root directory to the focused pane's cwd (`LocalAction::SetSessionCwd`).
+    SetSessionCwd(ServerId),
     /// The file a clicked path names, to open in the editor.
     LocateForEditor,
 }
@@ -194,11 +196,17 @@ pub struct WindowOverride {
     pub shader: Option<Option<String>>,
 }
 
-/// Summary and body for an agent notification, e.g. "claude-code wants permission" /
-/// "Bash: rm -rf target" plus the session name.
-/// How long a command ran, as a notification says it: `45s`, `2m 05s`, `1h 03m`.
+/// How long a command ran, as a notification says it: `450ms`, `45s`, `2m 05s`, `1h 03m`.
 pub fn duration_label(d: Duration) -> String {
     let secs = d.as_secs();
+    if secs == 0 {
+        let ms = d.as_millis();
+        return if ms > 0 {
+            format!("{ms}ms")
+        } else {
+            "0s".to_string()
+        };
+    }
     match (secs / 3600, secs / 60 % 60, secs % 60) {
         (0, 0, s) => format!("{s}s"),
         (0, m, s) => format!("{m}m {s:02}s"),
@@ -206,6 +214,8 @@ pub fn duration_label(d: Duration) -> String {
     }
 }
 
+/// Summary and body for an agent notification, e.g. "claude-code wants permission" /
+/// "Bash: rm -rf target" plus the session name.
 pub fn agent_notification_text(st: &WireAgentStatus, session: &str) -> (String, String) {
     let who = st
         .app
@@ -511,6 +521,10 @@ pub struct AppCore {
     pub inbox_bounds: ModalBounds,
     pub sidebar: SidebarState,
     pub modal: Option<UiModal>,
+    /// Server whose `ListProjects` scan is currently awaited for `Ctrl+b O`.
+    pub project_list_pending: Option<ServerId>,
+    /// Last known session names reported by `iskra projects list --json`, per server.
+    pub project_known_sessions: HashMap<ServerId, Vec<String>>,
     /// Unified Inbox modal (`Ctrl+b i`), when open.
     pub inbox: Option<InboxState>,
     /// Count of queued human questions + unread/pending mail shown in the bottom bar when > 0,
@@ -879,6 +893,8 @@ impl AppCore {
             inbox_bounds: ModalBounds::default(),
             sidebar: SidebarState::new(config.sidebar.enabled, config.sidebar.width_cols),
             modal: None,
+            project_list_pending: None,
+            project_known_sessions: HashMap::new(),
             inbox: None,
             inbox_badge_count: 0,
             overview_subscribed: false,
@@ -2008,10 +2024,9 @@ impl AppCore {
                 ..
             }) => {
                 let label = self.session_label(server, &name);
-                self.modal = Some(UiModal::close_session_confirm(
+                self.replace_modal(UiModal::close_session_confirm(
                     server, &name, &label, tab_count,
                 ));
-                self.request_redraw();
             }
             Some(SidebarRow::Host { .. }) | None => {}
         }
@@ -2218,7 +2233,8 @@ impl AppCore {
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
                     | PendingRequest::SwitchSession(_)
-                    | PendingRequest::SpawnCommand
+                    | PendingRequest::SpawnCommand(_)
+                    | PendingRequest::SetSessionCwd(_)
                     | PendingRequest::LocateForEditor => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -2355,15 +2371,35 @@ impl AppCore {
         }
         match ev {
             ProjectWorkerEvent::Listed(Ok(list)) => {
-                self.modal = Some(UiModal::open_project_picker(server, list));
+                if self.project_list_pending != Some(server) || server != self.servers.shown {
+                    return;
+                }
+                self.project_list_pending = None;
+                self.project_known_sessions
+                    .insert(server, list.sessions.clone());
+                self.replace_modal(UiModal::open_project_picker(server, list));
             }
             ProjectWorkerEvent::Listed(Err(msg)) => {
+                if self.project_list_pending != Some(server) || server != self.servers.shown {
+                    return;
+                }
+                self.project_list_pending = None;
                 self.show_toast("Open project failed", msg, Duration::from_secs(5));
             }
             ProjectWorkerEvent::Created(Ok(created)) => {
-                let session = self.pick_project_session_name(server, &created.name);
-                let cwd = Some(created.path.clone());
-                self.show_session_on(server, session, true, cwd, None);
+                // Reuse an existing live session pinned to `created.path` if we already know one.
+                let existing = self.servers.get(server).and_then(|s| {
+                    s.overview
+                        .iter()
+                        .find(|o| !o.hidden && o.cwd.as_deref() == Some(created.path.as_str()))
+                        .map(|o| o.name.clone())
+                });
+                let (session, create) = match existing {
+                    Some(name) => (name, false),
+                    None => (self.pick_project_session_name(server, &created.name), true),
+                };
+                let cwd = create.then(|| created.path.clone());
+                self.show_session_on(server, session, create, cwd, None);
                 if created.created_dir {
                     self.show_toast("Project created", created.path, Duration::from_secs(3));
                 }
@@ -2377,13 +2413,13 @@ impl AppCore {
 
     /// A free session name on `server` for a project called `raw`.
     fn pick_project_session_name(&self, server: ServerId, raw: &str) -> String {
-        let trimmed = raw.trim();
+        let trimmed: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
         let base = if trimmed.is_empty() {
             "project".to_string()
         } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
             format!("p-{trimmed}")
         } else {
-            trimmed.to_string()
+            trimmed
         };
         let in_use = |candidate: &str| {
             (server == self.servers.shown && self.session_name == candidate)
@@ -2391,6 +2427,10 @@ impl AppCore {
                     .servers
                     .get(server)
                     .is_some_and(|s| s.overview.iter().any(|o| o.name == candidate))
+                || self
+                    .project_known_sessions
+                    .get(&server)
+                    .is_some_and(|names| names.iter().any(|n| n == candidate))
         };
         if !in_use(&base) {
             return base;
@@ -3139,12 +3179,13 @@ impl AppCore {
         }
     }
 
-    /// A shell command finished in `pane`. One that ran at least `[notifications]
+    /// A shell command finished in `pane` of `from`. One that ran at least `[notifications]
     /// command_finished_after` is reported unless the user is looking at it: with a toast, a mark
-    /// on its tab when that is another one, and a desktop notification while the window is
-    /// unfocused.
+    /// on its tab when that is another tab of the shown session, and a desktop notification while
+    /// the window is unfocused.
     fn on_command_finished(
         &mut self,
+        from: ServerId,
         pane: PaneId,
         tab: Option<TabId>,
         exit_code: Option<i32>,
@@ -3153,15 +3194,21 @@ impl AppCore {
         let Some(min) = self.config.notifications.command_finished_after else {
             return;
         };
-        let on_screen = self
-            .layout
-            .as_ref()
-            .is_some_and(|l| l.panes.iter().any(|p| p.pane == pane));
+        let shown = self.servers.shown;
+        let on_screen = from == shown
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.panes.iter().any(|p| p.pane == pane));
         if ran < min || (self.focused && on_screen) {
             return;
         }
         if let Some(tab) = tab
-            && !on_screen
+            && from == shown
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|l| tab != l.active_tab && l.tabs.iter().any(|t| t.id == tab))
         {
             self.attention_tabs.insert(tab);
         }
@@ -3170,10 +3217,17 @@ impl AppCore {
             _ => "Command finished".to_string(),
         };
         let took = format!("after {}", duration_label(ran));
-        let shown = self.servers.shown;
-        let body = match tab.and_then(|t| self.tab_label(shown, t)) {
-            Some(label) => format!("tab {label} · {took}"),
-            None => took,
+        let host_prefix = (from != shown)
+            .then(|| self.servers.get(from).map(|s| s.label().to_string()))
+            .flatten();
+        let tab_part = tab
+            .and_then(|t| self.tab_label(from, t))
+            .map(|label| format!("tab {label}"));
+        let body = match (host_prefix, tab_part) {
+            (Some(host), Some(tab)) => format!("{host} · {tab} · {took}"),
+            (Some(host), None) => format!("{host} · {took}"),
+            (None, Some(tab)) => format!("{tab} · {took}"),
+            (None, None) => took,
         };
         if !self.focused {
             self.effects.push(PlatformEffect::Notify(Notification {
@@ -3409,12 +3463,20 @@ impl AppCore {
                 {
                     self.rename_tab = None;
                 }
-                if let Some(ModalOrigin::RenameTab(tab)) = self.modal.as_ref().map(|m| &m.origin)
-                    && !live_tabs.contains(tab)
-                {
+                let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
+                let stale_modal = match self.modal.as_ref().map(|m| &m.origin) {
+                    Some(ModalOrigin::RenameTab(tab)) => !live_tabs.contains(tab),
+                    Some(ModalOrigin::ConfirmClose { server, target }) if *server == from => {
+                        match target {
+                            CloseTarget::Tab(tab) => !live_tabs.contains(tab),
+                            CloseTarget::Pane(pane) => !visible_ids.contains(&pane.0),
+                        }
+                    }
+                    _ => false,
+                };
+                if stale_modal {
                     self.modal = None;
                 }
-                let visible_ids: HashSet<u64> = layout.panes.iter().map(|p| p.pane.0).collect();
                 self.frames.retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_scrollbars
                     .retain(|pid, _| visible_ids.contains(&pid.0));
@@ -3529,7 +3591,13 @@ impl AppCore {
                 tab,
                 exit_code,
                 duration_ms,
-            } => self.on_command_finished(pane, tab, exit_code, Duration::from_millis(duration_ms)),
+            } => self.on_command_finished(
+                from,
+                pane,
+                tab,
+                exit_code,
+                Duration::from_millis(duration_ms),
+            ),
             ServerMsg::HyperlinkUri {
                 pane,
                 row,
@@ -3822,11 +3890,10 @@ impl AppCore {
         }
         let cur_pos = layout.tabs.iter().position(|t| t.active).unwrap_or(0) as isize;
         let next_pos = (cur_pos + delta).rem_euclid(count as isize) as usize;
-        let next_index = layout.tabs[next_pos].index;
-        self.send(&ClientMsg::SelectTab {
+        let next_tab = layout.tabs[next_pos].id;
+        self.send(&ClientMsg::SelectTabById {
             session: None,
-            index: next_index,
-            create_if_missing: false,
+            tab: next_tab,
         });
     }
 
@@ -4168,6 +4235,12 @@ impl AppCore {
                         s.inbox_pending = false;
                     }
                 }
+                PendingRequest::SpawnCommand(_) => {
+                    self.show_toast("Command not started", err, Duration::from_millis(2600));
+                }
+                PendingRequest::SetSessionCwd(_) => {
+                    self.show_toast("Session root not updated", err, Duration::from_secs(3));
+                }
                 _ => {}
             }
             return;
@@ -4246,11 +4319,24 @@ impl AppCore {
                 }
             }
             PendingRequest::SwitchSession(server) => self.finish_switch_reply(id, server, reply),
-            PendingRequest::SpawnCommand => {
+            PendingRequest::SpawnCommand(_) => {
                 if let WireReply::Error { message } = reply {
                     self.show_toast("Command not started", message, Duration::from_millis(2600));
                 }
             }
+            PendingRequest::SetSessionCwd(_) => match reply {
+                WireReply::Ok => {
+                    self.show_toast(
+                        "Session root updated",
+                        "Pinned focused pane directory",
+                        Duration::from_secs(3),
+                    );
+                }
+                WireReply::Error { message } => {
+                    self.show_toast("Session root not updated", message, Duration::from_secs(3));
+                }
+                _ => {}
+            },
             PendingRequest::LocateForEditor => match reply {
                 WireReply::Located { path, line, col } => {
                     let editor = &self.config.editor;
@@ -4309,13 +4395,22 @@ impl AppCore {
             CloseTarget::Pane(_) => None,
         };
         self.mouse_drag = None;
-        self.modal = Some(UiModal::close_confirm(
+        self.replace_modal(UiModal::close_confirm(
             server,
             target,
             tab.as_deref(),
             running,
         ));
+    }
+
+    /// Install `modal`, notifying whoever waited on any modal it replaces (`iskra input`/`pick`
+    /// or a Lua action) so callers never hang.
+    fn replace_modal(&mut self, modal: UiModal) {
+        let prev = self.modal.replace(modal);
         self.request_redraw();
+        if let Some(prev) = prev {
+            self.modal_dropped(prev.origin, "replaced");
+        }
     }
 
     /// A tab of `server` as its pill shows it: `2`, or `2:name` once it has a name.
@@ -6437,8 +6532,12 @@ impl AppCore {
                 });
             }
             LocalAction::TogglePopup if action == WireKeyAction::Press => {
-                if self.has_floating_popup() {
-                    self.send(&ClientMsg::ClosePopup { session: None });
+                if let Some(popup) = self
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.panes.iter().find(|p| p.floating).map(|p| p.pane))
+                {
+                    self.request_close(self.servers.shown, CloseTarget::Pane(popup));
                 } else {
                     self.send(&ClientMsg::OpenPopup {
                         session: None,
@@ -6609,6 +6708,7 @@ impl AppCore {
                 self.mouse_drag = None;
                 let server = self.servers.shown;
                 if self.servers.get(server).is_some_and(|s| s.is_up()) {
+                    self.project_list_pending = Some(server);
                     self.effects.push(PlatformEffect::ListProjects { server });
                 } else {
                     let label = self
@@ -6654,14 +6754,13 @@ impl AppCore {
                 }
             }
             LocalAction::SetSessionCwd if action == WireKeyAction::Press => {
-                self.send(&ClientMsg::SetSessionCwd {
-                    session: None,
-                    cwd: iskra_proto::WireSessionCwd::FromPane(None),
-                });
-                self.show_toast(
-                    "Session root updated",
-                    "Pinned focused pane directory",
-                    Duration::from_secs(3),
+                let server = self.servers.shown;
+                self.request(
+                    WireRequest::SetSessionCwd {
+                        session: None,
+                        cwd: iskra_proto::WireSessionCwd::FromPane(None),
+                    },
+                    PendingRequest::SetSessionCwd(server),
                 );
             }
             LocalAction::CommandPalette if action == WireKeyAction::Press => {
@@ -6794,7 +6893,7 @@ impl AppCore {
                 focus: true,
             },
         };
-        self.request(request, PendingRequest::SpawnCommand);
+        self.request(request, PendingRequest::SpawnCommand(self.servers.shown));
     }
 
     /// Start a run of the Lua action at `index` of the config's `lua_actions` (ADR-0023).
@@ -7508,10 +7607,9 @@ impl AppCore {
                     self.mouse_drag = None;
                     self.copy_mode = None;
                     self.sidebar.focus_pane();
-                    self.send(&ClientMsg::SelectTab {
+                    self.send(&ClientMsg::SelectTabById {
                         session: None,
-                        index: hit.index,
-                        create_if_missing: false,
+                        tab: hit.id,
                     });
                     self.request_redraw();
                     return;

@@ -395,9 +395,35 @@ impl App {
             && let Some((mime, kind)) = offer.with_mime_types(pasted::choose_mime)
             && let Ok(pipe) = offer.receive(mime)
         {
+            let fallback_text = (kind == PastedKind::UriList)
+                .then(|| offer.with_mime_types(pasted::choose_text_mime))
+                .flatten();
             self.read_pipe(pipe, target.max_bytes(), move |app, bytes| {
+                let Some(bytes) = bytes else {
+                    return;
+                };
                 if !bytes.is_empty() {
-                    app.core.on_paste(target, Pasted::from_bytes(kind, bytes));
+                    let pasted = Pasted::from_bytes(kind, bytes);
+                    let empty_uris =
+                        kind == PastedKind::UriList && pasted.clone().into_text().text.is_empty();
+                    if !empty_uris {
+                        app.core.on_paste(target, pasted);
+                        return;
+                    }
+                }
+                if let Some(text_mime) = fallback_text
+                    && let Some(dd) = &app.data_device
+                    && let Some(offer) = dd.data().selection_offer()
+                    && let Ok(pipe) = offer.receive(text_mime)
+                {
+                    app.read_pipe(pipe, target.max_bytes(), move |app, bytes| {
+                        if let Some(bytes) = bytes
+                            && !bytes.is_empty()
+                        {
+                            app.core
+                                .on_paste(target, Pasted::from_bytes(PastedKind::Text, bytes));
+                        }
+                    });
                 }
             });
             return;
@@ -409,14 +435,15 @@ impl App {
         }
     }
 
-    /// Hand `done` what `pipe` delivers, up to `max_bytes`. The Wayland request that opened the
-    /// pipe is flushed at once and the pipe is read asynchronously on the event loop, so reading
-    /// (from other apps or from our own selection) can never deadlock.
+    /// Hand `done` what `pipe` delivers (`Some(&bytes)`), up to `max_bytes`, or `None` on a read
+    /// error (so callers like drag-and-drop can always release their Wayland offer). The Wayland
+    /// request that opened the pipe is flushed at once and the pipe is read asynchronously on the
+    /// event loop, so reading (from other apps or from our own selection) can never deadlock.
     fn read_pipe(
         &mut self,
         pipe: ReadPipe,
         max_bytes: usize,
-        done: impl FnOnce(&mut App, &[u8]) + 'static,
+        done: impl FnOnce(&mut App, Option<&[u8]>) + 'static,
     ) {
         let _ = self.conn.flush();
         set_fd_nonblocking(pipe.as_raw_fd());
@@ -433,7 +460,7 @@ impl App {
                             buf.extend_from_slice(&chunk[..take]);
                             if n == 0 || buf.len() >= max_bytes {
                                 if let Some(done) = done.take() {
-                                    done(app, &buf);
+                                    done(app, Some(&buf));
                                 }
                                 return PostAction::Remove;
                             }
@@ -442,7 +469,12 @@ impl App {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             return PostAction::Continue;
                         }
-                        Err(_) => return PostAction::Remove,
+                        Err(_) => {
+                            if let Some(done) = done.take() {
+                                done(app, None);
+                            }
+                            return PostAction::Remove;
+                        }
                     }
                 }
             });
@@ -917,10 +949,14 @@ impl DataDeviceHandler for App {
         let IncomingDrag { mime, kind, x, y } = drag;
         match offer.receive(mime) {
             Ok(pipe) => self.read_pipe(pipe, MAX_DROP_BYTES, move |app, bytes| {
-                offer.finish();
-                offer.destroy();
-                if !bytes.is_empty() {
-                    app.core.on_drop(x, y, Pasted::from_bytes(kind, bytes));
+                if let Some(bytes) = bytes {
+                    offer.finish();
+                    offer.destroy();
+                    if !bytes.is_empty() {
+                        app.core.on_drop(x, y, Pasted::from_bytes(kind, bytes));
+                    }
+                } else {
+                    offer.destroy();
                 }
             }),
             Err(_) => offer.destroy(),

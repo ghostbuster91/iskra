@@ -7,6 +7,7 @@
 {
   lib,
   buildNpmPackage,
+  coreutils,
   nodejs_24,
   runtimeShell,
   iskra,
@@ -28,7 +29,7 @@ buildNpmPackage {
     mkdir -p "$root"
     cp -r .claude-plugin skills bin app.ts package.json node_modules "$root/"
     substituteInPlace "$root/bin/iskra-tui" \
-      --replace-fail '#!/usr/bin/env sh' '#!${runtimeShell}' \
+      --replace-fail '#!/usr/bin/env sh' $'#!${runtimeShell}\nPATH="${coreutils}/bin''${PATH:+:$PATH}"' \
       --replace-fail 'ISKRA_BIN="''${ISKRA_BIN:-iskra}"' 'ISKRA_BIN="''${ISKRA_BIN:-${iskra}/bin/iskra}"' \
       --replace-fail 'ISKRA_TUI_NODE="''${ISKRA_TUI_NODE:-node}"' 'ISKRA_TUI_NODE="''${ISKRA_TUI_NODE:-${nodejs_24}/bin/node}"'
     mkdir -p "$out/bin"

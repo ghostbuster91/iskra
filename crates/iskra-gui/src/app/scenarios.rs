@@ -2511,9 +2511,18 @@ fn workspace_cli() -> std::path::PathBuf {
             )
         });
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    for src in ["iskra-cli/src", "iskra-proto/src"] {
+    for src in [
+        "iskra-cli/src",
+        "iskra-proto/src",
+        "iskra-config/src",
+        "iskra-nvim/src",
+        "iskra-lua/src",
+    ] {
         for entry in std::fs::read_dir(crates.join(src)).expect("the crate's sources") {
             let path = entry.expect("a source file").path();
+            if path.is_dir() {
+                continue;
+            }
             let changed = std::fs::metadata(&path).and_then(|m| m.modified());
             assert!(
                 changed.is_ok_and(|t| t <= built),
@@ -3784,6 +3793,7 @@ fn project_sessions_and_new_tab_cwd() {
     let project_list = ProjectList {
         default_dir: Some(base_s.clone()),
         default_dir_display: Some(base_s.clone()),
+        sessions: Vec::new(),
         projects: vec![
             ProjectEntry {
                 name: "alpha".to_string(),
@@ -4274,7 +4284,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     });
     assert!(h.core().modal.is_none());
 
-    // With a program running the close is asked about, and Esc keeps the pane and the program.
+    // With a program running the close is asked about; Esc and default Enter both keep the pane.
     split(&mut h);
     run_a_program(&mut h);
     h.key("ctrl+b");
@@ -4288,6 +4298,13 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     h.key("ctrl+b");
     h.key("x");
     h.wait_until("to be asked again", |core, _| asked(core));
+    h.key("enter");
+    assert!(h.core().modal.is_none());
+    assert_eq!(panes(h.core()), 2, "default Enter keeps the running pane");
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("to be asked a third time", |core, _| asked(core));
+    h.key("down");
     h.key("enter");
     h.wait_until("the pane to close", |core, _| {
         (panes(core) == 1).then_some(())
@@ -4305,6 +4322,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
         title.starts_with("Close tab “2") && title.ends_with("”? sh is running"),
         "{title}"
     );
+    h.key("down");
     h.key("enter");
     h.wait_until("the tab to close", |core, _| {
         (tabs(core) == 1).then_some(())
@@ -4328,6 +4346,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     h.key("x");
     let title = h.wait_until("to be asked about an idle pane", |core, _| asked(core));
     assert_eq!(title, "Close pane?");
+    h.key("down");
     h.key("enter");
     h.wait_until("the pane to close", |core, _| {
         (panes(core) == 1).then_some(())
@@ -5380,6 +5399,7 @@ fn row_and_inbox_actions_on_another_host_act_there_though_its_ids_match_homes() 
         )
         .then_some(())
     });
+    h.key("down");
     h.key("enter");
     h.wait_until("box's agent tab to close", |core, _| {
         (!box_tabs(core)?.contains(&home_tab)).then_some(())

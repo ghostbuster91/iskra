@@ -87,13 +87,26 @@ fn resolve_default_dir(cfg: &ProjectsConfig) -> Option<PathBuf> {
         .and_then(expand_configured_dir)
 }
 
-fn is_git_repo_dir(dir: &Path) -> bool {
+/// Cap directory traversal so huge non-git trees (e.g. `~` with `depth = 4`) can't stall scanning.
+const MAX_VISITED_DIRS: usize = 20_000;
+
+enum GitMarker {
+    /// Main git repository (`.git/` directory).
+    Repo,
+    /// Linked git worktree or submodule (`.git` regular file): stop boundary, not a main repo.
+    WorktreeOrSubmodule,
+    None,
+}
+
+fn git_marker(dir: &Path) -> GitMarker {
     // Main git repositories have a `.git/` directory. Linked git worktrees (such as
     // `../<project>__worktrees/<branch>`) and submodules have a `.git` regular file, so
     // checking `is_dir()` naturally skips worktrees without spawning git.
-    std::fs::symlink_metadata(dir.join(".git"))
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
+    match std::fs::symlink_metadata(dir.join(".git")) {
+        Ok(m) if m.file_type().is_dir() => GitMarker::Repo,
+        Ok(m) if m.file_type().is_file() => GitMarker::WorktreeOrSubmodule,
+        _ => GitMarker::None,
+    }
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -109,12 +122,14 @@ fn scan_root(
     depth: usize,
     max_depth: usize,
     git_only: bool,
+    visited: &mut usize,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
-    if out.len() >= MAX_PROJECTS || depth > max_depth {
+    if out.len() >= MAX_PROJECTS || depth > max_depth || *visited >= MAX_VISITED_DIRS {
         return;
     }
+    *visited += 1;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -144,20 +159,39 @@ fn scan_root(
     children.sort();
 
     for child in children {
-        if out.len() >= MAX_PROJECTS {
+        if out.len() >= MAX_PROJECTS || *visited >= MAX_VISITED_DIRS {
             break;
         }
-        let is_repo = is_git_repo_dir(&child);
-        if is_repo || !git_only {
-            let canon = canonical_or_self(&child);
-            if seen.insert(canon) {
-                out.push(child);
+        match git_marker(&child) {
+            GitMarker::Repo => {
+                let canon = canonical_or_self(&child);
+                if seen.insert(canon) {
+                    out.push(child);
+                }
+                // Don't descend inside a discovered git repository.
+                continue;
             }
-            // Don't descend inside a discovered project.
-            continue;
+            GitMarker::WorktreeOrSubmodule => {
+                // Linked worktrees/submodules are never descended into; only list when `git_only` is off.
+                if !git_only {
+                    let canon = canonical_or_self(&child);
+                    if seen.insert(canon) {
+                        out.push(child);
+                    }
+                }
+                continue;
+            }
+            GitMarker::None => {
+                if !git_only {
+                    let canon = canonical_or_self(&child);
+                    if seen.insert(canon) {
+                        out.push(child.clone());
+                    }
+                }
+            }
         }
         if depth < max_depth {
-            scan_root(&child, depth + 1, max_depth, git_only, seen, out);
+            scan_root(&child, depth + 1, max_depth, git_only, visited, seen, out);
         }
     }
 }
@@ -170,6 +204,7 @@ pub(crate) fn discover_projects(
     let default_dir = resolve_default_dir(cfg).map(|p| p.to_string_lossy().into_owned());
     let max_depth = cfg.depth.clamp(1, 4);
 
+    let mut visited = 0usize;
     let mut seen = HashSet::new();
     let mut raw_paths = Vec::new();
     for raw_root in &cfg.dirs {
@@ -179,20 +214,24 @@ pub(crate) fn discover_projects(
         if !root.is_dir() {
             continue;
         }
-        scan_root(&root, 1, max_depth, cfg.git_only, &mut seen, &mut raw_paths);
+        scan_root(
+            &root,
+            1,
+            max_depth,
+            cfg.git_only,
+            &mut visited,
+            &mut seen,
+            &mut raw_paths,
+        );
     }
 
-    // Index non-hidden live sessions by canonical cwd, and by name for sessions without a cwd.
+    // Index non-hidden live sessions strictly by canonical `cwd` (matching `iskra projects open`,
+    // and avoiding false matches against plain `cwd: None` sessions like `"main"`).
     let mut by_cwd: HashMap<PathBuf, String> = HashMap::new();
-    let mut by_name_no_cwd: HashMap<String, String> = HashMap::new();
     for s in overview.iter().filter(|s| !s.hidden) {
         if let Some(ref cwd) = s.cwd {
             by_cwd
                 .entry(canonical_or_self(Path::new(cwd)))
-                .or_insert_with(|| s.name.clone());
-        } else {
-            by_name_no_cwd
-                .entry(s.name.clone())
                 .or_insert_with(|| s.name.clone());
         }
     }
@@ -203,10 +242,7 @@ pub(crate) fn discover_projects(
             let name = p.file_name()?.to_string_lossy().into_owned();
             let path = p.to_string_lossy().into_owned();
             let canon = canonical_or_self(&p);
-            let session = by_cwd
-                .get(&canon)
-                .cloned()
-                .or_else(|| by_name_no_cwd.get(&name).cloned());
+            let session = by_cwd.get(&canon).cloned();
             let display_path = shorten_home(&path, home.as_deref());
             Some(DiscoveredProject {
                 name,
@@ -273,10 +309,12 @@ fn run_list(socket: &Path, args: &[String]) -> Result<(), String> {
                 )
             })
             .collect();
+        let sessions: Vec<String> = overview.iter().map(|s| json::escape_str(&s.name)).collect();
         println!(
-            "{{\"default_dir\":{},\"default_dir_display\":{},\"projects\":[{}]}}",
+            "{{\"default_dir\":{},\"default_dir_display\":{},\"sessions\":[{}],\"projects\":[{}]}}",
             json::opt_str(default_dir.as_deref()),
             json::opt_str(default_display.as_deref()),
+            sessions.join(","),
             items.join(","),
         );
         return Ok(());
@@ -331,8 +369,9 @@ fn resolve_target_path(
         return Err("project name or path cannot contain control characters".to_string());
     }
 
-    // Explicit home/absolute/relative path: `~/...`, `/...`, `./...`, `../...`.
-    if trimmed.starts_with('~')
+    // Explicit home/absolute/relative path: `~`, `~/...`, `/...`, `./...`, `../...`.
+    if trimmed == "~"
+        || trimmed.starts_with("~/")
         || trimmed.starts_with('/')
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
@@ -355,13 +394,14 @@ fn resolve_target_path(
         return Ok(PathBuf::from(&found.path));
     }
 
-    // Otherwise resolve under `default_dir` (or `dirs[0]`). Reject `..` components so a bare
-    // name cannot escape the project root unexpectedly.
+    // Otherwise resolve under `default_dir` (or `dirs[0]`). Reject `.` / `..` / root components
+    // so a bare name cannot resolve to `default_dir` itself or escape it unexpectedly.
     let rel = Path::new(trimmed);
     for comp in rel.components() {
         if matches!(
             comp,
-            std::path::Component::ParentDir
+            std::path::Component::CurDir
+                | std::path::Component::ParentDir
                 | std::path::Component::RootDir
                 | std::path::Component::Prefix(_)
         ) {
@@ -405,7 +445,13 @@ fn run_mkdir(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--" => {
-                if let Some(next) = args.get(i + 1) {
+                let rest = &args[i + 1..];
+                if target.is_some() || rest.len() > 1 {
+                    return Err(format!(
+                        "unexpected extra argument after `--`\n{PROJECTS_USAGE}"
+                    ));
+                }
+                if let Some(next) = rest.first() {
                     target = Some(next.clone());
                 }
                 break;
@@ -465,7 +511,13 @@ fn run_open(socket: &Path, args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--" => {
-                if let Some(next) = args.get(i + 1) {
+                let rest = &args[i + 1..];
+                if target.is_some() || rest.len() > 1 {
+                    return Err(format!(
+                        "unexpected extra argument after `--`\n{PROJECTS_USAGE}"
+                    ));
+                }
+                if let Some(next) = rest.first() {
                     target = Some(next.clone());
                 }
                 break;
@@ -664,9 +716,51 @@ mod tests {
             root.0.join("new-app")
         );
         assert!(resolve_target_path(&cfg, "foo/../bar", &[]).is_err());
+        assert!(resolve_target_path(&cfg, ".", &[]).is_err());
         assert_eq!(
             resolve_target_path(&cfg, "/tmp/custom-proj", &[]).unwrap(),
             PathBuf::from("/tmp/custom-proj")
+        );
+    }
+
+    #[test]
+    fn git_only_false_respects_depth_and_worktrees_stop_descent() {
+        let root = TempDir::new("depth-non-git");
+        std::fs::create_dir_all(root.0.join("group/notes")).unwrap();
+        std::fs::create_dir_all(root.0.join("top__worktrees/feat/vendor/inner/.git")).unwrap();
+        std::fs::write(
+            root.0.join("top__worktrees/feat/.git"),
+            "gitdir: ../../top/.git/worktrees/feat",
+        )
+        .unwrap();
+
+        let cfg_non_git = ProjectsConfig {
+            dirs: vec![root.0.to_string_lossy().into_owned()],
+            depth: 2,
+            git_only: false,
+            default_dir: None,
+        };
+        let (_, non_git) = discover_projects(&cfg_non_git, &[]);
+        let names: Vec<&str> = non_git.iter().map(|p| p.name.as_str()).collect();
+        assert!(
+            names.contains(&"group") && names.contains(&"notes"),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"inner"),
+            "must not descend into worktree: {names:?}"
+        );
+
+        let cfg_git = ProjectsConfig {
+            dirs: vec![root.0.to_string_lossy().into_owned()],
+            depth: 4,
+            git_only: true,
+            default_dir: None,
+        };
+        let (_, git_only) = discover_projects(&cfg_git, &[]);
+        assert!(
+            git_only.is_empty(),
+            "depth 4 must not descend inside linked worktree: {git_only:?}"
         );
     }
 }

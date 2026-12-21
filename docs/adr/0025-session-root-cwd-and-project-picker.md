@@ -38,4 +38,4 @@ At the same time, directory scanning must never block `iskra-server`'s single-th
 
 - Both tab-per-project and session-per-project workflows are first-class with zero extra overhead when `[projects]` is unset.
 - `iskra-server` remains free of filesystem scanning and git I/O (ADR-0017).
-- `iskra wt` / `iskra fork --wt` can fall back to `Session.cwd` when invoked from a non-git tab inside a project session.
+- `iskra fork --wt` / `iskra handoff --wt` / `iskra wt add --fork` can fall back to `Session.cwd` when invoked from a non-git tab inside a project session.

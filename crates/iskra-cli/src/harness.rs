@@ -70,11 +70,24 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
         fail("usage: iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]")
     });
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
-    let cwd = cwd.or_else(|| {
-        std::env::current_dir()
+    let cwd = match cwd {
+        Some(raw) => {
+            let expanded = iskra_config::agents::expand_path(&raw, &|k| std::env::var(k).ok())
+                .unwrap_or_else(|e| fail(e));
+            let path = std::path::PathBuf::from(expanded);
+            let abs = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|e| fail(format!("cannot resolve --cwd: {e}")))
+                    .join(path)
+            };
+            Some(abs.to_string_lossy().into_owned())
+        }
+        None => std::env::current_dir()
             .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    });
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
     match crate::rpc(
         socket,
         ClientMsg::NewSession {

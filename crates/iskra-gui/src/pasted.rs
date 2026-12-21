@@ -35,6 +35,13 @@ pub fn choose_mime(offered: &[String]) -> Option<(String, PastedKind)> {
             return Some((m.clone(), PastedKind::UriList));
         }
     }
+    choose_text_mime(offered).map(|m| (m, PastedKind::Text))
+}
+
+/// The preferred plain-text MIME type out of `offered`, used directly or as a fallback when a
+/// `text/uri-list` payload turns out to contain no URIs.
+pub fn choose_text_mime(offered: &[String]) -> Option<String> {
+    let find = |wanted: &str| offered.iter().find(|m| m.eq_ignore_ascii_case(wanted));
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
         .into_iter()
         .find_map(find)
@@ -43,7 +50,7 @@ pub fn choose_mime(offered: &[String]) -> Option<(String, PastedKind)> {
                 .iter()
                 .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
         })
-        .map(|m| (m.clone(), PastedKind::Text))
+        .cloned()
 }
 
 impl Pasted {
@@ -114,6 +121,9 @@ pub fn split_file_uri(uri: &str) -> Option<(&str, String)> {
         Some(with_host) => with_host.split_at(with_host.find('/')?),
         None => ("", rest),
     };
+    let path = path
+        .split_once(['?', '#'])
+        .map_or(path, |(before, _)| before);
     if !path.starts_with('/') {
         return None;
     }
@@ -144,11 +154,35 @@ fn percent_decode(s: &str) -> Vec<u8> {
 }
 
 /// `path` as one word of a shell's command line: a backslash before each special character, as
-/// terminals write a dropped file, which agents recognise as a path. A backslash does not keep
-/// a line break, so a path with control characters is put in single quotes instead.
+/// terminals write a dropped file, which agents recognise as a path. A path with control
+/// characters uses ANSI-C `$'...'` quoting so no raw control bytes reach unbracketed paste or
+/// `libghostty-vt`'s paste sanitizer.
 fn shell_word(path: &str) -> String {
     if path.chars().any(char::is_control) {
-        return format!("'{}'", path.replace('\'', r"'\''"));
+        let mut out = String::with_capacity(path.len() + 4);
+        out.push_str("$'");
+        for c in path.chars() {
+            match c {
+                '\\' => out.push_str(r"\\"),
+                '\'' => out.push_str(r"\'"),
+                '\n' => out.push_str(r"\n"),
+                '\r' => out.push_str(r"\r"),
+                '\t' => out.push_str(r"\t"),
+                c if c.is_control() => {
+                    let cp = c as u32;
+                    if cp <= 0xff {
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\x{cp:02x}"));
+                    } else if cp <= 0xffff {
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{cp:04x}"));
+                    } else {
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\U{cp:08x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
     }
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
@@ -225,7 +259,8 @@ mod tests {
             pasted("file:///a/zrzut%20ekranu%20%C5%BC.png").text,
             r"/a/zrzut\ ekranu\ ż.png"
         );
-        assert_eq!(pasted("file:///a/x%0Ay'.txt").text, "'/a/x\ny'\\''.txt'");
+        assert_eq!(pasted("file:///a/x%0Ay'.txt").text, r"$'/a/x\ny\'.txt'");
+        assert_eq!(pasted("file:///a/b.txt?x=1#L10").text, "/a/b.txt");
         // A `%` that encodes nothing stays.
         assert_eq!(pasted("file:///a/100%.txt").text, "/a/100%.txt");
     }

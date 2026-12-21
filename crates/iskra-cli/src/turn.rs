@@ -82,7 +82,7 @@ fn turns_output(socket: &Path, target: &str, as_json: bool) -> Result<String, Cl
             format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 i + 1,
-                t.app.as_deref().unwrap_or("-"),
+                one_line(t.app.as_deref().unwrap_or("-")),
                 t.lines,
                 one_line(t.prompt.as_deref().unwrap_or("")),
                 one_line(&t.first_line)
@@ -120,6 +120,13 @@ fn kept_turns(socket: &Path, pane: PaneId, with_text: bool) -> Result<Vec<KeptTu
                 WireRequest::ExtractCommandOutput { pane, list, index },
             )? {
                 WireReply::ExtractedText { text, .. } => Some(text),
+                // A turn at the tail of the kept ring can be evicted while we read newer ones;
+                // skip it rather than aborting the whole listing.
+                WireReply::Error { message }
+                    if message.contains("no longer where it was listed") =>
+                {
+                    continue;
+                }
                 WireReply::Error { message } => return Err(message.into()),
                 other => return Err(format!("unexpected reply: {other:?}").into()),
             }

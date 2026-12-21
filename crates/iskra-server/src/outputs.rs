@@ -14,15 +14,24 @@ const MAX_LISTED: usize = 200;
 /// Characters of a reply's first line sent with a listing.
 const MAX_FIRST_LINE: usize = 200;
 
-/// The pane's latest listing.
+/// One client's latest listing of a pane.
 pub struct ListedOutputs {
-    /// Names the listing; never reused within the pane.
+    /// Names the listing; never reused within the slot.
     id: u64,
     /// Tracks the newest listed prompt, and the row it was on. `None` without commands.
     anchor: Option<(MarkId, u64)>,
     /// Another width rewraps the rows, so they no longer move together.
     cols: u16,
     entries: Vec<Entry>,
+}
+
+impl ListedOutputs {
+    /// Release the anchor mark held by this listing while its terminal still lives.
+    pub fn release(&mut self, term: &mut Terminal) {
+        if let Some((mark, _)) = self.anchor.take() {
+            term.release_mark(mark);
+        }
+    }
 }
 
 enum Entry {
@@ -52,18 +61,21 @@ pub fn list(
     let newest_row = commands.first().map(|o| o.prompt_row);
     let anchor = newest_row.and_then(|row| Some((term.mark_screen_row(row)?, row)));
     let untracked = newest_row.is_some() && anchor.is_none();
-    let (entries, outputs) = if untracked {
-        Default::default()
+    let (entries, outputs): (Vec<Entry>, Vec<WirePastOutput>) = if untracked {
+        // Replies are stored as text and don't need the command anchor mark: return them even when
+        // the terminal's mark table is full, and error only when nothing could be listed.
+        merge(Vec::new(), replies_with_rows(term, turns)).unzip()
     } else {
         merge(commands, replies_with_rows(term, turns)).unzip()
     };
+    let failed = untracked && outputs.is_empty();
     *slot = Some(ListedOutputs {
         id,
         anchor,
         cols,
         entries,
     });
-    if untracked {
+    if failed {
         return WireReply::Error {
             message: "the pane tracks too many rows".to_string(),
         };

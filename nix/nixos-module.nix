@@ -84,8 +84,12 @@ in
 
         package = lib.mkOption {
           type = lib.types.package;
-          default = pkgs.callPackage ./tui.nix { iskra = cfg.package; };
-          defaultText = lib.literalExpression "pkgs.callPackage \"\${inputs.iskra}/nix/tui.nix\" { iskra = config.programs.iskra.package; }";
+          default =
+            if cfg.package == self.packages.${pkgs.stdenv.hostPlatform.system}.iskra then
+              self.packages.${pkgs.stdenv.hostPlatform.system}.tui
+            else
+              pkgs.callPackage ./tui.nix { iskra = cfg.package; };
+          defaultText = lib.literalExpression "inputs.iskra.packages.\${pkgs.stdenv.hostPlatform.system}.tui";
           description = "The `iskra-tui` package whose plugin the `claude` wrapper loads.";
         };
       };
@@ -93,6 +97,12 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.claudeCode.tui.enable || cfg.claudeCode.enable;
+        message = "programs.iskra.claudeCode.tui.enable requires programs.iskra.claudeCode.enable = true";
+      }
+    ];
     environment.systemPackages = [
       cfg.package
     ]

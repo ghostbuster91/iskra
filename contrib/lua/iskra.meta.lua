@@ -440,6 +440,8 @@ function iskra.window.reset_shader() end
 ---@field session_hidden? boolean
 ---@field tab? integer Tab id (tab/pane/layout/status events).
 ---@field slot? integer 1-based tab slot.
+---@field old_slot? integer Previous 1-based tab slot (`tab.moved`).
+---@field new_slot? integer New 1-based tab slot (`tab.moved`).
 ---@field name? string Tab name.
 ---@field pane? integer Pane id.
 ---@field previous_pane? integer Previously focused pane id (`pane.focused`).

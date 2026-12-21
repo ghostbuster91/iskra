@@ -75,6 +75,7 @@ pub fn tab_bar_height(cell_height: f32) -> f32 {
 /// Clickable tab pill hitbox in physical surface pixels.
 #[derive(Debug, Clone, Copy)]
 pub struct TabHitbox {
+    pub id: iskra_proto::TabId,
     pub index: usize,
     pub x0: f32,
     pub x1: f32,
@@ -3116,6 +3117,7 @@ impl GpuRenderer {
                             &mut bar_glyphs,
                         );
                         hitboxes.tabs.push(TabHitbox {
+                            id: t.id,
                             index: t.index,
                             x0: cursor_x,
                             x1: cursor_x + pill_w,
