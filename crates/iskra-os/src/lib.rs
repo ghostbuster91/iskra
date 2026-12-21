@@ -253,7 +253,43 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    use std::cell::RefCell;
     use std::os::unix::ffi::OsStringExt;
+    use std::sync::OnceLock;
+
+    static ARG_MAX: OnceLock<usize> = OnceLock::new();
+
+    thread_local! {
+        /// Reused buffer for `KERN_PROCARGS2` so repeated `process_name` queries (e.g. on
+        /// passthrough keys and layout snapshots) do not repeatedly allocate/unmap `ARG_MAX` bytes.
+        static PROCARGS_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn arg_max() -> Option<usize> {
+        if let Some(&n) = ARG_MAX.get() {
+            return Some(n);
+        }
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        // SAFETY: `val` is valid for writes of `len` bytes, and `mib` names an integer.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&raw mut val).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let n = usize::try_from(val).ok().filter(|&n| n > 0)?;
+        let _ = ARG_MAX.set(n);
+        Some(n)
+    }
 
     pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
         let fd = stream.as_raw_fd();
@@ -323,52 +359,34 @@ mod imp {
             .or_else(|| executable_name(pid))
     }
 
-    /// `argv[0]` of `pid`, from `KERN_PROCARGS2`: the argument count, the executable's path,
-    /// padding, then the arguments, each NUL-terminated.
+    /// `argv[0]` of `pid`, from `KERN_PROCARGS2`.
     fn argv0(pid: i32) -> Option<String> {
-        let mut arg_max: libc::c_int = 0;
-        let mut len = std::mem::size_of::<libc::c_int>();
-        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-        // SAFETY: `arg_max` is valid for writes of `len` bytes, and `mib` names an integer.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                (&raw mut arg_max).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
-        // Zeroed pages are not touched until the kernel writes to them.
-        let mut buf = vec![0u8; usize::try_from(arg_max).ok()?];
-        let mut len = buf.len();
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        // SAFETY: `buf` is valid for writes of `len` bytes.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
-        let (argc, rest) = buf.get(..len)?.split_first_chunk::<4>()?;
-        if i32::from_ne_bytes(*argc) < 1 {
-            return None;
-        }
-        let after_path = rest.get(rest.iter().position(|&b| b == 0)?..)?;
-        let args = after_path.get(after_path.iter().position(|&b| b != 0)?..)?;
-        let end = args.iter().position(|&b| b == 0).unwrap_or(args.len());
-        String::from_utf8(args.get(..end)?.to_vec()).ok()
+        let cap = arg_max()?;
+        PROCARGS_BUF.with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if buf.len() < cap {
+                buf.resize(cap, 0);
+            }
+            let mut len = buf.len();
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+            // SAFETY: `buf` is valid for writes of `len` bytes.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            parse_procargs2_argv0(buf.get(..len)?)
+        })
     }
 
     fn executable_name(pid: i32) -> Option<String> {
@@ -492,6 +510,20 @@ mod imp {
             .map(|p| p.unsigned_abs())
             .collect()
     }
+}
+
+/// `argv[0]` from a macOS `KERN_PROCARGS2` buffer: the argument count, the executable's path,
+/// NUL padding, then the arguments, each NUL-terminated.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_procargs2_argv0(bytes: &[u8]) -> Option<String> {
+    let (argc, rest) = bytes.split_first_chunk::<4>()?;
+    if i32::from_ne_bytes(*argc) < 1 {
+        return None;
+    }
+    let after_path = rest.get(rest.iter().position(|&b| b == 0)?..)?;
+    let args = after_path.get(after_path.iter().position(|&b| b != 0)?..)?;
+    let end = args.iter().position(|&b| b == 0).unwrap_or(args.len());
+    String::from_utf8(args.get(..end)?.to_vec()).ok()
 }
 
 /// The name a program was started as, from its `argv[0]`: the file name without its directory
@@ -628,6 +660,25 @@ mod tests {
         assert_eq!(invoked_name("tmux: server (/tmp/tmux-501/default)"), None);
         assert_eq!(invoked_name(""), None);
         assert_eq!(invoked_name("/usr/bin/"), None);
+    }
+
+    #[test]
+    fn procargs2_extracts_argv0_past_exec_path_and_padding() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/nix/store/abc-coreutils/bin/coreutils\0\0\0");
+        buf.extend_from_slice(b"/run/current-system/sw/bin/sleep\0");
+        buf.extend_from_slice(b"30\0");
+        assert_eq!(
+            parse_procargs2_argv0(&buf).as_deref(),
+            Some("/run/current-system/sw/bin/sleep")
+        );
+
+        let mut empty_argc = Vec::new();
+        empty_argc.extend_from_slice(&0i32.to_ne_bytes());
+        empty_argc.extend_from_slice(b"/bin/sh\0sh\0");
+        assert_eq!(parse_procargs2_argv0(&empty_argc), None);
+        assert_eq!(parse_procargs2_argv0(&[0, 1]), None);
     }
 
     #[test]
