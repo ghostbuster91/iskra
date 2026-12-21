@@ -6,7 +6,8 @@ This document is the map: the design goals and how the processes and crates fit 
 
 - [docs/adr/](adr/README.md): architecture decision records
 - [docs/performance.md](performance.md): every latency and throughput optimization, and the invariants that must not regress
-- [docs/primitives.md](primitives.md): the foundational-primitives philosophy and the comparison with Rex
+- [docs/primitives.md](primitives.md): the foundational-primitives philosophy
+- [docs/comparison.md](comparison.md): how `iskra` differs from Rex, Muxy, tuios and other similar projects
 - [docs/workflows.md](workflows.md): agent status, the sidebar, `iskra wt`, Neovim and the CLI, from the user's side
 - [docs/install.md](install.md), [docs/configuration.md](configuration.md), [docs/keybindings.md](keybindings.md): installing, configuring and the default shortcuts
 
