@@ -24,11 +24,11 @@ use iskra_lua::{
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
-    ServerMsg, TabId, TabOverview, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEvent, WireEventKind, WireHostOp, WireImageEncoding, WireKeyAction,
-    WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote,
-    WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
-    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    ServerMsg, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus,
+    WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireHostOp, WireImageEncoding,
+    WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent,
+    WireNote, WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply,
+    WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -52,6 +52,7 @@ use crate::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, config_action_to_local,
     is_modifier_key, to_wire_key_event, translate_mods,
 };
+use crate::links;
 use crate::notes;
 use crate::notify::{Notification, NotifierEvent, Urgency};
 use crate::palette::{
@@ -156,6 +157,8 @@ pub enum PendingRequest {
     SetSessionCwd(ServerId),
     /// The file a clicked path names, to open in the editor.
     LocateForEditor,
+    /// The sessions of this server, to find the pane a link names.
+    PaneLink(ServerId, PaneId),
 }
 
 /// The window asked another server (or the shown one, after its connection came back) for a
@@ -1908,7 +1911,7 @@ impl AppCore {
                     row,
                     start_col,
                     end_col,
-                    uri,
+                    label: links::describe(&uri),
                     modifier,
                 });
                 if self.hovered_link != next {
@@ -2094,16 +2097,20 @@ impl AppCore {
             );
             return;
         };
-        // A popup keeps the focus over every tab of its session.
-        if server == shown
-            && session == self.session_name
-            && self.has_live_session()
-            && self.has_floating_popup()
-        {
+        if self.popup_covers(server, &session) {
             self.show_toast("Last pane", "Close the popup first", Duration::from_secs(2));
             return;
         }
         self.focus_pane_on(server, &session, pane);
+    }
+
+    /// Whether `session` of `server` is on screen with a popup open, which keeps the focus over
+    /// every tab of its session.
+    fn popup_covers(&self, server: ServerId, session: &str) -> bool {
+        server == self.servers.shown
+            && session == self.session_name
+            && self.has_live_session()
+            && self.has_floating_popup()
     }
 
     /// Whether the shown server is currently showing a live session this window is attached to.
@@ -2235,7 +2242,8 @@ impl AppCore {
                     | PendingRequest::SwitchSession(_)
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
-                    | PendingRequest::LocateForEditor => true,
+                    | PendingRequest::LocateForEditor
+                    | PendingRequest::PaneLink(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
@@ -3627,12 +3635,8 @@ impl AppCore {
                             }
                             None => {}
                         }
-                    } else if let Some(url) = uri
-                        && flash::is_openable_url(&url)
-                    {
-                        self.effects.push(PlatformEffect::OpenUrl(url.clone()));
-                        let preview: String = url.chars().take(48).collect();
-                        self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                    } else if let Some(uri) = uri {
+                        self.open_clicked_link(uri);
                     }
                 } else if (self.link_modifier_held() || self.path_modifier_held())
                     && self.last_link_query == Some((pane, row, col))
@@ -3659,7 +3663,7 @@ impl AppCore {
                             row,
                             start_col,
                             end_col,
-                            uri: u,
+                            label: links::describe(&u),
                             modifier,
                         });
                     } else {
@@ -4348,7 +4352,92 @@ impl AppCore {
                 }
                 _ => {}
             },
+            PendingRequest::PaneLink(server, pane) => match reply {
+                WireReply::Overview(sessions) => self.follow_pane_link(server, pane, &sessions),
+                WireReply::Error { message } => {
+                    self.show_toast("Link not opened", message, Duration::from_millis(2600));
+                }
+                _ => {}
+            },
         }
+    }
+
+    /// Open `uri`, shown in a pane of the shown server: go to the pane it names, or hand it to
+    /// the desktop. `false` when it is neither's.
+    fn open_link(&mut self, uri: &str) -> bool {
+        if let Some(pane) = links::linked_pane(uri) {
+            self.request(
+                WireRequest::GetOverview,
+                PendingRequest::PaneLink(self.servers.shown, pane),
+            );
+            return true;
+        }
+        if !links::is_openable_url(uri) {
+            return false;
+        }
+        self.effects.push(PlatformEffect::OpenUrl(uri.to_string()));
+        let preview: String = uri.chars().take(48).collect();
+        self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+        true
+    }
+
+    /// Open the clicked link `uri`. One that no program is trusted with (`javascript:`, an
+    /// application's own scheme) goes on the clipboard instead.
+    fn open_clicked_link(&mut self, uri: String) {
+        if self.open_link(&uri) {
+            return;
+        }
+        if links::has_hidden_chars(&uri) {
+            self.show_toast(
+                "Link not opened",
+                "its address has blanks or control characters in it",
+                Duration::from_millis(2600),
+            );
+            return;
+        }
+        let preview: String = uri.chars().take(48).collect();
+        self.show_toast(
+            "Link copied, not opened",
+            preview,
+            Duration::from_millis(2600),
+        );
+        self.set_clipboard_text(uri);
+    }
+
+    /// The desktop did not open `url` ([`PlatformEffect::OpenUrl`]), for `reason`.
+    pub fn link_open_failed(&mut self, url: String, reason: &str) {
+        self.show_toast(
+            "Link not opened",
+            format!("{reason}. The address is on your clipboard"),
+            Duration::from_secs(4),
+        );
+        self.set_clipboard_text(url);
+    }
+
+    /// Go to the pane `id` that a link names, found in the `sessions` of `server`.
+    fn follow_pane_link(&mut self, server: ServerId, id: PaneId, sessions: &[SessionOverview]) {
+        let found = sessions.iter().find_map(|s| {
+            let tiled = s.tabs.iter().flat_map(|t| &t.panes);
+            let pane = tiled.chain(&s.floating).find(|p| p.id == id)?;
+            Some((s, pane))
+        });
+        let Some((session, pane)) = found else {
+            self.show_toast(
+                "Link not opened",
+                format!("pane {} is gone", id.0),
+                Duration::from_millis(2600),
+            );
+            return;
+        };
+        if !pane.floating && self.popup_covers(server, &session.name) {
+            self.show_toast(
+                "Link not opened",
+                "Close the popup first",
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        self.focus_pane_on(server, &session.name, id);
     }
 
     /// Close `target` of `server` as `[terminal] confirm_close` says: at once, after asking, or
@@ -5407,10 +5496,8 @@ impl AppCore {
             }
             HintAction::Open => {
                 self.copy_mode = None;
-                if flash::is_openable_url(&text) {
-                    self.effects.push(PlatformEffect::OpenUrl(text.clone()));
-                    let preview: String = text.chars().take(48).collect();
-                    self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                if self.open_link(&text) {
+                    // A pane of this window, or the desktop, has it.
                 } else if text.contains('/') {
                     // File and Nix store paths: a file goes to this tab's Neovim, a directory
                     // is entered with `cd` in `origin`. The reply focuses the editor, or falls
@@ -7670,9 +7757,7 @@ impl AppCore {
                         .get(&pane)
                         .and_then(|f| flash::plain_url_at(f, row, col))
                     {
-                        self.effects.push(PlatformEffect::OpenUrl(url.clone()));
-                        let preview: String = url.chars().take(48).collect();
-                        self.show_toast("Opened URL", preview, Duration::from_millis(1600));
+                        self.open_clicked_link(url);
                         return;
                     }
                 }

@@ -86,7 +86,9 @@ export SHELL=/bin/sh PS1='$ '
 export ISKRA_SOCKET="$RUN/iskra.sock"
 export ISKRA_CONFIG="$RUN/config.toml"
 mkdir -p "$RUN/bin"
-printf '#!/bin/sh\necho "$@" >> "%s/xdg-open.log"\n' "$RUN" > "$RUN/bin/xdg-open"
+# It fails for an address with `no-browser` in it, as xdg-open does with nothing to open it.
+printf '#!/bin/sh\necho "$@" >> "%s/xdg-open.log"\ncase $1 in *no-browser*) exit 3 ;; esac\n' "$RUN" \
+  > "$RUN/bin/xdg-open"
 chmod +x "$RUN/bin/xdg-open"
 export PATH="$RUN/bin:$PATH"
 
@@ -243,6 +245,12 @@ sleep 0.3
 check "a bare click opens nothing" bash -c "! grep -qF '$url' '$RUN/xdg-open.log' 2>/dev/null"
 K ptr:move:80,400 mods:ctrl sleep:150 ptr:move:100,400 sleep:150 ptr:click mods:none
 check "ctrl+click opens the URL" until_true xdg_opened "$url"
+
+url=https://example.org/e2e/no-browser
+fill_screen "$url"
+wl-copy --clear
+K ptr:move:80,400 mods:ctrl sleep:150 ptr:move:100,400 sleep:150 ptr:click mods:none
+check "an address xdg-open fails on is copied" until_true clipboard_is "$url"
 
 K key:ctrl+l 'type:clear; seq 1 300' key:enter
 until_true on_screen 300

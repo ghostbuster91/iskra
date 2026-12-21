@@ -18,13 +18,7 @@ use iskra_config::FlashScope;
 use iskra_proto::PaneId;
 use iskra_vt::{Cell, CellWidth, Frame, ROW_DECOR_LINE};
 
-/// URI schemes that `iskra-gui` is allowed to hand to `xdg-open`.
-pub const OPENABLE_URL_SCHEMES: &[&str] = &["https://", "http://", "file://", "mailto:"];
-
-/// Returns `true` when `uri` uses an allowed external-opener scheme.
-pub fn is_openable_url(uri: &str) -> bool {
-    OPENABLE_URL_SCHEMES.iter().any(|s| uri.starts_with(s))
-}
+use crate::links::{PANE_LINK_PREFIX, is_openable_url, linked_pane};
 
 /// Home-row prioritized single-key label alphabet (lowercase first, uppercase overflow).
 const FLASH_LABELS: &[char] = &[
@@ -704,12 +698,18 @@ fn scan_row_osc8_spans(frame: &Frame, row: u16) -> Vec<(u16, u16, String)> {
     spans
 }
 
-/// Return `(start_col, end_col, url)` for an openable plain-text URL covering `(row, col)` on
-/// `frame`, or `None` if the cell is not inside an openable URL. The URL is whole even when a
-/// soft wrap splits it over rows; the columns are the part of it on `row`.
+/// Return `(start_col, end_col, url)` for a plain-text URL covering `(row, col)` on `frame` that a
+/// click opens: one for the desktop, or a link to a pane. The URL is whole even when a soft wrap
+/// splits it over rows; the columns are the part of it on `row`.
 pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, String)> {
     token_at(frame, row, col, |text| {
-        scan_row_urls(text, OPENABLE_URL_SCHEMES)
+        scan_row_urls(text)
+            .into_iter()
+            .filter(|&(b0, b1)| {
+                let url = &text[b0..b1];
+                is_openable_url(url) || linked_pane(url).is_some()
+            })
+            .collect()
     })
 }
 
@@ -878,23 +878,27 @@ fn assign_hint_labels(targets: &mut [FlashTarget]) {
     }
 }
 
-const HINT_URL_SCHEMES: &[&str] = &[
-    "https://", "http://", "ftp://", "file://", "ssh://", "mailto:",
+/// What a URL in plain text starts with.
+const URL_SCHEMES: &[&str] = &[
+    "https://",
+    "http://",
+    "ftps://",
+    "ftp://",
+    "file://",
+    "ssh://",
+    "mailto:",
+    PANE_LINK_PREFIX,
 ];
 
-/// Scan a single line for non-overlapping URLs matching `schemes`, preferring longer spans.
-fn scan_row_urls(line: &str, schemes: &[&str]) -> Vec<(usize, usize)> {
+/// Scan a single line for non-overlapping URLs, preferring longer spans.
+fn scan_row_urls(line: &str) -> Vec<(usize, usize)> {
     let bytes = line.as_bytes();
     let mut raw: Vec<(usize, usize)> = Vec::new();
-    for scheme in schemes {
+    for scheme in URL_SCHEMES {
         let mut search_from = 0usize;
         while let Some(rel) = line[search_from..].find(scheme) {
             let start = search_from + rel;
-            let mut end = start + scheme.len();
-            while end < bytes.len() && is_url_byte(bytes[end]) {
-                end += 1;
-            }
-            end = trim_url_tail(line, start, end);
+            let end = trim_url_tail(line, start, url_end(bytes, start + scheme.len()));
             if end > start + scheme.len() {
                 raw.push((start, end));
             }
@@ -918,7 +922,7 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
     let bytes = line.as_bytes();
 
     // 1. URLs (priority 10)
-    for (start, end) in scan_row_urls(line, HINT_URL_SCHEMES) {
+    for (start, end) in scan_row_urls(line) {
         candidates.push((start, end, 10, HintKind::Url));
     }
 
@@ -1014,6 +1018,29 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
 
 fn is_url_byte(b: u8) -> bool {
     b > 0x20 && b < 0x7F && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'|')
+}
+
+/// Where the URL whose scheme ends at `from` ends: at the first byte no URL has, or at a `)` or
+/// `]` that it did not open itself. So `[![x](https://a/b.svg)](https://a/c)` has two URLs, and
+/// `https://en.wikipedia.org/wiki/Go_(language)` is one.
+fn url_end(bytes: &[u8], from: usize) -> usize {
+    let (mut parens, mut brackets) = (0usize, 0usize);
+    for (at, &b) in bytes.iter().enumerate().skip(from) {
+        let open = match b {
+            b'(' | b')' => &mut parens,
+            b'[' | b']' => &mut brackets,
+            _ if is_url_byte(b) => continue,
+            _ => return at,
+        };
+        if matches!(b, b'(' | b'[') {
+            *open += 1;
+        } else if *open == 0 {
+            return at;
+        } else {
+            *open -= 1;
+        }
+    }
+    bytes.len()
 }
 
 fn trim_url_tail(line: &str, start: usize, mut end: usize) -> usize {
@@ -1241,6 +1268,34 @@ mod tests {
         }
         f.refresh_row_metadata();
         f
+    }
+
+    #[test]
+    fn a_url_ends_at_a_bracket_it_did_not_open() {
+        let urls = |line: &str| -> Vec<String> {
+            let frame = frame_from_lines(&[line], 120);
+            let mut found: Vec<String> = (0..120)
+                .filter_map(|col| plain_url_at(&frame, 0, col).map(|(_, _, url)| url))
+                .collect();
+            found.dedup();
+            found
+        };
+        assert_eq!(
+            urls("[![x](https://a.example/b.svg)](https://a.example/c)"),
+            ["https://a.example/b.svg", "https://a.example/c"]
+        );
+        assert_eq!(
+            urls("(see https://en.wikipedia.org/wiki/Go_(language)), or http://[::1]:80/a[0]."),
+            [
+                "https://en.wikipedia.org/wiki/Go_(language)",
+                "http://[::1]:80/a[0]"
+            ]
+        );
+        // A pane's address is a link, one that names no pane is only text.
+        assert_eq!(
+            urls("build in iskra://pane/42, not iskra://pane/x or ssh://host"),
+            ["iskra://pane/42"]
+        );
     }
 
     #[test]

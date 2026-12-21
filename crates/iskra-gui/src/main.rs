@@ -12,7 +12,7 @@ use iskra_gui::app::{
     AgentSendPrepared, AppCore, AppInit, ThemeWorkerEvent, Toast, initial_window_title,
 };
 use iskra_gui::client::{ServerClient, find_sibling_binary};
-use iskra_gui::flash;
+use iskra_gui::links;
 use iskra_gui::notify::NotifierEvent;
 use iskra_gui::pasted::{self, Pasted, PastedKind};
 use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
@@ -102,6 +102,8 @@ struct App {
     notifier: DesktopNotifier,
     /// Outcomes of agent interop CLI runs, delivered back onto the event loop.
     agent_cli_tx: loop_channel::Sender<AgentCliDone>,
+    /// Links the desktop did not open, `(url, reason)`, delivered back onto the event loop.
+    link_failed_tx: loop_channel::Sender<(String, String)>,
     /// Outcomes of `iskra projects` runs for a server, delivered back onto the event loop.
     project_worker_tx: loop_channel::Sender<(ServerId, ProjectWorkerEvent)>,
     /// Outcomes of `iskra remote <host> --detach --batch` for a server (ADR-0029).
@@ -163,7 +165,13 @@ impl App {
             PlatformEffect::SetCursor(icon) => self.apply_cursor(icon),
             PlatformEffect::SetClipboard(text) => self.set_selection(text),
             PlatformEffect::RequestPaste(target) => self.start_paste(target),
-            PlatformEffect::OpenUrl(uri) => spawn_open_url(&uri),
+            PlatformEffect::OpenUrl(url) => {
+                let tx = self.link_failed_tx.clone();
+                let failed = url.clone();
+                links::open("xdg-open", &url, move |reason| {
+                    let _ = tx.send((failed, reason));
+                });
+            }
             PlatformEffect::Notify(notification) => {
                 let tag = notification.tag;
                 if !self.notifier.show(notification)
@@ -1126,15 +1134,6 @@ fn spawn_and_reap(mut cmd: std::process::Command) {
     }
 }
 
-fn spawn_open_url(uri: &str) {
-    if !flash::is_openable_url(uri) {
-        return;
-    }
-    let mut cmd = std::process::Command::new("xdg-open");
-    cmd.arg(uri);
-    spawn_and_reap(cmd);
-}
-
 fn parse_args() -> (String, PathBuf, PathBuf, bool) {
     let mut args = std::env::args().skip(1);
     let mut session = "main".to_string();
@@ -1232,6 +1231,12 @@ fn main() -> std::process::ExitCode {
     let _ = loop_handle.insert_source(agent_cli_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(done) = event {
             app.core.handle_agent_cli_done(done);
+        }
+    });
+    let (link_failed_tx, link_failed_rx) = loop_channel::channel::<(String, String)>();
+    let _ = loop_handle.insert_source(link_failed_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg((url, reason)) = event {
+            app.core.link_open_failed(url, &reason);
         }
     });
     let (project_worker_tx, project_worker_rx) =
@@ -1402,6 +1407,7 @@ fn main() -> std::process::ExitCode {
         config_watcher,
         notifier,
         agent_cli_tx,
+        link_failed_tx,
         project_worker_tx,
         tunnel_tx,
         server_sources: HashMap::new(),

@@ -818,6 +818,14 @@ impl Harness {
         self.pump();
     }
 
+    /// Hold `mods`, with the pointer over a cell of the focused pane, until the next click.
+    pub fn hover(&mut self, row: u16, col: u16, mods: InputMods) {
+        let _ = writeln!(self.transcript, "hover row {row} col {col} {mods:?}");
+        self.state.core.on_modifiers(mods);
+        self.pointer(row, col, PointerKind::Motion);
+        self.pump();
+    }
+
     /// Left-click a cell of the focused pane `times` in a row, holding `mods`.
     pub fn click(&mut self, row: u16, col: u16, times: u8, mods: InputMods) {
         let _ = writeln!(

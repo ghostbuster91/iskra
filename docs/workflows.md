@@ -574,6 +574,31 @@ cannot leave it. To label only the focused pane everywhere:
 scope = "pane"   # default "window"
 ```
 
+### Links, and links to a pane
+
+Hold `Ctrl` (`[mouse] link_modifier`) over a link and it is underlined, with what a click opens in
+the bottom bar; the click opens it. Hint `OPEN` does the same from the keyboard. The desktop's
+handler (`xdg-open`) gets `http`, `https`, `ftp`, `ftps`, `mailto` and `file` addresses, on the
+machine the window is on. When it fails, a toast says so and the address goes on the clipboard. A
+clicked link with any other scheme (`javascript:`, an application's own) is only copied.
+
+A plain URL ends at a `)` or `]` that it did not open itself, so both addresses of a markdown badge
+`[![x](https://a.example/b.svg)](https://a.example/c)` are found, and
+`https://en.wikipedia.org/wiki/Go_(language)` is whole.
+
+**A program can print a link to a pane.** The address is `iskra://pane/<id>`, where `<id>` is the
+pane's `$ISKRA_PANE` (`iskra status` lists them):
+
+```bash
+printf '\e]8;;iskra://pane/%s\e\\go to the build\e]8;;\e\\\n' "$build_pane"
+```
+
+- A click on `iskra://pane/<id>` focuses that pane, in whichever tab or session of the same server
+  it is.
+- The address works as plain text too, for a program that cannot print OSC 8 links.
+- Ids belong to one server, so the link means a pane of the server showing it. A toast says so when
+  the pane is gone.
+
 ### Named commands on a key
 
 A `[commands.<name>]` entry in `config.toml` names a command. Bind a key to `"run:<name>"`, or pick `Command: Run <name>` in the palette:

@@ -208,8 +208,8 @@ pub struct HoveredLink {
     pub row: u16,
     pub start_col: u16,
     pub end_col: u16,
-    /// The URI, or the path as shown.
-    pub uri: String,
+    /// What a click opens: the URI, the path as shown, or the pane a link goes to.
+    pub label: String,
     /// The key held for it.
     pub modifier: ClickModifier,
 }
@@ -3151,12 +3151,12 @@ impl GpuRenderer {
                         format!("{}  ", tags.join(" "))
                     };
                     let status = if let Some(link) = chrome.hovered_link {
-                        let uri = link.uri.as_str();
+                        let label = link.label.as_str();
                         let max_chars = 64usize;
-                        let truncated: String = if uri.chars().count() > max_chars {
-                            format!("{}…", uri.chars().take(max_chars - 1).collect::<String>())
+                        let truncated: String = if label.chars().count() > max_chars {
+                            format!("{}…", label.chars().take(max_chars - 1).collect::<String>())
                         } else {
-                            uri.to_string()
+                            label.to_string()
                         };
                         let modifier = link.modifier.label();
                         format!("{modifier}+click: {truncated}")

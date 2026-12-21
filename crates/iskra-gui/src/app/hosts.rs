@@ -530,7 +530,8 @@ impl AppCore {
             | PendingRequest::Close(s, _)
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
-            | PendingRequest::SetSessionCwd(s) => *s != server,
+            | PendingRequest::SetSessionCwd(s)
+            | PendingRequest::PaneLink(s, _) => *s != server,
             _ => true,
         });
     }

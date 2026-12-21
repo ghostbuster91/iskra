@@ -1126,6 +1126,114 @@ fn a_click_opens_a_link_with_the_modifier_the_config_names() {
     });
 }
 
+/// Print `uri` as an OSC 8 link reading `text` and Ctrl+click it. Returns what the hover label
+/// said it opens.
+fn click_osc8_link(h: &mut Harness, uri: &str, text: &str) -> String {
+    h.type_text(&format!(
+        "printf '\\033]8;;{uri}\\033\\\\%s\\033]8;;\\033\\\\\\n' {text}\n"
+    ));
+    h.wait_line(text);
+    let (row, col) = h.locate_line(text);
+    let ctrl = InputMods {
+        ctrl: true,
+        ..InputMods::default()
+    };
+    h.hover(row, col + 1, ctrl);
+    let label = h.wait_until("the hover label", |core, _| {
+        core.hovered_link.as_ref().map(|l| l.label.clone())
+    });
+    h.click(row, col + 1, 1, ctrl);
+    label
+}
+
+#[test]
+fn a_link_to_a_pane_goes_to_it_in_another_tab_or_session() {
+    let mut h = Harness::start("a_link_to_a_pane_goes_to_it_in_another_tab_or_session");
+    let first = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("c");
+    let second = h.wait_until("a second tab", |core, _| {
+        core.focused_pane.filter(|p| *p != first)
+    });
+    let ServerMsg::PaneCreated { pane: other, .. } = h.cli_request(&ClientMsg::NewSession {
+        name: "build".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: None,
+        command: Vec::new(),
+        pinned: false,
+        hidden: false,
+    }) else {
+        panic!("no session made");
+    };
+
+    // Under the pointer the link says where it goes, whatever its text says.
+    let label = click_osc8_link(&mut h, &format!("iskra://pane/{}", first.0), "to-the-first");
+    assert_eq!(label, format!("go to pane {}", first.0));
+    h.wait_until("the first tab's pane", |core, _| {
+        (core.focused_pane == Some(first)).then_some(())
+    });
+
+    // As plain text it is a link too, and so is it for hints.
+    let link = format!("iskra://pane/{}", second.0);
+    h.type_text(&format!("echo {link}\n"));
+    h.wait_line(&link);
+    let label = start_hints(&mut h, HintAction::Open, first, &link);
+    h.type_text(&label);
+    h.wait_until("the second tab's pane", |core, _| {
+        (core.focused_pane == Some(second)).then_some(())
+    });
+
+    click_osc8_link(&mut h, &format!("iskra://pane/{}", other.0), "to-the-build");
+    h.wait_until("the pane in the other session", |core, _| {
+        (core.session_name == "build" && core.focused_pane == Some(other)).then_some(())
+    });
+
+    click_osc8_link(&mut h, "iskra://pane/9999", "to-nowhere");
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert_eq!(why, "pane 9999 is gone");
+    assert_eq!(h.core().focused_pane, Some(other));
+    assert!(
+        !h.effects()
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::OpenUrl(_))),
+        "the desktop is never handed a pane's address"
+    );
+}
+
+#[test]
+fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
+    let mut h =
+        Harness::start("a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard");
+    let app_link = "vscode://file/tmp/x";
+    click_osc8_link(&mut h, app_link, "an-app-link");
+    h.wait_until("the address on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&app_link).then_some(())
+    });
+    wait_toast(&mut h, "Link copied, not opened");
+    assert!(
+        !h.effects()
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::OpenUrl(_)))
+    );
+
+    // What the shell reports when `xdg-open` fails.
+    let url = "https://example.org/e2e/no-browser";
+    click_osc8_link(&mut h, url, "a-web-link");
+    h.wait_until("the link handed to the desktop", |_, effects| {
+        effects
+            .contains(&PlatformEffect::OpenUrl(url.to_string()))
+            .then_some(())
+    });
+    h.core_mut()
+        .link_open_failed(url.to_string(), "xdg-open failed (exit status: 3)");
+    h.wait_until("its address on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&url).then_some(())
+    });
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert!(why.contains("exit status: 3"), "{why}");
+}
+
 /// Neovim with no user config that keeps its files in the test's directory, as an argv.
 fn clean_nvim(h: &Harness) -> Vec<String> {
     let mut argv = vec!["env".to_string()];

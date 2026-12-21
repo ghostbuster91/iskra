@@ -67,6 +67,9 @@ iskra new-tab --name logs -b -- journalctl -f                # a new tab
 for short commands whose output only you need; use a pane when the user benefits from seeing it,
 or when it runs long or interactively.
 
+To point the user at a pane without moving their focus, print its address, `iskra://pane/42`: a
+Ctrl+click on it goes there.
+
 Type into another pane:
 
 ```bash

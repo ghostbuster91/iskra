@@ -30,7 +30,7 @@ Direct and leader bindings also work inside Vi Copy Mode (switching panes or tab
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
 | `Ctrl+Shift+R` | Reload Config |
 | `Ctrl+Shift+O` | Toggle Diagnostic Overlay |
-| `Ctrl`+click | Open the link under the pointer (an OSC 8 hyperlink or a plain URL), which is underlined while the key is held. Another key: `[mouse] link_modifier = "alt"`, `"shift"` or `"super"` |
+| `Ctrl`+click | Open the link under the pointer (an OSC 8 hyperlink or a plain URL, also one [to a pane](workflows.md#links-and-links-to-a-pane)), which is underlined while the key is held. Another key: `[mouse] link_modifier = "alt"`, `"shift"` or `"super"` |
 | `Shift`+click | Open the file path under the pointer in Neovim, in a popup, at its `:line`. Another key: `[mouse] path_modifier`; another editor or place: `[editor]` |
 
 ## Leader Sequences (`Ctrl+b`, then key)
