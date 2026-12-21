@@ -233,7 +233,8 @@ pub enum ShellEffect {
     SetClipboard(String),
     RequestPaste(PasteTarget),
     Notify(Notification),
-    CloseNotification(u32),
+    /// The AppKit shell has no way to close a notification, so it never reads the id.
+    CloseNotification(#[cfg_attr(target_os = "macos", allow(dead_code))] u32),
     Window(WindowOp),
     WatchConfigFiles(Vec<PathBuf>),
     WatchServer(ServerId),
