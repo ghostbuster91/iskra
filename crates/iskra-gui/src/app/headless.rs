@@ -516,6 +516,11 @@ impl Harness {
         screen_of(&self.state.core)
     }
 
+    /// `pane` as the GUI has decoded it, one line per row, trailing blanks trimmed.
+    pub fn pane_screen(&self, pane: PaneId) -> String {
+        pane_text(&self.state.core, pane)
+    }
+
     /// Wait until the focused pane's screen satisfies `pred`.
     pub fn wait_screen(&mut self, what: &str, mut pred: impl FnMut(&str) -> bool) {
         self.wait_until(what, |core, _| pred(&screen_of(core)).then_some(()));

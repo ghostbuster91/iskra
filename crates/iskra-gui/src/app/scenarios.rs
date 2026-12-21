@@ -605,6 +605,17 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     h.wait_until("focus back on the fakevim pane", |core, _| {
         (core.focused_pane == Some(right)).then_some(())
     });
+
+    // While Copy Mode is open in a passthrough pane, Alt+Left moves focus instead of leaking
+    // into the program.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode in fakevim pane", |core, _| {
+        (core.copy_mode.as_ref()?.pane == right).then_some(())
+    });
+    h.key("alt+left");
+    h.wait_until("focus back on shell pane from copy mode", |core, _| {
+        (core.focused_pane == Some(left) && core.copy_mode.is_none()).then_some(())
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4629,6 +4640,98 @@ fn copy_mode_holds_the_view_while_output_arrives() {
     h.pump();
     assert_eq!(h.screen(), reading, "the yank took the view away");
     assert!(position(h.core()).is_some());
+}
+
+#[test]
+fn switching_panes_from_copy_mode_exits_copy_mode_and_keeps_scroll_position() {
+    let mut h =
+        Harness::start("switching_panes_from_copy_mode_exits_copy_mode_and_keeps_scroll_position");
+    let left = h.core().focused_pane.expect("attached");
+    h.type_text("seq 1 300; read go; seq 1001 1040\n");
+    h.wait_line("300");
+
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane with focus", |core, _| {
+        (core.layout.as_ref()?.panes.len() == 2).then_some(())?;
+        core.focused_pane.filter(|p| *p != left)
+    });
+
+    // Focus left, enter copy mode, and scroll up into history.
+    h.key("alt+left");
+    h.wait_until("focus on left", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode on left", |core, _| {
+        (core.copy_mode.as_ref()?.pane == left).then_some(())
+    });
+    let before_off = h.core().pane_scrollbars[&left].offset;
+    h.key("ctrl+u");
+    h.wait_until("left scrolled back", |core, _| {
+        (core.pane_scrollbars.get(&left)?.offset < before_off).then_some(())
+    });
+    let after_u = h.core().pane_scrollbars[&left].offset;
+
+    // Leader pressed twice sends the prefix key to copy mode (`Ctrl+b` vi page-up).
+    h.key("ctrl+b");
+    assert!(
+        h.core().keys.is_leader_active(),
+        "leader activates in copy mode"
+    );
+    h.key("ctrl+b");
+    assert!(!h.core().keys.is_leader_active());
+    h.wait_until("left paged further up", |core, _| {
+        (core.pane_scrollbars.get(&left)?.offset < after_u).then_some(())
+    });
+    let reading_left = h.pane_screen(left);
+    let reading_off = h.core().pane_scrollbars[&left].offset;
+
+    // Direct pane focus (`Alt+Right`) switches to right, exits copy mode, and preserves left's
+    // scroll position even while new output arrives in left.
+    h.key("alt+right");
+    h.wait_until("focus moved to right and copy mode closed", |core, _| {
+        (core.focused_pane == Some(right) && core.copy_mode.is_none()).then_some(())
+    });
+    let before_total = h.core().pane_scrollbars[&left].total;
+    let reply = h.cli_request(&ClientMsg::SendText {
+        pane: left,
+        text: "\n".to_string(),
+        refuse_if_waiting: false,
+        bracketed: false,
+        require_bracketed: false,
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("new output arrived in left", |core, _| {
+        (core.pane_scrollbars.get(&left)?.total >= before_total + 40).then_some(())
+    });
+    assert_eq!(
+        h.pane_screen(left),
+        reading_left,
+        "left's scroll position stayed put after switching away from copy mode"
+    );
+    assert_eq!(h.core().pane_scrollbars[&left].offset, reading_off);
+
+    // Typing works normally in right.
+    h.type_text("echo right-is-live\n");
+    h.wait_line("right-is-live");
+
+    // Leader pane focus (`Ctrl+b h`) also switches panes from copy mode.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode on right", |core, _| {
+        (core.copy_mode.as_ref()?.pane == right).then_some(())
+    });
+    h.key("ctrl+b");
+    assert!(h.core().keys.is_leader_active());
+    h.key("h");
+    h.wait_until("focus back on left and copy mode closed", |core, _| {
+        (core.focused_pane == Some(left) && core.copy_mode.is_none()).then_some(())
+    });
+    assert_eq!(
+        h.pane_screen(left),
+        reading_left,
+        "left kept its scroll position on return"
+    );
 }
 
 // ---- One window, several servers (ADR-0029) ---------------------------------------------------

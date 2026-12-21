@@ -6,6 +6,8 @@ Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"
 
 While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is.
 
+Direct and leader bindings also work inside Vi Copy Mode (switching panes or tabs exits Copy Mode while keeping the old pane's scroll position; pressing the leader twice sends it to Copy Mode, e.g. `Ctrl+b Ctrl+b` for vi page-up).
+
 ## Direct
 
 | Shortcut | Action |

@@ -260,6 +260,82 @@ impl CopyMode {
         cm
     }
 
+    /// Start a flash jump prompt inside an active Copy Mode session (preserving cursor/selection).
+    pub fn start_flash(
+        &mut self,
+        frame: &Frame,
+        sb: WireScrollbar,
+        scope: FlashScope,
+        peers: &[FlashView<'_>],
+    ) {
+        let scope = if self.visual.is_some() {
+            FlashScope::Pane
+        } else {
+            scope
+        };
+        let views = self.flash_views(scope, frame, sb, peers);
+        self.search.editing = false;
+        self.pending_g = false;
+        self.pending_find = None;
+        self.flash = Some(FlashSession::new_search(&views, scope));
+        self.entered_for_prompt = false;
+    }
+
+    /// Start editing a scrollback search inside an active Copy Mode session.
+    pub fn start_search(&mut self, backward: bool) {
+        self.flash = None;
+        self.pending_g = false;
+        self.pending_find = None;
+        self.search.editing = true;
+        self.search.backward = backward;
+        self.search.query.clear();
+        self.entered_for_prompt = false;
+    }
+
+    /// Start hint labels inside an active Copy Mode session. Returns `false` if no targets exist.
+    pub fn start_hints(
+        &mut self,
+        frame: &Frame,
+        sb: WireScrollbar,
+        scope: FlashScope,
+        peers: &[FlashView<'_>],
+        action: HintAction,
+    ) -> bool {
+        let scope = if self.visual.is_some() {
+            FlashScope::Pane
+        } else {
+            scope
+        };
+        let views = self.flash_views(scope, frame, sb, peers);
+        let hints = FlashSession::new_hints(&views, scope, action);
+        if hints.targets.is_empty() {
+            return false;
+        }
+        self.search.editing = false;
+        self.pending_g = false;
+        self.pending_find = None;
+        self.flash = Some(hints);
+        self.entered_for_prompt = false;
+        true
+    }
+
+    /// Scroll the viewport and cursor together by `delta` rows.
+    pub fn scroll_by(&mut self, delta: isize, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        self.scroll_cursor_by(delta, frame, sb)
+    }
+
+    /// Jump cursor and viewport to the top of scrollback.
+    pub fn scroll_top(&mut self) -> CopyCommand {
+        self.cursor = (0, 0);
+        CopyCommand::ScrollTop
+    }
+
+    /// Jump cursor and viewport to the bottom of scrollback.
+    pub fn scroll_bottom(&mut self, sb: WireScrollbar) -> CopyCommand {
+        self.cursor = (sb.total.saturating_sub(1), 0);
+        CopyCommand::ScrollBottom
+    }
+
     /// Whether the active flash or hint session labels the other visible panes too. Its caller
     /// then owes [`Self::handle_key`] and [`Self::on_frame_updated`] those panes as `peers`.
     pub fn flash_spans_window(&self) -> bool {

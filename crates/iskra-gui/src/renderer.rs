@@ -2997,6 +2997,15 @@ impl GpuRenderer {
                         )
                     };
 
+                    let (badge, badge_bg, badge_fg) = if leader_active {
+                        (
+                            format!(" PREFIX |{badge}"),
+                            colors.leader_bg,
+                            colors.leader_fg,
+                        )
+                    } else {
+                        (badge, badge_bg, badge_fg)
+                    };
                     let badge_w = badge.chars().count() as f32 * m.width;
                     self.instances.push(Instance::solid(
                         cursor_x,

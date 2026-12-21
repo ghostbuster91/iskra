@@ -1942,6 +1942,8 @@ impl AppCore {
             && self.modal.is_none()
             && !self.has_floating_popup()
         {
+            self.copy_mode = None;
+            self.mouse_drag = None;
             self.sidebar.focus_dock(&self.session_name);
             self.request_redraw();
         }
@@ -5341,22 +5343,6 @@ impl AppCore {
         if is_modifier_key(key) {
             return;
         }
-        // Allow `Ctrl+Shift+C` to yank the active Copy Mode visual selection too.
-        if self.modifiers.ctrl
-            && self.modifiers.shift
-            && !self.modifiers.alt
-            && !self.modifiers.logo
-            && key == Key::KeyC
-            && let Some(ref cm) = self.copy_mode
-            && let Some(frame) = self.frames.get(&cm.pane)
-        {
-            let pane = cm.pane;
-            let sb = self.pane_scrollbar(pane, frame);
-            let cmd = cm.yank_or_redraw(frame, sb);
-            self.keys.swallow_release(event.key);
-            self.execute_copy_command(pane, cmd);
-            return;
-        }
         let Some((pane, cmd)) = self.copy_mode.as_mut().and_then(|cm| {
             let pane = cm.pane;
             let frame = self.frames.get(&pane)?;
@@ -6075,10 +6061,6 @@ impl AppCore {
             self.handle_sidebar_key(&event, action);
             return;
         }
-        if self.copy_mode.is_some() {
-            self.handle_copy_mode_key(&event, action);
-            return;
-        }
         let was_leader = self.keys.is_leader_active();
         let disposition = self.keys.process(&event, &self.modifiers, action);
         if self.debug_keys {
@@ -6111,7 +6093,9 @@ impl AppCore {
                 }
                 // A direct (non-leader) focus/resize key goes to the pane instead when its
                 // program is in `[keys] passthrough`; the server decides (ADR-0020).
+                // Copy mode owns input for the pane, so pane navigation never passes through.
                 let passthrough = (!was_leader
+                    && self.copy_mode.is_none()
                     && matches!(local, LocalAction::FocusDir(_) | LocalAction::ResizeDir(_))
                     && !self.config.keys.passthrough.is_empty())
                 .then(|| WirePassthrough {
@@ -6127,6 +6111,10 @@ impl AppCore {
                 }
                 if self.sidebar.captures_keys() {
                     self.handle_sidebar_key(&event, action);
+                    return;
+                }
+                if self.copy_mode.is_some() {
+                    self.handle_copy_mode_key(&event, action);
                     return;
                 }
             }
@@ -6271,22 +6259,54 @@ impl AppCore {
             }
             LocalAction::ScrollUp(d) | LocalAction::ScrollDown(d) => {
                 if let Some(pane) = self.focused_pane {
-                    self.send(&ClientMsg::Scroll { pane, delta: d });
+                    if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane)
+                        && let Some(frame) = self.frames.get(&pane).cloned()
+                    {
+                        let sb = self.pane_scrollbar(pane, &frame);
+                        if let Some(cm) = self.copy_mode.as_mut() {
+                            let cmd = cm.scroll_by(d, &frame, sb);
+                            self.request_redraw();
+                            self.execute_copy_command(pane, cmd);
+                        }
+                    } else {
+                        self.send(&ClientMsg::Scroll { pane, delta: d });
+                    }
                 }
             }
             LocalAction::ScrollTop if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    self.send(&ClientMsg::ScrollTop { pane });
+                    if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+                        let cmd = cm.scroll_top();
+                        self.request_redraw();
+                        self.execute_copy_command(pane, cmd);
+                    } else {
+                        self.send(&ClientMsg::ScrollTop { pane });
+                    }
                 }
             }
             LocalAction::ScrollBottom if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane {
-                    self.send(&ClientMsg::ScrollBottom { pane });
+                    if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane)
+                        && let Some(frame) = self.frames.get(&pane).cloned()
+                    {
+                        let sb = self.pane_scrollbar(pane, &frame);
+                        if let Some(cm) = self.copy_mode.as_mut() {
+                            let cmd = cm.scroll_bottom(sb);
+                            self.request_redraw();
+                            self.execute_copy_command(pane, cmd);
+                        }
+                    } else {
+                        self.send(&ClientMsg::ScrollBottom { pane });
+                    }
                 }
             }
             LocalAction::JumpPrompt(delta) => {
                 if let Some(pane) = self.focused_pane {
-                    self.send(&ClientMsg::JumpPrompt { pane, delta });
+                    if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane) {
+                        self.start_prompt_jump(pane, delta);
+                    } else {
+                        self.send(&ClientMsg::JumpPrompt { pane, delta });
+                    }
                 }
             }
             LocalAction::AgentCli(kind) if action == WireKeyAction::Press => {
@@ -6443,6 +6463,7 @@ impl AppCore {
             }
             LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane
+                    && self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane)
                     && let Some(frame) = self.frames.get(&pane)
                 {
                     let sb = self.pane_scrollbar(pane, frame);
@@ -6453,13 +6474,19 @@ impl AppCore {
             }
             LocalAction::EnterCopyModeMoving(dir) if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane
-                    && let Some(frame) = self.frames.get(&pane)
+                    && let Some(frame) = self.frames.get(&pane).cloned()
                 {
-                    let sb = self.pane_scrollbar(pane, frame);
-                    let mut cm = CopyMode::enter(pane, frame, sb);
-                    let cmd = cm.step(dir, frame, sb);
+                    let sb = self.pane_scrollbar(pane, &frame);
                     self.mouse_drag = None;
-                    self.copy_mode = Some(cm);
+                    let cmd = if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane)
+                    {
+                        cm.step(dir, &frame, sb)
+                    } else {
+                        let mut cm = CopyMode::enter(pane, &frame, sb);
+                        let cmd = cm.step(dir, &frame, sb);
+                        self.copy_mode = Some(cm);
+                        cmd
+                    };
                     self.request_redraw();
                     self.execute_copy_command(pane, cmd);
                 }
@@ -6472,8 +6499,12 @@ impl AppCore {
                     let peers = flash_peers(self.layout.as_ref(), &self.frames, pane);
                     let scope = self.config.flash.scope;
                     self.mouse_drag = None;
-                    self.copy_mode =
-                        Some(CopyMode::enter_with_flash(pane, frame, sb, scope, &peers));
+                    if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+                        cm.start_flash(frame, sb, scope, &peers);
+                    } else {
+                        self.copy_mode =
+                            Some(CopyMode::enter_with_flash(pane, frame, sb, scope, &peers));
+                    }
                     self.request_redraw();
                 }
             }
@@ -6483,7 +6514,11 @@ impl AppCore {
                 {
                     let sb = self.pane_scrollbar(pane, frame);
                     self.mouse_drag = None;
-                    self.copy_mode = Some(CopyMode::enter_with_search(pane, frame, sb, true));
+                    if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+                        cm.start_search(true);
+                    } else {
+                        self.copy_mode = Some(CopyMode::enter_with_search(pane, frame, sb, true));
+                    }
                     self.request_redraw();
                 }
             }
@@ -6493,25 +6528,45 @@ impl AppCore {
                 {
                     let sb = self.pane_scrollbar(pane, frame);
                     let peers = flash_peers(self.layout.as_ref(), &self.frames, pane);
-                    let cm = CopyMode::enter_with_hints(
-                        pane,
-                        frame,
-                        sb,
-                        self.config.flash.scope,
-                        &peers,
-                        HintAction::Yank,
-                    );
-                    if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
-                        let body = if cm.flash_spans_window() {
-                            "No targets in this window"
+                    let scope = self.config.flash.scope;
+                    if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+                        let used_scope = if cm.visual.is_some() {
+                            iskra_config::FlashScope::Pane
                         } else {
-                            "No targets in focused pane"
+                            scope
                         };
-                        self.show_toast("Hints", body, Duration::from_millis(1200));
+                        if !cm.start_hints(frame, sb, used_scope, &peers, HintAction::Yank) {
+                            let body = if used_scope == iskra_config::FlashScope::Window {
+                                "No targets in this window"
+                            } else {
+                                "No targets in focused pane"
+                            };
+                            self.show_toast("Hints", body, Duration::from_millis(1200));
+                        } else {
+                            self.mouse_drag = None;
+                            self.request_redraw();
+                        }
                     } else {
-                        self.mouse_drag = None;
-                        self.copy_mode = Some(cm);
-                        self.request_redraw();
+                        let cm = CopyMode::enter_with_hints(
+                            pane,
+                            frame,
+                            sb,
+                            scope,
+                            &peers,
+                            HintAction::Yank,
+                        );
+                        if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
+                            let body = if cm.flash_spans_window() {
+                                "No targets in this window"
+                            } else {
+                                "No targets in focused pane"
+                            };
+                            self.show_toast("Hints", body, Duration::from_millis(1200));
+                        } else {
+                            self.mouse_drag = None;
+                            self.copy_mode = Some(cm);
+                            self.request_redraw();
+                        }
                     }
                 }
             }
@@ -6531,6 +6586,8 @@ impl AppCore {
             }
             LocalAction::FocusSidebar if action == WireKeyAction::Press => {
                 if !(self.has_live_session() && self.has_floating_popup()) {
+                    self.copy_mode = None;
+                    self.mouse_drag = None;
                     let was_open = self.sidebar.open;
                     self.sidebar.focus_dock(&self.session_name);
                     self.sync_overview_subscription();
@@ -7262,6 +7319,10 @@ impl AppCore {
             return;
         }
         if let Some(pane) = self.focused_pane {
+            if self.copy_mode.take().is_some() {
+                self.mouse_drag = None;
+                self.request_redraw();
+            }
             let server = self.servers.shown;
             self.effects
                 .push(PlatformEffect::RequestPaste(PasteTarget::Pane(
