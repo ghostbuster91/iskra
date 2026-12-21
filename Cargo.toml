@@ -106,7 +106,7 @@ iskra-server = [
     "xkbcommon*",
     "zbus*",
 ]
-iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "wayland-*", "wgpu*"]
+iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "objc2*", "wayland-*", "wgpu*"]
 # The wire contract sits on `iskra-os` and on nothing else of ours. A new crate goes on this list.
 iskra-proto = [
     "iskra-bench",

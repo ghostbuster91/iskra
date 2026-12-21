@@ -86,8 +86,7 @@ fn socket_files(dir: &Path) -> Vec<(u32, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
+    let euid = iskra_os::current_uid();
     let mut found: Vec<(u32, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {

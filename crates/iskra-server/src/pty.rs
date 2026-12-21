@@ -480,8 +480,6 @@ impl Drop for Pty {
     }
 }
 
-/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
-/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
 /// `execvpe`: replace this process with `prog` (looked up on `PATH`), given `envp` as its whole
 /// environment. Returns only on failure. Called between `fork` and `exec`, so it must not
 /// allocate.
@@ -520,6 +518,8 @@ fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
     iskra_os::nonblocking_pipe().ok()
 }
 
+/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
+/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
 fn configure_termios(fd: libc::c_int) {
     unsafe {
         let mut attrs: libc::termios = std::mem::zeroed();

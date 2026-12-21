@@ -724,4 +724,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn finds_sockets_in_nested_nvim_tmpdir_and_rejects_unprivate_subdirs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let base = std::env::temp_dir().join(format!(
+            "iskra-nvim-nested-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let runtime_dir = base.join("nvim.testuser");
+        let good_sub = runtime_dir.join("abc123");
+        let bad_mode_sub = runtime_dir.join("open777");
+        let outside = base.join("outside");
+        let symlink_sub = runtime_dir.join("linked");
+
+        std::fs::create_dir_all(&good_sub).unwrap();
+        std::fs::create_dir_all(&bad_mode_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&good_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&bad_mode_sub, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&outside, &symlink_sub).unwrap();
+
+        let me = std::process::id();
+        let good_sock = good_sub.join(format!("nvim.{me}.0"));
+        let _l1 = UnixListener::bind(&good_sock).unwrap();
+        let _l2 = UnixListener::bind(bad_mode_sub.join(format!("nvim.{me}.1"))).unwrap();
+        let _l3 = UnixListener::bind(outside.join(format!("nvim.{me}.2"))).unwrap();
+
+        let found = find_sockets(me as i32, &runtime_dir);
+        assert_eq!(found.sockets, vec![good_sock]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
