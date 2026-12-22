@@ -5057,6 +5057,100 @@ fn the_window_shows_a_session_of_another_host_and_comes_back() {
     assert_eq!(attached_on(&home, "main"), 1);
 }
 
+/// Whether `server` holds a session `name`.
+fn has_session(server: &iskra_server::testing::TestServer, name: &str) -> bool {
+    let mut ctl = server.connect();
+    iskra_proto::framing::write_frame_blocking(&mut ctl, &ClientMsg::ListSessions)
+        .expect("list sessions");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::Sessions(list) => list.iter().any(|s| s.name == name),
+        other => panic!("expected Sessions, got {other:?}"),
+    }
+}
+
+/// The switcher's offers to create a session, in order: each one's server.
+fn new_session_rows(core: &super::AppCore) -> Vec<ServerId> {
+    core.sidebar
+        .visible_rows(&core.session_name)
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::NewSession { server, .. } => Some(*server),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Wait until the window shows `session` of `server`, with its pane's frames.
+fn wait_shown(h: &mut Harness, server: ServerId, session: &str) {
+    h.wait_until(&format!("the window to show {session}"), |core, _| {
+        (core.servers.shown == server
+            && core.session_name == session
+            && core.shown_notice.is_none()
+            && core
+                .focused_pane
+                .is_some_and(|p| core.frames.contains_key(&p)))
+        .then_some(())
+    });
+}
+
+/// The index of the switcher's first offer to create a session.
+fn new_session_rows_start(core: &super::AppCore) -> usize {
+    core.sidebar
+        .visible_rows(&core.session_name)
+        .iter()
+        .position(|r| matches!(r, SidebarRow::NewSession { .. }))
+        .expect("an offer to create a session")
+}
+
+#[test]
+fn the_switcher_creates_a_session_on_the_host_picked_or_named() {
+    let mut h = Harness::start_with_hosts(
+        "the_switcher_creates_a_session_on_the_host_picked_or_named",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let home = Rc::clone(h.home_server());
+
+    // `box:` names the host: box alone is offered, and Enter makes the session there.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("box:fresh");
+    h.wait_until("an offer to create fresh on box alone", |core, _| {
+        (new_session_rows(core) == [box_id]).then_some(())
+    });
+    h.key("enter");
+    wait_shown(&mut h, box_id, "fresh");
+    assert!(has_session(&remote, "fresh"));
+    assert!(!has_session(&home, "fresh"));
+
+    // A bare name offers the host on screen first, then this machine; the second one is picked.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("homemade");
+    h.wait_until(
+        "an offer to create homemade on box, then here",
+        |core, _| (new_session_rows(core) == [box_id, ServerId::HOME]).then_some(()),
+    );
+    let first_offer = new_session_rows_start(h.core());
+    assert_eq!(h.core().sidebar.selected_idx, first_offer);
+    h.key("down");
+    h.key("enter");
+    wait_shown(&mut h, ServerId::HOME, "homemade");
+    assert!(has_session(&home, "homemade"));
+    assert!(!has_session(&remote, "homemade"));
+
+    // The palette's prompt takes `host:name` too.
+    run_from_palette(&mut h, "new session", "Session: New Session");
+    h.wait_until("the new session prompt", |core, _| {
+        core.modal.as_ref().map(|_| ())
+    });
+    h.type_text("box:prompted\n");
+    wait_shown(&mut h, box_id, "prompted");
+    assert!(has_session(&remote, "prompted"));
+    assert!(!has_session(&home, "prompted"));
+}
+
 #[test]
 fn a_lost_host_keeps_its_last_frames_and_takes_no_keys_until_it_is_back() {
     let mut h = Harness::start_with_hosts(

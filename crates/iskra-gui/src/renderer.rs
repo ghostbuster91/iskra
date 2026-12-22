@@ -2627,6 +2627,17 @@ impl GpuRenderer {
                                     &mut sb_glyphs,
                                 );
                             }
+                            // The dock shows the switcher's rows while the switcher is open.
+                            SidebarRow::NewSession { label, name, .. } => {
+                                let line = format!("+ {name} on {label}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols),
+                                    (8.0, y + 2.0),
+                                    false,
+                                    colors.tab_inactive_fg,
+                                    &mut sb_glyphs,
+                                );
+                            }
                             SidebarRow::Session {
                                 host,
                                 name,
@@ -3448,16 +3459,8 @@ impl GpuRenderer {
                 y = layout.rows_top(m.height);
 
                 if rows.is_empty() {
-                    let create_hint = if chrome.sidebar.filter.trim().is_empty() {
-                        "No matching workspaces".to_string()
-                    } else {
-                        format!(
-                            "+ Press Enter to create session `{}`",
-                            chrome.sidebar.filter.trim()
-                        )
-                    };
                     text.shape_label(
-                        &Self::truncate_chars(&create_hint, max_cols),
+                        &Self::truncate_chars("No matching workspaces", max_cols),
                         (card_x + 18.0, y + 2.0),
                         false,
                         colors.leader_bg,
@@ -3483,6 +3486,16 @@ impl GpuRenderer {
                                     (card_x + 18.0, y + 3.0),
                                     false,
                                     colors.overlay_muted_fg,
+                                    &mut sw_glyphs,
+                                );
+                            }
+                            SidebarRow::NewSession { label, name, .. } => {
+                                let line = format!("+ new session `{name}` on {label}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols),
+                                    (card_x + 18.0, y + 3.0),
+                                    selected,
+                                    colors.leader_bg,
                                     &mut sw_glyphs,
                                 );
                             }

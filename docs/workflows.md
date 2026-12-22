@@ -164,7 +164,7 @@ own (also part of `nix flake check`).
 - **Toggle Sidebar:** `Ctrl+b b` or `Ctrl+Shift+B` (cleanly resizes the tiled viewport so panes never overlap; configurable via `[sidebar]` in `~/.config/iskra/config.toml`).
 - **Close Sidebar:** `close_sidebar` closes it and gives the keyboard back to the pane, and does nothing when it is already closed. It has no default key: bind it in `[keys.leader_bindings]`, or pick `Sidebar: Close Agent Sidebar` in the command palette.
 - **Focus Sidebar (`Ctrl+b B` or `Alt+Left` from leftmost pane):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` or `Ctrl+b x` to close the selected tab (on a session row, the whole session, after asking), `M` to ask the selected tab's agent to merge its worktree (`iskra wt finish`), `Ctrl+←` / `Ctrl+→` to resize the sidebar (kept until iskra restarts or `[sidebar] width_cols` changes), `b` to hide the sidebar, `Alt+Right`/`Esc`/`h` to return to the terminal. While the sidebar has the focus, the agent keys (`Ctrl+b F` fork, `W` / `A` worktree, `V` review, `X` hand off, `M` merge) and `Ctrl+b &` (close tab) act on the selected tab instead of the focused pane. So do `send_last_output`, which sends the last block of that tab's active pane, and `send_notes` / `review_notes` / `clear_notes`, which only see notes taken in that tab. Copy mode works on a pane's text, so its keys (`Ctrl+b [`, `Ctrl+b` + arrow, `Ctrl+Shift+X`) do nothing there. The command palette opened from the sidebar does the same with these; anything else picked there goes to the pane.
-- **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
+- **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live. Any filter also ends the list with `+ new session `name` on <host>` rows, one per connected host (the one on screen first, then this machine and the others; a host that already has that session gets none): `Enter` on one creates the session there and shows it. `host:name` keeps the list to that host's rows and offers to create `name` on it alone.
 - **Back to the last pane (`Ctrl+b ;`, action `last_pane`):** Focuses the pane this window focused before the current one, switching tab and session when it is elsewhere; press it again to come back. Panes that have closed are skipped. A popup keeps the focus until it is closed, so from a popup it does not reach the panes of the same session.
 - **Closing the tab on screen** lands on the tab before it in the same session, or on the one after it when it was the first. Closing a tab that is not on screen leaves the window where it is.
 - **Closing a session's last tab** (or `iskra kill-session` on the session a window shows) moves the window to the most recently attached session that is left, skipping `--hidden` ones. The window closes only when no session is left to go to.
@@ -1163,14 +1163,16 @@ hosts = ["build-box", "gpu"]          # connected in the background when the win
   list the same host share one master. Each host needs the same iskra version as this machine; one
   on another version is listed with the reason and left alone.
 - **In the sidebar and switcher:** this machine's sessions first, then each host's, named
-  `host:session`. A host that shows nothing has one row saying why (`connecting…`, `lost`, ssh's
+  `host:session`. The switcher creates a new session on any connected host: pick that host's
+  `+ new session` row, or type `host:name`. A host that shows nothing has one row saying why (`connecting…`, `lost`, ssh's
   error, `no sessions`); `Enter` on a host that is lost or unreachable tries again at once. Picking another host's session moves
   the window there: the window asks that host first and moves only once it answers, so keys keep
   going where they went until then; picking something else meanwhile gives that switch up. The
   title reads `iskra [host:session]`.
 - **Which machine an action is on:** a sidebar row's actions (close, new tab, merge worktree,
-  reply keys) and an Inbox item's (approve, answer, reply) go to that row's host. Everything else
-  acts on the host on screen: new sessions, `Open Project…`, fork, review, handoff and `wt finish`
+  reply keys) and an Inbox item's (approve, answer, reply) go to that row's host, and a session
+  made from the switcher or the palette's `Session: New Session…` goes to the host its row or
+  `host:name` names. Everything else acts on the host on screen: other new sessions, `Open Project…`, fork, review, handoff and `wt finish`
   (run on that host), send-to-agent (only to an agent on the same host) and Lua actions (each run
   stays with the host it started on). Agent notifications name the host (`box:work`).
 - **What a host that is not on screen cannot do:** its programs cannot open an `iskra input` /

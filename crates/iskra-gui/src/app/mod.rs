@@ -2031,7 +2031,7 @@ impl AppCore {
                     server, &name, &label, tab_count,
                 ));
             }
-            Some(SidebarRow::Host { .. }) | None => {}
+            Some(SidebarRow::Host { .. } | SidebarRow::NewSession { .. }) | None => {}
         }
     }
 
@@ -2723,7 +2723,7 @@ impl AppCore {
         let (shown, showing_nothing) = (self.servers.shown, self.shown_notice.is_some());
         let elsewhere = |server: ServerId| server != shown || showing_nothing;
         let here = match &target {
-            SidebarTarget::Host { .. } => false,
+            SidebarTarget::Host { .. } | SidebarTarget::NewSession { .. } => false,
             SidebarTarget::Session { server, .. } | SidebarTarget::Tab { server, .. } => {
                 !elsewhere(*server)
             }
@@ -2733,6 +2733,9 @@ impl AppCore {
         }
         match target {
             SidebarTarget::Host { server } => self.reconnect_now(server),
+            SidebarTarget::NewSession { server, name } => {
+                self.show_session_on(server, name, true, None, None);
+            }
             SidebarTarget::Session { server, name } if elsewhere(server) => {
                 self.show_session_on(server, name, false, None, None);
             }
@@ -5656,12 +5659,6 @@ impl AppCore {
                 self.sync_overview_subscription();
                 self.execute_sidebar_target(target);
             }
-            SidebarCommand::CreateSession(name) => {
-                self.keys.swallow_release(event.key);
-                self.sync_overview_subscription();
-                self.show_session_on(self.servers.shown, name, true, None, None);
-                self.request_redraw();
-            }
             SidebarCommand::NewTab { server, session } => {
                 self.send_to(
                     server,
@@ -6096,9 +6093,9 @@ impl AppCore {
                     }
                     ModalOrigin::NewSession => {
                         if let Some(raw) = values.first() {
-                            let name = raw.trim().to_string();
+                            let (server, name) = self.new_session_target(raw);
                             if !name.is_empty() {
-                                self.show_session_on(self.servers.shown, name, true, None, None);
+                                self.show_session_on(server, name, true, None, None);
                             }
                         }
                     }

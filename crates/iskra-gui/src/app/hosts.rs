@@ -1197,6 +1197,7 @@ impl AppCore {
             .map(|srv| ServerSessions {
                 server: srv.id,
                 host: srv.prefix().map(str::to_string),
+                label: srv.label().to_string(),
                 status: if srv.id == ServerId::HOME {
                     None
                 } else {
@@ -1308,6 +1309,20 @@ impl AppCore {
             )
         });
         self.jump_to_attention(&items);
+    }
+
+    /// Where a typed new session goes, and its name: `host:name` names another host as its
+    /// sessions are labelled, anything else is the host on screen.
+    pub(super) fn new_session_target(&self, typed: &str) -> (ServerId, String) {
+        let typed = typed.trim();
+        let hosts = self
+            .servers
+            .iter()
+            .filter_map(|srv| Some((srv.id, srv.prefix()?)));
+        match crate::sidebar::split_host_prefix(typed, hosts) {
+            Some((server, name)) => (server, name.trim().to_string()),
+            None => (self.servers.shown, typed.to_string()),
+        }
     }
 
     /// A row's label for `session` of `server`: `host:session` off the home server.
