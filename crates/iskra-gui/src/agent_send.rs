@@ -165,6 +165,8 @@ mod tests {
             }),
             statuses: Vec::new(),
             agent_session: None,
+            state_keys: Vec::new(),
+            rpc_methods: Vec::new(),
         }
     }
 

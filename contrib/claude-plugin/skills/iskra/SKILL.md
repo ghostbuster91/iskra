@@ -142,6 +142,23 @@ iskra mail list --unread --json
 iskra mail read 4
 ```
 
+## Structured pane state and RPC
+
+Programs running in a pane (file browsers, editors, custom TUIs or scripts) can publish structured
+JSON state and register named RPC methods on `$ISKRA_PANE`. Prefer these over scraping text with
+`capture` or injecting keys with `send` whenever a pane exposes them (`state_keys` and `rpc_methods`
+in `iskra status --json`, or `iskra pane caps --all --json`):
+
+```bash
+iskra pane caps --all --json                              # list panes exposing state or RPC methods
+iskra pane caps 42 --json                                 # inspect pane 42's methods, schemas and state
+iskra pane state 42 --json                                # read all structured state on pane 42
+iskra pane state 42 selected_file                         # read one key
+iskra pane call 42 open '{"path":"/src/lib.rs"}' --json   # invoke a registered RPC method
+iskra pane set-state --json '{"selected_file":"/src/main.rs"}'  # publish state on $ISKRA_PANE
+iskra pane clear-state selected_file                      # remove one key (or omit keys to clear all)
+```
+
 ## Test a TUI
 
 A hidden session runs a program at a fixed size without showing up in the user's GUI. Drive it

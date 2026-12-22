@@ -32,6 +32,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0027](0027-per-client-scroll-position.md) | Each Client Has Its Own Scroll Position | Accepted |
 | [0028](0028-compressed-image-chunks-for-remote-clients.md) | Compressed Kitty Image Chunks for Clients on a Slow Link | Accepted |
 | [0029](0029-one-window-several-servers.md) | One Window Shows Sessions from Several Servers | Accepted |
+| [0030](0030-pane-structured-state-and-rpc.md) | Structured Pane State and Proxied Named RPC Methods (`iskra pane`) | Accepted |
 
 Numbers 0007–0009 are unused.
 

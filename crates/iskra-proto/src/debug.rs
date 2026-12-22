@@ -129,6 +129,7 @@ impl ClientMsg {
             Self::TakeHostRequests => "TakeHostRequests",
             Self::RequestHost { .. } => "RequestHost",
             Self::HostRequestDone { .. } => "HostRequestDone",
+            Self::RespondPaneRpc { .. } => "RespondPaneRpc",
         }
     }
 
@@ -187,6 +188,11 @@ impl WireRequest {
             Self::DismissMail { .. } => "DismissMail",
             Self::LocatePath { .. } => "LocatePath",
             Self::SwitchSession { .. } => "SwitchSession",
+            Self::SetPaneState { .. } => "SetPaneState",
+            Self::GetPaneCaps { .. } => "GetPaneCaps",
+            Self::RegisterPaneMethods { .. } => "RegisterPaneMethods",
+            Self::UnregisterPaneMethods { .. } => "UnregisterPaneMethods",
+            Self::CallPaneMethod { .. } => "CallPaneMethod",
         }
     }
 }
@@ -211,6 +217,8 @@ impl WireReply {
             Self::MailMessage(_) => "MailMessage",
             Self::CloseBlocked { .. } => "CloseBlocked",
             Self::Located { .. } => "Located",
+            Self::PaneCaps(_) => "PaneCaps",
+            Self::PaneRpcResult(_) => "PaneRpcResult",
         }
     }
 
@@ -234,7 +242,9 @@ impl WireReply {
             | Self::MailList(_)
             | Self::MailMessage(_)
             | Self::CloseBlocked { .. }
-            | Self::Located { .. } => None,
+            | Self::Located { .. }
+            | Self::PaneCaps(_)
+            | Self::PaneRpcResult(_) => None,
         }
     }
 }
@@ -285,6 +295,9 @@ impl ServerMsg {
             Self::MailReply { .. } => "MailReply",
             Self::CommandFinished { .. } => "CommandFinished",
             Self::HostRequest { .. } => "HostRequest",
+            Self::PaneRpcRequest { .. } => "PaneRpcRequest",
+            Self::PaneRpcCancel { .. } => "PaneRpcCancel",
+            Self::PaneRpcEnded { .. } => "PaneRpcEnded",
         }
     }
 

@@ -1939,6 +1939,8 @@ branch refs/heads/feat/auth
                 agent: None,
                 statuses: Vec::new(),
                 agent_session: None,
+                state_keys: Vec::new(),
+                rpc_methods: Vec::new(),
             }],
         };
         let overview = vec![SessionOverview {

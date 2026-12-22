@@ -78,7 +78,10 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::UiPromptCancel { .. }
         | ServerMsg::UiPromptResponse { .. }
         | ServerMsg::HumanQuestionAnswered { .. }
-        | ServerMsg::MailReply { .. } => Shown,
+        | ServerMsg::MailReply { .. }
+        | ServerMsg::PaneRpcRequest { .. }
+        | ServerMsg::PaneRpcCancel { .. }
+        | ServerMsg::PaneRpcEnded { .. } => Shown,
     }
 }
 

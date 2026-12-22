@@ -195,8 +195,10 @@ pub fn layout(l: &LayoutSnapshot) -> String {
 
 fn pane_overview(p: &PaneOverview) -> String {
     let statuses: Vec<String> = p.statuses.iter().map(|s| agent_status(Some(s))).collect();
+    let state_keys: Vec<String> = p.state_keys.iter().map(|k| escape_str(k)).collect();
+    let rpc_methods: Vec<String> = p.rpc_methods.iter().map(|m| escape_str(m)).collect();
     format!(
-        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{},\"statuses\":[{}],\"agent_session\":{}}}",
+        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{},\"statuses\":[{}],\"agent_session\":{},\"state_keys\":[{}],\"rpc_methods\":[{}]}}",
         p.id.0,
         escape_str(&p.title),
         opt_str(p.cwd.as_deref()),
@@ -206,6 +208,8 @@ fn pane_overview(p: &PaneOverview) -> String {
         agent_status(p.agent.as_ref()),
         statuses.join(","),
         agent_session(p.agent_session.as_ref()),
+        state_keys.join(","),
+        rpc_methods.join(","),
     )
 }
 
@@ -507,6 +511,31 @@ pub fn event(ev: &WireEvent) -> String {
             read,
             dismissed,
         } => format!(",\"id\":{},\"read\":{read},\"dismissed\":{dismissed}", id.0),
+        WireEventKind::PaneStateChanged {
+            tab,
+            pane,
+            changed,
+            removed,
+        } => {
+            let changed_j: Vec<String> = changed.iter().map(|k| escape_str(k)).collect();
+            let removed_j: Vec<String> = removed.iter().map(|k| escape_str(k)).collect();
+            format!(
+                ",\"tab\":{},\"pane\":{},\"changed\":[{}],\"removed\":[{}]",
+                opt_u64(tab.map(|t| t.0)),
+                pane.0,
+                changed_j.join(","),
+                removed_j.join(","),
+            )
+        }
+        WireEventKind::PaneCapabilitiesChanged { tab, pane, methods } => {
+            let methods_j: Vec<String> = methods.iter().map(|m| escape_str(m)).collect();
+            format!(
+                ",\"tab\":{},\"pane\":{},\"methods\":[{}]",
+                opt_u64(tab.map(|t| t.0)),
+                pane.0,
+                methods_j.join(","),
+            )
+        }
     };
     format!("{{{base}{extra}}}")
 }

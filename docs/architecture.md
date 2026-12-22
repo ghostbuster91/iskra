@@ -89,6 +89,7 @@ The daemon runs no scripts. The config can be Lua (`config.lua`), evaluated by t
 - **The event stream**: `iskra events --json` streams `session.*`, `tab.*`, `pane.*`, `layout.changed`, `status.changed`, `agent.session_changed` and more, with server-side filtering. With no subscribers, emitting an event costs a single branch ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)).
 - **Agent status** through the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) or `iskra set-status`. It drives the sidebar, the attention queue and notifications.
 - **Agent sessions**: each pane can carry an opaque agent session id, and config-driven adapters describe how to fork, prompt and review each agent CLI ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md)).
+- **Structured pane state & RPC** (`iskra pane`): any program in a pane (or a sidecar client connected to `$ISKRA_SOCKET`) can publish bounded JSON state (`iskra pane set-state`) or register named RPC methods (`iskra pane serve`), while agents query `iskra pane state` / `iskra pane caps` and invoke `iskra pane call` locally or across hosts over `iskra remote` with zero plugin code inside `iskra-server` ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)).
 - **`contrib/`**: the Claude Code plugin (status and session hooks plus the `/iskra:merge` skill), Neovim shims for `smart-splits.nvim` and `claudecode.nvim`, and a zsh plugin. They depend on CLI behavior and are kept in sync with it.
 
 ## Logs and crashes

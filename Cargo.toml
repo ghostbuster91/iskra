@@ -33,7 +33,7 @@ iskra-gui = { path = "crates/iskra-gui" }
 # Every direct normal or build dependency of each workspace crate, internal or external. A new
 # dependency is added here first, where review sees it.
 [workspace.metadata.architecture.allowed-dependencies]
-iskra-proto = ["libc", "postcard", "serde"]
+iskra-proto = ["libc", "postcard", "serde", "serde_json"]
 iskra-config = ["iskra-proto"]
 # Lua for `config.lua`, evaluated by the GUI and CLI only: the daemon never runs it (ADR-0022).
 iskra-lua = ["iskra-config", "iskra-proto", "mlua"]
@@ -60,7 +60,7 @@ iskra-gui = [
     "zstd",
 ]
 # Git worktree automation lives here and nowhere else; the CLI never links the daemon or VT.
-iskra-cli = ["iskra-config", "iskra-lua", "iskra-nvim", "iskra-proto", "libc"]
+iskra-cli = ["iskra-config", "iskra-lua", "iskra-nvim", "iskra-proto", "libc", "serde_json"]
 iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt"]
 iskra-wlinput = ["wayland-client", "wayland-protocols-misc", "wayland-protocols-wlr", "xkbcommon"]
 

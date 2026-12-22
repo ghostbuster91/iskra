@@ -46,8 +46,8 @@ use crate::agent::{
     git_str, load_config, no_session, on_path, open_placed, opt_pane_json, pick_agent,
     resolve_source_pane, take_value,
 };
-use crate::json_parse::{self, Value};
 use crate::{AgentLaunch, json, resolve_single_pane, rpc, wt};
+use serde_json::Value;
 
 /// One user turn: the prompt, the tools the agent ran, and what it said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,7 +77,7 @@ fn is_synthetic_prompt(text: &str) -> bool {
 
 /// The user's own prompt text in a `user` entry, or `None` for tool results / meta entries.
 fn user_prompt(entry: &Value) -> Option<String> {
-    if entry.get("isMeta").is_some_and(|v| *v == Value::Bool(true)) {
+    if entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let content = entry.get("message")?.get("content")?;
@@ -86,14 +86,14 @@ fn user_prompt(entry: &Value) -> Option<String> {
         Value::Array(blocks) => {
             if blocks
                 .iter()
-                .any(|b| b.str_field("type") == Some("tool_result"))
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
             {
                 return None;
             }
             let parts: Vec<&str> = blocks
                 .iter()
-                .filter(|b| b.str_field("type") == Some("text"))
-                .filter_map(|b| b.str_field("text"))
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
                 .collect();
             if parts.is_empty() {
                 return None;
@@ -114,16 +114,13 @@ pub fn claude_turns(jsonl: &str) -> Vec<Turn> {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(entry) = json_parse::parse(line) else {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if entry
-            .get("isSidechain")
-            .is_some_and(|v| *v == Value::Bool(true))
-        {
+        if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        match entry.str_field("type") {
+        match entry.get("type").and_then(Value::as_str) {
             Some("user") => {
                 if let Some(prompt) = user_prompt(&entry) {
                     turns.push(Turn {
@@ -140,18 +137,19 @@ pub fn claude_turns(jsonl: &str) -> Vec<Turn> {
                     .get("message")
                     .and_then(|m| m.get("content"))
                     .and_then(Value::as_array)
+                    .map(Vec::as_slice)
                     .unwrap_or_default();
                 for b in blocks {
-                    match b.str_field("type") {
+                    match b.get("type").and_then(Value::as_str) {
                         Some("tool_use") => {
-                            if let Some(name) = b.str_field("name")
+                            if let Some(name) = b.get("name").and_then(Value::as_str)
                                 && turn.tools.last().map(String::as_str) != Some(name)
                             {
                                 turn.tools.push(name.to_string());
                             }
                         }
                         Some("text") => {
-                            if let Some(t) = b.str_field("text").map(str::trim)
+                            if let Some(t) = b.get("text").and_then(Value::as_str).map(str::trim)
                                 && !t.is_empty()
                             {
                                 turn.texts.push(t.to_string());

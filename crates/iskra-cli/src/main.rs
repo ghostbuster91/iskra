@@ -9,8 +9,8 @@ mod handoff;
 mod harness;
 mod inbox;
 mod json;
-mod json_parse;
 mod lua_do;
+mod pane;
 mod projects;
 mod remote;
 mod skill;
@@ -659,6 +659,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra inbox [--json]                     List everything waiting for you: attention agents, queued questions, and active mail\n  \
            iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]  Queue a question in the Inbox and wait for a verified human answer\n  \
            iskra mail <send|ask|reply|list|read|dismiss> ...  Server-side agent mailbox (safe delivery; queues while target pane is waiting)\n  \
+           iskra pane <state|set-state|clear-state|caps|call|serve> ...  Structured pane JSON state and proxied RPC methods for agents\n  \
            iskra wait <target...> [--status S] [--stalled] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
            iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
@@ -923,6 +924,24 @@ fn format_event_human(ev: &WireEvent) -> String {
             read,
             dismissed,
         } => format!("id={} read={read} dismissed={dismissed}", id.0),
+        WireEventKind::PaneStateChanged {
+            pane,
+            changed,
+            removed,
+            ..
+        } => {
+            let mut parts = vec![format!("pane={}", pane.0)];
+            if !changed.is_empty() {
+                parts.push(format!("changed={}", changed.join(",")));
+            }
+            if !removed.is_empty() {
+                parts.push(format!("removed={}", removed.join(",")));
+            }
+            parts.join(" ")
+        }
+        WireEventKind::PaneCapabilitiesChanged { pane, methods, .. } => {
+            format!("pane={} methods={}", pane.0, methods.join(","))
+        }
     };
     if detail.is_empty() {
         format!("{}\t{:<20}\t{sess}", ev.seq, ev.kind.event_name())
@@ -1971,6 +1990,7 @@ fn main() {
         Some("inbox") => inbox::run_inbox(&socket, &args[1..]),
         Some("ask-human") => inbox::run_ask_human(&socket, &args[1..]),
         Some("mail") => inbox::run_mail(&socket, &args[1..]),
+        Some("pane") => pane::run_pane(&socket, &args[1..]),
         Some("input") => run_ui_input(&socket, &args[1..]),
         Some("pick") => run_ui_pick(&socket, &args[1..]),
         Some("ui") => match args.get(1).map(String::as_str) {
@@ -3394,6 +3414,8 @@ mod tests {
             agent: None,
             statuses: Vec::new(),
             agent_session: None,
+            state_keys: Vec::new(),
+            rpc_methods: Vec::new(),
         };
         let overview = vec![SessionOverview {
             id: SessionId(1),

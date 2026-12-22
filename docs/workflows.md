@@ -226,6 +226,14 @@ iskra send-keys feat-auth C-c
 
 # Capture visible viewport or trailing N lines of full scrollback
 iskra capture feat-auth -n 80
+
+# Structured pane state and proxied RPC methods (ADR-0030)
+iskra pane set-state --json '{"selected_file":"/src/main.rs","cursor":{"line":42}}'
+iskra pane state 42 selected_file                    # unquoted string or JSON value
+iskra pane state 42 --json                           # {"pane":42,"state":{...}}
+iskra pane caps --all --json                         # discover panes exposing state or RPC methods
+iskra pane serve --method open:"Open a file" --schema open='{"path":"string"}' --exec ./handler.sh
+iskra pane call 42 open '{"path":"/src/lib.rs"}' --json
 ```
 
 Targets accept numeric pane IDs (`42` or `%42`), `@focused`, `tab_name`, or `session:tab_name`.
@@ -286,7 +294,7 @@ iskra events --json --filter status.changed | while IFS= read -r ev; do
 done
 ```
 
-Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), `inbox` (`inbox.question_added`, `inbox.question_resolved`), `mail` (`mail.sent`, `mail.delivered`, `mail.updated`), and `config` (`config.reloaded`).
+Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`, `pane.state_changed`, `pane.capabilities_changed`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), `inbox` (`inbox.question_added`, `inbox.question_resolved`), `mail` (`mail.sent`, `mail.delivered`, `mail.updated`), and `config` (`config.reloaded`).
 
 ---
 

@@ -3277,7 +3277,10 @@ impl AppCore {
             | ServerMsg::WatchEnded { .. }
             | ServerMsg::UiPromptResponse { .. }
             | ServerMsg::HumanQuestionAnswered { .. }
-            | ServerMsg::MailReply { .. } => {}
+            | ServerMsg::MailReply { .. }
+            | ServerMsg::PaneRpcRequest { .. }
+            | ServerMsg::PaneRpcCancel { .. }
+            | ServerMsg::PaneRpcEnded { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
                 self.open_prompt(UiModal::from_wire(id, prompt));
             }
@@ -4912,7 +4915,9 @@ impl AppCore {
             | WireReply::MailList(_)
             | WireReply::MailMessage(_)
             | WireReply::CloseBlocked { .. }
-            | WireReply::Located { .. } => {}
+            | WireReply::Located { .. }
+            | WireReply::PaneCaps(_)
+            | WireReply::PaneRpcResult(_) => {}
         }
         self.request_redraw();
     }

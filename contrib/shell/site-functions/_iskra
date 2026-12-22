@@ -321,6 +321,76 @@ _iskra_mail() {
   esac
 }
 
+_iskra_pane() {
+  local curcontext=$curcontext state state_descr line
+  local -A opt_args
+  _arguments -C '1: :->subcommand' '*:: :->args' && return
+
+  case $state in
+    subcommand)
+      local -a pane_subcommands=(
+        'state:read structured JSON state on a pane'
+        'set-state:set, merge, delete, or replace structured JSON state on a pane'
+        'clear-state:clear structured state keys on a pane'
+        'caps:list structured state and registered RPC methods'
+        'call:invoke a named RPC method registered on a pane'
+        'serve:register named RPC methods on a pane and serve calls'
+      )
+      _describe -t commands 'pane subcommand' pane_subcommands
+      ;;
+    args)
+      case $words[1] in
+        state)
+          _arguments \
+            '--pane[target pane]:pane:(@focused)' \
+            '*'{-k,--key}'[state key to read]:key: ' \
+            '--json[print JSON]' \
+            '1:target:(@focused)' \
+            '*:key: '
+          ;;
+        set-state)
+          _arguments \
+            '--pane[target pane]:pane:(@focused)' \
+            '--replace[replace all state keys]' \
+            '--stdin[read JSON object from stdin]' \
+            '--json[merge a JSON object]:json object: ' \
+            '*'{-r,--raw}'[set key to raw JSON value]:key: :json value: ' \
+            '*'{-d,--delete}'[delete a state key]:key: ' \
+            '*:key or value: '
+          ;;
+        clear-state)
+          _arguments \
+            '--pane[target pane]:pane:(@focused)' \
+            '*:key: '
+          ;;
+        caps|methods)
+          _arguments \
+            '--all[list all panes exposing state or RPC methods]' \
+            '--json[print JSON]' \
+            '1:target:(@focused)'
+          ;;
+        call)
+          _arguments \
+            '(-p --params)'{-p,--params}'[params JSON]:json: ' \
+            '--stdin[read params JSON from stdin]' \
+            '--timeout[timeout in seconds]:seconds: ' \
+            '--json[print JSON envelope]' \
+            '1:target:(@focused)' \
+            '2:method: ' \
+            '3:params json: '
+          ;;
+        serve)
+          _arguments \
+            '--pane[target pane]:pane:(@focused)' \
+            '*'{-m,--method}'[method NAME or NAME:DESC]:method: ' \
+            '*--schema[params schema NAME=JSON]:schema: ' \
+            '--exec[command to run per call]:command:_command_names'
+          ;;
+      esac
+      ;;
+  esac
+}
+
 _iskra() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
@@ -331,7 +401,7 @@ _iskra() {
       # `skill::tests` checks this list, and the subcommand ones above, against the CLI's usage text.
       local -a verbs=(
         attach remote connect-host disconnect-host ensure-server ls layout status set-status set-agent-session set-turn editor
-        fork review handoff attention inbox ask-human mail wait events input pick ui new-session
+        fork review handoff attention inbox ask-human mail pane wait events input pick ui new-session
         turns set-session-cwd projects resize-session new-tab select-tab rename-tab close-tab move-tab
         split swap equalize zoom focus resize close-pane popup close-popup send send-keys capture
         layout-apply wt skill theme do reload-config config trust untrust kill-session daemons
@@ -348,6 +418,7 @@ _iskra() {
         do) _iskra_do ;;
         projects) _iskra_projects ;;
         mail) _iskra_mail ;;
+        pane) _iskra_pane ;;
         *) _default ;;
       esac
       ;;

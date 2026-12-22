@@ -24,13 +24,13 @@ use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
     AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot, MailId,
-    PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PxRect, RequestId, ServerMsg, SessionId,
-    SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
+    PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PaneRpcId, PxRect, RequestId, ServerMsg,
+    SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
     WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind,
     WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot, WireKeyAction,
     WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage, WireNote, WireOpenOutcome,
-    WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta, WireTurnOp,
-    WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
+    WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta,
+    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
@@ -46,6 +46,7 @@ use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
+use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
@@ -682,6 +683,7 @@ struct ServerState {
     ui_prompts: Vec<PendingUiPrompt>,
     host_requests: Vec<PendingHostRequest>,
     inbox: InboxStore,
+    pane_caps: PaneCapsStore,
     next_ui_prompt_id: u64,
     next_host_request_id: u64,
     next_focus_seq: u64,
@@ -802,6 +804,7 @@ impl ServerState {
             ui_prompts: Vec::new(),
             host_requests: Vec::new(),
             inbox: InboxStore::default(),
+            pane_caps: PaneCapsStore::default(),
             next_ui_prompt_id: 1,
             next_host_request_id: 1,
             next_focus_seq: 1,
@@ -986,6 +989,7 @@ impl ServerState {
         self.cancel_ui_prompts_for_client(client_id, false);
         self.cancel_host_requests_for_client(client_id);
         self.cleanup_inbox_for_client(client_id);
+        self.cleanup_pane_caps_for_client(client_id);
         let detached_session = if let Some(client) = self.clients.remove(&client_id) {
             if client.event_sub.is_some() {
                 self.event_subscriber_count = self.event_subscriber_count.saturating_sub(1);
@@ -1822,6 +1826,15 @@ impl ServerState {
                 id,
                 request: WireRequest::LocatePath { pane, location },
             } => self.dispatch_locate_path(client_id, id, pane, &location),
+            ClientMsg::Request {
+                id,
+                request:
+                    WireRequest::CallPaneMethod {
+                        pane,
+                        method,
+                        params_json,
+                    },
+            } => self.dispatch_call_pane_method(client_id, id, pane, method, params_json),
             ClientMsg::Request { id, request } => {
                 let (reply, after) = self.answer_request(client_id, request);
                 self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
@@ -3091,6 +3104,9 @@ impl ServerState {
                     self.send_to_client(client_id, &ServerMsg::Error { message });
                 }
             },
+            ClientMsg::RespondPaneRpc { id, result } => {
+                self.handle_respond_pane_rpc(client_id, id, result);
+            }
         }
         true
     }
@@ -3700,7 +3716,99 @@ impl ServerState {
                 self.answer_pane_request(client_id, pane_request),
                 AfterReply::Nothing,
             ),
-            WireRequest::LocatePath { .. } => {
+            WireRequest::SetPaneState {
+                pane,
+                entries,
+                replace,
+            } => {
+                let Some((sid, tab)) = self.panes.get(&pane).map(|p| (p.session_id, p.tab_id))
+                else {
+                    return error(format!("pane {} not found", pane.0));
+                };
+                let now_ms = Self::unix_now_ms();
+                match self.pane_caps.set_state(pane, entries, replace, now_ms) {
+                    Ok(update) => {
+                        if !update.changed.is_empty() || !update.removed.is_empty() {
+                            let changed = update.changed;
+                            let removed = update.removed;
+                            self.emit_session_event(sid, || WireEventKind::PaneStateChanged {
+                                tab,
+                                pane,
+                                changed,
+                                removed,
+                            });
+                        }
+                        let after = if update.keys_changed {
+                            AfterReply::Overview
+                        } else {
+                            AfterReply::Nothing
+                        };
+                        (WireReply::Ok, after)
+                    }
+                    Err(message) => error(message),
+                }
+            }
+            WireRequest::GetPaneCaps { pane, state_keys } => {
+                if !self.panes.contains_key(&pane) {
+                    return error(format!("pane {} not found", pane.0));
+                }
+                for key in &state_keys {
+                    if let Err(message) = iskra_proto::json::validate_cap_name("state key", key) {
+                        return error(message);
+                    }
+                }
+                (
+                    WireReply::PaneCaps(self.pane_caps.get_caps(pane, &state_keys)),
+                    AfterReply::Nothing,
+                )
+            }
+            WireRequest::RegisterPaneMethods { pane, methods } => {
+                let Some((sid, tab)) = self.panes.get(&pane).map(|p| (p.session_id, p.tab_id))
+                else {
+                    return error(format!("pane {} not found", pane.0));
+                };
+                match self.pane_caps.register_methods(client_id, pane, methods) {
+                    Ok(registered) => {
+                        self.emit_session_event(sid, || WireEventKind::PaneCapabilitiesChanged {
+                            tab,
+                            pane,
+                            methods: registered,
+                        });
+                        (WireReply::Ok, AfterReply::Overview)
+                    }
+                    Err(message) => error(message),
+                }
+            }
+            WireRequest::UnregisterPaneMethods { pane, names } => {
+                let Some((sid, tab)) = self.panes.get(&pane).map(|p| (p.session_id, p.tab_id))
+                else {
+                    return error(format!("pane {} not found", pane.0));
+                };
+                match self.pane_caps.unregister_methods(client_id, pane, &names) {
+                    Ok(outcome) => {
+                        for (caller_id, caller_req_id, message) in outcome.failed_calls {
+                            self.send_to_client(
+                                caller_id,
+                                &ServerMsg::Reply {
+                                    id: caller_req_id,
+                                    reply: WireReply::Error { message },
+                                },
+                            );
+                        }
+                        if outcome.changed {
+                            let methods = outcome.methods;
+                            self.emit_session_event(sid, || {
+                                WireEventKind::PaneCapabilitiesChanged { tab, pane, methods }
+                            });
+                            (WireReply::Ok, AfterReply::Overview)
+                        } else {
+                            (WireReply::Ok, AfterReply::Nothing)
+                        }
+                    }
+                    Err(message) => error(message),
+                }
+            }
+            WireRequest::LocatePath { .. } | WireRequest::CallPaneMethod { .. } => {
                 error("only answered as a request of its own".to_string())
             }
         }
@@ -3778,7 +3886,12 @@ impl ServerState {
             | WireRequest::ReadMail { .. }
             | WireRequest::DismissMail { .. }
             | WireRequest::LocatePath { .. }
-            | WireRequest::SwitchSession { .. } => WireReply::Error {
+            | WireRequest::SwitchSession { .. }
+            | WireRequest::SetPaneState { .. }
+            | WireRequest::GetPaneCaps { .. }
+            | WireRequest::RegisterPaneMethods { .. }
+            | WireRequest::UnregisterPaneMethods { .. }
+            | WireRequest::CallPaneMethod { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -6592,6 +6705,119 @@ impl ServerState {
         }
     }
 
+    fn dispatch_call_pane_method(
+        &mut self,
+        caller_id: ClientId,
+        request_id: RequestId,
+        pane: PaneId,
+        method: String,
+        params_json: String,
+    ) {
+        if !self.panes.contains_key(&pane) {
+            self.send_to_client(
+                caller_id,
+                &ServerMsg::Reply {
+                    id: request_id,
+                    reply: WireReply::Error {
+                        message: format!("pane {} not found", pane.0),
+                    },
+                },
+            );
+            return;
+        }
+        match self
+            .pane_caps
+            .start_call(caller_id, request_id, pane, method, params_json)
+        {
+            Ok(started) => {
+                self.send_to_client(
+                    started.provider_id,
+                    &ServerMsg::PaneRpcRequest {
+                        id: started.rpc_id,
+                        pane,
+                        method: started.method,
+                        params_json: started.params_json,
+                    },
+                );
+            }
+            Err(message) => {
+                self.send_to_client(
+                    caller_id,
+                    &ServerMsg::Reply {
+                        id: request_id,
+                        reply: WireReply::Error { message },
+                    },
+                );
+            }
+        }
+    }
+
+    fn handle_respond_pane_rpc(
+        &mut self,
+        provider_id: ClientId,
+        rpc_id: PaneRpcId,
+        result: WirePaneRpcResult,
+    ) {
+        if let Some(finished) = self.pane_caps.finish_call(provider_id, rpc_id, result) {
+            self.send_to_client(
+                finished.caller_id,
+                &ServerMsg::Reply {
+                    id: finished.caller_request_id,
+                    reply: WireReply::PaneRpcResult(finished.result),
+                },
+            );
+        }
+    }
+
+    fn cleanup_pane_caps_for_client(&mut self, client_id: ClientId) {
+        let cleanup = self.pane_caps.remove_client(client_id);
+        for (provider_id, rpc_id) in cleanup.cancelled_for_providers {
+            self.send_to_client(provider_id, &ServerMsg::PaneRpcCancel { id: rpc_id });
+        }
+        for (caller_id, caller_req_id) in cleanup.failed_for_callers {
+            self.send_to_client(
+                caller_id,
+                &ServerMsg::Reply {
+                    id: caller_req_id,
+                    reply: WireReply::Error {
+                        message: "rpc provider disconnected".to_string(),
+                    },
+                },
+            );
+        }
+        let any_changed = !cleanup.affected_panes.is_empty();
+        for (pane, methods) in cleanup.affected_panes {
+            if let Some((sid, tab)) = self.panes.get(&pane).map(|p| (p.session_id, p.tab_id)) {
+                self.emit_session_event(sid, || WireEventKind::PaneCapabilitiesChanged {
+                    tab,
+                    pane,
+                    methods,
+                });
+            }
+        }
+        if any_changed {
+            self.broadcast_overview_if_needed();
+        }
+    }
+
+    fn on_pane_exited_caps(&mut self, pane_id: PaneId) {
+        let cleanup = self.pane_caps.remove_pane(pane_id);
+        for (caller_id, caller_req_id) in cleanup.failed_for_callers {
+            self.send_to_client(
+                caller_id,
+                &ServerMsg::Reply {
+                    id: caller_req_id,
+                    reply: WireReply::Error {
+                        message: format!("pane {} exited", pane_id.0),
+                    },
+                },
+            );
+        }
+        for provider_id in cleanup.ended_providers {
+            self.send_to_client(provider_id, &ServerMsg::PaneRpcEnded { pane: pane_id });
+        }
+    }
+
     fn pane_overview(&self, pid: PaneId, focused: bool, floating: bool) -> PaneOverview {
         match self.panes.get(&pid) {
             Some(p) => PaneOverview {
@@ -6604,6 +6830,8 @@ impl ServerState {
                 agent: p.status_store.effective_status(),
                 statuses: p.status_store.all_statuses(),
                 agent_session: p.agent_session.as_deref().cloned(),
+                state_keys: self.pane_caps.state_keys(pid),
+                rpc_methods: self.pane_caps.method_names(pid),
             },
             None => PaneOverview {
                 id: pid,
@@ -6615,6 +6843,8 @@ impl ServerState {
                 agent: None,
                 statuses: Vec::new(),
                 agent_session: None,
+                state_keys: Vec::new(),
+                rpc_methods: Vec::new(),
             },
         }
     }
@@ -7137,6 +7367,7 @@ impl ServerState {
         }
         self.end_watches(pane_id);
         self.on_pane_exited_inbox(pane_id);
+        self.on_pane_exited_caps(pane_id);
         let exit_status = pane.pty.try_reap();
         if let Some(unreaped) = pane.pty.terminate_and_take_unreaped_pid() {
             self.reap_pids.push(unreaped);
@@ -13745,6 +13976,316 @@ mod tests {
         match read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap() {
             Some(ServerMsg::Error { message }) => assert!(message.contains("closed"), "{message}"),
             other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pane_caps_state_rpc_events_and_cleanup() {
+        use iskra_proto::{WirePaneMethod, WirePaneRpcResult};
+
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "caps".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: vec!["/bin/sh".to_string()],
+                pinned: true,
+                hidden: false,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+
+        let mut events = srv.connect();
+        assert_eq!(
+            rpc(
+                &mut events,
+                &ClientMsg::SubscribeEvents {
+                    enabled: true,
+                    session: Some("caps".to_string()),
+                    filters: vec![
+                        "pane.state_changed".to_string(),
+                        "pane.capabilities_changed".to_string(),
+                    ],
+                },
+            ),
+            ServerMsg::Ok
+        );
+
+        let send_req = |stream: &mut UnixStream, id: u64, request: WireRequest| {
+            write_frame_blocking(
+                stream,
+                &ClientMsg::Request {
+                    id: RequestId(id),
+                    request,
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame_blocking::<_, ServerMsg>(stream)
+                    .unwrap()
+                    .unwrap()
+                {
+                    ServerMsg::Reply { id: rid, reply } if rid.0 == id => return reply,
+                    _ => continue,
+                }
+            }
+        };
+
+        // 1. Set structured state and verify event + overview + GetPaneCaps.
+        assert_eq!(
+            send_req(
+                &mut ctl,
+                1,
+                WireRequest::SetPaneState {
+                    pane,
+                    entries: vec![
+                        (
+                            "selected_file".to_string(),
+                            Some(r#""/src/main.rs""#.to_string())
+                        ),
+                        (
+                            "cursor".to_string(),
+                            Some(r#"{"line":12,"col":4}"#.to_string())
+                        ),
+                    ],
+                    replace: false,
+                },
+            ),
+            WireReply::Ok
+        );
+
+        match read_frame_blocking::<_, ServerMsg>(&mut events)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Event(ev) => match ev.kind {
+                WireEventKind::PaneStateChanged {
+                    pane: p,
+                    changed,
+                    removed,
+                    ..
+                } => {
+                    assert_eq!(p, pane);
+                    assert_eq!(changed, vec!["cursor", "selected_file"]);
+                    assert!(removed.is_empty());
+                }
+                other => panic!("expected PaneStateChanged, got {other:?}"),
+            },
+            other => panic!("expected Event, got {other:?}"),
+        }
+
+        // 2. Register RPC methods from a provider connection.
+        let mut provider = srv.connect();
+        assert_eq!(
+            send_req(
+                &mut provider,
+                1,
+                WireRequest::RegisterPaneMethods {
+                    pane,
+                    methods: vec![WirePaneMethod {
+                        name: "open".to_string(),
+                        description: Some("Open a file".to_string()),
+                        params_schema: Some(r#"{"path":"string"}"#.to_string()),
+                    }],
+                },
+            ),
+            WireReply::Ok
+        );
+
+        match read_frame_blocking::<_, ServerMsg>(&mut events)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Event(ev) => match ev.kind {
+                WireEventKind::PaneCapabilitiesChanged {
+                    pane: p, methods, ..
+                } => {
+                    assert_eq!(p, pane);
+                    assert_eq!(methods, vec!["open"]);
+                }
+                other => panic!("expected PaneCapabilitiesChanged, got {other:?}"),
+            },
+            other => panic!("expected Event, got {other:?}"),
+        }
+
+        // PaneOverview advertises state_keys and rpc_methods.
+        match rpc(&mut ctl, &ClientMsg::GetOverview) {
+            ServerMsg::OverviewUpdate(sessions) => {
+                let po = &sessions[0].tabs[0].panes[0];
+                assert_eq!(po.id, pane);
+                assert_eq!(po.state_keys, vec!["cursor", "selected_file"]);
+                assert_eq!(po.rpc_methods, vec!["open"]);
+            }
+            other => panic!("expected OverviewUpdate, got {other:?}"),
+        }
+
+        // 3. Call method from caller -> proxied to provider -> reply delivered to caller.
+        let mut caller = srv.connect();
+        write_frame_blocking(
+            &mut caller,
+            &ClientMsg::Request {
+                id: RequestId(42),
+                request: WireRequest::CallPaneMethod {
+                    pane,
+                    method: "open".to_string(),
+                    params_json: r#"{"path":"/src/lib.rs"}"#.to_string(),
+                },
+            },
+        )
+        .unwrap();
+
+        let rpc_id = match read_frame_blocking::<_, ServerMsg>(&mut provider)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::PaneRpcRequest {
+                id,
+                pane: p,
+                method,
+                params_json,
+            } => {
+                assert_eq!(p, pane);
+                assert_eq!(method, "open");
+                assert_eq!(params_json, r#"{"path":"/src/lib.rs"}"#);
+                id
+            }
+            other => panic!("expected PaneRpcRequest, got {other:?}"),
+        };
+
+        write_frame_blocking(
+            &mut provider,
+            &ClientMsg::RespondPaneRpc {
+                id: rpc_id,
+                result: WirePaneRpcResult::Ok {
+                    result_json: r#"{"opened":true}"#.to_string(),
+                },
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut caller).unwrap(),
+            Some(ServerMsg::Reply {
+                id: RequestId(42),
+                reply: WireReply::PaneRpcResult(WirePaneRpcResult::Ok {
+                    result_json: r#"{"opened":true}"#.to_string(),
+                }),
+            })
+        );
+
+        // 4. Caller disconnect cancels in-flight call on provider.
+        let mut ephemeral_caller = srv.connect();
+        write_frame_blocking(
+            &mut ephemeral_caller,
+            &ClientMsg::Request {
+                id: RequestId(7),
+                request: WireRequest::CallPaneMethod {
+                    pane,
+                    method: "open".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let cancelled_id = match read_frame_blocking::<_, ServerMsg>(&mut provider)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::PaneRpcRequest { id, .. } => id,
+            other => panic!("expected PaneRpcRequest, got {other:?}"),
+        };
+        drop(ephemeral_caller);
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut provider).unwrap(),
+            Some(ServerMsg::PaneRpcCancel { id: cancelled_id })
+        );
+
+        // 5. Provider disconnect fails in-flight call and clears registered methods.
+        write_frame_blocking(
+            &mut caller,
+            &ClientMsg::Request {
+                id: RequestId(43),
+                request: WireRequest::CallPaneMethod {
+                    pane,
+                    method: "open".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let _ = read_frame_blocking::<_, ServerMsg>(&mut provider).unwrap();
+        drop(provider);
+        match read_frame_blocking::<_, ServerMsg>(&mut caller)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Reply {
+                id: RequestId(43),
+                reply: WireReply::Error { message },
+            } => assert!(message.contains("disconnected"), "{message}"),
+            other => panic!("expected Error reply on provider disconnect, got {other:?}"),
+        }
+
+        // 6. Pane exit sends PaneRpcEnded to provider and fails in-flight call.
+        let mut provider2 = srv.connect();
+        assert_eq!(
+            send_req(
+                &mut provider2,
+                1,
+                WireRequest::RegisterPaneMethods {
+                    pane,
+                    methods: vec![WirePaneMethod {
+                        name: "ping".to_string(),
+                        description: None,
+                        params_schema: None,
+                    }],
+                },
+            ),
+            WireReply::Ok
+        );
+        write_frame_blocking(
+            &mut caller,
+            &ClientMsg::Request {
+                id: RequestId(44),
+                request: WireRequest::CallPaneMethod {
+                    pane,
+                    method: "ping".to_string(),
+                    params_json: "null".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let _ = read_frame_blocking::<_, ServerMsg>(&mut provider2).unwrap();
+
+        assert_eq!(
+            rpc(
+                &mut ctl,
+                &ClientMsg::ClosePane {
+                    session: Some("caps".to_string()),
+                    pane: Some(pane),
+                },
+            ),
+            ServerMsg::Ok
+        );
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut provider2).unwrap(),
+            Some(ServerMsg::PaneRpcEnded { pane })
+        );
+        match read_frame_blocking::<_, ServerMsg>(&mut caller)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Reply {
+                id: RequestId(44),
+                reply: WireReply::Error { message },
+            } => assert!(message.contains("exited"), "{message}"),
+            other => panic!("expected Error reply on pane exit, got {other:?}"),
         }
     }
 }

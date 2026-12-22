@@ -19,7 +19,7 @@ use iskra_proto::{
 use crate::agent::{CliError, take_value};
 use crate::handoff::claude_turns;
 use crate::{connect_handshake, env_pane, json, rpc};
-use crate::{json_parse, pane_option, resolve_single_pane};
+use crate::{pane_option, resolve_single_pane};
 
 /// Largest reply read from stdin or a transcript; the server keeps at most 1 MiB anyway.
 const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -204,22 +204,21 @@ fn claude_turn_hook(
     input: &str,
     read_transcript: impl Fn(&str) -> Option<String>,
 ) -> Result<TurnHook, String> {
-    let v = json_parse::parse(input)?;
-    match v.str_field("hook_event_name") {
+    let v: serde_json::Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let str_field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    match str_field("hook_event_name") {
         Some("UserPromptSubmit") => Ok(TurnHook::Begin {
-            prompt: v
-                .str_field("prompt")
+            prompt: str_field("prompt")
                 .filter(|p| !p.trim().is_empty())
                 .map(str::to_string),
         }),
         Some("Stop") => {
-            let direct = v
-                .str_field("last_assistant_message")
+            let direct = str_field("last_assistant_message")
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_string);
             let text = direct.or_else(|| {
-                let path = v.str_field("transcript_path").filter(|p| !p.is_empty())?;
+                let path = str_field("transcript_path").filter(|p| !p.is_empty())?;
                 let jsonl = read_transcript(path)?;
                 let turn = claude_turns(&jsonl).pop()?;
                 Some(turn.texts.join("\n\n")).filter(|t| !t.is_empty())
@@ -398,9 +397,12 @@ mod tests {
 
         let out = turns_output(server.socket(), &target, true)
             .unwrap_or_else(|e| panic!("{}", e.message));
-        let v = json_parse::parse(&out).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let turns = v.get("turns").and_then(|t| t.as_array()).unwrap();
-        let texts: Vec<_> = turns.iter().map(|t| t.str_field("text").unwrap()).collect();
+        let texts: Vec<_> = turns
+            .iter()
+            .map(|t| t.get("text").and_then(|v| v.as_str()).unwrap())
+            .collect();
         assert_eq!(
             texts,
             [
@@ -408,7 +410,10 @@ mod tests {
                 "# Plan\n\nDrop the old table."
             ]
         );
-        assert_eq!(turns[1].str_field("prompt"), Some("plan the migration"));
+        assert_eq!(
+            turns[1].get("prompt").and_then(|v| v.as_str()),
+            Some("plan the migration")
+        );
     }
 
     #[test]

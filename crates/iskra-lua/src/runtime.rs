@@ -1846,6 +1846,16 @@ fn overview_pane(lua: &Lua, p: &PaneOverview) -> mlua::Result<Table> {
         },
     )?;
     pane.set("focused", p.focused)?;
+    let state_keys = lua.create_table()?;
+    for k in &p.state_keys {
+        state_keys.push(k.as_str())?;
+    }
+    pane.set("state_keys", state_keys)?;
+    let rpc_methods = lua.create_table()?;
+    for m in &p.rpc_methods {
+        rpc_methods.push(m.as_str())?;
+    }
+    pane.set("rpc_methods", rpc_methods)?;
     Ok(pane)
 }
 
@@ -2280,6 +2290,38 @@ fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
             t.set("id", id.0)?;
             t.set("read", *read)?;
             t.set("dismissed", *dismissed)?;
+        }
+        WireEventKind::PaneStateChanged {
+            tab,
+            pane,
+            changed,
+            removed,
+        } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            let ch = lua.create_table()?;
+            for k in changed {
+                ch.push(k.as_str())?;
+            }
+            t.set("changed", ch)?;
+            let rm = lua.create_table()?;
+            for k in removed {
+                rm.push(k.as_str())?;
+            }
+            t.set("removed", rm)?;
+        }
+        WireEventKind::PaneCapabilitiesChanged { tab, pane, methods } => {
+            if let Some(tid) = tab {
+                t.set("tab", tid.0)?;
+            }
+            t.set("pane", pane.0)?;
+            let ms = lua.create_table()?;
+            for m in methods {
+                ms.push(m.as_str())?;
+            }
+            t.set("methods", ms)?;
         }
     }
     Ok(t)

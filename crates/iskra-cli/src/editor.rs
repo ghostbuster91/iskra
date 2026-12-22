@@ -13,8 +13,8 @@ use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireEditorCandidate};
 
 use crate::agent::{CliError, take_value};
 use crate::json;
-use crate::json_parse::{self, Value};
 use crate::{env_pane, pane_option, rpc};
+use serde_json::Value;
 
 /// Cap on hook JSON read from stdin.
 const MAX_HOOK_BYTES: u64 = 16 * 1024 * 1024;
@@ -89,10 +89,14 @@ fn span_at(content: &str, pos: usize, needle: &str) -> (u32, u32) {
 
 fn parse_u32_field(obj: &Value, key: &str) -> Option<u32> {
     match obj.get(key) {
-        Some(Value::Number(s)) => s.parse::<u32>().ok(),
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
         Some(Value::String(s)) => s.parse::<u32>().ok(),
         _ => None,
     }
+}
+
+fn str_in<'a>(obj: &'a Value, k: &str) -> Option<&'a str> {
+    obj.get(k).and_then(Value::as_str)
 }
 
 /// Map a Claude Code `PostToolUse` hook JSON payload to a Neovim reveal target.
@@ -101,23 +105,22 @@ fn claude_follow_hook(
     input: &str,
     read_file: impl Fn(&Path) -> Option<String>,
 ) -> Result<Option<RevealTarget>, String> {
-    let v = json_parse::parse(input)?;
-    if let Some(ev) = v.str_field("hook_event_name")
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    if let Some(ev) = str_in(&v, "hook_event_name")
         && ev != "PostToolUse"
     {
         return Ok(None);
     }
-    let Some(tool) = v.str_field("tool_name") else {
+    let Some(tool) = str_in(&v, "tool_name") else {
         return Ok(None);
     };
     let Some(tool_input) = v.get("tool_input") else {
         return Ok(None);
     };
-    let Some(file_path) = tool_input.str_field("file_path").filter(|p| !p.is_empty()) else {
+    let Some(file_path) = str_in(tool_input, "file_path").filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    let cwd = v
-        .str_field("cwd")
+    let cwd = str_in(&v, "cwd")
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
@@ -131,7 +134,7 @@ fn claude_follow_hook(
 
     match tool {
         "Edit" => {
-            let new_string = tool_input.str_field("new_string").unwrap_or("");
+            let new_string = str_in(tool_input, "new_string").unwrap_or("");
             let (start_line, end_line) = if !new_string.is_empty() {
                 read_file(&disk_path)
                     .map(|body| locate_snippet_lines(&body, new_string))
@@ -152,7 +155,7 @@ fn claude_follow_hook(
             if let Some(edits) = tool_input.get("edits").and_then(Value::as_array) {
                 let needles: Vec<&str> = edits
                     .iter()
-                    .filter_map(|e| e.str_field("new_string"))
+                    .filter_map(|e| str_in(e, "new_string"))
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !needles.is_empty()
@@ -176,8 +179,7 @@ fn claude_follow_hook(
             }))
         }
         "Write" => {
-            let lines = tool_input
-                .str_field("content")
+            let lines = str_in(tool_input, "content")
                 .map(|c| c.lines().count() as u32)
                 .or_else(|| read_file(&disk_path).map(|c| c.lines().count() as u32))
                 .unwrap_or(1);

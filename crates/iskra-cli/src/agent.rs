@@ -19,7 +19,7 @@ use iskra_proto::{
 };
 
 use crate::wt::{self, WtCreateOpts};
-use crate::{AgentLaunch, env_pane, json, json_parse, pane_option, resolve_single_pane, rpc};
+use crate::{AgentLaunch, env_pane, json, pane_option, resolve_single_pane, rpc};
 
 /// Exit code for "the source pane has no agent session / no such capability" (as `send` uses 3
 /// for a refused delivery: the request was understood but can't be done in the current state).
@@ -135,22 +135,20 @@ enum HookAction {
 
 /// Map a Claude Code `SessionStart` / `SessionEnd` hook payload to an action.
 fn claude_hook_action(input: &str, app: &str) -> Result<HookAction, String> {
-    let v = json_parse::parse(input)?;
-    match v.str_field("hook_event_name") {
+    let v: serde_json::Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let str_field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    match str_field("hook_event_name") {
         Some("SessionStart") => {
-            let id = v
-                .str_field("session_id")
+            let id = str_field("session_id")
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "hook input has no `session_id`".to_string())?;
             Ok(HookAction::Set(WireAgentSession {
                 app: app.to_string(),
                 id: id.to_string(),
-                transcript: v
-                    .str_field("transcript_path")
+                transcript: str_field("transcript_path")
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
-                cwd: v
-                    .str_field("cwd")
+                cwd: str_field("cwd")
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
             }))

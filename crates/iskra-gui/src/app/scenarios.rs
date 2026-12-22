@@ -6538,3 +6538,261 @@ fn focused_target_is_the_pane_in_front_of_the_user() {
     assert_eq!(send(Some("work"), "@focused", "echo no-window").0, Some(0));
     server.wait_capture_contains(work, "no-window");
 }
+
+#[test]
+fn pane_structured_state_and_rpc_bridge_between_panes() {
+    let mut h = Harness::start("pane_structured_state_and_rpc_bridge_between_panes");
+    let server = Rc::clone(h.home_server());
+    let pane_a = h.wait_until("initial pane A", |core, _| core.focused_pane);
+    let cli = workspace_cli();
+
+    // Split pane B beside pane A (like an agent in pane A next to a file browser / TUI in pane B).
+    let (code, out) = run_cli(&server, None, &["split", "-h"]);
+    assert_eq!(code, Some(0), "{out}");
+    let pane_b = PaneId(out.trim().parse().expect("pane B id"));
+    h.wait_until("pane B focused", |core, _| {
+        (core.focused_pane == Some(pane_b)).then_some(())
+    });
+    h.wait_prompt();
+
+    // Write a tiny handler script for `--exec` mode that handles `open` and `fail`.
+    let dir = h.server_dir().to_path_buf();
+    let handler = dir.join("tui-handler.sh");
+    std::fs::write(
+        &handler,
+        "#!/bin/sh\n\
+         method=\"$1\"\n\
+         body=$(cat)\n\
+         case \"$method\" in\n\
+           open)\n\
+             printf '{\"opened\":true,\"pane\":%s,\"params\":%s}\\n' \"$ISKRA_RPC_PANE\" \"$body\"\n\
+             ;;\n\
+           fail)\n\
+             echo 'permission denied' >&2\n\
+             exit 1\n\
+             ;;\n\
+           *)\n\
+             echo \"unknown method: $method\" >&2\n\
+             exit 1\n\
+             ;;\n\
+         esac\n",
+    )
+    .expect("write handler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod handler");
+    }
+
+    // Inside pane B (using its inherited $ISKRA_SOCKET and $ISKRA_PANE), publish structured state
+    // and start serving named RPC methods.
+    let start_cmd = format!(
+        "'{}' pane set-state --json '{{\"selected_file\":\"/src/main.rs\",\"cursor\":{{\"line\":42}}}}' && '{}' pane serve --method 'open:Open a file in the TUI' --method fail --schema 'open={{\"path\":\"string\"}}' --exec '{}' &\n",
+        cli.display(),
+        cli.display(),
+        handler.display(),
+    );
+    h.type_text(&start_cmd);
+
+    // Wait until pane B advertises its state and RPC methods in `iskra status --json`.
+    let pane_b_str = pane_b.0.to_string();
+    let status_json = h.wait_until("pane B capabilities visible in status", |_, _| {
+        let (code, out) = run_cli(&server, None, &["status", "--json"]);
+        (code == Some(0)
+            && out.contains("\"state_keys\":[\"cursor\",\"selected_file\"]")
+            && out.contains("\"rpc_methods\":[\"fail\",\"open\"]"))
+        .then_some(out)
+    });
+    assert!(status_json.contains("\"rpc_methods\":[\"fail\",\"open\"]"));
+
+    // Query pane B's structured state (single key and full JSON) from outside / pane A.
+    let (code, single) = run_cli(
+        &server,
+        None,
+        &["pane", "state", &pane_b_str, "selected_file"],
+    );
+    assert_eq!(code, Some(0), "{single}");
+    assert_eq!(single.trim(), "/src/main.rs");
+
+    let (code, state_json) = run_cli(&server, None, &["pane", "state", &pane_b_str, "--json"]);
+    assert_eq!(code, Some(0), "{state_json}");
+    assert!(
+        state_json.contains(r#""selected_file":"/src/main.rs""#)
+            && state_json.contains(r#""cursor":{"line":42}"#),
+        "{state_json}"
+    );
+
+    // Discover capabilities on pane B and across all panes.
+    let (code, caps_json) = run_cli(&server, None, &["pane", "caps", &pane_b_str, "--json"]);
+    assert_eq!(code, Some(0), "{caps_json}");
+    assert!(
+        caps_json.contains(r#""name":"open""#)
+            && caps_json.contains(r#""description":"Open a file in the TUI""#)
+            && caps_json.contains(r#""params_schema":{"path":"string"}"#),
+        "{caps_json}"
+    );
+
+    let (code, all_caps) = run_cli(&server, None, &["pane", "caps", "--all", "--json"]);
+    assert_eq!(code, Some(0), "{all_caps}");
+    assert!(
+        all_caps.contains(&format!("\"pane\":{}", pane_b.0)),
+        "{all_caps}"
+    );
+
+    // Invoke pane B's `open` RPC method and receive structured JSON back.
+    let (code, call_out) = run_cli(
+        &server,
+        None,
+        &[
+            "pane",
+            "call",
+            &pane_b_str,
+            "open",
+            r#"{"path":"/src/lib.rs"}"#,
+            "--json",
+        ],
+    );
+    assert_eq!(code, Some(0), "{call_out}");
+    assert!(
+        call_out.contains(r#""ok":true"#)
+            && call_out.contains(&format!("\"pane\":{}", pane_b.0))
+            && call_out.contains(r#""opened":true"#)
+            && call_out.contains(r#""path":"/src/lib.rs""#),
+        "{call_out}"
+    );
+
+    // Invoke pane B's `fail` RPC method and verify structured error propagation.
+    let (code, err_out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &pane_b_str, "fail", "--json"],
+    );
+    assert_eq!(code, Some(1), "{err_out}");
+    assert!(
+        err_out.contains(r#""ok":false"#) && err_out.contains("permission denied"),
+        "{err_out}"
+    );
+
+    // Also test JSON-lines stdio bridge mode (`iskra pane serve` without `--exec`) for pane A:
+    // register `ping`, send a `set_state` message and reply to a `call` over stdin/stdout.
+    let mut bridge = std::process::Command::new(&cli)
+        .args([
+            "pane",
+            "serve",
+            "--pane",
+            &pane_a.0.to_string(),
+            "--method",
+            "ping:Health check",
+        ])
+        .env("ISKRA_SOCKET", server.socket())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn stdio bridge");
+    let mut bridge_in = bridge.stdin.take().expect("bridge stdin");
+    let bridge_out = bridge.stdout.take().expect("bridge stdout");
+
+    h.wait_until("pane A ping method registered", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &pane_a.0.to_string(), "--json"],
+        );
+        (code == Some(0) && out.contains(r#""name":"ping""#)).then_some(())
+    });
+
+    // Bridge pushes state over the same stdio connection.
+    use std::io::{BufRead, Write};
+    writeln!(
+        bridge_in,
+        r#"{{"type":"set_state","state":{{"mode":"insert"}}}}"#
+    )
+    .expect("write set_state");
+    bridge_in.flush().expect("flush set_state");
+    h.wait_until("pane A state updated via bridge", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "state", &pane_a.0.to_string(), "mode"],
+        );
+        (code == Some(0) && out.trim() == "insert").then_some(())
+    });
+
+    // Call `ping` in a background thread while driving the bridge's stdout -> stdin reply.
+    let server_sock = server.socket().to_path_buf();
+    let cli_for_call = cli.clone();
+    let pane_a_str = pane_a.0.to_string();
+    let caller = std::thread::spawn(move || {
+        std::process::Command::new(cli_for_call)
+            .args(["pane", "call", &pane_a_str, "ping", r#"{"seq":7}"#])
+            .env("ISKRA_SOCKET", server_sock)
+            .output()
+            .expect("call ping")
+    });
+
+    let mut reader = std::io::BufReader::new(bridge_out);
+    let mut req_line = String::new();
+    reader.read_line(&mut req_line).expect("read call line");
+    assert!(
+        req_line.contains(r#""type":"call""#)
+            && req_line.contains(r#""method":"ping""#)
+            && req_line.contains(r#""seq":7"#),
+        "{req_line}"
+    );
+    let rpc_id: u64 = req_line
+        .split("\"id\":")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|s| s.parse().ok())
+        .expect("rpc id in call line");
+    writeln!(bridge_in, r#"{{"id":{rpc_id},"result":{{"pong":7}}}}"#).expect("write reply");
+    bridge_in.flush().expect("flush reply");
+
+    let call_res = caller.join().expect("caller thread");
+    assert!(
+        call_res.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&call_res.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&call_res.stdout).trim(),
+        r#"{"pong":7}"#
+    );
+
+    // Closing bridge stdin cleanly shuts down the bridge and unregisters `ping`.
+    drop(bridge_in);
+    let status = bridge.wait().expect("wait bridge");
+    assert!(status.success(), "bridge exited {status}");
+    h.wait_until("pane A ping method unregistered", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &pane_a.0.to_string(), "--json"],
+        );
+        (code == Some(0) && !out.contains(r#""name":"ping""#)).then_some(())
+    });
+
+    // Clear one key and verify the other remains, then close pane B and confirm cleanup.
+    let (code, out) = run_cli(
+        &server,
+        None,
+        &["pane", "clear-state", "--pane", &pane_b_str, "cursor"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let (code, state_after) = run_cli(&server, None, &["pane", "state", &pane_b_str, "--json"]);
+    assert_eq!(code, Some(0), "{state_after}");
+    assert!(
+        state_after.contains("selected_file") && !state_after.contains("cursor"),
+        "{state_after}"
+    );
+
+    let (code, out) = run_cli(&server, None, &["close-pane", &pane_b_str]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("pane B closed and focus back on pane A", |core, _| {
+        (core.focused_pane == Some(pane_a)).then_some(())
+    });
+    let (code, gone_out) = run_cli(&server, None, &["pane", "call", &pane_b_str, "open"]);
+    assert_eq!(code, Some(5), "expected pane not found (5), got {gone_out}");
+}
