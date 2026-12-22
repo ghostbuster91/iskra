@@ -3753,7 +3753,9 @@ impl ServerState {
                     return error(format!("pane {} not found", pane.0));
                 }
                 for key in &state_keys {
-                    if let Err(message) = iskra_proto::json::validate_cap_name("state key", key) {
+                    if let Err(message) =
+                        iskra_proto::pane_caps::validate_cap_name("state key", key)
+                    {
                         return error(message);
                     }
                 }

@@ -11,7 +11,9 @@ use iskra_config::ProjectsConfig;
 use iskra_config::agents::expand_path;
 use iskra_proto::{ClientMsg, ServerMsg, SessionOverview};
 
-use crate::{json, load_user_config, rpc};
+use serde_json::{Value, json};
+
+use crate::{load_user_config, rpc};
 
 const PROJECTS_USAGE: &str = "usage: iskra projects list [--json]\n       \
      iskra projects open <name|path> [--create] [--json]\n       \
@@ -297,25 +299,26 @@ fn run_list(socket: &Path, args: &[String]) -> Result<(), String> {
         .map(|d| shorten_home(d, home.as_deref()));
 
     if as_json {
-        let items: Vec<String> = projects
+        let items: Vec<Value> = projects
             .iter()
             .map(|p| {
-                format!(
-                    "{{\"name\":{},\"path\":{},\"display_path\":{},\"session\":{}}}",
-                    json::escape_str(&p.name),
-                    json::escape_str(&p.path),
-                    json::escape_str(&p.display_path),
-                    json::opt_str(p.session.as_deref()),
-                )
+                json!({
+                    "name": p.name,
+                    "path": p.path,
+                    "display_path": p.display_path,
+                    "session": p.session,
+                })
             })
             .collect();
-        let sessions: Vec<String> = overview.iter().map(|s| json::escape_str(&s.name)).collect();
+        let sessions: Vec<&str> = overview.iter().map(|s| s.name.as_str()).collect();
         println!(
-            "{{\"default_dir\":{},\"default_dir_display\":{},\"sessions\":[{}],\"projects\":[{}]}}",
-            json::opt_str(default_dir.as_deref()),
-            json::opt_str(default_display.as_deref()),
-            sessions.join(","),
-            items.join(","),
+            "{}",
+            json!({
+                "default_dir": default_dir,
+                "default_dir_display": default_display,
+                "sessions": sessions,
+                "projects": items,
+            })
         );
         return Ok(());
     }
@@ -474,9 +477,12 @@ fn run_mkdir(args: &[String]) -> Result<(), String> {
     let abs_str = abs.to_string_lossy().into_owned();
     if as_json {
         println!(
-            "{{\"name\":{},\"path\":{},\"created_dir\":{created_dir}}}",
-            json::escape_str(&name),
-            json::escape_str(&abs_str),
+            "{}",
+            json!({
+                "name": name,
+                "path": abs_str,
+                "created_dir": created_dir,
+            })
         );
     } else {
         println!("{abs_str}");
@@ -580,9 +586,13 @@ fn run_open(socket: &Path, args: &[String]) -> Result<(), String> {
 
     if as_json {
         println!(
-            "{{\"session\":{},\"path\":{},\"created_dir\":{created_dir},\"created_session\":{created_session}}}",
-            json::escape_str(&session_name),
-            json::escape_str(&abs_str),
+            "{}",
+            json!({
+                "session": session_name,
+                "path": abs_str,
+                "created_dir": created_dir,
+                "created_session": created_session,
+            })
         );
     } else {
         let action = if created_session {

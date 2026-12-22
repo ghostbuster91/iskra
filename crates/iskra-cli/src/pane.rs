@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
-use iskra_proto::json::{validate_cap_name, validate_trimmed};
+use iskra_proto::pane_caps::{validate_cap_name, validate_trimmed};
 use iskra_proto::{
     ClientMsg, PaneId, PaneRpcId, RequestId, ServerMsg, WirePaneCaps, WirePaneMethod,
     WirePaneRpcResult, WireReply, WireRequest,
 };
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
-use crate::{connect_handshake, env_pane, fail, fail_code, json, resolve_single_pane, rpc};
+use crate::{connect_handshake, env_pane, fail, fail_code, resolve_single_pane, rpc};
 
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -107,29 +107,32 @@ pub(crate) fn run_pane(socket: &Path, args: &[String]) {
     }
 }
 
-fn format_state_object_json(caps: &WirePaneCaps) -> String {
-    let entries: Vec<String> = caps
-        .state
-        .iter()
-        .map(|e| format!("{}:{}", json::escape_str(&e.key), e.value_json))
-        .collect();
-    format!("{{{}}}", entries.join(","))
+fn state_object_value(caps: &WirePaneCaps) -> Value {
+    let mut map = Map::with_capacity(caps.state.len());
+    for e in &caps.state {
+        let val = serde_json::from_str(&e.value_json).unwrap_or(Value::Null);
+        map.insert(e.key.clone(), val);
+    }
+    Value::Object(map)
 }
 
-fn format_methods_array_json(caps: &WirePaneCaps) -> String {
-    let entries: Vec<String> = caps
-        .methods
-        .iter()
-        .map(|m| {
-            let schema = m.params_schema.as_deref().unwrap_or("null");
-            format!(
-                "{{\"name\":{},\"description\":{},\"params_schema\":{schema}}}",
-                json::escape_str(&m.name),
-                json::opt_str(m.description.as_deref()),
-            )
-        })
-        .collect();
-    format!("[{}]", entries.join(","))
+fn methods_array_value(caps: &WirePaneCaps) -> Value {
+    Value::Array(
+        caps.methods
+            .iter()
+            .map(|m| {
+                let schema = m
+                    .params_schema
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                json!({
+                    "name": m.name,
+                    "description": m.description,
+                    "params_schema": schema,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// `iskra pane state [target] [key...] [--key K]... [--pane ID] [--json]`
@@ -207,9 +210,11 @@ fn run_state(socket: &Path, args: &[String]) {
 
     if as_json {
         println!(
-            "{{\"pane\":{},\"state\":{}}}",
-            caps.pane.0,
-            format_state_object_json(&caps)
+            "{}",
+            json!({
+                "pane": caps.pane.0,
+                "state": state_object_value(&caps),
+            })
         );
         return;
     }
@@ -341,7 +346,7 @@ fn run_set_state(socket: &Path, args: &[String]) {
         if let Err(e) = validate_cap_name("state key", k) {
             fail(e);
         }
-        entries.push((k.clone(), Some(json::escape_str(&positionals[1]))));
+        entries.push((k.clone(), Some(json!(&positionals[1]).to_string())));
     } else if !positionals.is_empty() {
         for tok in &positionals {
             let Some((k, v)) = tok.split_once('=') else {
@@ -350,7 +355,7 @@ fn run_set_state(socket: &Path, args: &[String]) {
             if let Err(e) = validate_cap_name("state key", k) {
                 fail(e);
             }
-            entries.push((k.to_string(), Some(json::escape_str(v))));
+            entries.push((k.to_string(), Some(json!(v).to_string())));
         }
     }
 
@@ -483,23 +488,19 @@ fn run_caps(socket: &Path, args: &[String]) {
             }
         }
         if as_json {
-            let items: Vec<String> = rows
+            let items: Vec<Value> = rows
                 .iter()
                 .map(|(sess, tab, p)| {
-                    let sk: Vec<String> = p.state_keys.iter().map(|k| json::escape_str(k)).collect();
-                    let rm: Vec<String> =
-                        p.rpc_methods.iter().map(|m| json::escape_str(m)).collect();
-                    format!(
-                        "{{\"session\":{},\"tab\":{},\"pane\":{},\"state_keys\":[{}],\"methods\":[{}]}}",
-                        json::escape_str(sess),
-                        json::escape_str(tab),
-                        p.id.0,
-                        sk.join(","),
-                        rm.join(","),
-                    )
+                    json!({
+                        "session": sess,
+                        "tab": tab,
+                        "pane": p.id.0,
+                        "state_keys": p.state_keys,
+                        "methods": p.rpc_methods,
+                    })
                 })
                 .collect();
-            println!("[{}]", items.join(","));
+            println!("{}", Value::Array(items));
             return;
         }
         if rows.is_empty() {
@@ -549,10 +550,12 @@ fn run_caps(socket: &Path, args: &[String]) {
 
     if as_json {
         println!(
-            "{{\"pane\":{},\"methods\":{},\"state\":{}}}",
-            caps.pane.0,
-            format_methods_array_json(&caps),
-            format_state_object_json(&caps),
+            "{}",
+            json!({
+                "pane": caps.pane.0,
+                "methods": methods_array_value(&caps),
+                "state": state_object_value(&caps),
+            })
         );
         return;
     }
@@ -676,10 +679,15 @@ fn run_call(socket: &Path, args: &[String]) {
     ) {
         Ok(WireReply::PaneRpcResult(WirePaneRpcResult::Ok { result_json })) => {
             if as_json {
+                let result_val = serde_json::from_str(&result_json).unwrap_or(Value::Null);
                 println!(
-                    "{{\"ok\":true,\"pane\":{},\"method\":{},\"result\":{result_json}}}",
-                    pane.0,
-                    json::escape_str(&method),
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "pane": pane.0,
+                        "method": method,
+                        "result": result_val,
+                    })
                 );
             } else {
                 println!("{result_json}");
@@ -688,11 +696,14 @@ fn run_call(socket: &Path, args: &[String]) {
         Ok(WireReply::PaneRpcResult(WirePaneRpcResult::Error { code, message })) => {
             if as_json {
                 println!(
-                    "{{\"ok\":false,\"pane\":{},\"method\":{},\"code\":{},\"error\":{}}}",
-                    pane.0,
-                    json::escape_str(&method),
-                    json::escape_str(&code),
-                    json::escape_str(&message),
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "pane": pane.0,
+                        "method": method,
+                        "code": code,
+                        "error": message,
+                    })
                 );
                 std::process::exit(1);
             } else {
@@ -702,10 +713,14 @@ fn run_call(socket: &Path, args: &[String]) {
         Ok(WireReply::Error { message }) => {
             if as_json {
                 println!(
-                    "{{\"ok\":false,\"pane\":{},\"method\":{},\"code\":\"rpc_error\",\"error\":{}}}",
-                    pane.0,
-                    json::escape_str(&method),
-                    json::escape_str(&message),
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "pane": pane.0,
+                        "method": method,
+                        "code": "rpc_error",
+                        "error": message,
+                    })
                 );
                 std::process::exit(1);
             } else {
@@ -1076,24 +1091,29 @@ fn run_serve(socket: &Path, args: &[String]) {
                 method,
                 params_json,
             })) => {
+                let params_val = serde_json::from_str(&params_json).unwrap_or(Value::Null);
                 let line = format!(
-                    "{{\"type\":\"call\",\"id\":{},\"pane\":{},\"method\":{},\"params\":{params_json}}}\n",
-                    id.0,
-                    target_pane.0,
-                    json::escape_str(&method),
+                    "{}\n",
+                    json!({
+                        "type": "call",
+                        "id": id.0,
+                        "pane": target_pane.0,
+                        "method": method,
+                        "params": params_val,
+                    })
                 );
                 if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
                     break;
                 }
             }
             Ok(Some(ServerMsg::PaneRpcCancel { id })) => {
-                let line = format!("{{\"type\":\"cancel\",\"id\":{}}}\n", id.0);
+                let line = format!("{}\n", json!({ "type": "cancel", "id": id.0 }));
                 if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
                     break;
                 }
             }
             Ok(Some(ServerMsg::PaneRpcEnded { pane: ended_pane })) => {
-                let line = format!("{{\"type\":\"ended\",\"pane\":{}}}\n", ended_pane.0);
+                let line = format!("{}\n", json!({ "type": "ended", "pane": ended_pane.0 }));
                 let _ = out.write_all(line.as_bytes());
                 let _ = out.flush();
                 break;

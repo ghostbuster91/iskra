@@ -19,7 +19,7 @@ use iskra_proto::{
 };
 
 use crate::wt::{self, WtCreateOpts};
-use crate::{AgentLaunch, env_pane, json, pane_option, resolve_single_pane, rpc};
+use crate::{AgentLaunch, env_pane, pane_option, resolve_single_pane, rpc};
 
 /// Exit code for "the source pane has no agent session / no such capability" (as `send` uses 3
 /// for a refused delivery: the request was understood but can't be done in the current state).
@@ -553,14 +553,17 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         )?;
         if as_json {
             println!(
-                "{{\"source_pane\":{},\"forked\":false,\"handle\":{},\"branch\":{},\"path\":{},\"base\":{},\"tab\":{},\"pane\":{}}}",
-                src_pane.pane.0,
-                json::escape_str(&r.handle),
-                json::escape_str(&r.branch),
-                json::escape_str(&r.path.to_string_lossy()),
-                json::escape_str(&r.base),
-                r.tab,
-                r.pane,
+                "{}",
+                serde_json::json!({
+                    "source_pane": src_pane.pane.0,
+                    "forked": false,
+                    "handle": r.handle,
+                    "branch": r.branch,
+                    "path": r.path.to_string_lossy(),
+                    "base": r.base,
+                    "tab": r.tab,
+                    "pane": r.pane,
+                })
             );
         } else {
             println!(
@@ -591,16 +594,21 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         )?;
         if as_json {
             println!(
-                "{{\"source_pane\":{},\"forked\":true,\"handle\":{},\"branch\":{},\"path\":{},\"base\":{},\"tab\":{},\"pane\":{},\"carried\":{{\"tracked\":{},\"untracked\":{}}}}}",
-                src.pane.0,
-                json::escape_str(&r.handle),
-                json::escape_str(&r.branch),
-                json::escape_str(&r.path.to_string_lossy()),
-                json::escape_str(&r.base),
-                r.tab,
-                r.pane,
-                r.carried.tracked,
-                r.carried.untracked,
+                "{}",
+                serde_json::json!({
+                    "source_pane": src.pane.0,
+                    "forked": true,
+                    "handle": r.handle,
+                    "branch": r.branch,
+                    "path": r.path.to_string_lossy(),
+                    "base": r.base,
+                    "tab": r.tab,
+                    "pane": r.pane,
+                    "carried": {
+                        "tracked": r.carried.tracked,
+                        "untracked": r.carried.untracked,
+                    },
+                })
             );
         } else {
             println!(
@@ -630,11 +638,21 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         argv,
         !background,
     )?;
-    let pane_s = opt_pane_json(pane);
     if as_json {
-        println!("{{\"source_pane\":{},\"pane\":{pane_s}}}", src.pane.0);
+        println!(
+            "{}",
+            serde_json::json!({
+                "source_pane": src.pane.0,
+                "pane": pane.map(|p| p.0),
+            })
+        );
     } else {
-        println!("forked %{} ({}) pane={pane_s}", src.pane.0, src.session.app);
+        println!(
+            "forked %{} ({}) pane={}",
+            src.pane.0,
+            src.session.app,
+            opt_pane_json(pane)
+        );
     }
     Ok(())
 }
@@ -823,14 +841,15 @@ fn lineage_toml(
     base: &str,
     carried: Carried,
 ) -> String {
+    let q = |s: &str| serde_json::json!(s).to_string();
     format!(
         "[forked_from]\npane = {}\napp = {}\nsession = {}\npath = {}\nbranch = {}\nsha = {}\ncarried = {}\n",
         src.pane.0,
-        json::escape_str(&src.session.app),
-        json::escape_str(&src.session.id),
-        json::escape_str(src.cwd().unwrap_or("")),
-        json::escape_str(src_branch.unwrap_or("")),
-        json::escape_str(base),
+        q(&src.session.app),
+        q(&src.session.id),
+        q(src.cwd().unwrap_or("")),
+        q(src_branch.unwrap_or("")),
+        q(base),
         carried.any(),
     )
 }
@@ -1430,18 +1449,21 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
         argv,
         !background,
     )?;
-    let pane_s = opt_pane_json(pane);
     if as_json {
         println!(
-            "{{\"source_pane\":{},\"reviewer\":{},\"diff\":{},\"pane\":{pane_s}}}",
-            src.pane.0,
-            json::escape_str(&reviewer),
-            json::escape_str(&diff_cmd),
+            "{}",
+            serde_json::json!({
+                "source_pane": src.pane.0,
+                "reviewer": reviewer,
+                "diff": diff_cmd,
+                "pane": pane.map(|p| p.0),
+            })
         );
     } else {
         println!(
-            "{reviewer} reviewing %{} (`{diff_cmd}`) pane={pane_s}",
-            src.pane.0
+            "{reviewer} reviewing %{} (`{diff_cmd}`) pane={}",
+            src.pane.0,
+            opt_pane_json(pane)
         );
     }
     Ok(())

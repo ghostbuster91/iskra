@@ -516,9 +516,12 @@ fn run_mail_ask(socket: &Path, args: &[String]) {
         }) => {
             if as_json {
                 println!(
-                    "{{\"status\":\"replied\",\"question\":{},\"reply\":{}}}",
-                    json::mail_message(&sent),
-                    json::mail_message(&reply)
+                    "{}",
+                    serde_json::json!({
+                        "status": "replied",
+                        "question": json::mail_message_val(&sent),
+                        "reply": json::mail_message_val(&reply),
+                    })
                 );
             } else {
                 println!("{}", reply.body);

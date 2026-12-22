@@ -18,7 +18,7 @@ use iskra_proto::{
 
 use crate::agent::{CliError, take_value};
 use crate::handoff::claude_turns;
-use crate::{connect_handshake, env_pane, json, rpc};
+use crate::{connect_handshake, env_pane, rpc};
 use crate::{pane_option, resolve_single_pane};
 
 /// Largest reply read from stdin or a transcript; the server keeps at most 1 MiB anyway.
@@ -158,22 +158,25 @@ fn request(stream: &mut UnixStream, id: u64, request: WireRequest) -> Result<Wir
 }
 
 fn turns_json(pane: PaneId, turns: &[KeptTurn]) -> String {
-    let items: Vec<String> = turns
+    let items: Vec<serde_json::Value> = turns
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            format!(
-                "{{\"n\":{},\"app\":{},\"prompt\":{},\"first_line\":{},\"lines\":{},\"text\":{}}}",
-                i + 1,
-                json::opt_str(t.app.as_deref()),
-                json::opt_str(t.prompt.as_deref()),
-                json::escape_str(&t.first_line),
-                t.lines,
-                json::opt_str(t.text.as_deref())
-            )
+            serde_json::json!({
+                "n": i + 1,
+                "app": t.app,
+                "prompt": t.prompt,
+                "first_line": t.first_line,
+                "lines": t.lines,
+                "text": t.text,
+            })
         })
         .collect();
-    format!("{{\"pane\":{},\"turns\":[{}]}}", pane.0, items.join(","))
+    serde_json::json!({
+        "pane": pane.0,
+        "turns": items,
+    })
+    .to_string()
 }
 
 /// `s` on one line, for a tab-separated row.

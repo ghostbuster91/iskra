@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireEditorCandidate};
 
 use crate::agent::{CliError, take_value};
-use crate::json;
 use crate::{env_pane, pane_option, rpc};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Cap on hook JSON read from stdin.
 const MAX_HOOK_BYTES: u64 = 16 * 1024 * 1024;
@@ -336,12 +335,14 @@ fn run_reveal(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let (editor_pane, resolved) = perform_reveal(socket, pane, &target, force)?;
     if json_out {
         println!(
-            "{{\"revealed\":{},\"pane\":{},\"path\":{},\"line\":{},\"end_line\":{}}}",
-            editor_pane.is_some(),
-            editor_pane.map_or_else(|| "null".to_string(), |p| p.0.to_string()),
-            json::escape_str(&resolved.to_string_lossy()),
-            target.start_line,
-            target.end_line,
+            "{}",
+            json!({
+                "revealed": editor_pane.is_some(),
+                "pane": editor_pane.map(|p| p.0),
+                "path": resolved.to_string_lossy(),
+                "line": target.start_line,
+                "end_line": target.end_line,
+            })
         );
         return Ok(());
     }

@@ -11,7 +11,7 @@ use iskra_proto::daemons::{
 };
 use iskra_proto::{PROTOCOL_VERSION, default_socket_dir};
 
-use crate::json::escape_str;
+use serde_json::{Value, json};
 
 /// The binaries that came with a daemon: its own build of `iskra-gui` and `iskra`, which still
 /// speak its protocol. Found next to `/proc/<pid>/exe`; `None` when that file was replaced since
@@ -245,40 +245,38 @@ fn print_old_sessions(cli: &Path, socket: &Path) {
 }
 
 fn to_json(probes: &[DaemonProbe], current: &Path) -> String {
-    let items: Vec<String> = probes
-        .iter()
-        .map(|p| {
-            let sessions = match &p.state {
-                DaemonState::Live {
-                    sessions: Some(s), ..
-                } => {
-                    let s: Vec<String> = s
-                        .iter()
-                        .map(|s| {
-                            format!(
-                                "{{\"name\":{},\"tabs\":{},\"panes\":{},\"attached_clients\":{}}}",
-                                escape_str(&s.name),
-                                s.tabs,
-                                s.panes,
-                                s.attached_clients
-                            )
-                        })
-                        .collect();
-                    format!("[{}]", s.join(","))
-                }
-                _ => "null".to_string(),
-            };
-            format!(
-                "{{\"version\":{},\"socket\":{},\"state\":{},\"pid\":{},\"sessions\":{}}}",
-                p.version,
-                escape_str(&p.socket.to_string_lossy()),
-                escape_str(state_name(p, current)),
-                p.pid().map_or("null".to_string(), |pid| pid.to_string()),
-                sessions
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
+    Value::Array(
+        probes
+            .iter()
+            .map(|p| {
+                let sessions = match &p.state {
+                    DaemonState::Live {
+                        sessions: Some(s), ..
+                    } => Value::Array(
+                        s.iter()
+                            .map(|s| {
+                                json!({
+                                    "name": s.name,
+                                    "tabs": s.tabs,
+                                    "panes": s.panes,
+                                    "attached_clients": s.attached_clients,
+                                })
+                            })
+                            .collect(),
+                    ),
+                    _ => Value::Null,
+                };
+                json!({
+                    "version": p.version,
+                    "socket": p.socket.to_string_lossy(),
+                    "state": state_name(p, current),
+                    "pid": p.pid(),
+                    "sessions": sessions,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
 fn stop(target: &str, yes: bool, current: &Path) {

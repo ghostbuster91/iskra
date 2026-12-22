@@ -18,7 +18,7 @@ Add two lightweight, bounded, daemon-agnostic primitives to the wire protocol (p
 
 1. **Per-pane structured JSON state (`WireRequest::SetPaneState`, `WireRequest::GetPaneCaps`):**
    - Any program in a pane (or external client) can merge, delete, or atomically replace named keys (`[A-Za-z0-9._:/-]{1,64}`) mapped to validated RFC 8259 JSON values.
-   - `iskra-proto::json` validates JSON syntax, UTF-16 surrogates, and nesting depth via `serde_json::from_str::<serde_json::Value>` (built-in 128-level recursion limit).
+   - `iskra-proto::pane_caps` validates JSON syntax, UTF-16 surrogates, and nesting depth via `serde_json::from_str::<serde_json::Value>` (built-in 128-level recursion limit).
    - Memory is strictly bounded per pane (`MAX_PANE_STATE_KEYS = 64`, `MAX_PANE_STATE_VALUE_BYTES = 64 KiB`, `MAX_PANE_STATE_TOTAL_BYTES = 256 KiB`), and all state is dropped automatically when the pane exits.
    - State persists across short-lived CLI calls (`iskra pane set-state`) so one-shot hooks and TUI callbacks do not need to keep a socket open.
 

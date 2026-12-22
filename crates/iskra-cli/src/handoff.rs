@@ -46,8 +46,8 @@ use crate::agent::{
     git_str, load_config, no_session, on_path, open_placed, opt_pane_json, pick_agent,
     resolve_source_pane, take_value,
 };
-use crate::{AgentLaunch, json, resolve_single_pane, rpc, wt};
-use serde_json::Value;
+use crate::{AgentLaunch, resolve_single_pane, rpc, wt};
+use serde_json::{Value, json};
 
 /// One user turn: the prompt, the tools the agent ran, and what it said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -641,10 +641,13 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         }
         if as_json {
             println!(
-                "{{\"source_pane\":{},\"pane\":{},\"brief\":{},\"submitted\":{submit}}}",
-                src.pane.0,
-                dst.0,
-                json::escape_str(&path.to_string_lossy())
+                "{}",
+                json!({
+                    "source_pane": src.pane.0,
+                    "pane": dst.0,
+                    "brief": path.to_string_lossy(),
+                    "submitted": submit,
+                })
             );
         } else {
             println!(
@@ -699,15 +702,17 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         )?;
         if as_json {
             println!(
-                "{{\"source_pane\":{},\"agent\":{},\"handle\":{},\"branch\":{},\"path\":{},\"tab\":{},\"pane\":{},\"brief\":{}}}",
-                src.pane.0,
-                json::escape_str(&app),
-                json::escape_str(&b.created.handle),
-                json::escape_str(&b.branch),
-                json::escape_str(&wt_cwd),
-                tab.0,
-                pane.0,
-                json::escape_str(&path.to_string_lossy())
+                "{}",
+                json!({
+                    "source_pane": src.pane.0,
+                    "agent": app,
+                    "handle": b.created.handle,
+                    "branch": b.branch,
+                    "path": wt_cwd,
+                    "tab": tab.0,
+                    "pane": pane.0,
+                    "brief": path.to_string_lossy(),
+                })
             );
         } else {
             println!(
@@ -734,18 +739,21 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         argv,
         !background,
     )?;
-    let pane_s = opt_pane_json(pane);
     if as_json {
         println!(
-            "{{\"source_pane\":{},\"agent\":{},\"pane\":{pane_s},\"brief\":{}}}",
-            src.pane.0,
-            json::escape_str(&app),
-            json::escape_str(&path.to_string_lossy())
+            "{}",
+            json!({
+                "source_pane": src.pane.0,
+                "agent": app,
+                "pane": pane.map(|p| p.0),
+                "brief": path.to_string_lossy(),
+            })
         );
     } else {
         println!(
-            "handed off %{} to {app} pane={pane_s} (brief {})",
+            "handed off %{} to {app} pane={} (brief {})",
             src.pane.0,
+            opt_pane_json(pane),
             path.display()
         );
     }

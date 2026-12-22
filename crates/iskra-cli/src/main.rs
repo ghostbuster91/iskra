@@ -1904,18 +1904,12 @@ fn main() {
             }
             if list_types {
                 if as_json {
-                    let names: Vec<String> = WireEventKind::ALL_NAMES
-                        .iter()
-                        .map(|n| json::escape_str(n))
-                        .collect();
-                    let cats: Vec<String> = WireEventKind::ALL_CATEGORIES
-                        .iter()
-                        .map(|c| json::escape_str(c))
-                        .collect();
                     println!(
-                        "{{\"events\":[{}],\"categories\":[{}]}}",
-                        names.join(","),
-                        cats.join(",")
+                        "{}",
+                        serde_json::json!({
+                            "events": WireEventKind::ALL_NAMES,
+                            "categories": WireEventKind::ALL_CATEGORIES,
+                        })
                     );
                 } else {
                     for name in WireEventKind::ALL_NAMES {
