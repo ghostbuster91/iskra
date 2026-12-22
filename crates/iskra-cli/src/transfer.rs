@@ -377,6 +377,7 @@ fn send(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::tests::write_script;
 
     fn parsed(direction: Direction, args: &[&str]) -> Result<Opts, String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
@@ -444,12 +445,6 @@ mod tests {
         assert_eq!(expand_home("~//etc/passwd"), home.join("etc/passwd"));
         assert_eq!(expand_home("rel/path"), PathBuf::from("rel/path"));
         assert_eq!(expand_home("/abs/path"), PathBuf::from("/abs/path"));
-    }
-
-    fn write_script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

@@ -590,10 +590,9 @@ pub(crate) fn main(args: &[String]) -> ! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use iskra_server::testing::TestServer;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A stand-in for OpenSSH: the "remote" is this machine, the master is a sleeping process
     /// whose pid sits in the control path, and `-O forward -L a:b` symlinks `a` to `b` (connecting
@@ -627,6 +626,18 @@ fi
 exec sh -c "$*"
 "#;
 
+    /// Written by a child: a file this process has open for writing leaks into whatever another
+    /// test forks meanwhile, and running it then fails with "Text file busy".
+    pub(crate) fn write_script(path: &Path, body: &str) {
+        let status = Command::new("sh")
+            .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     struct Fixture {
         dir: PathBuf,
         /// Kept alive for the test; its socket is what the fake remote reports.
@@ -641,9 +652,7 @@ exec sh -c "$*"
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let write_exe = |name: &str, body: &str| {
-                let p = dir.join(name);
-                std::fs::write(&p, body).unwrap();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                write_script(&dir.join(name), body);
             };
             write_exe("ssh", FAKE_SSH);
             // The remote `iskra`: answers `ensure-server` for the test server.
@@ -743,11 +752,10 @@ exec sh -c "$*"
     #[test]
     fn a_batch_tunnel_that_cannot_log_in_says_why_and_how_to_open_it() {
         let fx = Fixture::new("batchfail", PROTOCOL_VERSION);
-        std::fs::write(
-            fx.dir.join("ssh"),
+        write_script(
+            &fx.dir.join("ssh"),
             "#!/bin/sh\necho 'box: Permission denied (publickey).' >&2\nexit 255\n",
-        )
-        .unwrap();
+        );
         let err = Tunnel::open(fx.target(), fx.local(), MasterMode::Batch)
             .err()
             .expect("must fail");
