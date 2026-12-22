@@ -3861,7 +3861,9 @@ impl GpuRenderer {
                             {
                                 format!("+ Press Enter to use `{}`", st.field.value.trim())
                             } else {
-                                "No matching items".to_string()
+                                st.empty_message
+                                    .clone()
+                                    .unwrap_or_else(|| "No matching items".to_string())
                             };
                             let empty_color =
                                 if st.allow_custom && !st.field.value.trim().is_empty() {

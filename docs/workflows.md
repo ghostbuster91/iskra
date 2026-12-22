@@ -788,7 +788,7 @@ git_only = true          # true: only `.git/` repos (skips linked worktrees and 
 # default_dir = "~/workspace"  # where new projects created from the picker go (defaults to dirs[0])
 ```
 
-- **Open Project picker (`Ctrl+b O`, palette `Session: Open Project…`, action `open_project`):** scans `[projects] dirs` in the background (locally or over `iskra remote`), badges repos that already have a live session, and switches to or creates a session rooted at the chosen project (`Session.cwd`). Typing a name that doesn't match an existing project (or an explicit `~/...` / `/...` path) offers **`+ Create <name>`** to `mkdir -p` the directory and open a new project session immediately.
+- **Open Project picker (`Ctrl+b O`, palette `Session: Open Project…`, action `open_project`):** scans `[projects] dirs` in the background (locally or over `iskra remote`), badges repos that already have a live session, and switches to or creates a session rooted at the chosen project (`Session.cwd`). Typing a name that doesn't match an existing project (or an explicit `~/...` / `/...` path) offers **`+ Create <name>`** to `mkdir -p` the directory and open a new project session immediately. With nothing to list, the picker says why, e.g. that `[projects] dirs` is not set.
 - **Tab vs. split directories:** in a session with a root directory, new tabs (`Ctrl+b c`, sidebar `n`) start at `Session.cwd` (the project root), while splits (`Ctrl+b %` / `"`) stay in the focused pane's directory (e.g. a worktree). Plain sessions without a root keep inheriting the focused pane's directory.
 - **Pin or clear a session root anytime:** palette `Session: Set Root Directory (Current Pane)` (`set_session_cwd`) or:
 

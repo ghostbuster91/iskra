@@ -54,6 +54,8 @@ pub struct ProjectList {
     /// even when the sidebar (`OverviewUpdate` subscription) is closed.
     pub sessions: Vec<String>,
     pub projects: Vec<ProjectEntry>,
+    /// Why `projects` is empty, for the picker to show in place of rows.
+    pub hint: Option<String>,
 }
 
 /// Answer from `iskra projects mkdir --json`.
@@ -221,6 +223,7 @@ pub fn parse_project_list(raw: &str) -> Result<ProjectList, String> {
         default_dir_display: str_field(&obj, "default_dir_display"),
         sessions,
         projects,
+        hint: str_field(&obj, "hint"),
     })
 }
 

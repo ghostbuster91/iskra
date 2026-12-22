@@ -425,6 +425,8 @@ pub struct PickModalState {
     pub options: Vec<WirePickOption>,
     pub allow_custom: bool,
     pub multi: bool,
+    /// Shown in place of rows when nothing is listed (default "No matching items").
+    pub empty_message: Option<String>,
     /// Fixed number of base options (`options[base_option_count..]` holds any dynamic create row).
     base_option_count: usize,
     /// When `Some(default_dir_display)`, typing a non-matching project name or path appends a
@@ -454,6 +456,7 @@ impl PickModalState {
             options,
             allow_custom,
             multi,
+            empty_message: None,
             base_option_count,
             create_project_base: None,
             filtered: Vec::new(),
@@ -896,6 +899,7 @@ impl UiModal {
             false,
             false,
         );
+        pick.empty_message = list.hint;
         pick.create_project_base = Some(list.default_dir_display);
         pick.recompute_filter();
         Self {

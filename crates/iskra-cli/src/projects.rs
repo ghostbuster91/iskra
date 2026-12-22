@@ -278,6 +278,15 @@ fn best_effort_overview(socket: &Path) -> Vec<SessionOverview> {
     }
 }
 
+/// Why the project list is empty, short enough for one row of the GUI's picker.
+fn empty_list_hint(cfg: &ProjectsConfig) -> &'static str {
+    if cfg.dirs.is_empty() {
+        "Set `[projects] dirs = [\"~/workspace\"]` in your config."
+    } else {
+        "No projects found under `[projects] dirs`."
+    }
+}
+
 fn run_list(socket: &Path, args: &[String]) -> Result<(), String> {
     let mut as_json = false;
     for arg in args {
@@ -297,6 +306,7 @@ fn run_list(socket: &Path, args: &[String]) -> Result<(), String> {
     let default_display = default_dir
         .as_deref()
         .map(|d| shorten_home(d, home.as_deref()));
+    let hint = projects.is_empty().then(|| empty_list_hint(&cfg.projects));
 
     if as_json {
         let items: Vec<Value> = projects
@@ -318,19 +328,14 @@ fn run_list(socket: &Path, args: &[String]) -> Result<(), String> {
                 "default_dir_display": default_display,
                 "sessions": sessions,
                 "projects": items,
+                "hint": hint,
             })
         );
         return Ok(());
     }
 
-    if projects.is_empty() {
-        if cfg.projects.dirs.is_empty() {
-            println!(
-                "No project directories configured. Set `[projects] dirs = [\"~/workspace\"]` in your config."
-            );
-        } else {
-            println!("No projects found.");
-        }
+    if let Some(hint) = hint {
+        println!("{hint}");
         return Ok(());
     }
 

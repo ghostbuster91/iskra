@@ -3987,6 +3987,7 @@ fn project_sessions_and_new_tab_cwd() {
                 session: None,
             },
         ],
+        hint: None,
     };
     h.deliver_project_event(ProjectWorkerEvent::Listed(Ok(project_list.clone())));
     assert!(matches!(
@@ -4087,6 +4088,37 @@ fn project_sessions_and_new_tab_cwd() {
     });
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn project_picker_says_how_to_configure_projects() {
+    use crate::projects::{ProjectWorkerEvent, parse_project_list};
+
+    let mut h = Harness::start("project_picker_says_how_to_configure_projects");
+    h.wait_prompt();
+
+    let config =
+        std::env::temp_dir().join(format!("iskra-scenario-no-projects-{}", std::process::id()));
+    std::fs::write(&config, "").unwrap();
+    let out = std::process::Command::new(workspace_cli())
+        .args(["projects", "list", "--json"])
+        .env("ISKRA_CONFIG", &config)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&config);
+    assert!(out.status.success(), "{out:?}");
+    let list = parse_project_list(&String::from_utf8_lossy(&out.stdout));
+
+    h.key("ctrl+b");
+    h.key("O");
+    h.deliver_project_event(ProjectWorkerEvent::Listed(list));
+    let crate::palette::ModalKind::Pick(pick) = &h.core().modal.as_ref().expect("modal").kind
+    else {
+        panic!("expected Pick modal");
+    };
+    assert!(pick.filtered.is_empty());
+    let message = pick.empty_message.as_deref().expect("a hint");
+    assert!(message.contains("[projects] dirs"), "{message}");
 }
 
 #[test]
