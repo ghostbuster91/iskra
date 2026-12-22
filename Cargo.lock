@@ -913,6 +913,7 @@ dependencies = [
  "libc",
  "pollster",
  "raw-window-handle",
+ "serde_json",
  "smithay-client-toolkit",
  "wayland-backend",
  "wgpu",

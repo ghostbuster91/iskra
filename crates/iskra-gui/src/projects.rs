@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serde_json::{Map, Value};
+
 use crate::agent_cli::CliRunner;
 
 /// Maximum concurrent background `iskra projects` worker threads/subprocesses.
@@ -178,60 +180,45 @@ pub fn spawn_create(
     }
 }
 
-/// Skip any non-JSON banner lines (e.g. SSH MOTD / shell rc chatter) before the JSON object.
-fn json_payload(raw: &str) -> &str {
-    raw.lines()
-        .find(|line| line.trim_start().starts_with('{'))
-        .unwrap_or(raw)
+/// The JSON object `iskra` printed on a line of `raw`, past any banner lines (e.g. SSH MOTD / shell
+/// rc chatter).
+fn json_object(raw: &str) -> Option<Map<String, Value>> {
+    raw.lines().find_map(|line| serde_json::from_str(line).ok())
+}
+
+fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)?.as_str().map(str::to_string)
 }
 
 /// Parse the JSON emitted by `iskra projects list --json`.
 pub fn parse_project_list(raw: &str) -> Result<ProjectList, String> {
-    let val = JsonParser::new(json_payload(raw)).parse_root()?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "expected JSON object from `iskra projects list`".to_string())?;
-    let default_dir = obj.str_field("default_dir").map(str::to_string);
-    let default_dir_display = obj.str_field("default_dir_display").map(str::to_string);
+    let obj = json_object(raw).ok_or("expected JSON object from `iskra projects list`")?;
     let sessions = obj
         .get("sessions")
-        .and_then(JsonVal::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| match v {
-                    JsonVal::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let arr = obj
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let projects = obj
         .get("projects")
-        .and_then(JsonVal::as_array)
-        .ok_or_else(|| "missing `projects` array".to_string())?;
-    let mut projects = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(pobj) = item.as_object() else {
-            continue;
-        };
-        let Some(name) = pobj.str_field("name") else {
-            continue;
-        };
-        let Some(path) = pobj.str_field("path") else {
-            continue;
-        };
-        let display_path = pobj.str_field("display_path").unwrap_or(path).to_string();
-        let session = pobj.str_field("session").map(str::to_string);
-        projects.push(ProjectEntry {
-            name: name.to_string(),
-            path: path.to_string(),
-            display_path,
-            session,
-        });
-    }
+        .and_then(Value::as_array)
+        .ok_or("missing `projects` array")?
+        .iter()
+        .filter_map(|item| {
+            let item = item.as_object()?;
+            let path = str_field(item, "path")?;
+            Some(ProjectEntry {
+                name: str_field(item, "name")?,
+                display_path: str_field(item, "display_path").unwrap_or_else(|| path.clone()),
+                session: str_field(item, "session"),
+                path,
+            })
+        })
+        .collect();
     Ok(ProjectList {
-        default_dir,
-        default_dir_display,
+        default_dir: str_field(&obj, "default_dir"),
+        default_dir_display: str_field(&obj, "default_dir_display"),
         sessions,
         projects,
     })
@@ -239,280 +226,25 @@ pub fn parse_project_list(raw: &str) -> Result<ProjectList, String> {
 
 /// The array of strings `key` holds in the JSON object `raw`, as in `iskra upload --json`.
 pub(crate) fn parse_string_list(raw: &str, key: &str) -> Option<Vec<String>> {
-    let val = JsonParser::new(json_payload(raw)).parse_root().ok()?;
-    val.as_object()?
+    json_object(raw)?
         .get(key)?
         .as_array()?
         .iter()
-        .map(|item| match item {
-            JsonVal::Str(s) => Some(s.clone()),
-            _ => None,
-        })
+        .map(|item| item.as_str().map(str::to_string))
         .collect()
 }
 
 /// Parse the JSON emitted by `iskra projects mkdir --json`.
 pub fn parse_created_project(raw: &str) -> Result<CreatedProject, String> {
-    let val = JsonParser::new(json_payload(raw)).parse_root()?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "expected JSON object from `iskra projects mkdir`".to_string())?;
-    let name = obj
-        .str_field("name")
-        .ok_or_else(|| "missing `name` in project receipt".to_string())?
-        .to_string();
-    let path = obj
-        .str_field("path")
-        .ok_or_else(|| "missing `path` in project receipt".to_string())?
-        .to_string();
-    let created_dir = obj.bool_field("created_dir").unwrap_or(false);
+    let obj = json_object(raw).ok_or("expected JSON object from `iskra projects mkdir`")?;
     Ok(CreatedProject {
-        name,
-        path,
-        created_dir,
+        name: str_field(&obj, "name").ok_or("missing `name` in project receipt")?,
+        path: str_field(&obj, "path").ok_or("missing `path` in project receipt")?,
+        created_dir: obj
+            .get("created_dir")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Minimal zero-dependency JSON parser for `iskra projects` receipts
-// ---------------------------------------------------------------------------------------------
-
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(Vec<(String, JsonVal)>),
-    Other,
-}
-
-struct JsonObj<'a>(&'a [(String, JsonVal)]);
-
-impl<'a> JsonObj<'a> {
-    fn get(&self, key: &str) -> Option<&'a JsonVal> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-    }
-
-    fn str_field(&self, key: &str) -> Option<&'a str> {
-        match self.get(key) {
-            Some(JsonVal::Str(s)) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn bool_field(&self, key: &str) -> Option<bool> {
-        match self.get(key) {
-            Some(JsonVal::Bool(b)) => Some(*b),
-            _ => None,
-        }
-    }
-}
-
-impl JsonVal {
-    fn as_object(&self) -> Option<JsonObj<'_>> {
-        match self {
-            Self::Obj(pairs) => Some(JsonObj(pairs)),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Arr(items) => Some(items),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            input,
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn parse_root(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        let v = self.parse_value(0)?;
-        self.skip_ws();
-        Ok(v)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > 32 {
-            return Err("JSON nesting too deep".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b'"') => self.parse_string().map(JsonVal::Str),
-            Some(b't') if self.eat(b"true") => Ok(JsonVal::Bool(true)),
-            Some(b'f') if self.eat(b"false") => Ok(JsonVal::Bool(false)),
-            Some(b'n') if self.eat(b"null") => Ok(JsonVal::Null),
-            Some(b'-') | Some(b'0'..=b'9') => {
-                while self.pos < self.bytes.len()
-                    && matches!(
-                        self.bytes[self.pos],
-                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-                    )
-                {
-                    self.pos += 1;
-                }
-                Ok(JsonVal::Other)
-            }
-            _ => Err("unexpected token in JSON".to_string()),
-        }
-    }
-
-    fn eat(&mut self, lit: &[u8]) -> bool {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1; // `{`
-        self.skip_ws();
-        let mut pairs = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(pairs));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err("expected string key in JSON object".to_string());
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected `:` in JSON object".to_string());
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            pairs.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(pairs));
-                }
-                _ => return Err("expected `,` or `}` in JSON object".to_string()),
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1; // `[`
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                _ => return Err("expected `,` or `]` in JSON array".to_string()),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // opening `"`
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| "unterminated escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = std::str::from_utf8(
-                                self.bytes
-                                    .get(self.pos..self.pos + 4)
-                                    .ok_or_else(|| "truncated \\u escape".to_string())?,
-                            )
-                            .map_err(|_| "invalid \\u escape".to_string())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| "invalid hex in \\u escape".to_string())?;
-                            self.pos += 4;
-                            if (0xD800..=0xDBFF).contains(&code)
-                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-                                && let Some(low_hex) = self
-                                    .bytes
-                                    .get(self.pos + 2..self.pos + 6)
-                                    .and_then(|s| std::str::from_utf8(s).ok())
-                                && let Ok(low) = u32::from_str_radix(low_hex, 16)
-                                && (0xDC00..=0xDFFF).contains(&low)
-                            {
-                                self.pos += 6;
-                                let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                if let Some(ch) = char::from_u32(combined) {
-                                    out.push(ch);
-                                }
-                            } else if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err("unknown JSON escape".to_string()),
-                    }
-                }
-                _ => {
-                    // `self.input` is already valid UTF-8 and `self.pos - 1` is on a char boundary.
-                    let Some(ch) = self.input[self.pos - 1..].chars().next() else {
-                        return Err("unexpected EOF in JSON string".to_string());
-                    };
-                    out.push(ch);
-                    self.pos += ch.len_utf8() - 1;
-                }
-            }
-        }
-        Err("unterminated JSON string".to_string())
-    }
 }
 
 #[cfg(test)]
@@ -537,6 +269,14 @@ mod tests {
         assert_eq!(created.name, "new-app");
         assert_eq!(created.path, "/home/u/workspace/new-app");
         assert!(created.created_dir);
+
+        // A banner before the receipt, even one that starts like JSON.
+        let created =
+            parse_created_project("Welcome\n{ box }\n{\"name\":\"za\\u017c\",\"path\":\"/p\"}\n")
+                .unwrap();
+        assert_eq!(created.name, "zaż");
+        assert!(!created.created_dir);
+        assert!(parse_created_project("Welcome\n").is_err());
     }
 
     #[test]
