@@ -11,6 +11,7 @@ iskra-vt.workspace = true
 iskra-server = { workspace = true, features = ["testing"] }
 iskra-gui.workspace = true
 cosmic-text = "0.14"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [lints]
 workspace = true

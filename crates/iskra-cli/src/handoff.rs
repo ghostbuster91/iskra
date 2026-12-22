@@ -43,7 +43,7 @@ use iskra_proto::{ClientMsg, PaneId, ServerMsg, WirePickOption, WireUiPromptKind
 
 use crate::agent::{
     CliError, Placement, SourcePane, ask_text, ask_ui, branch_worktree, find_pane, get_overview,
-    git_str, load_config, no_session, on_path, open_placed, opt_pane_json, pick_agent,
+    git_str, load_config, no_session, on_path, open_placed, pane_id_or_null, pick_agent,
     resolve_source_pane, take_value,
 };
 use crate::{AgentLaunch, resolve_single_pane, rpc, wt};
@@ -753,7 +753,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         println!(
             "handed off %{} to {app} pane={} (brief {})",
             src.pane.0,
-            opt_pane_json(pane),
+            pane_id_or_null(pane),
             path.display()
         );
     }

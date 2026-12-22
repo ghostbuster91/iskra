@@ -471,7 +471,7 @@ pub(crate) fn open_placed(
     }
 }
 
-pub(crate) fn opt_pane_json(p: Option<PaneId>) -> String {
+pub(crate) fn pane_id_or_null(p: Option<PaneId>) -> String {
     p.map(|p| p.0.to_string())
         .unwrap_or_else(|| "null".to_string())
 }
@@ -651,7 +651,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
             "forked %{} ({}) pane={}",
             src.pane.0,
             src.session.app,
-            opt_pane_json(pane)
+            pane_id_or_null(pane)
         );
     }
     Ok(())
@@ -1463,7 +1463,7 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
         println!(
             "{reviewer} reviewing %{} (`{diff_cmd}`) pane={}",
             src.pane.0,
-            opt_pane_json(pane)
+            pane_id_or_null(pane)
         );
     }
     Ok(())

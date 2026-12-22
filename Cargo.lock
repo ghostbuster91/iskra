@@ -873,6 +873,7 @@ dependencies = [
  "iskra-proto",
  "iskra-server",
  "iskra-vt",
+ "serde_json",
 ]
 
 [[package]]
@@ -894,6 +895,7 @@ name = "iskra-config"
 version = "0.1.0"
 dependencies = [
  "iskra-proto",
+ "serde_json",
 ]
 
 [[package]]

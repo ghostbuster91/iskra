@@ -36,7 +36,7 @@ iskra-gui = { path = "crates/iskra-gui" }
 # dependency is added here first, where review sees it.
 [workspace.metadata.architecture.allowed-dependencies]
 iskra-proto = ["libc", "postcard", "serde", "serde_json"]
-iskra-config = ["iskra-proto"]
+iskra-config = ["iskra-proto", "serde_json"]
 # Lua for `config.lua`, evaluated by the GUI and CLI only: the daemon never runs it (ADR-0022).
 iskra-lua = ["iskra-config", "iskra-proto", "mlua", "serde_json"]
 iskra-nvim = ["libc"]
@@ -75,7 +75,7 @@ iskra-cli = [
     "libc",
     "serde_json",
 ]
-iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt"]
+iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt", "serde_json"]
 iskra-wlinput = ["wayland-client", "wayland-protocols-misc", "wayland-protocols-wlr", "xkbcommon"]
 
 # Test-only dependencies beyond the ones above.

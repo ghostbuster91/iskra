@@ -991,31 +991,14 @@ pub fn spawn_request(
 
 /// The params of an `open` RPC call: `{ "path", "line", "col", "uri", "kind" }`.
 pub fn rpc_params_json(t: &ResolvedTarget) -> String {
-    let mut out = String::with_capacity(t.path.len() + t.uri.len() + 64);
-    out.push_str("{\"path\":");
-    push_json_string(&mut out, &t.path);
-    out.push_str(&format!(",\"line\":{},\"col\":{},\"uri\":", t.line, t.col));
-    push_json_string(&mut out, &t.uri);
-    out.push_str(",\"kind\":");
-    push_json_string(&mut out, t.kind.as_str());
-    out.push('}');
-    out
-}
-
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    serde_json::json!({
+        "path": t.path,
+        "line": t.line,
+        "col": t.col,
+        "uri": t.uri,
+        "kind": t.kind.as_str(),
+    })
+    .to_string()
 }
 
 /// The pane that serves `method` nearest to `source`: another pane of its tab first, then

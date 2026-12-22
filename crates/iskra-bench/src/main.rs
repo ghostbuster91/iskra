@@ -34,6 +34,7 @@ use iskra_server::kitty::{ClientImages, PaneKitty};
 use iskra_server::rowcopy::RowShadow;
 use iskra_server::testing::TestServer;
 use iskra_vt::{Frame, Key, Terminal};
+use serde_json::{Value, json};
 
 const COLS: u16 = 220;
 const ROWS: u16 = 68;
@@ -1734,64 +1735,43 @@ fn bench_server_flood_parked_viewer(iters: usize, pruned: bool) -> BenchResult {
 }
 
 fn serialize_json(results: &[BenchResult]) -> String {
-    let mut out = String::from("{\n  \"benchmarks\": [\n");
-    for (idx, r) in results.iter().enumerate() {
-        let comma = if idx + 1 < results.len() { "," } else { "" };
-        out.push_str(&format!(
-            "    {{\"name\": \"{}\", \"iters\": {}, \"mean_us\": {:.3}, \"p50_us\": {:.3}, \"p95_us\": {:.3}, \"p99_us\": {:.3}}}{comma}\n",
-            escape_json(&r.name),
-            r.iters,
-            r.mean_us,
-            r.p50_us,
-            r.p95_us,
-            r.p99_us,
-        ));
-    }
-    out.push_str("  ]\n}\n");
-    out
+    // A nanosecond is precise enough, and keeps saved baselines readable.
+    let us = |v: f64| (v * 1000.0).round() / 1000.0;
+    let benchmarks: Vec<Value> = results
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "iters": r.iters,
+                "mean_us": us(r.mean_us),
+                "p50_us": us(r.p50_us),
+                "p95_us": us(r.p95_us),
+                "p99_us": us(r.p99_us),
+            })
+        })
+        .collect();
+    format!("{:#}\n", json!({ "benchmarks": benchmarks }))
 }
 
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Minimal zero-dependency parser for baseline JSON files produced by `serialize_json`.
+/// The p50 of each benchmark in a baseline file that `serialize_json` wrote.
 fn parse_baseline_json(input: &str) -> Result<BTreeMap<String, f64>, String> {
-    let mut map = BTreeMap::new();
-    for line in input.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.contains("\"name\"") {
-            continue;
-        }
-        let name = extract_json_str(trimmed, "name")
-            .ok_or_else(|| format!("missing name in line: {trimmed}"))?;
-        let p50 = extract_json_f64(trimmed, "p50_us")
-            .ok_or_else(|| format!("missing p50_us in line: {trimmed}"))?;
-        map.insert(name, p50);
-    }
-    if map.is_empty() {
-        return Err("baseline JSON contained no benchmark entries".to_string());
-    }
-    Ok(map)
-}
-
-fn extract_json_str(line: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":");
-    let pos = line.find(&pat)? + pat.len();
-    let rest = line[pos..].trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
-    let pat = format!("\"{key}\":");
-    let pos = line.find(&pat)? + pat.len();
-    let rest = line[pos..].trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E'))
-        .unwrap_or(rest.len());
-    rest[..end].parse::<f64>().ok()
+    let root: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let benchmarks = root["benchmarks"]
+        .as_array()
+        .filter(|b| !b.is_empty())
+        .ok_or("baseline JSON contained no benchmark entries")?;
+    benchmarks
+        .iter()
+        .map(|b| {
+            let name = b["name"]
+                .as_str()
+                .ok_or_else(|| format!("missing name in entry: {b}"))?;
+            let p50 = b["p50_us"]
+                .as_f64()
+                .ok_or_else(|| format!("missing p50_us in entry: {b}"))?;
+            Ok((name.to_string(), p50))
+        })
+        .collect()
 }
 
 fn check_regressions(
@@ -2230,6 +2210,25 @@ mod tests {
         let fails = check_regressions(&slower, &parsed, 15.0);
         assert_eq!(fails.len(), 1);
         assert!(fails[0].contains("vt_snapshot_dirty_full"));
+    }
+
+    #[test]
+    fn baselines_load_whatever_their_layout() {
+        // One benchmark per line, as earlier versions wrote them.
+        let lines = "{\n  \"benchmarks\": [\n    {\"name\": \"a \\\"b\\\"\", \"iters\": 5, \
+                     \"mean_us\": 2.000, \"p50_us\": 1.500, \"p95_us\": 3.000, \"p99_us\": 4.000}\n  ]\n}\n";
+        let expected = BTreeMap::from([("a \"b\"".to_string(), 1.5)]);
+        assert_eq!(parse_baseline_json(lines), Ok(expected.clone()));
+
+        let value: Value = serde_json::from_str(lines).expect("valid JSON");
+        assert_eq!(
+            parse_baseline_json(&value.to_string()),
+            Ok(expected.clone())
+        );
+        assert_eq!(parse_baseline_json(&format!("{value:#}")), Ok(expected));
+
+        assert!(parse_baseline_json("{\"benchmarks\": []}").is_err());
+        assert!(parse_baseline_json("{\"benchmarks\": [{\"name\": \"a\"}]}").is_err());
     }
 
     #[test]
