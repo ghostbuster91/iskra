@@ -193,6 +193,8 @@ pub(crate) struct Done {
     /// An existing pane took it (an `open` method, a Neovim, `cd` at a prompt).
     pub reused: bool,
     pub dry_run: bool,
+    /// Printed to stdout in non-JSON mode when `use = "yank"` had no `/dev/tty`.
+    yank_stdout: Option<String>,
 }
 
 impl Done {
@@ -206,6 +208,7 @@ impl Done {
             argv: Vec::new(),
             reused: false,
             dry_run: false,
+            yank_stdout: None,
         }
     }
 
@@ -244,6 +247,8 @@ fn print_done(done: &Done, json: bool) {
             line.push_str(&format!(": {:?}", done.argv));
         }
         println!("{line}");
+    } else if let Some(text) = &done.yank_stdout {
+        println!("{text}");
     } else if let Some(pane) = done.pane.filter(|_| !done.reused) {
         println!("{}", pane.0);
     }
@@ -379,12 +384,40 @@ impl Opener {
             ParsedTarget::PaneLink(id) => return self.follow_pane_link(args, PaneId(id)),
             ParsedTarget::Uri { uri, scheme } => ResolvedTarget::uri(&uri, &scheme),
             ParsedTarget::Path { path, line, col } => {
-                let base = match (&args.cwd, args.pane_given) {
-                    (Some(cwd), _) => Some(PathBuf::from(cwd)),
-                    (None, true) => pane_dir.clone().map(PathBuf::from),
-                    (None, false) => std::env::current_dir().ok(),
+                // When `--pane` was named explicitly without `--cwd`, ask the server first so
+                // panes without OSC 7 (or on a remote host) still resolve relative paths.
+                let located = if args.cwd.is_none()
+                    && args.pane_given
+                    && let Some(pane) = args.pane
+                {
+                    let location = match (line, col) {
+                        (0, _) => path.clone(),
+                        (l, 0) => format!("{path}:{l}"),
+                        (l, c) => format!("{path}:{l}:{c}"),
+                    };
+                    match self.request(WireRequest::LocatePath { pane, location }) {
+                        Ok(WireReply::Located {
+                            path: abs,
+                            line,
+                            col,
+                            is_dir,
+                        }) => Some(ResolvedTarget::path(&args.target, &abs, is_dir, line, col)),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                resolve_path(&args.target, &path, line, col, base.as_deref())?
+                match located {
+                    Some(t) => t,
+                    None => {
+                        let base = match (&args.cwd, args.pane_given) {
+                            (Some(cwd), _) => Some(PathBuf::from(cwd)),
+                            (None, true) => pane_dir.clone().map(PathBuf::from),
+                            (None, false) => std::env::current_dir().ok(),
+                        };
+                        resolve_path(&args.target, &path, line, col, base.as_deref())?
+                    }
+                }
             }
         };
         let target = ResolvedTarget {
@@ -454,8 +487,10 @@ impl Opener {
             OpenAction::Rpc {
                 method,
                 scope,
+                focus: rule_focus,
                 fallback,
             } => {
+                let rpc_focus = r.args.over.focus.or(*rule_focus).unwrap_or(true);
                 let found = r
                     .args
                     .pane
@@ -468,7 +503,7 @@ impl Opener {
                     return Ok(done);
                 }
                 if let Some(pane) = found {
-                    match self.call_rpc(pane, method, t, focus) {
+                    match self.call_rpc(pane, method, t, rpc_focus) {
                         Ok(()) => {
                             let mut done = Done::new(t, name, "rpc");
                             done.pane = Some(pane);
@@ -494,6 +529,12 @@ impl Opener {
                 }
             }
             OpenAction::Lua(opener) => {
+                if self.depth >= MAX_OPEN_DEPTH {
+                    return Err(format!(
+                        "iskra.open is nested more than {MAX_OPEN_DEPTH} deep; does an opener \
+                         route back to itself?"
+                    ));
+                }
                 if r.args.dry_run {
                     let mut done = Done::new(t, name, "lua");
                     done.argv = vec![opener.clone()];
@@ -514,9 +555,7 @@ impl Opener {
                 };
                 let task = TaskId(self.next_task);
                 self.next_task += 1;
-                self.depth += 1;
                 let outcome = run_opener(&lua, task, opener, t, &ctx, self);
-                self.depth -= 1;
                 match outcome.map_err(|e| format!("Lua opener `{opener}`: {e}"))? {
                     OpenerOutcome::Pass => match rule {
                         Some(i) => self.route_from(r, i + 1),
@@ -525,8 +564,22 @@ impl Opener {
                             "Lua opener `{opener}` declined and no rule follows"
                         )),
                     },
-                    OpenerOutcome::Handled => Ok(Done::new(t, name, "lua")),
-                    OpenerOutcome::Route(route) => self.carry_out(r, rule, &route),
+                    OpenerOutcome::Handled(pane) => {
+                        let mut done = Done::new(t, name, "lua");
+                        done.pane = pane;
+                        Ok(done)
+                    }
+                    OpenerOutcome::Route(route) => {
+                        let hop = matches!(route, OpenAction::Lua(_));
+                        if hop {
+                            self.depth += 1;
+                        }
+                        let res = self.carry_out(r, rule, &route);
+                        if hop {
+                            self.depth -= 1;
+                        }
+                        res
+                    }
                 }
             }
         }
@@ -661,7 +714,9 @@ impl Opener {
                     done.dry_run = true;
                     return Ok(done);
                 }
-                yank(&text)?;
+                if !yank_to_tty(&text)? {
+                    done.yank_stdout = Some(text);
+                }
                 Ok(done)
             }
         }
@@ -842,12 +897,25 @@ fn resolve_path(
         };
         Ok(normalize(&pb))
     };
-    let literal = absolute(raw)?;
-    let (abs, line, col) = if (line, col) != (0, 0) && literal.exists() {
-        (literal, 0, 0)
+    let (abs, line, col) = if (line, col) != (0, 0) && raw != path {
+        let literal = absolute(raw)?;
+        if literal.exists() {
+            (literal, 0, 0)
+        } else {
+            (absolute(path)?, line, col)
+        }
     } else {
         (absolute(path)?, line, col)
     };
+    if let Ok(meta) = std::fs::metadata(&abs)
+        && !meta.is_file()
+        && !meta.is_dir()
+    {
+        return Err(format!(
+            "`{}` is a special file, not a regular file or directory",
+            abs.display()
+        ));
+    }
     let is_dir = abs.is_dir() || (!abs.exists() && path.ends_with('/'));
     let abs = abs
         .into_os_string()
@@ -901,17 +969,16 @@ fn open_on_desktop(address: &str) -> Result<(), String> {
 }
 
 /// Put `text` on the clipboard of the window showing this terminal (OSC 52, which the daemon
-/// passes to the window), or print it when there is no terminal.
-fn yank(text: &str) -> Result<(), String> {
+/// passes to the window). Returns `Ok(false)` when there is no `/dev/tty`, so the caller prints it
+/// only in plain-text mode (never corrupting `--json` stdout).
+fn yank_to_tty(text: &str) -> Result<bool, String> {
     match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
         Ok(mut tty) => {
             let seq = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
-            tty.write_all(seq.as_bytes()).map_err(|e| e.to_string())
+            tty.write_all(seq.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(true)
         }
-        Err(_) => {
-            println!("{text}");
-            Ok(())
-        }
+        Err(_) => Ok(false),
     }
 }
 
@@ -1265,10 +1332,144 @@ return { open = { rules = {
 
         let own = opener.open_target(&w.args("own.csv", w.shell)).unwrap();
         assert_eq!((own.rule.as_deref(), own.action), (Some("csv-lua"), "lua"));
+        let own_pane = own.pane.expect("returned Pane handle is surfaced");
+        w.server.wait_capture_contains(own_pane, "SELF own.csv");
         let panes = w.sessions()[0].tabs[0].panes.len();
         assert_eq!(
             panes, 4,
             "the shell, two routed panes and the opener's own split"
+        );
+    }
+
+    #[test]
+    fn resolve_path_handles_file_uris_without_base_and_rejects_special_files() {
+        let dir = std::env::temp_dir().join(format!("iskra-open-special-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("a b.csv");
+        std::fs::write(&file_path, "x\n").unwrap();
+
+        // A `file://` URI resolves cleanly even with `base == None`.
+        let raw = format!("file://{}/a%20b.csv", dir.display());
+        let parsed = parse_open_target(&raw).unwrap();
+        let ParsedTarget::Path { path, line, col } = parsed else {
+            panic!("expected Path, got {parsed:?}");
+        };
+        let t = resolve_path(&raw, &path, line, col, None).unwrap();
+        assert_eq!(t.path, file_path.to_string_lossy());
+
+        // Special files (FIFOs) are rejected.
+        let fifo = dir.join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_str = fifo.to_string_lossy().into_owned();
+        let err = resolve_path(&fifo_str, &fifo_str, 0, 0, None).unwrap_err();
+        assert!(err.contains("special file"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lua_opener_cycles_stop_and_nested_open_reaches_full_depth() {
+        let w = World::new("depth");
+        // Returning `{ lua = "loop" }` must hit MAX_OPEN_DEPTH instead of overflowing the stack.
+        let mut cyc = w.lua_opener(
+            r#"
+local iskra = require("iskra")
+iskra.opener("loop", {
+  ext = "csv",
+  run = function()
+    return { lua = "loop" }
+  end,
+})
+return {}
+"#,
+        );
+        let err = cyc.open_target(&w.args("a.csv", w.shell)).unwrap_err();
+        assert!(err.contains("nested more than"), "{err}");
+
+        // Three nested `iskra.open` calls succeed (depths 0 -> 1 -> 2 -> 3), fourth fails at 4.
+        let mut chain = w.lua_opener(
+            r#"
+local iskra = require("iskra")
+iskra.opener("chain", {
+  ext = "step",
+  run = function(t, ctx)
+    local n = tonumber(t.stem)
+    if n <= 0 then
+      return { use = "yank" }
+    end
+    return iskra.open(tostring(n - 1) .. ".step", { pane = ctx.pane })
+  end,
+})
+return {}
+"#,
+        );
+        let ok = chain.open_target(&w.args("3.step", w.shell)).unwrap();
+        assert_eq!(ok.action, "lua");
+        let err = chain.open_target(&w.args("4.step", w.shell)).unwrap_err();
+        assert!(err.contains("nested more than"), "{err}");
+    }
+
+    #[test]
+    fn explicit_pane_resolves_relative_path_via_server_without_osc7() {
+        let w = World::new("locate-pane");
+        std::fs::write(w.dir.join("data/from-pane.csv"), "a,b\n").unwrap();
+        let mut opener = w.opener(RULES);
+        // `cwd: None` and `pane_given: true` with no OSC 7 emitted yet: server LocatePath resolves
+        // against the shell process's `/proc/<pid>/cwd`.
+        let args = OpenArgs {
+            target: "data/from-pane.csv".to_string(),
+            pane: Some(w.shell),
+            pane_given: true,
+            cwd: None,
+            dry_run: true,
+            ..OpenArgs::default()
+        };
+        let done = opener.open_target(&args).unwrap();
+        assert_eq!(done.target.path, w.path("data/from-pane.csv"));
+        assert_eq!(done.rule.as_deref(), Some("csv"));
+    }
+
+    #[test]
+    fn rpc_rule_honors_focus_false() {
+        let w = World::new("rpc-focus");
+        let mut opener = w.opener(
+            r#"
+[[open.rules]]
+name = "bg-rpc"
+ext = "rs"
+rpc = "open"
+focus = false
+"#,
+        );
+        // Create a sibling pane serving `open`, keep focus on `w.shell`.
+        let sibling = match crate::rpc(
+            w.server.socket(),
+            ClientMsg::SplitPane {
+                session: Some("w".into()),
+                pane: Some(w.shell),
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                cwd: None,
+                command: None,
+                focus: false,
+            },
+        ) {
+            Ok(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let calls = serve_open(&w.server, sibling);
+        let done = opener.open_target(&w.args("src/a.rs", w.shell)).unwrap();
+        assert_eq!(
+            (done.action, done.pane, done.reused),
+            ("rpc", Some(sibling), true)
+        );
+        assert!(calls.recv().unwrap().contains("src/a.rs"));
+        assert_eq!(
+            w.sessions()[0].focused_pane,
+            w.shell,
+            "focus stayed on source pane"
         );
     }
 

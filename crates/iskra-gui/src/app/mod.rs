@@ -4367,29 +4367,26 @@ impl AppCore {
     }
 
     /// Go to the pane `id` that a link names, found in the `sessions` of `server`.
-    fn follow_pane_link(&mut self, server: ServerId, id: PaneId, sessions: &[SessionOverview]) {
+    /// Returns `Err(reason)` when the pane is gone or covered by a popup.
+    fn follow_pane_link(
+        &mut self,
+        server: ServerId,
+        id: PaneId,
+        sessions: &[SessionOverview],
+    ) -> Result<(), String> {
         let found = sessions.iter().find_map(|s| {
             let tiled = s.tabs.iter().flat_map(|t| &t.panes);
             let pane = tiled.chain(&s.floating).find(|p| p.id == id)?;
             Some((s, pane))
         });
         let Some((session, pane)) = found else {
-            self.show_toast(
-                "Link not opened",
-                format!("pane {} is gone", id.0),
-                Duration::from_millis(2600),
-            );
-            return;
+            return Err(format!("pane {} is gone", id.0));
         };
         if !pane.floating && self.popup_covers(server, &session.name) {
-            self.show_toast(
-                "Link not opened",
-                "Close the popup first",
-                Duration::from_secs(2),
-            );
-            return;
+            return Err("Close the popup first".to_string());
         }
         self.focus_pane_on(server, &session.name, id);
+        Ok(())
     }
 
     /// Close `target` of `server` as `[terminal] confirm_close` says: at once, after asking, or
@@ -7162,8 +7159,8 @@ impl AppCore {
         // Opens waiting on an opener of the replaced state end with it.
         let deciding: Vec<(TaskId, u64)> = self.open_lua_tasks.drain().collect();
         self.open_task_depth.clear();
-        for (task, _) in deciding {
-            self.opener_decided(task, Err("the config was reloaded".to_string()));
+        for (_, flow_id) in deciding {
+            self.open_failed(flow_id, "the config was reloaded".to_string());
         }
         self.pending_requests
             .retain(|_, r| !matches!(r, PendingRequest::Lua(_)));

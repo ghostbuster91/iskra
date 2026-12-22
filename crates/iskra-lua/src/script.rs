@@ -101,7 +101,7 @@ pub fn run_opener(
     let step = runtime.borrow_mut().start_opener(task, name, target, ctx);
     match drive(runtime, task, step, host)? {
         Some(outcome) => Ok(outcome),
-        None => Ok(OpenerOutcome::Handled),
+        None => Ok(OpenerOutcome::Handled(None)),
     }
 }
 

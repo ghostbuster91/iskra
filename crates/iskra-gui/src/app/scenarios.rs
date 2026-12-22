@@ -7211,3 +7211,180 @@ fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
         screen.contains(&want)
     });
 }
+
+#[test]
+fn gui_open_guards_lua_cycles_reload_missing_pane_links_and_bg_reuse() {
+    let name = "gui_open_guards_lua_cycles_reload_missing_pane_links_and_bg_reuse";
+    let dir = std::env::temp_dir().join(format!("iskra-open-guards-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    for file in ["cyc.cyc", "ask.ask", "own.own", "code.rs"] {
+        std::fs::write(dir.join(file), "x\n").expect("write file");
+    }
+    let dir = dir.canonicalize().expect("canonical dir");
+    let config = r#"
+local iskra = require("iskra")
+iskra.opener("loop", {
+  ext = "cyc",
+  run = function()
+    return { lua = "loop" }
+  end,
+})
+iskra.opener("ask", {
+  ext = "ask",
+  run = function()
+    iskra.ui.input({ prompt = "Wait" })
+  end,
+})
+iskra.opener("own", {
+  ext = "own",
+  run = function(t, ctx)
+    return ctx.pane:split("horizontal", { cmd = { "sh", "-c", "echo OWN " .. t.name .. "; exec cat" } })
+  end,
+})
+iskra.action("check-gone-link", function()
+  local ok, err = pcall(iskra.open, "iskra://pane/999999")
+  iskra.window.toast("Gone link", (ok and "ok" or "err:") .. tostring(err))
+end)
+iskra.action("check-own-pane", function(ctx)
+  local res = iskra.open("@DIR@/own.own", { pane = ctx.pane })
+  iskra.window.toast("Own pane", res.action .. " " .. tostring(res.pane and res.pane.id or "nil"))
+end)
+return {
+  open = {
+    rules = {
+      { name = "bg-code", ext = "rs", use = "editor", focus = false },
+    },
+  },
+  keys = {
+    leader_bindings = {
+      G = "lua:check-gone-link",
+      P = "lua:check-own-pane",
+    },
+  },
+}
+"#
+    .replace("@DIR@", &dir.display().to_string());
+
+    let mut h = Harness::start_with_lua_config(name, &config, &[]);
+    let server = Rc::clone(h.home_server());
+    let shell = h.core().focused_pane.expect("attached");
+    let shift = InputMods {
+        shift: true,
+        ..InputMods::default()
+    };
+
+    // 1. `iskra.open("iskra://pane/999999")` fails with an error instead of returning success.
+    h.key("ctrl+b");
+    h.key("G");
+    let body = wait_toast_body(&mut h, "Gone link");
+    assert!(body.contains("err:") && body.contains("999999"), "{body}");
+
+    // 2. Imperative Lua opener returning a `Pane` handle populates `res.pane`.
+    h.key("ctrl+b");
+    h.key("P");
+    let own_pane = h.wait_until("own split pane", |core, _| {
+        let layout = core.layout.as_ref()?;
+        layout
+            .panes
+            .iter()
+            .find(|p| p.pane != shell)
+            .map(|p| p.pane)
+    });
+    let body = wait_toast_body(&mut h, "Own pane");
+    assert_eq!(body, format!("lua {}", own_pane.0));
+
+    // Focus back on shell and print targets.
+    let (code, out) = run_cli(&server, None, &["focus", &shell.0.to_string()]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("shell focused", |core, _| {
+        (core.focused_pane == Some(shell)).then_some(())
+    });
+    h.type_text(&format!(
+        "cd {} && printf '%s\\n' ./cyc.cyc ./ask.ask ./code.rs\n",
+        dir.display()
+    ));
+    h.wait_line("./code.rs");
+
+    // 3. Lua `{ lua = "loop" }` stops cleanly at MAX_OPEN_DEPTH.
+    let (row, col) = h.locate_line("./cyc.cyc");
+    h.click(row, col + 3, 1, shift);
+    wait_toast_saying(&mut h, "Not opened", "nested more than");
+    assert!(h.core().open_flows.is_empty());
+
+    // 4. `use = "editor"` with `focus = false` reuses a sibling `open` RPC pane without stealing focus.
+    let cli = workspace_cli();
+    let handler = dir.join("open-rpc.sh");
+    let log_file = dir.join("open-rpc.log");
+    std::fs::write(
+        &handler,
+        format!("#!/bin/sh\ncat > '{}'\necho 'true'\n", log_file.display()),
+    )
+    .expect("write rpc handler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod rpc handler");
+    }
+    let (code, out) = run_cli(&server, None, &["split", "-h"]);
+    assert_eq!(code, Some(0), "{out}");
+    let rpc_pane = PaneId(out.trim().parse().expect("rpc pane id"));
+    h.wait_until("rpc pane focused", |core, _| {
+        (core.focused_pane == Some(rpc_pane)).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text(&format!(
+        "'{}' pane serve --method open --exec '{}' &\n",
+        cli.display(),
+        handler.display(),
+    ));
+    h.wait_until("rpc method registered", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &rpc_pane.0.to_string(), "--json"],
+        );
+        (code == Some(0) && out.contains(r#""name":"open""#)).then_some(())
+    });
+    let (code, out) = run_cli(&server, None, &["focus", &shell.0.to_string()]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("shell focused again", |core, _| {
+        (core.focused_pane == Some(shell)).then_some(())
+    });
+    let (row, col) = h.locate_line("./code.rs");
+    h.click(row, col + 3, 1, shift);
+    wait_toast(&mut h, "Opened in editor");
+    assert_eq!(
+        h.core().focused_pane,
+        Some(shell),
+        "focus = false keeps focus on the source pane"
+    );
+
+    // 5. Config reload while a Lua opener is waiting on a prompt fails the flow instead of leaking it.
+    let (row, col) = h.locate_line("./ask.ask");
+    h.click(row, col + 3, 1, shift);
+    h.wait_until("opener prompt visible", |core, _| {
+        core.modal.as_ref().map(|_| ())
+    });
+    assert_eq!(h.core().open_flows.len(), 1);
+    h.edit_config("return {}\n");
+    assert!(
+        h.core().open_flows.is_empty(),
+        "reloaded config must not leak pending open flows"
+    );
+    assert!(
+        h.core()
+            .toast_log
+            .newest_first()
+            .any(|t| t.title == "Not opened" && t.body.contains("config was reloaded")),
+        "expected reload failure toast in log: {:?}",
+        h.core()
+            .toast_log
+            .newest_first()
+            .map(|t| t.text())
+            .collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

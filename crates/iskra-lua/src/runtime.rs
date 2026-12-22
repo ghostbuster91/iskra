@@ -258,8 +258,8 @@ pub struct OpenReport {
 pub enum OpenerOutcome {
     /// It declined (`return false`): the rules after its own are tried.
     Pass,
-    /// It opened the target itself.
-    Handled,
+    /// It opened the target itself, optionally returning the `Pane` it opened or reused.
+    Handled(Option<PaneId>),
     /// It answered with what to do (`return { run = ..., ["in"] = "popup" }`).
     Route(OpenAction),
 }
@@ -934,8 +934,8 @@ fn register_opener(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
 }
 
 /// What an opener's return values decide: `false` (or `{ pass = true }`) declines, a table with
-/// `run`, `use`, `rpc` or `lua` is a route, anything else (`nil`, `true`, a `Pane`) means it
-/// opened the target itself.
+/// `run`, `use`, `rpc` or `lua` is a route, a `Pane` handle means it opened the target into that
+/// pane, and anything else (`nil`, `true`) means it opened the target itself.
 fn opener_outcome(shared: &Shared, values: MultiValue) -> Result<OpenerOutcome, String> {
     match values.into_iter().next() {
         Some(Value::Boolean(false)) => Ok(OpenerOutcome::Pass),
@@ -947,10 +947,16 @@ fn opener_outcome(shared: &Shared, values: MultiValue) -> Result<OpenerOutcome, 
                 .iter()
                 .any(|k| !matches!(t.get::<Value>(*k), Ok(Value::Nil)));
             if !is_route {
-                return Ok(OpenerOutcome::Handled);
+                let pane = handle_id(Some(Value::Table(t))).map(PaneId);
+                return Ok(OpenerOutcome::Handled(pane));
             }
             let mut problems = Vec::new();
             let tree = crate::convert::config_tree(&t, &mut problems);
+            iskra_config::open::validate_action_table_keys(
+                "the opener's answer",
+                &tree,
+                &mut problems,
+            );
             let openers = shared.openers.borrow();
             let action = iskra_config::open::parse_action(
                 "the opener's answer",
@@ -963,7 +969,7 @@ fn opener_outcome(shared: &Shared, values: MultiValue) -> Result<OpenerOutcome, 
                 _ => Err(problems.join("; ")),
             }
         }
-        _ => Ok(OpenerOutcome::Handled),
+        _ => Ok(OpenerOutcome::Handled(None)),
     }
 }
 

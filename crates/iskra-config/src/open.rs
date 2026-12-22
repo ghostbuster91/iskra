@@ -72,6 +72,9 @@ pub fn parse_open_target(raw: &str) -> Result<ParsedTarget, String> {
         return Err(format!("`{raw}` is not a pane link (iskra://pane/<id>)"));
     }
     if let Some((_, path)) = split_file_uri(raw) {
+        if path.chars().any(char::is_control) {
+            return Err("target has control characters in it".to_string());
+        }
         return Ok(ParsedTarget::Path {
             path,
             line: 0,
@@ -444,6 +447,7 @@ pub enum OpenAction {
     Rpc {
         method: String,
         scope: RpcScope,
+        focus: Option<bool>,
         fallback: Option<Box<OpenAction>>,
     },
     /// The Lua opener registered under this name (`iskra.opener`). It may decline, and the
@@ -1032,12 +1036,14 @@ pub fn find_rpc_pane(
             continue;
         };
         let tab = &s.tabs[home];
-        let near = tab
-            .panes
+        // A popup is over the active tab; a method it serves itself comes first (matching
+        // `same_tab_editor_candidates`). For a tiled source, sibling panes come before `source`.
+        let near = s
+            .floating
             .iter()
-            .filter(|p| p.id != source)
-            .chain(tab.panes.iter().filter(|p| p.id == source))
-            .chain(s.floating.iter().filter(|p| p.id == source));
+            .filter(|p| p.id == source)
+            .chain(tab.panes.iter().filter(|p| p.id != source))
+            .chain(tab.panes.iter().filter(|p| p.id == source));
         if let Some(p) = near.clone().find(serves) {
             return Some(p.id);
         }
@@ -1158,13 +1164,7 @@ pub(crate) fn parse_open_section(
                     continue;
                 };
                 let mut problems = Vec::new();
-                for other in t.keys() {
-                    if !ACTION_KEYS.contains(&other.as_str())
-                        && !PLACEMENT_KEYS.contains(&other.as_str())
-                    {
-                        problems.push(format!("unknown key `{key}.{other}`"));
-                    }
-                }
+                validate_action_table_keys(&key, t, &mut problems);
                 match parse_action(&key, t, lua_openers, &mut problems) {
                     Some(action) if problems.is_empty() => match k.as_str() {
                         "default_file" => out.default_file = action,
@@ -1254,6 +1254,20 @@ pub fn parse_rule(
     }
 }
 
+/// Check that `t` has only keys valid on an action table (`run`/`use`/`rpc`/`lua` and
+/// placement keys). Used for `default_*`, `rpc.fallback`, and Lua opener route returns.
+pub fn validate_action_table_keys(
+    key: &str,
+    t: &BTreeMap<String, Value>,
+    problems: &mut Vec<String>,
+) {
+    for other in t.keys() {
+        if !ACTION_KEYS.contains(&other.as_str()) && !PLACEMENT_KEYS.contains(&other.as_str()) {
+            problems.push(format!("unknown key `{key}.{other}`"));
+        }
+    }
+}
+
 /// The action of a rule or of a table naming one (`run`, `use`, `rpc` or `lua`, with
 /// placement), or `None` with the problems pushed.
 pub fn parse_action(
@@ -1290,6 +1304,31 @@ pub fn parse_action(
     }
 }
 
+fn reject_unused_placement(
+    key: &str,
+    kind: &str,
+    placement: &Placement,
+    allow_focus: bool,
+    problems: &mut Vec<String>,
+) {
+    for (name, present) in [
+        ("in", placement.target.is_some()),
+        ("ratio", placement.ratio.is_some()),
+        ("width", placement.width.is_some()),
+        ("height", placement.height.is_some()),
+        ("focus", !allow_focus && placement.focus.is_some()),
+        ("cwd", placement.cwd.is_some()),
+        ("tab_name", placement.tab_name.is_some()),
+        ("env", !placement.env.is_empty()),
+    ] {
+        if present {
+            problems.push(format!(
+                "`{key}.{name}` does not apply to a `{kind}` action"
+            ));
+        }
+    }
+}
+
 fn parse_action_value(
     key: &str,
     which: &str,
@@ -1318,28 +1357,33 @@ fn parse_action_value(
                 None
             }
         },
-        "lua" => match value.as_str() {
-            Some(name) if lua_openers.iter().any(|n| n == name) => {
-                Some(OpenAction::Lua(name.to_string()))
+        "lua" => {
+            reject_unused_placement(key, "lua", &placement, false, problems);
+            match value.as_str() {
+                Some(name) if lua_openers.iter().any(|n| n == name) => {
+                    Some(OpenAction::Lua(name.to_string()))
+                }
+                Some(name) => {
+                    problems.push(format!(
+                        "`{key}.lua`: no Lua opener is named `{name}` (config.lua registers them \
+                         with iskra.opener)"
+                    ));
+                    None
+                }
+                None => {
+                    problems.push(format!("`{key}.lua` must be an opener's name"));
+                    None
+                }
             }
-            Some(name) => {
-                problems.push(format!(
-                    "`{key}.lua`: no Lua opener is named `{name}` (config.lua registers them \
-                     with iskra.opener)"
-                ));
-                None
-            }
-            None => {
-                problems.push(format!("`{key}.lua` must be an opener's name"));
-                None
-            }
-        },
+        }
         "rpc" => {
+            reject_unused_placement(key, "rpc", &placement, true, problems);
             let rkey = format!("{key}.rpc");
             match value {
                 Value::String(method) if valid_method(method) => Some(OpenAction::Rpc {
                     method: method.clone(),
                     scope: RpcScope::Tab,
+                    focus: placement.focus,
                     fallback: None,
                 }),
                 Value::Table(spec) => {
@@ -1372,6 +1416,7 @@ fn parse_action_value(
                                     .push(format!("`{fkey}` is a `run`, `use` or `lua` action"));
                                 return None;
                             }
+                            validate_action_table_keys(&fkey, f, problems);
                             Some(Box::new(parse_action(&fkey, f, lua_openers, problems)?))
                         }
                         Some(_) => {
@@ -1384,6 +1429,7 @@ fn parse_action_value(
                     Some(OpenAction::Rpc {
                         method,
                         scope,
+                        focus: placement.focus,
                         fallback,
                     })
                 }
@@ -1582,6 +1628,18 @@ mod tests {
         ));
         assert!(parse_open_target("a\nb").is_err());
         assert!(parse_open_target("").is_err());
+        // Percent-encoded control characters in file:// URIs must also be rejected.
+        for bad_file_uri in [
+            "file:///tmp/a%0Ab",
+            "file:///tmp/a%00b",
+            "file:///tmp/a%1Bb",
+            "file://host/tmp/a%0Db",
+        ] {
+            assert!(
+                parse_open_target(bad_file_uri).is_err(),
+                "expected control-char error for {bad_file_uri}"
+            );
+        }
     }
 
     #[test]
@@ -1754,6 +1812,7 @@ use = "yank"
             OpenAction::Rpc {
                 method: "open".into(),
                 scope: RpcScope::Session,
+                focus: None,
                 fallback: Some(Box::new(OpenAction::builtin(Builtin::EditorSpawn))),
             }
         );
@@ -1833,6 +1892,105 @@ use = "yank"
         assert_eq!(
             expand_text("{dir}/{stem}.{nope}", &file("/w/a.csv"), None),
             "/w/a.{nope}"
+        );
+    }
+
+    #[test]
+    fn rpc_keeps_focus_and_unused_placement_or_fallback_typos_warn() {
+        let (open, warnings) = rules(
+            r#"
+[[open.rules]]
+name = "ok-rpc"
+ext = "rs"
+rpc = { method = "open", scope = "session", fallback = { use = "editor_spawn", in = "tab" } }
+focus = false
+
+[[open.rules]]
+name = "bad-rpc-place"
+ext = "py"
+rpc = "open"
+in = "popup"
+
+[[open.rules]]
+name = "bad-rpc-fallback"
+ext = "go"
+rpc = { method = "open", fallback = { use = "editor", target = "tab" } }
+"#,
+        );
+        assert_eq!(open.rules.len(), 1);
+        assert_eq!(
+            open.rules[0].action,
+            OpenAction::Rpc {
+                method: "open".into(),
+                scope: RpcScope::Session,
+                focus: Some(false),
+                fallback: Some(Box::new(OpenAction::Use {
+                    builtin: Builtin::EditorSpawn,
+                    placement: Placement {
+                        target: Some(CommandTarget::Tab),
+                        ..Placement::default()
+                    },
+                })),
+            }
+        );
+        let all = warnings.join("\n");
+        assert!(
+            all.contains("`open.rules.bad-rpc-place.in` does not apply to a `rpc` action"),
+            "{all}"
+        );
+        assert!(
+            all.contains("unknown key `open.rules.bad-rpc-fallback.rpc.fallback.target`"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn find_rpc_pane_prefers_floating_popup_over_tab_when_source_is_floating() {
+        let pane = |id: u64, floating: bool, methods: &[&str]| iskra_proto::PaneOverview {
+            id: PaneId(id),
+            floating,
+            focused: false,
+            title: String::new(),
+            cwd: None,
+            process: None,
+            agent: None,
+            agent_session: None,
+            statuses: Vec::new(),
+            state_keys: Vec::new(),
+            rpc_methods: methods.iter().map(|m| (*m).to_string()).collect(),
+        };
+        let sessions = vec![SessionOverview {
+            id: iskra_proto::SessionId(1),
+            name: "s".into(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            attached_clients: 1,
+            last_used: true,
+            hidden: false,
+            active_tab: iskra_proto::TabId(1),
+            tabs: vec![iskra_proto::TabOverview {
+                id: iskra_proto::TabId(1),
+                index: 1,
+                name: "t".into(),
+                active: true,
+                zoomed: false,
+                agent: None,
+                active_pane: PaneId(1),
+                panes: vec![pane(1, false, &["open"]), pane(2, false, &[])],
+            }],
+            focused_pane: PaneId(3),
+            floating: Some(pane(3, true, &["open"])),
+        }];
+        // Source is the popup itself: its own `open` method comes first.
+        assert_eq!(
+            find_rpc_pane(&sessions, PaneId(3), "open", RpcScope::Tab),
+            Some(PaneId(3))
+        );
+        // Source is a tiled pane: sibling pane serving `open` comes first.
+        assert_eq!(
+            find_rpc_pane(&sessions, PaneId(2), "open", RpcScope::Tab),
+            Some(PaneId(1))
         );
     }
 }

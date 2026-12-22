@@ -1956,7 +1956,7 @@ return { open = { rules = {
                 pane: PaneId(5),
             }
         });
-        assert_eq!(step, Step::Opened(OpenerOutcome::Handled));
+        assert_eq!(step, Step::Opened(OpenerOutcome::Handled(Some(PaneId(5)))));
         assert!(matches!(
             asked.as_slice(),
             [WireRequest::SplitPane { pane: Some(PaneId(4)), command: Some(cmd), focus: true, .. }]
@@ -2006,6 +2006,48 @@ return { open = { rules = {
             "{:?}",
             loaded.warnings
         );
+        // Placement keys on a `lua` rule warn instead of being silently ignored.
+        let loaded = dir
+            .load(
+                "local i = require('iskra')\ni.opener('op', function() end)\n\
+                 return { open = { rules = { { ext = 'csv', lua = 'op', ['in'] = 'popup' } } } }",
+            )
+            .unwrap();
+        assert!(loaded.config.open.rules.is_empty());
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("does not apply to a `lua` action")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn opener_route_table_rejects_unknown_keys() {
+        let dir = Dir::new("opener-bad-route");
+        let loaded = dir
+            .load(
+                r#"
+local iskra = require("iskra")
+iskra.opener("typo", function()
+  return { run = { "vd" }, target = "popup" }
+end)
+iskra.opener("quiet", function() end)
+return {}
+"#,
+            )
+            .unwrap();
+        let mut runtime = loaded.runtime.expect("runtime kept");
+        let t = iskra_config::open::ResolvedTarget::path("a.csv", "/w/a.csv", false, 0, 0);
+        let step = decide(&mut runtime, "typo", &t, |r| panic!("{r:?}"));
+        assert!(
+            matches!(&step, Step::Failed(msg) if msg.contains("unknown key `the opener's answer.target`")),
+            "{step:?}"
+        );
+        let step = decide(&mut runtime, "quiet", &t, |r| panic!("{r:?}"));
+        assert_eq!(step, Step::Opened(OpenerOutcome::Handled(None)));
     }
 
     #[test]

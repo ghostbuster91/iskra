@@ -16,7 +16,10 @@ use iskra_config::open::{
     desktop_address, expand_open_argv, find_rpc_pane, pane_cwd, parse_open_target, popup_is_open,
     rpc_params_json, session_of, spawn_request,
 };
-use iskra_lua::{ActionContext, OpenReport, OpenRequest, OpenerContext, OpenerOutcome, TaskId};
+use iskra_lua::{
+    ActionContext, MAX_WAITING_ACTIONS, OpenReport, OpenRequest, OpenerContext, OpenerOutcome,
+    TaskId,
+};
 use iskra_proto::{
     PaneId, SessionOverview, SplitAxis, WireOpenOutcome, WirePaneRpcResult, WireReply, WireRequest,
 };
@@ -74,6 +77,8 @@ pub struct OpenFlow {
     pub target: Option<ResolvedTarget>,
     /// The rule being carried out (its index), `None` for a default.
     pub rule: Option<usize>,
+    /// The matched rule's label captured at routing time (safe across config reloads).
+    pub rule_label: Option<String>,
     /// The action being carried out: an `rpc` rule's fallback is taken from it.
     pub action: Option<OpenAction>,
 }
@@ -114,6 +119,7 @@ impl AppCore {
                 sessions: Vec::new(),
                 target: None,
                 rule: None,
+                rule_label: None,
                 action: None,
             },
         );
@@ -258,9 +264,17 @@ impl AppCore {
             Err(e) => self.open_failed(id, e),
             Ok(ParsedTarget::PaneLink(pane)) => {
                 let sessions = std::mem::take(&mut flow.sessions);
+                let has_waiter = flow.start.waiter.is_some();
                 let pane = PaneId(pane);
-                self.open_done(id, "focus", Some(pane));
-                self.follow_pane_link(server, pane, &sessions);
+                match self.follow_pane_link(server, pane, &sessions) {
+                    Ok(()) => self.open_done(id, "focus", Some(pane)),
+                    Err(msg) if has_waiter => self.open_failed(id, msg),
+                    Err(msg) => {
+                        self.open_flows.remove(&id);
+                        self.show_toast("Link not opened", msg, Duration::from_millis(2600));
+                        self.request_redraw();
+                    }
+                }
             }
             Ok(ParsedTarget::Uri { uri, scheme }) => {
                 flow.target = Some(ResolvedTarget::uri(&uri, &scheme));
@@ -290,9 +304,13 @@ impl AppCore {
             return;
         };
         let open = &self.config.open;
-        let (rule, action) = match &flow.start.rule {
+        let (rule, rule_label, action) = match &flow.start.rule {
             Some(name) => match open.rule_named(name) {
-                Some(i) => (Some(i), open.rules[i].action.clone()),
+                Some(i) => (
+                    Some(i),
+                    Some(open.rules[i].label(i)),
+                    open.rules[i].action.clone(),
+                ),
                 None => {
                     let msg = format!("no `[[open.rules]]` entry is named `{name}`");
                     return self.open_failed(id, msg);
@@ -302,6 +320,7 @@ impl AppCore {
         };
         if let Some(flow) = self.open_flows.get_mut(&id) {
             flow.rule = rule;
+            flow.rule_label = rule_label;
         }
         self.open_carry_out(id, action);
     }
@@ -317,6 +336,9 @@ impl AppCore {
         let cwd = pane_cwd(&flow.sessions, flow.start.source);
         let route = self.config.open.route(target, cwd.as_deref(), from);
         flow.rule = route.rule;
+        flow.rule_label = route
+            .rule
+            .and_then(|i| self.config.open.rules.get(i).map(|r| r.label(i)));
         let action = route.action.clone();
         self.open_carry_out(id, action);
     }
@@ -362,6 +384,10 @@ impl AppCore {
                 }
             }
             OpenAction::Lua(name) => {
+                if flow.start.depth >= MAX_OPEN_DEPTH {
+                    let msg = format!("iskra.open is nested more than {MAX_OPEN_DEPTH} deep");
+                    return self.open_failed(id, msg);
+                }
                 let ctx = OpenerContext {
                     action: ActionContext::of_pane(&flow.sessions, source),
                     focus: flow.start.over.focus.unwrap_or(true),
@@ -370,6 +396,14 @@ impl AppCore {
                 let depth = flow.start.depth;
                 let task = TaskId(self.next_lua_task);
                 let step = match self.lua.as_mut() {
+                    Some(lua) if lua.waiting() >= MAX_WAITING_ACTIONS => {
+                        return self.open_failed(
+                            id,
+                            format!(
+                                "{MAX_WAITING_ACTIONS} Lua runs are still waiting; `{name}` not started"
+                            ),
+                        );
+                    }
                     Some(lua) => lua.start_opener(task, &name, &t, &ctx),
                     None => {
                         return self.open_failed(id, format!("no Lua opener is named `{name}`"));
@@ -589,7 +623,12 @@ impl AppCore {
         let Some(flow) = self.open_flows.get(&id) else {
             return;
         };
-        let focus = flow.start.over.focus.unwrap_or(true);
+        let rule_focus = match &flow.action {
+            Some(OpenAction::Use { placement, .. }) => placement.focus,
+            Some(OpenAction::Rpc { focus, .. }) => *focus,
+            _ => None,
+        };
+        let focus = flow.start.over.focus.or(rule_focus).unwrap_or(true);
         let server = flow.server;
         let session = session_of(&flow.sessions, pane).map(str::to_string);
         self.open_toast(id, title);
@@ -628,8 +667,15 @@ impl AppCore {
                 Some(i) => self.open_route_from(id, i + 1),
                 None => self.open_failed(id, "the Lua opener declined and no rule follows".into()),
             },
-            Ok(OpenerOutcome::Handled) => self.open_done(id, "lua", None),
-            Ok(OpenerOutcome::Route(action)) => self.open_carry_out(id, action),
+            Ok(OpenerOutcome::Handled(pane)) => self.open_done(id, "lua", pane),
+            Ok(OpenerOutcome::Route(action)) => {
+                if matches!(action, OpenAction::Lua(_))
+                    && let Some(flow) = self.open_flows.get_mut(&id)
+                {
+                    flow.start.depth += 1;
+                }
+                self.open_carry_out(id, action);
+            }
         }
     }
 
@@ -639,7 +685,7 @@ impl AppCore {
         };
         if let Some(task) = flow.start.waiter {
             let report = OpenReport {
-                rule: flow.rule.map(|i| self.config.open.rules[i].label(i)),
+                rule: flow.rule_label,
                 action: action.to_string(),
                 pane,
             };
@@ -648,7 +694,7 @@ impl AppCore {
         self.request_redraw();
     }
 
-    fn open_failed(&mut self, id: u64, message: String) {
+    pub(super) fn open_failed(&mut self, id: u64, message: String) {
         let Some(flow) = self.open_flows.remove(&id) else {
             return;
         };

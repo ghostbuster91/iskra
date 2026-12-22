@@ -160,7 +160,7 @@ impl<'a> Parser<'a> {
                 }
                 let stmt_line = self.line;
                 self.skip_rest_of_line()?;
-                ensure_table_path(&mut root, &path, stmt_line)?;
+                ensure_table_path(&mut root, &path, &array_tables, stmt_line)?;
                 current_path = path;
             } else {
                 let key_path = self.parse_key_path()?;
@@ -175,7 +175,7 @@ impl<'a> Parser<'a> {
 
                 let mut full_path = current_path.clone();
                 full_path.extend(key_path);
-                insert_path(&mut root, &full_path, val, stmt_line)?;
+                insert_path(&mut root, &full_path, val, &array_tables, stmt_line)?;
             }
         }
 
@@ -429,7 +429,7 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_inline_ws();
                 let val = self.parse_value()?;
-                insert_path(&mut tbl, &key_path, val, self.line)?;
+                insert_path(&mut tbl, &key_path, val, &[], self.line)?;
                 self.skip_inline_ws();
                 match self.peek() {
                     Some(b',') => {
@@ -461,7 +461,21 @@ fn table_of(entry: &mut Value) -> Option<&mut Table> {
     }
 }
 
-fn ensure_table_path(root: &mut Table, path: &[String], line: usize) -> Result<(), ParseError> {
+fn ensure_table_path(
+    root: &mut Table,
+    path: &[String],
+    array_tables: &[Vec<String>],
+    line: usize,
+) -> Result<(), ParseError> {
+    if array_tables.iter().any(|p| p == path) {
+        return Err(ParseError {
+            line,
+            message: format!(
+                "cannot reopen array of tables `{}` as a table",
+                path.join(".")
+            ),
+        });
+    }
     let mut cur = root;
     for seg in path {
         let entry = cur
@@ -516,8 +530,15 @@ fn insert_path(
     root: &mut Table,
     path: &[String],
     val: Value,
+    array_tables: &[Vec<String>],
     line: usize,
 ) -> Result<(), ParseError> {
+    if array_tables.iter().any(|p| p == path) {
+        return Err(ParseError {
+            line,
+            message: format!("cannot redefine array of tables `{}`", path.join(".")),
+        });
+    }
     let (last, parents) = path.split_last().ok_or_else(|| ParseError {
         line,
         message: "empty key path".to_string(),
@@ -627,6 +648,19 @@ in = "popup"
         assert_eq!(err.line, 3);
         assert!(parse("[[a]]\nx = 1\n[[a]\n").is_err());
         assert!(parse("a = 1\n[[a]]\n").is_err());
+        // Cannot reopen an array of tables as a plain table or overwrite it with a value.
+        assert!(parse("[[open.rules]]\nname = \"a\"\n[open.rules]\nname = \"b\"\n").is_err());
+        assert!(parse("[[open.rules]]\nname = \"a\"\n[open]\nrules = []\n").is_err());
+        // Sub-tables under an array-of-tables entry still attach to the latest element.
+        let nested =
+            parse("[[open.rules]]\nname = \"a\"\n[open.rules.rpc]\nmethod = \"open\"\n").unwrap();
+        let rules = nested["open"].as_table().unwrap()["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rules[0].as_table().unwrap()["rpc"].as_table().unwrap()["method"].as_str(),
+            Some("open")
+        );
     }
 
     #[test]
