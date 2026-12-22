@@ -6796,3 +6796,241 @@ fn pane_structured_state_and_rpc_bridge_between_panes() {
     let (code, gone_out) = run_cli(&server, None, &["pane", "call", &pane_b_str, "open"]);
     assert_eq!(code, Some(5), "expected pane not found (5), got {gone_out}");
 }
+
+#[test]
+fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
+    let mut h = Harness::start("neovim_follow_shim_exposes_structured_state_and_rpc_capabilities");
+    let server = Rc::clone(h.home_server());
+    let shell_pane = h.wait_until("initial shell pane", |core, _| core.focused_pane);
+    let cli = workspace_cli();
+
+    let dir = h.server_dir().to_path_buf();
+    let alpha = dir.join("alpha.txt");
+    let beta = dir.join("beta.txt");
+    std::fs::write(&alpha, "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n").expect("write alpha");
+    std::fs::write(&beta, "beta-1\nbeta-2\nbeta-3\nbeta-4\n").expect("write beta");
+
+    let shim = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/nvim/iskra-follow.lua");
+    assert!(shim.is_file(), "missing {}", shim.display());
+    let init_lua = dir.join("init-follow-caps.lua");
+    std::fs::write(
+        &init_lua,
+        format!(
+            "dofile({:?}).setup({{ enabled = true, notify = false, iskra = {:?}, state_debounce_ms = 20 }})\n",
+            shim.to_string_lossy(),
+            cli.to_string_lossy(),
+        ),
+    )
+    .expect("write init lua");
+
+    let mut nvim_cmd = clean_nvim(&h);
+    nvim_cmd.extend([
+        "-S".to_string(),
+        init_lua.to_string_lossy().into_owned(),
+        alpha.to_string_lossy().into_owned(),
+    ]);
+    let mut split_args: Vec<String> = vec!["split".into(), "-h".into(), "--".into()];
+    split_args.extend(nvim_cmd);
+    let split_refs: Vec<&str> = split_args.iter().map(String::as_str).collect();
+    let (code, out) = run_cli(&server, None, &split_refs);
+    assert_eq!(code, Some(0), "{out}");
+    let nvim_pane = PaneId(out.trim().parse().expect("nvim pane id"));
+    let nvim_pane_str = nvim_pane.0.to_string();
+
+    // Wait until Neovim's `iskra pane serve` bridge publishes its methods and initial state.
+    h.wait_until("neovim structured caps visible in status", |_, _| {
+        let (code, out) = run_cli(&server, None, &["status", "--json"]);
+        (code == Some(0)
+            && out.contains(
+                "\"rpc_methods\":[\"buffers\",\"diagnostics\",\"open\",\"reveal\",\"selection\"]",
+            )
+            && out.contains("\"editor\"")
+            && out.contains("\"file\""))
+        .then_some(())
+    });
+
+    let state_alpha = h.wait_until("neovim state reflects alpha.txt", |_, _| {
+        let (code, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+        (code == Some(0)
+            && out.contains(r#""editor":"nvim""#)
+            && out.contains("alpha.txt")
+            && out.contains(r#""follow":true"#))
+        .then_some(out)
+    });
+    assert!(state_alpha.contains(r#""follow":true"#), "{state_alpha}");
+
+    // Invoke `open` RPC to switch Neovim to beta.txt line 3.
+    let open_params = format!(
+        r#"{{"path":{:?},"line":3,"col":2}}"#,
+        beta.to_string_lossy()
+    );
+    let (code, open_out) = run_cli(
+        &server,
+        None,
+        &[
+            "pane",
+            "call",
+            &nvim_pane_str,
+            "open",
+            &open_params,
+            "--json",
+        ],
+    );
+    assert_eq!(code, Some(0), "{open_out}");
+    assert!(
+        open_out.contains(r#""opened":true"#) && open_out.contains(r#""line":3"#),
+        "{open_out}"
+    );
+
+    // Structured state updates to beta.txt at line 3.
+    h.wait_until("neovim state updated to beta.txt line 3", |_, _| {
+        let (code, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+        (code == Some(0) && out.contains("beta.txt") && out.contains(r#""line":3"#)).then_some(())
+    });
+
+    // Query `selection` and `buffers` RPC methods.
+    let (code, sel_out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &nvim_pane_str, "selection", "--json"],
+    );
+    assert_eq!(code, Some(0), "{sel_out}");
+    assert!(
+        sel_out.contains("beta-3") && sel_out.contains(r#""start_line":3"#),
+        "{sel_out}"
+    );
+
+    let (code, bufs_out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &nvim_pane_str, "buffers", "--json"],
+    );
+    assert_eq!(code, Some(0), "{bufs_out}");
+    assert!(
+        bufs_out.contains("alpha.txt") && bufs_out.contains("beta.txt"),
+        "{bufs_out}"
+    );
+
+    // Run `iskra editor reveal` with XDG_RUNTIME_DIR removed so only capability-first RPC can work.
+    let mut reveal_cmd = std::process::Command::new(&cli);
+    reveal_cmd
+        .args([
+            "editor",
+            "reveal",
+            &alpha.to_string_lossy(),
+            "--line",
+            "4",
+            "--flash",
+            "--pane",
+            &shell_pane.0.to_string(),
+            "--json",
+        ])
+        .env("ISKRA_SOCKET", server.socket())
+        .env_remove("XDG_RUNTIME_DIR");
+    for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
+        reveal_cmd.env_remove(var);
+    }
+    let reveal_res = reveal_cmd.output().expect("run iskra editor reveal");
+    let reveal_stdout = String::from_utf8_lossy(&reveal_res.stdout);
+    let reveal_stderr = String::from_utf8_lossy(&reveal_res.stderr);
+    assert!(
+        reveal_res.status.success(),
+        "stdout={reveal_stdout} stderr={reveal_stderr}"
+    );
+    assert!(
+        reveal_stdout.contains(r#""revealed":true"#)
+            && reveal_stdout.contains(&format!(r#""pane":{}"#, nvim_pane.0)),
+        "{reveal_stdout}"
+    );
+
+    // Confirm Neovim actually moved to alpha.txt line 4 via the reveal RPC.
+    h.wait_until(
+        "neovim state moved to alpha.txt line 4 after reveal",
+        |_, _| {
+            let (code, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+            (code == Some(0) && out.contains("alpha.txt") && out.contains(r#""line":4"#))
+                .then_some(())
+        },
+    );
+
+    // Cleanly close Neovim so its `iskra pane serve` job shuts down.
+    let (code, out) = run_cli(&server, None, &["close-pane", &nvim_pane_str]);
+    assert_eq!(code, Some(0), "{out}");
+}
+
+#[test]
+fn hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present() {
+    let mut h = Harness::start("hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present");
+    let server = Rc::clone(h.home_server());
+    let shell_pane = h.wait_until("initial shell pane", |core, _| core.focused_pane);
+    let cli = workspace_cli();
+
+    let dir = h.server_dir().to_path_buf();
+    let target = dir.join("demo.rs");
+    std::fs::write(&target, "fn main() {}\n").expect("write target");
+    let received_log = dir.join("rpc-open-received.json");
+    let handler = dir.join("open-handler.sh");
+    std::fs::write(
+        &handler,
+        format!(
+            "#!/bin/sh\ncat > {:?}\nprintf '{{\"opened\":true}}\\n'\n",
+            received_log.to_string_lossy()
+        ),
+    )
+    .expect("write handler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod handler");
+    }
+
+    // Split a non-Neovim pane serving an `open` RPC method.
+    let (code, out) = run_cli(&server, None, &["split", "-h"]);
+    assert_eq!(code, Some(0), "{out}");
+    let editor_pane = PaneId(out.trim().parse().expect("editor pane id"));
+    h.wait_until("editor pane focused", |core, _| {
+        (core.focused_pane == Some(editor_pane)).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text(&format!(
+        "'{}' pane serve --method open --exec '{}' &\n",
+        cli.display(),
+        handler.display(),
+    ));
+
+    h.wait_until("server shows open rpc on editor pane", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &editor_pane.0.to_string(), "--json"],
+        );
+        (code == Some(0) && out.contains(r#""name":"open""#)).then_some(())
+    });
+
+    // Switch back to the shell pane, print a path:line:col, and open it with Hint OPEN.
+    let (code, out) = run_cli(&server, None, &["focus", &shell_pane.0.to_string()]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("focus back on shell pane", |core, _| {
+        (core.focused_pane == Some(shell_pane)).then_some(())
+    });
+    let hint_text = format!("{}:12:4", target.display());
+    h.type_text(&format!("echo {hint_text}\n"));
+    h.wait_line(&hint_text);
+
+    let label = start_hints(&mut h, HintAction::Open, shell_pane, &hint_text);
+    h.type_text(&label);
+
+    wait_toast(&mut h, "Opened in editor");
+    h.wait_until("focus moved to rpc editor pane", |core, _| {
+        (core.focused_pane == Some(editor_pane)).then_some(())
+    });
+    let payload = std::fs::read_to_string(&received_log).expect("read rpc payload");
+    assert!(
+        payload.contains("demo.rs")
+            && payload.contains(r#""line":12"#)
+            && payload.contains(r#""col":4"#),
+        "{payload}"
+    );
+}

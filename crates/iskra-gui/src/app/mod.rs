@@ -157,6 +157,24 @@ pub enum PendingRequest {
     SetSessionCwd(ServerId),
     /// The file a clicked path names, to open in the editor.
     LocateForEditor,
+    /// Querying same-tab panes for an `open` RPC method after `OpenInEditor` returned `NotOpened`.
+    OverviewForHintRpc {
+        server: ServerId,
+        source_pane: PaneId,
+        location: String,
+    },
+    /// The file a hint `OPEN` path names, to dispatch to a pane's `open` RPC method.
+    LocateForHintRpc {
+        server: ServerId,
+        editor_pane: PaneId,
+        location: String,
+    },
+    /// Waiting on a same-tab pane's `open` RPC method for hint `OPEN`.
+    HintOpenRpc {
+        server: ServerId,
+        editor_pane: PaneId,
+        location: String,
+    },
     /// The sessions of this server, to find the pane a link names.
     PaneLink(ServerId, PaneId),
 }
@@ -549,6 +567,9 @@ pub struct AppCore {
     /// Requests sent as `ClientMsg::Request`, by id, until their `ServerMsg::Reply` arrives.
     pub pending_requests: HashMap<RequestId, PendingRequest>,
     pub next_request_id: u64,
+    /// Source pane of the latest in-flight `ClientMsg::OpenInEditor` hint open, for `open` RPC
+    /// fallback when no stock Neovim handled it.
+    pending_hint_open: Option<(ServerId, PaneId)>,
     /// Notes taken in copy mode, per pane whose text they quote (sent with copy mode `C`): a copy
     /// of the server's, kept current by `ServerMsg::PaneNotes`. Panes without notes have no entry.
     pub reply_notes: HashMap<PaneId, Vec<WireNote>>,
@@ -910,6 +931,7 @@ impl AppCore {
             copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
+            pending_hint_open: None,
             reply_notes: HashMap::new(),
             pending_note: None,
             notes_sending: HashSet::new(),
@@ -2243,6 +2265,9 @@ impl AppCore {
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
                     | PendingRequest::LocateForEditor
+                    | PendingRequest::OverviewForHintRpc { .. }
+                    | PendingRequest::LocateForHintRpc { .. }
+                    | PendingRequest::HintOpenRpc { .. }
                     | PendingRequest::PaneLink(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -3331,6 +3356,10 @@ impl AppCore {
             }
             ServerMsg::Event(ev) => self.handle_server_event(from, *ev),
             ServerMsg::EditorOpenResult { outcome, location } => {
+                let pending_source = self
+                    .pending_hint_open
+                    .take_if(|(srv, _)| *srv == from)
+                    .map(|(_, pane)| pane);
                 let preview: String = location.chars().take(48).collect();
                 // What nothing took is copied instead, under a title saying why.
                 let unopened = match outcome {
@@ -3345,7 +3374,21 @@ impl AppCore {
                         None
                     }
                     WireOpenOutcome::ShellBusy => Some("Pane is busy, no cd"),
-                    WireOpenOutcome::NotOpened => Some("No Neovim in this tab"),
+                    WireOpenOutcome::NotOpened => {
+                        if let Some(source_pane) = pending_source {
+                            self.request_on(
+                                from,
+                                WireRequest::GetOverview,
+                                PendingRequest::OverviewForHintRpc {
+                                    server: from,
+                                    source_pane,
+                                    location,
+                                },
+                            );
+                            return;
+                        }
+                        Some("No Neovim in this tab")
+                    }
                 };
                 if let Some(title) = unopened {
                     self.finish_yank(location, true);
@@ -4268,6 +4311,25 @@ impl AppCore {
                 PendingRequest::PaneLink(..) => {
                     self.show_toast("Link not opened", err, Duration::from_millis(2600));
                 }
+                PendingRequest::OverviewForHintRpc { location, .. } => {
+                    let preview: String = location.chars().take(48).collect();
+                    self.finish_yank(location, true);
+                    self.show_toast(
+                        "No Neovim in this tab",
+                        format!("copied {preview}"),
+                        Duration::from_millis(1800),
+                    );
+                }
+                PendingRequest::LocateForHintRpc { location, .. }
+                | PendingRequest::HintOpenRpc { location, .. } => {
+                    let preview: String = location.chars().take(48).collect();
+                    self.finish_yank(location, true);
+                    self.show_toast(
+                        "Not opened",
+                        format!("copied {preview}"),
+                        Duration::from_millis(1800),
+                    );
+                }
                 _ => {}
             }
             return;
@@ -4374,6 +4436,100 @@ impl AppCore {
                     self.show_toast("Not opened", message, Duration::from_millis(2600));
                 }
                 _ => {}
+            },
+            PendingRequest::OverviewForHintRpc {
+                server,
+                source_pane,
+                location,
+            } => match reply {
+                WireReply::Overview(sessions) => {
+                    if let Some(editor_pane) =
+                        find_same_tab_rpc_pane_in(&sessions, source_pane, "open")
+                    {
+                        self.request_on(
+                            server,
+                            WireRequest::LocatePath {
+                                pane: source_pane,
+                                location: location.clone(),
+                            },
+                            PendingRequest::LocateForHintRpc {
+                                server,
+                                editor_pane,
+                                location,
+                            },
+                        );
+                    } else {
+                        let preview: String = location.chars().take(48).collect();
+                        self.finish_yank(location, true);
+                        self.show_toast(
+                            "No Neovim in this tab",
+                            format!("copied {preview}"),
+                            Duration::from_millis(1800),
+                        );
+                    }
+                }
+                _ => {
+                    let preview: String = location.chars().take(48).collect();
+                    self.finish_yank(location, true);
+                    self.show_toast(
+                        "No Neovim in this tab",
+                        format!("copied {preview}"),
+                        Duration::from_millis(1800),
+                    );
+                }
+            },
+            PendingRequest::LocateForHintRpc {
+                server,
+                editor_pane,
+                location,
+            } => match reply {
+                WireReply::Located { path, line, col } => {
+                    let params_json = encode_open_rpc_params(&path, line, col);
+                    self.request_on(
+                        server,
+                        WireRequest::CallPaneMethod {
+                            pane: editor_pane,
+                            method: "open".to_string(),
+                            params_json,
+                        },
+                        PendingRequest::HintOpenRpc {
+                            server,
+                            editor_pane,
+                            location,
+                        },
+                    );
+                }
+                _ => {
+                    let preview: String = location.chars().take(48).collect();
+                    self.finish_yank(location, true);
+                    self.show_toast(
+                        "Not opened",
+                        format!("copied {preview}"),
+                        Duration::from_millis(1800),
+                    );
+                }
+            },
+            PendingRequest::HintOpenRpc {
+                server,
+                editor_pane,
+                location,
+            } => match reply {
+                WireReply::PaneRpcResult(iskra_proto::WirePaneRpcResult::Ok { .. }) => {
+                    let preview: String = location.chars().take(48).collect();
+                    if server == self.servers.shown {
+                        self.send_focus_pane(editor_pane);
+                    }
+                    self.show_toast("Opened in editor", &preview, Duration::from_millis(1400));
+                }
+                _ => {
+                    let preview: String = location.chars().take(48).collect();
+                    self.finish_yank(location, true);
+                    self.show_toast(
+                        "Not opened",
+                        format!("copied {preview}"),
+                        Duration::from_millis(1800),
+                    );
+                }
             },
             PendingRequest::PaneLink(server, pane) => match reply {
                 WireReply::Overview(sessions) => self.follow_pane_link(server, pane, &sessions),
@@ -5534,9 +5690,10 @@ impl AppCore {
                 if self.open_link(&text) {
                     // A pane of this window, or the desktop, has it.
                 } else if text.contains('/') {
-                    // File and Nix store paths: a file goes to this tab's Neovim, a directory
-                    // is entered with `cd` in `origin`. The reply focuses the editor, or falls
-                    // back to yanking (`EditorOpenResult`).
+                    // File and Nix store paths: a file goes to this tab's Neovim (or a same-tab
+                    // pane registering `open` RPC), a directory is entered with `cd` in `origin`.
+                    // The reply focuses the editor, or falls back to yanking (`EditorOpenResult`).
+                    self.pending_hint_open = Some((self.servers.shown, shown_in));
                     self.send(&ClientMsg::OpenInEditor {
                         pane: shown_in,
                         location: text,
@@ -8173,4 +8330,52 @@ pub fn active_button_from_mask(mask: u8) -> Option<WireMouseButton> {
     } else {
         None
     }
+}
+
+fn find_same_tab_rpc_pane_in(
+    sessions: &[iskra_proto::SessionOverview],
+    source_pane: PaneId,
+    method: &str,
+) -> Option<PaneId> {
+    for session in sessions {
+        for tab in &session.tabs {
+            if !tab.panes.iter().any(|p| p.id == source_pane) {
+                continue;
+            }
+            let ordered = tab
+                .panes
+                .iter()
+                .filter(|p| p.id != source_pane)
+                .chain(tab.panes.iter().filter(|p| p.id == source_pane));
+            for pane in ordered {
+                if pane.rpc_methods.iter().any(|m| m == method) {
+                    return Some(pane.id);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn encode_open_rpc_params(path: &str, line: u32, col: u32) -> String {
+    let mut out = String::with_capacity(path.len() + 48);
+    out.push_str(r#"{"path":""#);
+    for ch in path.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    use std::fmt::Write as _;
+    let _ = write!(out, r#"","line":{line},"col":{col}}}"#);
+    out
 }

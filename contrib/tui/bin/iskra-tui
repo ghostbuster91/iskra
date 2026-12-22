@@ -1,15 +1,14 @@
 #!/usr/bin/env sh
 # iskra-tui: an agent opens a TUI it wrote as a json-render spec in a pane beside its own, and
-# gets back what the person chose when the TUI closes. `app.ts` draws it; this script checks the
-# spec, splits the agent's pane with `iskra split`, and waits for the pane with `iskra wait`.
+# gets back what the person chose when the TUI closes. `app.ts` draws it and exposes `snapshot`,
+# `act`, `patch`, and `exit` via `iskra pane serve`; this script checks the spec, splits the
+# agent's pane with `iskra split`, and waits for the pane with `iskra wait`.
 #
 #   iskra-tui prompt                                  how to write a spec
 #   iskra-tui check SPEC                              the problems in a spec, exit 1 if any
 #   iskra-tui preview SPEC [--size COLSxROWS]         the TUI's first screen, drawn off-screen
 #   iskra-tui open SPEC [--feed FILE] [--down|--popup]
 #                                                     open it beside this pane, print the outcome
-#   iskra-tui mcp                                     MCP server (snapshot / act) for the TUI this
-#                                                     pane opened; Claude Code starts it
 
 # The Nix package pins these to the store (still overridable).
 ISKRA_BIN="${ISKRA_BIN:-iskra}"
@@ -28,7 +27,7 @@ die() {
 }
 
 usage() {
-  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] | open SPEC [--feed FILE] [--down|--popup] | mcp"
+  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] | open SPEC [--feed FILE] [--down|--popup]"
 }
 
 # Absolute, so the pane the daemon starts finds the same Node.js the agent has on PATH.
@@ -47,17 +46,6 @@ node_bin() {
   [ "$major" -ge 24 ] || die "needs Node.js 24 or later, $node is $ver"
   [ -d "$ISKRA_TUI_ROOT/node_modules" ] || die "run \`npm ci --omit=dev\` in $ISKRA_TUI_ROOT"
   app="$ISKRA_TUI_ROOT/app.ts"
-}
-
-# The TUI's name for MCP: one per agent pane and daemon, so an agent reaches only the TUI it opened.
-tui_name() {
-  socket=$(basename -- "${ISKRA_SOCKET:-default}" .sock)
-  pane_id="${ISKRA_PANE:-none}"
-  case "$pane_id" in
-    none) ;;
-    *[!0-9]*) die "ISKRA_PANE must be numeric, got: $pane_id" ;;
-  esac
-  printf 'iskra-tui-%s-%s' "$socket" "$pane_id"
 }
 
 open_tui() {
@@ -121,7 +109,7 @@ open_tui() {
   trap 'exit 143' TERM
   trap 'exit 129' HUP
 
-  set -- "$node" "$app" show "$(tui_name)" "$spec" "$out"
+  set -- "$node" "$app" show "$spec" "$out" --iskra "$ISKRA_BIN" --opened-by "$ISKRA_PANE"
   [ -n "$feed" ] && set -- "$@" --feed "$feed"
   case "$place" in
     right) pane=$("$ISKRA_BIN" split -h --cwd "$PWD" -- "$@") ;;
@@ -129,6 +117,7 @@ open_tui() {
     popup) pane=$("$ISKRA_BIN" popup --cwd "$PWD" -- "$@") ;;
   esac
   [ -n "$pane" ] || die "couldn't open a pane for the TUI"
+  printf 'pane=%s\n' "$pane" >&2
 
   # The TUI writes its outcome atomically, then exits, and its pane closes. `iskra wait` returns
   # code 7 (agent_gone) or 5 (agent_not_found) when the pane exits.
@@ -169,10 +158,5 @@ case "$cmd" in
     exec "$node" "$app" preview "$@"
     ;;
   open) open_tui "$@" ;;
-  mcp)
-    [ $# -eq 0 ] || usage
-    node_bin
-    exec "$node" "$app" mcp "$(tui_name)"
-    ;;
   *) usage ;;
 esac

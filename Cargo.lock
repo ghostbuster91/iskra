@@ -919,6 +919,7 @@ dependencies = [
  "iskra-config",
  "iskra-proto",
  "mlua",
+ "serde_json",
 ]
 
 [[package]]

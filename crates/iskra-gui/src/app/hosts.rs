@@ -516,6 +516,9 @@ impl AppCore {
                 );
             }
         }
+        if self.pending_hint_open.is_some_and(|(s, _)| s == server) {
+            self.pending_hint_open = None;
+        }
         let shown = self.servers.shown;
         self.pending_requests.retain(|_, r| match r {
             PendingRequest::AgentSend {
@@ -534,6 +537,9 @@ impl AppCore {
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
             | PendingRequest::SetSessionCwd(s)
+            | PendingRequest::OverviewForHintRpc { server: s, .. }
+            | PendingRequest::LocateForHintRpc { server: s, .. }
+            | PendingRequest::HintOpenRpc { server: s, .. }
             | PendingRequest::PaneLink(s, _) => *s != server,
             _ => true,
         });
@@ -1159,6 +1165,7 @@ impl AppCore {
         self.pending_frame_ack = None;
         self.last_title.clear();
         self.focused_pane = None;
+        self.pending_hint_open = None;
         self.kitty_flags = 0;
         self.text.prune_panes(&HashSet::new());
         self.pending_requests.retain(|_, r| {

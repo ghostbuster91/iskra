@@ -6,14 +6,23 @@
 //! non-blocking msgpack-rpc writes happen here in the short-lived CLI process so high-frequency
 //! edits never touch the daemon's event loop.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireEditorCandidate};
+use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+use iskra_proto::{
+    ClientMsg, PaneId, RequestId, ServerMsg, WireEditorCandidate, WirePaneRpcResult, WireReply,
+    WireRequest,
+};
 
 use crate::agent::{CliError, take_value};
-use crate::{env_pane, pane_option, rpc};
+use crate::{connect_handshake, env_pane, pane_option, rpc};
 use serde_json::{Value, json};
+
+/// Timeout for calling a pane's registered `reveal` RPC method before falling back.
+const REVEAL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Cap on hook JSON read from stdin.
 const MAX_HOOK_BYTES: u64 = 16 * 1024 * 1024;
@@ -203,6 +212,78 @@ fn claude_follow_hook(
         }
         _ => Ok(None),
     }
+}
+
+/// Try calling a registered `reveal` RPC method on same-tab candidate panes (preferring panes
+/// other than `source_pane`, then `source_pane` itself). Works locally and over `iskra remote`,
+/// and supports any cooperating editor (Neovim with `iskra-follow.lua`, Helix, Kakoune, etc.).
+fn reveal_via_pane_rpc(
+    socket: &Path,
+    source_pane: PaneId,
+    candidates: &[WireEditorCandidate],
+    abs_path: &str,
+    target: &RevealTarget,
+    force: bool,
+) -> Option<PaneId> {
+    let Ok(ServerMsg::OverviewUpdate(sessions)) = rpc(socket, ClientMsg::GetOverview) else {
+        return None;
+    };
+    let reveal_panes: HashSet<PaneId> = sessions
+        .iter()
+        .flat_map(|s| {
+            s.tabs
+                .iter()
+                .flat_map(|t| t.panes.iter())
+                .chain(s.floating.iter())
+        })
+        .filter(|p| p.rpc_methods.iter().any(|m| m == "reveal"))
+        .map(|p| p.id)
+        .collect();
+    if reveal_panes.is_empty() {
+        return None;
+    }
+
+    let params_json = json!({
+        "path": abs_path,
+        "start_line": target.start_line,
+        "end_line": target.end_line,
+        "flash": target.flash,
+        "force": force,
+    })
+    .to_string();
+
+    let ordered = candidates
+        .iter()
+        .filter(|c| c.pane != source_pane)
+        .chain(candidates.iter().filter(|c| c.pane == source_pane));
+    for cand in ordered {
+        if !reveal_panes.contains(&cand.pane) {
+            continue;
+        }
+        let Ok(mut stream) = connect_handshake(socket) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(REVEAL_RPC_TIMEOUT));
+        let req = ClientMsg::Request {
+            id: RequestId(1),
+            request: WireRequest::CallPaneMethod {
+                pane: cand.pane,
+                method: "reveal".to_string(),
+                params_json: params_json.clone(),
+            },
+        };
+        if write_frame_blocking(&mut stream, &req).is_err() {
+            continue;
+        }
+        if let Ok(Some(ServerMsg::Reply {
+            reply: WireReply::PaneRpcResult(WirePaneRpcResult::Ok { .. }),
+            ..
+        })) = read_frame_blocking::<_, ServerMsg>(&mut stream)
+        {
+            return Some(cand.pane);
+        }
+    }
+    None
 }
 
 /// Dispatch a `reveal_file` notification to the first Neovim in `candidates` (trying panes other
@@ -399,11 +480,17 @@ fn perform_reveal(
     let abs = iskra_nvim::resolve_editor_path(&target.path, home.as_deref(), cwd.as_deref())
         .ok_or_else(|| format!("invalid editor path `{}`", target.path))?;
 
+    let abs_str = abs.to_string_lossy();
+    if let Some(editor_pane) =
+        reveal_via_pane_rpc(socket, pane, &candidates, &abs_str, target, force)
+    {
+        return Ok((Some(editor_pane), abs));
+    }
+
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
         return Ok((None, abs));
     };
 
-    let abs_str = abs.to_string_lossy();
     let editor_pane =
         reveal_in_candidates(pane, &candidates, &runtime_dir, &abs_str, target, force);
     Ok((editor_pane, abs))

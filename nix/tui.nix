@@ -1,5 +1,5 @@
 # Agent-made TUIs (`contrib/tui`): the `iskra-tui` helper and the `iskra-tui` Claude Code plugin
-# (skill + MCP server), with Node.js and the json-render packages from the store. Kept out of the
+# (skill + helper), with Node.js and the json-render packages from the store. Kept out of the
 # `iskra` package so iskra itself never depends on Node.js.
 #
 # `pkgs.callPackage ./tui.nix { iskra = <the iskra package>; }`; the plugin directory is

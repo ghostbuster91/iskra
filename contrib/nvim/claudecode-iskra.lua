@@ -6,10 +6,14 @@
 --   * `:IskraSendSelection` — send current file path + visual selection (or line) to the agent pane
 --   * `:IskraStatus`      — show live `iskra status` across all sessions/worktrees
 --
+-- Pair with `iskra-follow.lua` to also expose live editor state (`file`, `cursor`, `diagnostics`)
+-- and RPC methods (`open`, `reveal`, `selection`, `buffers`, `diagnostics`) via `iskra pane`.
+--
 -- Usage:
 --   dofile("/path/to/iskra/contrib/nvim/claudecode-iskra.lua").setup({ agent = "claude" })
 
 local M = {
+  iskra = "iskra",
   agent = "claude",
   split_ratio = 0.60,
   agent_pane = nil,
@@ -20,7 +24,7 @@ local function in_iskra()
 end
 
 local function iskra_exec(args)
-  local cmd = { "iskra" }
+  local cmd = { M.iskra }
   vim.list_extend(cmd, args)
   local out = vim.fn.system(cmd)
   return vim.v.shell_error == 0, vim.trim(out)
@@ -116,6 +120,7 @@ end
 
 function M.setup(opts)
   opts = opts or {}
+  if opts.iskra then M.iskra = opts.iskra end
   if opts.agent then M.agent = opts.agent end
   if opts.split_ratio then M.split_ratio = opts.split_ratio end
 

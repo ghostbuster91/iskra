@@ -1576,4 +1576,177 @@ return {}
             }]
         );
     }
+
+    #[test]
+    fn pane_caps_state_and_rpc_round_trip_through_lua_actions() {
+        let dir = Dir::new("pane-caps");
+        let lua = r#"
+local iskra = require("iskra")
+iskra.action("drive-editor", function(ctx)
+  local p = iskra.pane(7)
+  p:set_state({ file = "/repo/src/lib.rs", cursor = { line = 12, col = 4 }, tags = { "rust", "core" } })
+  local caps = p:caps()
+  assert(caps.pane == 7)
+  assert(caps.state.file == "/repo/src/lib.rs")
+  assert(caps.state.cursor.line == 12)
+  assert(caps.methods[1].name == "open")
+  assert(caps.methods[1].description == "Open a file")
+  assert(caps.methods[1].params_schema.path == "string")
+
+  local file = p:state("file")
+  assert(file == "/repo/src/lib.rs")
+  local missing = p:state("absent")
+  assert(missing == nil)
+  local subset = p:state({ "file" })
+  assert(subset.file == "/repo/src/lib.rs")
+
+  local res = p:call("open", { path = "/repo/src/main.rs", line = 42 })
+  assert(res.opened == true and res.line == 42)
+
+  p:clear_state("file")
+  p:clear_state()
+
+  local ok, err = pcall(function()
+    p:call("open", { path = "/missing" })
+  end)
+  assert(not ok and tostring(err):find("not_found", 1, true))
+end)
+return {}
+"#;
+        let mut run = Run::start(&dir, lua, "drive-editor");
+
+        let WireRequest::SetPaneState {
+            pane,
+            entries,
+            replace,
+        } = run.request()
+        else {
+            panic!("expected SetPaneState, got {:?}", run.request());
+        };
+        assert_eq!(pane, PaneId(7));
+        assert!(!replace);
+        let map: std::collections::BTreeMap<String, Option<String>> = entries.into_iter().collect();
+        assert_eq!(map.get("file"), Some(&Some("\"/repo/src/lib.rs\"".into())));
+        assert_eq!(map.get("tags"), Some(&Some("[\"rust\",\"core\"]".into())));
+        let cursor_json: serde_json::Value =
+            serde_json::from_str(map["cursor"].as_deref().unwrap()).unwrap();
+        assert_eq!(cursor_json["line"], 12);
+        assert_eq!(cursor_json["col"], 4);
+        run.reply(WireReply::Ok);
+
+        assert_eq!(
+            run.request(),
+            WireRequest::GetPaneCaps {
+                pane: PaneId(7),
+                state_keys: Vec::new(),
+            }
+        );
+        let sample_caps = iskra_proto::WirePaneCaps {
+            pane: PaneId(7),
+            state: vec![
+                iskra_proto::WirePaneStateEntry {
+                    key: "cursor".into(),
+                    value_json: r#"{"line":12,"col":4}"#.into(),
+                    updated_at_ms: 1,
+                },
+                iskra_proto::WirePaneStateEntry {
+                    key: "file".into(),
+                    value_json: r#""/repo/src/lib.rs""#.into(),
+                    updated_at_ms: 1,
+                },
+            ],
+            methods: vec![iskra_proto::WirePaneMethod {
+                name: "open".into(),
+                description: Some("Open a file".into()),
+                params_schema: Some(r#"{"path":"string"}"#.into()),
+            }],
+        };
+        run.reply(WireReply::PaneCaps(sample_caps.clone()));
+
+        assert_eq!(
+            run.request(),
+            WireRequest::GetPaneCaps {
+                pane: PaneId(7),
+                state_keys: vec!["file".into()],
+            }
+        );
+        run.reply(WireReply::PaneCaps(sample_caps.clone()));
+
+        assert_eq!(
+            run.request(),
+            WireRequest::GetPaneCaps {
+                pane: PaneId(7),
+                state_keys: vec!["absent".into()],
+            }
+        );
+        run.reply(WireReply::PaneCaps(iskra_proto::WirePaneCaps {
+            pane: PaneId(7),
+            state: Vec::new(),
+            methods: Vec::new(),
+        }));
+
+        assert_eq!(
+            run.request(),
+            WireRequest::GetPaneCaps {
+                pane: PaneId(7),
+                state_keys: vec!["file".into()],
+            }
+        );
+        run.reply(WireReply::PaneCaps(sample_caps));
+
+        let WireRequest::CallPaneMethod {
+            pane,
+            method,
+            params_json,
+        } = run.request()
+        else {
+            panic!("expected CallPaneMethod, got {:?}", run.request());
+        };
+        assert_eq!(pane, PaneId(7));
+        assert_eq!(method, "open");
+        let params: serde_json::Value = serde_json::from_str(&params_json).unwrap();
+        assert_eq!(params["path"], "/repo/src/main.rs");
+        assert_eq!(params["line"], 42);
+        run.reply(WireReply::PaneRpcResult(
+            iskra_proto::WirePaneRpcResult::Ok {
+                result_json: r#"{"opened":true,"line":42}"#.into(),
+            },
+        ));
+
+        assert_eq!(
+            run.request(),
+            WireRequest::SetPaneState {
+                pane: PaneId(7),
+                entries: vec![("file".into(), None)],
+                replace: false,
+            }
+        );
+        run.reply(WireReply::Ok);
+
+        assert_eq!(
+            run.request(),
+            WireRequest::SetPaneState {
+                pane: PaneId(7),
+                entries: Vec::new(),
+                replace: true,
+            }
+        );
+        run.reply(WireReply::Ok);
+
+        assert!(matches!(
+            run.request(),
+            WireRequest::CallPaneMethod {
+                pane: PaneId(7),
+                ref method,
+                ..
+            } if method == "open"
+        ));
+        run.reply(WireReply::PaneRpcResult(
+            iskra_proto::WirePaneRpcResult::Error {
+                code: "not_found".into(),
+                message: "file does not exist".into(),
+            },
+        ));
+        assert_eq!(run.step, Step::Finished);
+    }
 }

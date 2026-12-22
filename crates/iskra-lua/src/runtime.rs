@@ -22,8 +22,8 @@ use iskra_config::{
 };
 use iskra_proto::{
     PaneId, PaneOverview, SessionOverview, SplitAxis, TabId, WireAgentState, WireAgentStatus,
-    WireEvent, WireEventKind, WirePickOption, WireReply, WireRequest, WireSessionCwd, WireTheme,
-    WireUiPromptKind, WireUiPromptResult, check_pane_env,
+    WireEvent, WireEventKind, WirePaneCaps, WirePaneRpcResult, WirePickOption, WireReply,
+    WireRequest, WireSessionCwd, WireTheme, WireUiPromptKind, WireUiPromptResult, check_pane_env,
 };
 use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
@@ -269,6 +269,14 @@ enum Answer {
     },
     Text,
     Overview,
+    /// Structured pane capabilities (`{ pane, state, methods }`).
+    PaneCaps,
+    /// Structured pane state (whole table, or one key's value when `single_key` is set).
+    PaneState {
+        single_key: Option<String>,
+    },
+    /// Decoded JSON result of a proxied pane RPC method.
+    PaneRpc,
     /// The text typed, or `nil`.
     Input,
     /// `value, index` (both lists with `multi`), or `nil`.
@@ -933,6 +941,11 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
     add("split", |_, args| build_split(args))?;
     add("send", |_, args| build_send(args))?;
     add("capture", |_, args| build_capture(args))?;
+    add("caps", |_, args| build_pane_caps(args))?;
+    add("state", |_, args| build_pane_state(args))?;
+    add("set_state", |_, args| build_pane_set_state(args))?;
+    add("clear_state", |_, args| build_pane_clear_state(args))?;
+    add("call", |_, args| build_pane_call(args))?;
     add("focus", |_, args| {
         let pane = self_pane(&mut args.into_iter())?;
         Ok(server(WireRequest::FocusPane { pane }, Answer::Nothing))
@@ -1073,6 +1086,234 @@ fn build_capture(args: MultiValue) -> Result<Pending, String> {
     Ok(server(
         WireRequest::CapturePane { pane, lines },
         Answer::Text,
+    ))
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+fn parse_state_keys_arg(val: Option<Value>) -> Result<(Vec<String>, Option<String>), String> {
+    match val {
+        None | Some(Value::Nil) => Ok((Vec::new(), None)),
+        Some(Value::String(s)) => {
+            let key = s
+                .to_str()
+                .map_err(|_| "state key is not UTF-8")?
+                .to_string();
+            iskra_proto::pane_caps::validate_cap_name("state key", &key)?;
+            Ok((vec![key.clone()], Some(key)))
+        }
+        Some(Value::Table(t)) => {
+            let mut keys = Vec::new();
+            for item in t.sequence_values::<Value>() {
+                let item = item.map_err(|e| describe(&e))?;
+                let Value::String(s) = item else {
+                    return Err("state keys must be strings".into());
+                };
+                let key = s
+                    .to_str()
+                    .map_err(|_| "state key is not UTF-8")?
+                    .to_string();
+                iskra_proto::pane_caps::validate_cap_name("state key", &key)?;
+                keys.push(key);
+            }
+            Ok((keys, None))
+        }
+        Some(_) => Err("expected a state key string or a list of state keys".into()),
+    }
+}
+
+fn lua_to_json(val: Value, depth: usize) -> Result<serde_json::Value, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("value is nested too deeply for JSON".into());
+    }
+    match val {
+        Value::Nil => Ok(serde_json::Value::Null),
+        Value::Boolean(b) => Ok(serde_json::Value::Bool(b)),
+        Value::Integer(n) => Ok(serde_json::Value::Number(n.into())),
+        Value::Number(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| "JSON numbers must be finite".to_string()),
+        Value::String(s) => Ok(serde_json::Value::String(
+            s.to_str()
+                .map_err(|_| "JSON strings must be valid UTF-8")?
+                .to_string(),
+        )),
+        Value::Table(t) => {
+            let mut count = 0usize;
+            let mut max_idx = 0usize;
+            let mut all_pos_int = true;
+            for pair in t.pairs::<Value, Value>() {
+                let (k, _) = pair.map_err(|e| describe(&e))?;
+                count += 1;
+                if all_pos_int {
+                    match k {
+                        Value::Integer(i) if i >= 1 => {
+                            let idx = usize::try_from(i).unwrap_or(usize::MAX);
+                            max_idx = max_idx.max(idx);
+                        }
+                        _ => all_pos_int = false,
+                    }
+                }
+            }
+            if count == 0 {
+                return Ok(serde_json::Value::Object(serde_json::Map::new()));
+            }
+            if all_pos_int && max_idx == count {
+                let mut arr = Vec::with_capacity(count);
+                for idx in 1..=count {
+                    let elem: Value = t.raw_get(idx).map_err(|e| describe(&e))?;
+                    arr.push(lua_to_json(elem, depth + 1)?);
+                }
+                return Ok(serde_json::Value::Array(arr));
+            }
+            let mut map = serde_json::Map::with_capacity(count);
+            for pair in t.pairs::<Value, Value>() {
+                let (k, v) = pair.map_err(|e| describe(&e))?;
+                let Value::String(ks) = k else {
+                    return Err("JSON object tables must use string keys (or a 1..N array)".into());
+                };
+                let key = ks
+                    .to_str()
+                    .map_err(|_| "JSON object keys must be valid UTF-8")?
+                    .to_string();
+                map.insert(key, lua_to_json(v, depth + 1)?);
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+        _ => Err("value cannot be encoded as JSON".into()),
+    }
+}
+
+fn json_to_lua(lua: &Lua, val: &serde_json::Value) -> mlua::Result<Value> {
+    match val {
+        serde_json::Value::Null => Ok(Value::Nil),
+        serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Integer(i))
+            } else if let Some(u) = n.as_u64().and_then(|u| i64::try_from(u).ok()) {
+                Ok(Value::Integer(u))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Value::Number(f))
+            } else {
+                Ok(Value::Nil)
+            }
+        }
+        serde_json::Value::String(s) => Ok(Value::String(lua.create_string(s)?)),
+        serde_json::Value::Array(items) => {
+            let t = lua.create_table_with_capacity(items.len(), 0)?;
+            for (i, item) in items.iter().enumerate() {
+                t.raw_set(i + 1, json_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(t))
+        }
+        serde_json::Value::Object(map) => {
+            let t = lua.create_table_with_capacity(0, map.len())?;
+            for (k, v) in map {
+                t.set(k.as_str(), json_to_lua(lua, v)?)?;
+            }
+            Ok(Value::Table(t))
+        }
+    }
+}
+
+fn build_pane_caps(args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let pane = self_pane(&mut args)?;
+    let (state_keys, _) = parse_state_keys_arg(args.next())?;
+    Ok(server(
+        WireRequest::GetPaneCaps { pane, state_keys },
+        Answer::PaneCaps,
+    ))
+}
+
+fn build_pane_state(args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let pane = self_pane(&mut args)?;
+    let (state_keys, single_key) = parse_state_keys_arg(args.next())?;
+    Ok(server(
+        WireRequest::GetPaneCaps { pane, state_keys },
+        Answer::PaneState { single_key },
+    ))
+}
+
+fn build_pane_set_state(args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let pane = self_pane(&mut args)?;
+    let Some(Value::Table(table)) = args.next() else {
+        return Err("expected a table of state key/value pairs".into());
+    };
+    let opts = Opts::new(table_arg(args.next(), "options")?, &["replace"])?;
+    let replace = opts.bool("replace")?.unwrap_or(false);
+    let mut entries = Vec::new();
+    for pair in table.pairs::<Value, Value>() {
+        let (k, v) = pair.map_err(|e| describe(&e))?;
+        let Value::String(ks) = k else {
+            return Err("state keys must be strings".into());
+        };
+        let key = ks
+            .to_str()
+            .map_err(|_| "state key is not UTF-8")?
+            .to_string();
+        iskra_proto::pane_caps::validate_cap_name("state key", &key)?;
+        let json_val = lua_to_json(v, 0)?;
+        let encoded = serde_json::to_string(&json_val).map_err(|e| e.to_string())?;
+        entries.push((key, Some(encoded)));
+    }
+    Ok(server(
+        WireRequest::SetPaneState {
+            pane,
+            entries,
+            replace,
+        },
+        Answer::Nothing,
+    ))
+}
+
+fn build_pane_clear_state(args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let pane = self_pane(&mut args)?;
+    let (keys, _) = parse_state_keys_arg(args.next())?;
+    let (entries, replace) = if keys.is_empty() {
+        (Vec::new(), true)
+    } else {
+        (keys.into_iter().map(|k| (k, None)).collect(), false)
+    };
+    Ok(server(
+        WireRequest::SetPaneState {
+            pane,
+            entries,
+            replace,
+        },
+        Answer::Nothing,
+    ))
+}
+
+fn build_pane_call(args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let pane = self_pane(&mut args)?;
+    let method = match args.next() {
+        Some(Value::String(s)) => s
+            .to_str()
+            .map_err(|_| "method name is not UTF-8")?
+            .to_string(),
+        _ => return Err("expected the RPC method name".into()),
+    };
+    iskra_proto::pane_caps::validate_cap_name("method name", &method)?;
+    let params_json = match args.next() {
+        None | Some(Value::Nil) => "{}".to_string(),
+        Some(val) => {
+            let json_val = lua_to_json(val, 0)?;
+            serde_json::to_string(&json_val).map_err(|e| e.to_string())?
+        }
+    };
+    Ok(server(
+        WireRequest::CallPaneMethod {
+            pane,
+            method,
+            params_json,
+        },
+        Answer::PaneRpc,
     ))
 }
 
@@ -1727,6 +1968,36 @@ fn answer_values(lua: &Lua, answer: &Answer, resume: Resume) -> mlua::Result<Mul
             (Answer::Overview, WireReply::Overview(sessions)) => {
                 (true, overview_table(lua, &sessions)?).into_lua_multi(lua)
             }
+            (Answer::PaneCaps, WireReply::PaneCaps(caps)) => {
+                (true, pane_caps_table(lua, &caps)?).into_lua_multi(lua)
+            }
+            (Answer::PaneState { single_key }, WireReply::PaneCaps(caps)) => {
+                if let Some(key) = single_key {
+                    let val = match caps.state.iter().find(|e| e.key == *key) {
+                        Some(entry) => {
+                            match serde_json::from_str::<serde_json::Value>(&entry.value_json) {
+                                Ok(v) => json_to_lua(lua, &v)?,
+                                Err(_) => Value::Nil,
+                            }
+                        }
+                        None => Value::Nil,
+                    };
+                    (true, val).into_lua_multi(lua)
+                } else {
+                    (true, pane_state_table(lua, &caps)?).into_lua_multi(lua)
+                }
+            }
+            (Answer::PaneRpc, WireReply::PaneRpcResult(res)) => match res {
+                WirePaneRpcResult::Ok { result_json } => {
+                    match serde_json::from_str::<serde_json::Value>(&result_json) {
+                        Ok(v) => (true, json_to_lua(lua, &v)?).into_lua_multi(lua),
+                        Err(e) => failed(format!("invalid RPC result JSON: {e}")),
+                    }
+                }
+                WirePaneRpcResult::Error { code, message } => {
+                    failed(format!("rpc error ({code}): {message}"))
+                }
+            },
             (answer, reply) => failed(format!(
                 "iskra-server answered {reply:?} where {answer:?} was expected"
             )),
@@ -1890,6 +2161,38 @@ fn overview_table(lua: &Lua, sessions: &[SessionOverview]) -> mlua::Result<Table
         list.push(session)?;
     }
     Ok(list)
+}
+
+fn pane_state_table(lua: &Lua, caps: &WirePaneCaps) -> mlua::Result<Table> {
+    let state = lua.create_table_with_capacity(0, caps.state.len())?;
+    for entry in &caps.state {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&entry.value_json) {
+            state.set(entry.key.as_str(), json_to_lua(lua, &val)?)?;
+        }
+    }
+    Ok(state)
+}
+
+fn pane_caps_table(lua: &Lua, caps: &WirePaneCaps) -> mlua::Result<Table> {
+    let out = lua.create_table()?;
+    out.set("pane", caps.pane.0)?;
+    out.set("state", pane_state_table(lua, caps)?)?;
+    let methods = lua.create_table_with_capacity(caps.methods.len(), 0)?;
+    for m in &caps.methods {
+        let entry = lua.create_table()?;
+        entry.set("name", m.name.as_str())?;
+        if let Some(desc) = &m.description {
+            entry.set("description", desc.as_str())?;
+        }
+        if let Some(schema_str) = &m.params_schema
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(schema_str)
+        {
+            entry.set("params_schema", json_to_lua(lua, &val)?)?;
+        }
+        methods.push(entry)?;
+    }
+    out.set("methods", methods)?;
+    Ok(out)
 }
 
 fn wait_outcome_table(lua: &Lua, outcome: WaitOutcome) -> mlua::Result<Table> {

@@ -244,7 +244,19 @@ function iskra.themes.resolve(name) end
 ---@field foreground? string The program in the foreground.
 ---@field focused? boolean
 ---@field agent? iskra.AgentStatus
+---@field state_keys? string[] Sorted structured state keys present on this pane (in `iskra.overview()`).
+---@field rpc_methods? string[] Sorted RPC method names registered on this pane (in `iskra.overview()`).
 local Pane = {}
+
+---@class iskra.PaneMethod
+---@field name string
+---@field description? string
+---@field params_schema? any
+
+---@class iskra.PaneCaps
+---@field pane integer
+---@field state table<string, any>
+---@field methods iskra.PaneMethod[]
 
 ---@class iskra.SplitOptions: iskra.SpawnOptions
 ---@field ratio? number The share this pane keeps, 0 to 1 (default 0.5).
@@ -268,6 +280,32 @@ function Pane:send(text, opts) end
 ---@param opts? { lines?: integer }
 ---@return string
 function Pane:capture(opts) end
+
+---Inspect the pane's structured JSON state (filtered to `keys` if given) and registered RPC methods.
+---@param keys? string|string[]
+---@return iskra.PaneCaps
+function Pane:caps(keys) end
+
+---Read structured JSON state on the pane. Passing a single key string returns that key's value
+---directly (or `nil`); passing `nil` or a list of keys returns a table of key/value pairs.
+---@param keys? string|string[]
+---@return any
+function Pane:state(keys) end
+
+---Set or merge structured JSON state keys on the pane. Pass `{ replace = true }` to replace all keys.
+---@param entries table<string, any>
+---@param opts? { replace?: boolean }
+function Pane:set_state(entries, opts) end
+
+---Clear all structured state on the pane, or remove the named key(s).
+---@param keys? string|string[]
+function Pane:clear_state(keys) end
+
+---Invoke a named RPC method registered on the pane and return its decoded JSON result.
+---@param method string
+---@param params? any
+---@return any
+function Pane:call(method, params) end
 
 ---Focus the pane, selecting its tab.
 function Pane:focus() end
@@ -422,6 +460,8 @@ function iskra.window.reset_shader() end
 ---| "pane.notification"
 ---| "pane.progress"
 ---| "pane.command_finished"
+---| "pane.state_changed"
+---| "pane.capabilities_changed"
 ---| "layout.changed"
 ---| "status.*"
 ---| "status.changed"
@@ -465,6 +505,9 @@ function iskra.window.reset_shader() end
 ---@field quiet_since_ms? integer
 ---@field status? iskra.AgentStatus
 ---@field effective? iskra.AgentStatus
+---@field changed? string[] `pane.state_changed`: state keys added or updated.
+---@field removed? string[] `pane.state_changed`: state keys removed.
+---@field methods? string[] `pane.capabilities_changed`: sorted RPC method names now registered on the pane.
 
 ---Register an event handler for one event name, a category glob (`"pane.*"`), or a list of filters.
 ---Returns a handler id that can be passed to `iskra.off(id)`.

@@ -658,23 +658,26 @@ printf 'prod\tProduction\tus-east-1\nstaging\tStaging\teu-west-1\n' \
 
 ## 3d. Agent-made TUIs and Live Dashboards (`iskra-tui`)
 
-Claude Code can open a terminal UI it writes for the task in a pane beside its own: buttons to approve a merge, a list or table to pick from, a form, or a dashboard with meters, sparklines and charts that fills in while a benchmark or test run goes. You use it with the keys or the mouse, and Claude gets back what you chose when it closes. While it is open, Claude can read it and press its controls over MCP, when you ask. It works like [rex-stack's](https://github.com/tornikegomareli/rex-stack#agent-made-tuis) agent-made TUIs, on iskra's own `split` / `wait`.
+Claude Code (or any other agent/script) can open a terminal UI it writes for the task in a pane beside its own: buttons to approve a merge, a list or table to pick from, a form, or a dashboard with meters, sparklines and charts that fills in while a benchmark or test run goes. You use it with the keys or the mouse, and the agent gets back what you chose when it closes. While it is open, the TUI publishes its live state and exposes `snapshot`, `act`, `patch`, and `exit` via `iskra pane` structured capabilities ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), so any agent can inspect, patch, or drive it over `iskra pane call` (locally or across `iskra remote`) with no separate MCP server process. It works like [rex-stack's](https://github.com/tornikegomareli/rex-stack#agent-made-tuis) agent-made TUIs, on iskra's own `split` / `wait` / `pane`.
 
-The UI is a [json-render](https://github.com/vercel-labs/json-render) spec, drawn by `@json-render/tui`. `contrib/tui/` is a separate Claude Code plugin, `iskra-tui`, because it needs Node.js 24 or later, which iskra itself never depends on. It brings the `tui` skill and the `iskra-tui` MCP server (`snapshot`, `act`), and it is built around the `iskra-tui` helper:
+The UI is a [json-render](https://github.com/vercel-labs/json-render) spec, drawn by `@json-render/tui`. `contrib/tui/` is a separate Claude Code plugin, `iskra-tui`, because it needs Node.js 24 or later, which iskra itself never depends on. It brings the `tui` skill and the `iskra-tui` helper:
 
 ```bash
 iskra-tui prompt                         # components, props, actions and the spec format
 iskra-tui check spec.json                # the spec's problems, exit 1 if any
 iskra-tui preview spec.json --size 100x30   # the first screen as text, drawn off-screen
 iskra-tui open spec.json [--feed feed.jsonl] [--down|--popup]
-                                         # split right of $ISKRA_PANE, focus it, wait for it to close,
-                                         # print {"exitCode","result","state"}; exit 1 if the pane closed first
-echo '{"op":"add","path":"/state/rows/-","value":{"value":"t1","cells":["cargo test","ok"]}}' >> feed.jsonl
+                                         # split right of $ISKRA_PANE, focus it, print pane=<id> on stderr,
+                                         # wait for it to close, print {"exitCode","result","state"}
+iskra pane caps --all --json             # find the running TUI's pane id and RPC methods
+iskra pane call <pane> patch '{"op":"add","path":"/state/rows/-","value":{"value":"t1","cells":["cargo test","ok"]}}'
+iskra pane call <pane> snapshot --json   # inspect rendered components, state, and screen
+iskra pane call <pane> act '{"steps":[{"ref":"ok","action":"press","args":["enter"]}]}'
 ```
 
-- **Live data:** with `--feed`, every JSON patch line appended to the file while the TUI runs is applied to its state or its elements. Any program can write it: Claude, a shell `>>`, the benchmark itself. Values you changed in the TUI are not overwritten.
-- **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until the feed fills it.
-- **Each agent reaches only its own TUI:** the TUI and the MCP server find each other through a socket named after the daemon and `$ISKRA_PANE`, in a directory only you can open.
+- **Live data:** send JSON patches directly with `iskra pane call <pane> patch …` (works across `iskra remote` with zero polling), or pass `--feed feed.jsonl` so a separate shell script can append JSONL patch lines. Values you changed in the TUI are not overwritten.
+- **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until live updates fill it.
+- **No separate MCP daemon:** the TUI registers `snapshot`, `act`, `patch`, and `exit` on its own `$ISKRA_PANE` via `iskra pane serve` and publishes `tui`, `status`, `opened_by`, and `state` as structured pane state, so Claude Code, Codex, Gemini, and Lua/shell scripts all use the same `iskra pane` verbs.
 - **Waiting:** the helper waits with `iskra wait <pane>`, which returns when the TUI's pane exits (code 7), so there is no polling. Claude runs `open` as a background command and is told when it ends.
 - For one question or one pick, `iskra input` / `iskra pick` above are lighter: they need no Node.js and draw as GPU chrome.
 
@@ -1006,11 +1009,12 @@ in = "popup"              # or "split_horizontal" (to the side), "split_vertical
 
 **Open a hinted directory with `cd`:** `OPEN` on a directory types `cd <directory>` and Enter at the shell prompt of the pane you started the hints from. The path is resolved the same way, so `./build` printed in the pane next door takes this shell to that pane's `build`. Nothing is typed unless your pane is at a shell prompt: not while a program is in its foreground (an editor, an agent, a running command), and never into a pane that was started with a command instead of a shell (a `[commands.*]` entry, a layout pane, a forked agent). The path is copied instead, and a toast says the pane is busy. Whatever is already on the prompt's line stays there, in front of the `cd`.
 
-**Neovim follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. The server only returns the same-tab pane PIDs (`FindEditor`); the CLI probes the Neovim socket and sends one non-blocking msgpack-rpc notification directly so high-frequency edits never touch the daemon loop:
+**Editor follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. It first checks if any same-tab pane registered a `reveal` RPC method via `iskra pane serve` (such as Neovim with `iskra-follow.lua`, or any other cooperating editor, locally or over `iskra remote`), and falls back to zero-config `iskra-nvim` msgpack-rpc socket probing for stock Neovim without the shim so high-frequency edits never touch the daemon loop:
 
 - If the edited file is already loaded and unmodified in Neovim, it runs `:checktime` immediately (even with follow mode off).
 - If `vim.g.iskra_follow` is enabled (and you are in Normal mode), Neovim opens or reuses a normal non-floating window, jumps to the edited line range, centers it, and flashes the changed lines (`IskraFollowFlash`, default 1.5 s) without stealing `iskra` pane focus.
 - Any script or other agent can call it directly: `iskra editor reveal src/main.rs --line 42 --end-line 50 --flash` (pass `--force` to jump even when `vim.g.iskra_follow` is off, or `--json` for structured output).
+- Hint `OPEN` also falls back to any same-tab pane registering an `open` RPC method when no stock Neovim handled the file.
 
 **Arrow keys shared with Neovim (`[keys] passthrough`):** iskra handles `Alt+Arrows` (move focus)
 and `Ctrl+Arrows` (resize) itself, so by default Neovim never sees them. List Neovim and those keys
@@ -1031,7 +1035,7 @@ it only registers the `at_edge` hand-over. Without such a mapping, a listed Neov
 focus can't leave it with them.
 
 Drop-in Lua shims are included under `contrib/nvim/` (and installed to `$out/share/iskra/nvim/` in the `iskra` Nix package):
-- **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, and `statusline()` helper. (Works standalone too with `:let g:iskra_follow = 1`.)
+- **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, `statusline()` helper, and a persistent `iskra pane serve` bridge publishing live editor state (`editor`, `file`, `cursor`, `follow`, `modified`, `filetype`, `diagnostics`) plus `open`, `reveal`, `selection`, `buffers`, and `diagnostics` RPC methods. (Follow mode still works standalone with `:let g:iskra_follow = 1` via zero-config `iskra-nvim`.)
 - **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`); `setup({ keys = "arrows" })` uses iskra's `Alt+Arrows` / `Ctrl+Arrows` instead (with `[keys] passthrough`).
 - **[contrib/nvim/claudecode-iskra.lua](../contrib/nvim/claudecode-iskra.lua):** `:IskraAgentSplit`, `:IskraAgentPopup`, `:IskraSendSelection`, and `:IskraStatus` commands wired directly to `iskra` CLI (`--json` layout lookup + `iskra send`).
 - **[contrib/nvim/iskra-annotate.lua](../contrib/nvim/iskra-annotate.lua):** `:IskraAnnotate [pane]`, `:IskraAnnotateInsert` and `:IskraAnnotateSend`: notes on an agent's replies in Neovim, sent back in one paste (§3.9).
