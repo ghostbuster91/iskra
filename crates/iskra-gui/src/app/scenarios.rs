@@ -15,7 +15,7 @@ use crate::inbox::InboxItem;
 use crate::input::InputMods;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
-use crate::pasted::Pasted;
+use crate::pasted::{Pasted, PastedImage};
 use crate::platform::{PlatformEffect, WindowOp};
 use crate::servers::ServerId;
 use crate::sidebar::{SidebarRow, SidebarTarget};
@@ -2684,6 +2684,7 @@ fn workspace_cli() -> std::path::PathBuf {
         "iskra-config/src",
         "iskra-nvim/src",
         "iskra-lua/src",
+        "iskra-transfer/src",
     ] {
         for entry in std::fs::read_dir(crates.join(src)).expect("the crate's sources") {
             let path = entry.expect("a source file").path();
@@ -4397,28 +4398,103 @@ fn files_copied_or_dropped_reach_the_program_as_paths() {
     h.wait_line("dropped-text");
 }
 
+/// A window on `build-box`, whose programs keep their caches in the returned directory, apart
+/// from this machine's. ssh runs its command here, and says it is a live master when asked.
+fn on_build_box(name: &str) -> (Harness, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_remote(name, "build-box");
+    let cache = h.server_dir().join("box-cache");
+    let ssh = h.server_dir().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+case " $* " in *" -O check "*) exit 0 ;; esac
+while [ "$1" != -- ]; do shift; done
+shift 2
+echo "Welcome to build-box"
+XDG_CACHE_HOME='{}' exec sh -c "$*"
+"#,
+            cache.display()
+        ),
+    )
+    .expect("write the ssh stand-in");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    h.reach_home_by_ssh("build-box", &ssh, &workspace_cli());
+    (h, cache.join("iskra/pasted"))
+}
+
+/// The files kept for pastes under `dir`, each a directory of its own.
+fn kept_pastes(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flat_map(|paste| std::fs::read_dir(paste.expect("a paste").path()).expect("a paste"))
+        .map(|file| file.expect("a file").path())
+        .collect()
+}
+
 #[test]
-fn files_of_this_machine_are_not_pasted_into_a_daemon_on_another() {
-    let mut h = Harness::start_remote(
-        "files_of_this_machine_are_not_pasted_into_a_daemon_on_another",
-        "build-box",
+fn files_of_this_machine_are_copied_to_the_host_of_the_pane() {
+    let (mut h, kept) = on_build_box("files_of_this_machine_are_copied_to_the_host_of_the_pane");
+    let pane = h.core().focused_pane.expect("attached");
+    let here = h.server_dir().join("here");
+    std::fs::create_dir_all(here.join("other")).expect("mkdir");
+    std::fs::write(here.join("my notes.txt"), "from-the-laptop\n").expect("write");
+    std::fs::write(here.join("other/my notes.txt"), "another-one\n").expect("write");
+
+    // Two files of one name, with a link between them, which stays as it is.
+    let list = format!(
+        "file://{0}/my%20notes.txt\r\nhttps://example.org/x\r\nfile://{0}/other/my%20notes.txt\r\n",
+        here.display()
     );
-    h.copy_elsewhere(Pasted::UriList("file:///tmp/a.png\r\n".to_string()));
+    h.type_text("show() { cat \"$1\" \"$3\"; echo \"link=$2\"; }\n");
+    h.wait_prompt();
+    h.type_text("show ");
+    h.drop_on(pane, Pasted::UriList(list));
+    h.type_text("\n");
+    h.wait_line("from-the-laptop");
+    h.wait_line("another-one");
+    h.wait_line("link=https://example.org/x");
+    let mut copies = kept_pastes(&kept);
+    copies.sort();
+    let names: Vec<_> = copies.iter().filter_map(|p| p.file_name()).collect();
+    assert_eq!(names, ["my notes-2.txt", "my notes.txt"]);
+
+    // A file that cannot be read is not pasted, a toast says why, and nothing is left there.
+    h.copy_elsewhere(Pasted::UriList("file:///nonexistent/a.png\r\n".to_string()));
+    h.wait_prompt();
     h.type_text("echo [");
     h.key("ctrl+shift+v");
     h.type_text("]\n");
     h.wait_line("[]");
     let toast = h.core().toast.as_ref().expect("a toast saying why");
     assert_eq!(toast.title, "Files not pasted");
-    assert!(toast.body.contains("build-box"), "{}", toast.body);
+    assert!(toast.body.contains("/nonexistent/a.png"), "{}", toast.body);
+    assert_eq!(kept_pastes(&kept).len(), 2);
 
-    // A link is not a file here: it is pasted on any machine.
-    h.wait_prompt();
-    h.copy_elsewhere(Pasted::UriList("https://example.org/x\r\n".to_string()));
-    h.type_text("echo [");
+    // A prompt of the window takes text only.
+    h.key("ctrl+shift+p");
     h.key("ctrl+shift+v");
-    h.type_text("]\n");
-    h.wait_line("[https://example.org/x]");
+    let toast = h.core().toast.as_ref().expect("a toast saying why");
+    assert!(toast.body.contains("not on build-box"), "{}", toast.body);
+    h.key("escape");
+}
+
+#[test]
+fn a_pasted_image_is_a_file_on_the_host_of_the_pane() {
+    let (mut h, kept) = on_build_box("a_pasted_image_is_a_file_on_the_host_of_the_pane");
+    h.copy_elsewhere(Pasted::Image(PastedImage {
+        ext: "png",
+        bytes: b"not-really-a-png\n".to_vec(),
+    }));
+    h.type_text("cat ");
+    h.key("ctrl+shift+v");
+    h.type_text("\n");
+    h.wait_line("not-really-a-png");
+    let copies = kept_pastes(&kept);
+    assert_eq!(copies.len(), 1);
+    assert!(copies[0].ends_with("image.png"), "{copies:?}");
 }
 
 #[test]
@@ -7113,7 +7189,7 @@ return {
 #[test]
 fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
     let name = "clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules";
-    let dir = std::env::temp_dir().join(format!("iskra-open-rules-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("iskra-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the files' directory");
     for file in ["data.csv", "shot.png", "other.png", "app.log", "skip.log"] {

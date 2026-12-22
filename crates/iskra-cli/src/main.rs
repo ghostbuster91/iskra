@@ -16,6 +16,7 @@ mod projects;
 mod remote;
 mod skill;
 mod stdio;
+mod transfer;
 mod turn;
 mod wt;
 
@@ -645,6 +646,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra connect-host <host>                Show <host>'s sessions in the open window too, over ssh (asks for a password here if it needs one)\n  \
            iskra disconnect-host <host>             Stop showing <host>'s sessions in the open window; they keep running\n  \
            iskra ensure-server                      Start iskra-server if needed; print its socket (used by `iskra remote`)\n  \
+           iskra upload <host> <path>... [--to DIR | --stage] [--force] [--max-bytes N] [--remote-bin PATH] [--batch] [--json]  Copy files and directories to <host> (its home directory by default) and print their paths there\n  \
+           iskra download <host> <path>... [--to DIR] [--force] [--remote-bin PATH] [--batch] [--json]  Copy files and directories from <host> into the current directory or DIR\n  \
+           iskra transfer (receive | send) ...     The other end of upload and download, run on <host> by them\n  \
            iskra ls [--json]                        List active sessions\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
@@ -3269,6 +3273,9 @@ fn main() {
         Some("connect-host") => remote::host_main(WireHostOp::Connect, &socket, &args[1..]),
         Some("disconnect-host") => remote::host_main(WireHostOp::Disconnect, &socket, &args[1..]),
         Some("ensure-server") => remote::ensure_server_main(),
+        Some("upload") => transfer::upload_main(&args[1..]),
+        Some("download") => transfer::download_main(&args[1..]),
+        Some("transfer") => transfer::transfer_main(&args[1..]),
         Some("stdio") => {
             if let Err(e) = stdio::run_stdio(&socket, &args[1..]) {
                 fail(e);

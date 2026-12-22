@@ -1,6 +1,10 @@
 //! What the clipboard or a drag hands over: plain text, or a list of URIs. Files copied in a file
 //! manager or dropped on the window arrive as `file:` URIs and are pasted as their paths, each
 //! one shell word, so a program reading the line (a shell, an agent) gets the files themselves.
+//! An image (a screenshot, "copy image" in a browser) has no path yet: [`crate::staging`] makes
+//! it a file.
+
+use std::fmt;
 
 use iskra_config::open::split_file_uri;
 
@@ -11,6 +15,8 @@ pub enum PastedKind {
     /// `text/uri-list` (RFC 2483), and GNOME's list of copied files, which is one with a first
     /// line saying `copy` or `cut`.
     UriList,
+    /// An image, with the extension of a file holding it.
+    Image(&'static str),
 }
 
 /// Something pasted or dropped, as the windowing backend read it.
@@ -18,6 +24,29 @@ pub enum PastedKind {
 pub enum Pasted {
     Text(String),
     UriList(String),
+    Image(PastedImage),
+}
+
+/// An encoded image, and the extension of a file holding it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PastedImage {
+    pub ext: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for PastedImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PastedImage({}, {} bytes)", self.ext, self.bytes.len())
+    }
+}
+
+/// One entry of a URI list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PastedWord {
+    /// The path of a file on this machine.
+    File(String),
+    /// Any other URI, as it was.
+    Uri(String),
 }
 
 /// The text a [`Pasted`] puts into a pane.
@@ -29,7 +58,7 @@ pub struct PasteText {
 }
 
 /// The MIME type to ask an offer for, out of the ones it has: a list of files before text, which
-/// a file manager offers too but as bare paths or URIs.
+/// a file manager offers too but as bare paths or URIs, and an image when there is neither.
 pub fn choose_mime(offered: &[String]) -> Option<(String, PastedKind)> {
     let find = |wanted: &str| offered.iter().find(|m| m.eq_ignore_ascii_case(wanted));
     for wanted in ["text/uri-list", "x-special/gnome-copied-files"] {
@@ -37,8 +66,23 @@ pub fn choose_mime(offered: &[String]) -> Option<(String, PastedKind)> {
             return Some((m.clone(), PastedKind::UriList));
         }
     }
-    choose_text_mime(offered).map(|m| (m, PastedKind::Text))
+    // Text before an image: a spreadsheet offers its cells as both.
+    choose_text_mime(offered)
+        .map(|m| (m, PastedKind::Text))
+        .or_else(|| {
+            IMAGE_TYPES
+                .iter()
+                .find_map(|(mime, ext)| find(mime).map(|m| (m.clone(), PastedKind::Image(ext))))
+        })
 }
+
+/// The image types taken, best first. Agents read all of them.
+const IMAGE_TYPES: [(&str, &str); 4] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/webp", "webp"),
+    ("image/gif", "gif"),
+];
 
 /// The preferred plain-text MIME type out of `offered`, used directly or as a fallback when a
 /// `text/uri-list` payload turns out to contain no URIs.
@@ -57,44 +101,63 @@ pub fn choose_text_mime(offered: &[String]) -> Option<String> {
 
 impl Pasted {
     pub fn from_bytes(kind: PastedKind, bytes: &[u8]) -> Self {
-        let text = String::from_utf8_lossy(bytes).into_owned();
+        let text = || String::from_utf8_lossy(bytes).into_owned();
         match kind {
-            PastedKind::Text => Self::Text(text),
-            PastedKind::UriList => Self::UriList(text),
+            PastedKind::Text => Self::Text(text()),
+            PastedKind::UriList => Self::UriList(text()),
+            PastedKind::Image(ext) => Self::Image(PastedImage {
+                ext,
+                bytes: bytes.to_vec(),
+            }),
         }
     }
 
     /// The text to paste: text as it is, a URI list as its entries separated by spaces, files
-    /// as their paths and other URIs unchanged.
+    /// as their paths and other URIs unchanged. An image has none.
     pub fn into_text(self) -> PasteText {
-        let list = match self {
-            Self::Text(text) => {
-                return PasteText {
-                    text,
-                    local_files: false,
-                };
-            }
-            Self::UriList(list) => list,
-        };
-        let mut local_files = false;
-        let words: Vec<String> = list
-            .lines()
-            .map(str::trim)
-            // Comments, and whatever is not a URI (GNOME's leading `copy`).
-            .filter(|line| !line.starts_with('#') && has_scheme(line))
-            .map(|uri| match file_uri_path(uri) {
-                Some(path) => {
-                    local_files = true;
-                    shell_word(&path)
+        match self {
+            Self::Text(text) => PasteText {
+                text,
+                local_files: false,
+            },
+            Self::Image(_) => PasteText {
+                text: String::new(),
+                local_files: false,
+            },
+            Self::UriList(list) => {
+                let words = uri_words(&list);
+                PasteText {
+                    text: join_words(&words),
+                    local_files: words.iter().any(|w| matches!(w, PastedWord::File(_))),
                 }
-                None => uri.to_string(),
-            })
-            .collect();
-        PasteText {
-            text: words.join(" "),
-            local_files,
+            }
         }
     }
+}
+
+/// The entries of a URI list.
+pub(crate) fn uri_words(list: &str) -> Vec<PastedWord> {
+    list.lines()
+        .map(str::trim)
+        // Comments, and whatever is not a URI (GNOME's leading `copy`).
+        .filter(|line| !line.starts_with('#') && has_scheme(line))
+        .map(|uri| match file_uri_path(uri) {
+            Some(path) => PastedWord::File(path),
+            None => PastedWord::Uri(uri.to_string()),
+        })
+        .collect()
+}
+
+/// `words` as text to paste, separated by spaces.
+pub(crate) fn join_words(words: &[PastedWord]) -> String {
+    let words: Vec<String> = words
+        .iter()
+        .map(|word| match word {
+            PastedWord::File(path) => shell_word(path),
+            PastedWord::Uri(uri) => uri.clone(),
+        })
+        .collect();
+    words.join(" ")
 }
 
 fn has_scheme(uri: &str) -> bool {
@@ -117,7 +180,7 @@ fn file_uri_path(uri: &str) -> Option<String> {
 /// terminals write a dropped file, which agents recognise as a path. A path with control
 /// characters uses ANSI-C `$'...'` quoting so no raw control bytes reach unbracketed paste or
 /// `libghostty-vt`'s paste sanitizer.
-fn shell_word(path: &str) -> String {
+pub(crate) fn shell_word(path: &str) -> String {
     if path.chars().any(char::is_control) {
         let mut out = String::with_capacity(path.len() + 4);
         out.push_str("$'");
@@ -201,7 +264,12 @@ mod tests {
             choose_mime(&spaced),
             Some(("text/plain; charset=utf-8".to_string(), PastedKind::Text))
         );
-        assert_eq!(choose_mime(&offered(&["image/png"])), None);
+        // An image copied in a browser, and one no program here would know what to do with.
+        assert_eq!(
+            choose_mime(&offered(&["text/html", "image/webp", "image/png"])),
+            Some(("image/png".to_string(), PastedKind::Image("png")))
+        );
+        assert_eq!(choose_mime(&offered(&["image/x-xcf"])), None);
     }
 
     #[test]

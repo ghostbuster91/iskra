@@ -884,6 +884,7 @@ dependencies = [
  "iskra-nvim",
  "iskra-proto",
  "iskra-server",
+ "iskra-transfer",
  "libc",
  "serde_json",
 ]
@@ -907,6 +908,7 @@ dependencies = [
  "iskra-lua",
  "iskra-proto",
  "iskra-server",
+ "iskra-transfer",
  "iskra-vt",
  "libc",
  "pollster",
@@ -957,6 +959,10 @@ dependencies = [
  "libc",
  "zstd",
 ]
+
+[[package]]
+name = "iskra-transfer"
+version = "0.1.0"
 
 [[package]]
 name = "iskra-vt"

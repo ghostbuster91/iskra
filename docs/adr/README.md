@@ -34,6 +34,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0029](0029-one-window-several-servers.md) | One Window Shows Sessions from Several Servers | Accepted |
 | [0030](0030-pane-structured-state-and-rpc.md) | Structured Pane State and Proxied Named RPC Methods (`iskra pane`) | Accepted |
 | [0031](0031-file-and-uri-opener-routing.md) | One Router for Opening Files and Addresses (`[open]`, `iskra open`) | Accepted |
+| [0032](0032-file-transfer-over-the-ssh-master.md) | File Transfer over the SSH Master (`iskra upload`, `iskra download`, Remote Paste) | Accepted |
 
 Numbers 0007–0009 are unused.
 

@@ -9,6 +9,7 @@ license.workspace = true
 iskra-config.workspace = true
 iskra-lua.workspace = true
 iskra-proto.workspace = true
+iskra-transfer.workspace = true
 iskra-vt.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 calloop = "0.14"

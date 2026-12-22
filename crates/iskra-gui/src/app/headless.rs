@@ -63,6 +63,8 @@ pub struct Harness {
     /// Tunnel outcomes captured while [`Self::hold_tunnels`] holds them, as a slow ssh process
     /// would be while another command logs in.
     held_tunnels: Option<Vec<(ServerId, Result<TunnelReady, TunnelError>)>>,
+    /// This machine's `iskra`, for the effects that run it ([`Self::reach_home_by_ssh`]).
+    cli: Option<PathBuf>,
     /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
     /// before its server stops.
     server: Rc<TestServer>,
@@ -322,10 +324,24 @@ impl Harness {
             unreachable: HashMap::new(),
             held_pastes: None,
             held_tunnels: None,
+            cli: None,
             server,
         };
         harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
         harness
+    }
+
+    /// Reach the home server's machine through `ssh`, a stand-in for OpenSSH that runs the
+    /// command it is given, with `cli` as the `iskra` of both machines.
+    pub fn reach_home_by_ssh(&mut self, host: &str, ssh: &Path, cli: &Path) {
+        let home = self.state.core.servers.get_mut(ServerId::HOME);
+        home.expect("home").runner = Some(CliRunner::Remote(RemoteTarget {
+            host: host.to_string(),
+            control: self.server.dir().join("ssh.ctl"),
+            ssh: ssh.display().to_string(),
+            remote_bin: cli.display().to_string(),
+        }));
+        self.cli = Some(cli.to_path_buf());
     }
 
     /// The window's home server.
@@ -444,6 +460,17 @@ impl Harness {
                             Some(held) => held.push((*server, result)),
                             None => self.state.core.tunnel_opened(*server, result),
                         }
+                    }
+                    PlatformEffect::StagePaste {
+                        server,
+                        pane,
+                        pasted,
+                    } => {
+                        let runner = self.state.core.runner(*server).cloned();
+                        let runner = runner.expect("a paste for a connected server");
+                        let cli = self.cli.clone().unwrap_or_else(|| PathBuf::from("iskra"));
+                        let staged = crate::staging::stage(&cli, &runner, pasted.clone());
+                        self.state.core.paste_staged(*server, *pane, staged);
                     }
                     PlatformEffect::WatchServer(server) => {
                         let handle = self.event_loop.handle();

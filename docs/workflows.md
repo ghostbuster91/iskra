@@ -531,8 +531,19 @@ Files dragged from a file manager and dropped on a pane are typed into it as the
 shell word each (`/tmp/My\ Shot.png`), and that pane takes the focus. Files copied in a file
 manager and pasted (`Ctrl+Shift+V`) arrive the same way, so a program reading the line (a shell,
 an agent) can open the files. Dropped text is pasted as it is, and links stay links.
-Through `iskra remote` the files are on your machine and the daemon on another, so nothing is
-pasted and a toast says why.
+
+When the pane is on another host, the files (and whole directories) are first copied there over
+the ssh connection the window already has, and the paths of the copies are pasted once they
+arrive. Until then you can keep working; a toast says when a copy starts and why one failed. A
+paste copies at most 1 GiB; use `iskra upload` (§6.2) for more.
+
+An image on the clipboard or dropped (a screenshot, "copy image" in a browser) is saved as a file
+on the pane's machine and its path is pasted, so an agent can look at it. When the clipboard
+offers text too, the text is pasted.
+
+Copies and images are kept in `~/.cache/iskra/pasted/` on the pane's machine for 7 days. A prompt
+of the window (the palette, `iskra input`) takes neither images nor files for another host.
+([ADR-0032](adr/0032-file-transfer-over-the-ssh-master.md))
 
 ### Closing a pane or a tab with a program in it
 
@@ -1269,4 +1280,19 @@ hosts = ["build-box", "gpu"]          # connected in the background when the win
   (this machine's, or the host `iskra remote <host>` opened it on) going away, or its last session
   ending, closes the window. `disconnect_host` on the host on
   screen takes the window back to its own server first.
+
+### 6.2 Copying files to and from a host (`iskra upload`, `iskra download`)
+
+```bash
+iskra upload build-box data.csv shots/            # into the home directory there; prints the paths
+iskra upload build-box data.csv --to work/in      # a directory there, relative to home (or absolute)
+iskra download build-box work/out/report.html     # into the current directory
+iskra download build-box work/out --to ~/Desktop
+```
+
+They use the same ssh connection as the window and `iskra remote`, or open one (ssh can ask for a
+password), and need an up-to-date `iskra` on the host. Run them on your own machine, not in a
+remote pane. A name that already exists is refused; `--force` replaces files, never directories.
+A transfer that is cut off leaves nothing behind. A link you name is copied as the file it points
+to; links inside a directory stay links. `--json` prints `{"paths": [...]}`.
 

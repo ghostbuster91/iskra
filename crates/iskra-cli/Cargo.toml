@@ -14,6 +14,7 @@ iskra-config.workspace = true
 iskra-lua.workspace = true
 iskra-nvim.workspace = true
 iskra-proto.workspace = true
+iskra-transfer.workspace = true
 libc = "0.2"
 # `--json` keys in the order they are written: shell completions read `iskra daemons --json` by
 # it. Every crate asks for the same, so a crate tested alone orders keys as the workspace does.

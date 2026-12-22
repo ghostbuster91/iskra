@@ -237,6 +237,20 @@ pub fn parse_project_list(raw: &str) -> Result<ProjectList, String> {
     })
 }
 
+/// The array of strings `key` holds in the JSON object `raw`, as in `iskra upload --json`.
+pub(crate) fn parse_string_list(raw: &str, key: &str) -> Option<Vec<String>> {
+    let val = JsonParser::new(json_payload(raw)).parse_root().ok()?;
+    val.as_object()?
+        .get(key)?
+        .as_array()?
+        .iter()
+        .map(|item| match item {
+            JsonVal::Str(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Parse the JSON emitted by `iskra projects mkdir --json`.
 pub fn parse_created_project(raw: &str) -> Result<CreatedProject, String> {
     let val = JsonParser::new(json_payload(raw)).parse_root()?;

@@ -29,6 +29,7 @@ pub mod renderer;
 pub mod selection;
 pub mod servers;
 pub mod sidebar;
+pub mod staging;
 pub mod text;
 pub mod titlebar;
 pub mod toasts;

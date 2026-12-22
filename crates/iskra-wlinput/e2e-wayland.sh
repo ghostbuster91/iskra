@@ -80,7 +80,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-export XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$RUN/state"
+export XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$RUN/state" XDG_CACHE_HOME="$RUN/cache"
 unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY ISKRA_SESSION ISKRA_PANE ISKRA_TAB ISKRA_LOG
 export SHELL=/bin/sh PS1='$ '
 export ISKRA_SOCKET="$RUN/iskra.sock"
@@ -215,6 +215,12 @@ until_true bash -c 'wl-paste -l 2>/dev/null | grep -qx text/uri-list'
 K "type:printf '<%s>' " key:ctrl+shift+v 'type:; echo' key:enter
 check "copied files are pasted as their paths, one word each" \
   until_true on_screen '</tmp/e2e dir/a file.txt></tmp/b.txt>'
+printf 'pretend-shot-%s\n' "$((6*7))" | wl-copy --type image/png
+K key:ctrl+l 'type:cat ' key:ctrl+shift+v
+check "an image is pasted as the path of a file" until_true on_screen "$RUN/cache/iskra/pasted/"
+K key:enter
+check "and the file holds it" until_true on_screen pretend-shot-42
+wl-copy --clear
 
 log "xdg-open"
 url=https://example.org/e2e/open
@@ -480,8 +486,8 @@ check "iskra remote closes the master it opened" bash -c "! ls '$RUN'/iskra/remo
 log "several hosts"
 # The other host's iskra talks to a daemon of its own, which `iskra ensure-server` starts there.
 # sshd hands it the real HOME, so everything the daemon reads or writes is pointed into $RUN.
-printf '#!/bin/sh\nexport ISKRA_SOCKET=%s ISKRA_CONFIG=%s XDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s SHELL=/bin/sh PS1="$ "\nexec %s "$@"\n' \
-  "$RUN/other.sock" "$ISKRA_CONFIG" "$RUN" "$RUN/other-state" "$BIN/iskra" > "$RUN/bin/other-iskra"
+printf '#!/bin/sh\nexport ISKRA_SOCKET=%s ISKRA_CONFIG=%s XDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s XDG_CACHE_HOME=%s SHELL=/bin/sh PS1="$ "\nexec %s "$@"\n' \
+  "$RUN/other.sock" "$ISKRA_CONFIG" "$RUN" "$RUN/other-state" "$RUN/other-cache" "$BIN/iskra" > "$RUN/bin/other-iskra"
 chmod +x "$RUN/bin/other-iskra"
 other() { ISKRA_SOCKET="$RUN/other.sock" "$BIN/iskra" "$@"; }
 write_config nord
@@ -501,6 +507,15 @@ K 'type:echo on-the-other-host-$((6*7))' key:enter
 # Its one pane is that daemon's first.
 check "typing reaches the other host's shell" \
   until_true bash -c "ISKRA_SOCKET='$RUN/other.sock' '$BIN/iskra' capture 1 2>&1 | grep -qF on-the-other-host-42"
+# An image on this machine's clipboard becomes a file on the host, and its path is pasted there.
+printf 'pretend-png-%s\n' "$((6*7))" | wl-copy --type image/png
+K 'type:cat ' key:ctrl+shift+v
+check "an image is pasted as a file on the host" \
+  until_true bash -c "ISKRA_SOCKET='$RUN/other.sock' '$BIN/iskra' capture 1 2>&1 | tr -d '\n' | grep -qF '$RUN/other-cache/iskra/pasted/'"
+K key:enter
+check "and the host's programs can read it" \
+  until_true bash -c "ISKRA_SOCKET='$RUN/other.sock' '$BIN/iskra' capture 1 2>&1 | grep -qF pretend-png-42"
+wl-copy --clear
 shot 10-several-hosts
 # `iskra disconnect-host` / `connect-host` from a shell of this machine, which has to open a master
 # of its own once the window's is closed.
@@ -511,6 +526,12 @@ check "the batch master is left to end by itself" ctl_open
 host_cli remote e2ehost --close
 check "connect-host opens a master and the window connects" host_cli connect-host e2ehost
 check "the master is up" ctl_open
+mkdir -p "$RUN/up/tree" "$RUN/there" "$RUN/back"
+head -c 5000000 /dev/urandom > "$RUN/up/tree/big file.bin"
+check "iskra upload copies a directory to the host" host_cli upload e2ehost "$RUN/up/tree" --to "$RUN/there"
+check "iskra download copies it back" host_cli download e2ehost "$RUN/there/tree" --to "$RUN/back"
+check "and it is the same" cmp "$RUN/up/tree/big file.bin" "$RUN/back/tree/big file.bin"
+check "a second download refuses to replace it" bash -c "! ISKRA_SSH='$RUN/bin/ssh-e2e' ISKRA_REMOTE_BIN='$RUN/bin/other-iskra' '$BIN/iskra' download e2ehost '$RUN/there/tree' --to '$RUN/back' 2>/dev/null"
 K key:ctrl+shift+s 'type:hostwork' sleep:800 key:enter
 check "the host's session is there again" until_true title_is "iskra [e2ehost:hostwork]"
 swaymsg kill > /dev/null

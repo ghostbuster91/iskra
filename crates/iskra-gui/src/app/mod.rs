@@ -7466,32 +7466,96 @@ impl AppCore {
     }
 
     /// What the clipboard held, asked for with `PlatformEffect::RequestPaste`, has arrived.
+    /// Files of this machine pasted into a server on another, and an image pasted anywhere, are
+    /// first made files where that server's programs can read them (ADR-0032).
     pub fn on_paste(&mut self, target: PasteTarget, pasted: Pasted) {
         let server = match target {
             PasteTarget::Pane(server, _) => server,
             PasteTarget::Modal => self.servers.shown,
         };
-        let Some(text) = self.paste_text(server, pasted) else {
+        let host = self.servers.get(server).and_then(|s| s.host.clone());
+        let image = matches!(pasted, Pasted::Image(_));
+        let paste = pasted.clone().into_text();
+        if !image && (host.is_none() || !paste.local_files) {
+            if !paste.text.is_empty() {
+                self.paste_into(target, paste.text);
+            }
+            return;
+        }
+        let PasteTarget::Pane(server, pane) = target else {
+            // The prompt may be gone, or another one open, by the time a copy is done.
+            match host {
+                Some(host) if !image => self.show_toast(
+                    "Files not pasted",
+                    format!("They are on this machine, not on {host}"),
+                    Duration::from_secs(4),
+                ),
+                _ => self.show_toast(
+                    "Image not pasted",
+                    "A prompt takes text only",
+                    Duration::from_secs(4),
+                ),
+            }
             return;
         };
+        if self.runner(server).is_none()
+            || (server == self.servers.shown && !self.has_live_session())
+        {
+            return;
+        }
+        if let Some(host) = host {
+            let what = if image { "the image" } else { "files" };
+            self.show_toast(
+                format!("Copying {what} to {host}…"),
+                "The path is pasted when it is there",
+                Duration::from_secs(4),
+            );
+        }
+        self.effects.push(PlatformEffect::StagePaste {
+            server,
+            pane,
+            pasted,
+        });
+    }
+
+    /// `PlatformEffect::StagePaste` is done: paste where the files are now, or say what failed.
+    pub fn paste_staged(&mut self, server: ServerId, pane: PaneId, staged: Result<String, String>) {
+        let failed = match staged {
+            Ok(text) => {
+                if self.paste_into(PasteTarget::Pane(server, pane), text) {
+                    return;
+                }
+                "The connection to the pane is gone".to_string()
+            }
+            Err(e) => e,
+        };
+        self.show_toast("Files not pasted", failed, Duration::from_secs(8));
+    }
+
+    /// Paste `text`, and return whether there was something to paste it into.
+    fn paste_into(&mut self, target: PasteTarget, text: String) -> bool {
         match target {
             // Into the pane it was asked for, on its server, even if the window shows another
             // by now; nowhere if that server is gone or waiting to reattach.
             PasteTarget::Pane(server, pane) => {
                 if server == self.servers.shown {
                     if !self.has_live_session() {
-                        return;
+                        return false;
                     }
                     self.sync_held_view();
                 }
-                if self.send_to(server, &ClientMsg::Paste { pane, text }) {
+                let sent = self.send_to(server, &ClientMsg::Paste { pane, text });
+                if sent {
                     self.flush_now(server);
                 }
+                sent
             }
             PasteTarget::Modal => {
-                if self.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
+                let taken = self.modal.as_mut().is_some_and(|m| m.paste_text(&text));
+                if taken {
                     self.request_redraw();
                 }
+                taken
             }
         }
     }
@@ -7516,24 +7580,6 @@ impl AppCore {
         }
         let server = self.servers.shown;
         self.on_paste(PasteTarget::Pane(server, pane), pasted);
-    }
-
-    /// The text `pasted` stands for, or `None` when there is nothing to paste: files of this
-    /// machine are not pasted into `server` when it runs on another one, where their paths
-    /// lead nowhere.
-    fn paste_text(&mut self, server: ServerId, pasted: Pasted) -> Option<String> {
-        let paste = pasted.into_text();
-        if paste.local_files
-            && let Some(host) = self.servers.get(server).and_then(|s| s.host.clone())
-        {
-            self.show_toast(
-                "Files not pasted",
-                format!("They are on this machine, not on {host}"),
-                Duration::from_secs(4),
-            );
-            return None;
-        }
-        (!paste.text.is_empty()).then_some(paste.text)
     }
 
     /// One pointer event. Positions arrive in logical surface coordinates.

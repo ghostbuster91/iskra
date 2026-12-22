@@ -19,8 +19,9 @@ use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
+use iskra_gui::staging;
 use iskra_proto::remote::RemoteTarget;
-use iskra_proto::{WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
+use iskra_proto::{PaneId, WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
 
 mod wayland;
 use wayland::keys::{evdev_to_ghostty_key, input_mods, key_input};
@@ -68,6 +69,9 @@ use smithay_client_toolkit::{
     delegate_xdg_shell, delegate_xdg_window, registry_handlers,
 };
 
+/// The pane a paste is for, and the text to paste or why there is none.
+type StagedPaste = (ServerId, PaneId, Result<String, String>);
+
 /// The Wayland window around an [`AppCore`].
 struct App {
     core: AppCore,
@@ -108,6 +112,8 @@ struct App {
     project_worker_tx: loop_channel::Sender<(ServerId, ProjectWorkerEvent)>,
     /// Outcomes of `iskra remote <host> --detach --batch` for a server (ADR-0029).
     tunnel_tx: loop_channel::Sender<(ServerId, Result<TunnelReady, TunnelError>)>,
+    /// Pastes made files by `staging::stage`, delivered back onto the event loop (ADR-0032).
+    staged_paste_tx: loop_channel::Sender<StagedPaste>,
     /// The event loop sources watching each server's connection.
     server_sources:
         HashMap<ServerId, smithay_client_toolkit::reexports::calloop::RegistrationToken>,
@@ -220,6 +226,26 @@ impl App {
                 projects::spawn_create(&runner, Some(&self.core.config_path), query, move |ev| {
                     let _ = tx.send((server, ev));
                 });
+            }
+            PlatformEffect::StagePaste {
+                server,
+                pane,
+                pasted,
+            } => {
+                let Some(runner) = self.core.runner(server).cloned() else {
+                    return;
+                };
+                let tx = self.staged_paste_tx.clone();
+                let cli = find_sibling_binary("iskra");
+                let spawned = std::thread::Builder::new()
+                    .name("iskra-paste".to_string())
+                    .spawn(move || {
+                        let _ = tx.send((server, pane, staging::stage(&cli, &runner, pasted)));
+                    });
+                if let Err(e) = spawned {
+                    let failed = Err(format!("cannot start a thread to copy them: {e}"));
+                    self.core.paste_staged(server, pane, failed);
+                }
             }
             PlatformEffect::OpenTunnel { server, host } => {
                 let tx = self.tunnel_tx.clone();
@@ -409,10 +435,14 @@ impl App {
             let fallback_text = (kind == PastedKind::UriList)
                 .then(|| offer.with_mime_types(pasted::choose_text_mime))
                 .flatten();
-            self.read_pipe(pipe, target.max_bytes(), move |app, bytes| {
+            let limit = max_bytes(kind, target.max_bytes());
+            self.read_pipe(pipe, limit, move |app, bytes| {
                 let Some(bytes) = bytes else {
                     return;
                 };
+                if app.refuse_cut_image(kind, bytes) {
+                    return;
+                }
                 if !bytes.is_empty() {
                     let pasted = Pasted::from_bytes(kind, bytes);
                     let empty_uris =
@@ -444,6 +474,19 @@ impl App {
             let text = self.clipboard_text.clone();
             self.core.on_paste(target, Pasted::Text(text));
         }
+    }
+
+    /// Whether `bytes` is an image too large to read whole. Unlike text, a part of one is no use.
+    fn refuse_cut_image(&mut self, kind: PastedKind, bytes: &[u8]) -> bool {
+        let cut = matches!(kind, PastedKind::Image(_)) && bytes.len() >= MAX_IMAGE_BYTES;
+        if cut {
+            self.core.show_toast(
+                "Image not pasted",
+                format!("It is larger than {} MiB", MAX_IMAGE_BYTES / (1024 * 1024)),
+                Duration::from_secs(4),
+            );
+        }
+        cut
     }
 
     /// Hand `done` what `pipe` delivers (`Some(&bytes)`), up to `max_bytes`, or `None` on a read
@@ -503,6 +546,17 @@ struct IncomingDrag {
 
 /// The most worth reading of a drop: a long list of files, or a large piece of text.
 const MAX_DROP_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most read of a pasted or dropped image: a PNG of a screenshot of several large displays.
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How much to read of an offer of `kind`, where `other` is the limit for anything but an image.
+fn max_bytes(kind: PastedKind, other: usize) -> usize {
+    match kind {
+        PastedKind::Image(_) => MAX_IMAGE_BYTES,
+        PastedKind::Text | PastedKind::UriList => other,
+    }
+}
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
@@ -959,11 +1013,11 @@ impl DataDeviceHandler for App {
         };
         let IncomingDrag { mime, kind, x, y } = drag;
         match offer.receive(mime) {
-            Ok(pipe) => self.read_pipe(pipe, MAX_DROP_BYTES, move |app, bytes| {
+            Ok(pipe) => self.read_pipe(pipe, max_bytes(kind, MAX_DROP_BYTES), move |app, bytes| {
                 if let Some(bytes) = bytes {
                     offer.finish();
                     offer.destroy();
-                    if !bytes.is_empty() {
+                    if !bytes.is_empty() && !app.refuse_cut_image(kind, bytes) {
                         app.core.on_drop(x, y, Pasted::from_bytes(kind, bytes));
                     }
                 } else {
@@ -1256,6 +1310,12 @@ fn main() -> std::process::ExitCode {
             app.core.tunnel_opened(server, result);
         }
     });
+    let (staged_paste_tx, staged_paste_rx) = loop_channel::channel::<StagedPaste>();
+    let _ = loop_handle.insert_source(staged_paste_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg((server, pane, staged)) = event {
+            app.core.paste_staged(server, pane, staged);
+        }
+    });
     let (agent_send_tx, agent_send_rx) = loop_channel::channel::<AgentSendPrepared>();
     let _ = loop_handle.insert_source(agent_send_rx, |event, _, app: &mut App| {
         if let loop_channel::Event::Msg(done) = event {
@@ -1413,6 +1473,7 @@ fn main() -> std::process::ExitCode {
         link_failed_tx,
         project_worker_tx,
         tunnel_tx,
+        staged_paste_tx,
         server_sources: HashMap::new(),
         activation,
         frame_callback_pending: false,

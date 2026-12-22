@@ -125,8 +125,7 @@ impl TunnelOpenError {
         }
     }
 
-    #[cfg(test)]
-    fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Failed(msg) | Self::ProtocolMismatch(msg) => msg,
         }
@@ -139,6 +138,80 @@ impl From<String> for TunnelOpenError {
     }
 }
 
+/// Open the master to `target` if none is running. Returns whether the caller is to close it.
+pub(crate) fn ensure_master(
+    target: &RemoteTarget,
+    mode: MasterMode,
+) -> Result<bool, TunnelOpenError> {
+    if master_alive(target) {
+        return Ok(false);
+    }
+    let batch = mode == MasterMode::Batch;
+    let host = &target.host;
+    // `-f` returns once authenticated, leaving the master in the background.
+    let mut cmd = ssh(target);
+    cmd.args(["-f", "-N", "-M", "-S"]).arg(&target.control);
+    for opt in master_options(mode) {
+        cmd.args(["-o", opt]);
+    }
+    // A batch caller reads our stderr through a pipe until it closes. An OpenSSH older
+    // than 8.7 keeps stderr open in the background master, so that caller would wait for
+    // the master to end; it writes to a per-process file instead, read back when ssh fails.
+    let ssh_log = target
+        .control
+        .with_extension(format!("ssh.{}.log", std::process::id()));
+    let stderr = if batch {
+        std::fs::File::create(&ssh_log)
+            .map(Stdio::from)
+            .map_err(|e| format!("cannot write {}: {e}", ssh_log.display()))?
+    } else {
+        Stdio::inherit()
+    };
+    let status = cmd
+        .arg("--")
+        .arg(host)
+        .stdin(if batch {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", target.ssh))?;
+    if !status.success() {
+        let said = if batch {
+            let raw = std::fs::read_to_string(&ssh_log).unwrap_or_default();
+            let _ = std::fs::remove_file(&ssh_log);
+            raw.lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .map_or_else(String::new, |l| format!(": {l}"))
+        } else {
+            String::new()
+        };
+        return Err(TunnelOpenError::Failed(if batch {
+            format!(
+                "ssh to {host} failed ({status}){said}; if it asks for a password or a \
+                 host key, run `iskra connect-host {host}` in a terminal"
+            )
+        } else {
+            format!("ssh to {host} failed ({status})")
+        }));
+    }
+    if batch {
+        let _ = std::fs::remove_file(&ssh_log);
+    }
+    if !wait_until(Duration::from_secs(5), || master_alive(target)) {
+        return Err(TunnelOpenError::Failed(format!(
+            "ssh to {host} connected but its control socket {} never answered",
+            target.control.display()
+        )));
+    }
+    // A master for windows is left to end on its own once idle.
+    Ok(mode == MasterMode::Own)
+}
+
 impl Tunnel {
     /// Open the master if none is running, make sure the remote server runs, and forward `local`
     /// to its socket. ssh prompts (passwords, host keys) use this process's terminal, where
@@ -148,74 +221,7 @@ impl Tunnel {
         local: PathBuf,
         mode: MasterMode,
     ) -> Result<Self, TunnelOpenError> {
-        let batch = mode == MasterMode::Batch;
-        let host = target.host.clone();
-        let owned = if master_alive(&target) {
-            false
-        } else {
-            // `-f` returns once authenticated, leaving the master in the background.
-            let mut cmd = ssh(&target);
-            cmd.args(["-f", "-N", "-M", "-S"]).arg(&target.control);
-            for opt in master_options(mode) {
-                cmd.args(["-o", opt]);
-            }
-            // A batch caller reads our stderr through a pipe until it closes. An OpenSSH older
-            // than 8.7 keeps stderr open in the background master, so that caller would wait for
-            // the master to end; it writes to a per-process file instead, read back when ssh fails.
-            let ssh_log = target
-                .control
-                .with_extension(format!("ssh.{}.log", std::process::id()));
-            let stderr = if batch {
-                std::fs::File::create(&ssh_log)
-                    .map(Stdio::from)
-                    .map_err(|e| format!("cannot write {}: {e}", ssh_log.display()))?
-            } else {
-                Stdio::inherit()
-            };
-            let status = cmd
-                .arg("--")
-                .arg(&host)
-                .stdin(if batch {
-                    Stdio::null()
-                } else {
-                    Stdio::inherit()
-                })
-                .stdout(Stdio::null())
-                .stderr(stderr)
-                .status()
-                .map_err(|e| format!("cannot run {}: {e}", target.ssh))?;
-            if !status.success() {
-                let said = if batch {
-                    let raw = std::fs::read_to_string(&ssh_log).unwrap_or_default();
-                    let _ = std::fs::remove_file(&ssh_log);
-                    raw.lines()
-                        .map(str::trim)
-                        .rfind(|l| !l.is_empty())
-                        .map_or_else(String::new, |l| format!(": {l}"))
-                } else {
-                    String::new()
-                };
-                return Err(TunnelOpenError::Failed(if batch {
-                    format!(
-                        "ssh to {host} failed ({status}){said}; if it asks for a password or a \
-                         host key, run `iskra connect-host {host}` in a terminal"
-                    )
-                } else {
-                    format!("ssh to {host} failed ({status})")
-                }));
-            }
-            if batch {
-                let _ = std::fs::remove_file(&ssh_log);
-            }
-            if !wait_until(Duration::from_secs(5), || master_alive(&target)) {
-                return Err(TunnelOpenError::Failed(format!(
-                    "ssh to {host} connected but its control socket {} never answered",
-                    target.control.display()
-                )));
-            }
-            // A master for windows is left to end on its own once idle.
-            mode == MasterMode::Own
-        };
+        let owned = ensure_master(&target, mode)?;
         // From here on, dropping `tunnel` closes a master we started.
         let tunnel = Self {
             target,
@@ -420,7 +426,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 }
 
 /// How `host` is reached, and the local socket forwarded to its server.
-fn target_for(host: &str, remote_bin: String) -> Result<(RemoteTarget, PathBuf), String> {
+pub(crate) fn target_for(
+    host: &str,
+    remote_bin: String,
+) -> Result<(RemoteTarget, PathBuf), String> {
     let dir = remote::remote_dir();
     DirBuilder::new()
         .recursive(true)

@@ -10,6 +10,7 @@ use iskra_proto::PaneId;
 
 use crate::agent_cli::AgentCliKind;
 use crate::notify::Notification;
+use crate::pasted::Pasted;
 use crate::servers::ServerId;
 use crate::titlebar::ResizeEdge;
 
@@ -23,6 +24,13 @@ pub enum PlatformEffect {
     SetClipboard(String),
     /// Read the system clipboard and hand what it holds back for `target`.
     RequestPaste(PasteTarget),
+    /// Run `staging::stage` for `server` in the background and hand the text it returns to
+    /// `AppCore::paste_staged` for `pane` (ADR-0032).
+    StagePaste {
+        server: ServerId,
+        pane: PaneId,
+        pasted: Pasted,
+    },
     /// Open with the desktop's handler. Already checked to be an openable URL.
     OpenUrl(String),
     /// Show a desktop notification. With a `tag`, the outcome comes back as a `NotifierEvent`.
