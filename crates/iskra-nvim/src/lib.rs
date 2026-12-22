@@ -681,14 +681,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iskra-nvim-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // Keep paths short: macOS caps sockaddr_un.sun_path at 104 bytes and Nix sandboxes
+        // already use a long $TMPDIR.
+        let dir = std::env::temp_dir().join(format!("nv1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let me = std::process::id();
@@ -730,19 +726,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        let base = std::env::temp_dir().join(format!(
-            "iskra-nvim-nested-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let runtime_dir = base.join("nvim.testuser");
-        let good_sub = runtime_dir.join("abc123");
-        let bad_mode_sub = runtime_dir.join("open777");
-        let outside = base.join("outside");
-        let symlink_sub = runtime_dir.join("linked");
+        // Keep paths short: macOS caps sockaddr_un.sun_path at 104 bytes and Nix sandboxes
+        // already use a long $TMPDIR.
+        let base = std::env::temp_dir().join(format!("nv2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let runtime_dir = base.join("nvim.u");
+        let good_sub = runtime_dir.join("ok");
+        let bad_mode_sub = runtime_dir.join("bad");
+        let outside = base.join("out");
+        let symlink_sub = runtime_dir.join("lnk");
 
         std::fs::create_dir_all(&good_sub).unwrap();
         std::fs::create_dir_all(&bad_mode_sub).unwrap();
