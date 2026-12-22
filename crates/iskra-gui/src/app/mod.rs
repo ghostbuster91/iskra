@@ -7475,8 +7475,13 @@ impl AppCore {
         };
         let host = self.servers.get(server).and_then(|s| s.host.clone());
         let image = matches!(pasted, Pasted::Image(_));
-        let paste = pasted.clone().into_text();
-        if !image && (host.is_none() || !paste.local_files) {
+        let needs_staging = match &pasted {
+            Pasted::Image(_) => true,
+            Pasted::Text(_) => false,
+            Pasted::UriList(list) => host.is_some() && crate::pasted::has_local_files(list),
+        };
+        if !needs_staging {
+            let paste = pasted.into_text();
             if !paste.text.is_empty() {
                 self.paste_into(target, paste.text);
             }

@@ -140,6 +140,7 @@ pub fn pack(
         limit,
         sent: 0,
         skipped,
+        buf: vec![0u8; CHUNK],
     };
     packer.out.write_all(MAGIC)?;
     for source in sources {
@@ -147,7 +148,7 @@ pub fn pack(
             Ok(()) => {}
             Err(PackError::Source(msg)) => {
                 packer.out.write_all(b"X")?;
-                packer.bytes(msg.as_bytes())?;
+                packer.bytes(truncate_reason(&msg))?;
                 packer.out.flush()?;
                 return Err(PackError::Source(msg));
             }
@@ -159,31 +160,52 @@ pub fn pack(
     Ok(())
 }
 
+/// Truncate an error message to fit in `MAX_PATH` on a UTF-8 character boundary.
+fn truncate_reason(msg: &str) -> &[u8] {
+    let max = MAX_PATH as usize;
+    if msg.len() <= max {
+        return msg.as_bytes();
+    }
+    let mut end = max;
+    while !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    &msg.as_bytes()[..end]
+}
+
 struct Packer<'a, W: Write> {
     out: BufWriter<W>,
     limit: Option<u64>,
     sent: u64,
     skipped: &'a mut dyn FnMut(&Path),
+    buf: Vec<u8>,
 }
 
 fn unreadable(path: &Path) -> impl FnOnce(io::Error) -> PackError + '_ {
     move |e| PackError::Source(format!("{}: {e}", path.display()))
 }
 
+fn check_len(b: &[u8]) -> Result<u32, PackError> {
+    u32::try_from(b.len())
+        .ok()
+        .filter(|len| *len <= MAX_PATH)
+        .ok_or_else(|| PackError::Source("a path is too long to send".to_string()))
+}
+
 impl<W: Write> Packer<'_, W> {
     fn bytes(&mut self, b: &[u8]) -> Result<(), PackError> {
-        let len = u32::try_from(b.len())
-            .ok()
-            .filter(|len| *len <= MAX_PATH)
-            .ok_or_else(|| PackError::Source("a path is too long to send".to_string()))?;
+        let len = check_len(b)?;
         self.out.write_all(&len.to_be_bytes())?;
         self.out.write_all(b)?;
         Ok(())
     }
 
     fn header(&mut self, tag: u8, name: &[u8]) -> Result<(), PackError> {
+        let len = check_len(name)?;
         self.out.write_all(&[tag])?;
-        self.bytes(name)
+        self.out.write_all(&len.to_be_bytes())?;
+        self.out.write_all(name)?;
+        Ok(())
     }
 
     fn mode(&mut self, meta: &fs::Metadata) -> io::Result<()> {
@@ -224,8 +246,12 @@ impl<W: Write> Packer<'_, W> {
                 self.file(&path, &name)?;
             } else if meta.is_symlink() {
                 let target = fs::read_link(&path).map_err(unreadable(&path))?;
+                let target = target.as_os_str().as_bytes();
+                // Validate both lengths before emitting `L`, so a failure never leaves a half-entry.
+                check_len(&name)?;
+                check_len(target)?;
                 self.header(b'L', &name)?;
-                self.bytes(target.as_os_str().as_bytes())?;
+                self.bytes(target)?;
             } else {
                 (self.skipped)(&path);
             }
@@ -238,9 +264,8 @@ impl<W: Write> Packer<'_, W> {
         let meta = file.metadata().map_err(unreadable(path))?;
         self.header(b'F', name)?;
         self.mode(&meta)?;
-        let mut buf = vec![0u8; CHUNK];
         loop {
-            let read = match file.read(&mut buf) {
+            let read = match file.read(&mut self.buf) {
                 Ok(n) => self.within_limit(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => Err(unreadable(path)(e)),
@@ -255,7 +280,7 @@ impl<W: Write> Packer<'_, W> {
             };
             // `n` is at most `CHUNK`. A length of 0 ends the file.
             self.out.write_all(&(n as u32).to_be_bytes())?;
-            self.out.write_all(&buf[..n])?;
+            self.out.write_all(&self.buf[..n])?;
             if n == 0 {
                 return Ok(());
             }
@@ -263,12 +288,17 @@ impl<W: Write> Packer<'_, W> {
     }
 
     fn within_limit(&mut self, n: usize) -> Result<usize, PackError> {
+        const MIB: u64 = 1024 * 1024;
         self.sent += n as u64;
         match self.limit {
-            Some(limit) if self.sent > limit => Err(PackError::Source(format!(
-                "more than {} MiB",
-                limit / (1024 * 1024)
-            ))),
+            Some(limit) if self.sent > limit => {
+                let text = if limit >= MIB && limit.is_multiple_of(MIB) {
+                    format!("more than {} MiB", limit / MIB)
+                } else {
+                    format!("more than {limit} bytes")
+                };
+                Err(PackError::Source(text))
+            }
             _ => Ok(n),
         }
     }
@@ -285,6 +315,7 @@ pub fn unpack(input: impl Read, dest: &Path, overwrite: bool) -> Result<Vec<Stri
     let mut names: Vec<String> = Vec::new();
     // Made last, so no file is ever written through one.
     let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
         let tag = read_array::<1>(&mut input)?[0];
         match tag {
@@ -317,7 +348,7 @@ pub fn unpack(input: impl Read, dest: &Path, overwrite: bool) -> Result<Vec<Stri
                     .mode(mode)
                     .open(&path)
                     .map_err(failed)?;
-                read_file(&mut input, &mut file, &rel)?;
+                read_file(&mut input, &mut file, &rel, &mut buf)?;
             }
             _ => {
                 let target = std::ffi::OsString::from_vec(read_bytes(&mut input)?);
@@ -331,10 +362,16 @@ pub fn unpack(input: impl Read, dest: &Path, overwrite: bool) -> Result<Vec<Stri
             format!("{}: {e}", name.display())
         })?;
     }
+    // Check all destinations before moving any entry, so a late collision leaves `dest` untouched.
     for name in &names {
         let from = partial.0.join(name);
-        // Again: something may have appeared while the files were on their way.
-        check_free(dest, name, from.is_dir(), overwrite)?;
+        let is_dir = fs::symlink_metadata(&from)
+            .map_err(|e| format!("{name}: {e}"))?
+            .is_dir();
+        check_free(dest, name, is_dir, overwrite)?;
+    }
+    for name in &names {
+        let from = partial.0.join(name);
         fs::rename(&from, dest.join(name)).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(names)
@@ -432,8 +469,12 @@ fn read_reason(input: &mut impl Read) -> String {
     read_bytes(input).map_or_else(|e| e, |msg| String::from_utf8_lossy(&msg).into_owned())
 }
 
-fn read_file(input: &mut impl Read, file: &mut File, rel: &Path) -> Result<(), String> {
-    let mut buf = Vec::new();
+fn read_file(
+    input: &mut impl Read,
+    file: &mut File,
+    rel: &Path,
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
     loop {
         match read_u32(input)? {
             0 => return Ok(()),
@@ -444,8 +485,8 @@ fn read_file(input: &mut impl Read, file: &mut File, rel: &Path) -> Result<(), S
             len if len > MAX_CHUNK => return Err("the stream is damaged".to_string()),
             len => {
                 buf.resize(len as usize, 0);
-                input.read_exact(&mut buf).map_err(read_error)?;
-                file.write_all(&buf)
+                input.read_exact(buf).map_err(read_error)?;
+                file.write_all(buf)
                     .map_err(|e| format!("{}: {e}", rel.display()))?;
             }
         }
@@ -580,10 +621,31 @@ mod tests {
             Err("more than 2 MiB".to_string())
         );
 
+        let (stream, result) = packed(&[src.join("a")], Some(10));
+        assert!(matches!(result, Err(PackError::Source(_))));
+        assert_eq!(
+            unpack(&stream[..], &dest, false),
+            Err("more than 10 bytes".to_string())
+        );
+
         let (stream, result) = packed(&[src.join("missing")], None);
         assert!(matches!(result, Err(PackError::Source(_))));
         let err = unpack(&stream[..], &dest, false).unwrap_err();
         assert!(err.contains("missing: No such file"), "{err}");
+        assert!(listing(&dest).is_empty());
+
+        // An oversized path fails cleanly with an `X` reason instead of corrupting the stream.
+        let mut out = Vec::new();
+        let huge = Source {
+            path: src.join("a"),
+            name: "x".repeat(MAX_PATH as usize + 1),
+        };
+        let result = pack(&[huge], None, &mut out, &mut |_| {});
+        assert!(matches!(result, Err(PackError::Source(_))));
+        assert_eq!(
+            unpack(&out[..], &dest, false),
+            Err("a path is too long to send".to_string())
+        );
         assert!(listing(&dest).is_empty());
     }
 
@@ -607,6 +669,40 @@ mod tests {
         assert!(unpack(&stream[..], &dest, true).is_err());
         assert_eq!(listing(&dest), ["a", "d"]);
         assert!(dest.join("d/kept").exists());
+
+        // If a second entry appears in `dest` while the transfer is in flight, neither is moved.
+        let race_dest = dir.sub("race-dest");
+        fs::write(src.join("b"), "second").unwrap();
+        let (stream, result) = packed(&[src.join("a"), src.join("b")], None);
+        result.unwrap();
+        struct MidRace<'a> {
+            data: &'a [u8],
+            pos: usize,
+            collide: Option<PathBuf>,
+        }
+        impl Read for MidRace<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos + 1 >= self.data.len()
+                    && let Some(path) = self.collide.take()
+                {
+                    fs::write(path, "appeared").unwrap();
+                }
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(out.len()).min(1);
+                out[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let reader = MidRace {
+            data: &stream,
+            pos: 0,
+            collide: Some(race_dest.join("b")),
+        };
+        let err = unpack(reader, &race_dest, false).unwrap_err();
+        assert!(err.ends_with("/b already exists"), "{err}");
+        assert_eq!(listing(&race_dest), ["b"]);
+        assert_eq!(fs::read(race_dest.join("b")).unwrap(), b"appeared");
     }
 
     #[test]
@@ -630,7 +726,7 @@ mod tests {
             assert!(err.starts_with("refused the path"), "{path:?}: {err}");
         }
 
-        // A link out of the destination, then a file through it.
+        // A link out of the destination, then a file through it (top-level and inside a dir).
         let out = dir.0.to_str().unwrap().as_bytes();
         let link = entry(
             b'L',
@@ -639,6 +735,23 @@ mod tests {
         );
         let file = entry(b'F', b"out/x", &empty_file);
         let stream = [&link[..link.len() - 1], &file[MAGIC.len()..]].concat();
+        assert!(unpack(&stream[..], &dest, true).is_err());
+        assert!(!dir.0.join("x").exists());
+        assert!(listing(&dest).is_empty());
+
+        let sub = entry(b'D', b"sub", &0o755u32.to_be_bytes());
+        let nested_link = entry(
+            b'L',
+            b"sub/out",
+            &[&(out.len() as u32).to_be_bytes()[..], out].concat(),
+        );
+        let nested_file = entry(b'F', b"sub/out/x", &empty_file);
+        let stream = [
+            &sub[..sub.len() - 1],
+            &nested_link[MAGIC.len()..nested_link.len() - 1],
+            &nested_file[MAGIC.len()..],
+        ]
+        .concat();
         assert!(unpack(&stream[..], &dest, true).is_err());
         assert!(!dir.0.join("x").exists());
         assert!(listing(&dest).is_empty());

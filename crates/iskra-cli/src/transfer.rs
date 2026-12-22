@@ -6,7 +6,7 @@
 //! `iskra-transfer` stream. Neither daemon takes part. The window uploads what is dropped on a
 //! remote pane by running `iskra upload --stage`.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -131,15 +131,19 @@ fn spawn(target: &RemoteTarget, args: &[&str]) -> Result<Child, String> {
     Ok(child)
 }
 
-/// What the remote `iskra` said went wrong.
-fn remote_error(host: &str, stderr: &[u8], status: std::process::ExitStatus) -> String {
+/// The last meaningful error line on the remote's stderr (ignoring `skipped ...` notices).
+fn stderr_error_line(stderr: &[u8]) -> Option<String> {
     let stderr = String::from_utf8_lossy(stderr);
-    let last = stderr
+    stderr
         .lines()
         .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .map(|l| l.strip_prefix("error: ").unwrap_or(l));
-    match last {
+        .rfind(|l| !l.is_empty() && !l.starts_with("skipped "))
+        .map(|l| l.strip_prefix("error: ").unwrap_or(l).to_string())
+}
+
+/// What the remote `iskra` said went wrong.
+fn remote_error(host: &str, stderr: &[u8], status: std::process::ExitStatus) -> String {
+    match stderr_error_line(stderr) {
         Some(l) if l.contains("unknown command `transfer`") => {
             format!("{host}: its iskra is too old to transfer files; install this version there")
         }
@@ -194,15 +198,18 @@ fn upload(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
 
 /// The paths in the line `iskra transfer receive` printed; a login script may have printed more.
 fn received_paths(stdout: &[u8]) -> Option<Vec<String>> {
-    stdout.lines().map_while(Result::ok).find_map(|line| {
-        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
-        value
-            .get("iskra_received")?
-            .as_array()?
-            .iter()
-            .map(|p| p.as_str().map(str::to_string))
-            .collect()
-    })
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            value
+                .get("iskra_received")?
+                .as_array()?
+                .iter()
+                .map(|p| p.as_str().map(str::to_string))
+                .collect()
+        })
 }
 
 fn download(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
@@ -213,7 +220,7 @@ fn download(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
     drop(child.stdin.take());
     let stdout = child.stdout.take().ok_or("ssh has no stdout")?;
     let mut stderr = child.stderr.take().ok_or("ssh has no stderr")?;
-    let (unpacked, said) = std::thread::scope(|scope| {
+    let (unpacked, cut_off, said) = std::thread::scope(|scope| {
         let said = scope.spawn(move || {
             let mut said = Vec::new();
             let _ = stderr.read_to_end(&mut said);
@@ -221,12 +228,18 @@ fn download(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
         });
         // Takes the pipe, so a remote still sending after an error here is stopped.
         let unpacked = unpack(stdout, &dest, opts.force);
-        if unpacked.is_err() {
+        // When `unpack` hit EOF the remote already closed stdout; let ssh exit with its real
+        // status and stderr instead of killing it.
+        let cut_off = matches!(&unpacked, Err(e) if e == "the transfer was cut off");
+        if unpacked.is_err() && !cut_off {
             let _ = child.kill();
         }
-        (unpacked, said.join().unwrap_or_default())
+        (unpacked, cut_off, said.join().unwrap_or_default())
     });
     let status = child.wait().map_err(|e| format!("ssh: {e}"))?;
+    let has_remote_err = said
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(b"error: "));
     match unpacked {
         Ok(names) => {
             // What the remote left out.
@@ -234,7 +247,11 @@ fn download(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
             joined(&dest, &names)
         }
         // The remote's own words say more than that its stream ended.
-        Err(_) if said.starts_with(b"error: ") || status.code() == Some(127) => {
+        Err(_)
+            if has_remote_err
+                || status.code() == Some(127)
+                || (cut_off && stderr_error_line(&said).is_some()) =>
+        {
             Err(remote_error(&opts.host, &said, status))
         }
         Err(e) => Err(e),
@@ -256,7 +273,7 @@ fn destination(to: Option<&str>) -> Result<PathBuf, String> {
 fn expand_home(path: &str) -> PathBuf {
     let rest = match path {
         "~" => Some(""),
-        _ => path.strip_prefix("~/"),
+        _ => path.strip_prefix("~/").map(|r| r.trim_start_matches('/')),
     };
     match (rest, std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
@@ -406,9 +423,146 @@ mod tests {
     #[test]
     fn finds_the_paths_after_a_banner() {
         assert_eq!(
-            received_paths(b"Welcome\n42\n{\"iskra_received\":[\"/h/a b\"]}\n"),
+            received_paths(b"Welcome\n\xff\xfe non-utf8\n42\n{\"iskra_received\":[\"/h/a b\"]}\n"),
             Some(vec!["/h/a b".to_string()])
         );
+        assert_eq!(
+            received_paths(b"{\"iskra_received\":[\"/old\"]}\n{\"iskra_received\":[\"/new\"]}\n"),
+            Some(vec!["/new".to_string()])
+        );
         assert_eq!(received_paths(b"Welcome\n"), None);
+    }
+
+    #[test]
+    fn expand_home_keeps_double_slash_inside_home() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let home = PathBuf::from(home);
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/work/in"), home.join("work/in"));
+        assert_eq!(expand_home("~//etc/passwd"), home.join("etc/passwd"));
+        assert_eq!(expand_home("rel/path"), PathBuf::from("rel/path"));
+        assert_eq!(expand_home("/abs/path"), PathBuf::from("/abs/path"));
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn download_unpacks_streams_and_surfaces_remote_and_ssh_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "iskra-transfer-cli-{}-{}",
+            std::process::id(),
+            stage::KEEP.as_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(src.join("report.txt"), "v1\n").unwrap();
+
+        let mut stream = b"Welcome to box\n".to_vec();
+        let srcs = sources(&[src.join("report.txt")], Clash::Refuse).unwrap();
+        pack(&srcs, None, &mut stream, &mut |_| {}).unwrap();
+        let stream_file = dir.join("stream.bin");
+        std::fs::write(&stream_file, &stream).unwrap();
+
+        let ssh = dir.join("ssh");
+        let target = RemoteTarget {
+            host: "box".to_string(),
+            control: dir.join("box.ctl"),
+            ssh: ssh.display().to_string(),
+            remote_bin: "iskra".to_string(),
+        };
+        let make_opts = |force: bool| Opts {
+            host: "box".to_string(),
+            paths: vec!["report.txt".to_string()],
+            to: Some(dest.display().to_string()),
+            force,
+            ..Opts::default()
+        };
+
+        // 1. Successful download with a skipped notice on stderr.
+        write_script(
+            &ssh,
+            &format!(
+                "#!/bin/sh\necho 'skipped /sock: not a file or a directory' >&2\ncat '{}'\n",
+                stream_file.display()
+            ),
+        );
+        let paths = download(&make_opts(false), &target).unwrap();
+        assert_eq!(paths, [dest.join("report.txt").display().to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("report.txt")).unwrap(),
+            "v1\n"
+        );
+
+        // 2. Existing file is refused without --force even when stderr has `skipped ...`.
+        let err = download(&make_opts(false), &target).unwrap_err();
+        assert!(err.ends_with("report.txt already exists"), "{err}");
+
+        // 3. --force replaces the file.
+        std::fs::write(dest.join("report.txt"), "old\n").unwrap();
+        download(&make_opts(true), &target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("report.txt")).unwrap(),
+            "v1\n"
+        );
+
+        // 4. Old remote iskra preceded by an ssh warning reports "too old".
+        write_script(
+            &ssh,
+            "#!/bin/sh\necho 'Warning: Permanently added box' >&2\necho 'error: unknown command `transfer`' >&2\nexit 1\n",
+        );
+        let err = download(&make_opts(true), &target).unwrap_err();
+        assert!(err.contains("too old to transfer files"), "{err}");
+
+        // 5. SSH transport error (exit 255) without `error: ` prefix is surfaced.
+        write_script(
+            &ssh,
+            "#!/bin/sh\necho 'Connection closed by remote host' >&2\nexit 255\n",
+        );
+        let err = download(&make_opts(true), &target).unwrap_err();
+        assert_eq!(err, "box: Connection closed by remote host");
+
+        // 6. Cut off after only a `skipped ...` notice reports cut-off, not the notice.
+        write_script(
+            &ssh,
+            "#!/bin/sh\necho 'skipped /sock: not a file or a directory' >&2\nexit 1\n",
+        );
+        let err = download(&make_opts(true), &target).unwrap_err();
+        assert_eq!(err, "the transfer was cut off");
+
+        // 7. Upload streams packed files and reads `iskra_received` after non-UTF-8 banner bytes.
+        let captured = dir.join("captured.bin");
+        write_script(
+            &ssh,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\nprintf 'banner \\377\\n{{\"iskra_received\":[\"/remote/report.txt\"]}}\\n'\n",
+                captured.display()
+            ),
+        );
+        let up_opts = Opts {
+            host: "box".to_string(),
+            paths: vec![src.join("report.txt").display().to_string()],
+            ..Opts::default()
+        };
+        let uploaded = upload(&up_opts, &target).unwrap();
+        assert_eq!(uploaded, ["/remote/report.txt"]);
+        let verify = dir.join("verify");
+        std::fs::create_dir_all(&verify).unwrap();
+        let bytes = std::fs::read(&captured).unwrap();
+        assert_eq!(unpack(&bytes[..], &verify, false).unwrap(), ["report.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(verify.join("report.txt")).unwrap(),
+            "v1\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

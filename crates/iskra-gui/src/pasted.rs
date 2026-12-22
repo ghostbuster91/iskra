@@ -135,6 +135,14 @@ impl Pasted {
     }
 }
 
+/// Whether `list` names at least one local `file:` URI.
+pub(crate) fn has_local_files(list: &str) -> bool {
+    list.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && has_scheme(line))
+        .any(|uri| file_uri_path(uri).is_some())
+}
+
 /// The entries of a URI list.
 pub(crate) fn uri_words(list: &str) -> Vec<PastedWord> {
     list.lines()

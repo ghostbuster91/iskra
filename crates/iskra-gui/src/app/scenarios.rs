@@ -4495,6 +4495,162 @@ fn a_pasted_image_is_a_file_on_the_host_of_the_pane() {
     let copies = kept_pastes(&kept);
     assert_eq!(copies.len(), 1);
     assert!(copies[0].ends_with("image.png"), "{copies:?}");
+
+    // A prompt of the window refuses an image.
+    h.key("ctrl+shift+p");
+    h.key("ctrl+shift+v");
+    let toast = h.core().toast.as_ref().expect("a toast saying why");
+    assert_eq!(toast.title, "Image not pasted");
+    assert!(toast.body.contains("text only"), "{}", toast.body);
+    h.key("escape");
+}
+
+#[test]
+fn upload_and_download_copy_files_through_ssh_with_force_and_home_expansion() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let cli = workspace_cli();
+    let dir = std::env::temp_dir().join(format!("iskra-updown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let here = dir.join("here");
+    let remote_home = dir.join("remote-home");
+    let back = dir.join("back");
+    std::fs::create_dir_all(here.join("tree/sub")).expect("mkdir here");
+    std::fs::create_dir_all(remote_home.join("work")).expect("mkdir remote");
+    std::fs::create_dir_all(&back).expect("mkdir back");
+    std::fs::write(here.join("tree/sub/note.txt"), "hello-remote\n").expect("write note");
+    std::fs::write(here.join("one.txt"), "v1\n").expect("write one");
+
+    let ssh = dir.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+case " $* " in *" -O check "*) exit 0 ;; esac
+while [ "$1" != -- ]; do shift; done
+shift 2
+echo "Welcome to box"
+HOME='{}' exec sh -c "$*"
+"#,
+            remote_home.display()
+        ),
+    )
+    .expect("write ssh");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+
+    let run = |args: &[&str]| {
+        Command::new(&cli)
+            .args(args)
+            .env("ISKRA_REMOTE", "box")
+            .env("ISKRA_REMOTE_CONTROL", dir.join("box.ctl"))
+            .env("ISKRA_SSH", &ssh)
+            .env("ISKRA_REMOTE_BIN", &cli)
+            .output()
+            .expect("run iskra")
+    };
+
+    // Upload a directory and a file into `~//work` (expanded inside remote HOME).
+    let out = run(&[
+        "upload",
+        "box",
+        here.join("tree").to_str().unwrap(),
+        here.join("one.txt").to_str().unwrap(),
+        "--to",
+        "~//work",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "upload failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let uploaded = crate::projects::parse_string_list(&stdout, "paths").expect("json paths");
+    assert_eq!(uploaded.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(remote_home.join("work/tree/sub/note.txt")).unwrap(),
+        "hello-remote\n"
+    );
+
+    // Re-uploading without --force is refused; with --force replaces a file.
+    std::fs::write(here.join("one.txt"), "v2\n").expect("write v2");
+    let refused = run(&[
+        "upload",
+        "box",
+        here.join("one.txt").to_str().unwrap(),
+        "--to",
+        "~/work",
+    ]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let forced = run(&[
+        "upload",
+        "box",
+        here.join("one.txt").to_str().unwrap(),
+        "--to",
+        "~/work",
+        "--force",
+    ]);
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(remote_home.join("work/one.txt")).unwrap(),
+        "v2\n"
+    );
+
+    // Download both back using `~/work/...` on the remote.
+    let out = run(&[
+        "download",
+        "box",
+        "~/work/tree",
+        "~//work/one.txt",
+        "--to",
+        back.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "download failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let downloaded =
+        crate::projects::parse_string_list(&String::from_utf8_lossy(&out.stdout), "paths")
+            .expect("json paths");
+    assert_eq!(downloaded.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(back.join("tree/sub/note.txt")).unwrap(),
+        "hello-remote\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(back.join("one.txt")).unwrap(),
+        "v2\n"
+    );
+
+    // Re-downloading a directory is refused even with --force.
+    let refused_dir = run(&[
+        "download",
+        "box",
+        "~/work/tree",
+        "--to",
+        back.to_str().unwrap(),
+        "--force",
+    ]);
+    assert!(!refused_dir.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_dir.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&refused_dir.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

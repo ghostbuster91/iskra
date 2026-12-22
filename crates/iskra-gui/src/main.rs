@@ -478,7 +478,7 @@ impl App {
 
     /// Whether `bytes` is an image too large to read whole. Unlike text, a part of one is no use.
     fn refuse_cut_image(&mut self, kind: PastedKind, bytes: &[u8]) -> bool {
-        let cut = matches!(kind, PastedKind::Image(_)) && bytes.len() >= MAX_IMAGE_BYTES;
+        let cut = matches!(kind, PastedKind::Image(_)) && bytes.len() > MAX_IMAGE_BYTES;
         if cut {
             self.core.show_toast(
                 "Image not pasted",
@@ -553,7 +553,8 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// How much to read of an offer of `kind`, where `other` is the limit for anything but an image.
 fn max_bytes(kind: PastedKind, other: usize) -> usize {
     match kind {
-        PastedKind::Image(_) => MAX_IMAGE_BYTES,
+        // One extra byte distinguishes an exact-limit image from one that exceeded it.
+        PastedKind::Image(_) => MAX_IMAGE_BYTES + 1,
         PastedKind::Text | PastedKind::UriList => other,
     }
 }

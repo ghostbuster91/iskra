@@ -58,6 +58,9 @@ pub fn stage(cli: &Path, runner: &CliRunner, pasted: Pasted) -> Result<String, S
                     PastedWord::Uri(_) => None,
                 })
                 .collect();
+            if files.is_empty() {
+                return Ok(join_words(&words));
+            }
             let mut there = upload(cli, target, &files)?.into_iter();
             let words: Vec<PastedWord> = words
                 .into_iter()
@@ -104,4 +107,26 @@ fn upload(cli: &Path, target: &RemoteTarget, files: &[PathBuf]) -> Result<Vec<St
     parse_string_list(&String::from_utf8_lossy(&out.stdout), "paths")
         .filter(|paths| paths.len() == files.len())
         .ok_or_else(|| "iskra upload did not say where the files are".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_uri_list_with_no_local_files_does_not_invoke_upload() {
+        let runner = CliRunner::Remote(RemoteTarget {
+            host: "box".to_string(),
+            control: PathBuf::from("/nonexistent/box.ctl"),
+            ssh: "/nonexistent/ssh".to_string(),
+            remote_bin: "iskra".to_string(),
+        });
+        let got = stage(
+            Path::new("/nonexistent/iskra"),
+            &runner,
+            Pasted::UriList("https://example.org/a\r\nfile://other-host/tmp/b\r\n".to_string()),
+        )
+        .unwrap();
+        assert_eq!(got, "https://example.org/a file://other-host/tmp/b");
+    }
 }
