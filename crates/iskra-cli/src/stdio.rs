@@ -7,10 +7,10 @@ use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use iskra_proto::spawn::SpawnServer;
 
 use crate::find_sibling_binary;
 
@@ -51,74 +51,13 @@ fn connect_or_spawn_server(socket_path: &Path, auto_spawn: bool) -> Result<UnixS
         Ok(s) => Ok(s),
         Err(e) if !auto_spawn => Err(format!("cannot connect to {}: {e}", socket_path.display())),
         Err(_) => {
-            let mut child = spawn_detached_server(socket_path)?;
-            let stream = wait_for_server(socket_path, &mut child, Duration::from_secs(3))?;
+            let bin = find_sibling_binary("iskra-server");
+            let stream = SpawnServer::new(&bin, socket_path)
+                .timeout(Duration::from_secs(3))
+                .spawn_and_wait(|| UnixStream::connect(socket_path))
+                .map_err(|e| e.to_string())?;
             crate::send_lua_server_config(socket_path);
             Ok(stream)
-        }
-    }
-}
-
-/// Spawn `iskra-server` detached in its own session (`setsid`) with null stdio so it survives
-/// SSH disconnection and never keeps the SSH channel open after `iskra stdio` exits.
-fn spawn_detached_server(socket_path: &Path) -> Result<Child, String> {
-    let bin = find_sibling_binary("iskra-server");
-    let stderr = match iskra_proto::logs::open_server_log(socket_path) {
-        Some((file, _)) => Stdio::from(file),
-        None => Stdio::null(),
-    };
-    let mut cmd = Command::new(&bin);
-    cmd.arg("--socket")
-        .arg(socket_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr);
-    // SAFETY: `setsid` is async-signal-safe and detaches the server from the SSH session so
-    // SIGHUP on disconnect does not terminate persistent multiplexer sessions.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    cmd.spawn().map_err(|e| {
-        format!(
-            "failed to start {}: {e} (if using cargo, run `cargo build -p iskra-server` first)",
-            bin.display()
-        )
-    })
-}
-
-fn wait_for_server(
-    socket_path: &Path,
-    child: &mut Child,
-    timeout: Duration,
-) -> Result<UnixStream, String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match UnixStream::connect(socket_path) {
-            Ok(s) => return Ok(s),
-            Err(e) if Instant::now() >= deadline => {
-                return Err(format!(
-                    "timed out waiting for iskra-server at {}: {e}",
-                    socket_path.display()
-                ));
-            }
-            Err(_) => {
-                if let Ok(Some(status)) = child.try_wait() {
-                    // Another concurrent client may have won the bind race.
-                    if let Ok(s) = UnixStream::connect(socket_path) {
-                        return Ok(s);
-                    }
-                    return Err(format!(
-                        "iskra-server exited prematurely with {status} before binding {}",
-                        socket_path.display()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
         }
     }
 }

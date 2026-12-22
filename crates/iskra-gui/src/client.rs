@@ -3,15 +3,14 @@
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs;
 use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
+use iskra_proto::spawn::SpawnServer;
 use iskra_proto::{
     ClientMsg, ServerMsg, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireRgb,
 };
@@ -36,13 +35,12 @@ impl ServerClient {
         let (stream, spawned) = match UnixStream::connect(socket_path) {
             Ok(s) => (s, false),
             Err(_) => {
-                let (mut child, log) = spawn_server_daemon(socket_path)?;
-                let s = wait_for_server(
-                    socket_path,
-                    &mut child,
-                    log.as_deref(),
-                    Duration::from_secs(3),
-                )?;
+                let bin = find_sibling_binary("iskra-server");
+                let s = SpawnServer::new(&bin, socket_path)
+                    .inherit_stderr(logs::stderr_kept())
+                    .timeout(Duration::from_secs(3))
+                    .spawn_and_wait(|| UnixStream::connect(socket_path))
+                    .map_err(|e| e.into_io_error())?;
                 (s, true)
             }
         };
@@ -171,78 +169,6 @@ pub fn find_sibling_binary(name: &str) -> PathBuf {
         }
     }
     PathBuf::from(name)
-}
-
-/// Start a daemon that outlives this GUI and the terminal it was started from: its own process
-/// group, so a `Ctrl+C` or hangup aimed at the GUI misses it, and its log file as `stderr`
-/// instead of ours (ADR-0021). Returns the log's path for messages.
-fn spawn_server_daemon(socket_path: &Path) -> io::Result<(std::process::Child, Option<PathBuf>)> {
-    let bin = find_sibling_binary("iskra-server");
-    let (stderr, log) = if logs::stderr_kept() {
-        (Stdio::inherit(), None)
-    } else {
-        match logs::open_server_log(socket_path) {
-            Some((file, path)) => (Stdio::from(file), Some(path)),
-            None => (Stdio::null(), None),
-        }
-    };
-    let mut cmd = Command::new(&bin);
-    cmd.arg("--socket")
-        .arg(socket_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .process_group(0);
-    let child = cmd.spawn().map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "failed to start {}: {e} (if using cargo, run `cargo build -p iskra-server` first)",
-                bin.display()
-            ),
-        )
-    })?;
-    Ok((child, log))
-}
-
-fn wait_for_server(
-    socket_path: &Path,
-    child: &mut std::process::Child,
-    log: Option<&Path>,
-    timeout: Duration,
-) -> io::Result<UnixStream> {
-    let log_hint = log
-        .map(|path| format!(" (log: {})", path.display()))
-        .unwrap_or_default();
-    let deadline = Instant::now() + timeout;
-    loop {
-        match UnixStream::connect(socket_path) {
-            Ok(s) => return Ok(s),
-            Err(e) if Instant::now() >= deadline => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "timed out waiting for iskra-server at {}: {e}{log_hint}",
-                        socket_path.display()
-                    ),
-                ));
-            }
-            Err(_) => {
-                if let Ok(Some(status)) = child.try_wait() {
-                    // Another concurrently launched GUI may have won the startup race and bound
-                    // `socket_path` just before our spawned daemon exited with `AddrInUse`.
-                    if let Ok(s) = UnixStream::connect(socket_path) {
-                        return Ok(s);
-                    }
-                    return Err(io::Error::other(format!(
-                        "iskra-server exited prematurely with {status} before binding {}{log_hint}",
-                        socket_path.display()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        }
-    }
 }
 
 fn wire_rgb(c: WireRgb) -> Rgb {

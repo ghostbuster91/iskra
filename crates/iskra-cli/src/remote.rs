@@ -9,7 +9,6 @@
 
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -17,7 +16,8 @@ use std::time::{Duration, Instant};
 use iskra_proto::remote::{
     self, ENV_REMOTE, ENV_REMOTE_BIN, ENV_REMOTE_CONTROL, ENV_SSH, EnsuredServer, RemoteTarget,
 };
-use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, default_socket_path, logs};
+use iskra_proto::spawn::SpawnServer;
+use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, default_socket_path};
 
 use crate::{connect_handshake, fail, fail_code, find_sibling_binary, rpc_with_timeout};
 
@@ -332,42 +332,15 @@ fn ensure_server(socket: &Path, server_bin: &Path) -> Result<EnsuredServer, Stri
     if let Some(dir) = socket.parent() {
         let _ = DirBuilder::new().recursive(true).mode(0o700).create(dir);
     }
-    // The same log a GUI on that host would give the daemon (ADR-0021).
-    let (stderr, log_hint) = match logs::open_server_log(socket) {
-        Some((file, path)) => (Stdio::from(file), format!(" (log: {})", path.display())),
-        None => (Stdio::null(), String::new()),
-    };
-    // Its own process group and no inherited pipes, so the daemon outlives the ssh session.
-    let mut child = Command::new(server_bin)
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", server_bin.display()))?;
-    let mut exited = None;
-    let up = wait_until(Duration::from_secs(5), || {
-        if let Ok(Some(status)) = child.try_wait() {
-            exited = Some(status);
-            return true;
-        }
-        connect_handshake(socket).is_ok()
-    });
-    match exited {
-        Some(status) => Err(format!(
-            "iskra-server exited with {status} before listening{log_hint}"
-        )),
-        None if up => {
-            crate::send_lua_server_config(socket);
-            Ok(ensured)
-        }
-        None => Err(format!(
-            "iskra-server didn't start listening on {}{log_hint}",
-            socket.display()
-        )),
-    }
+    // Detached in its own session and logging to its server log (ADR-0021), so the daemon outlives
+    // the ssh session. Over ssh it stays in the login's scope unless lingering is enabled; see
+    // `iskra_proto::spawn`.
+    SpawnServer::new(server_bin, socket)
+        .timeout(Duration::from_secs(5))
+        .spawn_and_wait(|| connect_handshake(socket))
+        .map_err(|e| e.to_string())?;
+    crate::send_lua_server_config(socket);
+    Ok(ensured)
 }
 
 struct Opts {

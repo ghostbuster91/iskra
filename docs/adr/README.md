@@ -35,6 +35,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0030](0030-pane-structured-state-and-rpc.md) | Structured Pane State and Proxied Named RPC Methods (`iskra pane`) | Accepted |
 | [0031](0031-file-and-uri-opener-routing.md) | One Router for Opening Files and Addresses (`[open]`, `iskra open`) | Accepted |
 | [0032](0032-file-transfer-over-the-ssh-master.md) | File Transfer over the SSH Master (`iskra upload`, `iskra download`, Remote Paste) | Accepted |
+| [0033](0033-server-in-its-own-systemd-scope.md) | The Server Runs in Its Own Systemd Scope | Accepted |
 
 Numbers 0007–0009 are unused.
 

@@ -21,6 +21,7 @@ pub mod logs;
 pub mod pane_caps;
 pub mod remote;
 pub mod rows_blob;
+pub mod spawn;
 
 use std::path::PathBuf;
 
