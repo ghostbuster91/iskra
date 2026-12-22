@@ -616,8 +616,16 @@ mod tests {
             .spawn()
             .unwrap();
         assert!(child_pids(std::process::id()).contains(&child.id()));
+        // `spawn` can return a moment before the kernel renames the child at `exec`: until then
+        // it has the name of the thread that forked it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut name = process_name(child.id() as i32);
+        while name.as_deref() != Some("sleep") && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+            name = process_name(child.id() as i32);
+        }
         assert_eq!(
-            process_name(child.id() as i32).as_deref(),
+            name.as_deref(),
             Some("sleep"),
             "a child's name is its program"
         );
