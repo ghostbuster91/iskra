@@ -83,6 +83,16 @@ iskra send 42 --from-last-turn 17              # the last reply of the agent in 
 `iskra send` refuses a pane whose agent is `waiting` for the user (exit code 3), so you never
 answer a permission prompt meant for them. Only pass `--force` if the user asked you to.
 
+Show the user a file, a directory or an address the way their `[open]` rules say (their editor for
+code, a viewer for a CSV or an image, the browser for a URL), without picking a program yourself:
+
+```bash
+iskra open src/server.rs --line 120 -b       # a file at a line; -b keeps the focus where it is
+iskra open docs/ --right                     # a directory; --right|--down|--tab|--popup override where
+iskra open https://example.org/report        # an address
+iskra open report.csv --dry-run --json       # which rule matches, and what it would run
+```
+
 ## Wait
 
 Waiting on agent status is event-driven, not polling:

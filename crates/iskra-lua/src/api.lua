@@ -70,6 +70,7 @@ iskra.events = function(opts)
     return next_event(sub_id)
   end
 end
+iskra.open = wait("iskra.open", host.open)
 iskra.ui = {
   input = wait("iskra.ui.input", host.input),
   pick = wait("iskra.ui.pick", host.pick),

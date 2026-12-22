@@ -90,6 +90,7 @@ pub struct Located {
     pub path: String,
     pub line: u32,
     pub col: u32,
+    pub is_dir: bool,
 }
 
 /// Find what `req.location` names, or say why nothing was. Runs on a worker thread, as
@@ -103,11 +104,22 @@ pub fn run_locate(req: &OpenInEditorRequest) -> Result<Located, String> {
     );
     let shown = iskra_proto::truncate_for_error(path, 120);
     iskra_nvim::resolve_editor_path(path, req.home.as_deref(), cwd.as_deref())
-        .filter(|abs| abs.exists())
+        .and_then(|abs| {
+            std::fs::metadata(&abs)
+                .ok()
+                .map(|meta| (abs, meta.is_dir()))
+        })
         // Drop the `.` of a path like `./src`.
-        .map(|abs| abs.components().collect::<PathBuf>())
-        .and_then(|abs| abs.into_os_string().into_string().ok())
-        .map(|path| Located { path, line, col })
+        .and_then(|(abs, is_dir)| {
+            let path = abs.components().collect::<PathBuf>();
+            Some((path.into_os_string().into_string().ok()?, is_dir))
+        })
+        .map(|(path, is_dir)| Located {
+            path,
+            line,
+            col,
+            is_dir,
+        })
         .ok_or_else(|| format!("no such file: {shown}"))
 }
 

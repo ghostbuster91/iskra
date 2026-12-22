@@ -585,10 +585,12 @@ scope = "pane"   # default "window"
 ### Links, and links to a pane
 
 Hold `Ctrl` (`[mouse] link_modifier`) over a link and it is underlined, with what a click opens in
-the bottom bar; the click opens it. Hint `OPEN` does the same from the keyboard. The desktop's
-handler (`xdg-open`) gets `http`, `https`, `ftp`, `ftps`, `mailto` and `file` addresses, on the
-machine the window is on. When it fails, a toast says so and the address goes on the clipboard. A
-clicked link with any other scheme (`javascript:`, an application's own) is only copied.
+the bottom bar; the click opens it. Hint `OPEN` does the same from the keyboard. Both go through
+`[open]` (see *Opening files and links* below). By default the desktop's handler (`xdg-open`) gets `http`, `https`, `ftp`, `ftps`,
+`mailto` and `file` addresses, on the machine the window is on. When it fails, a toast says so and
+the address goes on the clipboard. An address with any other scheme (`javascript:`, an
+application's own) is refused unless a rule says what to do with it, for example
+`scheme = ["vscode"]` with `use = "yank"` to copy it.
 
 A plain URL ends at a `)` or `]` that it did not open itself, so both addresses of a markdown badge
 `[![x](https://a.example/b.svg)](https://a.example/c)` are found, and
@@ -606,6 +608,74 @@ printf '\e]8;;iskra://pane/%s\e\\go to the build\e]8;;\e\\\n' "$build_pane"
 - The address works as plain text too, for a program that cannot print OSC 8 links.
 - Ids belong to one server, so the link means a pane of the server showing it. A toast says so when
   the pane is gone.
+
+### Opening files and links (`iskra open`, `[open]`)
+
+Shift+click on a path, hint `OPEN`, Ctrl+click on a link, `iskra open <target>` in any pane and
+`iskra.open(...)` in Lua all ask the same `[open]` rules where a file, a directory or an address
+goes ([configuration](configuration.md#opening-files-and-links-open), [ADR-0031](adr/0031-file-and-uri-opener-routing.md)).
+With no rules, a file goes to the editor (a pane of the tab serving `open`, then the tab's Neovim,
+then `[editor]`), a directory to `cd`, and an address to the desktop. A program in a pane opens
+things the way you configured instead of choosing for you:
+
+```bash
+iskra open src/server.rs:120          # :line[:col] is read from the target, or given with --line/--col
+iskra open ./build --right            # override where a new pane goes: --right|--down|--tab|--popup
+iskra open https://example.org -b     # -b leaves the focus where it is
+iskra open data.csv --dry-run --json  # which rule matches, and the argv it would run
+iskra open --list                     # the rules, in order
+```
+
+A relative path resolves against the directory `iskra open` runs in (`--cwd`, or `--pane ID` for
+that pane's directory). The source pane is `$ISKRA_PANE`: a split splits it, `when_cwd` matches its
+directory, and a pane a rule starts gets it as `ISKRA_SOURCE_PANE`. From a popup, a split splits
+the tab under it.
+
+**yazi.** Let yazi hand every file it opens to iskra, so images, tables and code open where your
+rules say (`~/.config/yazi/yazi.toml`; yazi before 25.5 calls `url` `name`):
+
+```toml
+[opener]
+iskra = [{ run = 'iskra open "$@"', desc = "iskra open" }]
+
+[open]
+prepend_rules = [{ url = "*", use = "iskra" }]
+```
+
+yazi in a popup opening an image in a popup replaces itself with the image (`[open]
+replace_popup = true`, the default). Set it to `false` to have such opens refused, or give images
+`in = "tab"`.
+
+**fzf.** Pick a file and open it as the rules say:
+
+```bash
+fzf --bind 'enter:execute-silent(iskra open {})'
+rg -n TODO | fzf --delimiter : --bind 'enter:execute-silent(iskra open {1} --line {2})'
+```
+
+**Tables and images.** `visidata` for tables beside you, the Kitty graphics protocol for images in
+a popup (iskra shows Kitty images):
+
+```toml
+[[open.rules]]
+ext = ["csv", "tsv", "parquet", "xlsx"]
+run = ["vd", "{path}"]
+in = "split_horizontal"
+ratio = 0.55
+
+[[open.rules]]
+ext = ["png", "jpg", "jpeg", "webp", "gif"]
+run = ["kitten", "icat", "--hold", "{path}"]
+in = "popup"
+```
+
+**Neovim.** With `iskra-follow.lua` loaded, Neovim serves `open`, and `use = "editor"` (the default
+for files) sends files there, at their line. Without it a stock Neovim of the tab is found through
+its socket (§5). To prefer a Neovim in any tab of the session, add a rule:
+`rpc = { method = "open", scope = "session", fallback = { use = "editor_spawn" } }`.
+
+**Agents.** An agent shows the user a file with `iskra open path --line N -b` and does not have to
+know which editor or viewer the user runs. The `iskra` skill documents it.
 
 ### Named commands on a key
 
@@ -987,9 +1057,11 @@ your laptop through `iskra remote <host> --detach` (§6).
 
 ## 5. Neovim Integration (`smart-splits.nvim`, `claudecode.nvim`, & Follow Mode)
 
-**Open hinted paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path opens it in a Neovim that is already running in the same tab (only that tab; a floating popup counts as the active tab) and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed. With no Neovim in the tab, the path is copied instead.
+Hint `OPEN`, `Shift`+click on a path and `iskra open` follow `[open]` (§3c, *Opening files and links*). What follows is what the defaults (`use = "editor"` for a file, `use = "cd"` for a directory) do.
 
-**Open a path with a click (`[editor]`):** `Shift`+click on a file path such as `src/server.rs:120`, underlined while the key is held, opens it in a new Neovim in a floating popup, on that line. The key, the editor and the place are yours to choose:
+**Open paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) or a `Shift`+click on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path first tries a pane of the tab that serves the `open` RPC method (Neovim with `iskra-follow.lua`), then a Neovim already running in the same tab (only that tab; a popup counts as the active tab, and a path clicked in a popup goes to the Neovim in it first), and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed.
+
+**A new editor (`[editor]`):** With no Neovim in the tab, the file opens in a new Neovim in a floating popup, on that line. The key, the editor and the place are yours to choose:
 
 ```toml
 [mouse]
@@ -1004,17 +1076,16 @@ in = "popup"              # or "split_horizontal" (to the side), "split_vertical
 - A path is what hints label as one, so it has a `/` in it; a bare `README.md` is not. A link to a file (OSC 8, as `ls --hyperlink` prints) opens as well.
 - A relative path is looked up in the directory of the pane showing it, on the machine the pane runs on, so this works over `iskra remote`. A toast says so when there is no such file.
 - The path opens when the button comes up. Dragging from it with `Shift` still selects text, also in a program that takes the mouse; such a program does not see a click that opens a path.
-- With `in = "popup"`, a path clicked inside a popup is not opened: the editor would take the place of the program you clicked in.
+- A new popup replaces one that is open (`[open] replace_popup`, default `true`; `false` refuses instead).
 - When `link_modifier` and `path_modifier` are the same key, a URL or an OSC 8 link opens as a link and the rest as paths.
 
-**Open a hinted directory with `cd`:** `OPEN` on a directory types `cd <directory>` and Enter at the shell prompt of the pane you started the hints from. The path is resolved the same way, so `./build` printed in the pane next door takes this shell to that pane's `build`. Nothing is typed unless your pane is at a shell prompt: not while a program is in its foreground (an editor, an agent, a running command), and never into a pane that was started with a command instead of a shell (a `[commands.*]` entry, a layout pane, a forked agent). The path is copied instead, and a toast says the pane is busy. Whatever is already on the prompt's line stays there, in front of the `cd`.
+**Open a hinted directory with `cd`:** `OPEN` on a directory types `cd <directory>` and Enter at the shell prompt of the pane you started the hints from. The path is resolved the same way, so `./build` printed in the pane next door takes this shell to that pane's `build`. Nothing is typed unless your pane is at a shell prompt: not while a program is in its foreground (an editor, an agent, a running command), and never into a pane that was started with a command instead of a shell (a `[commands.*]` entry, a layout pane, a forked agent). A new shell starts in the directory instead, placed by the rule (`default_dir = { use = "cd", in = "tab" }`; a split by default). Whatever is already on the prompt's line stays there, in front of the `cd`.
 
 **Editor follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. It first checks if any same-tab pane registered a `reveal` RPC method via `iskra pane serve` (such as Neovim with `iskra-follow.lua`, or any other cooperating editor, locally or over `iskra remote`), and falls back to zero-config `iskra-nvim` msgpack-rpc socket probing for stock Neovim without the shim so high-frequency edits never touch the daemon loop:
 
 - If the edited file is already loaded and unmodified in Neovim, it runs `:checktime` immediately (even with follow mode off).
 - If `vim.g.iskra_follow` is enabled (and you are in Normal mode), Neovim opens or reuses a normal non-floating window, jumps to the edited line range, centers it, and flashes the changed lines (`IskraFollowFlash`, default 1.5 s) without stealing `iskra` pane focus.
 - Any script or other agent can call it directly: `iskra editor reveal src/main.rs --line 42 --end-line 50 --flash` (pass `--force` to jump even when `vim.g.iskra_follow` is off, or `--json` for structured output).
-- Hint `OPEN` also falls back to any same-tab pane registering an `open` RPC method when no stock Neovim handled the file.
 
 **Arrow keys shared with Neovim (`[keys] passthrough`):** iskra handles `Alt+Arrows` (move focus)
 and `Ctrl+Arrows` (resize) itself, so by default Neovim never sees them. List Neovim and those keys

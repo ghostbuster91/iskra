@@ -2,6 +2,8 @@
 //! manager or dropped on the window arrive as `file:` URIs and are pasted as their paths, each
 //! one shell word, so a program reading the line (a shell, an agent) gets the files themselves.
 
+use iskra_config::open::split_file_uri;
+
 /// How the bytes of a MIME type are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PastedKind {
@@ -109,48 +111,6 @@ fn has_scheme(uri: &str) -> bool {
 fn file_uri_path(uri: &str) -> Option<String> {
     let (host, path) = split_file_uri(uri)?;
     (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(path)
-}
-
-/// The host, empty when it names none, and the path of a `file:` URI.
-pub fn split_file_uri(uri: &str) -> Option<(&str, String)> {
-    let (scheme, rest) = uri.split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("file") {
-        return None;
-    }
-    let (host, path) = match rest.strip_prefix("//") {
-        Some(with_host) => with_host.split_at(with_host.find('/')?),
-        None => ("", rest),
-    };
-    let path = path
-        .split_once(['?', '#'])
-        .map_or(path, |(before, _)| before);
-    if !path.starts_with('/') {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&percent_decode(path)).into_owned();
-    Some((host, path))
-}
-
-fn percent_decode(s: &str) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let (Some(hi), Some(lo)) = (
-                bytes.get(i + 1).copied().and_then(hex),
-                bytes.get(i + 2).copied().and_then(hex),
-            )
-        {
-            out.push(hi << 4 | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 /// `path` as one word of a shell's command line: a backslash before each special character, as

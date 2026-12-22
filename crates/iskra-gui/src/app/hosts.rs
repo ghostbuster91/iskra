@@ -61,7 +61,6 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::FocusEdge { .. }
         | ServerMsg::PaneNotes { .. }
         | ServerMsg::WaitResult { .. }
-        | ServerMsg::EditorOpenResult { .. }
         | ServerMsg::EditorCandidates { .. }
         | ServerMsg::ClipboardSet { .. }
         | ServerMsg::DesktopNotification { .. }
@@ -516,9 +515,7 @@ impl AppCore {
                 );
             }
         }
-        if self.pending_hint_open.is_some_and(|(s, _)| s == server) {
-            self.pending_hint_open = None;
-        }
+        self.drop_server_opens(server);
         let shown = self.servers.shown;
         self.pending_requests.retain(|_, r| match r {
             PendingRequest::AgentSend {
@@ -536,11 +533,8 @@ impl AppCore {
             | PendingRequest::Close(s, _)
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
-            | PendingRequest::SetSessionCwd(s)
-            | PendingRequest::OverviewForHintRpc { server: s, .. }
-            | PendingRequest::LocateForHintRpc { server: s, .. }
-            | PendingRequest::HintOpenRpc { server: s, .. }
-            | PendingRequest::PaneLink(s, _) => *s != server,
+            | PendingRequest::SetSessionCwd(s) => *s != server,
+            PendingRequest::Open(id, _) => self.open_flows.contains_key(id),
             _ => true,
         });
     }
@@ -1165,7 +1159,6 @@ impl AppCore {
         self.pending_frame_ack = None;
         self.last_title.clear();
         self.focused_pane = None;
-        self.pending_hint_open = None;
         self.kitty_flags = 0;
         self.text.prune_panes(&HashSet::new());
         self.pending_requests.retain(|_, r| {
@@ -1177,6 +1170,7 @@ impl AppCore {
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
                     | PendingRequest::SwitchSession(_)
+                    | PendingRequest::Open(..)
             )
         });
         let about_old_panes = matches!(

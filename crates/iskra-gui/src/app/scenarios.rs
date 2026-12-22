@@ -276,6 +276,7 @@ fn opening_a_directory_hinted_in_another_pane_changes_into_it_here() {
 #[test]
 fn opening_a_hinted_directory_types_nothing_into_a_running_program() {
     let mut h = Harness::start("opening_a_hinted_directory_types_nothing_into_a_running_program");
+    h.edit_config("[open]\ndefault_dir = { use = \"cd\", in = \"split_vertical\" }\n");
     let dir = dir_with_nested("open-dir-busy", "marker-of-nested");
     let pane = h.core().focused_pane.expect("attached");
     // `cat` has the terminal: a `cd` typed now would be its input. The path is printed by the
@@ -288,11 +289,21 @@ fn opening_a_hinted_directory_types_nothing_into_a_running_program() {
 
     let label = start_hints(&mut h, HintAction::Open, pane, "./nested");
     h.type_text(&label);
-    wait_toast(&mut h, "Pane is busy, no cd");
 
-    // The path is copied instead, and `cat` has echoed nothing.
-    assert_eq!(clipboard_sets(h.effects()), ["./nested"]);
-    let screen = h.screen();
+    // No prompt to type `cd` at: a shell starts in the directory, where `in` says.
+    let shell = h.wait_until("a new pane below", |core, _| {
+        let layout = core.layout.as_ref()?;
+        layout.panes.iter().find(|p| p.pane != pane).map(|p| p.pane)
+    });
+    let nested = dir.join("nested");
+    h.type_text("pwd\n");
+    h.wait_pane(shell, "the shell in the hinted directory", |screen| {
+        screen.contains(&nested.display().to_string())
+    });
+
+    // `cat` has echoed nothing, and nothing was copied.
+    assert!(clipboard_sets(h.effects()).is_empty());
+    let screen = h.pane_screen(pane);
     let last = screen.lines().rfind(|row| !row.trim().is_empty());
     assert_eq!(last.map(str::trim), Some("./nested"), "screen:\n{screen}");
 }
@@ -1206,21 +1217,21 @@ fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
     let mut h =
         Harness::start("a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard");
     let pane = h.core().focused_pane.expect("attached");
+    // The desktop is not trusted with an application's own scheme: no rule, no open.
     let app_link = "vscode://file/tmp/x";
     click_osc8_link(&mut h, app_link, "an-app-link");
-    h.wait_until("the address on the clipboard", |_, effects| {
-        clipboard_sets(effects).contains(&app_link).then_some(())
-    });
-    wait_toast(&mut h, "Link copied, not opened");
+    wait_toast_saying(&mut h, "Not opened", "not trusted with `vscode:`");
 
-    // An address with blanks or control characters is refused without touching the clipboard.
+    // An address with blanks or control characters is refused.
     let bad_link = "https://example.org/a b";
     click_osc8_link(&mut h, bad_link, "a-bad-link");
-    let why = wait_toast_body(&mut h, "Link not opened");
-    assert!(why.contains("blanks or control"), "{why}");
+    wait_toast_saying(&mut h, "Not opened", "no blanks");
 
-    // Hint OPEN follows the same rules: an unopenable scheme (OSC 8 or plain URL) is copied,
-    // not sent to Neovim, and a link with blanks or control characters is refused.
+    // A rule says what such links do: here, go on the clipboard. Hint OPEN routes the same way
+    // as a click, OSC 8 link or plain URL.
+    h.edit_config(
+        "[[open.rules]]\nname = \"app-links\"\nscheme = [\"vscode\", \"ssh\"]\nuse = \"yank\"\n",
+    );
     let app_link_2 = "vscode://file/tmp/y";
     h.type_text(&format!(
         "printf '\\033]8;;{app_link_2}\\033\\\\%s\\033]8;;\\033\\\\\\n' another-app-link\n"
@@ -1231,12 +1242,11 @@ fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
     h.wait_until("the hinted app link on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&app_link_2).then_some(())
     });
-    wait_toast(&mut h, "Link copied, not opened");
 
     let label = start_hints(&mut h, HintAction::Open, pane, "a-bad-link");
+    h.core_mut().toast = None;
     h.type_text(&label);
-    let why = wait_toast_body(&mut h, "Link not opened");
-    assert!(why.contains("blanks or control"), "{why}");
+    wait_toast_saying(&mut h, "Not opened", "no blanks");
     assert!(
         !clipboard_sets(h.effects()).contains(&bad_link),
         "refused links never reach the clipboard"
@@ -1250,7 +1260,6 @@ fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
     h.wait_until("the hinted ssh link on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&ssh_link).then_some(())
     });
-    wait_toast(&mut h, "Link copied, not opened");
     assert!(
         !h.effects()
             .iter()
@@ -1274,9 +1283,13 @@ fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
     assert!(why.contains("exit status: 3"), "{why}");
 }
 
-/// Neovim with no user config that keeps its files in the test's directory, as an argv.
+/// Neovim with no user config that keeps its files in the test's directory, as an argv. Its
+/// socket is in the directory the test's server looks for Neovim sockets in.
 fn clean_nvim(h: &Harness) -> Vec<String> {
-    let mut argv = vec!["env".to_string()];
+    let mut argv = vec![
+        "env".to_string(),
+        format!("XDG_RUNTIME_DIR={}", h.server_dir().display()),
+    ];
     for var in [
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
@@ -1337,11 +1350,17 @@ fn shift_click_opens_a_path_at_its_line_in_a_neovim_popup() {
         screen.contains("first line") && screen.contains("3,1")
     });
 
-    // A path in the popup itself would replace the editor, so it is refused.
+    // A path in the popup itself goes to the Neovim running there, which stays.
     let (row, col) = h.locate_line("./nested/notes.txt");
     h.click(row, col + 3, 1, shift);
-    wait_toast(&mut h, "Not opened");
-    assert_eq!(h.core().focused_pane, Some(popup), "the editor stays");
+    wait_toast(&mut h, "Opened in Neovim");
+    let still = h
+        .core()
+        .layout
+        .as_ref()
+        .and_then(|l| l.panes.iter().find(|p| p.floating).map(|p| p.pane));
+    assert_eq!(still, Some(popup), "the editor stays");
+    assert_eq!(h.core().focused_pane, Some(popup));
 
     h.type_in_program(":q");
     h.key("enter");
@@ -3353,6 +3372,17 @@ fn ids_in(body: &str) -> std::collections::HashMap<String, PaneId> {
 }
 
 /// Wait for a toast titled `title`, and return its body.
+/// Wait for a `title` toast whose body says `needle`.
+fn wait_toast_saying(h: &mut Harness, title: &str, needle: &str) {
+    h.wait_until(
+        &format!("a {title:?} toast saying {needle:?}"),
+        |core, _| {
+            let toast = core.toast.as_ref()?;
+            (toast.title == title && toast.body.contains(needle)).then_some(())
+        },
+    );
+}
+
 fn wait_toast_body(h: &mut Harness, title: &str) -> String {
     h.wait_until(&format!("a {title:?} toast"), |core, _| {
         let toast = core.toast.as_ref()?;
@@ -7033,4 +7063,151 @@ fn hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present() {
             && payload.contains(r#""col":4"#),
         "{payload}"
     );
+}
+
+/// The `[[open.rules]]`, a Lua opener and `iskra.open` of the scenario below. `@DIR@` is the
+/// directory holding the files.
+const OPEN_RULES_LUA: &str = r#"
+local iskra = require("iskra")
+
+iskra.opener("logs", {
+  ext = { "log" },
+  run = function(t, ctx)
+    if t.name == "skip.log" then
+      return false
+    end
+    iskra.window.toast("Lua opened", t.name .. " from " .. ctx.pane.id)
+  end,
+})
+
+iskra.action("open-shot", function()
+  local r = iskra.open("@DIR@/shot.png")
+  iskra.window.toast("Opened by action", r.rule .. " " .. r.action .. " " .. r.pane.id)
+end)
+
+return {
+  editor = {
+    run = { "sh", "-c", 'echo "EDIT ${0##*/}:$1"; exec cat', "{path}", "{line}" },
+    ["in"] = "split_vertical",
+  },
+  open = {
+    rules = {
+      {
+        name = "tables",
+        ext = { "csv" },
+        run = { "sh", "-c", 'echo "VIEW $0 src=$ISKRA_SOURCE_PANE"; exec cat', "{path}" },
+        ["in"] = "split_horizontal",
+      },
+      {
+        name = "images",
+        ext = { "png" },
+        run = { "sh", "-c", 'echo "IMG $0"; exec sh', "{path}" },
+        ["in"] = "popup",
+      },
+    },
+  },
+  keys = { leader_bindings = { O = "lua:open-shot" } },
+}
+"#;
+
+#[test]
+fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
+    let name = "clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules";
+    let dir = std::env::temp_dir().join(format!("iskra-open-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the files' directory");
+    for file in ["data.csv", "shot.png", "other.png", "app.log", "skip.log"] {
+        std::fs::write(dir.join(file), "x\n").expect("write a file");
+    }
+    let dir = dir.canonicalize().expect("the directory's real path");
+    let at = |file: &str| dir.join(file).display().to_string();
+    let config = OPEN_RULES_LUA.replace("@DIR@", &dir.display().to_string());
+    let mut h = Harness::start_with_lua_config(name, &config, &[]);
+    let shell = h.core().focused_pane.expect("attached");
+    let shift = InputMods {
+        shift: true,
+        ..InputMods::default()
+    };
+    h.type_text(&format!(
+        "cd {} && printf '%s\\n' ./data.csv ./app.log ./skip.log:7\n",
+        dir.display()
+    ));
+    h.wait_line("./skip.log:7");
+
+    // Shift+click: the `tables` rule starts its viewer to the right, told the pane it came from.
+    let (row, col) = h.locate_line("./data.csv");
+    h.click(row, col + 3, 1, shift);
+    let viewer = h.wait_until("a viewer to the right", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let p = layout.panes.iter().find(|p| p.pane != shell)?;
+        (core.focused_pane == Some(p.pane)).then_some(p.pane)
+    });
+    let want = format!("VIEW {} src={}", at("data.csv"), shell.0);
+    h.wait_pane(viewer, "the viewer on the file", |screen| {
+        screen.contains(&want)
+    });
+
+    // Hint OPEN: a Lua opener takes `.log` files...
+    let label = start_hints(&mut h, HintAction::Open, shell, "./app.log");
+    h.type_in_program(&label);
+    wait_toast_saying(&mut h, "Lua opened", &format!("app.log from {}", shell.0));
+
+    // ...unless it declines, and the default, the editor, has it at its line.
+    let label = start_hints(&mut h, HintAction::Open, shell, "./skip.log:7");
+    h.type_in_program(&label);
+    let editor = h.wait_until("the editor below", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let p = layout
+            .panes
+            .iter()
+            .find(|p| p.pane != shell && p.pane != viewer)?;
+        Some(p.pane)
+    });
+    let want = "EDIT skip.log:7";
+    h.wait_pane(editor, "the editor on the file", |screen| {
+        screen.contains(want)
+    });
+
+    // `iskra.open` from an action routes the same way, and says what took the target.
+    h.key("ctrl+b");
+    h.key("O");
+    let said = wait_toast_body(&mut h, "Opened by action");
+    let popup = h.wait_until("the image in a popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        layout.panes.iter().find(|p| p.floating).map(|p| p.pane)
+    });
+    assert_eq!(said, format!("images run {}", popup.0));
+    let want = format!("IMG {}", at("shot.png"));
+    h.wait_pane(popup, "the image viewer", |screen| screen.contains(&want));
+
+    // `iskra open` in the popup (a file manager, say) opening another image replaces it.
+    let config_path = h.core().config_path.display().to_string();
+    let cli = workspace_cli().display().to_string();
+    h.type_in_program(&format!(
+        "ISKRA_CONFIG={config_path} {cli} open {}\n",
+        at("other.png")
+    ));
+    let replaced = h.wait_until("another popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let p = layout.panes.iter().find(|p| p.floating)?;
+        (p.pane != popup).then_some(p.pane)
+    });
+    let want = format!("IMG {}", at("other.png"));
+    h.wait_pane(replaced, "the other image", |screen| screen.contains(&want));
+
+    // A split asked for from the popup splits the tab under it.
+    h.type_in_program(&format!(
+        "ISKRA_CONFIG={config_path} {cli} open --down {}\n",
+        at("data.csv")
+    ));
+    let below = h.wait_until("a new pane in the tab", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let known = [shell, viewer, editor, replaced];
+        let p = layout.panes.iter().find(|p| !known.contains(&p.pane))?;
+        (!p.floating).then_some(p.pane)
+    });
+    let want = format!("VIEW {} src={}", at("data.csv"), replaced.0);
+    h.wait_pane(below, "the viewer the popup asked for", |screen| {
+        screen.contains(&want)
+    });
 }

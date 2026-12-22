@@ -27,14 +27,15 @@ use iskra_proto::{
     ServerMsg, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus,
     WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireHostOp, WireImageEncoding,
     WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireNote, WireOpenOutcome, WirePassthrough, WirePlacement, WireProgressState, WireReply,
-    WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireNote, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
+    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
 #[cfg(test)]
 mod headless;
 mod hosts;
+mod open;
 #[cfg(test)]
 mod scenarios;
 
@@ -60,7 +61,7 @@ use crate::palette::{
 };
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
-use crate::pasted::{Pasted, split_file_uri};
+use crate::pasted::Pasted;
 use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
@@ -80,6 +81,7 @@ use crate::titlebar::{
     ResizeEdge, TitlebarButton,
 };
 use crate::toasts::ToastLog;
+use iskra_config::open::split_file_uri;
 
 /// "Send to agent" request waiting on the server (see `AppCore::start_agent_send`).
 pub struct PendingAgentSend {
@@ -155,28 +157,8 @@ pub enum PendingRequest {
     SpawnCommand(ServerId),
     /// Pinning the session's root directory to the focused pane's cwd (`LocalAction::SetSessionCwd`).
     SetSessionCwd(ServerId),
-    /// The file a clicked path names, to open in the editor.
-    LocateForEditor,
-    /// Querying same-tab panes for an `open` RPC method after `OpenInEditor` returned `NotOpened`.
-    OverviewForHintRpc {
-        server: ServerId,
-        source_pane: PaneId,
-        location: String,
-    },
-    /// The file a hint `OPEN` path names, to dispatch to a pane's `open` RPC method.
-    LocateForHintRpc {
-        server: ServerId,
-        editor_pane: PaneId,
-        location: String,
-    },
-    /// Waiting on a same-tab pane's `open` RPC method for hint `OPEN`.
-    HintOpenRpc {
-        server: ServerId,
-        editor_pane: PaneId,
-        location: String,
-    },
-    /// The sessions of this server, to find the pane a link names.
-    PaneLink(ServerId, PaneId),
+    /// A step of the open with this id (ADR-0031, `open.rs`).
+    Open(u64, open::OpenStep),
 }
 
 /// The window asked another server (or the shown one, after its connection came back) for a
@@ -365,8 +347,8 @@ pub enum HyperlinkFor {
         /// The pane the hints were started from (see [`AppCore::apply_hint_text`]).
         origin: PaneId,
     },
-    /// A click with `[mouse] path_modifier`: open the file it links in the editor.
-    Editor,
+    /// A click with `[mouse] path_modifier`: open what it links, as `[open]` says.
+    Open,
 }
 
 /// A file path the left button went down on with `[mouse] path_modifier` held. It opens when the
@@ -567,9 +549,13 @@ pub struct AppCore {
     /// Requests sent as `ClientMsg::Request`, by id, until their `ServerMsg::Reply` arrives.
     pub pending_requests: HashMap<RequestId, PendingRequest>,
     pub next_request_id: u64,
-    /// Source pane of the latest in-flight `ClientMsg::OpenInEditor` hint open, for `open` RPC
-    /// fallback when no stock Neovim handled it.
-    pending_hint_open: Option<(ServerId, PaneId)>,
+    /// Opens on their way, by id (ADR-0031).
+    open_flows: HashMap<u64, open::OpenFlow>,
+    next_open_flow: u64,
+    /// The Lua openers running, with the open each decides.
+    open_lua_tasks: HashMap<TaskId, u64>,
+    /// How deep in `iskra.open` each opener runs, so one that opens what routes back to it ends.
+    open_task_depth: HashMap<TaskId, u32>,
     /// Notes taken in copy mode, per pane whose text they quote (sent with copy mode `C`): a copy
     /// of the server's, kept current by `ServerMsg::PaneNotes`. Panes without notes have no entry.
     pub reply_notes: HashMap<PaneId, Vec<WireNote>>,
@@ -931,7 +917,10 @@ impl AppCore {
             copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
-            pending_hint_open: None,
+            open_flows: HashMap::new(),
+            next_open_flow: 1,
+            open_lua_tasks: HashMap::new(),
+            open_task_depth: HashMap::new(),
             reply_notes: HashMap::new(),
             pending_note: None,
             notes_sending: HashSet::new(),
@@ -2264,11 +2253,7 @@ impl AppCore {
                     | PendingRequest::SwitchSession(_)
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
-                    | PendingRequest::LocateForEditor
-                    | PendingRequest::OverviewForHintRpc { .. }
-                    | PendingRequest::LocateForHintRpc { .. }
-                    | PendingRequest::HintOpenRpc { .. }
-                    | PendingRequest::PaneLink(..) => true,
+                    | PendingRequest::Open(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
                     self.pending_note = None;
@@ -3355,50 +3340,6 @@ impl AppCore {
                 self.request_redraw();
             }
             ServerMsg::Event(ev) => self.handle_server_event(from, *ev),
-            ServerMsg::EditorOpenResult { outcome, location } => {
-                let pending_source = self
-                    .pending_hint_open
-                    .take_if(|(srv, _)| *srv == from)
-                    .map(|(_, pane)| pane);
-                let preview: String = location.chars().take(48).collect();
-                // What nothing took is copied instead, under a title saying why.
-                let unopened = match outcome {
-                    WireOpenOutcome::Editor(editor) => {
-                        self.send_focus_pane(editor);
-                        self.show_toast("Opened in Neovim", &preview, Duration::from_millis(1400));
-                        None
-                    }
-                    WireOpenOutcome::ChangedDir(_) => {
-                        let dur = Duration::from_millis(1400);
-                        self.show_toast("Changed directory", &preview, dur);
-                        None
-                    }
-                    WireOpenOutcome::ShellBusy => Some("Pane is busy, no cd"),
-                    WireOpenOutcome::NotOpened => {
-                        if let Some(source_pane) = pending_source {
-                            self.request_on(
-                                from,
-                                WireRequest::GetOverview,
-                                PendingRequest::OverviewForHintRpc {
-                                    server: from,
-                                    source_pane,
-                                    location,
-                                },
-                            );
-                            return;
-                        }
-                        Some("No Neovim in this tab")
-                    }
-                };
-                if let Some(title) = unopened {
-                    self.finish_yank(location, true);
-                    self.show_toast(
-                        title,
-                        format!("copied {preview}"),
-                        Duration::from_millis(1800),
-                    );
-                }
-            }
             ServerMsg::AttentionQueue(items) => self.on_attention_queue(from, items),
             ServerMsg::CapturedText { pane, text } => {
                 let mut updated = false;
@@ -3462,6 +3403,7 @@ impl AppCore {
                             | PendingRequest::InboxAction(..)
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
+                            | PendingRequest::Open(..)
                     )
                 });
                 self.pending_hyperlink = None;
@@ -3676,7 +3618,7 @@ impl AppCore {
                             }) => match uri {
                                 Some(uri) => {
                                     self.copy_mode = None;
-                                    self.open_clicked_link(uri);
+                                    self.open_clicked_link(pane, uri);
                                     self.request_redraw();
                                 }
                                 None => {
@@ -3691,15 +3633,15 @@ impl AppCore {
                                 let text = uri.unwrap_or(fallback);
                                 self.apply_hint_text(pane, origin, action, text);
                             }
-                            Some(HyperlinkFor::Editor) => {
-                                if let Some(path) = uri.as_deref().and_then(linked_path) {
-                                    self.locate_for_editor(pane, path);
+                            Some(HyperlinkFor::Open) => {
+                                if let Some(uri) = uri {
+                                    self.open_clicked_link(pane, uri);
                                 }
                             }
                             None => {}
                         }
                     } else if let Some(uri) = uri {
-                        self.open_clicked_link(uri);
+                        self.open_clicked_link(pane, uri);
                     }
                 } else if (self.link_modifier_held() || self.path_modifier_held())
                     && self.last_link_query == Some((pane, row, col))
@@ -4308,28 +4250,7 @@ impl AppCore {
                 PendingRequest::SetSessionCwd(_) => {
                     self.show_toast("Session root not updated", err, Duration::from_secs(3));
                 }
-                PendingRequest::PaneLink(..) => {
-                    self.show_toast("Link not opened", err, Duration::from_millis(2600));
-                }
-                PendingRequest::OverviewForHintRpc { location, .. } => {
-                    let preview: String = location.chars().take(48).collect();
-                    self.finish_yank(location, true);
-                    self.show_toast(
-                        "No Neovim in this tab",
-                        format!("copied {preview}"),
-                        Duration::from_millis(1800),
-                    );
-                }
-                PendingRequest::LocateForHintRpc { location, .. }
-                | PendingRequest::HintOpenRpc { location, .. } => {
-                    let preview: String = location.chars().take(48).collect();
-                    self.finish_yank(location, true);
-                    self.show_toast(
-                        "Not opened",
-                        format!("copied {preview}"),
-                        Duration::from_millis(1800),
-                    );
-                }
+                PendingRequest::Open(id, _) => self.open_unsent(id, err),
                 _ => {}
             }
             return;
@@ -4426,161 +4347,13 @@ impl AppCore {
                 }
                 _ => {}
             },
-            PendingRequest::LocateForEditor => match reply {
-                WireReply::Located { path, line, col } => {
-                    let editor = &self.config.editor;
-                    let (argv, target) = (editor.command_for(&path, line, col), editor.target);
-                    self.spawn_command(argv, target);
-                }
-                WireReply::Error { message } => {
-                    self.show_toast("Not opened", message, Duration::from_millis(2600));
-                }
-                _ => {}
-            },
-            PendingRequest::OverviewForHintRpc {
-                server,
-                source_pane,
-                location,
-            } => match reply {
-                WireReply::Overview(sessions) => {
-                    if let Some(editor_pane) =
-                        find_same_tab_rpc_pane_in(&sessions, source_pane, "open")
-                    {
-                        self.request_on(
-                            server,
-                            WireRequest::LocatePath {
-                                pane: source_pane,
-                                location: location.clone(),
-                            },
-                            PendingRequest::LocateForHintRpc {
-                                server,
-                                editor_pane,
-                                location,
-                            },
-                        );
-                    } else {
-                        let preview: String = location.chars().take(48).collect();
-                        self.finish_yank(location, true);
-                        self.show_toast(
-                            "No Neovim in this tab",
-                            format!("copied {preview}"),
-                            Duration::from_millis(1800),
-                        );
-                    }
-                }
-                _ => {
-                    let preview: String = location.chars().take(48).collect();
-                    self.finish_yank(location, true);
-                    self.show_toast(
-                        "No Neovim in this tab",
-                        format!("copied {preview}"),
-                        Duration::from_millis(1800),
-                    );
-                }
-            },
-            PendingRequest::LocateForHintRpc {
-                server,
-                editor_pane,
-                location,
-            } => match reply {
-                WireReply::Located { path, line, col } => {
-                    let params_json = encode_open_rpc_params(&path, line, col);
-                    self.request_on(
-                        server,
-                        WireRequest::CallPaneMethod {
-                            pane: editor_pane,
-                            method: "open".to_string(),
-                            params_json,
-                        },
-                        PendingRequest::HintOpenRpc {
-                            server,
-                            editor_pane,
-                            location,
-                        },
-                    );
-                }
-                _ => {
-                    let preview: String = location.chars().take(48).collect();
-                    self.finish_yank(location, true);
-                    self.show_toast(
-                        "Not opened",
-                        format!("copied {preview}"),
-                        Duration::from_millis(1800),
-                    );
-                }
-            },
-            PendingRequest::HintOpenRpc {
-                server,
-                editor_pane,
-                location,
-            } => match reply {
-                WireReply::PaneRpcResult(iskra_proto::WirePaneRpcResult::Ok { .. }) => {
-                    let preview: String = location.chars().take(48).collect();
-                    if server == self.servers.shown {
-                        self.send_focus_pane(editor_pane);
-                    }
-                    self.show_toast("Opened in editor", &preview, Duration::from_millis(1400));
-                }
-                _ => {
-                    let preview: String = location.chars().take(48).collect();
-                    self.finish_yank(location, true);
-                    self.show_toast(
-                        "Not opened",
-                        format!("copied {preview}"),
-                        Duration::from_millis(1800),
-                    );
-                }
-            },
-            PendingRequest::PaneLink(server, pane) => match reply {
-                WireReply::Overview(sessions) => self.follow_pane_link(server, pane, &sessions),
-                WireReply::Error { message } => {
-                    self.show_toast("Link not opened", message, Duration::from_millis(2600));
-                }
-                _ => {}
-            },
+            PendingRequest::Open(id, step) => self.open_reply(id, step, reply),
         }
     }
 
-    /// Open `uri`, shown in a pane of the shown server: go to the pane it names, or hand it to
-    /// the desktop. `false` when it is neither's.
-    fn open_link(&mut self, uri: &str) -> bool {
-        if let Some(pane) = links::linked_pane(uri) {
-            self.request(
-                WireRequest::GetOverview,
-                PendingRequest::PaneLink(self.servers.shown, pane),
-            );
-            return true;
-        }
-        if !links::is_openable_url(uri) {
-            return false;
-        }
-        self.effects.push(PlatformEffect::OpenUrl(uri.to_string()));
-        let preview: String = uri.chars().take(48).collect();
-        self.show_toast("Opened URL", preview, Duration::from_millis(1600));
-        true
-    }
-
-    /// Open the clicked link `uri`. One that no program is trusted with (`javascript:`, an
-    /// application's own scheme) goes on the clipboard instead.
-    fn open_clicked_link(&mut self, uri: String) {
-        if self.open_link(&uri) {
-            return;
-        }
-        if links::has_hidden_chars(&uri) {
-            self.show_toast(
-                "Link not opened",
-                "its address has blanks or control characters in it",
-                Duration::from_millis(2600),
-            );
-            return;
-        }
-        let preview: String = uri.chars().take(48).collect();
-        self.show_toast(
-            "Link copied, not opened",
-            preview,
-            Duration::from_millis(2600),
-        );
-        self.set_clipboard_text(uri);
+    /// Open the link `uri` shown in `pane` as `[open]` says.
+    fn open_clicked_link(&mut self, pane: PaneId, uri: String) {
+        self.open_shown(open::OpenStart::new(uri, pane));
     }
 
     /// The desktop did not open `url` ([`PlatformEffect::OpenUrl`]), for `reason`.
@@ -5063,6 +4836,7 @@ impl AppCore {
             WireReply::ExtractedText { .. }
             | WireReply::CommandOutputs { .. }
             | WireReply::PromptRow { .. }
+            | WireReply::OpenResult(_)
             | WireReply::PaneCreated { .. }
             | WireReply::CapturedText { .. }
             | WireReply::Overview(_)
@@ -5528,7 +5302,7 @@ impl AppCore {
             CopyCommand::HintOpen { text, is_url } => {
                 if is_url {
                     self.copy_mode = None;
-                    self.open_clicked_link(text);
+                    self.open_clicked_link(pane, text);
                     self.request_redraw();
                 } else {
                     self.apply_hint_text(pane, pane, HintAction::Open, text);
@@ -5647,7 +5421,7 @@ impl AppCore {
             });
         } else if action == HintAction::Open && target.hint_kind == Some(HintKind::Url) {
             self.copy_mode = None;
-            self.open_clicked_link(target.text);
+            self.open_clicked_link(pane, target.text);
             self.request_redraw();
         } else {
             self.apply_hint_text(pane, origin, action, target.text);
@@ -5687,20 +5461,11 @@ impl AppCore {
             }
             HintAction::Open => {
                 self.copy_mode = None;
-                if self.open_link(&text) {
-                    // A pane of this window, or the desktop, has it.
-                } else if text.contains('/') {
-                    // File and Nix store paths: a file goes to this tab's Neovim (or a same-tab
-                    // pane registering `open` RPC), a directory is entered with `cd` in `origin`.
-                    // The reply focuses the editor, or falls back to yanking (`EditorOpenResult`).
-                    self.pending_hint_open = Some((self.servers.shown, shown_in));
-                    self.send(&ClientMsg::OpenInEditor {
-                        pane: shown_in,
-                        location: text,
-                        cd_pane: origin,
-                    });
-                } else {
-                    self.finish_yank(text, true);
+                if !text.is_empty() {
+                    // `[open]` decides; `use = "cd"` types into `origin`.
+                    let mut start = open::OpenStart::new(text, shown_in);
+                    start.cd_pane = origin;
+                    self.open_shown(start);
                 }
                 self.request_redraw();
             }
@@ -7097,36 +6862,17 @@ impl AppCore {
         flash::plain_path_at(frame, row, col).map(|(_, _, path)| PressedPath::Shown(path))
     }
 
-    /// Open the path clicked in `pane` in a new pane running the editor (`[editor]`).
+    /// Open the path clicked in `pane` as `[open]` says.
     fn open_clicked_path(&mut self, pane: PaneId, path: PressedPath) {
-        // A popup takes the place of the one that is open, and the program in it would end: it
-        // may be the editor itself, with changes not saved.
-        if self.config.editor.target == CommandTarget::Popup && self.has_floating_popup() {
-            self.show_toast(
-                "Not opened",
-                "close this popup first",
-                Duration::from_millis(2600),
-            );
-            return;
-        }
         match path {
-            PressedPath::Shown(location) => self.locate_for_editor(pane, location),
+            PressedPath::Shown(location) => self.open_shown(open::OpenStart::new(location, pane)),
             PressedPath::Linked { row, col } => self.resolve_hyperlink(PendingHyperlink {
                 pane,
                 row,
                 col,
-                purpose: HyperlinkFor::Editor,
+                purpose: HyperlinkFor::Open,
             }),
         }
-    }
-
-    /// Ask the server which file `location`, shown in `pane`, names. The editor starts on the
-    /// reply.
-    fn locate_for_editor(&mut self, pane: PaneId, location: String) {
-        self.request(
-            WireRequest::LocatePath { pane, location },
-            PendingRequest::LocateForEditor,
-        );
     }
 
     /// Start `argv` in a new pane where `target` says. The pane gets `ISKRA_SOURCE_PANE`, the pane
@@ -7257,10 +7003,23 @@ impl AppCore {
             Step::Finished => {
                 self.lua_task_server.remove(&task);
             }
+            Step::Opened(outcome) => {
+                self.lua_task_server.remove(&task);
+                self.opener_decided(task, Ok(outcome));
+            }
+            Step::Failed(message) if self.open_lua_tasks.contains_key(&task) => {
+                self.lua_task_server.remove(&task);
+                eprintln!("iskra-gui: Lua opener error: {message}");
+                self.opener_decided(task, Err(message));
+            }
             Step::Failed(message) => {
                 self.lua_task_server.remove(&task);
                 eprintln!("iskra-gui: Lua error: {message}");
                 self.show_toast("Lua error", message, Duration::from_secs(5));
+            }
+            Step::Waiting(HostRequest::Open(req)) => {
+                let server = task_server;
+                self.lua_open(task, server, req);
             }
             Step::Waiting(HostRequest::Server(request)) => {
                 // A run asks the server that was shown when it started, also after the window
@@ -7400,6 +7159,12 @@ impl AppCore {
         }
         self.lua = runtime;
         self.lua_generation += 1;
+        // Opens waiting on an opener of the replaced state end with it.
+        let deciding: Vec<(TaskId, u64)> = self.open_lua_tasks.drain().collect();
+        self.open_task_depth.clear();
+        for (task, _) in deciding {
+            self.opener_decided(task, Err("the config was reloaded".to_string()));
+        }
         self.pending_requests
             .retain(|_, r| !matches!(r, PendingRequest::Lua(_)));
         self.lua_task_server.clear();
@@ -7943,7 +7708,7 @@ impl AppCore {
                         .get(&pane)
                         .and_then(|f| flash::plain_url_at(f, row, col))
                     {
-                        self.open_clicked_link(url);
+                        self.open_clicked_link(pane, url);
                         return;
                     }
                 }
@@ -8330,52 +8095,4 @@ pub fn active_button_from_mask(mask: u8) -> Option<WireMouseButton> {
     } else {
         None
     }
-}
-
-fn find_same_tab_rpc_pane_in(
-    sessions: &[iskra_proto::SessionOverview],
-    source_pane: PaneId,
-    method: &str,
-) -> Option<PaneId> {
-    for session in sessions {
-        for tab in &session.tabs {
-            if !tab.panes.iter().any(|p| p.id == source_pane) {
-                continue;
-            }
-            let ordered = tab
-                .panes
-                .iter()
-                .filter(|p| p.id != source_pane)
-                .chain(tab.panes.iter().filter(|p| p.id == source_pane));
-            for pane in ordered {
-                if pane.rpc_methods.iter().any(|m| m == method) {
-                    return Some(pane.id);
-                }
-            }
-            return None;
-        }
-    }
-    None
-}
-
-fn encode_open_rpc_params(path: &str, line: u32, col: u32) -> String {
-    let mut out = String::with_capacity(path.len() + 48);
-    out.push_str(r#"{"path":""#);
-    for ch in path.chars() {
-        match ch {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r#"\\"#),
-            '\n' => out.push_str(r#"\n"#),
-            '\r' => out.push_str(r#"\r"#),
-            '\t' => out.push_str(r#"\t"#),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    use std::fmt::Write as _;
-    let _ = write!(out, r#"","line":{line},"col":{col}}}"#);
-    out
 }

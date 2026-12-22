@@ -102,16 +102,34 @@ return {
   mouse = {
     -- The modifier to hold while clicking a link to open it: "ctrl", "alt", "shift" or "super".
     link_modifier = "ctrl",
-    -- The same for a file path, which opens in `editor`; or "none".
+    -- The same for a file path, which opens as `open` says; or "none".
     path_modifier = "shift",
   },
 
-  -- What a clicked file path opens in. `{path}`, `{line}` and `{col}` in `run` are replaced;
-  -- without them `+<line>` and the path are added at the end.
+  -- The editor `use = "editor"` starts when no pane of the tab takes the file. `{path}`, `{line}`
+  -- and `{col}` in `run` are replaced; without them `+<line>` and the path are added at the end.
   editor = {
     run = "nvim",
     -- "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
     ["in"] = "popup",
+  },
+
+  -- Where `iskra open`, Shift+click on a path, hint OPEN, Ctrl+click on a link and
+  -- `iskra.open(...)` send a file, directory or address. `rules` are tried in order (rules
+  -- registered with `iskra.opener` first); when none matches, the defaults decide. Built-ins:
+  -- "editor" (a pane serving `open`, a Neovim of the tab, else `editor`), "editor_spawn",
+  -- "cd", "desktop" (xdg-open) and "yank". The full list of keys and placeholders is in
+  -- config.default.toml and docs/configuration.md.
+  open = {
+    default_file = { use = "editor" },
+    default_dir = { use = "cd" },
+    default_uri = { use = "desktop" },
+    -- A popup route while a popup is open replaces it; false refuses instead.
+    replace_popup = true,
+    -- rules = {
+    --   { name = "csv", ext = { "csv", "tsv" }, run = { "vd", "{path}" }, ["in"] = "split_horizontal" },
+    --   { name = "images", ext = { "png", "jpg" }, run = { "kitten", "icat", "--hold", "{path}" }, ["in"] = "popup" },
+    -- },
   },
 
   flash = {
@@ -195,6 +213,20 @@ return {
 --   run = function(ctx)
 --     local tab = iskra.new_tab({ name = "work", cwd = ctx.cwd })
 --     tab.pane:split("horizontal", { ratio = 0.6, env = { AGENT_PANE = tab.pane.id } })
+--   end,
+-- })
+--
+-- An opener decides in Lua: return false to let the next rule have the target, an action table
+-- ({ run = {...}, ["in"] = "tab" }, { use = "yank" }, ...) to have it carried out, or nothing
+-- once it opened the target itself.
+--
+-- iskra.opener("logs", {
+--   ext = { "log" },
+--   run = function(target, ctx)
+--     if target.dir:find("/var/log/", 1, true) == 1 then
+--       return { run = { "lnav", "{path}" }, ["in"] = "tab" }
+--     end
+--     return false
 --   end,
 -- })
 --

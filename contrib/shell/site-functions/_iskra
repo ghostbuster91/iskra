@@ -219,6 +219,28 @@ _iskra_do() {
     '*:script argument:_default'
 }
 
+_iskra_open() {
+  local -a placement=(--right --down --tab --popup)
+  _arguments \
+    '(-n --dry-run)'{-n,--dry-run}'[say where it would open, open nothing]' \
+    '--json[print the result as JSON]' \
+    '--list[list the open rules and defaults]' \
+    '(-b --background)'{-b,--background}'[leave the focus where it is]' \
+    "($placement)--right[open to the right of the source pane]" \
+    "($placement)--down[open below the source pane]" \
+    "($placement)--tab[open in a new tab]" \
+    "($placement)--popup[open in the popup]" \
+    '(-p --pane)'{-p,--pane}'[the pane it is opened from]:pane id: ' \
+    '--cwd[directory a relative path is resolved against]:directory:_files -/' \
+    '--line[line to open at]:line: ' \
+    '--col[column to open at]:column: ' \
+    '--rule[use the rule of this name]:rule name: ' \
+    '--ratio[split ratio, 0.1 to 0.9]:ratio: ' \
+    '--width[popup width in percent]:percent: ' \
+    '--height[popup height in percent]:percent: ' \
+    '1:path or address:_files'
+}
+
 _iskra_projects() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
@@ -401,7 +423,7 @@ _iskra() {
       # `skill::tests` checks this list, and the subcommand ones above, against the CLI's usage text.
       local -a verbs=(
         attach remote connect-host disconnect-host ensure-server ls layout status set-status set-agent-session set-turn editor
-        fork review handoff attention inbox ask-human mail pane wait events input pick ui new-session
+        fork review handoff attention inbox ask-human mail pane open wait events input pick ui new-session
         turns set-session-cwd projects resize-session new-tab select-tab rename-tab close-tab move-tab
         split swap equalize zoom focus resize close-pane popup close-popup send send-keys capture
         layout-apply wt skill theme do reload-config config trust untrust kill-session daemons
@@ -419,6 +441,7 @@ _iskra() {
         projects) _iskra_projects ;;
         mail) _iskra_mail ;;
         pane) _iskra_pane ;;
+        open) _iskra_open ;;
         *) _default ;;
       esac
       ;;

@@ -10,6 +10,7 @@ mod harness;
 mod inbox;
 mod json;
 mod lua_do;
+mod open;
 mod pane;
 mod projects;
 mod remote;
@@ -174,7 +175,7 @@ fn rpc_with_timeout(
     }
 }
 
-fn env_session() -> Option<String> {
+pub(crate) fn env_session() -> Option<String> {
     std::env::var("ISKRA_SESSION")
         .ok()
         .filter(|s| !s.is_empty())
@@ -650,6 +651,10 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear)  Report the agent conversation a pane runs\n  \
            iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
+           iskra open <target> [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [-b] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say
+  \
+           iskra open --list [--json]               List the [open] rules and defaults
+  \
            iskra editor reveal (<path>[:line] [--line N] [--end-line M] [--flash] [--no-flash] [--force] [--pane ID] [--json] | --from-claude-hook [--pane ID] [--no-flash])  Reveal a file/range in a same-tab Neovim (follow mode)\n  \
            iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b] [--json]  Fork a pane's agent conversation into a new pane\n  \
            iskra fork [pane] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab (--or-new: fresh worktree + agent if the pane has none; --new: always fresh)\n  \
@@ -2969,6 +2974,7 @@ fn main() {
         }
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
         Some("do") => lua_do::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
+        Some("open") => open::run(&socket, &args[1..]),
         Some("projects") => projects::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("set-session-cwd") => {
             const SET_CWD_USAGE: &str =

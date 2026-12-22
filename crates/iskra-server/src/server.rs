@@ -537,8 +537,8 @@ struct EditorJob {
 
 /// What to do with the location of an [`EditorJob`].
 enum EditorTask {
-    /// Open it, in a directory's case by `cd` in this pane.
-    Open { cd_pane: PaneId },
+    /// Open it, in a directory's case by `cd` in this pane, and answer this request.
+    Open { id: RequestId, cd_pane: PaneId },
     /// Only find it, and answer this request.
     Locate { id: RequestId },
 }
@@ -550,9 +550,9 @@ struct EditorJobDone {
 
 enum EditorOutcome {
     Opened {
+        id: RequestId,
         cd_pane: PaneId,
         target: Option<crate::nvim::OpenTarget>,
-        location: String,
     },
     Located {
         id: RequestId,
@@ -1829,6 +1829,15 @@ impl ServerState {
             ClientMsg::Request {
                 id,
                 request:
+                    WireRequest::OpenInEditor {
+                        pane,
+                        location,
+                        cd_pane,
+                    },
+            } => self.dispatch_open_in_editor(client_id, id, pane, &location, cd_pane),
+            ClientMsg::Request {
+                id,
+                request:
                     WireRequest::CallPaneMethod {
                         pane,
                         method,
@@ -2845,13 +2854,6 @@ impl ServerState {
                 }
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
-            ClientMsg::OpenInEditor {
-                pane,
-                location,
-                cd_pane,
-            } => {
-                self.dispatch_open_in_editor(client_id, pane, location, cd_pane);
-            }
             ClientMsg::FindEditor { pane } => {
                 self.handle_find_editor(client_id, pane);
             }
@@ -3810,7 +3812,9 @@ impl ServerState {
                     Err(message) => error(message),
                 }
             }
-            WireRequest::LocatePath { .. } | WireRequest::CallPaneMethod { .. } => {
+            WireRequest::LocatePath { .. }
+            | WireRequest::OpenInEditor { .. }
+            | WireRequest::CallPaneMethod { .. } => {
                 error("only answered as a request of its own".to_string())
             }
         }
@@ -3888,6 +3892,7 @@ impl ServerState {
             | WireRequest::ReadMail { .. }
             | WireRequest::DismissMail { .. }
             | WireRequest::LocatePath { .. }
+            | WireRequest::OpenInEditor { .. }
             | WireRequest::SwitchSession { .. }
             | WireRequest::SetPaneState { .. }
             | WireRequest::GetPaneCaps { .. }
@@ -6143,29 +6148,25 @@ impl ServerState {
     fn dispatch_open_in_editor(
         &mut self,
         client_id: ClientId,
+        id: RequestId,
         pane: PaneId,
-        location: String,
+        location: &str,
         cd_pane: PaneId,
     ) {
         let queued = self
-            .build_open_in_editor_request(pane, &location)
+            .build_open_in_editor_request(pane, location)
             .zip(self.ensure_editor_worker())
             .is_some_and(|(req, tx)| {
                 tx.try_send(EditorJob {
                     client_id,
-                    task: EditorTask::Open { cd_pane },
+                    task: EditorTask::Open { id, cd_pane },
                     req,
                 })
                 .is_ok()
             });
         if !queued {
-            self.send_to_client(
-                client_id,
-                &ServerMsg::EditorOpenResult {
-                    outcome: WireOpenOutcome::NotOpened,
-                    location,
-                },
-            );
+            let reply = WireReply::OpenResult(WireOpenOutcome::NotOpened);
+            self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
         }
     }
 
@@ -6204,23 +6205,31 @@ impl ServerState {
     fn finish_editor_job(&mut self, done: EditorJobDone) {
         let msg = match done.outcome {
             EditorOutcome::Opened {
+                id,
                 cd_pane,
                 target,
-                location,
-            } => ServerMsg::EditorOpenResult {
-                outcome: match target {
+            } => ServerMsg::Reply {
+                id,
+                reply: WireReply::OpenResult(match target {
                     Some(crate::nvim::OpenTarget::Editor(pane)) => WireOpenOutcome::Editor(pane),
                     Some(crate::nvim::OpenTarget::Directory(dir)) => self.cd_pane(cd_pane, &dir),
                     None => WireOpenOutcome::NotOpened,
-                },
-                location,
+                }),
             },
             EditorOutcome::Located { id, found } => ServerMsg::Reply {
                 id,
                 reply: match found {
-                    Ok(crate::nvim::Located { path, line, col }) => {
-                        WireReply::Located { path, line, col }
-                    }
+                    Ok(crate::nvim::Located {
+                        path,
+                        line,
+                        col,
+                        is_dir,
+                    }) => WireReply::Located {
+                        path,
+                        line,
+                        col,
+                        is_dir,
+                    },
                     Err(message) => WireReply::Error { message },
                 },
             },
@@ -6251,15 +6260,13 @@ impl ServerState {
     fn same_tab_editor_candidates(&self, pane: PaneId) -> Option<SameTabEditors> {
         let src = self.panes.get(&pane)?;
         let session = self.sessions.get(&src.session_id)?;
-        let tab = session
-            .tabs
-            .iter()
-            .find(|t| t.tree.contains(pane))
-            .unwrap_or_else(|| session.active_tab());
-        let candidates: Vec<WireEditorCandidate> = tab
-            .tree
-            .panes()
+        let home = session.tabs.iter().find(|t| t.tree.contains(pane));
+        // A popup is over the active tab; the editor it runs comes first.
+        let tab = home.unwrap_or_else(|| session.active_tab());
+        let floating = home.is_none().then_some(pane);
+        let candidates: Vec<WireEditorCandidate> = floating
             .into_iter()
+            .chain(tab.tree.panes())
             .filter_map(|cand| {
                 let p = self.panes.get(&cand)?;
                 let fg_pgid = p.pty.foreground_pgid()?;
@@ -6354,10 +6361,10 @@ impl ServerState {
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     let outcome = match job.task {
-                        EditorTask::Open { cd_pane } => EditorOutcome::Opened {
+                        EditorTask::Open { id, cd_pane } => EditorOutcome::Opened {
+                            id,
                             cd_pane,
                             target: crate::nvim::run_open_in_editor(&job.req),
-                            location: job.req.location,
                         },
                         EditorTask::Locate { id } => EditorOutcome::Located {
                             id,
@@ -8740,6 +8747,64 @@ mod tests {
     }
 
     #[test]
+    fn a_located_path_says_whether_it_is_a_directory() {
+        let srv = TestServer::start();
+        let root = srv.dir().join("located");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let mut ctl = srv.connect();
+        let mut rpc = |msg: ClientMsg| {
+            write_frame_blocking(&mut ctl, &msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        let pane = match rpc(ClientMsg::NewSession {
+            name: "loc".into(),
+            cols: 80,
+            rows: 24,
+            cwd: Some(root.clone()),
+            command: Vec::new(),
+            pinned: false,
+            hidden: true,
+        }) {
+            Some(ServerMsg::PaneCreated { pane, .. }) => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let mut locate = |location: &str| match rpc(ClientMsg::Request {
+            id: RequestId(7),
+            request: WireRequest::LocatePath {
+                pane,
+                location: location.to_string(),
+            },
+        }) {
+            Some(ServerMsg::Reply { id, reply }) => {
+                assert_eq!(id, RequestId(7));
+                reply
+            }
+            other => panic!("expected a reply, got {other:?}"),
+        };
+        assert_eq!(
+            locate("./src"),
+            WireReply::Located {
+                path: format!("{root}/src"),
+                line: 0,
+                col: 0,
+                is_dir: true,
+            }
+        );
+        assert_eq!(
+            locate("src/main.rs:3:2"),
+            WireReply::Located {
+                path: format!("{root}/src/main.rs"),
+                line: 3,
+                col: 2,
+                is_dir: false,
+            }
+        );
+        assert!(matches!(locate("src/nope.rs"), WireReply::Error { .. }));
+    }
+
+    #[test]
     fn a_hinted_directory_is_only_entered_at_a_shell_prompt() {
         let srv = TestServer::start();
         let mut ctl = srv.connect();
@@ -8797,14 +8862,20 @@ mod tests {
             });
         }
         let open_dir_in = |rpc: &mut dyn FnMut(ClientMsg) -> Option<ServerMsg>, cd_pane| match rpc(
-            ClientMsg::OpenInEditor {
-                pane: shell,
-                location: dir.clone(),
-                cd_pane,
+            ClientMsg::Request {
+                id: RequestId(1),
+                request: WireRequest::OpenInEditor {
+                    pane: shell,
+                    location: dir.clone(),
+                    cd_pane,
+                },
             },
         ) {
-            Some(ServerMsg::EditorOpenResult { outcome, .. }) => outcome,
-            other => panic!("expected EditorOpenResult, got {other:?}"),
+            Some(ServerMsg::Reply {
+                reply: WireReply::OpenResult(outcome),
+                ..
+            }) => outcome,
+            other => panic!("expected OpenResult, got {other:?}"),
         };
 
         assert_eq!(

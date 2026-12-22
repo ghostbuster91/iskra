@@ -11,14 +11,15 @@
 //! What only changes the window (`iskra.window.*`) never waits: it is queued as a
 //! [`WindowCommand`] for the GUI to carry out after the step.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
+use iskra_config::open::{OpenAction, ResolvedTarget};
 use iskra_config::theme_file::resolve_theme;
 use iskra_config::{
-    ChromeOverrides, Config, ConfigAction, NamedLuaAction, ThemePalette, parse_action,
-    split_shell_words, value,
+    ChromeOverrides, CommandTarget, Config, ConfigAction, NamedLuaAction, ThemePalette,
+    parse_action, split_shell_words, value,
 };
 use iskra_proto::{
     PaneId, PaneOverview, SessionOverview, SplitAxis, TabId, WireAgentState, WireAgentStatus,
@@ -35,6 +36,7 @@ use crate::sandbox::{Running, Shared, describe, located};
 /// Registry keys of the Lua state.
 const ACTIONS_KEY: &str = "iskra.actions";
 const HANDLERS_KEY: &str = "iskra.handlers";
+const OPENERS_KEY: &str = "iskra.openers";
 const PANE_KEY: &str = "iskra.Pane";
 const TAB_KEY: &str = "iskra.Tab";
 
@@ -66,6 +68,46 @@ pub struct ActionContext {
     /// `(id, slot, name)`.
     pub tab: Option<(u64, usize, String)>,
     pub pane: Option<PaneInfo>,
+}
+
+impl ActionContext {
+    /// The context of `pane`, as the `sessions` of its server describe it: its session, its tab
+    /// (none for the floating popup) and what runs in it.
+    pub fn of_pane(sessions: &[SessionOverview], pane: PaneId) -> Self {
+        for s in sessions {
+            let found = s.tabs.iter().find_map(|t| {
+                let p = t.panes.iter().find(|p| p.id == pane)?;
+                Some((Some((t.id.0, t.index, t.name.clone())), p))
+            });
+            let found = found.or_else(|| {
+                s.floating
+                    .as_ref()
+                    .filter(|p| p.id == pane)
+                    .map(|p| (None, p))
+            });
+            if let Some((tab, p)) = found {
+                return Self {
+                    session: Some((s.id.0, s.name.clone())),
+                    session_cwd: s.cwd.clone(),
+                    tab,
+                    pane: Some(PaneInfo {
+                        id: pane.0,
+                        title: p.title.clone(),
+                        cwd: p.cwd.clone(),
+                        foreground: p.process.clone(),
+                        agent: p.agent.clone(),
+                    }),
+                };
+            }
+        }
+        Self {
+            pane: Some(PaneInfo {
+                id: pane.0,
+                ..PaneInfo::default()
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 /// What is known about a pane, given to an action as its `Pane` handle's fields.
@@ -184,6 +226,56 @@ pub struct EventSub {
     pub timeout: Option<Duration>,
 }
 
+/// `iskra.open(target, opts)`: route `target` through `[open]` as `iskra open` would.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenRequest {
+    pub target: String,
+    /// The pane it is opened from: relative paths resolve against its directory, and a split
+    /// splits it. The host's own when `None`.
+    pub pane: Option<PaneId>,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+    /// Where a pane the route starts goes, over what the rule says.
+    pub placement: Option<CommandTarget>,
+    pub focus: Option<bool>,
+    /// Use the rule of this name, matched or not.
+    pub rule: Option<String>,
+}
+
+/// What became of an [`OpenRequest`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenReport {
+    /// The rule that took it; `None` for a default.
+    pub rule: Option<String>,
+    /// `"run"`, `"editor"`, `"rpc"`, `"desktop"`, `"cd"`, `"yank"`, `"focus"` or `"lua"`.
+    pub action: String,
+    /// The pane that opened it, started or reused, when one did.
+    pub pane: Option<PaneId>,
+}
+
+/// What a Lua opener (`iskra.opener`) decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenerOutcome {
+    /// It declined (`return false`): the rules after its own are tried.
+    Pass,
+    /// It opened the target itself.
+    Handled,
+    /// It answered with what to do (`return { run = ..., ["in"] = "popup" }`).
+    Route(OpenAction),
+}
+
+/// What an opener gets as its second argument, besides the target.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenerContext {
+    /// The session, tab and pane it was opened from.
+    pub action: ActionContext,
+    /// Whether what it opens should take the focus.
+    pub focus: bool,
+    /// Whether a window runs it: `false` under `iskra open`, where `iskra.window.*` has no
+    /// window to change.
+    pub has_window: bool,
+}
+
 /// What a waiting action or script asks of the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostRequest {
@@ -197,6 +289,8 @@ pub enum HostRequest {
     OpenEvents(EventSub),
     /// Read the next event from an open stream (`iskra do` only); resume with [`Resume::Event`].
     NextEvent { sub_id: u64 },
+    /// Open a target through `[open]`; resume with [`Resume::Opened`].
+    Open(OpenRequest),
 }
 
 /// The answer an action or script waited for.
@@ -207,6 +301,7 @@ pub enum Resume {
     Wait(WaitOutcome),
     EventSub(u64),
     Event(Option<WireEvent>),
+    Opened(OpenReport),
 }
 
 /// Where a run of an action got to.
@@ -215,6 +310,8 @@ pub enum Step {
     /// Waiting for this; resume it with the answer ([`LuaRuntime::resume`]).
     Waiting(HostRequest),
     Finished,
+    /// A Lua opener ([`LuaRuntime::start_opener`]) ended with this decision.
+    Opened(OpenerOutcome),
     /// It raised an error: the message, with the file and line.
     Failed(String),
 }
@@ -286,6 +383,8 @@ enum Answer {
     Wait,
     EventSub,
     Event,
+    /// `{ rule, action, pane }`.
+    Opened,
 }
 
 /// A request an action yields: what to ask, and how to read the answer.
@@ -302,6 +401,8 @@ pub struct LuaRuntime {
     shared: Rc<Shared>,
     /// The runs waiting for an answer, with how to read it.
     waiting: HashMap<TaskId, (Thread, Answer)>,
+    /// The runs that are openers: what they return is their decision.
+    opener_tasks: HashSet<TaskId>,
 }
 
 impl std::fmt::Debug for LuaRuntime {
@@ -318,6 +419,56 @@ impl LuaRuntime {
             lua,
             shared,
             waiting: HashMap::new(),
+            opener_tasks: HashSet::new(),
+        }
+    }
+
+    /// The names of the openers registered with `iskra.opener`, in order.
+    pub fn openers(&self) -> Vec<String> {
+        self.shared.openers.borrow().clone()
+    }
+
+    /// Whether `iskra.opener` registered any opener.
+    pub fn has_openers(&self) -> bool {
+        !self.shared.openers.borrow().is_empty()
+    }
+
+    /// The rules of openers registered with match fields, each naming its opener (`lua`).
+    pub(crate) fn opener_rules(&self) -> Vec<value::Table> {
+        self.shared.opener_rules.borrow().clone()
+    }
+
+    /// Start a run of the opener `name` as `task` for `target`, up to its first wait. It ends
+    /// in [`Step::Opened`] with what it decided.
+    pub fn start_opener(
+        &mut self,
+        task: TaskId,
+        name: &str,
+        target: &ResolvedTarget,
+        ctx: &OpenerContext,
+    ) -> Step {
+        let started = (|| {
+            let openers: Table = self.lua.named_registry_value(OPENERS_KEY)?;
+            let Some(run) = openers.get::<Option<Function>>(name)? else {
+                return Ok(None);
+            };
+            let thread = self.lua.create_thread(run)?;
+            let target = target_table(&self.lua, target)?;
+            let ctx_table = context_table(&self.lua, &ctx.action)?;
+            ctx_table.set("focus", ctx.focus)?;
+            ctx_table.set("has_window", ctx.has_window)?;
+            Ok::<_, mlua::Error>(Some((
+                thread,
+                (target, ctx_table).into_lua_multi(&self.lua)?,
+            )))
+        })();
+        match started {
+            Ok(Some((thread, args))) => {
+                self.opener_tasks.insert(task);
+                self.step(task, thread, args)
+            }
+            Ok(None) => Step::Failed(format!("no Lua opener is named `{name}`")),
+            Err(e) => Step::Failed(describe(&e)),
         }
     }
 
@@ -481,6 +632,7 @@ impl LuaRuntime {
     /// Give up on `task`: it never resumes.
     pub fn cancel(&mut self, task: TaskId) {
         self.waiting.remove(&task);
+        self.opener_tasks.remove(&task);
     }
 
     /// What the steps run so far asked of the window, in order.
@@ -499,8 +651,19 @@ impl LuaRuntime {
         let resumed = thread.resume::<MultiValue>(args);
         self.shared.in_action.set(false);
         let yielded = match resumed {
-            Err(e) => return Step::Failed(describe(&e)),
-            Ok(_) if thread.status() != ThreadStatus::Resumable => return Step::Finished,
+            Err(e) => {
+                self.opener_tasks.remove(&task);
+                return Step::Failed(describe(&e));
+            }
+            Ok(values) if thread.status() != ThreadStatus::Resumable => {
+                if !self.opener_tasks.remove(&task) {
+                    return Step::Finished;
+                }
+                return match opener_outcome(&self.shared, values) {
+                    Ok(outcome) => Step::Opened(outcome),
+                    Err(e) => Step::Failed(e),
+                };
+            }
             Ok(values) => values,
         };
         let pending = match yielded.into_iter().next() {
@@ -512,7 +675,10 @@ impl LuaRuntime {
                 self.waiting.insert(task, (thread, answer));
                 Step::Waiting(request)
             }
-            None => Step::Failed("an action yielded something that is not an iskra request".into()),
+            None => {
+                self.opener_tasks.remove(&task);
+                Step::Failed("an action yielded something that is not an iskra request".into())
+            }
         }
     }
 }
@@ -528,6 +694,7 @@ pub(crate) fn install(
 ) -> mlua::Result<()> {
     lua.set_named_registry_value(ACTIONS_KEY, lua.create_table()?)?;
     lua.set_named_registry_value(HANDLERS_KEY, lua.create_table()?)?;
+    lua.set_named_registry_value(OPENERS_KEY, lua.create_table()?)?;
     let pane_meta = lua.create_table()?;
     let tab_meta = lua.create_table()?;
     lua.set_named_registry_value(PANE_KEY, &pane_meta)?;
@@ -538,6 +705,13 @@ pub(crate) fn install(
         "action",
         lua.create_function(move |lua, (name, spec): (Value, Value)| {
             register_action(lua, &reg, name, spec).map_err(|e| located(lua, e))
+        })?,
+    )?;
+    let opener_shared = Rc::clone(shared);
+    iskra.set(
+        "opener",
+        lua.create_function(move |lua, (name, spec): (Value, Value)| {
+            register_opener(lua, &opener_shared, name, spec).map_err(|e| located(lua, e))
         })?,
     )?;
     let on_shared = Rc::clone(shared);
@@ -665,6 +839,132 @@ fn register_action(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
         .borrow_mut()
         .push(NamedLuaAction { name, title });
     Ok(())
+}
+
+/// `iskra.opener(name, fn)`, used by rules that say `lua = "<name>"`; or
+/// `iskra.opener(name, { ext = ..., match = ..., run = fn })`, a rule of its own tried before
+/// `open.rules`.
+fn register_opener(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Result<(), String> {
+    if shared.script_mode {
+        return Err("iskra.opener: openers are for config.lua, not `iskra do`".into());
+    }
+    if !shared.loading.get() {
+        return Err("iskra.opener: openers are registered while the config loads".into());
+    }
+    let Value::String(name) = name else {
+        return Err("iskra.opener: the first argument is the opener's name".into());
+    };
+    let name = name.to_string_lossy();
+    if !iskra_config::open::valid_name(&name) {
+        return Err(format!(
+            "iskra.opener: `{name}` is not a name of letters, digits, `_`, `-` and `.`"
+        ));
+    }
+    if shared.openers.borrow().contains(&name) {
+        return Err(format!("iskra.opener: `{name}` is registered twice"));
+    }
+    let (run, rule) = match spec {
+        Value::Function(run) => (run, None),
+        Value::Table(spec) => {
+            let matchers = lua.create_table().map_err(|e| describe(&e))?;
+            let mut run = None;
+            for pair in spec.pairs::<Value, Value>() {
+                let (key, value) = pair.map_err(|e| describe(&e))?;
+                let key = match &key {
+                    Value::String(k) => k.to_string_lossy(),
+                    other => {
+                        return Err(format!(
+                            "iskra.opener(\"{name}\"): fields are named, got a {} key",
+                            other.type_name()
+                        ));
+                    }
+                };
+                match (key.as_str(), value) {
+                    ("run", Value::Function(f)) => run = Some(f),
+                    ("kind" | "match" | "ext" | "scheme" | "when_cwd", value) => {
+                        matchers
+                            .set(key.as_str(), value)
+                            .map_err(|e| describe(&e))?;
+                    }
+                    (other, _) => {
+                        return Err(format!(
+                            "iskra.opener(\"{name}\"): unknown field `{other}` (known: kind, \
+                             match, ext, scheme, when_cwd, run)"
+                        ));
+                    }
+                }
+            }
+            let Some(run) = run else {
+                return Err(format!(
+                    "iskra.opener(\"{name}\"): `run` must be the function that opens"
+                ));
+            };
+            let mut warnings = Vec::new();
+            let mut rule = crate::convert::config_tree(&matchers, &mut warnings);
+            rule.insert("name".into(), value::Value::String(name.clone()));
+            rule.insert("lua".into(), value::Value::String(name.clone()));
+            let key = format!("iskra.opener(\"{name}\")");
+            if let Err(problems) =
+                iskra_config::open::parse_rule(&key, &rule, std::slice::from_ref(&name))
+            {
+                warnings.extend(problems);
+            }
+            if !warnings.is_empty() {
+                return Err(warnings.join("; "));
+            }
+            (run, Some(rule))
+        }
+        other => {
+            return Err(format!(
+                "iskra.opener(\"{name}\"): expected a function or {{ ext = ..., run = function }}, \
+                 got {}",
+                other.type_name()
+            ));
+        }
+    };
+    let openers: Table = lua
+        .named_registry_value(OPENERS_KEY)
+        .map_err(|e| describe(&e))?;
+    openers.set(name.as_str(), run).map_err(|e| describe(&e))?;
+    shared.openers.borrow_mut().push(name);
+    if let Some(rule) = rule {
+        shared.opener_rules.borrow_mut().push(rule);
+    }
+    Ok(())
+}
+
+/// What an opener's return values decide: `false` (or `{ pass = true }`) declines, a table with
+/// `run`, `use`, `rpc` or `lua` is a route, anything else (`nil`, `true`, a `Pane`) means it
+/// opened the target itself.
+fn opener_outcome(shared: &Shared, values: MultiValue) -> Result<OpenerOutcome, String> {
+    match values.into_iter().next() {
+        Some(Value::Boolean(false)) => Ok(OpenerOutcome::Pass),
+        Some(Value::Table(t)) => {
+            if matches!(t.get::<Value>("pass"), Ok(Value::Boolean(true))) {
+                return Ok(OpenerOutcome::Pass);
+            }
+            let is_route = ["run", "use", "rpc", "lua"]
+                .iter()
+                .any(|k| !matches!(t.get::<Value>(*k), Ok(Value::Nil)));
+            if !is_route {
+                return Ok(OpenerOutcome::Handled);
+            }
+            let mut problems = Vec::new();
+            let tree = crate::convert::config_tree(&t, &mut problems);
+            let openers = shared.openers.borrow();
+            let action = iskra_config::open::parse_action(
+                "the opener's answer",
+                &tree,
+                &openers,
+                &mut problems,
+            );
+            match action {
+                Some(action) if problems.is_empty() => Ok(OpenerOutcome::Route(action)),
+                _ => Err(problems.join("; ")),
+            }
+        }
+        _ => Ok(OpenerOutcome::Handled),
+    }
 }
 
 /// `iskra.on(filter, fn)` -> handler id. `filter` is a string or a non-empty list of strings.
@@ -1005,6 +1305,7 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
     add("next_event", build_next_event)?;
     add("input", |_, args| build_input(args))?;
     add("pick", |_, args| build_pick(args))?;
+    add("open", |_, args| build_open(args))?;
     Ok(host)
 }
 
@@ -1013,6 +1314,63 @@ fn server(request: WireRequest, answer: Answer) -> Pending {
         request: HostRequest::Server(request),
         answer,
     }
+}
+
+/// `iskra.open(target, { pane, line, col, ["in"], focus, rule })`.
+fn build_open(args: MultiValue) -> Result<Pending, String> {
+    let mut args = args.into_iter();
+    let target = match args.next() {
+        Some(Value::String(s)) => s
+            .to_str()
+            .map_err(|_| "the target is not UTF-8")?
+            .to_string(),
+        _ => return Err("expected the path or address to open".into()),
+    };
+    let opts = Opts::new(
+        table_arg(args.next(), "options")?,
+        &["pane", "line", "col", "in", "focus", "rule"],
+    )?;
+    let pane = match opts.get("pane") {
+        None => None,
+        Some(v @ Value::Table(_)) => {
+            Some(handle_id(Some(v)).ok_or("`pane` is a Pane or a pane id")?)
+        }
+        Some(v) => Some(positive_id(&v).ok_or("`pane` is a Pane or a pane id")?),
+    };
+    let position = |key: &str| -> Result<Option<u32>, String> {
+        match opts.integer(key)? {
+            None => Ok(None),
+            Some(n) => u32::try_from(n)
+                .ok()
+                .filter(|&n| n > 0)
+                .map(Some)
+                .ok_or_else(|| format!("`{key}` is a positive whole number")),
+        }
+    };
+    let placement = match opts.string("in")?.as_deref() {
+        None => None,
+        Some("popup") => Some(CommandTarget::Popup),
+        Some("tab") => Some(CommandTarget::Tab),
+        Some("split_horizontal") => Some(CommandTarget::Split(SplitAxis::Horizontal)),
+        Some("split_vertical") => Some(CommandTarget::Split(SplitAxis::Vertical)),
+        Some(other) => {
+            return Err(format!(
+                "`in` is \"popup\", \"split_horizontal\", \"split_vertical\" or \"tab\", not `{other}`"
+            ));
+        }
+    };
+    Ok(Pending {
+        request: HostRequest::Open(OpenRequest {
+            target,
+            pane: pane.map(PaneId),
+            line: position("line")?,
+            col: position("col")?,
+            placement,
+            focus: opts.bool("focus")?,
+            rule: opts.string("rule")?,
+        }),
+        answer: Answer::Opened,
+    })
 }
 
 fn build_split(args: MultiValue) -> Result<Pending, String> {
@@ -2027,6 +2385,18 @@ fn answer_values(lua: &Lua, answer: &Answer, resume: Resume) -> mlua::Result<Mul
                 "event subscription answered where {other:?} was expected"
             )),
         },
+        Resume::Opened(report) => match answer {
+            Answer::Opened => {
+                let t = lua.create_table()?;
+                t.set("rule", report.rule)?;
+                t.set("action", report.action)?;
+                if let Some(pane) = report.pane {
+                    t.set("pane", pane_handle(lua, pane.0)?)?;
+                }
+                (true, t).into_lua_multi(lua)
+            }
+            other => failed(format!("an open answered where {other:?} was expected")),
+        },
         Resume::Event(event) => match answer {
             Answer::Event => match event {
                 Some(ev) => (true, server_event_table(lua, &ev)?).into_lua_multi(lua),
@@ -2103,6 +2473,23 @@ fn context_table(lua: &Lua, ctx: &ActionContext) -> mlua::Result<Table> {
         t.set("cwd", pane.cwd.as_deref())?;
     }
     Ok(t)
+}
+
+/// An opener's `target`: `{ raw, kind, path, uri, name, stem, ext, dir, scheme, line, col }`.
+fn target_table(lua: &Lua, t: &ResolvedTarget) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("raw", t.raw.as_str())?;
+    table.set("kind", t.kind.as_str())?;
+    table.set("path", t.path.as_str())?;
+    table.set("uri", t.uri.as_str())?;
+    table.set("name", t.name.as_str())?;
+    table.set("stem", t.stem.as_str())?;
+    table.set("ext", t.ext.as_str())?;
+    table.set("dir", t.dir.as_str())?;
+    table.set("scheme", t.scheme.as_str())?;
+    table.set("line", t.line)?;
+    table.set("col", t.col)?;
+    Ok(table)
 }
 
 fn overview_pane(lua: &Lua, p: &PaneOverview) -> mlua::Result<Table> {

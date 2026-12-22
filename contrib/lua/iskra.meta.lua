@@ -19,6 +19,7 @@
 ---@field copy_mode? iskra.CopyModeConfig
 ---@field mouse? iskra.MouseConfig
 ---@field editor? iskra.EditorConfig
+---@field open? iskra.OpenConfig
 ---@field flash? iskra.FlashConfig
 ---@field notifications? iskra.NotificationsConfig
 ---@field agents? iskra.AgentsConfig
@@ -98,11 +99,44 @@
 
 ---@class iskra.MouseConfig
 ---@field link_modifier? "ctrl"|"alt"|"shift"|"super" Held while clicking a link to open it.
----@field path_modifier? "ctrl"|"alt"|"shift"|"super"|"none" Held while clicking a file path to open it in `editor`.
+---@field path_modifier? "ctrl"|"alt"|"shift"|"super"|"none" Held while clicking a file path to open it as `open` says.
 
 ---@class iskra.EditorConfig
 ---@field run? string|string[] A command line, or an argv list. `{path}`, `{line}` and `{col}` are replaced.
 ---@field ["in"]? "popup"|"split_horizontal"|"split_vertical"|"tab"
+
+---@alias iskra.Placement "popup"|"split_horizontal"|"split_vertical"|"tab"
+
+---@class iskra.OpenAction One of `run`, `use`, `rpc` or `lua`, with where a new pane goes.
+---@field run? string|string[] Start it in a new pane. Placeholders: `{path}` `{raw}` `{uri}` `{dir}` `{name}` `{stem}` `{ext}` `{line}` `{col}` `{scheme}` `{source_pane}`; an argument `"{+line}"` is `+<line>` or left out.
+---@field use? "editor"|"editor_spawn"|"cd"|"desktop"|"yank" A built-in.
+---@field rpc? string|{ method: string, scope?: "tab"|"session", fallback?: iskra.OpenAction } Call a method of a pane serving it (ADR-0030).
+---@field lua? string An opener registered with `iskra.opener`.
+---@field ["in"]? iskra.Placement
+---@field ratio? number Split ratio, 0.1 to 0.9.
+---@field width? integer Popup width in percent.
+---@field height? integer Popup height in percent.
+---@field focus? boolean Default true.
+---@field cwd? string The new pane's directory; placeholders are replaced.
+---@field tab_name? string For `in = "tab"`; placeholders are replaced.
+---@field env? table<string, string> Variables for the new pane.
+
+---@class iskra.OpenMatch What a rule matches; everything given must match.
+---@field kind? "file"|"dir"|"uri"|"any"
+---@field match? string|string[] Globs: without `/` on the name, with one on the whole path; `**` crosses directories.
+---@field ext? string|string[]
+---@field scheme? string|string[]
+---@field when_cwd? string|string[] Globs on the directory of the pane it was opened from.
+
+---@class iskra.OpenRule: iskra.OpenMatch, iskra.OpenAction
+---@field name? string
+
+---@class iskra.OpenConfig
+---@field rules? iskra.OpenRule[] Tried in order; the first that matches decides.
+---@field default_file? iskra.OpenAction Default `{ use = "editor" }`.
+---@field default_dir? iskra.OpenAction Default `{ use = "cd" }`.
+---@field default_uri? iskra.OpenAction Default `{ use = "desktop" }`.
+---@field replace_popup? boolean A popup route while a popup is open replaces it (default true); false refuses.
 
 ---@class iskra.FlashConfig
 ---@field scope? "window"|"pane"
@@ -362,6 +396,50 @@ function iskra.new_tab(opts) end
 ---@param opts { name: string, cwd?: string, cmd?: iskra.Cmd, env?: table<string, string|number> }
 ---@return { id: integer, name: string, tab: iskra.Tab, pane: iskra.Pane }
 function iskra.new_session(opts) end
+
+---@class iskra.OpenTarget What an opener is asked to open.
+---@field raw string As it was given.
+---@field kind "file"|"dir"|"uri"
+---@field path string The absolute path; the address itself for a `uri`.
+---@field uri string The address, or `file://` for a path.
+---@field name string
+---@field stem string
+---@field ext string Lowercase, without the dot.
+---@field dir string
+---@field scheme string
+---@field line integer 0 when not given.
+---@field col integer
+
+---@class iskra.OpenerContext: iskra.ActionContext
+---@field focus boolean Whether the opened pane should take the focus.
+---@field has_window boolean False under `iskra open` and `iskra do`.
+
+---@alias iskra.OpenerFn fun(target: iskra.OpenTarget, ctx: iskra.OpenerContext): (false|iskra.OpenAction|nil)
+
+---@class iskra.OpenerSpec: iskra.OpenMatch
+---@field run iskra.OpenerFn
+
+---Register an opener while the config loads. With match keys it is a rule, tried before
+---`open.rules`; a bare function is used by rules that say `lua = "<name>"`. The function returns
+---false to let the next rule have the target, an action table to have it carried out, or nothing
+---once it opened the target itself.
+---@param name string Letters, digits, `_`, `-` and `.`.
+---@param spec iskra.OpenerFn|iskra.OpenerSpec
+function iskra.opener(name, spec) end
+
+---@class iskra.OpenOptions
+---@field pane? iskra.Pane|integer Opened from this pane (default: the focused one).
+---@field line? integer
+---@field col? integer
+---@field ["in"]? iskra.Placement Over the rule's placement.
+---@field focus? boolean
+---@field rule? string Use the rule of this name.
+
+---Open a file, directory or address as `open` says, and wait for it.
+---@param target string
+---@param opts? iskra.OpenOptions
+---@return { rule?: string, action: string, pane?: iskra.Pane }
+function iskra.open(target, opts) end
 
 ---Open the floating popup (replacing an open one).
 ---@param opts? { width?: integer, height?: integer, cwd?: string, cmd?: iskra.Cmd, env?: table<string, string|number> } Width and height in percent of the window (85 and 80).

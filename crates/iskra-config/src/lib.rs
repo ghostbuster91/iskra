@@ -15,6 +15,7 @@ pub mod agent_adapters;
 pub mod agents;
 #[cfg(test)]
 mod architecture;
+pub mod open;
 pub mod project_trust;
 pub mod theme;
 pub mod theme_file;
@@ -877,6 +878,8 @@ pub struct Config {
     pub copy_mode: CopyModeConfig,
     pub mouse: MouseConfig,
     pub editor: EditorConfig,
+    /// `[open]`: where `iskra open`, clicks, hints and `iskra.open` send a path or address.
+    pub open: open::OpenConfig,
     pub flash: FlashConfig,
     pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
@@ -905,6 +908,7 @@ impl Default for Config {
             copy_mode: CopyModeConfig::default(),
             mouse: MouseConfig::default(),
             editor: EditorConfig::default(),
+            open: open::OpenConfig::default(),
             flash: FlashConfig::default(),
             notifications: NotificationsConfig::default(),
             agents: AgentsConfig::default(),
@@ -1020,14 +1024,16 @@ impl Config {
     /// Validate a config tree, whatever file format it was read from, into a `Config` alongside
     /// any non-fatal warnings. Settings that are wrong are left at their defaults.
     pub fn from_table(root: &Table) -> (Self, Vec<String>) {
-        Self::from_table_with_actions(root, Vec::new())
+        Self::from_table_with_lua(root, Vec::new(), &[])
     }
 
     /// [`Self::from_table`] for a `config.lua` that registered `lua_actions`, which its key
-    /// bindings may name (`"lua:<name>"`).
-    pub fn from_table_with_actions(
+    /// bindings may name (`"lua:<name>"`), and `lua_openers`, which `[[open.rules]]` may name
+    /// (`lua = "<name>"`).
+    pub fn from_table_with_lua(
         root: &Table,
         lua_actions: Vec<NamedLuaAction>,
+        lua_openers: &[String],
     ) -> (Self, Vec<String>) {
         let mut cfg = Self {
             lua_actions,
@@ -1119,6 +1125,13 @@ impl Config {
                         continue;
                     };
                     parse_editor_section(tbl, &mut cfg.editor, &mut warnings);
+                }
+                "open" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`open` must be a table".to_string());
+                        continue;
+                    };
+                    open::parse_open_section(tbl, &mut cfg.open, lua_openers, &mut warnings);
                 }
                 "flash" => {
                     let Some(tbl) = value.as_table() else {
@@ -2472,7 +2485,11 @@ fn parse_commands_section(
 
 /// The argv `key` holds, written as a command line or as an array. Empty, with a warning, when it
 /// is neither.
-fn parse_command_line(key: &str, v: &toml::Value, warnings: &mut Vec<String>) -> Vec<String> {
+pub(crate) fn parse_command_line(
+    key: &str,
+    v: &toml::Value,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
     match v {
         toml::Value::String(line) => split_shell_words(line),
         toml::Value::Array(arr) => {
@@ -2497,7 +2514,7 @@ fn parse_command_line(key: &str, v: &toml::Value, warnings: &mut Vec<String>) ->
 }
 
 /// Where `key` says to open a command's pane, or `None` with a warning.
-fn parse_command_target(
+pub(crate) fn parse_command_target(
     key: &str,
     v: &toml::Value,
     warnings: &mut Vec<String>,
@@ -3114,7 +3131,7 @@ x = "lua:missing"
                 title: Some("Workspace".to_string()),
             },
         ];
-        let (cfg, warnings) = Config::from_table_with_actions(&root, actions);
+        let (cfg, warnings) = Config::from_table_with_lua(&root, actions, &[]);
         assert_eq!(cfg.keys.direct[0].1, ConfigAction::LuaAction(1));
         assert_eq!(
             cfg.keys.leader_bindings,

@@ -39,11 +39,16 @@ enabled = false                           # agent sidebar on startup
 
 [mouse]
 link_modifier = "ctrl"                    # held while clicking a link to open it; or "alt", "shift", "super"
-path_modifier = "shift"                   # the same for a file path, opened in [editor]; "none" turns it off
+path_modifier = "shift"                   # the same for a file path, opened as [open] says; "none" turns it off
 
 [editor]
-run = "nvim"                              # what a clicked path opens in (workflows §5)
+run = "nvim"                              # the editor `use = "editor"` starts (workflows §5)
 in = "popup"                              # or "split_horizontal" (to the side), "split_vertical", "tab"
+
+[[open.rules]]                            # where files and addresses open (see below)
+ext = ["csv", "tsv"]
+run = ["vd", "{path}"]
+in = "split_horizontal"
 
 [flash]
 scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
@@ -55,6 +60,62 @@ command_finished_after = "10s"            # notify when a command this long fini
 [remote]
 # hosts = ["build-box"]                   # other machines whose sessions this window shows too (workflows §6.1)
 ```
+
+## Opening files and links (`[open]`)
+
+Shift+click on a path, hint `OPEN`, Ctrl+click on a link, `iskra open <target>` and `iskra.open(...)` in Lua all go through the same rules ([ADR-0031](adr/0031-file-and-uri-opener-routing.md)). `[[open.rules]]` are tried in order, and the first that matches decides. When none matches, `default_file`, `default_dir` or `default_uri` decides:
+
+```toml
+[open]
+default_file = { use = "editor" }   # a pane of the tab serving `open`, else the tab's Neovim, else [editor]
+default_dir = { use = "cd" }        # `cd` at the prompt, else a new shell in the directory
+default_uri = { use = "desktop" }   # xdg-open: http(s), ftp(s), mailto and file only
+replace_popup = true                # a popup route replaces an open popup; false refuses it
+
+[[open.rules]]
+name = "images"
+ext = ["png", "jpg", "webp"]
+run = ["kitten", "icat", "--hold", "{path}"]
+in = "popup"
+
+[[open.rules]]
+name = "app-links"
+scheme = ["vscode", "ssh"]
+use = "yank"                        # copy addresses the desktop is not trusted with
+
+[[open.rules]]
+name = "logs-here"
+match = "**/logs/*.log"
+when_cwd = "/home/me/work/api/**"   # absolute; `~` is not expanded
+run = ["lnav", "{path}"]
+in = "tab"
+tab_name = "{name}"
+```
+
+**Matching.** Every key given must match. A rule with none of them matches everything.
+
+| Key | Matches |
+| :--- | :--- |
+| `kind` | `"file"`, `"dir"`, `"uri"` or `"any"`. Left out, it is `"uri"` when `scheme` names something other than `file`, `"file"` when `ext` is given, else `"any"`. |
+| `ext` | The lowercase extension, without the dot. |
+| `match` | Globs. Without a `/` they match the name, with one the whole path (the address for a `uri`); `**/` crosses directories, `[a-z]` is a class. |
+| `scheme` | The address's scheme (`https`, `mailto`, …; a path is `file`). |
+| `when_cwd` | Globs on the absolute directory of the pane it was opened from. |
+
+**Doing.** Each rule has exactly one of these:
+
+- `run = argv` starts the argv in a new pane, never through a shell. The placeholders are `{path}`, `{raw}`, `{uri}`, `{dir}`, `{name}`, `{stem}`, `{ext}`, `{line}`, `{col}`, `{scheme}` and `{source_pane}`. An argument that is exactly `"{+line}"` becomes `+<line>`, or is left out when there is no line. Without `{path}`, `{uri}` or `{raw}`, the path goes last. The new pane has `ISKRA_SOURCE_PANE`. Where it opens: `in` (`"popup"`, `"split_horizontal"`, `"split_vertical"`, `"tab"`; a split by default), `ratio`, `width` / `height` (popup, in percent), `focus`, `cwd`, `tab_name` (both take placeholders) and `env`.
+- `use = "..."` runs a built-in:
+  - `editor`: a pane of the tab serving `open` (such as Neovim with `iskra-follow.lua`), then a Neovim running in the tab, then `[editor]` in a new pane.
+  - `editor_spawn`: `[editor]` in a new pane straight away.
+  - `cd`: `cd` at the prompt of the pane it was opened from (a hint's origin), or a new shell in the directory when that pane is busy.
+  - `desktop`: `xdg-open`, for the address schemes above only, and only for files of the window's own machine.
+  - `yank`: copies the target.
+  The placement keys apply to the pane a built-in starts.
+- `rpc = "open"` calls a method of a pane in the tab that serves it ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), with `{ path, line, col, uri, kind }`. As a table: `{ method = "open", scope = "session", fallback = { use = "editor_spawn" } }`.
+- `lua = "name"` runs an opener `config.lua` registered (below).
+
+`iskra open --list` prints the rules in order, and `iskra open <target> --dry-run --json` says which rule matches and what it would run.
 
 ## Lua
 
@@ -101,6 +162,29 @@ return { keys = { leader_bindings = { W = "lua:agent-workspace" } } }
 ```
 
 An action never blocks the window: whenever it waits for the daemon or for you, the window keeps drawing. A step of an action between two waits is limited like the config is, and a failure shows a "Lua error" toast with the file and line ([ADR-0023](adr/0023-lua-actions-as-coroutines-in-the-gui.md); the whole API is in `iskra.meta.lua`).
+
+### Openers
+
+`iskra.opener` registers Lua that decides how something opens. With match keys it is a rule of its own, tried before `open.rules`; a bare function is one that rules name with `lua = "<name>"`. It gets the target (`path`, `uri`, `name`, `ext`, `dir`, `line`, …) and the context of the pane it was opened from. It returns `false` to let the next rule have the target, an action table to have it carried out, or nothing once it has opened the target itself:
+
+```lua
+iskra.opener("logs", {
+  ext = { "log" },
+  run = function(target, ctx)
+    if target.dir:find("/var/log/", 1, true) == 1 then
+      return { run = { "lnav", "{path}" }, ["in"] = "tab" }
+    end
+    return false
+  end,
+})
+
+iskra.action("open-todo", function(ctx)
+  local opened = iskra.open(ctx.cwd .. "/TODO.md", { ["in"] = "split_vertical" })
+  iskra.window.toast("Opened", opened.rule or opened.action)
+end)
+```
+
+`iskra.open(target, opts)` routes from an action, an event handler or an `iskra do` script, and returns `{ rule, action, pane }`. Openers run in the GUI for clicks and hints, and in the CLI for `iskra open`, never in the daemon.
 
 ### Reactive events, per-session themes & `iskra do`
 

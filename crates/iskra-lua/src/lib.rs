@@ -33,10 +33,11 @@ use std::path::{Path, PathBuf};
 use iskra_config::{Config, ConfigFormat, shadowed_config_warning};
 
 pub use runtime::{
-    ActionContext, EventSub, HostRequest, LocalEvent, LuaRuntime, PaneInfo, Resume, Step, TaskId,
-    ThemeScope, WaitOutcome, WaitRequest, WindowCommand,
+    ActionContext, EventSub, HostRequest, LocalEvent, LuaRuntime, OpenReport, OpenRequest,
+    OpenerContext, OpenerOutcome, PaneInfo, Resume, Step, TaskId, ThemeScope, WaitOutcome,
+    WaitRequest, WindowCommand,
 };
-pub use script::{ScriptEnv, ScriptHost, run_script};
+pub use script::{ScriptEnv, ScriptHost, drive, run_opener, run_script};
 
 /// Most memory a config and its actions may hold.
 pub const MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -57,8 +58,8 @@ pub struct LoadedConfig {
     /// The files the config was read from, to watch for changes: the config file first, then
     /// every module it `require`d.
     pub files: Vec<PathBuf>,
-    /// The Lua state of a `config.lua` that registered actions, to run them; `None` for a
-    /// `config.toml` or a `config.lua` that registered none.
+    /// The Lua state of a `config.lua` that registered actions, event handlers or openers, to
+    /// run them; `None` for a `config.toml` or a `config.lua` that registered none.
     pub runtime: Option<LuaRuntime>,
 }
 
@@ -140,13 +141,18 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
         Ok(sandbox::Ran {
             lua,
             shared,
-            tree,
+            mut tree,
             mut warnings,
         }) => {
             let runtime = LuaRuntime::new(lua, shared);
             let actions = runtime.actions();
-            let keep_runtime = !actions.is_empty() || runtime.has_handlers();
-            let (config, schema_warnings) = Config::from_table_with_actions(&tree, actions);
+            let openers = runtime.openers();
+            let keep_runtime =
+                !actions.is_empty() || runtime.has_handlers() || runtime.has_openers();
+            if let Err(w) = prepend_opener_rules(&mut tree, runtime.opener_rules()) {
+                warnings.push(w);
+            }
+            let (config, schema_warnings) = Config::from_table_with_lua(&tree, actions, &openers);
             warnings.extend(schema_warnings);
             Ok(LoadedConfig {
                 runtime: keep_runtime.then_some(runtime),
@@ -160,6 +166,39 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
             Err(ConfigError { message, files })
         }
     }
+}
+
+/// Put the rules of openers registered with match fields ahead of `open.rules`: they are
+/// tried first, in the order they were registered.
+fn prepend_opener_rules(
+    tree: &mut iskra_config::value::Table,
+    rules: Vec<iskra_config::value::Table>,
+) -> Result<(), String> {
+    use iskra_config::value::{Table, Value};
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let open = tree
+        .entry("open".to_string())
+        .or_insert_with(|| Value::Table(Table::new()));
+    let Value::Table(open) = open else {
+        return Err("`open` must be a table; the matched openers are left out".to_string());
+    };
+    let mut all: Vec<Value> = rules.into_iter().map(Value::Table).collect();
+    match open.remove("rules") {
+        None => {}
+        Some(Value::Array(items)) => all.extend(items),
+        Some(Value::Table(t)) if t.is_empty() => {}
+        Some(other) => {
+            open.insert("rules".to_string(), other);
+            return Err(
+                "`open.rules` must be a list of rules; the matched openers are left out"
+                    .to_string(),
+            );
+        }
+    }
+    open.insert("rules".to_string(), Value::Array(all));
+    Ok(())
 }
 
 /// The well-commented starter `config.lua` written by `iskra config init --lua`.
@@ -1288,6 +1327,9 @@ return {}
             fn next_event(&mut self, _: u64) -> Result<Option<iskra_proto::WireEvent>, String> {
                 Ok(self.events.pop_front())
             }
+            fn open(&mut self, _: OpenRequest) -> Result<OpenReport, String> {
+                Err("unused".into())
+            }
         }
 
         let dir = Dir::new("script");
@@ -1421,6 +1463,9 @@ return {}
             }
             fn next_event(&mut self, _: u64) -> Result<Option<iskra_proto::WireEvent>, String> {
                 Ok(None)
+            }
+            fn open(&mut self, _: OpenRequest) -> Result<OpenReport, String> {
+                Err("unused".into())
             }
         }
         let mut host = InspectHost {
@@ -1748,5 +1793,259 @@ return {}
             },
         ));
         assert_eq!(run.step, Step::Finished);
+    }
+
+    #[test]
+    fn open_rules_read_the_same_from_lua_and_toml() {
+        use iskra_config::open::{OpenAction, Placement};
+        let dir = Dir::new("open-parity");
+        let lua = dir
+            .load(
+                r#"return { open = {
+  default_uri = { use = "yank" },
+  rules = {
+    { name = "csv", ext = { "csv", "tsv" }, run = { "vd", "{path}" }, ["in"] = "split_vertical", ratio = 0.6 },
+    { name = "dirs", kind = "dir", run = "yazi", ["in"] = "popup" },
+  },
+} }"#,
+            )
+            .unwrap();
+        assert!(lua.warnings.is_empty(), "{:?}", lua.warnings);
+        let (toml, warnings) = Config::parse_toml(
+            r#"
+[open]
+default_uri = { use = "yank" }
+
+[[open.rules]]
+name = "csv"
+ext = ["csv", "tsv"]
+run = ["vd", "{path}"]
+in = "split_vertical"
+ratio = 0.6
+
+[[open.rules]]
+name = "dirs"
+kind = "dir"
+run = "yazi"
+in = "popup"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(lua.config.open, toml.open);
+        assert!(lua.runtime.is_none(), "plain rules keep no Lua state");
+        assert_eq!(
+            toml.open.rules[1].action,
+            OpenAction::Run {
+                argv: vec!["yazi".into()],
+                placement: Placement {
+                    target: Some(CommandTarget::Popup),
+                    ..Placement::default()
+                },
+            }
+        );
+    }
+
+    /// Drive an opener of `runtime` to its decision, answering each server request with
+    /// `answer`.
+    fn decide(
+        runtime: &mut LuaRuntime,
+        name: &str,
+        target: &iskra_config::open::ResolvedTarget,
+        mut answer: impl FnMut(WireRequest) -> WireReply,
+    ) -> Step {
+        let ctx = OpenerContext {
+            action: ActionContext {
+                pane: Some(PaneInfo {
+                    id: 4,
+                    cwd: Some("/w".into()),
+                    ..PaneInfo::default()
+                }),
+                ..ActionContext::default()
+            },
+            focus: true,
+            has_window: false,
+        };
+        let task = TaskId(9);
+        let mut step = runtime.start_opener(task, name, target, &ctx);
+        while let Step::Waiting(HostRequest::Server(request)) = step {
+            step = runtime.resume(task, Resume::Reply(answer(request)));
+        }
+        step
+    }
+
+    #[test]
+    fn openers_decline_answer_with_a_route_or_open_the_target_themselves() {
+        use iskra_config::open::{Builtin, OpenAction, Placement, ResolvedTarget, TargetKind};
+        let dir = Dir::new("openers");
+        let loaded = dir
+            .load(
+                r#"
+local iskra = require("iskra")
+iskra.opener("smart-csv", {
+  ext = { "csv" },
+  run = function(target, ctx)
+    if target.dir:find("/prod", 1, true) then
+      return { run = { "vd", "--readonly", target.path }, ["in"] = "popup" }
+    end
+    if target.name == "skip.csv" then
+      return false
+    end
+    return ctx.pane:split("horizontal", { cmd = { "vd", target.path }, focus = ctx.focus })
+  end,
+})
+iskra.opener("editor-or-yank", function(target)
+  if target.line > 0 then return { use = "editor" } end
+  return { use = "yank" }
+end)
+return { open = { rules = {
+  { name = "logs", ext = "log", lua = "editor-or-yank" },
+} } }
+"#,
+            )
+            .unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        // The matched opener comes first, as a rule of its own.
+        let names: Vec<_> = loaded
+            .config
+            .open
+            .rules
+            .iter()
+            .map(|r| (r.name.clone(), r.action.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    Some("smart-csv".to_string()),
+                    OpenAction::Lua("smart-csv".into())
+                ),
+                (
+                    Some("logs".to_string()),
+                    OpenAction::Lua("editor-or-yank".into())
+                ),
+            ]
+        );
+        let mut runtime = loaded.runtime.expect("openers keep the Lua state");
+        assert_eq!(runtime.openers(), ["smart-csv", "editor-or-yank"]);
+
+        let prod = ResolvedTarget::path("a.csv", "/prod/a.csv", false, 0, 0);
+        assert_eq!(
+            decide(&mut runtime, "smart-csv", &prod, |r| panic!("{r:?}")),
+            Step::Opened(OpenerOutcome::Route(OpenAction::Run {
+                argv: vec!["vd".into(), "--readonly".into(), "/prod/a.csv".into()],
+                placement: Placement {
+                    target: Some(CommandTarget::Popup),
+                    ..Placement::default()
+                },
+            }))
+        );
+        let skip = ResolvedTarget::path("skip.csv", "/w/skip.csv", false, 0, 0);
+        assert_eq!(
+            decide(&mut runtime, "smart-csv", &skip, |r| panic!("{r:?}")),
+            Step::Opened(OpenerOutcome::Pass)
+        );
+        let mut asked = Vec::new();
+        let here = ResolvedTarget::path("b.csv", "/w/b.csv", false, 0, 0);
+        assert_eq!(here.kind, TargetKind::File);
+        let step = decide(&mut runtime, "smart-csv", &here, |r| {
+            asked.push(r);
+            WireReply::PaneCreated {
+                session: SessionId(1),
+                tab: TabId(2),
+                pane: PaneId(5),
+            }
+        });
+        assert_eq!(step, Step::Opened(OpenerOutcome::Handled));
+        assert!(matches!(
+            asked.as_slice(),
+            [WireRequest::SplitPane { pane: Some(PaneId(4)), command: Some(cmd), focus: true, .. }]
+                if cmd == &["vd", "/w/b.csv"]
+        ));
+        let log = ResolvedTarget::path("x.log:3", "/w/x.log", false, 3, 0);
+        assert_eq!(
+            decide(&mut runtime, "editor-or-yank", &log, |r| panic!("{r:?}")),
+            Step::Opened(OpenerOutcome::Route(OpenAction::builtin(Builtin::Editor)))
+        );
+    }
+
+    #[test]
+    fn openers_are_checked_where_they_are_registered() {
+        let dir = Dir::new("bad-openers");
+        for (lua, expected) in [
+            (
+                "require('iskra').opener('x', { ext = 'csv' })\nreturn {}",
+                "`run` must be the function",
+            ),
+            (
+                "require('iskra').opener('x', { ext = 'csv', colour = 1, run = print })\nreturn {}",
+                "unknown field `colour`",
+            ),
+            (
+                "require('iskra').opener('x', { kind = 'thing', run = print })\nreturn {}",
+                "kind",
+            ),
+            (
+                "local i = require('iskra')\ni.opener('x', print)\ni.opener('x', print)\nreturn {}",
+                "registered twice",
+            ),
+        ] {
+            let err = dir.load(lua).unwrap_err();
+            assert!(err.message.contains(expected), "{lua}: {}", err.message);
+        }
+        // A rule naming an opener nobody registered is dropped with a warning.
+        let loaded = dir
+            .load("return { open = { rules = { { ext = 'csv', lua = 'nope' } } } }")
+            .unwrap();
+        assert!(loaded.config.open.rules.is_empty());
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("no Lua opener is named `nope`")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn iskra_open_asks_the_host_and_returns_what_opened() {
+        let dir = Dir::new("iskra-open");
+        let mut run = Run::start(
+            &dir,
+            r#"
+local iskra = require("iskra")
+iskra.action("open-report", function(ctx)
+  local res = iskra.open("data/report.csv:3", { pane = ctx.pane, ["in"] = "popup", focus = false, rule = "csv" })
+  ctx.pane:send(res.rule .. " " .. res.action .. " " .. tostring(res.pane))
+end)
+return {}
+"#,
+            "open-report",
+        );
+        assert_eq!(
+            run.step,
+            Step::Waiting(HostRequest::Open(OpenRequest {
+                target: "data/report.csv:3".into(),
+                pane: Some(PaneId(3)),
+                line: None,
+                col: None,
+                placement: Some(CommandTarget::Popup),
+                focus: Some(false),
+                rule: Some("csv".into()),
+            }))
+        );
+        run.step = run.runtime.resume(
+            run.task,
+            Resume::Opened(OpenReport {
+                rule: Some("csv".into()),
+                action: "run".into(),
+                pane: Some(PaneId(12)),
+            }),
+        );
+        assert!(matches!(
+            run.request(),
+            WireRequest::SendText { pane: PaneId(3), ref text, .. } if text == "csv run Pane(12)"
+        ));
     }
 }

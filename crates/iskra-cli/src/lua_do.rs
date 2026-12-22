@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use iskra_config::default_config_dir;
-use iskra_lua::{EventSub, ScriptEnv, ScriptHost, WaitOutcome, WaitRequest, run_script};
+use iskra_lua::{
+    EventSub, OpenReport, OpenRequest, ScriptEnv, ScriptHost, WaitOutcome, WaitRequest, run_script,
+};
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
     ClientMsg, RequestId, ServerMsg, WireEvent, WireReply, WireRequest, WireUiPromptKind,
@@ -57,6 +59,13 @@ impl SocketScriptHost {
 }
 
 impl ScriptHost for SocketScriptHost {
+    fn open(&mut self, req: OpenRequest) -> Result<OpenReport, String> {
+        ScriptHost::open(
+            &mut crate::open::Opener::from_user_config(&self.socket)?,
+            req,
+        )
+    }
+
     fn request(&mut self, request: WireRequest) -> Result<WireReply, String> {
         let id = RequestId(self.next_req_id);
         self.next_req_id += 1;

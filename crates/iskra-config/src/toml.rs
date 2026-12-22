@@ -1,8 +1,8 @@
 //! Zero-dependency TOML 1.0 configuration parser for `iskra`.
 //!
-//! Supports tables (`[section]`, `[a.b]`), quoted and bare keys, basic and literal strings,
-//! booleans, integers, floats, multiline arrays, inline tables, and `#` comments with
-//! 1-based line diagnostics.
+//! Supports tables (`[section]`, `[a.b]`), arrays of tables (`[[open.rules]]`), quoted and bare
+//! keys, basic and literal strings, booleans, integers, floats, multiline arrays, inline tables,
+//! and `#` comments with 1-based line diagnostics.
 
 use std::fmt;
 
@@ -127,6 +127,8 @@ impl<'a> Parser<'a> {
     fn parse_document(&mut self) -> Result<Table, ParseError> {
         let mut root = Table::new();
         let mut current_path: Vec<String> = Vec::new();
+        // Paths opened by `[[...]]`: only these may be appended to by another `[[...]]`.
+        let mut array_tables: Vec<Vec<String>> = Vec::new();
 
         loop {
             self.skip_ws_and_comments();
@@ -134,7 +136,22 @@ impl<'a> Parser<'a> {
                 break;
             };
 
-            if b == b'[' {
+            if b == b'[' && self.bytes.get(self.pos + 1) == Some(&b'[') {
+                self.bump();
+                self.bump();
+                let path = self.parse_key_path()?;
+                self.skip_inline_ws();
+                if self.bump() != Some(b']') || self.bump() != Some(b']') {
+                    return Err(self.err("expected `]]` to close array of tables header"));
+                }
+                let stmt_line = self.line;
+                self.skip_rest_of_line()?;
+                push_array_table(&mut root, &path, &array_tables, stmt_line)?;
+                if !array_tables.contains(&path) {
+                    array_tables.push(path.clone());
+                }
+                current_path = path;
+            } else if b == b'[' {
                 self.bump();
                 let path = self.parse_key_path()?;
                 self.skip_inline_ws();
@@ -431,23 +448,68 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The table a header path segment leads into: a table itself, or the last table of an array of
+/// tables (`[[open.rules]]` followed by `name = ...` sets the newest rule's `name`).
+fn table_of(entry: &mut Value) -> Option<&mut Table> {
+    match entry {
+        Value::Table(t) => Some(t),
+        Value::Array(items) => match items.last_mut() {
+            Some(Value::Table(t)) => Some(t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn ensure_table_path(root: &mut Table, path: &[String], line: usize) -> Result<(), ParseError> {
     let mut cur = root;
     for seg in path {
         let entry = cur
             .entry(seg.clone())
             .or_insert_with(|| Value::Table(Table::new()));
-        match entry {
-            Value::Table(next) => cur = next,
-            _ => {
-                return Err(ParseError {
-                    line,
-                    message: format!("`{seg}` is already defined as a non-table value"),
-                });
-            }
-        }
+        cur = table_of(entry).ok_or_else(|| ParseError {
+            line,
+            message: format!("`{seg}` is already defined as a non-table value"),
+        })?;
     }
     Ok(())
+}
+
+/// `[[path]]`: append a new table to the array of tables at `path`, creating it when missing.
+fn push_array_table(
+    root: &mut Table,
+    path: &[String],
+    array_tables: &[Vec<String>],
+    line: usize,
+) -> Result<(), ParseError> {
+    let (last, parents) = path.split_last().ok_or_else(|| ParseError {
+        line,
+        message: "empty key path".to_string(),
+    })?;
+    let mut cur = root;
+    for seg in parents {
+        let entry = cur
+            .entry(seg.clone())
+            .or_insert_with(|| Value::Table(Table::new()));
+        cur = table_of(entry).ok_or_else(|| ParseError {
+            line,
+            message: format!("`{seg}` is already defined as a non-table value"),
+        })?;
+    }
+    match cur.get_mut(last) {
+        None => {
+            cur.insert(last.clone(), Value::Array(vec![Value::Table(Table::new())]));
+            Ok(())
+        }
+        Some(Value::Array(items)) if array_tables.iter().any(|p| p == path) => {
+            items.push(Value::Table(Table::new()));
+            Ok(())
+        }
+        Some(_) => Err(ParseError {
+            line,
+            message: format!("`{last}` is already defined and is not an array of tables"),
+        }),
+    }
 }
 
 fn insert_path(
@@ -465,15 +527,10 @@ fn insert_path(
         let entry = cur
             .entry(seg.clone())
             .or_insert_with(|| Value::Table(Table::new()));
-        match entry {
-            Value::Table(next) => cur = next,
-            _ => {
-                return Err(ParseError {
-                    line,
-                    message: format!("cannot set key under non-table `{seg}`"),
-                });
-            }
-        }
+        cur = table_of(entry).ok_or_else(|| ParseError {
+            line,
+            message: format!("cannot set key under non-table `{seg}`"),
+        })?;
     }
     if let Some(existing) = cur.get(last)
         && (matches!(existing, Value::Table(_)) || matches!(val, Value::Table(_)))
@@ -525,6 +582,51 @@ palette = [
             .unwrap();
         assert_eq!(direct["ctrl+equal"].as_str(), Some("font_increase"));
         assert_eq!(direct["ctrl+shift+r"].as_str(), Some("reload_config"));
+    }
+
+    #[test]
+    fn arrays_of_tables_collect_one_table_per_header() {
+        let doc = r#"
+[open]
+default_uri = { use = "desktop" }
+
+[[open.rules]]
+name = "csv"
+ext = ["csv", "tsv"]
+
+[[open.rules]]
+name = "images"
+env.FOO = "bar"
+
+[editor]
+in = "popup"
+"#;
+        let tbl = parse(doc).unwrap();
+        let open = tbl["open"].as_table().unwrap();
+        assert!(open["default_uri"].as_table().is_some());
+        let rules = open["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        let first = rules[0].as_table().unwrap();
+        assert_eq!(first["name"].as_str(), Some("csv"));
+        assert_eq!(first["ext"].as_array().unwrap().len(), 2);
+        let second = rules[1].as_table().unwrap();
+        assert_eq!(second["name"].as_str(), Some("images"));
+        assert_eq!(
+            second["env"].as_table().unwrap()["FOO"].as_str(),
+            Some("bar")
+        );
+        assert_eq!(
+            tbl["editor"].as_table().unwrap()["in"].as_str(),
+            Some("popup")
+        );
+    }
+
+    #[test]
+    fn an_array_of_tables_header_cannot_extend_a_plain_value() {
+        let err = parse("[open]\nrules = [1, 2]\n[[open.rules]]\nname = \"x\"\n").unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(parse("[[a]]\nx = 1\n[[a]\n").is_err());
+        assert!(parse("a = 1\n[[a]]\n").is_err());
     }
 
     #[test]

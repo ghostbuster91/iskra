@@ -4,23 +4,25 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use iskra_config::open::DESKTOP_SCHEMES;
 use iskra_proto::PaneId;
 
 /// What an address of a pane starts with.
 pub const PANE_LINK_PREFIX: &str = "iskra://pane/";
 
-/// URI schemes that `iskra-gui` is allowed to hand to `xdg-open`.
-pub const OPENABLE_URL_SCHEMES: &[&str] = &[
-    "https://", "http://", "ftps://", "ftp://", "file://", "mailto:",
-];
-
-/// Whether `uri` has a scheme allowed to reach `xdg-open`, and nothing in it that is not part of
-/// an address.
+/// Whether `uri` has a scheme allowed to reach `xdg-open` (`[open]`'s `use = "desktop"`), and
+/// nothing in it that is not part of an address. `mailto:` has no `//`; the others do.
 pub fn is_openable_url(uri: &str) -> bool {
-    OPENABLE_URL_SCHEMES
-        .iter()
-        .any(|s| uri.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
-        && !has_hidden_chars(uri)
+    DESKTOP_SCHEMES.iter().any(|scheme| {
+        let rest = uri
+            .strip_prefix(scheme)
+            .and_then(|r| r.strip_prefix(':'))
+            .and_then(|r| match *scheme {
+                "mailto" => Some(r),
+                _ => r.strip_prefix("//"),
+            });
+        rest.is_some_and(|r| !r.is_empty())
+    }) && !has_hidden_chars(uri)
 }
 
 /// Whether `uri` has blanks or control characters, which an address never does.

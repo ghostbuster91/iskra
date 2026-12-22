@@ -103,7 +103,6 @@ impl ClientMsg {
             Self::SwapPanes { .. } => "SwapPanes",
             Self::EqualizePanes { .. } => "EqualizePanes",
             Self::QueryAttention { .. } => "QueryAttention",
-            Self::OpenInEditor { .. } => "OpenInEditor",
             Self::FindEditor { .. } => "FindEditor",
             Self::ReplyToWaiting { .. } => "ReplyToWaiting",
             Self::SendText { .. } => "SendText",
@@ -187,6 +186,7 @@ impl WireRequest {
             Self::ReadMail { .. } => "ReadMail",
             Self::DismissMail { .. } => "DismissMail",
             Self::LocatePath { .. } => "LocatePath",
+            Self::OpenInEditor { .. } => "OpenInEditor",
             Self::SwitchSession { .. } => "SwitchSession",
             Self::SetPaneState { .. } => "SetPaneState",
             Self::GetPaneCaps { .. } => "GetPaneCaps",
@@ -217,6 +217,7 @@ impl WireReply {
             Self::MailMessage(_) => "MailMessage",
             Self::CloseBlocked { .. } => "CloseBlocked",
             Self::Located { .. } => "Located",
+            Self::OpenResult(_) => "OpenResult",
             Self::PaneCaps(_) => "PaneCaps",
             Self::PaneRpcResult(_) => "PaneRpcResult",
         }
@@ -243,6 +244,7 @@ impl WireReply {
             | Self::MailMessage(_)
             | Self::CloseBlocked { .. }
             | Self::Located { .. }
+            | Self::OpenResult(_)
             | Self::PaneCaps(_)
             | Self::PaneRpcResult(_) => None,
         }
@@ -270,7 +272,6 @@ impl ServerMsg {
             Self::CapturedText { .. } => "CapturedText",
             Self::WaitResult { .. } => "WaitResult",
             Self::SendRefused { .. } => "SendRefused",
-            Self::EditorOpenResult { .. } => "EditorOpenResult",
             Self::EditorCandidates { .. } => "EditorCandidates",
             Self::AttentionQueue { .. } => "AttentionQueue",
             Self::ClipboardSet { .. } => "ClipboardSet",

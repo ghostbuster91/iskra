@@ -124,6 +124,54 @@ run = "nvim"
 # "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
 in = "popup"
 
+[open]
+# Where `iskra open <target>`, Shift+click on a path, hint OPEN, Ctrl+click on a link and
+# `iskra.open(...)` in Lua send a file, directory or address. `[[open.rules]]` are tried in order;
+# the first that matches decides. When none does, these defaults do:
+#   "editor"       a pane of this tab serving the `open` RPC method, else a Neovim running in this
+#                  tab, else a new pane running `[editor]`
+#   "editor_spawn" a new pane running `[editor]`
+#   "cd"           `cd` at the shell prompt of the pane it was opened from, else a new shell there
+#   "desktop"      the desktop's opener (xdg-open); "yank" copies the target instead
+default_file = { use = "editor" }
+default_dir = { use = "cd" }
+default_uri = { use = "desktop" }
+# A route that opens a popup while one is open replaces it, ending the program in it (a file
+# manager in a popup opening an image in a popup). false refuses such a route instead.
+replace_popup = true
+
+# A rule matches on `kind` ("file", "dir", "uri", "any"), `ext`, `match` (globs: no `/` matches
+# the name, with one the whole path; `**` crosses directories), `scheme` and `when_cwd` (globs
+# on the directory of the pane it was opened from); all given must match. It does one thing:
+#   run = argv   start it in a new pane: `in` ("popup", "split_horizontal", "split_vertical",
+#                "tab"), `ratio`, `width`/`height` (popup %), `focus`, `cwd`, `tab_name`, `env`.
+#                Placeholders: {path} {raw} {uri} {dir} {name} {stem} {ext} {line} {col}
+#                {scheme} {source_pane}; an argument "{+line}" is `+<line>` or left out. Without
+#                {path}, {uri} or {raw} the path goes last.
+#   use = "..."  one of the built-ins above.
+#   rpc = "open" call this method on a pane of the tab that serves it (ADR-0030); as a table,
+#                { method = "open", scope = "session", fallback = { use = "editor_spawn" } }.
+#   lua = "name" an opener `config.lua` registered with iskra.opener.
+#
+# [[open.rules]]
+# name = "csv"
+# ext = ["csv", "tsv", "parquet"]
+# run = ["vd", "{path}"]
+# in = "split_horizontal"
+# ratio = 0.55
+#
+# [[open.rules]]
+# name = "images"
+# ext = ["png", "jpg", "jpeg", "webp", "gif"]
+# run = ["sh", "-c", "kitten icat --hold \"$1\"", "sh", "{path}"]
+# in = "popup"
+#
+# [[open.rules]]
+# name = "dirs"
+# kind = "dir"
+# run = ["yazi", "{path}"]
+# in = "popup"
+
 [flash]
 # Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).
 scope = "window"

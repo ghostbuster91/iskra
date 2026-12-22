@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 57;
+pub const PROTOCOL_VERSION: u32 = 58;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -680,7 +680,7 @@ pub struct PaneOverview {
     pub rpc_methods: Vec<String>,
 }
 
-/// What `ClientMsg::OpenInEditor` did with its location.
+/// What [`WireRequest::OpenInEditor`] did with its location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireOpenOutcome {
     /// The Neovim in this pane opened the file.
@@ -1880,14 +1880,6 @@ pub enum ClientMsg {
     /// (`waiting`, then `error`, then stalled `working`, then `done`; oldest `state_since_ms` first
     /// within each).
     QueryAttention,
-    /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd). A file goes to a Neovim
-    /// already running in `pane`'s tab (only that tab). A directory is entered by typing `cd` at
-    /// `cd_pane`'s shell prompt. Replies `EditorOpenResult`.
-    OpenInEditor {
-        pane: PaneId,
-        location: String,
-        cd_pane: PaneId,
-    },
     /// Query same-tab candidate panes and source-pane cwd metadata so the CLI can discover and
     /// talk to a running Neovim directly without touching the server's event loop with `/proc`
     /// scans or editor socket I/O. Replies `EditorCandidates` (or `Error` if `pane` is unknown).
@@ -2235,6 +2227,15 @@ pub enum WireRequest {
     /// Find the file `location` (`path[:line[:col]]`, relative to `pane`'s cwd) names on the
     /// server's machine. Answered with [`WireReply::Located`], or `Error` when there is none.
     LocatePath { pane: PaneId, location: String },
+    /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd) on the server's machine.
+    /// A file goes to a Neovim already running in `pane`'s tab (only that tab). A directory is
+    /// entered by typing `cd` at `cd_pane`'s shell prompt. Answered with
+    /// [`WireReply::OpenResult`].
+    OpenInEditor {
+        pane: PaneId,
+        location: String,
+        cd_pane: PaneId,
+    },
     /// Attach this client to `session`, creating it only when `create_if_missing` is true
     /// (ADR-0029, point 7). Answered with `Ok` (immediately followed by `ServerMsg::Attached`,
     /// notes, layout and frames) or `Error` under this request's [`RequestId`], so another
@@ -2364,7 +2365,10 @@ pub enum WireReply {
         path: String,
         line: u32,
         col: u32,
+        is_dir: bool,
     },
+    /// Answer to [`WireRequest::OpenInEditor`].
+    OpenResult(WireOpenOutcome),
     /// Answer to [`WireRequest::GetPaneCaps`].
     PaneCaps(WirePaneCaps),
     /// Answer to [`WireRequest::CallPaneMethod`].
@@ -2393,6 +2397,7 @@ impl WireReply {
             | Self::MailMessage(_)
             | Self::CloseBlocked { .. }
             | Self::Located { .. }
+            | Self::OpenResult(_)
             | Self::PaneCaps(_)
             | Self::PaneRpcResult(_) => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
@@ -2469,11 +2474,6 @@ pub enum ServerMsg {
     SendRefused {
         pane: PaneId,
         reason: String,
-    },
-    /// Response to `ClientMsg::OpenInEditor`: what became of `location`.
-    EditorOpenResult {
-        outcome: WireOpenOutcome,
-        location: String,
     },
     /// Response to `ClientMsg::FindEditor`: source pane cwd metadata and same-tab pane candidates.
     EditorCandidates {
