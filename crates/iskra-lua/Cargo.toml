@@ -11,7 +11,7 @@ iskra-config.workspace = true
 iskra-proto.workspace = true
 # Lua 5.4 built from source and linked in, so every build runs the same Lua (ADR-0022).
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [lints]
 workspace = true

@@ -1156,9 +1156,9 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                ("dirty".to_string(), Some("true".to_string())),
-                ("line".to_string(), Some("42".to_string())),
                 ("selected_file".to_string(), Some("\"/a.rs\"".to_string())),
+                ("line".to_string(), Some("42".to_string())),
+                ("dirty".to_string(), Some("true".to_string())),
             ]
         );
         assert!(parse_state_object_entries("[1,2]").is_err());
