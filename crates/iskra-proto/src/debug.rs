@@ -126,6 +126,10 @@ impl ClientMsg {
             Self::HoldView { .. } => "HoldView",
             Self::IdentifyWindow => "IdentifyWindow",
             Self::Leave => "Leave",
+            Self::TakeHostRequests => "TakeHostRequests",
+            Self::RequestHost { .. } => "RequestHost",
+            Self::HostRequestDone { .. } => "HostRequestDone",
+            Self::RespondPaneRpc { .. } => "RespondPaneRpc",
         }
     }
 
@@ -182,6 +186,13 @@ impl WireRequest {
             Self::ListMail { .. } => "ListMail",
             Self::ReadMail { .. } => "ReadMail",
             Self::DismissMail { .. } => "DismissMail",
+            Self::LocatePath { .. } => "LocatePath",
+            Self::SwitchSession { .. } => "SwitchSession",
+            Self::SetPaneState { .. } => "SetPaneState",
+            Self::GetPaneCaps { .. } => "GetPaneCaps",
+            Self::RegisterPaneMethods { .. } => "RegisterPaneMethods",
+            Self::UnregisterPaneMethods { .. } => "UnregisterPaneMethods",
+            Self::CallPaneMethod { .. } => "CallPaneMethod",
         }
     }
 }
@@ -205,6 +216,9 @@ impl WireReply {
             Self::MailList(_) => "MailList",
             Self::MailMessage(_) => "MailMessage",
             Self::CloseBlocked { .. } => "CloseBlocked",
+            Self::Located { .. } => "Located",
+            Self::PaneCaps(_) => "PaneCaps",
+            Self::PaneRpcResult(_) => "PaneRpcResult",
         }
     }
 
@@ -227,7 +241,10 @@ impl WireReply {
             | Self::MailSent(_)
             | Self::MailList(_)
             | Self::MailMessage(_)
-            | Self::CloseBlocked { .. } => None,
+            | Self::CloseBlocked { .. }
+            | Self::Located { .. }
+            | Self::PaneCaps(_)
+            | Self::PaneRpcResult(_) => None,
         }
     }
 }
@@ -277,6 +294,10 @@ impl ServerMsg {
             Self::HumanQuestionAnswered { .. } => "HumanQuestionAnswered",
             Self::MailReply { .. } => "MailReply",
             Self::CommandFinished { .. } => "CommandFinished",
+            Self::HostRequest { .. } => "HostRequest",
+            Self::PaneRpcRequest { .. } => "PaneRpcRequest",
+            Self::PaneRpcCancel { .. } => "PaneRpcCancel",
+            Self::PaneRpcEnded { .. } => "PaneRpcEnded",
         }
     }
 

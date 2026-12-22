@@ -2612,10 +2612,15 @@ impl Terminal {
     /// Moving the viewport loses track of which rows changed since the last snapshot, so the
     /// next [`Self::snapshot_dirty`] of the active area must be called with `force_full`.
     pub fn with_viewport_at<R>(&mut self, top: u64, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct RestoreBottom<'a>(&'a mut Terminal);
+        impl Drop for RestoreBottom<'_> {
+            fn drop(&mut self) {
+                self.0.scroll_bottom();
+            }
+        }
         self.scroll_to_row(top);
-        let out = f(self);
-        self.scroll_bottom();
-        out
+        let guard = RestoreBottom(self);
+        f(guard.0)
     }
 
     /// Query the current scrollbar geometry (total rows, viewport top offset, viewport height).

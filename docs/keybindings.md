@@ -6,6 +6,8 @@ Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"
 
 While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is.
 
+Direct and leader bindings also work inside Vi Copy Mode (switching panes or tabs exits Copy Mode while keeping the old pane's scroll position; pressing the leader twice sends it to Copy Mode, e.g. `Ctrl+b Ctrl+b` for vi page-up).
+
 ## Direct
 
 | Shortcut | Action |
@@ -28,7 +30,8 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Font Size |
 | `Ctrl+Shift+R` | Reload Config |
 | `Ctrl+Shift+O` | Toggle Diagnostic Overlay |
-| `Ctrl`+click | Open the link under the pointer (an OSC 8 hyperlink or a plain URL), which is underlined while the key is held. Another key: `[mouse] link_modifier = "alt"`, `"shift"` or `"super"` |
+| `Ctrl`+click | Open the link under the pointer (an OSC 8 hyperlink or a plain URL, also one [to a pane](workflows.md#links-and-links-to-a-pane)), which is underlined while the key is held. Another key: `[mouse] link_modifier = "alt"`, `"shift"` or `"super"` |
+| `Shift`+click | Open the file path under the pointer in Neovim, in a popup, at its `:line`. Another key: `[mouse] path_modifier`; another editor or place: `[editor]` |
 
 ## Leader Sequences (`Ctrl+b`, then key)
 
@@ -50,6 +53,7 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `,` | Rename Tab |
 | `&` | Close Tab, asking first as `x` does (the tabs left are renumbered `1..N`; `[terminal] renumber_tabs = false` keeps their numbers) |
 | `w` | Session Switcher |
+| `O` | Open Project Picker (`[projects]`) |
 | `d` | Detach |
 | `a` | Jump to Next Agent Needing Attention |
 | `i` | Open Unified Inbox Modal (approvals, queued questions, agent mail, errors, finished turns) |
@@ -71,5 +75,6 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 | `Ctrl+b` | Send literal `Ctrl+b` to the terminal |
 
 `connect_host` and `disconnect_host` (the palette's `Host: Connect…` / `Host: Disconnect…`) have no
-default key; bind them under `[keys.leader_bindings]` or `[keys.direct]` to use them often. See
+default key; bind them under `[keys.leader_bindings]` or `[keys.direct]` to use them often, or run
+`iskra connect-host <host>` / `iskra disconnect-host <host>` in a shell. See
 [workflows §6.1](workflows.md#61-several-hosts-in-one-window).

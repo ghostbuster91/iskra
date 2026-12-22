@@ -241,10 +241,10 @@ pub struct CopyModeConfig {
     pub exit_on_mouse_copy: bool,
 }
 
-/// The modifier that, held, makes a click open the link under the pointer
-/// (`[mouse] link_modifier`).
+/// A modifier that, held, makes a click open what is under the pointer: a link
+/// (`[mouse] link_modifier`) or a file path (`[mouse] path_modifier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LinkModifier {
+pub enum ClickModifier {
     #[default]
     Ctrl,
     Alt,
@@ -252,7 +252,7 @@ pub enum LinkModifier {
     Super,
 }
 
-impl LinkModifier {
+impl ClickModifier {
     /// The names a config can give it, in the order the warning for a wrong one lists them.
     pub const NAMES: [&'static str; 4] = ["ctrl", "alt", "shift", "super"];
 
@@ -278,10 +278,67 @@ impl LinkModifier {
 }
 
 /// `[mouse]`: what the pointer does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseConfig {
     /// `"ctrl"` (default), `"alt"`, `"shift"` or `"super"`.
-    pub link_modifier: LinkModifier,
+    pub link_modifier: ClickModifier,
+    /// `"shift"` (default), one of the others, or `None` for `"none"`: a click never opens a
+    /// file path.
+    pub path_modifier: Option<ClickModifier>,
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self {
+            link_modifier: ClickModifier::Ctrl,
+            path_modifier: Some(ClickModifier::Shift),
+        }
+    }
+}
+
+/// `[editor]`: what a click on a file path opens it with, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorConfig {
+    /// The program and its arguments, run with no shell in between. See [`Self::command_for`].
+    pub argv: Vec<String>,
+    pub target: CommandTarget,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            argv: vec!["nvim".to_string()],
+            target: CommandTarget::Popup,
+        }
+    }
+}
+
+impl EditorConfig {
+    /// The argv that opens the file `path` at `line` and `col` (1-based, 0 when not known).
+    /// `{path}`, `{line}` and `{col}` in the configured arguments are replaced. Without them the
+    /// line goes in front of the path as `+<line>`, which vi and most other terminal editors
+    /// take, and the path goes last.
+    pub fn command_for(&self, path: &str, line: u32, col: u32) -> Vec<String> {
+        let names = |placeholder: &str| self.argv.iter().any(|arg| arg.contains(placeholder));
+        let (has_path, has_line) = (names("{path}"), names("{line}"));
+        let mut argv: Vec<String> = self
+            .argv
+            .iter()
+            .map(|arg| {
+                // The path goes in last, so nothing inside it is taken for a placeholder.
+                arg.replace("{line}", &line.max(1).to_string())
+                    .replace("{col}", &col.max(1).to_string())
+                    .replace("{path}", path)
+            })
+            .collect();
+        if !has_path {
+            if !has_line && line > 0 {
+                argv.push(format!("+{line}"));
+            }
+            argv.push(path.to_string());
+        }
+        argv
+    }
 }
 
 /// Which panes flash jump and hints label when started from a pane.
@@ -412,7 +469,7 @@ pub struct LayoutSpec {
     pub panes: Vec<LayoutPaneSpec>,
 }
 
-/// Where a `[commands.<name>]` entry opens the pane that runs it.
+/// Where a `[commands.<name>]` entry, or `[editor]`, opens the pane that runs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CommandTarget {
     /// The floating popup, replacing one that is already open.
@@ -819,6 +876,7 @@ pub struct Config {
     pub sidebar: SidebarConfig,
     pub copy_mode: CopyModeConfig,
     pub mouse: MouseConfig,
+    pub editor: EditorConfig,
     pub flash: FlashConfig,
     pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
@@ -846,6 +904,7 @@ impl Default for Config {
             sidebar: SidebarConfig::default(),
             copy_mode: CopyModeConfig::default(),
             mouse: MouseConfig::default(),
+            editor: EditorConfig::default(),
             flash: FlashConfig::default(),
             notifications: NotificationsConfig::default(),
             agents: AgentsConfig::default(),
@@ -1053,6 +1112,13 @@ impl Config {
                         continue;
                     };
                     parse_mouse_section(tbl, &mut cfg.mouse, &mut warnings);
+                }
+                "editor" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`editor` must be a table".to_string());
+                        continue;
+                    };
+                    parse_editor_section(tbl, &mut cfg.editor, &mut warnings);
                 }
                 "flash" => {
                     let Some(tbl) = value.as_table() else {
@@ -1957,14 +2023,49 @@ fn parse_mouse_section(
 ) {
     for (k, v) in tbl {
         match k.as_str() {
-            "link_modifier" => match v.as_str().and_then(LinkModifier::parse) {
+            "link_modifier" => match v.as_str().and_then(ClickModifier::parse) {
                 Some(modifier) => out.link_modifier = modifier,
                 None => warnings.push(format!(
                     "`mouse.link_modifier` must be one of: {}",
-                    LinkModifier::NAMES.join(", ")
+                    ClickModifier::NAMES.join(", ")
                 )),
             },
+            "path_modifier" => match v.as_str() {
+                Some("none") => out.path_modifier = None,
+                name => match name.and_then(ClickModifier::parse) {
+                    Some(modifier) => out.path_modifier = Some(modifier),
+                    None => warnings.push(format!(
+                        "`mouse.path_modifier` must be one of: {}, none",
+                        ClickModifier::NAMES.join(", ")
+                    )),
+                },
+            },
             other => warnings.push(format!("unknown key `mouse.{other}`")),
+        }
+    }
+}
+
+fn parse_editor_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut EditorConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "run" => {
+                let argv = parse_command_line("editor.run", v, warnings);
+                if argv.first().is_none_or(|prog| prog.is_empty()) {
+                    warnings.push("`editor` needs a non-empty `run`".to_string());
+                } else {
+                    out.argv = argv;
+                }
+            }
+            "in" => {
+                if let Some(target) = parse_command_target("editor.in", v, warnings) {
+                    out.target = target;
+                }
+            }
+            other => warnings.push(format!("unknown key `editor.{other}`")),
         }
     }
 }
@@ -2347,40 +2448,13 @@ fn parse_commands_section(
         let mut target = CommandTarget::default();
         for (k, v) in ctbl {
             match k.as_str() {
-                "run" => match v {
-                    toml::Value::String(line) => argv = split_shell_words(line),
-                    toml::Value::Array(arr) => {
-                        let key = format!("commands.{name}.run");
-                        let mut parsed = Vec::with_capacity(arr.len());
-                        let mut ok = true;
-                        for (idx, item) in arr.iter().enumerate() {
-                            match item.as_str() {
-                                Some(s) => parsed.push(s.to_string()),
-                                None => {
-                                    warnings.push(format!("`{key}[{idx}]` must be a string"));
-                                    ok = false;
-                                }
-                            }
-                        }
-                        argv = if ok { parsed } else { Vec::new() };
+                "run" => argv = parse_command_line(&format!("commands.{name}.run"), v, warnings),
+                "in" => {
+                    let key = format!("commands.{name}.in");
+                    if let Some(named) = parse_command_target(&key, v, warnings) {
+                        target = named;
                     }
-                    _ => warnings.push(format!(
-                        "`commands.{name}.run` must be a string or an array of strings"
-                    )),
-                },
-                "in" => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                    Some("popup") => target = CommandTarget::Popup,
-                    Some("tab") => target = CommandTarget::Tab,
-                    Some("split_horizontal" | "split_h") => {
-                        target = CommandTarget::Split(SplitAxis::Horizontal);
-                    }
-                    Some("split_vertical" | "split_v") => {
-                        target = CommandTarget::Split(SplitAxis::Vertical);
-                    }
-                    _ => warnings.push(format!(
-                        "`commands.{name}.in` must be \"popup\", \"split_horizontal\", \"split_vertical\" or \"tab\""
-                    )),
-                },
+                }
                 other => warnings.push(format!("unknown key `commands.{name}.{other}`")),
             }
         }
@@ -2393,6 +2467,52 @@ fn parse_commands_section(
             argv,
             target,
         });
+    }
+}
+
+/// The argv `key` holds, written as a command line or as an array. Empty, with a warning, when it
+/// is neither.
+fn parse_command_line(key: &str, v: &toml::Value, warnings: &mut Vec<String>) -> Vec<String> {
+    match v {
+        toml::Value::String(line) => split_shell_words(line),
+        toml::Value::Array(arr) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            let mut ok = true;
+            for (idx, item) in arr.iter().enumerate() {
+                match item.as_str() {
+                    Some(s) => parsed.push(s.to_string()),
+                    None => {
+                        warnings.push(format!("`{key}[{idx}]` must be a string"));
+                        ok = false;
+                    }
+                }
+            }
+            if ok { parsed } else { Vec::new() }
+        }
+        _ => {
+            warnings.push(format!("`{key}` must be a string or an array of strings"));
+            Vec::new()
+        }
+    }
+}
+
+/// Where `key` says to open a command's pane, or `None` with a warning.
+fn parse_command_target(
+    key: &str,
+    v: &toml::Value,
+    warnings: &mut Vec<String>,
+) -> Option<CommandTarget> {
+    match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("popup") => Some(CommandTarget::Popup),
+        Some("tab") => Some(CommandTarget::Tab),
+        Some("split_horizontal" | "split_h") => Some(CommandTarget::Split(SplitAxis::Horizontal)),
+        Some("split_vertical" | "split_v") => Some(CommandTarget::Split(SplitAxis::Vertical)),
+        _ => {
+            warnings.push(format!(
+                "`{key}` must be \"popup\", \"split_horizontal\", \"split_vertical\" or \"tab\""
+            ));
+            None
+        }
     }
 }
 
@@ -2478,8 +2598,8 @@ mod tests {
 
     #[test]
     fn link_modifier_defaults_to_ctrl_and_parses() {
-        assert_eq!(Config::default().mouse.link_modifier, LinkModifier::Ctrl);
-        for name in LinkModifier::NAMES {
+        assert_eq!(Config::default().mouse.link_modifier, ClickModifier::Ctrl);
+        for name in ClickModifier::NAMES {
             let toml = format!("[mouse]\nlink_modifier = \"{name}\"\n");
             let (cfg, warnings) = Config::parse_toml(&toml).unwrap();
             assert!(warnings.is_empty(), "{name}: {warnings:?}");
@@ -2496,7 +2616,62 @@ mod tests {
                 "`mouse.link_modifier` must be one of: ctrl, alt, shift, super".to_string(),
             ]
         );
-        assert_eq!(cfg.mouse.link_modifier, LinkModifier::Ctrl);
+        assert_eq!(cfg.mouse.link_modifier, ClickModifier::Ctrl);
+    }
+
+    #[test]
+    fn path_modifier_defaults_to_shift_and_can_be_turned_off() {
+        let path_modifier = |toml: &str| {
+            let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+            (cfg.mouse.path_modifier, warnings)
+        };
+        assert_eq!(path_modifier(""), (Some(ClickModifier::Shift), vec![]));
+        assert_eq!(
+            path_modifier("[mouse]\npath_modifier = \"alt\"\n"),
+            (Some(ClickModifier::Alt), vec![])
+        );
+        assert_eq!(
+            path_modifier("[mouse]\npath_modifier = \"none\"\n"),
+            (None, vec![])
+        );
+        assert_eq!(
+            path_modifier("[mouse]\npath_modifier = \"control\"\n"),
+            (
+                Some(ClickModifier::Shift),
+                vec!["`mouse.path_modifier` must be one of: ctrl, alt, shift, super, none".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn the_editor_section_names_a_program_and_where_it_opens() {
+        let editor = |toml: &str| {
+            let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+            (cfg.editor, warnings)
+        };
+        let (default, _) = editor("");
+        assert_eq!(default.target, CommandTarget::Popup);
+        assert_eq!(default.command_for("/a b.rs", 0, 0), ["nvim", "/a b.rs"]);
+        assert_eq!(default.command_for("/a.rs", 7, 3), ["nvim", "+7", "/a.rs"]);
+
+        let (hx, warnings) =
+            editor("[editor]\nrun = \"hx {path}:{line}:{col}\"\nin = \"split_horizontal\"\n");
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(hx.target, CommandTarget::Split(SplitAxis::Horizontal));
+        assert_eq!(hx.command_for("/a.rs", 7, 0), ["hx", "/a.rs:7:1"]);
+        // A path is never read for placeholders.
+        assert_eq!(hx.command_for("/{line}", 2, 2), ["hx", "/{line}:2:2"]);
+
+        let (bad, warnings) = editor("[editor]\nrun = \"\"\nin = \"side\"\nwith = 1\n");
+        assert_eq!(bad, EditorConfig::default());
+        assert_eq!(
+            warnings,
+            [
+                "`editor.in` must be \"popup\", \"split_horizontal\", \"split_vertical\" or \"tab\"",
+                "`editor` needs a non-empty `run`",
+                "unknown key `editor.with`",
+            ]
+        );
     }
 
     #[test]

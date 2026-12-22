@@ -165,6 +165,8 @@ mod tests {
             }),
             statuses: Vec::new(),
             agent_session: None,
+            state_keys: Vec::new(),
+            rpc_methods: Vec::new(),
         }
     }
 
@@ -192,6 +194,7 @@ mod tests {
             rows: 24,
             attached_clients: 1,
             hidden,
+            last_used: false,
             tabs,
             floating: None,
         }

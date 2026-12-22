@@ -164,7 +164,7 @@ own (also part of `nix flake check`).
 - **Toggle Sidebar:** `Ctrl+b b` or `Ctrl+Shift+B` (cleanly resizes the tiled viewport so panes never overlap; configurable via `[sidebar]` in `~/.config/iskra/config.toml`).
 - **Close Sidebar:** `close_sidebar` closes it and gives the keyboard back to the pane, and does nothing when it is already closed. It has no default key: bind it in `[keys.leader_bindings]`, or pick `Sidebar: Close Agent Sidebar` in the command palette.
 - **Focus Sidebar (`Ctrl+b B` or `Alt+Left` from leftmost pane):** Navigate with `j`/`k`/`↑`/`↓`, press `Tab` to jump directly to the next active/waiting/done agent, `/` to filter, `Enter` to switch tabs or sessions live, `n` for new tab, `x` or `Ctrl+b x` to close the selected tab (on a session row, the whole session, after asking), `M` to ask the selected tab's agent to merge its worktree (`iskra wt finish`), `Ctrl+←` / `Ctrl+→` to resize the sidebar (kept until iskra restarts or `[sidebar] width_cols` changes), `b` to hide the sidebar, `Alt+Right`/`Esc`/`h` to return to the terminal. While the sidebar has the focus, the agent keys (`Ctrl+b F` fork, `W` / `A` worktree, `V` review, `X` hand off, `M` merge) and `Ctrl+b &` (close tab) act on the selected tab instead of the focused pane. So do `send_last_output`, which sends the last block of that tab's active pane, and `send_notes` / `review_notes` / `clear_notes`, which only see notes taken in that tab. Copy mode works on a pane's text, so its keys (`Ctrl+b [`, `Ctrl+b` + arrow, `Ctrl+Shift+X`) do nothing there. The command palette opened from the sidebar does the same with these; anything else picked there goes to the pane.
-- **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live, or press `Enter` on a new name to create a session immediately.
+- **Modal Fuzzy Session/Workspace Switcher (`Ctrl+b w` or `Ctrl+Shift+S`):** Type to filter across all sessions, tabs, processes, and agent statuses; press `Enter` on a match to switch live. Any filter also ends the list with `+ new session `name` on <host>` rows, one per connected host (the one on screen first, then this machine and the others; a host that already has that session gets none): `Enter` on one creates the session there and shows it. `host:name` keeps the list to that host's rows and offers to create `name` on it alone.
 - **Back to the last pane (`Ctrl+b ;`, action `last_pane`):** Focuses the pane this window focused before the current one, switching tab and session when it is elsewhere; press it again to come back. Panes that have closed are skipped. A popup keeps the focus until it is closed, so from a popup it does not reach the panes of the same session.
 - **Closing the tab on screen** lands on the tab before it in the same session, or on the one after it when it was the first. Closing a tab that is not on screen leaves the window where it is.
 - **Closing a session's last tab** (or `iskra kill-session` on the session a window shows) moves the window to the most recently attached session that is left, skipping `--hidden` ones. The window closes only when no session is left to go to.
@@ -226,9 +226,32 @@ iskra send-keys feat-auth C-c
 
 # Capture visible viewport or trailing N lines of full scrollback
 iskra capture feat-auth -n 80
+
+# Structured pane state and proxied RPC methods (ADR-0030)
+iskra pane set-state --json '{"selected_file":"/src/main.rs","cursor":{"line":42}}'
+iskra pane state 42 selected_file                    # unquoted string or JSON value
+iskra pane state 42 --json                           # {"pane":42,"state":{...}}
+iskra pane caps --all --json                         # discover panes exposing state or RPC methods
+iskra pane serve --method open:"Open a file" --schema open='{"path":"string"}' --exec ./handler.sh
+iskra pane call 42 open '{"path":"/src/lib.rs"}' --json
 ```
 
-Targets accept numeric pane IDs (`42` or `%42`), `tab_name`, or `session:tab_name`.
+Targets accept numeric pane IDs (`42` or `%42`), `@focused`, `tab_name`, or `session:tab_name`.
+
+`@focused` is the pane that has the focus, an open popup included:
+
+```bash
+iskra capture @focused -n 80                        # the pane in front of you
+iskra split -h --pane @focused -- cargo test        # next to it
+iskra send work:@focused "run the tests" --enter    # the focused pane of session `work`
+```
+
+- In an iskra pane, a bare `@focused` means that pane's own session (`$ISKRA_SESSION`).
+- Anywhere else (a desktop shortcut, cron) it means the session shown by the window you used last.
+  With no window open it fails with exit code 5 instead of guessing.
+- `--pane`, `focus`, `swap` and `close-pane` take it in place of a pane ID.
+- It is looked up on every call, so a script that does several things to one pane should keep the
+  ID: focus can move in between.
 
 ### Sessions left on an older daemon (`iskra daemons`)
 
@@ -271,7 +294,7 @@ iskra events --json --filter status.changed | while IFS= read -r ev; do
 done
 ```
 
-Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), `inbox` (`inbox.question_added`, `inbox.question_resolved`), `mail` (`mail.sent`, `mail.delivered`, `mail.updated`), and `config` (`config.reloaded`).
+Supported event categories: `session` (`session.created`, `session.closed`), `client` (`client.attached`, `client.detached`), `tab` (`tab.created`, `tab.closed`, `tab.selected`, `tab.renamed`, `tab.moved`), `pane` (`pane.created`, `pane.exited`, `pane.focused`, `pane.title_changed`, `pane.pwd_changed`, `pane.bell`, `pane.notification`, `pane.progress`, `pane.command_finished`, `pane.state_changed`, `pane.capabilities_changed`), `layout` (`layout.changed`), `status` (`status.changed`, `status.stalled`), `agent` (`agent.session_changed`, `agent.turn_finished`), `inbox` (`inbox.question_added`, `inbox.question_resolved`), `mail` (`mail.sent`, `mail.delivered`, `mail.updated`), and `config` (`config.reloaded`).
 
 ---
 
@@ -559,6 +582,31 @@ cannot leave it. To label only the focused pane everywhere:
 scope = "pane"   # default "window"
 ```
 
+### Links, and links to a pane
+
+Hold `Ctrl` (`[mouse] link_modifier`) over a link and it is underlined, with what a click opens in
+the bottom bar; the click opens it. Hint `OPEN` does the same from the keyboard. The desktop's
+handler (`xdg-open`) gets `http`, `https`, `ftp`, `ftps`, `mailto` and `file` addresses, on the
+machine the window is on. When it fails, a toast says so and the address goes on the clipboard. A
+clicked link with any other scheme (`javascript:`, an application's own) is only copied.
+
+A plain URL ends at a `)` or `]` that it did not open itself, so both addresses of a markdown badge
+`[![x](https://a.example/b.svg)](https://a.example/c)` are found, and
+`https://en.wikipedia.org/wiki/Go_(language)` is whole.
+
+**A program can print a link to a pane.** The address is `iskra://pane/<id>`, where `<id>` is the
+pane's `$ISKRA_PANE` (`iskra status` lists them):
+
+```bash
+printf '\e]8;;iskra://pane/%s\e\\go to the build\e]8;;\e\\\n' "$build_pane"
+```
+
+- A click on `iskra://pane/<id>` focuses that pane, in whichever tab or session of the same server
+  it is.
+- The address works as plain text too, for a program that cannot print OSC 8 links.
+- Ids belong to one server, so the link means a pane of the server showing it. A toast says so when
+  the pane is gone.
+
 ### Named commands on a key
 
 A `[commands.<name>]` entry in `config.toml` names a command. Bind a key to `"run:<name>"`, or pick `Command: Run <name>` in the palette:
@@ -610,23 +658,26 @@ printf 'prod\tProduction\tus-east-1\nstaging\tStaging\teu-west-1\n' \
 
 ## 3d. Agent-made TUIs and Live Dashboards (`iskra-tui`)
 
-Claude Code can open a terminal UI it writes for the task in a pane beside its own: buttons to approve a merge, a list or table to pick from, a form, or a dashboard with meters, sparklines and charts that fills in while a benchmark or test run goes. You use it with the keys or the mouse, and Claude gets back what you chose when it closes. While it is open, Claude can read it and press its controls over MCP, when you ask. It works like [rex-stack's](https://github.com/tornikegomareli/rex-stack#agent-made-tuis) agent-made TUIs, on iskra's own `split` / `wait`.
+Claude Code (or any other agent/script) can open a terminal UI it writes for the task in a pane beside its own: buttons to approve a merge, a list or table to pick from, a form, or a dashboard with meters, sparklines and charts that fills in while a benchmark or test run goes. You use it with the keys or the mouse, and the agent gets back what you chose when it closes. While it is open, the TUI publishes its live state and exposes `snapshot`, `act`, `patch`, and `exit` via `iskra pane` structured capabilities ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), so any agent can inspect, patch, or drive it over `iskra pane call` (locally or across `iskra remote`) with no separate MCP server process. It works like [rex-stack's](https://github.com/tornikegomareli/rex-stack#agent-made-tuis) agent-made TUIs, on iskra's own `split` / `wait` / `pane`.
 
-The UI is a [json-render](https://github.com/vercel-labs/json-render) spec, drawn by `@json-render/tui`. `contrib/tui/` is a separate Claude Code plugin, `iskra-tui`, because it needs Node.js 24 or later, which iskra itself never depends on. It brings the `tui` skill and the `iskra-tui` MCP server (`snapshot`, `act`), and it is built around the `iskra-tui` helper:
+The UI is a [json-render](https://github.com/vercel-labs/json-render) spec, drawn by `@json-render/tui`. `contrib/tui/` is a separate Claude Code plugin, `iskra-tui`, because it needs Node.js 24 or later, which iskra itself never depends on. It brings the `tui` skill and the `iskra-tui` helper:
 
 ```bash
 iskra-tui prompt                         # components, props, actions and the spec format
 iskra-tui check spec.json                # the spec's problems, exit 1 if any
 iskra-tui preview spec.json --size 100x30   # the first screen as text, drawn off-screen
 iskra-tui open spec.json [--feed feed.jsonl] [--down|--popup]
-                                         # split right of $ISKRA_PANE, focus it, wait for it to close,
-                                         # print {"exitCode","result","state"}; exit 1 if the pane closed first
-echo '{"op":"add","path":"/state/rows/-","value":{"value":"t1","cells":["cargo test","ok"]}}' >> feed.jsonl
+                                         # split right of $ISKRA_PANE, focus it, print pane=<id> on stderr,
+                                         # wait for it to close, print {"exitCode","result","state"}
+iskra pane caps --all --json             # find the running TUI's pane id and RPC methods
+iskra pane call <pane> patch '{"op":"add","path":"/state/rows/-","value":{"value":"t1","cells":["cargo test","ok"]}}'
+iskra pane call <pane> snapshot --json   # inspect rendered components, state, and screen
+iskra pane call <pane> act '{"steps":[{"ref":"ok","action":"press","args":["enter"]}]}'
 ```
 
-- **Live data:** with `--feed`, every JSON patch line appended to the file while the TUI runs is applied to its state or its elements. Any program can write it: Claude, a shell `>>`, the benchmark itself. Values you changed in the TUI are not overwritten.
-- **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until the feed fills it.
-- **Each agent reaches only its own TUI:** the TUI and the MCP server find each other through a socket named after the daemon and `$ISKRA_PANE`, in a directory only you can open.
+- **Live data:** send JSON patches directly with `iskra pane call <pane> patch …` (works across `iskra remote` with zero polling), or pass `--feed feed.jsonl` so a separate shell script can append JSONL patch lines. Values you changed in the TUI are not overwritten.
+- **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until live updates fill it.
+- **No separate MCP daemon:** the TUI registers `snapshot`, `act`, `patch`, and `exit` on its own `$ISKRA_PANE` via `iskra pane serve` and publishes `tui`, `status`, `opened_by`, and `state` as structured pane state, so Claude Code, Codex, Gemini, and Lua/shell scripts all use the same `iskra pane` verbs.
 - **Waiting:** the helper waits with `iskra wait <pane>`, which returns when the TUI's pane exits (code 7), so there is no polling. Claude runs `open` as a background command and is told when it ends.
 - For one question or one pick, `iskra input` / `iskra pick` above are lighter: they need no Node.js and draw as GPU chrome.
 
@@ -938,13 +989,32 @@ your laptop through `iskra remote <host> --detach` (§6).
 
 **Open hinted paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path opens it in a Neovim that is already running in the same tab (only that tab; a floating popup counts as the active tab) and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed. With no Neovim in the tab, the path is copied instead.
 
+**Open a path with a click (`[editor]`):** `Shift`+click on a file path such as `src/server.rs:120`, underlined while the key is held, opens it in a new Neovim in a floating popup, on that line. The key, the editor and the place are yours to choose:
+
+```toml
+[mouse]
+path_modifier = "shift"   # or "ctrl", "alt", "super"; "none" turns it off
+
+[editor]
+run = "nvim"              # a command line, or an argv array
+in = "popup"              # or "split_horizontal" (to the side), "split_vertical" (below), "tab"
+```
+
+- iskra adds `+<line>` and the path after `run`. An editor that wants them another way names them: `run = "hx {path}:{line}:{col}"`. For the column in Neovim: `run = ["nvim", "+call cursor({line}, {col})", "{path}"]`.
+- A path is what hints label as one, so it has a `/` in it; a bare `README.md` is not. A link to a file (OSC 8, as `ls --hyperlink` prints) opens as well.
+- A relative path is looked up in the directory of the pane showing it, on the machine the pane runs on, so this works over `iskra remote`. A toast says so when there is no such file.
+- The path opens when the button comes up. Dragging from it with `Shift` still selects text, also in a program that takes the mouse; such a program does not see a click that opens a path.
+- With `in = "popup"`, a path clicked inside a popup is not opened: the editor would take the place of the program you clicked in.
+- When `link_modifier` and `path_modifier` are the same key, a URL or an OSC 8 link opens as a link and the rest as paths.
+
 **Open a hinted directory with `cd`:** `OPEN` on a directory types `cd <directory>` and Enter at the shell prompt of the pane you started the hints from. The path is resolved the same way, so `./build` printed in the pane next door takes this shell to that pane's `build`. Nothing is typed unless your pane is at a shell prompt: not while a program is in its foreground (an editor, an agent, a running command), and never into a pane that was started with a command instead of a shell (a `[commands.*]` entry, a layout pane, a forked agent). The path is copied instead, and a toast says the pane is busy. Whatever is already on the prompt's line stays there, in front of the `cd`.
 
-**Neovim follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. The server only returns the same-tab pane PIDs (`FindEditor`); the CLI probes the Neovim socket and sends one non-blocking msgpack-rpc notification directly so high-frequency edits never touch the daemon loop:
+**Editor follow mode (`iskra editor reveal`):** When an agent edits a file in the same tab, the Claude Code plugin's `PostToolUse` hook (`Edit|MultiEdit|Write`, [agent-follow.sh](../contrib/claude-plugin/hooks/agent-follow.sh)) runs `iskra editor reveal --from-claude-hook`. It first checks if any same-tab pane registered a `reveal` RPC method via `iskra pane serve` (such as Neovim with `iskra-follow.lua`, or any other cooperating editor, locally or over `iskra remote`), and falls back to zero-config `iskra-nvim` msgpack-rpc socket probing for stock Neovim without the shim so high-frequency edits never touch the daemon loop:
 
 - If the edited file is already loaded and unmodified in Neovim, it runs `:checktime` immediately (even with follow mode off).
 - If `vim.g.iskra_follow` is enabled (and you are in Normal mode), Neovim opens or reuses a normal non-floating window, jumps to the edited line range, centers it, and flashes the changed lines (`IskraFollowFlash`, default 1.5 s) without stealing `iskra` pane focus.
 - Any script or other agent can call it directly: `iskra editor reveal src/main.rs --line 42 --end-line 50 --flash` (pass `--force` to jump even when `vim.g.iskra_follow` is off, or `--json` for structured output).
+- Hint `OPEN` also falls back to any same-tab pane registering an `open` RPC method when no stock Neovim handled the file.
 
 **Arrow keys shared with Neovim (`[keys] passthrough`):** iskra handles `Alt+Arrows` (move focus)
 and `Ctrl+Arrows` (resize) itself, so by default Neovim never sees them. List Neovim and those keys
@@ -965,7 +1035,7 @@ it only registers the `at_edge` hand-over. Without such a mapping, a listed Neov
 focus can't leave it with them.
 
 Drop-in Lua shims are included under `contrib/nvim/` (and installed to `$out/share/iskra/nvim/` in the `iskra` Nix package):
-- **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, and `statusline()` helper. (Works standalone too with `:let g:iskra_follow = 1`.)
+- **[contrib/nvim/iskra-follow.lua](../contrib/nvim/iskra-follow.lua):** `:IskraFollow` / `:IskraFollowOn` / `:IskraFollowOff` commands, `IskraFollowFlash` highlight group, `statusline()` helper, and a persistent `iskra pane serve` bridge publishing live editor state (`editor`, `file`, `cursor`, `follow`, `modified`, `filetype`, `diagnostics`) plus `open`, `reveal`, `selection`, `buffers`, and `diagnostics` RPC methods. (Follow mode still works standalone with `:let g:iskra_follow = 1` via zero-config `iskra-nvim`.)
 - **[contrib/nvim/smart-splits-iskra.lua](../contrib/nvim/smart-splits-iskra.lua):** Seamless `Ctrl+h/j/k/l` navigation and `Alt+h/j/k/l` resizing across Neovim splits and `iskra` panes (using `iskra focus` edge detection and `iskra resize`); `setup({ keys = "arrows" })` uses iskra's `Alt+Arrows` / `Ctrl+Arrows` instead (with `[keys] passthrough`).
 - **[contrib/nvim/claudecode-iskra.lua](../contrib/nvim/claudecode-iskra.lua):** `:IskraAgentSplit`, `:IskraAgentPopup`, `:IskraSendSelection`, and `:IskraStatus` commands wired directly to `iskra` CLI (`--json` layout lookup + `iskra send`).
 - **[contrib/nvim/iskra-annotate.lua](../contrib/nvim/iskra-annotate.lua):** `:IskraAnnotate [pane]`, `:IskraAnnotateInsert` and `:IskraAnnotateSend`: notes on an agent's replies in Neovim, sent back in one paste (§3.9).
@@ -1088,25 +1158,33 @@ every host, so one window watches every agent.
 hosts = ["build-box", "gpu"]          # connected in the background when the window starts
 ```
 
-- **Adding and dropping hosts:** `[remote] hosts`, or at run time the palette's
-  `Host: Connect…` (`connect_host`, asks for a host as `ssh` takes it) and `Host: Disconnect…`
-  (`disconnect_host`). A config reload connects hosts added to the list and drops removed ones;
+- **Adding and dropping hosts:** `[remote] hosts`, or at run time `iskra connect-host <host>` and
+  `iskra disconnect-host <host>` in a shell, or the palette's `Host: Connect…` (`connect_host`,
+  asks for a host as `ssh` takes it) and `Host: Disconnect…` (`disconnect_host`). A config reload connects hosts added to the list and drops removed ones;
   hosts added with `connect_host` stay. A window started with `iskra remote <host>` has that host
   alone, unless you connect more.
+- **From a shell:** `iskra connect-host <host>` logs in there first, so ssh can ask for a password
+  or about a new host key, then has the most recently used window connect over the same master. It
+  returns once the host is connected, or prints why it is not; the window stays on the session it
+  shows. `iskra disconnect-host <host>` returns once the window dropped the host. Run them on the
+  machine the window is on: a window started with `iskra remote <host>` does not take them, and
+  neither does any window from a program on another host.
 - **How:** the window runs `iskra remote <host> --detach --batch` for each host and talks to its
-  forwarded socket, so ssh never prompts. Open a host that needs a password or a new host key once
-  from a terminal (`iskra remote <host> --detach`); the window reuses that master. Windows that
+  forwarded socket, so ssh never prompts. A host that needs a password or a new host key is opened
+  with `iskra connect-host <host>`; the window reuses that master. Windows that
   list the same host share one master. Each host needs the same iskra version as this machine; one
   on another version is listed with the reason and left alone.
 - **In the sidebar and switcher:** this machine's sessions first, then each host's, named
-  `host:session`. A host that shows nothing has one row saying why (`connecting…`, `lost`, ssh's
+  `host:session`. The switcher creates a new session on any connected host: pick that host's
+  `+ new session` row, or type `host:name`. A host that shows nothing has one row saying why (`connecting…`, `lost`, ssh's
   error, `no sessions`); `Enter` on a host that is lost or unreachable tries again at once. Picking another host's session moves
   the window there: the window asks that host first and moves only once it answers, so keys keep
   going where they went until then; picking something else meanwhile gives that switch up. The
   title reads `iskra [host:session]`.
 - **Which machine an action is on:** a sidebar row's actions (close, new tab, merge worktree,
-  reply keys) and an Inbox item's (approve, answer, reply) go to that row's host. Everything else
-  acts on the host on screen: new sessions, `Open Project…`, fork, review, handoff and `wt finish`
+  reply keys) and an Inbox item's (approve, answer, reply) go to that row's host, and a session
+  made from the switcher or the palette's `Session: New Session…` goes to the host its row or
+  `host:name` names. Everything else acts on the host on screen: other new sessions, `Open Project…`, fork, review, handoff and `wt finish`
   (run on that host), send-to-agent (only to an agent on the same host) and Lua actions (each run
   stays with the host it started on). Agent notifications name the host (`box:work`).
 - **What a host that is not on screen cannot do:** its programs cannot open an `iskra input` /

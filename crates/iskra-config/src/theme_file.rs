@@ -166,7 +166,7 @@ fn resolve_in(name: &str, dirs: &[(ThemeSource, PathBuf)]) -> Result<ThemePalett
         for file in [name.to_string(), format!("{name}.{ITERM_EXT}")] {
             let path = dir.join(&file);
             if path.is_file() {
-                return load_theme_file_named(&path, name);
+                return load_theme_file_named(&path, &name_on_disk(dir, &file, name));
             }
         }
     }
@@ -176,6 +176,26 @@ fn resolve_in(name: &str, dirs: &[(ThemeSource, PathBuf)]) -> Result<ThemePalett
         .find(|e| e.path.is_some() && e.name.eq_ignore_ascii_case(name))
         .ok_or_else(unknown)?
         .load()
+}
+
+/// What the theme in `dir/file` is called, when it was found by asking for `asked`. On a
+/// case-insensitive filesystem (macOS) asking for `warm` finds the file `Warm`; the theme is named
+/// after the file, as it is in the catalog.
+fn name_on_disk(dir: &Path, file: &str, asked: &str) -> String {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    if names.iter().any(|n| n == file) {
+        return asked.to_string();
+    }
+    names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(file))
+        .and_then(|n| catalog_name(Path::new(n)))
+        .unwrap_or_else(|| asked.to_string())
 }
 
 /// Resolve a theme name: built-in presets first, then the theme directories (see module docs).

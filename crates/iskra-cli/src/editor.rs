@@ -6,15 +6,23 @@
 //! non-blocking msgpack-rpc writes happen here in the short-lived CLI process so high-frequency
 //! edits never touch the daemon's event loop.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireEditorCandidate};
+use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+use iskra_proto::{
+    ClientMsg, PaneId, RequestId, ServerMsg, WireEditorCandidate, WirePaneRpcResult, WireReply,
+    WireRequest,
+};
 
 use crate::agent::{CliError, take_value};
-use crate::json;
-use crate::json_parse::{self, Value};
-use crate::{env_pane, rpc};
+use crate::{connect_handshake, env_pane, pane_option, rpc};
+use serde_json::{Value, json};
+
+/// Timeout for calling a pane's registered `reveal` RPC method before falling back.
+const REVEAL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Cap on hook JSON read from stdin.
 const MAX_HOOK_BYTES: u64 = 16 * 1024 * 1024;
@@ -89,10 +97,14 @@ fn span_at(content: &str, pos: usize, needle: &str) -> (u32, u32) {
 
 fn parse_u32_field(obj: &Value, key: &str) -> Option<u32> {
     match obj.get(key) {
-        Some(Value::Number(s)) => s.parse::<u32>().ok(),
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
         Some(Value::String(s)) => s.parse::<u32>().ok(),
         _ => None,
     }
+}
+
+fn str_in<'a>(obj: &'a Value, k: &str) -> Option<&'a str> {
+    obj.get(k).and_then(Value::as_str)
 }
 
 /// Map a Claude Code `PostToolUse` hook JSON payload to a Neovim reveal target.
@@ -101,23 +113,22 @@ fn claude_follow_hook(
     input: &str,
     read_file: impl Fn(&Path) -> Option<String>,
 ) -> Result<Option<RevealTarget>, String> {
-    let v = json_parse::parse(input)?;
-    if let Some(ev) = v.str_field("hook_event_name")
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    if let Some(ev) = str_in(&v, "hook_event_name")
         && ev != "PostToolUse"
     {
         return Ok(None);
     }
-    let Some(tool) = v.str_field("tool_name") else {
+    let Some(tool) = str_in(&v, "tool_name") else {
         return Ok(None);
     };
     let Some(tool_input) = v.get("tool_input") else {
         return Ok(None);
     };
-    let Some(file_path) = tool_input.str_field("file_path").filter(|p| !p.is_empty()) else {
+    let Some(file_path) = str_in(tool_input, "file_path").filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    let cwd = v
-        .str_field("cwd")
+    let cwd = str_in(&v, "cwd")
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
@@ -131,7 +142,7 @@ fn claude_follow_hook(
 
     match tool {
         "Edit" => {
-            let new_string = tool_input.str_field("new_string").unwrap_or("");
+            let new_string = str_in(tool_input, "new_string").unwrap_or("");
             let (start_line, end_line) = if !new_string.is_empty() {
                 read_file(&disk_path)
                     .map(|body| locate_snippet_lines(&body, new_string))
@@ -152,7 +163,7 @@ fn claude_follow_hook(
             if let Some(edits) = tool_input.get("edits").and_then(Value::as_array) {
                 let needles: Vec<&str> = edits
                     .iter()
-                    .filter_map(|e| e.str_field("new_string"))
+                    .filter_map(|e| str_in(e, "new_string"))
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !needles.is_empty()
@@ -176,8 +187,7 @@ fn claude_follow_hook(
             }))
         }
         "Write" => {
-            let lines = tool_input
-                .str_field("content")
+            let lines = str_in(tool_input, "content")
                 .map(|c| c.lines().count() as u32)
                 .or_else(|| read_file(&disk_path).map(|c| c.lines().count() as u32))
                 .unwrap_or(1);
@@ -202,6 +212,78 @@ fn claude_follow_hook(
         }
         _ => Ok(None),
     }
+}
+
+/// Try calling a registered `reveal` RPC method on same-tab candidate panes (preferring panes
+/// other than `source_pane`, then `source_pane` itself). Works locally and over `iskra remote`,
+/// and supports any cooperating editor (Neovim with `iskra-follow.lua`, Helix, Kakoune, etc.).
+fn reveal_via_pane_rpc(
+    socket: &Path,
+    source_pane: PaneId,
+    candidates: &[WireEditorCandidate],
+    abs_path: &str,
+    target: &RevealTarget,
+    force: bool,
+) -> Option<PaneId> {
+    let Ok(ServerMsg::OverviewUpdate(sessions)) = rpc(socket, ClientMsg::GetOverview) else {
+        return None;
+    };
+    let reveal_panes: HashSet<PaneId> = sessions
+        .iter()
+        .flat_map(|s| {
+            s.tabs
+                .iter()
+                .flat_map(|t| t.panes.iter())
+                .chain(s.floating.iter())
+        })
+        .filter(|p| p.rpc_methods.iter().any(|m| m == "reveal"))
+        .map(|p| p.id)
+        .collect();
+    if reveal_panes.is_empty() {
+        return None;
+    }
+
+    let params_json = json!({
+        "path": abs_path,
+        "start_line": target.start_line,
+        "end_line": target.end_line,
+        "flash": target.flash,
+        "force": force,
+    })
+    .to_string();
+
+    let ordered = candidates
+        .iter()
+        .filter(|c| c.pane != source_pane)
+        .chain(candidates.iter().filter(|c| c.pane == source_pane));
+    for cand in ordered {
+        if !reveal_panes.contains(&cand.pane) {
+            continue;
+        }
+        let Ok(mut stream) = connect_handshake(socket) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(REVEAL_RPC_TIMEOUT));
+        let req = ClientMsg::Request {
+            id: RequestId(1),
+            request: WireRequest::CallPaneMethod {
+                pane: cand.pane,
+                method: "reveal".to_string(),
+                params_json: params_json.clone(),
+            },
+        };
+        if write_frame_blocking(&mut stream, &req).is_err() {
+            continue;
+        }
+        if let Ok(Some(ServerMsg::Reply {
+            reply: WireReply::PaneRpcResult(WirePaneRpcResult::Ok { .. }),
+            ..
+        })) = read_frame_blocking::<_, ServerMsg>(&mut stream)
+        {
+            return Some(cand.pane);
+        }
+    }
+    None
 }
 
 /// Dispatch a `reveal_file` notification to the first Neovim in `candidates` (trying panes other
@@ -265,12 +347,7 @@ fn run_reveal(socket: &Path, args: &[String]) -> Result<(), CliError> {
         match args[i].as_str() {
             "--pane" | "-p" => {
                 let raw = take_value(args, &mut i)?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(&raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, &raw)?);
             }
             "--line" | "-l" => {
                 let raw = take_value(args, &mut i)?;
@@ -339,12 +416,14 @@ fn run_reveal(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let (editor_pane, resolved) = perform_reveal(socket, pane, &target, force)?;
     if json_out {
         println!(
-            "{{\"revealed\":{},\"pane\":{},\"path\":{},\"line\":{},\"end_line\":{}}}",
-            editor_pane.is_some(),
-            editor_pane.map_or_else(|| "null".to_string(), |p| p.0.to_string()),
-            json::escape_str(&resolved.to_string_lossy()),
-            target.start_line,
-            target.end_line,
+            "{}",
+            json!({
+                "revealed": editor_pane.is_some(),
+                "pane": editor_pane.map(|p| p.0),
+                "path": resolved.to_string_lossy(),
+                "line": target.start_line,
+                "end_line": target.end_line,
+            })
         );
         return Ok(());
     }
@@ -401,11 +480,17 @@ fn perform_reveal(
     let abs = iskra_nvim::resolve_editor_path(&target.path, home.as_deref(), cwd.as_deref())
         .ok_or_else(|| format!("invalid editor path `{}`", target.path))?;
 
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+    let abs_str = abs.to_string_lossy();
+    if let Some(editor_pane) =
+        reveal_via_pane_rpc(socket, pane, &candidates, &abs_str, target, force)
+    {
+        return Ok((Some(editor_pane), abs));
+    }
+
+    let Some(runtime_dir) = iskra_nvim::runtime_dir_from_env() else {
         return Ok((None, abs));
     };
 
-    let abs_str = abs.to_string_lossy();
     let editor_pane =
         reveal_in_candidates(pane, &candidates, &runtime_dir, &abs_str, target, force);
     Ok((editor_pane, abs))

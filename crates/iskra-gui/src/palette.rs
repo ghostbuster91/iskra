@@ -789,7 +789,7 @@ impl UiModal {
                 title,
                 None,
                 String::new(),
-                vec![option("close", close), option("keep", "Keep it")],
+                vec![option("keep", "Keep it"), option("close", close)],
                 false,
                 false,
             )),
@@ -952,7 +952,7 @@ impl UiModal {
             origin: ModalOrigin::NewSession,
             kind: ModalKind::Input(InputModalState {
                 title: "New Session".to_string(),
-                placeholder: Some("session-name".to_string()),
+                placeholder: Some("name, or host:name on another host".to_string()),
                 field: TextField::default(),
                 confirm_label: Some("Create & switch".to_string()),
                 password: false,

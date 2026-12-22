@@ -16,6 +16,8 @@ pub struct ServerSessions {
     pub server: ServerId,
     /// The host shown before its session names; `None` for the window's home server.
     pub host: Option<String>,
+    /// Its name in a row that creates a session there: its host, or `this machine`.
+    pub label: String,
     /// Why it shows no sessions (connecting, lost, refused); `None` while it is connected.
     pub status: Option<String>,
     pub sessions: Vec<SessionOverview>,
@@ -27,6 +29,7 @@ impl ServerSessions {
         vec![Self {
             server: ServerId::HOME,
             host: None,
+            label: "this machine".to_string(),
             status: None,
             sessions,
         }]
@@ -51,6 +54,54 @@ impl ServerSessions {
     }
 }
 
+/// `host:rest` where `host` is one of `hosts` (any case): that host's server, and `rest`.
+/// Session names may hold `:` too, so a prefix that names no host is not one.
+pub fn split_host_prefix<'a, 'h>(
+    text: &'a str,
+    hosts: impl IntoIterator<Item = (ServerId, &'h str)>,
+) -> Option<(ServerId, &'a str)> {
+    hosts.into_iter().find_map(|(server, host)| {
+        let prefix = text.get(..host.len())?;
+        let rest = text[host.len()..].strip_prefix(':')?;
+        prefix.eq_ignore_ascii_case(host).then_some((server, rest))
+    })
+}
+
+/// What the filter asks for: rows of one server when it starts with `host:`, and a needle.
+struct Filter<'a> {
+    /// The server `host:` named.
+    scope: Option<ServerId>,
+    /// The rest, trimmed: the name a new session would get.
+    name: &'a str,
+    /// `name` in lower case, matched against rows.
+    needle: String,
+}
+
+impl Filter<'_> {
+    /// Whether rows of `srv` may show at all.
+    fn admits(&self, srv: &ServerSessions) -> bool {
+        self.scope.is_none_or(|s| s == srv.server)
+    }
+
+    /// Whether the row of a host with nothing to show shows: the needle is in its name, or
+    /// `host:` names it and either the host is not connected or nothing follows. A connected
+    /// host named with a session name gets the offer to create it there instead.
+    fn shows_host_row(&self, srv: &ServerSessions) -> bool {
+        match self.scope {
+            Some(_) => self.needle.is_empty() || srv.status.is_some(),
+            None => srv.host_matches(&self.needle),
+        }
+    }
+
+    /// Whether every session of `srv` matches because the needle is in its host's name.
+    fn matches_all_of(&self, srv: &ServerSessions) -> bool {
+        self.scope.is_none()
+            && !self.needle.is_empty()
+            && srv.host.is_some()
+            && srv.host_matches(&self.needle)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarTarget {
     /// A host with nothing to show; selecting it tries to reach it again.
@@ -66,6 +117,11 @@ pub enum SidebarTarget {
         session_name: String,
         tab_id: TabId,
         tab_index: usize,
+    },
+    /// Create session `name` on `server` and show it.
+    NewSession {
+        server: ServerId,
+        name: String,
     },
 }
 
@@ -103,6 +159,12 @@ pub enum SidebarRow {
         /// Pane in this tab whose agent is `waiting` for the user (reply target).
         waiting_pane: Option<PaneId>,
     },
+    /// The switcher's offer to create session `name` on a server, named `label`.
+    NewSession {
+        server: ServerId,
+        label: String,
+        name: String,
+    },
 }
 
 impl SidebarRow {
@@ -125,21 +187,26 @@ impl SidebarRow {
                 tab_id: *tab_id,
                 tab_index: *tab_index,
             },
+            Self::NewSession { server, name, .. } => SidebarTarget::NewSession {
+                server: *server,
+                name: name.clone(),
+            },
         }
     }
 
     pub fn server(&self) -> ServerId {
         match self {
-            Self::Host { server, .. } | Self::Session { server, .. } | Self::Tab { server, .. } => {
-                *server
-            }
+            Self::Host { server, .. }
+            | Self::Session { server, .. }
+            | Self::Tab { server, .. }
+            | Self::NewSession { server, .. } => *server,
         }
     }
 
-    /// The session the row belongs to; none for a host row.
+    /// The session the row belongs to; none for a host row or one that creates a session.
     pub fn session_name(&self) -> Option<&str> {
         match self {
-            Self::Host { .. } => None,
+            Self::Host { .. } | Self::NewSession { .. } => None,
             Self::Session { name, .. } => Some(name),
             Self::Tab { session_name, .. } => Some(session_name),
         }
@@ -172,7 +239,6 @@ pub enum SidebarCommand {
     CloseSwitcher,
     ToggleDock,
     SelectTarget(SidebarTarget),
-    CreateSession(String),
     NewTab {
         server: ServerId,
         session: String,
@@ -412,18 +478,12 @@ impl SidebarState {
         if !self.dock_focused() {
             return None;
         }
-        let trimmed = self.filter.trim();
-        let needle_owned;
-        let needle = if trimmed.is_empty() {
-            ""
-        } else {
-            needle_owned = trimmed.to_ascii_lowercase();
-            &needle_owned
-        };
+        let filter = self.filter();
+        let needle = filter.needle.as_str();
         let mut row_idx = 0usize;
-        for srv in &self.overview {
+        for srv in self.overview.iter().filter(|srv| filter.admits(srv)) {
             if srv.host_row_status().is_some() {
-                if srv.host_matches(needle) {
+                if filter.shows_host_row(srv) {
                     if row_idx == self.selected_idx {
                         return None;
                     }
@@ -431,7 +491,7 @@ impl SidebarState {
                 }
                 continue;
             }
-            let host_matches = !needle.is_empty() && srv.host.is_some() && srv.host_matches(needle);
+            let host_matches = filter.matches_all_of(srv);
             for s in &srv.sessions {
                 let sess_matches =
                     needle.is_empty() || host_matches || contains_ascii_icase(&s.name, needle);
@@ -487,7 +547,9 @@ impl SidebarState {
                 .flat_map(|s| &s.tabs)
                 .find(|t| t.id == tab_id)
                 .map(|t| (server, t)),
-            SidebarRow::Session { .. } | SidebarRow::Host { .. } => None,
+            SidebarRow::Session { .. }
+            | SidebarRow::Host { .. }
+            | SidebarRow::NewSession { .. } => None,
         }
     }
 
@@ -623,14 +685,36 @@ impl SidebarState {
         }
     }
 
+    /// The filter, read: `host:rest` keeps to that host's rows.
+    fn filter(&self) -> Filter<'_> {
+        let text = self.filter.trim();
+        let hosts = self
+            .overview
+            .iter()
+            .filter_map(|srv| Some((srv.server, srv.host.as_deref()?)));
+        let (scope, name) = match split_host_prefix(text, hosts) {
+            Some((server, rest)) => (Some(server), rest.trim()),
+            None => (None, text),
+        };
+        Filter {
+            scope,
+            name,
+            needle: name.to_ascii_lowercase(),
+        }
+    }
+
     /// The rows, server by server: a host with nothing to show is one row saying why; a session
-    /// row heads its tabs. `current_session` is a session of [`Self::shown`].
+    /// row heads its tabs. In the switcher a filter also ends the list with a row per connected
+    /// server that creates a session of that name there, the shown server's first; a server
+    /// that has a session of that name already gets none. `current_session` is a session of
+    /// [`Self::shown`].
     pub fn visible_rows(&self, current_session: &str) -> Vec<SidebarRow> {
-        let needle = self.filter.trim().to_ascii_lowercase();
+        let filter = self.filter();
+        let needle = filter.needle.as_str();
         let mut rows = Vec::new();
-        for srv in &self.overview {
+        for srv in self.overview.iter().filter(|srv| filter.admits(srv)) {
             if let Some(status) = srv.host_row_status() {
-                if srv.host_matches(&needle) {
+                if filter.shows_host_row(srv) {
                     rows.push(SidebarRow::Host {
                         server: srv.server,
                         host: srv.host.clone().unwrap_or_default(),
@@ -639,15 +723,14 @@ impl SidebarState {
                 }
                 continue;
             }
-            let host_matches =
-                !needle.is_empty() && srv.host.is_some() && srv.host_matches(&needle);
+            let host_matches = filter.matches_all_of(srv);
             for s in &srv.sessions {
                 let is_cur_sess = srv.server == self.shown && s.name == current_session;
                 let sess_matches =
-                    needle.is_empty() || host_matches || contains_ascii_icase(&s.name, &needle);
+                    needle.is_empty() || host_matches || contains_ascii_icase(&s.name, needle);
                 let mut matching_tabs = Vec::new();
                 for t in &s.tabs {
-                    if tab_matches_filter(t, sess_matches, &needle) {
+                    if tab_matches_filter(t, sess_matches, needle) {
                         matching_tabs.push(SidebarRow::Tab {
                             server: srv.server,
                             session_name: s.name.clone(),
@@ -675,6 +758,27 @@ impl SidebarState {
                     rows.extend(matching_tabs);
                 }
             }
+        }
+        if self.switcher_open() && !filter.name.is_empty() {
+            let (shown, others): (Vec<_>, Vec<_>) = self
+                .overview
+                .iter()
+                .partition(|srv| srv.server == self.shown);
+            rows.extend(
+                shown
+                    .into_iter()
+                    .chain(others)
+                    .filter(|srv| {
+                        filter.admits(srv)
+                            && srv.status.is_none()
+                            && !srv.sessions.iter().any(|s| s.name == filter.name)
+                    })
+                    .map(|srv| SidebarRow::NewSession {
+                        server: srv.server,
+                        label: srv.label.clone(),
+                        name: filter.name.to_string(),
+                    }),
+            );
         }
         rows
     }
@@ -757,11 +861,7 @@ impl SidebarState {
                         self.focus_pane();
                         return SidebarCommand::SelectTarget(target);
                     }
-                    let new_name = self.filter.trim().to_string();
                     self.focus_pane();
-                    if !new_name.is_empty() {
-                        return SidebarCommand::CreateSession(new_name);
-                    }
                     return SidebarCommand::CloseSwitcher;
                 }
                 Key::Backspace => {
@@ -993,6 +1093,16 @@ fn same_row_identity(a: &SidebarTarget, b: &SidebarTarget) -> bool {
                 ..
             },
         ) => sa == sb && a == b,
+        (
+            SidebarTarget::NewSession {
+                server: sa,
+                name: a,
+            },
+            SidebarTarget::NewSession {
+                server: sb,
+                name: b,
+            },
+        ) => sa == sb && a == b,
         _ => false,
     }
 }
@@ -1014,6 +1124,7 @@ mod tests {
                 rows: 40,
                 attached_clients: 1,
                 hidden: false,
+                last_used: false,
                 tabs: vec![
                     TabOverview {
                         id: TabId(1),
@@ -1033,6 +1144,8 @@ mod tests {
                             agent: None,
                             statuses: Vec::new(),
                             agent_session: None,
+                            state_keys: Vec::new(),
+                            rpc_methods: Vec::new(),
                         }],
                     },
                     TabOverview {
@@ -1065,6 +1178,8 @@ mod tests {
                                 100,
                             )],
                             agent_session: None,
+                            state_keys: Vec::new(),
+                            rpc_methods: Vec::new(),
                         }],
                     },
                 ],
@@ -1080,6 +1195,7 @@ mod tests {
                 rows: 40,
                 attached_clients: 0,
                 hidden: false,
+                last_used: false,
                 tabs: vec![TabOverview {
                     id: TabId(3),
                     index: 1,
@@ -1110,6 +1226,8 @@ mod tests {
                             200,
                         )],
                         agent_session: None,
+                        state_keys: Vec::new(),
+                        rpc_methods: Vec::new(),
                     }],
                 }],
                 floating: None,
@@ -1141,14 +1259,133 @@ mod tests {
             }
         );
 
-        // Switcher filter matches by agent state/message and creates session on unmatched Enter.
+        // A switcher filter nothing matches offers to create that session, and Enter does.
         sb.open_switcher("iskra");
         sb.handle_key(Key::KeyA, Some("brand-new"), &mods, "iskra");
-        assert!(sb.visible_rows("iskra").is_empty());
+        assert_eq!(
+            sb.visible_rows("iskra"),
+            vec![SidebarRow::NewSession {
+                server: ServerId::HOME,
+                label: "this machine".to_string(),
+                name: "brand-new".to_string(),
+            }]
+        );
         assert_eq!(
             sb.handle_key(Key::Enter, None, &mods, "iskra"),
-            SidebarCommand::CreateSession("brand-new".to_string())
+            SidebarCommand::SelectTarget(SidebarTarget::NewSession {
+                server: ServerId::HOME,
+                name: "brand-new".to_string(),
+            })
         );
+    }
+
+    /// The switcher ends a filtered list with a row per connected server that creates the
+    /// session there, the shown server's first; `host:` keeps to one host.
+    #[test]
+    fn switcher_offers_a_new_session_on_each_connected_host() {
+        let remote = ServerId(1);
+        let down = ServerId(2);
+        let mut overview = ServerSessions::home(sample_overview());
+        overview.push(ServerSessions {
+            server: remote,
+            host: Some("box".to_string()),
+            label: "box".to_string(),
+            status: None,
+            sessions: sample_overview()[1..].to_vec(),
+        });
+        overview.push(ServerSessions {
+            server: down,
+            host: Some("gpu".to_string()),
+            label: "gpu".to_string(),
+            status: Some("ssh failed".to_string()),
+            sessions: Vec::new(),
+        });
+        let mut sb = SidebarState::new(true, 28);
+        sb.set_overview(overview, "iskra");
+        sb.shown = remote;
+        let mods = InputMods::default();
+        let new_on = |sb: &SidebarState| -> Vec<(ServerId, String)> {
+            sb.visible_rows("iskra")
+                .into_iter()
+                .filter_map(|r| match r {
+                    SidebarRow::NewSession { server, name, .. } => Some((server, name)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let type_filter = |sb: &mut SidebarState, text: &str| {
+            sb.open_switcher("iskra");
+            sb.handle_key(Key::KeyA, Some(text), &mods, "iskra");
+        };
+
+        // Matching rows first, then a row per connected host, the shown one first.
+        type_filter(&mut sb, "back");
+        let rows = sb.visible_rows("iskra");
+        assert!(
+            matches!(
+                rows[0],
+                SidebarRow::Session {
+                    server: ServerId::HOME,
+                    ..
+                }
+            ),
+            "{rows:#?}"
+        );
+        assert_eq!(
+            new_on(&sb),
+            vec![
+                (remote, "back".to_string()),
+                (ServerId::HOME, "back".to_string())
+            ]
+        );
+
+        // A host that has the session already is not offered it; Enter goes to the match.
+        type_filter(&mut sb, "backend");
+        assert_eq!(new_on(&sb), Vec::new());
+        assert!(matches!(
+            sb.handle_key(Key::Enter, None, &mods, "iskra"),
+            SidebarCommand::SelectTarget(SidebarTarget::Session { .. })
+        ));
+
+        // `host:` (any case) keeps to that host's rows and offers it alone.
+        type_filter(&mut sb, "BOX:back");
+        let rows = sb.visible_rows("iskra");
+        assert!(rows.iter().all(|r| r.server() == remote), "{rows:#?}");
+        assert_eq!(new_on(&sb), vec![(remote, "back".to_string())]);
+        type_filter(&mut sb, "box: fresh");
+        assert_eq!(
+            sb.visible_rows("iskra"),
+            vec![SidebarRow::NewSession {
+                server: remote,
+                label: "box".to_string(),
+                name: "fresh".to_string(),
+            }]
+        );
+        type_filter(&mut sb, "box:");
+        assert_eq!(sb.visible_rows("iskra").len(), 2, "box's session and tab");
+        assert_eq!(new_on(&sb), Vec::new());
+
+        // A host that is not connected says why and offers nothing.
+        type_filter(&mut sb, "gpu:x");
+        assert!(matches!(
+            sb.visible_rows("iskra")[..],
+            [SidebarRow::Host { server, .. }] if server == down
+        ));
+
+        // A prefix that names no host is part of the name.
+        type_filter(&mut sb, "nohost:x");
+        assert_eq!(
+            new_on(&sb),
+            vec![
+                (remote, "nohost:x".to_string()),
+                (ServerId::HOME, "nohost:x".to_string())
+            ]
+        );
+
+        // The docked sidebar's filter never offers to create.
+        sb.focus_dock("iskra");
+        sb.filter = "fresh".to_string();
+        assert!(sb.visible_rows("iskra").is_empty());
     }
 
     #[test]
@@ -1230,12 +1467,14 @@ mod tests {
         overview.push(ServerSessions {
             server: remote,
             host: Some("box".to_string()),
+            label: "box".to_string(),
             status: None,
             sessions: sample_overview(),
         });
         overview.push(ServerSessions {
             server: down,
             host: Some("gpu".to_string()),
+            label: "gpu".to_string(),
             status: Some("ssh failed".to_string()),
             sessions: Vec::new(),
         });
@@ -1278,7 +1517,9 @@ mod tests {
 
         // The waiting agent under the cursor is the one of the row's server.
         sb.focus_dock("iskra");
-        for filter in ["", "box", "gpu", "auth", "nope"] {
+        for filter in [
+            "", "box", "gpu", "auth", "nope", "box:auth", "box:", "gpu:x",
+        ] {
             sb.filter = filter.to_string();
             let rows = sb.visible_rows("iskra");
             if filter == "box" {

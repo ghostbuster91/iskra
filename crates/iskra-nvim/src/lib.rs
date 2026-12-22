@@ -1,10 +1,11 @@
 //! Talk to a Neovim already running in an iskra pane over its msgpack-rpc server socket.
 //!
-//! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default, where `<pid>` is the
-//! embedded server process: a child of the TUI process that owns the terminal's foreground
-//! process group. Connections and writes are fully non-blocking (`SOCK_NONBLOCK`) and send a
-//! single msgpack-rpc *notification* (no reply to wait for), verifying socket type and
-//! `SO_PEERCRED` so a wedged or spoofed socket can never stall or hijack the caller.
+//! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default (under `$TMPDIR` where
+//! there is no runtime directory, see [`runtime_dir_from_env`]), where `<pid>` is the embedded
+//! server process: a child of the TUI process that owns the terminal's foreground process
+//! group. Connections and writes are fully non-blocking and send a single msgpack-rpc
+//! *notification* (no reply to wait for), verifying socket type and the peer's credentials so a
+//! wedged or spoofed socket can never stall or hijack the caller.
 
 // A panic in the daemon ends every session at once, so code it links never unwraps or panics
 // (ADR-0017). Tests may; `clippy.toml` allows it there.
@@ -18,7 +19,7 @@
 )]
 
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
@@ -203,40 +204,66 @@ pub struct CandidateSockets {
     pub allowed_pids: Vec<u32>,
 }
 
-/// Neovim server sockets owned by the process group leader `pgid` or its direct children.
+/// Where Neovim puts its server sockets: `$XDG_RUNTIME_DIR`, or without one (macOS, or a Linux
+/// session with no runtime directory) the `nvim.<user>` directory it makes under `$TMPDIR`,
+/// which holds one more directory per Neovim instance.
+pub fn runtime_dir_from_env() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(dir) = var("XDG_RUNTIME_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let mut name = std::ffi::OsString::from("nvim.");
+    name.push(var("USER")?);
+    let tmp = var("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    Some(tmp.join(name))
+}
+
+/// A directory only we can write to: ours, a real directory, closed to group and others.
+fn is_private_dir(dir: &Path, euid: u32) -> bool {
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o022) == 0)
+}
+
+/// Neovim server sockets owned by the process group leader `pgid` or its direct children, in
+/// `runtime_dir` (see [`runtime_dir_from_env`]).
 /// Rejects symlinks, non-sockets, non-numeric suffixes, and sockets not owned by the current UID.
 pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
+    let none = |allowed_pids| CandidateSockets {
+        sockets: Vec::new(),
+        allowed_pids,
+    };
     if pgid <= 0 {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: Vec::new(),
-        };
+        return none(Vec::new());
     }
     let pgid_u32 = pgid as u32;
-    let euid = unsafe { libc::geteuid() };
-    let Ok(dir_meta) = std::fs::symlink_metadata(runtime_dir) else {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: Vec::new(),
-        };
-    };
-    if !dir_meta.is_dir() || dir_meta.uid() != euid || (dir_meta.mode() & 0o022) != 0 {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: Vec::new(),
-        };
+    let euid = iskra_os::current_uid();
+    if !is_private_dir(runtime_dir, euid) {
+        return none(Vec::new());
     }
 
     let pids: Vec<u32> = std::iter::once(pgid_u32)
-        .chain(child_pids(pgid_u32))
+        .chain(iskra_os::child_pids(pgid_u32))
         .collect();
-    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
-        return CandidateSockets {
-            sockets: Vec::new(),
-            allowed_pids: pids,
+    // Neovim's own temporary directory keeps each instance's socket one level down.
+    let nested = runtime_dir
+        .file_name()
+        .is_some_and(|n| n.as_bytes().starts_with(b"nvim."));
+    let dirs: Vec<PathBuf> = if nested {
+        let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+            return none(pids);
         };
+        entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|dir| is_private_dir(dir, euid))
+            .collect()
+    } else {
+        vec![runtime_dir.to_path_buf()]
     };
-    let mut sockets: Vec<PathBuf> = entries
+    let mut sockets: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
         .filter_map(Result::ok)
         .filter(|e| {
             let name = e.file_name();
@@ -267,21 +294,6 @@ pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
     }
 }
 
-fn child_pids(pid: u32) -> Vec<u32> {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-    tasks
-        .filter_map(Result::ok)
-        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
-        .flat_map(|s| {
-            s.split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect::<Vec<u32>>()
-        })
-        .collect()
-}
-
 /// Connect to a Unix domain socket without ever blocking the caller.
 fn connect_nonblocking(socket: &Path) -> io::Result<UnixStream> {
     let path_bytes = socket.as_os_str().as_bytes();
@@ -307,17 +319,7 @@ fn connect_nonblocking(socket: &Path) -> io::Result<UnixStream> {
         );
     }
 
-    let raw_fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let owned = iskra_os::nonblocking_unix_socket()?;
     let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
         as libc::socklen_t;
     loop {
@@ -341,37 +343,14 @@ fn connect_nonblocking(socket: &Path) -> io::Result<UnixStream> {
 }
 
 fn verify_peer_cred(stream: &UnixStream, allowed_pids: &[u32]) -> io::Result<()> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let euid = unsafe { libc::geteuid() };
-    if cred.uid != euid {
+    let peer = iskra_os::peer_cred(stream)?;
+    if peer.uid != iskra_os::current_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "neovim socket peer uid mismatch",
         ));
     }
-    let peer_pid = if cred.pid > 0 {
-        Some(cred.pid as u32)
-    } else {
-        None
-    };
-    if allowed_pids.is_empty() || !peer_pid.is_some_and(|p| allowed_pids.contains(&p)) {
+    if !peer.pid.is_some_and(|p| allowed_pids.contains(&p)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "neovim socket peer pid mismatch",
@@ -568,7 +547,7 @@ pub fn resolve_editor_path(path: &str, home: Option<&Path>, cwd: Option<&Path>) 
     Some(abs)
 }
 
-/// Resolve the source pane's working directory from OSC 7 cwd or `/proc/<pid>/cwd`.
+/// Resolve the source pane's working directory from OSC 7 cwd or the process's own.
 pub fn resolve_source_cwd(
     osc7_cwd: Option<&str>,
     fg_pgid: Option<i32>,
@@ -580,41 +559,18 @@ pub fn resolve_source_cwd(
             return Some(p);
         }
     }
-    if let Some(pgid) = fg_pgid
-        && pgid > 0
-        && let Ok(p) = std::fs::read_link(format!("/proc/{pgid}/cwd"))
-        && p.is_dir()
-    {
-        return Some(p);
-    }
-    if child_pid > 0
-        && let Ok(p) = std::fs::read_link(format!("/proc/{child_pid}/cwd"))
-        && p.is_dir()
-    {
-        return Some(p);
-    }
-    None
+    fg_pgid
+        .into_iter()
+        .chain([child_pid])
+        .filter_map(iskra_os::process_cwd)
+        .find(|p| p.is_dir())
 }
 
-/// Read the foreground process name from `/proc/<pgid>/comm` (falling back to `child_pid`).
+/// The foreground process's name (falling back to `child_pid`'s).
 pub fn foreground_comm(fg_pgid: i32, child_pid: i32) -> Option<String> {
-    if fg_pgid > 0
-        && let Ok(comm) = std::fs::read_to_string(format!("/proc/{fg_pgid}/comm"))
-    {
-        let trimmed = comm.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if child_pid > 0
-        && let Ok(comm) = std::fs::read_to_string(format!("/proc/{child_pid}/comm"))
-    {
-        let trimmed = comm.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    [fg_pgid, child_pid]
+        .into_iter()
+        .find_map(iskra_os::process_name)
 }
 
 /// Whether the pane's foreground process looks like Neovim.
@@ -725,14 +681,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iskra-nvim-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // Keep paths short: macOS caps sockaddr_un.sun_path at 104 bytes and Nix sandboxes
+        // already use a long $TMPDIR.
+        let dir = std::env::temp_dir().join(format!("nv1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let me = std::process::id();
@@ -767,5 +719,41 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_sockets_in_nested_nvim_tmpdir_and_rejects_unprivate_subdirs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        // Keep paths short: macOS caps sockaddr_un.sun_path at 104 bytes and Nix sandboxes
+        // already use a long $TMPDIR.
+        let base = std::env::temp_dir().join(format!("nv2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let runtime_dir = base.join("nvim.u");
+        let good_sub = runtime_dir.join("ok");
+        let bad_mode_sub = runtime_dir.join("bad");
+        let outside = base.join("out");
+        let symlink_sub = runtime_dir.join("lnk");
+
+        std::fs::create_dir_all(&good_sub).unwrap();
+        std::fs::create_dir_all(&bad_mode_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&good_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&bad_mode_sub, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&outside, &symlink_sub).unwrap();
+
+        let me = std::process::id();
+        let good_sock = good_sub.join(format!("nvim.{me}.0"));
+        let _l1 = UnixListener::bind(&good_sock).unwrap();
+        let _l2 = UnixListener::bind(bad_mode_sub.join(format!("nvim.{me}.1"))).unwrap();
+        let _l3 = UnixListener::bind(outside.join(format!("nvim.{me}.2"))).unwrap();
+
+        let found = find_sockets(me as i32, &runtime_dir);
+        assert_eq!(found.sockets, vec![good_sock]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

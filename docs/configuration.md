@@ -39,6 +39,11 @@ enabled = false                           # agent sidebar on startup
 
 [mouse]
 link_modifier = "ctrl"                    # held while clicking a link to open it; or "alt", "shift", "super"
+path_modifier = "shift"                   # the same for a file path, opened in [editor]; "none" turns it off
+
+[editor]
+run = "nvim"                              # what a clicked path opens in (workflows §5)
+in = "popup"                              # or "split_horizontal" (to the side), "split_vertical", "tab"
 
 [flash]
 scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only

@@ -12,7 +12,9 @@ use iskra_config::agents::expand_path;
 use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, WorktreeConfig};
 use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
 
-use crate::{AgentLaunch, json, rpc, spawn_layout_tab};
+use serde_json::{Value, json};
+
+use crate::{AgentLaunch, pane_option, rpc, spawn_layout_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -779,16 +781,14 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
     let wt_path = &wt.path;
     if as_json {
         println!(
-            "{{\"handle\":{},\"branch\":{},\"path\":{},\"tab\":{},\"pane\":{}}}",
-            json::escape_str(handle),
-            json::escape_str(&branch),
-            json::escape_str(&wt_path.to_string_lossy()),
-            created_tab
-                .map(|t| t.0.to_string())
-                .unwrap_or_else(|| "null".to_string()),
-            created_pane
-                .map(|p| p.0.to_string())
-                .unwrap_or_else(|| "null".to_string()),
+            "{}",
+            json!({
+                "handle": handle,
+                "branch": branch,
+                "path": wt_path.to_string_lossy(),
+                "tab": created_tab.map(|t| t.0),
+                "pane": created_pane.map(|p| p.0),
+            })
         );
     } else if let (Some(tab), Some(pane)) = (created_tab, created_pane) {
         println!(
@@ -970,7 +970,7 @@ fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
     let overview = fetch_overview_best_effort(socket);
 
     if as_json {
-        let items: Vec<String> = wts
+        let items: Vec<Value> = wts
             .iter()
             .map(|w| {
                 let handle = w.handle();
@@ -979,28 +979,24 @@ fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
                     Some((s, tid, st)) => (Some(s), Some(tid.0), st),
                     None => (None, None, None),
                 };
-                let forked_from = match crate::agent::read_lineage(&w.path) {
-                    Some((b, sha)) => format!(
-                        "{{\"branch\":{},\"sha\":{}}}",
-                        json::escape_str(&b),
-                        json::escape_str(&sha)
-                    ),
-                    None => "null".to_string(),
-                };
-                format!(
-                    "{{\"handle\":{},\"branch\":{},\"path\":{},\"session\":{},\"tab\":{},\"agent\":{},\"forked_from\":{forked_from}}}",
-                    json::escape_str(&handle),
-                    json::opt_str(w.branch.as_deref()),
-                    json::escape_str(&w.path.to_string_lossy()),
-                    json::opt_str(sess.as_deref()),
-                    tab_id
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "null".to_string()),
-                    json::opt_str(agent_st.as_deref()),
-                )
+                let forked_from = crate::agent::read_lineage(&w.path).map(|(b, sha)| {
+                    json!({
+                        "branch": b,
+                        "sha": sha,
+                    })
+                });
+                json!({
+                    "handle": handle,
+                    "branch": w.branch,
+                    "path": w.path.to_string_lossy(),
+                    "session": sess,
+                    "tab": tab_id,
+                    "agent": agent_st,
+                    "forked_from": forked_from,
+                })
             })
             .collect();
-        println!("[{}]", items.join(","));
+        println!("{}", Value::Array(items));
     } else {
         for w in &wts {
             let handle = w.handle();
@@ -1626,12 +1622,7 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
             "--pane" | "-p" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --pane")?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, raw).map_err(|e| e.message)?);
             }
             "--keep" | "-k" => keep = true,
             other if !other.starts_with('-') && target.is_none() => {
@@ -1944,6 +1935,8 @@ branch refs/heads/feat/auth
                 agent: None,
                 statuses: Vec::new(),
                 agent_session: None,
+                state_keys: Vec::new(),
+                rpc_methods: Vec::new(),
             }],
         };
         let overview = vec![SessionOverview {
@@ -1956,6 +1949,7 @@ branch refs/heads/feat/auth
             rows: 24,
             attached_clients: 1,
             hidden: false,
+            last_used: false,
             tabs: vec![
                 mk_tab(1, "other", "/w/repo__worktrees/feat-2"),
                 mk_tab(2, "inside", "/w/repo__worktrees/feat/src"),

@@ -17,6 +17,7 @@ pub mod kitty;
 pub mod layout;
 pub mod nvim;
 pub mod outputs;
+pub mod pane_caps;
 pub mod pty;
 pub mod rowcopy;
 pub mod server;

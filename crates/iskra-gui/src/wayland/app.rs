@@ -1,0 +1,1204 @@
+//! The Wayland window around an [`AppCore`]: SCTK events in, [`PlatformEffect`]s out, on a
+//! `calloop` event loop.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::ptr::NonNull;
+use std::time::Duration;
+
+use iskra_gui::app::AppCore;
+use iskra_gui::notify::NotifierEvent;
+use iskra_gui::pasted::{self, Pasted, PastedKind};
+use iskra_gui::platform::{LoopSender, PasteTarget, PlatformEffect, WindowOp};
+use iskra_gui::renderer::GpuRenderer;
+use iskra_gui::servers::ServerId;
+use iskra_proto::WireKeyAction;
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+};
+
+use super::keys::{evdev_to_ghostty_key, input_mods, key_input};
+use super::notifier::DesktopNotifier;
+use super::pointer::pointer_input;
+use super::watch::ConfigWatcher;
+use super::window::{window_info, xdg_resize_edge};
+use crate::shell::{
+    Housekeeping, ShellEffect, Startup, WorkerEvent, Workers, apply_scale_factor, server_ready,
+    server_watch_fd,
+};
+
+use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
+use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
+use smithay_client_toolkit::data_device_manager::data_source::{
+    CopyPasteSource, DataSourceHandler,
+};
+use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, ReadPipe, WritePipe};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::channel as loop_channel;
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_data_device, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keysym, Modifiers, RepeatInfo,
+};
+use smithay_client_toolkit::seat::pointer::{
+    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::window::{
+    DecorationMode, Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{
+    delegate_activation, delegate_compositor, delegate_data_device, delegate_keyboard,
+    delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
+    delegate_xdg_shell, delegate_xdg_window, registry_handlers,
+};
+
+/// The Wayland window around an [`AppCore`].
+struct App {
+    core: AppCore,
+    conn: Connection,
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    /// Outputs the window surface currently overlaps (from `wl_surface.enter`/`leave`).
+    surface_outputs: Vec<wl_output::WlOutput>,
+    shm: Shm,
+    data_device_manager: DataDeviceManagerState,
+    data_device: Option<smithay_client_toolkit::data_device_manager::data_device::DataDevice>,
+    data_device_seat: Option<wl_seat::WlSeat>,
+    copy_source: Option<CopyPasteSource>,
+    clipboard_text: String,
+    /// The drag over the window, while it holds something that can be dropped here.
+    drag: Option<IncomingDrag>,
+    qh: QueueHandle<App>,
+    last_serial: u32,
+    window: Window,
+    compositor: CompositorState,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_seat: Option<wl_seat::WlSeat>,
+    pointer: Option<ThemedPointer>,
+    /// Seat owning `pointer`, for `xdg_toplevel` move/resize/menu requests.
+    pointer_seat: Option<wl_seat::WlSeat>,
+    /// Cursor last set on the pointer (reset on enter, when the compositor forgets it).
+    cursor_icon: Option<CursorIcon>,
+    loop_handle: smithay_client_toolkit::reexports::calloop::LoopHandle<'static, App>,
+    config_watcher: Option<ConfigWatcher>,
+    /// freedesktop notifications over D-Bus (agent alerts + OSC 9/777).
+    notifier: DesktopNotifier,
+    /// The effects that need no window system, and the worker threads behind them.
+    workers: Workers,
+    housekeeping: Housekeeping,
+    /// The event loop sources watching each server's connection.
+    server_sources:
+        HashMap<ServerId, smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    activation: Option<ActivationState>,
+    /// Whether a `wl_surface.frame` callback is already in flight on `self.window`.
+    frame_callback_pending: bool,
+}
+
+/// The Wayland side of `App`: carries out what the GUI logic queued in `effects`.
+impl App {
+    /// Entry point for Wayland key events: log the raw event, then hand it on platform-neutral.
+    fn handle_wl_key(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
+        if self.core.debug_keys {
+            eprintln!(
+                "[iskra:keys] +{}ms {action:?}{tag} raw={} key={:?} keysym={:#x}",
+                self.core.start_time.elapsed().as_millis(),
+                event.raw_code,
+                evdev_to_ghostty_key(event.raw_code),
+                event.keysym.raw(),
+            );
+        }
+        self.core
+            .handle_key_tagged(key_input(event, self.core.modifiers.shift), action, tag);
+    }
+
+    /// Before a draw while a custom shader is loaded: ask the compositor to say when it wants
+    /// the next frame. The request rides on the commit that presents the draw, and its answer
+    /// (`CompositorHandler::frame`) is what steps the shader's animation, in step with the
+    /// display and not at all while the window is hidden.
+    fn request_frame_callback(&mut self) {
+        if self.core.wants_frame_callback() && !self.frame_callback_pending {
+            let surface = self.window.wl_surface();
+            surface.frame(&self.qh, surface.clone());
+            self.frame_callback_pending = true;
+        }
+    }
+
+    /// Carry out queued effects, including any that doing so queues in turn.
+    fn run_effects(&mut self) {
+        while !self.core.effects.is_empty() {
+            let mut batch = std::mem::take(&mut self.core.effects);
+            for effect in batch.drain(..) {
+                self.run_effect(effect);
+            }
+            if self.core.effects.is_empty() {
+                // Keep the allocation for the next round.
+                self.core.effects = batch;
+            }
+        }
+    }
+
+    fn run_effect(&mut self, effect: PlatformEffect) {
+        let Some(effect) = self.workers.run_effect(&self.core, effect) else {
+            return;
+        };
+        match effect {
+            ShellEffect::SetTitle(title) => self.window.set_title(title),
+            ShellEffect::SetCursor(icon) => self.apply_cursor(icon),
+            ShellEffect::SetClipboard(text) => self.set_selection(text),
+            ShellEffect::RequestPaste(target) => self.start_paste(target),
+            ShellEffect::Notify(notification) => {
+                let tag = notification.tag;
+                if !self.notifier.show(notification)
+                    && let Some(tag) = tag
+                {
+                    self.core
+                        .handle_notifier_event(NotifierEvent::Failed { tag });
+                }
+            }
+            ShellEffect::CloseNotification(id) => self.notifier.close(id),
+            ShellEffect::Window(op) => self.run_window_op(op),
+            ShellEffect::WatchConfigFiles(files) => {
+                if let Some(watcher) = self.config_watcher.as_mut()
+                    && let Err(err) = watcher.watch(&files)
+                {
+                    eprintln!("iskra-gui: failed to watch the config's files: {err}");
+                }
+            }
+            ShellEffect::WatchServer(server) => self.watch_server(server),
+            ShellEffect::UnwatchServer(server) => self.unwatch_server(server),
+        }
+    }
+
+    /// Read `server`'s connection when it is readable, and flush it when it is writable.
+    fn watch_server(&mut self, server: ServerId) {
+        self.unwatch_server(server);
+        let Some(fd) = server_watch_fd(&self.core, server) else {
+            return;
+        };
+        let source = Generic::new(fd, Interest::BOTH, Mode::Edge);
+        let token = self
+            .loop_handle
+            .insert_source(source, move |readiness, _, app: &mut App| {
+                if server_ready(
+                    &mut app.core,
+                    server,
+                    readiness.readable,
+                    readiness.writable,
+                ) {
+                    Ok(PostAction::Continue)
+                } else {
+                    app.server_sources.remove(&server);
+                    Ok(PostAction::Remove)
+                }
+            });
+        match token {
+            Ok(token) => {
+                self.server_sources.insert(server, token);
+            }
+            Err(err) => eprintln!("iskra-gui: cannot watch a server connection: {err}"),
+        }
+    }
+
+    fn unwatch_server(&mut self, server: ServerId) {
+        if let Some(token) = self.server_sources.remove(&server) {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn run_window_op(&mut self, op: WindowOp) {
+        match op {
+            WindowOp::RequestDecorations { server } => {
+                self.window.request_decoration_mode(Some(if server {
+                    DecorationMode::Server
+                } else {
+                    DecorationMode::Client
+                }));
+            }
+            WindowOp::SetMaximized(true) => self.window.set_maximized(),
+            WindowOp::SetMaximized(false) => self.window.unset_maximized(),
+            WindowOp::Minimize => self.window.set_minimized(),
+            WindowOp::Raise { token } => self.activate_window(token),
+            // The rest act on the pointer press being handled.
+            WindowOp::Move | WindowOp::Resize(_) | WindowOp::ShowMenu { .. } => {
+                let Some(seat) = self.pointer_seat.as_ref() else {
+                    return;
+                };
+                let serial = self.last_serial;
+                match op {
+                    WindowOp::Move => self.window.move_(seat, serial),
+                    WindowOp::Resize(edge) => {
+                        self.window.resize(seat, serial, xdg_resize_edge(edge));
+                    }
+                    WindowOp::ShowMenu { x, y } => {
+                        self.window.show_window_menu(seat, serial, (x, y));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Set the pointer's cursor unless it already shows `icon` (`cursor_icon` is cleared
+    /// whenever the compositor forgets it).
+    fn apply_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == Some(icon) {
+            return;
+        }
+        if let Some(ptr) = self.pointer.as_ref()
+            && ptr.set_cursor(&self.conn, icon).is_ok()
+        {
+            self.cursor_icon = Some(icon);
+        }
+    }
+
+    /// Ask the compositor to focus our window: with the notification daemon's token when it
+    /// sent one (GNOME, KDE), otherwise with a token we request ourselves, which compositors
+    /// treat as "focus" or "demands attention" depending on policy.
+    fn activate_window(&mut self, token: Option<String>) {
+        let Some(activation) = self.activation.as_ref() else {
+            return;
+        };
+        match token {
+            Some(token) => activation.activate::<App>(self.window.wl_surface(), token),
+            None => activation.request_token(
+                &self.qh,
+                RequestData {
+                    app_id: Some("iskra".to_string()),
+                    seat_and_serial: None,
+                    surface: Some(self.window.wl_surface().clone()),
+                },
+            ),
+        }
+    }
+
+    /// Scan the outputs the window is on and report the fastest refresh rate.
+    fn report_display_refresh(&mut self) {
+        let millihertz = self
+            .surface_outputs
+            .iter()
+            .filter_map(|o| self.output_state.info(o))
+            .filter_map(|info| {
+                info.modes
+                    .iter()
+                    .find(|m| m.current)
+                    .map(|m| m.refresh_rate)
+            })
+            .max()
+            .map_or(0, |r| u32::try_from(r).unwrap_or(0));
+        self.core.set_display_refresh(millihertz);
+    }
+
+    /// Take the Wayland selection with `text`.
+    fn set_selection(&mut self, text: String) {
+        self.clipboard_text = text;
+        if let Some(dd) = &self.data_device {
+            let source = self.data_device_manager.create_copy_paste_source(
+                &self.qh,
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            );
+            source.set_selection(dd, self.last_serial);
+            self.copy_source = Some(source);
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Read the selection for `target`: the files it lists when it has any, else its text.
+    fn start_paste(&mut self, target: PasteTarget) {
+        if let Some(dd) = &self.data_device
+            && let Some(offer) = dd.data().selection_offer()
+            && let Some((mime, kind)) = offer.with_mime_types(pasted::choose_mime)
+            && let Ok(pipe) = offer.receive(mime)
+        {
+            let fallback_text = (kind == PastedKind::UriList)
+                .then(|| offer.with_mime_types(pasted::choose_text_mime))
+                .flatten();
+            self.read_pipe(pipe, target.max_bytes(), move |app, bytes| {
+                let Some(bytes) = bytes else {
+                    return;
+                };
+                if !bytes.is_empty() {
+                    let pasted = Pasted::from_bytes(kind, bytes);
+                    let empty_uris =
+                        kind == PastedKind::UriList && pasted.clone().into_text().text.is_empty();
+                    if !empty_uris {
+                        app.core.on_paste(target, pasted);
+                        return;
+                    }
+                }
+                if let Some(text_mime) = fallback_text
+                    && let Some(dd) = &app.data_device
+                    && let Some(offer) = dd.data().selection_offer()
+                    && let Ok(pipe) = offer.receive(text_mime)
+                {
+                    app.read_pipe(pipe, target.max_bytes(), move |app, bytes| {
+                        if let Some(bytes) = bytes
+                            && !bytes.is_empty()
+                        {
+                            app.core
+                                .on_paste(target, Pasted::from_bytes(PastedKind::Text, bytes));
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        // No offer to read: fall back to the text we put on the clipboard ourselves.
+        if self.copy_source.is_some() && !self.clipboard_text.is_empty() {
+            let text = self.clipboard_text.clone();
+            self.core.on_paste(target, Pasted::Text(text));
+        }
+    }
+
+    /// Hand `done` what `pipe` delivers (`Some(&bytes)`), up to `max_bytes`, or `None` on a read
+    /// error (so callers like drag-and-drop can always release their Wayland offer). The Wayland
+    /// request that opened the pipe is flushed at once and the pipe is read asynchronously on the
+    /// event loop, so reading (from other apps or from our own selection) can never deadlock.
+    fn read_pipe(
+        &mut self,
+        pipe: ReadPipe,
+        max_bytes: usize,
+        done: impl FnOnce(&mut App, Option<&[u8]>) + 'static,
+    ) {
+        let _ = self.conn.flush();
+        set_fd_nonblocking(pipe.as_raw_fd());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut done = Some(done);
+        let _ = self
+            .loop_handle
+            .insert_source(pipe, move |(), file, app: &mut App| {
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match (&**file).read(&mut chunk) {
+                        Ok(n) => {
+                            let take = n.min(max_bytes.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&chunk[..take]);
+                            if n == 0 || buf.len() >= max_bytes {
+                                if let Some(done) = done.take() {
+                                    done(app, Some(&buf));
+                                }
+                                return PostAction::Remove;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            return PostAction::Continue;
+                        }
+                        Err(_) => {
+                            if let Some(done) = done.take() {
+                                done(app, None);
+                            }
+                            return PostAction::Remove;
+                        }
+                    }
+                }
+            });
+    }
+}
+
+/// A drag over the window that can be dropped on it: what to ask its offer for, and where the
+/// pointer is, in logical surface coordinates.
+struct IncomingDrag {
+    mime: String,
+    kind: PastedKind,
+    x: f64,
+    y: f64,
+}
+
+/// The most worth reading of a drop: a long list of files, or a large piece of text.
+const MAX_DROP_BYTES: usize = 16 * 1024 * 1024;
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        if surface != self.window.wl_surface() {
+            // Cursor surface scale changed; drop cached icon so SHM fallback re-renders at new DPI.
+            self.cursor_icon = None;
+            return;
+        }
+        let new_factor = new_factor.max(1);
+        if self.core.scale_factor != new_factor {
+            self.window.wl_surface().set_buffer_scale(new_factor);
+            apply_scale_factor(&mut self.core, new_factor);
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        if surface == self.window.wl_surface() {
+            self.frame_callback_pending = false;
+            self.core.on_frame_callback();
+        }
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
+    ) {
+        if surface == self.window.wl_surface() && !self.surface_outputs.contains(output) {
+            self.surface_outputs.push(output.clone());
+            self.report_display_refresh();
+        }
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
+    ) {
+        if surface == self.window.wl_surface() {
+            self.surface_outputs.retain(|o| o != output);
+            self.report_display_refresh();
+        }
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if self.surface_outputs.contains(&output) {
+            self.report_display_refresh();
+        }
+    }
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        self.surface_outputs.retain(|o| o != &output);
+        self.report_display_refresh();
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.core.close_window();
+    }
+
+    fn configure(
+        &mut self,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _window: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        self.core.on_configure(
+            configure.new_size.0.map(|w| w.get()),
+            configure.new_size.1.map(|h| h.get()),
+            window_info(&configure),
+        );
+        if self.core.renderer.is_none() {
+            let (pw, ph) = self.core.physical_size();
+            let display =
+                NonNull::new(conn.backend().display_ptr().cast()).expect("non-null wl_display");
+            let surface = NonNull::new(self.window.wl_surface().id().as_ptr().cast())
+                .expect("non-null wl_surface");
+            // SAFETY: the display outlives the process's window, and the renderer is dropped
+            // before the window's surface (see the end of `run`).
+            let gpu = unsafe {
+                GpuRenderer::new(
+                    RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display)),
+                    RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)),
+                    pw,
+                    ph,
+                )
+            };
+            if self.core.debug_render {
+                eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
+            }
+            self.core.renderer = Some(gpu);
+        }
+        self.request_frame_callback();
+        self.core.after_configure();
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.data_device.is_none() {
+            self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
+            self.data_device_seat = Some(seat);
+        }
+    }
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if self.data_device.is_none() {
+            self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
+            self.data_device_seat = Some(seat.clone());
+        }
+        if capability == Capability::Keyboard
+            && self.keyboard.is_none()
+            && let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                Box::new(move |state, _wl_kbd, event| {
+                    state.handle_wl_key(event, WireKeyAction::Repeat, "(timer)");
+                }),
+            )
+        {
+            if self.core.debug_keys {
+                eprintln!(
+                    "[iskra:keys] +{}ms wl_keyboard bound version={}",
+                    self.core.start_time.elapsed().as_millis(),
+                    kbd.version()
+                );
+            }
+            self.keyboard = Some(kbd);
+            self.keyboard_seat = Some(seat.clone());
+        }
+        if capability == Capability::Pointer
+            && self.pointer.is_none()
+            && let Ok(ptr) = self.seat_state.get_pointer_with_theme(
+                qh,
+                &seat,
+                self.shm.wl_shm(),
+                self.compositor.create_surface(qh),
+                ThemeSpec::System,
+            )
+        {
+            self.pointer = Some(ptr);
+            self.pointer_seat = Some(seat);
+            self.cursor_icon = None;
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard
+            && self.keyboard_seat.as_ref() == Some(&seat)
+            && let Some(kbd) = self.keyboard.take()
+        {
+            self.keyboard_seat = None;
+            kbd.release();
+        }
+        if capability == Capability::Pointer
+            && self.pointer_seat.as_ref() == Some(&seat)
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.pointer().release();
+            self.pointer_seat = None;
+            self.cursor_icon = None;
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.keyboard_seat.as_ref() == Some(&seat)
+            && let Some(kbd) = self.keyboard.take()
+        {
+            self.keyboard_seat = None;
+            kbd.release();
+        }
+        if self.pointer_seat.as_ref() == Some(&seat)
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.pointer().release();
+            self.pointer_seat = None;
+            self.cursor_icon = None;
+        }
+        if self.data_device_seat.as_ref() == Some(&seat) {
+            self.data_device = None;
+            self.data_device_seat = None;
+        }
+    }
+}
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        serial: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        self.last_serial = serial;
+        self.core.on_focus(true);
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        // Wayland sends no key-release or modifier-clear after `wl_keyboard.leave` (e.g. Alt+Tab).
+        self.core
+            .on_modifiers(iskra_gui::input::InputMods::default());
+        self.core.on_focus(false);
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.last_serial = serial;
+        self.handle_wl_key(event, WireKeyAction::Press, "");
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_wl_key(event, WireKeyAction::Release, "");
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
+        layout: u32,
+    ) {
+        if self.core.debug_keys {
+            eprintln!(
+                "[iskra:keys] modifiers=(c:{} a:{} s:{} l:{} caps:{} num:{}) raw=(dep:{:#x} lat:{:#x} lck:{:#x}) layout={layout}",
+                u8::from(modifiers.ctrl),
+                u8::from(modifiers.alt),
+                u8::from(modifiers.shift),
+                u8::from(modifiers.logo),
+                u8::from(modifiers.caps_lock),
+                u8::from(modifiers.num_lock),
+                raw_modifiers.depressed,
+                raw_modifiers.latched,
+                raw_modifiers.locked,
+            );
+        }
+        self.core.on_modifiers(input_mods(modifiers));
+    }
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_wl_key(event, WireKeyAction::Repeat, "(wl)");
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        if self.core.debug_keys {
+            eprintln!(
+                "[iskra:keys] +{}ms repeat_info={info:?}",
+                self.core.start_time.elapsed().as_millis()
+            );
+        }
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for ev in events {
+            match ev.kind {
+                // The compositor forgets our cursor whenever the pointer crosses the surface edge.
+                PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. } => {
+                    self.cursor_icon = None;
+                }
+                PointerEventKind::Press { serial, .. }
+                | PointerEventKind::Release { serial, .. } => self.last_serial = serial,
+                _ => {}
+            }
+            self.core.on_pointer(&pointer_input(ev));
+            // Before the next event, so a cursor request can't outlive a later leave.
+            self.run_effects();
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl DataDeviceHandler for App {
+    /// A drag came over the window: take it as a copy when it holds files or text, and tell
+    /// the source so, which is what makes the compositor show that it can be dropped.
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        x: f64,
+        y: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+        self.drag = None;
+        let Some(offer) = self
+            .data_device
+            .as_ref()
+            .and_then(|dd| dd.data().drag_offer())
+        else {
+            return;
+        };
+        match offer.with_mime_types(pasted::choose_mime) {
+            Some((mime, kind)) => {
+                offer.accept_mime_type(offer.serial, Some(mime.clone()));
+                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                self.drag = Some(IncomingDrag { mime, kind, x, y });
+            }
+            None => offer.accept_mime_type(offer.serial, None),
+        }
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {
+        self.drag = None;
+    }
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        x: f64,
+        y: f64,
+    ) {
+        if let Some(drag) = self.drag.as_mut() {
+            (drag.x, drag.y) = (x, y);
+        }
+    }
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+    /// The drag was dropped: read it, tell the source the drop is done, and paste it into the
+    /// pane it was dropped on.
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        let Some(offer) = self
+            .data_device
+            .as_ref()
+            .and_then(|dd| dd.data().drag_offer())
+        else {
+            return;
+        };
+        let IncomingDrag { mime, kind, x, y } = drag;
+        match offer.receive(mime) {
+            Ok(pipe) => self.read_pipe(pipe, MAX_DROP_BYTES, move |app, bytes| {
+                if let Some(bytes) = bytes {
+                    offer.finish();
+                    offer.destroy();
+                    if !bytes.is_empty() {
+                        app.core.on_drop(x, y, Pasted::from_bytes(kind, bytes));
+                    }
+                } else {
+                    offer.destroy();
+                }
+            }),
+            Err(_) => offer.destroy(),
+        }
+    }
+}
+
+impl DataOfferHandler for App {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer,
+        _: smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction,
+    ) {
+    }
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer,
+        _: smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction,
+    ) {
+    }
+}
+
+impl DataSourceHandler for App {
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+        _: Option<String>,
+    ) {
+    }
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+        _: String,
+        mut write_pipe: WritePipe,
+    ) {
+        let data = self.clipboard_text.as_bytes().to_vec();
+        if data.is_empty() {
+            return;
+        }
+        set_fd_nonblocking(write_pipe.as_raw_fd());
+        let mut offset = 0usize;
+        while offset < data.len() {
+            match write_pipe.write(&data[offset..]) {
+                Ok(0) => return,
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let _ = self.loop_handle.insert_source(
+                        write_pipe,
+                        move |(), file, _app: &mut App| {
+                            while offset < data.len() {
+                                match (&**file).write(&data[offset..]) {
+                                    Ok(0) => return PostAction::Remove,
+                                    Ok(n) => offset += n,
+                                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                        return PostAction::Continue;
+                                    }
+                                    Err(_) => return PostAction::Remove,
+                                }
+                            }
+                            PostAction::Remove
+                        },
+                    );
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+    ) {
+        if self
+            .copy_source
+            .as_ref()
+            .is_some_and(|cur| cur.inner() == source)
+        {
+            self.copy_source = None;
+        }
+    }
+    fn dnd_dropped(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+    ) {
+    }
+    fn dnd_finished(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+    ) {
+    }
+    fn action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource,
+        _: smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction,
+    ) {
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_keyboard!(App);
+delegate_pointer!(App);
+delegate_data_device!(App);
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
+delegate_registry!(App);
+delegate_activation!(App);
+
+impl ActivationHandler for App {
+    type RequestData = RequestData;
+
+    fn new_token(&mut self, token: String, _data: &Self::RequestData) {
+        if let Some(activation) = self.activation.as_ref() {
+            activation.activate::<App>(self.window.wl_surface(), token);
+        }
+    }
+}
+
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Open the window for `startup` and run it until it closes.
+pub fn run(startup: Startup) -> std::process::ExitCode {
+    let conn = Connection::connect_to_env().expect("connect to Wayland display");
+    let (globals, event_queue) = registry_queue_init(&conn).expect("init Wayland registry");
+    let qh = event_queue.handle();
+
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("create calloop event loop");
+    let loop_handle = event_loop.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg_wm_base unavailable");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
+    let data_device_manager =
+        DataDeviceManagerState::bind(&globals, &qh).expect("wl_data_device_manager unavailable");
+
+    let activation = ActivationState::bind(&globals, &qh).ok();
+    let (notify_tx, notify_rx) = loop_channel::channel::<NotifierEvent>();
+    let notifier = DesktopNotifier::spawn(notify_tx);
+    let _ = loop_handle.insert_source(notify_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(ev) = event {
+            app.core.handle_notifier_event(ev);
+        }
+    });
+    let (worker_tx, worker_rx) = loop_channel::channel::<WorkerEvent>();
+    let _ = loop_handle.insert_source(worker_rx, |event, _, app: &mut App| {
+        if let loop_channel::Event::Msg(ev) = event {
+            ev.deliver(&mut app.core);
+        }
+    });
+    let workers = Workers::new(LoopSender::new(move |ev| {
+        let _ = worker_tx.send(ev);
+    }));
+
+    let surface = compositor.create_surface(&qh);
+    let decorations = if startup.config.window.titlebar {
+        WindowDecorations::RequestServer
+    } else {
+        WindowDecorations::RequestClient
+    };
+    let window = xdg_shell.create_window(surface, decorations, &qh);
+    window.set_title(startup.window_title());
+    window.set_app_id("iskra");
+    window.set_min_size(Some((240, 160)));
+    window.commit();
+
+    let config_path = startup.config_path.clone();
+    let config_files = startup.config_files.clone();
+    let (agent_send_tx, theme_events_tx) = workers.core_senders();
+    let (core, housekeeping) = startup.start_core(agent_send_tx, theme_events_tx);
+
+    let config_watcher = match ConfigWatcher::new(&config_files) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!(
+                "iskra-gui: failed to watch {}: {err}",
+                config_path.display()
+            );
+            None
+        }
+    };
+    if let Some(ref watcher) = config_watcher {
+        let watch_fd = watcher.as_raw_fd();
+        let watch_source = Generic::new(
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(watch_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+        let _ = loop_handle.insert_source(watch_source, move |_, _, app: &mut App| {
+            let changed = app
+                .config_watcher
+                .as_ref()
+                .is_some_and(ConfigWatcher::drain_matches);
+            if changed {
+                app.core.reload_config(true);
+            }
+            Ok(PostAction::Continue)
+        });
+    }
+
+    WaylandSource::new(conn.clone(), event_queue)
+        .insert(loop_handle.clone())
+        .expect("register Wayland source");
+
+    let seat_state = SeatState::new(&globals, &qh);
+    let (data_device, data_device_seat) = match seat_state.seats().next() {
+        Some(seat) => (
+            Some(data_device_manager.get_data_device(&qh, &seat)),
+            Some(seat),
+        ),
+        None => (None, None),
+    };
+
+    let mut app = App {
+        core,
+        conn: conn.clone(),
+        registry_state: RegistryState::new(&globals),
+        seat_state,
+        output_state: OutputState::new(&globals, &qh),
+        surface_outputs: Vec::new(),
+        shm,
+        data_device_manager,
+        data_device,
+        data_device_seat,
+        copy_source: None,
+        clipboard_text: String::new(),
+        drag: None,
+        qh,
+        last_serial: 0,
+        window,
+        compositor,
+        keyboard: None,
+        keyboard_seat: None,
+        pointer: None,
+        pointer_seat: None,
+        cursor_icon: None,
+        loop_handle,
+        config_watcher,
+        notifier,
+        workers,
+        housekeeping,
+        server_sources: HashMap::new(),
+        activation,
+        frame_callback_pending: false,
+    };
+    app.watch_server(ServerId::HOME);
+    while !app.core.exit {
+        let timeout = app.core.next_idle_timeout();
+        event_loop
+            .dispatch(timeout, &mut app)
+            .expect("calloop dispatch");
+        app.housekeeping.tick(&mut app.core);
+        app.run_effects();
+        app.core.flush_servers();
+        if app.core.exit {
+            break;
+        }
+        if app.core.will_draw() {
+            app.request_frame_callback();
+        }
+        app.core.draw_if_needed();
+        let _ = conn.flush();
+    }
+
+    // Best-effort flush (e.g. `Detach`) before tearing down.
+    app.core.flush_servers();
+    if app.core.exit_error {
+        // The window goes without a word otherwise: let the notification that says why out.
+        app.run_effects();
+        app.notifier.finish(Duration::from_secs(1));
+    }
+    // Unregister `BorrowedFd` sources (`watch_source`) before `app` drops and closes their
+    // underlying fds!
+    drop(event_loop);
+    // Drop GPU surface before wl_surface/window!
+    app.core.renderer.take();
+    if app.core.exit_error {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}

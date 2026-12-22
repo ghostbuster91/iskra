@@ -46,6 +46,16 @@ pub struct TunnelReady {
     pub target: RemoteTarget,
 }
 
+/// Why opening a tunnel to a host failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelError {
+    /// Transient ssh/network/socket failure: the window retries with backoff.
+    Unreachable(String),
+    /// The host runs another iskra wire protocol version: listed as refused and left alone until
+    /// the user asks again (ADR-0029, point 21).
+    ProtocolMismatch(String),
+}
+
 pub struct Server {
     pub id: ServerId,
     /// The host as `ssh` takes it; `None` for a home server on this machine.
@@ -255,7 +265,7 @@ impl Servers {
 /// --batch`), and say where to connect. ssh may not prompt: a host that wants a password or an
 /// unknown host key fails, with what `iskra remote` says to do about it. Blocks for as long as
 /// ssh takes, so it runs off the event loop.
-pub fn open_tunnel(cli: &Path, host: &str) -> Result<TunnelReady, String> {
+pub fn open_tunnel(cli: &Path, host: &str) -> Result<TunnelReady, TunnelError> {
     let out = Command::new(cli)
         .args(["remote", host, "--detach", "--batch"])
         .env_remove("ISKRA_PANE")
@@ -263,7 +273,7 @@ pub fn open_tunnel(cli: &Path, host: &str) -> Result<TunnelReady, String> {
         .env_remove("ISKRA_SESSION")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
+        .map_err(|e| TunnelError::Unreachable(format!("cannot run {}: {e}", cli.display())))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let last = stderr
@@ -272,11 +282,18 @@ pub fn open_tunnel(cli: &Path, host: &str) -> Result<TunnelReady, String> {
             .rfind(|l| !l.is_empty())
             .unwrap_or_default();
         let last = last.strip_prefix("error: ").unwrap_or(last);
-        return Err(if last.is_empty() {
+        let msg = if last.is_empty() {
             format!("iskra remote {host} failed ({})", out.status)
         } else {
             last.to_string()
-        });
+        };
+        return Err(
+            if out.status.code() == Some(remote::EXIT_PROTOCOL_MISMATCH) {
+                TunnelError::ProtocolMismatch(msg)
+            } else {
+                TunnelError::Unreachable(msg)
+            },
+        );
     }
     let (socket, control) = remote::remote_paths(&remote::remote_dir(), host);
     Ok(TunnelReady {
@@ -295,4 +312,47 @@ pub fn open_tunnel(cli: &Path, host: &str) -> Result<TunnelReady, String> {
 pub fn retry_delay(attempts: u32) -> Duration {
     let secs = 1u64 << attempts.saturating_sub(1).min(5);
     Duration::from_secs(secs.min(30))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn open_tunnel_distinguishes_protocol_mismatch_from_unreachable() {
+        let dir = std::env::temp_dir().join(format!("iskra-open-tunnel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_cli = |name: &str, code: i32, msg: &str| {
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho 'error: {msg}' >&2\nexit {code}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let mismatch = write_cli(
+            "cli-mismatch",
+            remote::EXIT_PROTOCOL_MISMATCH,
+            "box runs iskra protocol v1, this machine v2",
+        );
+        assert_eq!(
+            open_tunnel(&mismatch, "box"),
+            Err(TunnelError::ProtocolMismatch(
+                "box runs iskra protocol v1, this machine v2".to_string()
+            ))
+        );
+
+        let unreachable = write_cli("cli-unreachable", 1, "ssh to box failed");
+        assert_eq!(
+            open_tunnel(&unreachable, "box"),
+            Err(TunnelError::Unreachable("ssh to box failed".to_string()))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

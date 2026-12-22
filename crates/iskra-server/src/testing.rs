@@ -184,6 +184,26 @@ impl Drop for TestServer {
     }
 }
 
+/// A program called `name` in `dir`, for tests of what the server does with a pane's foreground
+/// program: `bash` under another name, to be run as `<path> -c '<commands>; :'` (the `:` keeps
+/// the shell there while its commands run, in place of becoming the last one).
+///
+/// A link and not a `#!` script, which is named after its interpreter on macOS (see
+/// `iskra_os::process_name`).
+pub fn program_named(dir: &Path, name: &str) -> PathBuf {
+    let bash = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("bash"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| panic!("the tests need `bash` on PATH"));
+    let link = dir.join(name);
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&bash, &link)
+        .unwrap_or_else(|e| panic!("link {} to {}: {e}", link.display(), bash.display()));
+    link
+}
+
 /// Call `probe` every 10 ms until it returns `Some`, panicking with `what` after
 /// [`WAIT_TIMEOUT`]. `what` completes the sentence "timed out waiting for …".
 pub fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {

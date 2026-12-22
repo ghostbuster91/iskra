@@ -6,19 +6,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_config::{ChromeColors, Config, ThemePalette};
+use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireImageLayer,
     WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
 };
 use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
-};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use wgpu::util::DeviceExt;
 
 use crate::copymode::CopyMode;
@@ -75,6 +72,7 @@ pub fn tab_bar_height(cell_height: f32) -> f32 {
 /// Clickable tab pill hitbox in physical surface pixels.
 #[derive(Debug, Clone, Copy)]
 pub struct TabHitbox {
+    pub id: iskra_proto::TabId,
     pub index: usize,
     pub x0: f32,
     pub x1: f32,
@@ -199,14 +197,18 @@ pub struct SceneChrome<'a> {
     pub custom_shader: Option<(ShaderTarget, &'a Globals)>,
 }
 
-/// Active `Ctrl+hover` link (OSC 8 hyperlink or plain-text URL) to underline and preview.
+/// What a click opens under the pointer while its modifier is held (an OSC 8 hyperlink, a
+/// plain-text URL or a file path), to underline and preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoveredLink {
     pub pane: PaneId,
     pub row: u16,
     pub start_col: u16,
     pub end_col: u16,
-    pub uri: String,
+    /// What a click opens: the URI, the path as shown, or the pane a link goes to.
+    pub label: String,
+    /// The key held for it.
+    pub modifier: ClickModifier,
 }
 
 /// Client-side title bar state (see `crate::titlebar`).
@@ -486,23 +488,18 @@ fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
 
 impl GpuRenderer {
     /// # Safety
-    /// `display_ptr` and `surface_ptr` must remain valid until `GpuRenderer` is dropped.
+    /// The display and window (a `wl_surface`, an `NSView`) the handles name must remain valid
+    /// until `GpuRenderer` is dropped. On macOS this must be called on the main thread.
     pub unsafe fn new(
-        display_ptr: *mut std::ffi::c_void,
-        surface_ptr: *mut std::ffi::c_void,
+        raw_display_handle: RawDisplayHandle,
+        raw_window_handle: RawWindowHandle,
         width: u32,
         height: u32,
     ) -> Self {
-        let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-            NonNull::new(display_ptr).expect("non-null wl_display"),
-        ));
-        let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
-            NonNull::new(surface_ptr).expect("non-null wl_surface"),
-        ));
-
         // One backend per `wgpu::Instance`, Vulkan first. An instance asked for both sets up EGL
         // even when Vulkan works, and `wgpu-hal` panics there when `libEGL` has no driver behind
-        // it (a Nix build on another distro with only Vulkan drivers wired up).
+        // it (a Nix build on another distro with only Vulkan drivers wired up). macOS has Metal
+        // and nothing else.
         let open = |backends: wgpu::Backends| -> BackendProbe {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
@@ -529,27 +526,41 @@ impl GpuRenderer {
         let is_software = |(_, adapter): &(wgpu::Surface<'static>, wgpu::Adapter)| {
             adapter.get_info().device_type == wgpu::DeviceType::Cpu
         };
-        let vulkan = open(wgpu::Backends::VULKAN);
-        let (surface, adapter) = match vulkan.opened {
-            Some(opened) if !is_software(&opened) => opened,
-            // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
-            software => {
-                let gl = catch_quietly(|| open(wgpu::Backends::GL));
-                let found = format!(
-                    "Vulkan: {}; GL: {}",
-                    devices(&vulkan.instance),
-                    gl.as_ref()
-                        .map_or("no EGL driver".to_string(), |gl| devices(&gl.instance)),
-                );
-                let opened = gl
-                    .and_then(|gl| gl.opened)
-                    .filter(|gl| software.is_none() || !is_software(gl))
-                    .or(software)
-                    .unwrap_or_else(|| panic!("no GPU driver can draw to the window ({found})"));
-                if is_software(&opened) {
-                    eprintln!("iskra-gui: no hardware GPU driver, rendering on the CPU ({found})");
+        let (surface, adapter) = if cfg!(target_os = "macos") {
+            let metal = open(wgpu::Backends::METAL);
+            metal.opened.unwrap_or_else(|| {
+                panic!(
+                    "no Metal device can draw to the window ({})",
+                    devices(&metal.instance)
+                )
+            })
+        } else {
+            let vulkan = open(wgpu::Backends::VULKAN);
+            match vulkan.opened {
+                Some(opened) if !is_software(&opened) => opened,
+                // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
+                software => {
+                    let gl = catch_quietly(|| open(wgpu::Backends::GL));
+                    let found = format!(
+                        "Vulkan: {}; GL: {}",
+                        devices(&vulkan.instance),
+                        gl.as_ref()
+                            .map_or("no EGL driver".to_string(), |gl| devices(&gl.instance)),
+                    );
+                    let opened = gl
+                        .and_then(|gl| gl.opened)
+                        .filter(|gl| software.is_none() || !is_software(gl))
+                        .or(software)
+                        .unwrap_or_else(|| {
+                            panic!("no GPU driver can draw to the window ({found})")
+                        });
+                    if is_software(&opened) {
+                        eprintln!(
+                            "iskra-gui: no hardware GPU driver, rendering on the CPU ({found})"
+                        );
+                    }
+                    opened
                 }
-                opened
             }
         };
 
@@ -1657,7 +1668,7 @@ impl GpuRenderer {
             image_clip,
         );
 
-        // Full-span hover underline for Ctrl+hover on OSC 8 hyperlinks and plain-text URLs.
+        // Full-span underline of what a click would open.
         if let Some(link) = hovered_link
             && link.pane == pane_id
             && (link.row as usize) < vis_rows
@@ -2622,6 +2633,17 @@ impl GpuRenderer {
                                     &mut sb_glyphs,
                                 );
                             }
+                            // The dock shows the switcher's rows while the switcher is open.
+                            SidebarRow::NewSession { label, name, .. } => {
+                                let line = format!("+ {name} on {label}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols),
+                                    (8.0, y + 2.0),
+                                    false,
+                                    colors.tab_inactive_fg,
+                                    &mut sb_glyphs,
+                                );
+                            }
                             SidebarRow::Session {
                                 host,
                                 name,
@@ -2993,6 +3015,15 @@ impl GpuRenderer {
                         )
                     };
 
+                    let (badge, badge_bg, badge_fg) = if leader_active {
+                        (
+                            format!(" PREFIX |{badge}"),
+                            colors.leader_bg,
+                            colors.leader_fg,
+                        )
+                    } else {
+                        (badge, badge_bg, badge_fg)
+                    };
                     let badge_w = badge.chars().count() as f32 * m.width;
                     self.instances.push(Instance::solid(
                         cursor_x,
@@ -3103,6 +3134,7 @@ impl GpuRenderer {
                             &mut bar_glyphs,
                         );
                         hitboxes.tabs.push(TabHitbox {
+                            id: t.id,
                             index: t.index,
                             x0: cursor_x,
                             x1: cursor_x + pill_w,
@@ -3136,14 +3168,14 @@ impl GpuRenderer {
                         format!("{}  ", tags.join(" "))
                     };
                     let status = if let Some(link) = chrome.hovered_link {
-                        let uri = link.uri.as_str();
+                        let label = link.label.as_str();
                         let max_chars = 64usize;
-                        let truncated: String = if uri.chars().count() > max_chars {
-                            format!("{}…", uri.chars().take(max_chars - 1).collect::<String>())
+                        let truncated: String = if label.chars().count() > max_chars {
+                            format!("{}…", label.chars().take(max_chars - 1).collect::<String>())
                         } else {
-                            uri.to_string()
+                            label.to_string()
                         };
-                        let modifier = chrome.config.mouse.link_modifier.label();
+                        let modifier = link.modifier.label();
                         format!("{modifier}+click: {truncated}")
                     } else {
                         format!(
@@ -3433,16 +3465,8 @@ impl GpuRenderer {
                 y = layout.rows_top(m.height);
 
                 if rows.is_empty() {
-                    let create_hint = if chrome.sidebar.filter.trim().is_empty() {
-                        "No matching workspaces".to_string()
-                    } else {
-                        format!(
-                            "+ Press Enter to create session `{}`",
-                            chrome.sidebar.filter.trim()
-                        )
-                    };
                     text.shape_label(
-                        &Self::truncate_chars(&create_hint, max_cols),
+                        &Self::truncate_chars("No matching workspaces", max_cols),
                         (card_x + 18.0, y + 2.0),
                         false,
                         colors.leader_bg,
@@ -3468,6 +3492,16 @@ impl GpuRenderer {
                                     (card_x + 18.0, y + 3.0),
                                     false,
                                     colors.overlay_muted_fg,
+                                    &mut sw_glyphs,
+                                );
+                            }
+                            SidebarRow::NewSession { label, name, .. } => {
+                                let line = format!("+ new session `{name}` on {label}");
+                                text.shape_label(
+                                    &Self::truncate_chars(&line, max_cols),
+                                    (card_x + 18.0, y + 3.0),
+                                    selected,
+                                    colors.leader_bg,
                                     &mut sw_glyphs,
                                 );
                             }
@@ -4271,13 +4305,15 @@ impl GpuRenderer {
                 let mut dy = detail_y + 8.0;
                 let dy_limit = detail_y + box_h - m.height - 4.0;
 
-                if let Some(selected) = inbox.selected_item() {
-                    match selected {
+                if let Some(entry) = inbox.selected_entry() {
+                    match &entry.item {
                         InboxItem::Attention(it) => {
+                            let session_label =
+                                SidebarRow::session_label(entry.host.as_deref(), &it.session_name);
                             let header = format!(
                                 "pane {} · {}:{} · {}",
                                 it.pane.0,
-                                it.session_name,
+                                session_label,
                                 it.tab_name,
                                 it.status.display_state()
                             );
@@ -4290,7 +4326,8 @@ impl GpuRenderer {
                             );
                             dy += m.height + 4.0;
                             if it.status.state == WireAgentState::Waiting {
-                                if let Some(((_, p), ref lines)) = inbox.preview
+                                if let Some(((s, p), ref lines)) = inbox.preview
+                                    && s == entry.server
                                     && p == it.pane
                                 {
                                     for line in lines {

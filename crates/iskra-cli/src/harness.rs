@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireViewport};
 
-use crate::{connect_handshake, fail, fail_code, json};
+use crate::{connect_handshake, fail, fail_code};
 
 /// Default size of a client-less session when `--size` isn't given.
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
@@ -70,11 +70,24 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
         fail("usage: iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]")
     });
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
-    let cwd = cwd.or_else(|| {
-        std::env::current_dir()
+    let cwd = match cwd {
+        Some(raw) => {
+            let expanded = iskra_config::agents::expand_path(&raw, &|k| std::env::var(k).ok())
+                .unwrap_or_else(|e| fail(e));
+            let path = std::path::PathBuf::from(expanded);
+            let abs = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|e| fail(format!("cannot resolve --cwd: {e}")))
+                    .join(path)
+            };
+            Some(abs.to_string_lossy().into_owned())
+        }
+        None => std::env::current_dir()
             .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    });
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
     match crate::rpc(
         socket,
         ClientMsg::NewSession {
@@ -90,11 +103,15 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
         Ok(ServerMsg::PaneCreated { session, tab, pane }) => {
             if as_json {
                 println!(
-                    "{{\"session\":{},\"session_name\":{},\"tab\":{},\"pane\":{},\"cols\":{cols},\"rows\":{rows}}}",
-                    session.0,
-                    json::escape_str(&name),
-                    tab.0,
-                    pane.0
+                    "{}",
+                    serde_json::json!({
+                        "session": session.0,
+                        "session_name": name,
+                        "tab": tab.0,
+                        "pane": pane.0,
+                        "cols": cols,
+                        "rows": rows,
+                    })
                 );
             } else {
                 println!(

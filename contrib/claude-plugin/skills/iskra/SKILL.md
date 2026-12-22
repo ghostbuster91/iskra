@@ -24,6 +24,9 @@ settings (or to allow Unix sockets), or to run the command themselves.
 Verbs that act on another pane take a target:
 
 - a pane id: `42` or `%42` (ids come from `iskra status`)
+- `@focused`: the pane the user has focused in your session; `work:@focused` for session `work`.
+  Focus moves while you work, so for more than one command look the pane id up once
+  (`focused_pane` in `iskra status --json`) and use that
 - a tab name: `api-tests`
 - a tab name or 1-based slot in a specific session: `work:api-tests`, `work:3`
 
@@ -63,6 +66,9 @@ iskra new-tab --name logs -b -- journalctl -f                # a new tab
 `capture` and `wait` below. Prefer your own Bash tool
 for short commands whose output only you need; use a pane when the user benefits from seeing it,
 or when it runs long or interactively.
+
+To point the user at a pane without moving their focus, print its address, `iskra://pane/42`: a
+Ctrl+click on it goes there.
 
 Type into another pane:
 
@@ -134,6 +140,23 @@ iskra mail ask 42 "Did the migration tests pass?" --timeout 600 --json
 iskra mail reply 4 "Yes, all 42 passed"
 iskra mail list --unread --json
 iskra mail read 4
+```
+
+## Structured pane state and RPC
+
+Programs running in a pane (file browsers, editors, custom TUIs or scripts) can publish structured
+JSON state and register named RPC methods on `$ISKRA_PANE`. Prefer these over scraping text with
+`capture` or injecting keys with `send` whenever a pane exposes them (`state_keys` and `rpc_methods`
+in `iskra status --json`, or `iskra pane caps --all --json`):
+
+```bash
+iskra pane caps --all --json                              # list panes exposing state or RPC methods
+iskra pane caps 42 --json                                 # inspect pane 42's methods, schemas and state
+iskra pane state 42 --json                                # read all structured state on pane 42
+iskra pane state 42 selected_file                         # read one key
+iskra pane call 42 open '{"path":"/src/lib.rs"}' --json   # invoke a registered RPC method
+iskra pane set-state --json '{"selected_file":"/src/main.rs"}'  # publish state on $ISKRA_PANE
+iskra pane clear-state selected_file                      # remove one key (or omit keys to clear all)
 ```
 
 ## Test a TUI

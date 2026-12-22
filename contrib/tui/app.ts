@@ -1,32 +1,60 @@
-// Draws a json-render spec as a TUI in an iskra pane, and lets the agent that opened it read and
-// use it over MCP. `bin/iskra-tui` runs it; see skills/tui/SKILL.md for the agent's side.
+// Draws a json-render spec as a TUI in an iskra pane, and exposes its live state and control
+// methods (`snapshot`, `act`, `patch`, `exit`) through iskra's structured pane capabilities
+// (`iskra pane serve`, ADR-0030). `bin/iskra-tui` runs it; see skills/tui/SKILL.md for the agent's
+// side.
 //
 //   node app.ts prompt                          how to write a spec
 //   node app.ts check SPEC                      prints the problems in a spec
 //   node app.ts preview SPEC [--size COLSxROWS] draws a spec off-screen and prints the screen
-//   node app.ts show NAME SPEC OUT [--feed F]   draws a spec, applies the JSON patches appended to
-//                                               F while it runs, and writes the outcome to OUT
-//   node app.ts mcp NAME                        the MCP server for the TUI named NAME
+//   node app.ts show SPEC OUT [--feed F] [--iskra BIN] [--opened-by PANE]
+//                                               draws a spec, serves pane RPCs on $ISKRA_PANE,
+//                                               optionally tails F for JSONL patches, and writes
+//                                               the outcome to OUT
 //
 // The shape follows rex-stack's tui part (github.com/tornikegomareli/rex-stack, MIT).
-import { closeSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
-import { defineCatalog, formatSpecIssues, validateSpec, type Spec } from "@json-render/core";
-import { createSession, createTestTui, runTui, type TuiSession } from "@json-render/tui";
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+  closeSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import {
+  defineCatalog,
+  formatSpecIssues,
+  validateSpec,
+  type JsonPatch,
+  type Spec,
+} from "@json-render/core";
+import { createSession, createTestTui, runTui, type RunningTui, type TuiSession } from "@json-render/tui";
 import { schema, standardComponentDefinitions } from "@json-render/tui/server";
-import { agentServer } from "tui/agent";
+import { createAgent, type AgentApp, type AgentStep } from "tui/agent";
 
 const catalog = defineCatalog(schema, { components: standardComponentDefinitions, actions: {} });
 
+const MAX_STATE_JSON_BYTES = 48 * 1024;
+
 // A spec file is one JSON object with `root`, or JSON patches one a line, as the prompt shows.
-async function load(path: string): Promise<Spec | null> {
-  const text = readFileSync(path, "utf8");
+async function load(path: string): Promise<{ spec: Spec | null; error?: string }> {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { spec: null, error: `can't read ${path}: ${msg}` };
+  }
+  let parseError: string | undefined;
   try {
     const spec = JSON.parse(text);
     if (spec && typeof spec === "object" && "root" in spec) {
-      return spec;
+      return { spec };
     }
-  } catch {
-    // Not one object, so patches.
+  } catch (err) {
+    // Not one object — may be JSONL patches, or a broken single JSON object.
+    parseError = err instanceof Error ? err.message : String(err);
   }
   const session = createSession();
   await session.consumeStream(
@@ -34,10 +62,16 @@ async function load(path: string): Promise<Spec | null> {
       yield text.endsWith("\n") ? text : `${text}\n`;
     })(),
   );
-  return session.spec;
+  if (!session.spec?.root && parseError) {
+    return { spec: null, error: `invalid JSON (${parseError})` };
+  }
+  return { spec: session.spec };
 }
 
-function problems(spec: Spec | null): string[] {
+function problems(spec: Spec | null, loadError?: string): string[] {
+  if (loadError) {
+    return [loadError];
+  }
   if (!spec || !spec.root) {
     return ["the file has no spec: no JSON object with a root, and no patches that set /root"];
   }
@@ -51,8 +85,8 @@ function problems(spec: Spec | null): string[] {
 
 // Loads a spec and exits 1 with its problems on stderr when it has any.
 async function checked(path: string): Promise<Spec> {
-  const spec = await load(path);
-  const found = problems(spec);
+  const { spec, error } = await load(path);
+  const found = problems(spec, error);
   if (found.length > 0 || !spec) {
     process.stderr.write(`${found.join("\n")}\n`);
     process.exit(1);
@@ -62,10 +96,11 @@ async function checked(path: string): Promise<Spec> {
 
 // Calls `onChunk` with what is appended to `path` from now on, and with what it already holds.
 // It polls, so a feed written by any program (a shell `>>`, a benchmark, an agent) is picked up
-// without the writer knowing about us. A file that shrinks was rewritten: it is read again from
-// the start.
-function follow(path: string, onChunk: (text: string) => void): void {
+// without the writer knowing about us. A file that shrinks or is replaced (new inode) is read
+// again from the start.
+function follow(path: string, onChunk: (text: string) => void): () => void {
   let offset = 0;
+  let inode: number | null = null;
   let decoder = new TextDecoder();
   const buffer = Buffer.alloc(64 * 1024);
   const read = (): void => {
@@ -76,29 +111,308 @@ function follow(path: string, onChunk: (text: string) => void): void {
       return; // Not there yet.
     }
     try {
-      const size = fstatSync(fd).size;
-      if (size < offset) {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        return;
+      }
+      const replaced = inode !== null && st.ino !== inode;
+      inode = st.ino;
+      if (replaced || st.size < offset) {
+        if (offset > 0) {
+          // Flush any dangling partial line before replaying from byte 0.
+          onChunk("\n");
+        }
         offset = 0;
         decoder = new TextDecoder();
       }
-      while (offset < size) {
-        const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+      while (offset < st.size) {
+        const n = readSync(fd, buffer, 0, Math.min(buffer.length, st.size - offset), offset);
         if (n <= 0) break;
         offset += n;
         onChunk(decoder.decode(buffer.subarray(0, n), { stream: true }));
       }
+    } catch {
+      // Never crash the TUI from a transient feed error while the terminal is in raw mode.
     } finally {
       closeSync(fd);
     }
   };
   read();
-  setInterval(read, 100);
+  const timer = setInterval(read, 100);
+  return () => clearInterval(timer);
 }
 
-function feed(session: TuiSession, path: string): void {
+function feed(session: TuiSession, path: string): () => void {
   // A chunk applies each whole line as a patch, to the elements or the state, and keeps a partial
   // line for the next chunk. State the person changed in the TUI is not overwritten.
-  follow(path, (chunk) => session.dispatch({ type: "stream.chunk", chunk }));
+  return follow(path, (chunk) => session.dispatch({ type: "stream.chunk", chunk }));
+}
+
+function parseSteps(params: unknown): AgentStep[] | null {
+  if (!params || typeof params !== "object") {
+    return null;
+  }
+  const obj = params as Record<string, unknown>;
+  const rawSteps = Array.isArray(obj.steps) ? obj.steps : typeof obj.action === "string" ? [obj] : null;
+  if (!rawSteps) {
+    return null;
+  }
+  const out: AgentStep[] = [];
+  for (const item of rawSteps) {
+    if (!item || typeof item !== "object") {
+      return null;
+    }
+    const step = item as Record<string, unknown>;
+    if (typeof step.action !== "string" || step.action.length === 0) {
+      return null;
+    }
+    const args = Array.isArray(step.args)
+      ? step.args.map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+      : [];
+    out.push({
+      ref: typeof step.ref === "string" ? step.ref : "",
+      action: step.action,
+      args,
+    });
+  }
+  return out;
+}
+
+function parsePatches(params: unknown): JsonPatch[] | null {
+  if (Array.isArray(params)) {
+    return params.every((p) => p && typeof p === "object" && typeof (p as Record<string, unknown>).op === "string" && typeof (p as Record<string, unknown>).path === "string")
+      ? (params as JsonPatch[])
+      : null;
+  }
+  if (!params || typeof params !== "object") {
+    return null;
+  }
+  const obj = params as Record<string, unknown>;
+  if (Array.isArray(obj.patches)) {
+    return parsePatches(obj.patches);
+  }
+  if (typeof obj.op === "string" && typeof obj.path === "string") {
+    return [obj as unknown as JsonPatch];
+  }
+  return null;
+}
+
+function startPaneBridge(
+  app: RunningTui,
+  getDriver: () => ReturnType<typeof createAgent> | null,
+  iskraBin: string,
+  openedBy: number | null,
+): () => void {
+  if (!process.env.ISKRA_PANE) {
+    return () => {};
+  }
+
+  let child: ChildProcess;
+  try {
+    child = spawn(
+      iskraBin,
+      [
+        "pane",
+        "serve",
+        "--method",
+        "snapshot:Return the TUI's current components, screen lines, and session state",
+        "--method",
+        "act:Run one or more component steps (focus, press, type, or a component action)",
+        "--schema",
+        'act={"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"ref":{"type":"string"},"action":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["action"]}}},"required":["steps"]}',
+        "--method",
+        "patch:Apply one JSON patch or an array of JSON patches to the live TUI",
+        "--schema",
+        'patch={"type":"object","properties":{"patches":{"type":"array"},"op":{"type":"string"},"path":{"type":"string"},"value":{}}}',
+        "--method",
+        "exit:Close the TUI with an optional result and exitCode",
+        "--schema",
+        'exit={"type":"object","properties":{"result":{},"exitCode":{"type":"integer"}}}',
+      ],
+      { stdio: ["pipe", "pipe", "ignore"] },
+    );
+  } catch {
+    return () => {};
+  }
+
+  let closed = false;
+  let lastStateJson = "";
+  let stateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const sendLine = (msg: Record<string, unknown>): void => {
+    if (closed || !child.stdin || child.stdin.destroyed) {
+      return;
+    }
+    try {
+      child.stdin.write(`${JSON.stringify(msg)}\n`);
+    } catch {
+      // Ignore write failures during shutdown.
+    }
+  };
+
+  const pushState = (force = false): void => {
+    if (closed) return;
+    const stateObj: Record<string, unknown> = {
+      tui: true,
+      status: app.session.status.phase,
+    };
+    if (openedBy !== null) {
+      stateObj.opened_by = openedBy;
+    }
+    try {
+      const encodedModel = JSON.stringify(app.session.state);
+      if (Buffer.byteLength(encodedModel, "utf8") <= MAX_STATE_JSON_BYTES) {
+        stateObj.state = app.session.state;
+      } else {
+        stateObj.state_truncated = true;
+      }
+    } catch {
+      // Ignore unserializable state.
+    }
+    const serialized = JSON.stringify(stateObj);
+    if (!force && serialized === lastStateJson) {
+      return;
+    }
+    lastStateJson = serialized;
+    sendLine({ type: "set_state", state: stateObj });
+  };
+
+  const scheduleState = (): void => {
+    if (closed) return;
+    if (stateTimer) return;
+    stateTimer = setTimeout(() => {
+      stateTimer = null;
+      pushState(false);
+    }, 50);
+  };
+
+  const unsubscribe = app.session.subscribe(scheduleState);
+  pushState(true);
+
+  const handleCall = (id: number, method: string, params: unknown): void => {
+    try {
+      if (method === "snapshot") {
+        const driver = getDriver();
+        if (!driver) {
+          sendLine({ id, code: "not_ready", error: "TUI driver is not ready yet" });
+          return;
+        }
+        const snap = driver.snapshot();
+        sendLine({
+          id,
+          result: {
+            ...snap,
+            status: app.session.status,
+            state: app.session.state,
+          },
+        });
+      } else if (method === "act") {
+        const driver = getDriver();
+        if (!driver) {
+          sendLine({ id, code: "not_ready", error: "TUI driver is not ready yet" });
+          return;
+        }
+        const steps = parseSteps(params);
+        if (!steps) {
+          sendLine({
+            id,
+            code: "invalid_params",
+            error: "expected { steps: [{ ref, action, args }] } or { ref, action, args }",
+          });
+          return;
+        }
+        const res = driver.act({ steps });
+        pushState(false);
+        sendLine({ id, result: res });
+      } else if (method === "patch") {
+        const patches = parsePatches(params);
+        if (!patches || patches.length === 0) {
+          sendLine({
+            id,
+            code: "invalid_params",
+            error: "expected a JSON patch ({ op, path, value }) or { patches: [...] }",
+          });
+          return;
+        }
+        for (const patch of patches) {
+          app.session.dispatch({ type: "stream.patch", patch });
+        }
+        pushState(false);
+        sendLine({
+          id,
+          result: {
+            applied: patches.length,
+            status: app.session.status,
+            state: app.session.state,
+          },
+        });
+      } else if (method === "exit") {
+        const obj = params && typeof params === "object" ? (params as Record<string, unknown>) : {};
+        const exitCode = typeof obj.exitCode === "number" ? obj.exitCode : 0;
+        const result = obj.result;
+        sendLine({ id, result: { closing: true, exitCode } });
+        setImmediate(() => app.stop(result, exitCode));
+      } else {
+        sendLine({ id, code: "unknown_method", error: `unsupported method: ${method}` });
+      }
+    } catch (err) {
+      sendLine({
+        id,
+        code: "handler_error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  if (child.stdout) {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += decoder.decode(chunk, { stream: true });
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) {
+          try {
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            if (msg.type === "call" && typeof msg.id === "number" && typeof msg.method === "string") {
+              handleCall(msg.id, msg.method, msg.params);
+            }
+          } catch {
+            // Ignore malformed control lines.
+          }
+        }
+        nl = buffer.indexOf("\n");
+      }
+    });
+  }
+
+  child.on("error", () => {
+    closed = true;
+  });
+  child.on("exit", () => {
+    closed = true;
+  });
+
+  return () => {
+    if (closed) {
+      unsubscribe();
+      return;
+    }
+    closed = true;
+    unsubscribe();
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+    }
+    try {
+      child.stdin?.end();
+      child.kill();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  };
 }
 
 function size(args: string[]): { columns: number; rows: number } {
@@ -108,7 +422,16 @@ function size(args: string[]): { columns: number; rows: number } {
     process.stderr.write("--size takes COLSxROWS, like 100x30\n");
     process.exit(2);
   }
-  return match ? { columns: Number(match[1]), rows: Number(match[2]) } : { columns: 100, rows: 30 };
+  if (!match) {
+    return { columns: 100, rows: 30 };
+  }
+  const columns = Number(match[1]);
+  const rows = Number(match[2]);
+  if (columns < 1 || columns > 500 || rows < 1 || rows > 500) {
+    process.stderr.write("--size must be between 1x1 and 500x500\n");
+    process.exit(2);
+  }
+  return { columns, rows };
 }
 
 function option(args: string[], name: string): string | undefined {
@@ -128,9 +451,9 @@ function prompt(): string {
   return `${generic}
 
 IN ISKRA:
-- Show only real data: values you read, measured, computed or were given. Never invent sample numbers, rows, names or results to fill a component. When there is no data yet, seed an empty array or a Text that says so, and fill it later through the feed.
-- The spec is a file, not a stream: write the patches (or one JSON object with root, elements and state) to it, then run \`iskra-tui check FILE\` and \`iskra-tui preview FILE\`.
-- Live data: \`iskra-tui open FILE --feed FEED\` applies each JSON patch line appended to FEED while the TUI runs, e.g. {"op":"replace","path":"/state/progress","value":0.8} or {"op":"add","path":"/state/rows/-","value":{...}}. Values the person changed in the TUI are not overwritten.
+- Show only real data: values you read, measured, computed or were given. Never invent sample numbers, rows, names or results to fill a component. When there is no data yet, seed an empty array or a Text that says so, and fill it later with \`iskra pane call <pane> patch\` or a \`--feed\` file.
+- The spec is a file, not a stream: write the patches (or one JSON object with root, elements and state) to it, then validate with the helper's \`check FILE\` and \`preview FILE\` subcommands.
+- Live data: while the TUI runs, it registers \`patch\`, \`snapshot\`, \`act\` and \`exit\` RPC methods on its pane (\`iskra pane caps --all --json\` finds it). Send live JSON patches with \`iskra pane call <pane> patch '{"op":"replace","path":"/state/progress","value":0.8}'\`, or pass \`--feed FEED\` to tail JSONL patch lines appended by a background script. Values the person changed in the TUI are not overwritten.
 - Give each button that ends the TUI an exit action whose result says what the person chose.
 `;
 }
@@ -147,26 +470,34 @@ if (command === "prompt") {
   tui.settle();
   process.stdout.write(`${tui.screen().map((line) => line.trimEnd()).join("\n")}\n`);
   process.exit(0);
-} else if (command === "show" && args.length >= 3) {
-  const [name, path, out] = args;
+} else if (command === "show" && args.length >= 2) {
+  const [path, out, ...rest] = args;
+  let driver: ReturnType<typeof createAgent> | null = null;
   const app = runTui({
     spec: await checked(path),
     mouse: true,
-    agent: agentServer({ name, allow: () => true }),
+    agent: {
+      listen(agentApp: AgentApp) {
+        driver = createAgent(agentApp, { allow: () => true });
+      },
+    },
   });
-  const from = option(args.slice(3), "--feed");
-  if (from) {
-    feed(app.session, from);
-  }
+  const iskraBin = option(rest, "--iskra") ?? process.env.ISKRA_BIN ?? "iskra";
+  const openedByRaw = option(rest, "--opened-by");
+  const openedBy = openedByRaw && /^\d+$/.test(openedByRaw) ? Number(openedByRaw) : null;
+  const stopBridge = startPaneBridge(app, () => driver, iskraBin, openedBy);
+  const from = option(rest, "--feed");
+  const stopFeed = from ? feed(app.session, from) : null;
   const outcome = await app.done();
-  writeFileSync(out, JSON.stringify(outcome));
+  stopFeed?.();
+  stopBridge();
+  const tmp = `${out}.tmp`;
+  writeFileSync(tmp, JSON.stringify(outcome), { mode: 0o600 });
+  renameSync(tmp, out);
   process.exit(0);
-} else if (command === "mcp" && args.length === 1) {
-  // tui/agent serves MCP when the first argument is "mcp".
-  agentServer({ name: args[0], allow: () => true }).serve();
 } else {
   process.stderr.write(
-    "usage: app.ts prompt | check SPEC | preview SPEC [--size COLSxROWS] | show NAME SPEC OUT [--feed FILE] | mcp NAME\n",
+    "usage: app.ts prompt | check SPEC | preview SPEC [--size COLSxROWS] | show SPEC OUT [--feed FILE] [--iskra BIN] [--opened-by PANE]\n",
   );
   process.exit(2);
 }

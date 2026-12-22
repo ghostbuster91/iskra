@@ -17,6 +17,11 @@ pub const ENV_SSH: &str = "ISKRA_SSH";
 /// The `iskra` binary on the remote host (default `iskra`, found on the remote `$PATH`).
 pub const ENV_REMOTE_BIN: &str = "ISKRA_REMOTE_BIN";
 
+/// Exit code `iskra remote` uses when the remote host runs another wire protocol version
+/// (`EX_PROTOCOL` from `<sysexits.h>`). The GUI reads it so a mismatched host is listed as
+/// refused and not retried in the background (ADR-0029, point 21).
+pub const EXIT_PROTOCOL_MISMATCH: i32 = 76;
+
 /// A remote reached through an `iskra remote` control master.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteTarget {

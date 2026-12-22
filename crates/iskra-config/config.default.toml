@@ -113,6 +113,16 @@ exit_on_mouse_copy = false
 # The modifier to hold while clicking a link (OSC 8 or a plain URL) to open it:
 # "ctrl", "alt", "shift" or "super".
 link_modifier = "ctrl"
+# The modifier to hold while clicking a file path (`src/main.rs:42`) to open it in the editor
+# below: one of the same, or "none".
+path_modifier = "shift"
+
+[editor]
+# What a clicked file path opens in. `run` is a command line or an argv array. `{path}`, `{line}`
+# and `{col}` in it are replaced; without them `+<line>` and the path are added at the end.
+run = "nvim"
+# "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
+in = "popup"
 
 [flash]
 # Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).
@@ -226,9 +236,10 @@ git_only = true
 # Other machines whose sessions this window shows too, beside its own (ADR-0029): their agents
 # are in the sidebar, the attention queue and the Inbox. Each is reached in the background through
 # `iskra remote <host> --detach --batch`, as `ssh` takes the host (so `~/.ssh/config` applies).
-# ssh may not prompt there: open a host that needs a password once with `iskra remote <host>
-# --detach` in a terminal. Each needs the same iskra version. Not used by a window started with
-# `iskra remote <host>`. Add more at run time with `connect_host`, drop them with `disconnect_host`.
+# ssh may not prompt there: open a host that needs a password with `iskra connect-host <host>` in
+# a terminal. Each needs the same iskra version. Not used by a window started with
+# `iskra remote <host>`. Add more at run time with `connect_host` or `iskra connect-host`,
+# drop them with `disconnect_host` or `iskra disconnect-host`.
 # hosts = ["build-box", "gpu"]
 
 # Named commands, run from a key bound to "run:<name>" or from the command palette. Each runs in

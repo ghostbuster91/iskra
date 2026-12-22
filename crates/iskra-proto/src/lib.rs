@@ -18,6 +18,7 @@ pub mod daemons;
 pub mod debug;
 pub mod framing;
 pub mod logs;
+pub mod pane_caps;
 pub mod remote;
 pub mod rows_blob;
 
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 57;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -349,6 +350,47 @@ pub struct QuestionId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailId(pub u64);
 
+/// Server-assigned identifier for an in-flight pane RPC call (`iskra pane call`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaneRpcId(pub u64);
+
+/// One structured state entry stored on a pane (`iskra pane set-state` / `iskra pane state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePaneStateEntry {
+    pub key: String,
+    /// Validated RFC 8259 JSON value text.
+    pub value_json: String,
+    /// Unix epoch timestamp in milliseconds when this key was last updated.
+    pub updated_at_ms: u64,
+}
+
+/// One named RPC method registered on a pane by its process or a sidecar client (`iskra pane serve`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePaneMethod {
+    pub name: String,
+    /// Optional short description shown to agents and users (`iskra pane caps`).
+    pub description: Option<String>,
+    /// Optional validated RFC 8259 JSON describing expected parameters.
+    pub params_schema: Option<String>,
+}
+
+/// Snapshot of a pane's structured state and registered RPC methods (`WireRequest::GetPaneCaps`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePaneCaps {
+    pub pane: PaneId,
+    pub state: Vec<WirePaneStateEntry>,
+    pub methods: Vec<WirePaneMethod>,
+}
+
+/// Result of a proxied pane RPC method call (`iskra pane call`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WirePaneRpcResult {
+    /// The provider succeeded and returned a validated RFC 8259 JSON value.
+    Ok { result_json: String },
+    /// The provider returned a structured error.
+    Error { code: String, message: String },
+}
+
 /// A question queued in the server's Inbox waiting for a human answer (`iskra ask-human`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireHumanQuestion {
@@ -632,6 +674,10 @@ pub struct PaneOverview {
     pub statuses: Vec<WireAgentStatus>,
     /// The agent conversation running in this pane, if its hooks reported one.
     pub agent_session: Option<WireAgentSession>,
+    /// Sorted keys of structured JSON state currently stored on this pane (`iskra pane state`).
+    pub state_keys: Vec<String>,
+    /// Sorted names of RPC methods currently registered on this pane (`iskra pane call`).
+    pub rpc_methods: Vec<String>,
 }
 
 /// What `ClientMsg::OpenInEditor` did with its location.
@@ -695,6 +741,10 @@ pub struct SessionOverview {
     /// Created with `NewSession { hidden: true }` (test harness): left out of the GUI sidebar,
     /// attention queue, session switcher and notifications.
     pub hidden: bool,
+    /// Shown by the most recently used window: the focused one, else the one focused last. True
+    /// for at most one session, and for none while no window shows any. `@focused` outside an
+    /// iskra pane means this session.
+    pub last_used: bool,
     pub tabs: Vec<TabOverview>,
     pub floating: Option<PaneOverview>,
 }
@@ -1061,6 +1111,19 @@ pub enum WireEventKind {
         read: bool,
         dismissed: bool,
     },
+    /// A pane's structured JSON state was updated (`iskra pane set-state` / `clear-state`).
+    PaneStateChanged {
+        tab: Option<TabId>,
+        pane: PaneId,
+        changed: Vec<String>,
+        removed: Vec<String>,
+    },
+    /// A pane's registered RPC methods changed (`iskra pane serve` / provider disconnect).
+    PaneCapabilitiesChanged {
+        tab: Option<TabId>,
+        pane: PaneId,
+        methods: Vec<String>,
+    },
 }
 
 impl WireEventKind {
@@ -1084,6 +1147,8 @@ impl WireEventKind {
         "pane.notification",
         "pane.progress",
         "pane.command_finished",
+        "pane.state_changed",
+        "pane.capabilities_changed",
         "status.changed",
         "status.stalled",
         "config.reloaded",
@@ -1131,6 +1196,8 @@ impl WireEventKind {
             Self::MailSent { .. } => "mail.sent",
             Self::MailDelivered { .. } => "mail.delivered",
             Self::MailUpdated { .. } => "mail.updated",
+            Self::PaneStateChanged { .. } => "pane.state_changed",
+            Self::PaneCapabilitiesChanged { .. } => "pane.capabilities_changed",
         }
     }
 
@@ -1483,6 +1550,10 @@ pub struct SessionInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UiPromptId(pub u64);
+
+/// A `ServerMsg::HostRequest` its window has yet to answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostRequestId(pub u64);
 
 /// Single selectable option inside `WireUiPromptKind::Pick`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1965,6 +2036,35 @@ pub enum ClientMsg {
     /// except that subscriptions, watches and scrolled views stay and the connection stays open.
     /// The client is sent pane notes again on its next attach. Replies `Ok`.
     Leave,
+    /// This window adds and drops hosts when `iskra connect-host` / `disconnect-host` ask
+    /// (ADR-0029): the daemon may send it `ServerMsg::HostRequest`. Sent by a window whose own
+    /// server is on its machine, and to that server alone, so no other host can make a window
+    /// run `ssh`. No reply.
+    TakeHostRequests,
+    /// Ask the most recently used window that sent `TakeHostRequests` to add `host` to the hosts
+    /// it shows sessions of, or to drop it. The daemon only passes it on. Replies `Ok` once the
+    /// window did it, or `Error` saying why not.
+    RequestHost {
+        host: String,
+        op: WireHostOp,
+    },
+    /// A window's answer to `ServerMsg::HostRequest`: done, or why not. No reply.
+    HostRequestDone {
+        id: HostRequestId,
+        error: Option<String>,
+    },
+    /// A pane RPC provider's answer to `ServerMsg::PaneRpcRequest`. No reply.
+    RespondPaneRpc {
+        id: PaneRpcId,
+        result: WirePaneRpcResult,
+    },
+}
+
+/// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireHostOp {
+    Connect,
+    Disconnect,
 }
 
 /// Requests that can be sent with a [`RequestId`] via [`ClientMsg::Request`] (ADR-0018).
@@ -2132,6 +2232,49 @@ pub enum WireRequest {
     ReadMail { id: MailId, mark_read: bool },
     /// Mark a mailbox message dismissed (hides it from the Inbox) and read. Answered with `Ok` or `Error`.
     DismissMail { id: MailId },
+    /// Find the file `location` (`path[:line[:col]]`, relative to `pane`'s cwd) names on the
+    /// server's machine. Answered with [`WireReply::Located`], or `Error` when there is none.
+    LocatePath { pane: PaneId, location: String },
+    /// Attach this client to `session`, creating it only when `create_if_missing` is true
+    /// (ADR-0029, point 7). Answered with `Ok` (immediately followed by `ServerMsg::Attached`,
+    /// notes, layout and frames) or `Error` under this request's [`RequestId`], so another
+    /// message's error cannot be taken for a refused switch.
+    SwitchSession {
+        session: String,
+        create_if_missing: bool,
+        cwd: Option<String>,
+        viewport: WireViewport,
+    },
+    /// Set, merge, delete (`None` value), or atomically replace (`replace: true`) structured JSON
+    /// state keys on `pane`. Answered with `Ok` or `Error`.
+    SetPaneState {
+        pane: PaneId,
+        entries: Vec<(String, Option<String>)>,
+        replace: bool,
+    },
+    /// Query structured JSON state (all keys when `state_keys` is empty) and registered RPC
+    /// methods on `pane`. Answered with [`WireReply::PaneCaps`] or `Error`.
+    GetPaneCaps {
+        pane: PaneId,
+        state_keys: Vec<String>,
+    },
+    /// Register named RPC methods on `pane`, owned by this client connection until unregistered,
+    /// disconnected, or `pane` exits. Answered with `Ok` or `Error`.
+    RegisterPaneMethods {
+        pane: PaneId,
+        methods: Vec<WirePaneMethod>,
+    },
+    /// Unregister RPC methods owned by this client on `pane` (all of them when `names` is empty).
+    /// Answered with `Ok` or `Error`.
+    UnregisterPaneMethods { pane: PaneId, names: Vec<String> },
+    /// Invoke a named RPC method registered on `pane` with validated RFC 8259 JSON `params_json`.
+    /// Proxied by the daemon to the method's provider; answered with [`WireReply::PaneRpcResult`]
+    /// or `Error`.
+    CallPaneMethod {
+        pane: PaneId,
+        method: String,
+        params_json: String,
+    },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -2215,6 +2358,17 @@ pub enum WireReply {
     CloseBlocked {
         running: Vec<String>,
     },
+    /// An existing file or directory, by its absolute path, and the 1-based position the location
+    /// gave (0 where it gave none).
+    Located {
+        path: String,
+        line: u32,
+        col: u32,
+    },
+    /// Answer to [`WireRequest::GetPaneCaps`].
+    PaneCaps(WirePaneCaps),
+    /// Answer to [`WireRequest::CallPaneMethod`].
+    PaneRpcResult(WirePaneRpcResult),
 }
 
 impl WireReply {
@@ -2237,7 +2391,10 @@ impl WireReply {
             | Self::MailSent(_)
             | Self::MailList(_)
             | Self::MailMessage(_)
-            | Self::CloseBlocked { .. } => ServerMsg::Error {
+            | Self::CloseBlocked { .. }
+            | Self::Located { .. }
+            | Self::PaneCaps(_)
+            | Self::PaneRpcResult(_) => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }
@@ -2435,6 +2592,29 @@ pub enum ServerMsg {
         exit_code: Option<i32>,
         duration_ms: u64,
     },
+    /// A `ClientMsg::RequestHost` for this window to carry out and answer with
+    /// `ClientMsg::HostRequestDone`.
+    HostRequest {
+        id: HostRequestId,
+        host: String,
+        op: WireHostOp,
+    },
+    /// Proxied pane RPC call forwarded from server -> registered provider client.
+    /// The provider answers with `ClientMsg::RespondPaneRpc`.
+    PaneRpcRequest {
+        id: PaneRpcId,
+        pane: PaneId,
+        method: String,
+        params_json: String,
+    },
+    /// Cancel an in-flight `PaneRpcRequest` (e.g. caller disconnected before a reply arrived).
+    PaneRpcCancel {
+        id: PaneRpcId,
+    },
+    /// Sent to providers that had RPC methods registered on `pane` when `pane` exited.
+    PaneRpcEnded {
+        pane: PaneId,
+    },
 }
 
 /// Answer to `ClientMsg::Inventory`: enough to tell what an old daemon holds before stopping it.
@@ -2480,23 +2660,9 @@ pub fn default_socket_dir() -> PathBuf {
 }
 
 fn fallback_tmp_socket_dir() -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata("/proc/self") {
-            return PathBuf::from("/tmp").join(format!("iskra-{}", meta.uid()));
-        }
-    }
-    let user = std::env::var("USER")
-        .ok()
-        .map(|u| {
-            u.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                .collect::<String>()
-        })
-        .filter(|u| !u.is_empty() && u != "." && u != "..")
-        .unwrap_or_else(|| "user".to_string());
-    PathBuf::from("/tmp").join(format!("iskra-{user}"))
+    // `/tmp` and not `$TMPDIR`: macOS points that at a per-user path too long for a socket
+    // address (104 bytes).
+    PathBuf::from("/tmp").join(format!("iskra-{}", iskra_os::current_uid()))
 }
 
 #[cfg(test)]
@@ -3089,5 +3255,96 @@ mod tests {
             "inbox"
         ));
         assert!(WireEventKind::matches_filter("mail.delivered", "mail"));
+    }
+
+    #[test]
+    fn roundtrips_pane_caps_and_rpc_wire_messages() {
+        let reg = ClientMsg::Request {
+            id: RequestId(1),
+            request: WireRequest::RegisterPaneMethods {
+                pane: PaneId(4),
+                methods: vec![WirePaneMethod {
+                    name: "open".to_string(),
+                    description: Some("Open file".to_string()),
+                    params_schema: Some(r#"{"path":"string"}"#.to_string()),
+                }],
+            },
+        };
+        let call = ClientMsg::Request {
+            id: RequestId(2),
+            request: WireRequest::CallPaneMethod {
+                pane: PaneId(4),
+                method: "open".to_string(),
+                params_json: r#"{"path":"/src/main.rs"}"#.to_string(),
+            },
+        };
+        let resp = ClientMsg::RespondPaneRpc {
+            id: PaneRpcId(9),
+            result: WirePaneRpcResult::Ok {
+                result_json: r#"{"opened":true}"#.to_string(),
+            },
+        };
+        let req_to_provider = ServerMsg::PaneRpcRequest {
+            id: PaneRpcId(9),
+            pane: PaneId(4),
+            method: "open".to_string(),
+            params_json: r#"{"path":"/src/main.rs"}"#.to_string(),
+        };
+        let reply_caps = ServerMsg::Reply {
+            id: RequestId(3),
+            reply: WireReply::PaneCaps(WirePaneCaps {
+                pane: PaneId(4),
+                state: vec![WirePaneStateEntry {
+                    key: "selected_file".to_string(),
+                    value_json: r#""/src/main.rs""#.to_string(),
+                    updated_at_ms: 1_700_000_000_000,
+                }],
+                methods: vec![WirePaneMethod {
+                    name: "open".to_string(),
+                    description: Some("Open file".to_string()),
+                    params_schema: None,
+                }],
+            }),
+        };
+
+        let mut wire = Vec::new();
+        for m in [&reg, &call, &resp] {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(reg));
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(call));
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(resp));
+
+        wire.clear();
+        for m in [&req_to_provider, &reply_caps] {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(
+            reader.next_message::<ServerMsg>().unwrap(),
+            Some(req_to_provider)
+        );
+        assert_eq!(
+            reader.next_message::<ServerMsg>().unwrap(),
+            Some(reply_caps)
+        );
+
+        assert_eq!(
+            WireEventKind::normalize_filter("pane.state_changed").as_deref(),
+            Some("pane.state_changed")
+        );
+        assert_eq!(
+            WireEventKind::normalize_filter("pane.capabilities_changed").as_deref(),
+            Some("pane.capabilities_changed")
+        );
+        assert!(WireEventKind::matches_filter("pane.state_changed", "pane"));
+        assert!(WireEventKind::matches_filter(
+            "pane.capabilities_changed",
+            "pane"
+        ));
     }
 }

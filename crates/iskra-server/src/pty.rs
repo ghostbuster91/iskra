@@ -56,7 +56,7 @@ impl Pty {
     pub fn spawn(cfg: &PtySpawnConfig<'_>) -> io::Result<Self> {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: cfg.rows.max(1),
             ws_col: cfg.cols.max(1),
             ws_xpixel: cfg.pixel_w,
@@ -68,8 +68,9 @@ impl Pty {
                 &mut master_fd,
                 &mut slave_fd,
                 ptr::null_mut(),
-                ptr::null(),
-                &ws,
+                // Mutable on macOS, const on Linux; neither writes through them.
+                ptr::null_mut(),
+                &raw mut ws,
             )
         };
         if rc != 0 {
@@ -165,7 +166,7 @@ impl Pty {
                     libc::write(exec_w, [0u8].as_ptr().cast(), 1);
                 }
 
-                libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                exec_with_env(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -443,49 +444,27 @@ impl Pty {
     }
 
     /// Best-effort current working directory of the foreground process group (or shell child)
-    /// via Linux `/proc/<pid>/cwd`, used to inherit CWD on split/new-tab when OSC 7 is absent.
+    /// as the OS reports it, used to inherit CWD on split/new-tab when OSC 7 is absent.
     /// Does not call `stat(2)`/`is_dir()` so stale NFS/FUSE mounts can never stall the event loop.
     pub fn current_cwd(&self) -> Option<String> {
         if let Some(cwd) = self.starting_cwd() {
             return Some(cwd);
         }
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if fg_pgrp > 0
-            && let Ok(path) = std::fs::read_link(format!("/proc/{fg_pgrp}/cwd"))
-            && path.is_absolute()
-        {
-            return Some(path.to_string_lossy().into_owned());
-        }
-        if self.child_pid > 0
-            && let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", self.child_pid))
-            && path.is_absolute()
-        {
-            return Some(path.to_string_lossy().into_owned());
-        }
-        None
+        [fg_pgrp, self.child_pid]
+            .into_iter()
+            .filter_map(iskra_os::process_cwd)
+            .find(|path| path.is_absolute())
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
-    /// Best-effort foreground process name via Linux `/proc/<fg_pgrp>/comm` (queried lazily for
+    /// Best-effort foreground process name as the OS reports it (queried lazily for
     /// layout/overview snapshots, never on the hot PTY/render path).
     pub fn foreground_process(&self) -> Option<String> {
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if fg_pgrp > 0
-            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{fg_pgrp}/comm"))
-        {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        if self.child_pid > 0
-            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", self.child_pid))
-        {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        None
+        [fg_pgrp, self.child_pid]
+            .into_iter()
+            .find_map(iskra_os::process_name)
     }
 }
 
@@ -501,15 +480,46 @@ impl Drop for Pty {
     }
 }
 
-/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
-/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
-/// A non-blocking, close-on-exec pipe as (read end, write end).
-fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
-    let mut fds: [libc::c_int; 2] = [-1; 2];
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-    (rc == 0).then(|| unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+/// `execvpe`: replace this process with `prog` (looked up on `PATH`), given `envp` as its whole
+/// environment. Returns only on failure. Called between `fork` and `exec`, so it must not
+/// allocate.
+///
+/// # Safety
+/// `prog` is a NUL-terminated string, and `argv` and `envp` are NULL-terminated arrays of such
+/// strings, all alive for the call.
+#[cfg(target_os = "linux")]
+unsafe fn exec_with_env(
+    prog: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) {
+    unsafe { libc::execvpe(prog, argv, envp) };
 }
 
+/// macOS has no `execvpe`: point `environ` at `envp` and let `execvp` hand it on. The child is
+/// about to be replaced, so nothing else sees the swap.
+///
+/// # Safety
+/// As above.
+#[cfg(target_os = "macos")]
+unsafe fn exec_with_env(
+    prog: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) {
+    unsafe {
+        *libc::_NSGetEnviron() = envp.cast_mut().cast();
+        libc::execvp(prog, argv);
+    }
+}
+
+/// A non-blocking, close-on-exec pipe as (read end, write end).
+fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    iskra_os::nonblocking_pipe().ok()
+}
+
+/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
+/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
 fn configure_termios(fd: libc::c_int) {
     unsafe {
         let mut attrs: libc::termios = std::mem::zeroed();

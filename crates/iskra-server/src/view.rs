@@ -5,7 +5,7 @@
 //! frames of its own instead, built from the rows under its view and diffed against the rows
 //! that one client holds. The terminal's own viewport stays on the active area.
 
-use iskra_vt::{DirtyFrame, MarkId, Rgb, Scrollbar, Terminal};
+use iskra_vt::{CursorState, DirtyFrame, MarkId, Rgb, Scrollbar, Terminal};
 
 use crate::kitty::PaneKitty;
 use crate::rowcopy::RowShadow;
@@ -45,6 +45,7 @@ struct SentHeader {
     rows: u16,
     default_fg: Rgb,
     default_bg: Rgb,
+    cursor: Option<CursorState>,
     top: u64,
     total: u64,
     kitty_flags: u8,
@@ -108,25 +109,40 @@ impl ScrolledView {
             .unwrap_or(self.top_row)
     }
 
+    /// Absolute screen row of the view's top right now, or `None` if its tracked mark was
+    /// evicted or the terminal switched screens before the view could be refreshed.
+    pub(crate) fn top_for_query(&self, term: &Terminal) -> Option<u64> {
+        match self.mark {
+            Some(m) => term.mark_row(m),
+            None => (self.alternate == term.is_alternate_screen()).then_some(self.top_row),
+        }
+    }
+
     /// Find the view again after the terminal changed. A held view that has no history left
     /// to be in, is on the other screen now, or ended up below the top of the active area (the
     /// screen grew taller) is put on the live screen.
     pub(crate) fn place(&mut self, term: &mut Terminal) -> ViewPlace {
         let sb = term.scrollbar();
         let bottom = sb.total.saturating_sub(sb.len);
+        let switched = self.alternate != term.is_alternate_screen();
         let mut moved = false;
-        if let Some(mark) = self.mark {
+        if switched {
+            self.release(term);
+            self.top_row = bottom;
+            moved = true;
+        } else if let Some(mark) = self.mark {
             match term.mark_row(mark) {
                 Some(row) => self.top_row = row,
                 None => {
                     self.release(term);
                     // Rows discarded from under the view leave it at the top of what is left.
-                    // On the other screen it starts from that screen's bottom.
-                    let switched = self.alternate != term.is_alternate_screen();
-                    self.top_row = if switched { bottom } else { 0 };
+                    self.top_row = 0;
                     moved = true;
                 }
             }
+        } else {
+            // If mark creation previously failed because the mark table was saturated, retry now.
+            self.mark = term.mark_screen_row(self.top_row);
         }
         if self.hold == Hold::Free && self.top_row >= bottom {
             return ViewPlace::Gone;
@@ -144,6 +160,29 @@ impl ScrolledView {
         }
     }
 
+    /// Whether `frame` carries the exact same header/cursor metadata that was last sent.
+    pub(crate) fn header_matches(
+        &self,
+        frame: &DirtyFrame,
+        scrollbar: Scrollbar,
+        kitty_flags: u8,
+        mouse_tracking: bool,
+        title: &str,
+    ) -> bool {
+        self.sent.as_ref().is_some_and(|sent| {
+            sent.cols == frame.cols
+                && sent.rows == frame.rows
+                && sent.default_fg == frame.default_fg
+                && sent.default_bg == frame.default_bg
+                && sent.cursor == frame.cursor
+                && sent.top == scrollbar.offset
+                && sent.total == scrollbar.total
+                && sent.kitty_flags == kitty_flags
+                && sent.mouse_tracking == mouse_tracking
+                && sent.title == title
+        })
+    }
+
     /// Record `frame`, a frame of rows about to be sent for this view.
     pub(crate) fn sent_rows(
         &mut self,
@@ -158,6 +197,7 @@ impl ScrolledView {
             rows: frame.rows,
             default_fg: frame.default_fg,
             default_bg: frame.default_bg,
+            cursor: frame.cursor,
             top: scrollbar.offset,
             total: scrollbar.total,
             kitty_flags,

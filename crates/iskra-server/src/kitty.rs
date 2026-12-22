@@ -198,6 +198,13 @@ impl PaneKitty {
         }
     }
 
+    /// Whether Kitty graphics storage changed since this view's last refresh.
+    pub fn generation_changed(&self, term: &Terminal) -> bool {
+        let generation = term.kitty_generation();
+        generation != self.generation_seen
+            && (generation != 0 || self.generation_seen != 0 || !self.placements.is_empty())
+    }
+
     /// Recompute placements if anything that can move or change them happened.
     ///
     /// Returns the value for `WireFrameUpdate::placements`: `Some` when the

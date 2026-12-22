@@ -1,63 +1,81 @@
 #!/usr/bin/env sh
 # iskra-tui: an agent opens a TUI it wrote as a json-render spec in a pane beside its own, and
-# gets back what the person chose when the TUI closes. `app.ts` draws it; this script checks the
-# spec, splits the agent's pane with `iskra split`, and waits for the pane with `iskra wait`.
+# gets back what the person chose when the TUI closes. `app.ts` draws it and exposes `snapshot`,
+# `act`, `patch`, and `exit` via `iskra pane serve`; this script checks the spec, splits the
+# agent's pane with `iskra split`, and waits for the pane with `iskra wait`.
 #
 #   iskra-tui prompt                                  how to write a spec
 #   iskra-tui check SPEC                              the problems in a spec, exit 1 if any
 #   iskra-tui preview SPEC [--size COLSxROWS]         the TUI's first screen, drawn off-screen
 #   iskra-tui open SPEC [--feed FILE] [--down|--popup]
 #                                                     open it beside this pane, print the outcome
-#   iskra-tui mcp                                     MCP server (snapshot / act) for the TUI this
-#                                                     pane opened; Claude Code starts it
 
 # The Nix package pins these to the store (still overridable).
 ISKRA_BIN="${ISKRA_BIN:-iskra}"
 ISKRA_TUI_NODE="${ISKRA_TUI_NODE:-node}"
 ISKRA_TUI_ROOT="${ISKRA_TUI_ROOT:-$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")}"
 
-die() {
+die_with() {
+  rc="$1"
+  shift
   printf 'iskra-tui: %s\n' "$*" >&2
-  exit "${code:-1}"
+  exit "$rc"
+}
+
+die() {
+  die_with 1 "$@"
 }
 
 usage() {
-  code=2 die "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] | open SPEC [--feed FILE] [--down|--popup] | mcp"
+  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] | open SPEC [--feed FILE] [--down|--popup]"
 }
 
 # Absolute, so the pane the daemon starts finds the same Node.js the agent has on PATH.
 node_bin() {
   node=$(command -v "$ISKRA_TUI_NODE") || die "needs Node.js 24 or later on PATH (or set ISKRA_TUI_NODE)"
-  "$node" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' ||
-    die "needs Node.js 24 or later, $node is $("$node" --version)"
+  case "$node" in
+    /*) ;;
+    *) node=$(readlink -f -- "$node") ;;
+  esac
+  ver=$("$node" --version 2>/dev/null || true)
+  major=${ver#v}
+  major=${major%%.*}
+  case "$major" in
+    ''|*[!0-9]*) die "needs Node.js 24 or later, $node returned $ver" ;;
+  esac
+  [ "$major" -ge 24 ] || die "needs Node.js 24 or later, $node is $ver"
   [ -d "$ISKRA_TUI_ROOT/node_modules" ] || die "run \`npm ci --omit=dev\` in $ISKRA_TUI_ROOT"
   app="$ISKRA_TUI_ROOT/app.ts"
 }
 
-# The TUI's name for MCP: one per agent pane and daemon, so an agent reaches only the TUI it opened.
-tui_name() {
-  socket=$(basename -- "${ISKRA_SOCKET:-default}" .sock)
-  printf 'iskra-tui-%s-%s' "$socket" "${ISKRA_PANE:-none}"
-}
-
 open_tui() {
   [ -n "${ISKRA_PANE:-}" ] || die "run it in an iskra pane (ISKRA_PANE is not set)"
+  case "$ISKRA_PANE" in
+    *[!0-9]*) die "ISKRA_PANE must be numeric, got: $ISKRA_PANE" ;;
+  esac
   [ $# -ge 1 ] || usage
   spec=$(readlink -f -- "$1") && [ -f "$spec" ] || die "no spec at $1"
   shift
-  feed=""
+  feed_arg=""
   place="right"
+  place_set=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --feed)
         [ $# -ge 2 ] || usage
-        # Created now, so the agent can append to it before or after the TUI starts.
-        : >>"$2" || die "can't write the feed $2"
-        feed=$(readlink -f -- "$2")
+        feed_arg="$2"
         shift
         ;;
-      --down) place="down" ;;
-      --popup) place="popup" ;;
+      --down)
+        [ "$place_set" -eq 0 ] || die "pass at most one of --down or --popup"
+        place="down"
+        place_set=1
+        ;;
+      --popup)
+        [ "$place_set" -eq 0 ] || die "pass at most one of --down or --popup"
+        place="popup"
+        place_set=1
+        ;;
       *) usage ;;
     esac
     shift
@@ -66,11 +84,32 @@ open_tui() {
   node_bin
   "$node" "$app" check "$spec" || die "the spec has the problems above"
 
-  out=$(mktemp "${TMPDIR:-/tmp}/iskra-tui-XXXXXX.json") || die "can't make a temporary file"
-  trap 'rm -f "$out"' EXIT
-  trap 'exit 130' INT TERM HUP
+  feed=""
+  if [ -n "$feed_arg" ]; then
+    # Created after validation, so a bad spec doesn't leave a stray empty feed file.
+    : >>"$feed_arg" || die "can't write the feed $feed_arg"
+    feed=$(readlink -f -- "$feed_arg")
+  fi
 
-  set -- "$node" "$app" show "$(tui_name)" "$spec" "$out"
+  out=$(mktemp "${TMPDIR:-/tmp}/iskra-tui-XXXXXX.json") || die "can't make a temporary file"
+  pane=""
+  finished=0
+  cleanup() {
+    if [ "$finished" -eq 0 ] && [ -n "$pane" ]; then
+      if [ "$place" = "popup" ]; then
+        "$ISKRA_BIN" close-popup >/dev/null 2>&1 || true
+      else
+        "$ISKRA_BIN" close-pane "$pane" >/dev/null 2>&1 || true
+      fi
+    fi
+    rm -f "$out" "${out}.tmp"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  set -- "$node" "$app" show "$spec" "$out" --iskra "$ISKRA_BIN" --opened-by "$ISKRA_PANE"
   [ -n "$feed" ] && set -- "$@" --feed "$feed"
   case "$place" in
     right) pane=$("$ISKRA_BIN" split -h --cwd "$PWD" -- "$@") ;;
@@ -78,16 +117,24 @@ open_tui() {
     popup) pane=$("$ISKRA_BIN" popup --cwd "$PWD" -- "$@") ;;
   esac
   [ -n "$pane" ] || die "couldn't open a pane for the TUI"
+  printf 'pane=%s\n' "$pane" >&2
 
-  # The TUI writes its outcome, then exits, and its pane closes. `iskra wait` returns when the
-  # pane exits (code 7); a TUI never reports an agent status, so it has nothing else to wait for.
+  # The TUI writes its outcome atomically, then exits, and its pane closes. `iskra wait` returns
+  # code 7 (agent_gone) or 5 (agent_not_found) when the pane exits.
   while [ ! -s "$out" ]; do
-    "$ISKRA_BIN" wait "$pane" --status "done" >/dev/null 2>&1
+    wait_err=$("$ISKRA_BIN" wait "$pane" --status "done" 2>&1 >/dev/null)
     rc=$?
     [ -s "$out" ] && break
-    [ "$rc" -eq 0 ] || die "the TUI's pane $pane closed with no outcome"
+    if [ "$rc" -eq 7 ] || [ "$rc" -eq 5 ]; then
+      finished=1
+      die "the TUI's pane $pane closed with no outcome"
+    fi
+    if [ "$rc" -ne 0 ]; then
+      die "waiting for the TUI's pane $pane failed (exit $rc)${wait_err:+: $wait_err}"
+    fi
     sleep 1
   done
+  finished=1
   cat "$out"
   echo
 }
@@ -111,10 +158,5 @@ case "$cmd" in
     exec "$node" "$app" preview "$@"
     ;;
   open) open_tui "$@" ;;
-  mcp)
-    [ $# -eq 0 ] || usage
-    node_bin
-    exec "$node" "$app" mcp "$(tui_name)"
-    ;;
   *) usage ;;
 esac

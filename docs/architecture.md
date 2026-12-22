@@ -1,12 +1,13 @@
 # Architecture
 
-`iskra` is a GPU terminal emulator for Linux/Wayland with a persistent multiplexer built in. It is written in Rust on top of [`libghostty-vt`](https://ghostty.org).
+`iskra` is a GPU terminal emulator for Linux/Wayland and macOS with a persistent multiplexer built in. It is written in Rust on top of [`libghostty-vt`](https://ghostty.org).
 
 This document is the map: the design goals and how the processes and crates fit together. The details live elsewhere:
 
 - [docs/adr/](adr/README.md): architecture decision records
 - [docs/performance.md](performance.md): every latency and throughput optimization, and the invariants that must not regress
-- [docs/primitives.md](primitives.md): the foundational-primitives philosophy and the comparison with Rex
+- [docs/primitives.md](primitives.md): the foundational-primitives philosophy
+- [docs/comparison.md](comparison.md): how `iskra` differs from Rex, Muxy, tuios and other similar projects
 - [docs/workflows.md](workflows.md): agent status, the sidebar, `iskra wt`, Neovim and the CLI, from the user's side
 - [docs/install.md](install.md), [docs/configuration.md](configuration.md), [docs/keybindings.md](keybindings.md): installing, configuring and the default shortcuts
 
@@ -15,7 +16,7 @@ This document is the map: the design goals and how the processes and crates fit 
 - **Parse every byte once.** No terminal-in-terminal re-serialization as with a terminal running `tmux`, while sessions stay persistent and detachable ([ADR-0001](adr/0001-single-parse-client-server.md)).
 - **Modern protocols without passthrough.** Kitty keyboard and graphics, OSC 7/8/9/52/133/777/7501, focus events and synchronized output (DEC mode 2026) work the same in every pane.
 - **Native chrome.** Tabs, the sidebar, popups, pickers and hint labels are drawn on the GPU, not with box-drawing characters in the grid ([ADR-0003](adr/0003-wayland-sctk-wgpu-cosmic-text.md)).
-- **Wayland only, no toolkit.** No GTK or GNOME dependencies, low-latency Vulkan presentation, HarfBuzz shaping with ligatures and Nerd Fonts, and full XKB support including `AltGr` dead keys.
+- **No toolkit.** On Linux, Wayland only: no GTK or GNOME dependencies, low-latency Vulkan presentation, HarfBuzz shaping with ligatures and Nerd Fonts, and full XKB support including `AltGr` dead keys. On macOS, AppKit and Metal directly ([ADR-0031](adr/0031-macos-appkit-shell-and-os-crate.md)).
 - **Extended from outside the process.** Every operation is a CLI verb and every state change is an event, so integrations (`workmux`-style worktree flows, `smart-splits.nvim`, `claudecode.nvim`, agent hooks) never run inside the render or PTY loop.
 - **Fast by default.** Latency and throughput are features, guarded by a benchmark gate ([docs/performance.md](performance.md)).
 
@@ -43,7 +44,7 @@ This document is the map: the design goals and how the processes and crates fit 
 
 **The GUI** (`iskra-gui`) is a thin Wayland client with no PTYs. It receives dirty rows, layout updates and events, shapes and draws them, and sends back raw key events. The server encodes keys with the pane's live Kitty keyboard flags, so the GUI never needs to know what mode a program is in. The GUI starts the server if none is running.
 
-One window can talk to several servers: its own, and the daemons of other hosts reached through `iskra remote` ([ADR-0029](adr/0029-one-window-several-servers.md)). It is attached to one of them, the one whose session is on screen, and is sent frames by that one alone; the others give it their overview, events and Inbox for the sidebar, the attention queue and the Inbox. A server id exists only in the GUI (`servers::ServerId`), never on the wire, and no daemon knows of another. A message about the session on screen (frames, layout, prompts, clipboard) is dropped unless it came from the shown server (`app::hosts::delivery`).
+One window can talk to several servers: its own, and the daemons of other hosts reached through `iskra remote` ([ADR-0029](adr/0029-one-window-several-servers.md)). It is attached to one of them, the one whose session is on screen, and is sent frames by that one alone; the others give it their overview, events and Inbox for the sidebar, the attention queue and the Inbox. A server id exists only in the GUI (`servers::ServerId`), never on the wire, and no daemon knows of another: `iskra connect-host` reaches the window through the local daemon, which only passes the host's name on (`ClientMsg::RequestHost`). A message about the session on screen (frames, layout, prompts, clipboard) is dropped unless it came from the shown server (`app::hosts::delivery`).
 
 **Geometry belongs to the server.** It computes every pane rectangle and resizes PTYs; the GUI only draws what it is told.
 
@@ -59,16 +60,17 @@ One window can talk to several servers: its own, and the daemons of other hosts 
 
 | Crate | Responsibility |
 | :--- | :--- |
+| **`iskra-os`** | What differs between Linux and macOS below the GUI, with `libc` as its only dependency: socket peer credentials, another process's working directory, name, binary and children, and non-blocking pipes and sockets ([ADR-0031](adr/0031-macos-appkit-shell-and-os-crate.md)). |
 | **`iskra-proto`** | The wire contract shared by server, GUI and CLI: `ClientMsg` / `ServerMsg`, the `Wire*` types, length-prefixed `postcard` framing, the socket path and the event-type table. |
 | **`iskra-vt`** | Safe wrapper over the `libghostty-vt` C library, found through `pkg-config` ([ADR-0002](adr/0002-rust-and-libghostty-vt-c-abi.md)). Exposes a `!Send`/`!Sync` `Terminal` with incremental dirty-row snapshots, key/mouse/focus/paste encoders, scrollback search and extraction, Kitty graphics storage and Unicode-placeholder decoding, and `iskra`'s own OSC 133 and OSC 7501 handling. |
 | **`iskra-server`** | The daemon described above: PTYs, terminals, layout ([ADR-0004](adr/0004-mux-domain-and-layout-model.md)), agent status and the event bus ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)). |
-| **`iskra-gui`** | The Wayland client: SCTK + xkbcommon input, `wgpu` rendering (`Mailbox`, frame latency 2), content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md)) and desktop notifications. The library half (`app::AppCore`, the renderer, shaping and all chrome logic) is free of window-system code and asks for platform work through `platform::PlatformEffect`; the binary half (`main.rs`, `wayland/`) is the Wayland shell that drives it. |
+| **`iskra-gui`** | The client. The library half (`app::AppCore`, `wgpu` rendering, content-addressed row/run caches over `cosmic-text`, Kitty image compositing ([ADR-0006](adr/0006-kitty-graphics-forwarding.md)), copy mode, hints, the sidebar, the palette, and the client-side title bar ([ADR-0012](adr/0012-client-side-title-bar.md))) is free of window-system code and asks for platform work through `platform::PlatformEffect`. The binary half puts a window around it over a shared `shell.rs`: the Wayland shell (`wayland/`, SCTK + xkbcommon + Vulkan `Mailbox` / frame latency 2 + D-Bus notifications) or the AppKit shell (`macos/`, `objc2` + Metal `Fifo`, [ADR-0031](adr/0031-macos-appkit-shell-and-os-crate.md)). |
 | **`iskra-config`** | Hand-written, zero-dependency TOML parser; the format-neutral config tree (`Value` / `Table`) and its validation (`Config::from_table`); built-in themes, Ghostty and iTerm2 theme import, and chrome palette derivation; keybinding and leader specs; agent adapter and context-file settings. |
 | **`iskra-lua`** | `config.lua` & `iskra do`: evaluates Lua in a sandboxed Lua 5.4 state (memory cap, instruction budget, `require` confined to the config/script directory) and reads the returned config table into `iskra-config`'s tree. Keeps the state of a config that registered actions or event handlers and runs them as coroutines for the GUI ([ADR-0023](adr/0023-lua-actions-as-coroutines-in-the-gui.md), [ADR-0024](adr/0024-lua-event-handlers-session-themes-and-do.md)), and drives standalone `iskra do` scripts over a synchronous `ScriptHost`. Linked by `iskra-gui` and `iskra-cli` only, never by the daemon ([ADR-0022](adr/0022-client-side-lua-config.md)). |
-| **`iskra-nvim`** | Zero-dependency Neovim socket discovery (`/proc` + `$XDG_RUNTIME_DIR/nvim.<pid>.<n>`), `SO_PEERCRED` verification, and non-blocking msgpack-rpc `nvim_exec_lua` notifications shared by `iskra-server` (`OpenInEditor`) and `iskra-cli` (`editor reveal`). |
+| **`iskra-nvim`** | Neovim socket discovery (`$XDG_RUNTIME_DIR/nvim.<pid>.<n>`, or Neovim's own directory under `$TMPDIR` where there is no runtime directory), peer-credential verification, and non-blocking msgpack-rpc `nvim_exec_lua` notifications shared by `iskra-server` (`OpenInEditor`) and `iskra-cli` (`editor reveal`). |
 | **`iskra-cli`** | The `iskra` binary: multiplexer verbs, `status` / `wait` / `send` / `capture`, `events --json`, `input` / `pick`, `set-status`, config and theme management, agent `fork` / `review` / `handoff`, and `iskra wt` worktree automation. Git logic lives only here, never in the daemon. |
 | **`iskra-bench`** | Headless benchmarks over the real server, VT, IPC and shaping code, with a JSON regression gate (`nix run .#bench -- --check BASELINE`). |
-| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland`. Installed to `libexec/iskra`, not `bin`. |
+| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland`. Installed to `libexec/iskra`, not `bin`. Does nothing off Linux. |
 
 ## Layout model
 
@@ -88,6 +90,7 @@ The daemon runs no scripts. The config can be Lua (`config.lua`), evaluated by t
 - **The event stream**: `iskra events --json` streams `session.*`, `tab.*`, `pane.*`, `layout.changed`, `status.changed`, `agent.session_changed` and more, with server-side filtering. With no subscribers, emitting an event costs a single branch ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)).
 - **Agent status** through the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) or `iskra set-status`. It drives the sidebar, the attention queue and notifications.
 - **Agent sessions**: each pane can carry an opaque agent session id, and config-driven adapters describe how to fork, prompt and review each agent CLI ([ADR-0011](adr/0011-agent-session-identity-and-cli-adapters.md)).
+- **Structured pane state & RPC** (`iskra pane`): any program in a pane (or a sidecar client connected to `$ISKRA_SOCKET`) can publish bounded JSON state (`iskra pane set-state`) or register named RPC methods (`iskra pane serve`), while agents query `iskra pane state` / `iskra pane caps` and invoke `iskra pane call` locally or across hosts over `iskra remote` with zero plugin code inside `iskra-server` ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)).
 - **`contrib/`**: the Claude Code plugin (status and session hooks plus the `/iskra:merge` skill), Neovim shims for `smart-splits.nvim` and `claudecode.nvim`, and a zsh plugin. They depend on CLI behavior and are kept in sync with it.
 
 ## Logs and crashes

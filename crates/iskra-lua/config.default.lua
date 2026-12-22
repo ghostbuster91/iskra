@@ -102,6 +102,16 @@ return {
   mouse = {
     -- The modifier to hold while clicking a link to open it: "ctrl", "alt", "shift" or "super".
     link_modifier = "ctrl",
+    -- The same for a file path, which opens in `editor`; or "none".
+    path_modifier = "shift",
+  },
+
+  -- What a clicked file path opens in. `{path}`, `{line}` and `{col}` in `run` are replaced;
+  -- without them `+<line>` and the path are added at the end.
+  editor = {
+    run = "nvim",
+    -- "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
+    ["in"] = "popup",
   },
 
   flash = {

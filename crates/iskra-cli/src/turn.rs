@@ -18,8 +18,8 @@ use iskra_proto::{
 
 use crate::agent::{CliError, take_value};
 use crate::handoff::claude_turns;
-use crate::{connect_handshake, env_pane, json, rpc};
-use crate::{json_parse, resolve_single_pane};
+use crate::{connect_handshake, env_pane, rpc};
+use crate::{pane_option, resolve_single_pane};
 
 /// Largest reply read from stdin or a transcript; the server keeps at most 1 MiB anyway.
 const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -82,7 +82,7 @@ fn turns_output(socket: &Path, target: &str, as_json: bool) -> Result<String, Cl
             format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 i + 1,
-                t.app.as_deref().unwrap_or("-"),
+                one_line(t.app.as_deref().unwrap_or("-")),
                 t.lines,
                 one_line(t.prompt.as_deref().unwrap_or("")),
                 one_line(&t.first_line)
@@ -120,6 +120,13 @@ fn kept_turns(socket: &Path, pane: PaneId, with_text: bool) -> Result<Vec<KeptTu
                 WireRequest::ExtractCommandOutput { pane, list, index },
             )? {
                 WireReply::ExtractedText { text, .. } => Some(text),
+                // A turn at the tail of the kept ring can be evicted while we read newer ones;
+                // skip it rather than aborting the whole listing.
+                WireReply::Error { message }
+                    if message.contains("no longer where it was listed") =>
+                {
+                    continue;
+                }
                 WireReply::Error { message } => return Err(message.into()),
                 other => return Err(format!("unexpected reply: {other:?}").into()),
             }
@@ -151,22 +158,25 @@ fn request(stream: &mut UnixStream, id: u64, request: WireRequest) -> Result<Wir
 }
 
 fn turns_json(pane: PaneId, turns: &[KeptTurn]) -> String {
-    let items: Vec<String> = turns
+    let items: Vec<serde_json::Value> = turns
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            format!(
-                "{{\"n\":{},\"app\":{},\"prompt\":{},\"first_line\":{},\"lines\":{},\"text\":{}}}",
-                i + 1,
-                json::opt_str(t.app.as_deref()),
-                json::opt_str(t.prompt.as_deref()),
-                json::escape_str(&t.first_line),
-                t.lines,
-                json::opt_str(t.text.as_deref())
-            )
+            serde_json::json!({
+                "n": i + 1,
+                "app": t.app,
+                "prompt": t.prompt,
+                "first_line": t.first_line,
+                "lines": t.lines,
+                "text": t.text,
+            })
         })
         .collect();
-    format!("{{\"pane\":{},\"turns\":[{}]}}", pane.0, items.join(","))
+    serde_json::json!({
+        "pane": pane.0,
+        "turns": items,
+    })
+    .to_string()
 }
 
 /// `s` on one line, for a tab-separated row.
@@ -197,22 +207,21 @@ fn claude_turn_hook(
     input: &str,
     read_transcript: impl Fn(&str) -> Option<String>,
 ) -> Result<TurnHook, String> {
-    let v = json_parse::parse(input)?;
-    match v.str_field("hook_event_name") {
+    let v: serde_json::Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let str_field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    match str_field("hook_event_name") {
         Some("UserPromptSubmit") => Ok(TurnHook::Begin {
-            prompt: v
-                .str_field("prompt")
+            prompt: str_field("prompt")
                 .filter(|p| !p.trim().is_empty())
                 .map(str::to_string),
         }),
         Some("Stop") => {
-            let direct = v
-                .str_field("last_assistant_message")
+            let direct = str_field("last_assistant_message")
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_string);
             let text = direct.or_else(|| {
-                let path = v.str_field("transcript_path").filter(|p| !p.is_empty())?;
+                let path = str_field("transcript_path").filter(|p| !p.is_empty())?;
                 let jsonl = read_transcript(path)?;
                 let turn = claude_turns(&jsonl).pop()?;
                 Some(turn.texts.join("\n\n")).filter(|t| !t.is_empty())
@@ -243,12 +252,7 @@ pub fn run_set_turn(socket: &Path, args: &[String]) -> Result<(), CliError> {
         match args[i].as_str() {
             "--pane" | "-p" => {
                 let raw = take_value(args, &mut i)?;
-                pane = Some(PaneId(
-                    raw.strip_prefix('%')
-                        .unwrap_or(&raw)
-                        .parse()
-                        .map_err(|_| format!("invalid pane `{raw}`"))?,
-                ));
+                pane = Some(pane_option(socket, &raw)?);
             }
             "--app" | "-a" => app = Some(take_value(args, &mut i)?),
             "--prompt" => prompt = Some(take_value(args, &mut i)?),
@@ -396,9 +400,12 @@ mod tests {
 
         let out = turns_output(server.socket(), &target, true)
             .unwrap_or_else(|e| panic!("{}", e.message));
-        let v = json_parse::parse(&out).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let turns = v.get("turns").and_then(|t| t.as_array()).unwrap();
-        let texts: Vec<_> = turns.iter().map(|t| t.str_field("text").unwrap()).collect();
+        let texts: Vec<_> = turns
+            .iter()
+            .map(|t| t.get("text").and_then(|v| v.as_str()).unwrap())
+            .collect();
         assert_eq!(
             texts,
             [
@@ -406,7 +413,10 @@ mod tests {
                 "# Plan\n\nDrop the old table."
             ]
         );
-        assert_eq!(turns[1].str_field("prompt"), Some("plan the migration"));
+        assert_eq!(
+            turns[1].get("prompt").and_then(|v| v.as_str()),
+            Some("plan the migration")
+        );
     }
 
     #[test]

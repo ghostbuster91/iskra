@@ -1,5 +1,5 @@
-//! Server-side off-thread opening of a hinted path (hint `OPEN`): a file in Neovim, built on
-//! `iskra-nvim`, or a directory with `cd`.
+//! Server-side off-thread path work: opening a hinted path (hint `OPEN`), a file in Neovim, built
+//! on `iskra-nvim`, or a directory with `cd`; and finding the file a clicked path names.
 
 use std::path::{Path, PathBuf};
 
@@ -33,8 +33,8 @@ pub fn cd_command(dir: &Path) -> Option<String> {
     Some(format!("cd {}\r", iskra_proto::remote::shell_quote(dir)))
 }
 
-/// Off-thread request for opening a hinted location: a file in a same-tab Neovim instance, or
-/// a directory.
+/// Off-thread request for opening a hinted location (a file in a same-tab Neovim instance, or a
+/// directory), or for finding the file it names.
 pub struct OpenInEditorRequest {
     pub location: String,
     /// Where Neovim sockets live; without it no Neovim is looked for.
@@ -82,6 +82,33 @@ pub fn run_open_in_editor(req: &OpenInEditorRequest) -> Option<OpenTarget> {
         }
     }
     None
+}
+
+/// A file or directory [`run_locate`] found, and where in it the location pointed (1-based, 0
+/// when it did not say).
+pub struct Located {
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Find what `req.location` names, or say why nothing was. Runs on a worker thread, as
+/// [`run_open_in_editor`] does.
+pub fn run_locate(req: &OpenInEditorRequest) -> Result<Located, String> {
+    let (path, line, col) = iskra_nvim::split_location(&req.location);
+    let cwd = iskra_nvim::resolve_source_cwd(
+        req.source_osc7_cwd.as_deref(),
+        req.source_fg_pgid,
+        req.source_child_pid,
+    );
+    let shown = iskra_proto::truncate_for_error(path, 120);
+    iskra_nvim::resolve_editor_path(path, req.home.as_deref(), cwd.as_deref())
+        .filter(|abs| abs.exists())
+        // Drop the `.` of a path like `./src`.
+        .map(|abs| abs.components().collect::<PathBuf>())
+        .and_then(|abs| abs.into_os_string().into_string().ok())
+        .map(|path| Located { path, line, col })
+        .ok_or_else(|| format!("no such file: {shown}"))
 }
 
 #[cfg(test)]

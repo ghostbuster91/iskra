@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use iskra_lua::Resume;
 use iskra_proto::{
-    AttentionItem, ClientMsg, PROTOCOL_VERSION, PaneId, RequestId, ServerMsg, WireImageEncoding,
-    WireMailDelivery, WireReply, WireRequest,
+    AttentionItem, ClientMsg, HostRequestId, PROTOCOL_VERSION, PaneId, RequestId, ServerMsg,
+    WireHostOp, WireImageEncoding, WireMailDelivery, WireReply, WireRequest, WireViewport,
 };
 
 use super::{
@@ -21,7 +21,7 @@ use crate::agent_cli::CliRunner;
 use crate::client::ServerClient;
 use crate::palette::ModalOrigin;
 use crate::platform::PlatformEffect;
-use crate::servers::{LinkState, ServerId, TunnelReady, retry_delay};
+use crate::servers::{LinkState, ServerId, TunnelError, TunnelReady, retry_delay};
 use crate::sidebar::ServerSessions;
 
 /// Whether a message is about the session on screen, or is taken from any server the window
@@ -48,6 +48,8 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::Reply { .. }
         | ServerMsg::CapturedText { .. }
         | ServerMsg::SendRefused { .. }
+        | ServerMsg::CommandFinished { .. }
+        | ServerMsg::HostRequest { .. }
         | ServerMsg::Attached { .. } => Any,
         ServerMsg::LayoutUpdate(_)
         | ServerMsg::FrameUpdate(_)
@@ -77,8 +79,21 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::UiPromptResponse { .. }
         | ServerMsg::HumanQuestionAnswered { .. }
         | ServerMsg::MailReply { .. }
-        | ServerMsg::CommandFinished { .. } => Shown,
+        | ServerMsg::PaneRpcRequest { .. }
+        | ServerMsg::PaneRpcCancel { .. }
+        | ServerMsg::PaneRpcEnded { .. } => Shown,
     }
+}
+
+/// `iskra connect-host` / `disconnect-host` waiting for the window to do it.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitingHostRequest {
+    id: HostRequestId,
+    server: ServerId,
+    op: WireHostOp,
+    /// It came while an attempt to reach the host was under way. The command may have logged in
+    /// since that attempt started, so its failure says nothing yet: one more is made.
+    mid_attempt: bool,
 }
 
 impl AppCore {
@@ -113,9 +128,13 @@ impl AppCore {
             .map(|c| c.as_fd().as_raw_fd())
     }
 
-    /// How `iskra` CLI work for `server` runs.
+    /// How `iskra` CLI work for `server` runs, while `server` is connected.
     pub fn runner(&self, server: ServerId) -> Option<&CliRunner> {
-        self.servers.get(server)?.runner.as_ref()
+        self.servers
+            .get(server)
+            .filter(|s| s.is_up())?
+            .runner
+            .as_ref()
     }
 
     /// Send a request to `server` whose answer nobody waits for.
@@ -330,6 +349,83 @@ impl AppCore {
         self.show_session_on(ServerId::HOME, session, create, None, None);
     }
 
+    /// `iskra connect-host` / `disconnect-host` asked, through the home server, for what
+    /// `connect_host` / `disconnect_host` do. The answer goes back once the host is connected or
+    /// gone. Taken only from a home server on this machine: a program on another host must not
+    /// make this window run `ssh` (ADR-0029, point 17).
+    pub(super) fn host_requested(
+        &mut self,
+        from: ServerId,
+        id: HostRequestId,
+        host: &str,
+        op: WireHostOp,
+    ) {
+        let host = host.trim();
+        if from != ServerId::HOME || !self.uses_config_hosts() {
+            let error = "this window takes hosts from its own machine only".to_string();
+            self.host_request_done(from, id, Some(error));
+            return;
+        }
+        if op == WireHostOp::Connect {
+            let state = self
+                .servers
+                .find_host(host)
+                .and_then(|s| self.servers.get(s))
+                .map(|s| (s.id, s.welcomed, s.state.clone()));
+            match state {
+                Some((srv, true, LinkState::Up)) if self.pending_disconnect != Some(srv) => {
+                    self.host_request_done(from, id, None);
+                    return;
+                }
+                Some((_, _, LinkState::Up | LinkState::Connecting)) => {}
+                Some((_, _, LinkState::Down { .. })) | None => self.connect_host(host),
+            }
+            let Some(server) = self.servers.find_host(host) else {
+                self.host_request_done(from, id, Some(format!("`{host}` is not a host")));
+                return;
+            };
+            self.host_requests.push(WaitingHostRequest {
+                id,
+                server,
+                op,
+                mid_attempt: matches!(state, Some((_, _, LinkState::Connecting))),
+            });
+            return;
+        }
+        let Some(server) = self.servers.find_host(host) else {
+            self.host_request_done(from, id, Some(format!("{host} is not in this window")));
+            return;
+        };
+        self.host_requests.push(WaitingHostRequest {
+            id,
+            server,
+            op,
+            mid_attempt: false,
+        });
+        self.disconnect_host(server);
+    }
+
+    fn host_request_done(&mut self, to: ServerId, id: HostRequestId, error: Option<String>) {
+        self.send_to(to, &ClientMsg::HostRequestDone { id, error });
+    }
+
+    /// Answer the requests to `op` `server` that were waiting for this.
+    pub(super) fn answer_host_requests(
+        &mut self,
+        server: ServerId,
+        op: WireHostOp,
+        error: Option<&str>,
+    ) {
+        let done: Vec<HostRequestId> = self
+            .host_requests
+            .extract_if(.., |r| r.server == server && r.op == op)
+            .map(|r| r.id)
+            .collect();
+        for id in done {
+            self.host_request_done(ServerId::HOME, id, error.map(str::to_string));
+        }
+    }
+
     /// Forget `server`: close its connection and everything the window kept about it.
     pub(super) fn remove_server(&mut self, server: ServerId) {
         let Some(gone) = self.servers.remove(server) else {
@@ -347,6 +443,8 @@ impl AppCore {
         }
         self.sync_sidebar_overview();
         self.apply_inbox_parts();
+        self.answer_host_requests(server, WireHostOp::Disconnect, None);
+        self.answer_host_requests(server, WireHostOp::Connect, Some("it was disconnected"));
     }
 
     /// What the window kept about `server`'s panes and runs, when its connection goes.
@@ -354,7 +452,7 @@ impl AppCore {
         if self
             .pending_switch
             .as_ref()
-            .is_some_and(|p| p.server == server && server != self.servers.shown)
+            .is_some_and(|p| p.server == server)
         {
             self.pending_switch = None;
         }
@@ -369,6 +467,21 @@ impl AppCore {
             self.close_agent_notice(server, pane);
         }
         self.pending_notices.retain(|_, n| n.server != server);
+        if self.project_list_pending == Some(server) {
+            self.project_list_pending = None;
+        }
+        self.project_known_sessions.remove(&server);
+        if matches!(
+            self.modal.as_ref().map(|m| &m.origin),
+            Some(
+                ModalOrigin::ConfirmClose { server: s, .. }
+                    | ModalOrigin::CloseSession { server: s, .. }
+                    | ModalOrigin::OpenProject { server: s, .. }
+            ) if *s == server
+        ) {
+            self.modal = None;
+            self.request_redraw();
+        }
         if self.preview_captured.is_some_and(|((s, _), _)| s == server) {
             self.preview_captured = None;
         }
@@ -403,17 +516,38 @@ impl AppCore {
                 );
             }
         }
+        if self.pending_hint_open.is_some_and(|(s, _)| s == server) {
+            self.pending_hint_open = None;
+        }
+        let shown = self.servers.shown;
         self.pending_requests.retain(|_, r| match r {
+            PendingRequest::AgentSend {
+                server: s, notes, ..
+            } if *s == server => {
+                if *s == shown
+                    && let Some(n) = notes
+                {
+                    self.notes_sending.remove(&n.source);
+                }
+                false
+            }
             PendingRequest::QueryInbox(s)
             | PendingRequest::InboxAction(s, _)
-            | PendingRequest::Close(s, _) => *s != server,
+            | PendingRequest::Close(s, _)
+            | PendingRequest::SwitchSession(s)
+            | PendingRequest::SpawnCommand(s)
+            | PendingRequest::SetSessionCwd(s)
+            | PendingRequest::OverviewForHintRpc { server: s, .. }
+            | PendingRequest::LocateForHintRpc { server: s, .. }
+            | PendingRequest::HintOpenRpc { server: s, .. }
+            | PendingRequest::PaneLink(s, _) => *s != server,
             _ => true,
         });
     }
 
     /// `iskra remote <host> --detach --batch` finished for `server`: connect to its forward, or
-    /// say why not and try again later.
-    pub fn tunnel_opened(&mut self, server: ServerId, result: Result<TunnelReady, String>) {
+    /// say why not and try again later (or stop retrying on a protocol mismatch).
+    pub fn tunnel_opened(&mut self, server: ServerId, result: Result<TunnelReady, TunnelError>) {
         let Some(srv) = self.servers.get(server) else {
             // Disconnected meanwhile. A batch master ends by itself once idle.
             return;
@@ -423,7 +557,10 @@ impl AppCore {
         }
         let ready = match result {
             Ok(ready) => ready,
-            Err(reason) => return self.reach_failed(server, reason),
+            Err(TunnelError::ProtocolMismatch(reason)) => {
+                return self.server_refused(server, reason);
+            }
+            Err(TunnelError::Unreachable(reason)) => return self.reach_failed(server, reason),
         };
         let client = match ServerClient::connect(&ready.socket) {
             Ok(c) => c,
@@ -486,45 +623,50 @@ impl AppCore {
         }
         self.effects.push(PlatformEffect::WatchServer(server));
         self.refresh_inbox_on(server);
-        // The shown server came back: show the session it showed, if it still has it. A switch
-        // to another server the user asked for meanwhile still goes ahead; whichever answers
-        // last is shown, and a late `Attached` from a server left behind is sent `Leave`.
-        let label = self
-            .servers
-            .get(server)
-            .map_or_else(String::new, |s| s.label().to_string());
-        let last = self
-            .servers
-            .get(server)
-            .and_then(|s| s.last_session.clone());
-        if server == self.servers.shown && last.is_none() {
-            self.shown_notice = Some(format!("{label} has no sessions"));
-            self.request_redraw();
-        }
-        if server == self.servers.shown
-            && let Some(session) = last
-        {
-            self.configure_server(server);
-            self.shown_notice = Some(format!("{label}: reconnected, asking for {session}…"));
-            if self.pending_switch.is_none() {
-                self.pending_switch = Some(PendingSwitch {
-                    server,
-                    session: session.clone(),
-                });
+        // The shown server came back: show the session it showed unless the user already asked
+        // to move somewhere else (in which case we only reattach if that switch is refused).
+        if server == self.servers.shown {
+            if self
+                .servers
+                .get(server)
+                .and_then(|s| s.last_session.as_ref())
+                .is_none()
+            {
+                let label = self
+                    .servers
+                    .get(server)
+                    .map_or_else(String::new, |s| s.label().to_string());
+                self.shown_notice = Some(format!("{label} has no sessions"));
+                self.request_redraw();
+            } else {
+                self.reattach_shown_if_ready();
             }
-            let viewport = self.viewport();
-            self.send_to(
-                server,
-                &ClientMsg::SwitchSession {
-                    session,
-                    create_if_missing: false,
-                    cwd: None,
-                    viewport,
-                },
-            );
-            self.request_redraw();
         }
         self.sync_sidebar_overview();
+    }
+
+    /// When the shown server is connected again while showing a notice and no other switch is in
+    /// flight, ask it for the session it last showed.
+    pub(super) fn reattach_shown_if_ready(&mut self) {
+        if self.shown_notice.is_none() || self.pending_switch.is_some() {
+            return;
+        }
+        let server = self.servers.shown;
+        let Some((up, label, Some(session))) = self
+            .servers
+            .get(server)
+            .map(|s| (s.is_up(), s.label().to_string(), s.last_session.clone()))
+        else {
+            return;
+        };
+        if !up {
+            return;
+        }
+        self.configure_server(server);
+        self.shown_notice = Some(format!("{label}: reconnected, asking for {session}…"));
+        let viewport = self.viewport();
+        self.send_switch_request(server, session, false, None, viewport);
+        self.request_redraw();
     }
 
     /// Reaching `server` failed with `reason`: try again after a while. The first failure is
@@ -540,6 +682,17 @@ impl AppCore {
             reason: reason.clone(),
             retry_at: Some(Instant::now() + retry_delay(srv.attempts)),
         };
+        let mut again = false;
+        for r in &mut self.host_requests {
+            if r.server == server {
+                again |= std::mem::take(&mut r.mid_attempt);
+            }
+        }
+        if again {
+            self.reconnect_now(server);
+            return;
+        }
+        self.answer_host_requests(server, WireHostOp::Connect, Some(&reason));
         if first {
             self.show_toast(
                 format!("Cannot reach {label}"),
@@ -569,6 +722,7 @@ impl AppCore {
             retry_at: Some(Instant::now() + retry_delay(srv.attempts)),
         };
         self.forget_server_state(server);
+        self.answer_host_requests(server, WireHostOp::Connect, Some(&reason));
         if server == self.servers.shown {
             self.shown_notice = Some(format!("{label} is gone · reconnecting…"));
             self.request_redraw();
@@ -598,6 +752,7 @@ impl AppCore {
             retry_at: None,
         };
         self.forget_server_state(server);
+        self.answer_host_requests(server, WireHostOp::Connect, Some(&message));
         self.show_toast(
             format!("{label} refused this window"),
             message,
@@ -702,7 +857,17 @@ impl AppCore {
         }
         srv.configured = true;
         let remote = srv.host.is_some();
-        if let Some(msg) = server_config_msg(&self.config, true, remote) {
+        // If a Lua session-scoped theme override is active elsewhere, send the base config theme
+        // rather than leaking those colors globally to this server.
+        let mut cfg = self.config.clone();
+        if let Some(base) = &self.window_override.theme_base {
+            if self.window_override.theme_global_servers.is_empty() {
+                cfg.theme = base.clone();
+            } else {
+                self.window_override.theme_global_servers.insert(server);
+            }
+        }
+        if let Some(msg) = server_config_msg(&cfg, true, remote) {
             self.send_to(server, &msg);
         }
     }
@@ -788,7 +953,7 @@ impl AppCore {
             .as_ref()
             .is_some_and(|p| p.server != server)
         {
-            self.cancel_pending_switch();
+            self.leave_pending_switch();
         }
         self.configure_server(server);
         if let Some(pane) = focus {
@@ -796,29 +961,136 @@ impl AppCore {
             // that would read as the switch refused.
             self.request_unanswered(server, WireRequest::FocusPane { pane });
         }
-        self.pending_switch = Some(PendingSwitch {
-            server,
-            session: session.clone(),
-        });
-        self.send_to(
-            server,
-            &ClientMsg::SwitchSession {
-                session,
-                create_if_missing: create,
-                cwd,
-                viewport,
-            },
-        );
+        self.send_switch_request(server, session, create, cwd, viewport);
     }
 
-    /// Give up a switch still waiting for its answer: the user asked for something since. A
-    /// server other than the shown one is told to `Leave`, which it reads after the switch,
-    /// so the window is attached there for a moment at most.
-    pub(super) fn cancel_pending_switch(&mut self) {
+    /// Send a request-correlated `WireRequest::SwitchSession` to `server` and record it as
+    /// `pending_switch`, so only its own `Reply` can complete or refuse the switch.
+    fn send_switch_request(
+        &mut self,
+        server: ServerId,
+        session: String,
+        create: bool,
+        cwd: Option<String>,
+        viewport: WireViewport,
+    ) {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id += 1;
+        let sent = self.send_to(
+            server,
+            &ClientMsg::Request {
+                id,
+                request: WireRequest::SwitchSession {
+                    session: session.clone(),
+                    create_if_missing: create,
+                    cwd,
+                    viewport,
+                },
+            },
+        );
+        if !sent {
+            self.cancel_pending_disconnect("its host is not connected");
+            return;
+        }
+        self.pending_switch = Some(PendingSwitch {
+            id,
+            server,
+            session,
+            create,
+        });
+        self.pending_requests
+            .insert(id, PendingRequest::SwitchSession(server));
+    }
+
+    /// Handle the reply to a [`WireRequest::SwitchSession`] sent to `server`.
+    pub(super) fn finish_switch_reply(
+        &mut self,
+        id: RequestId,
+        server: ServerId,
+        reply: WireReply,
+    ) {
+        if !self.pending_switch.as_ref().is_some_and(|p| p.id == id) {
+            // Superseded by a newer switch or cancelled: ignore its reply. If it succeeded on
+            // another server we are no longer moving to, its `Attached` will send `Leave`.
+            return;
+        }
+        let Some(pending) = self.pending_switch.take() else {
+            return;
+        };
+        match reply {
+            WireReply::Ok => {
+                // `ServerMsg::Attached`, notes, layout and frames follow immediately on `server`.
+                self.complete_switch(server);
+            }
+            WireReply::Error { message } => {
+                // Leaving a host for home, whose last session is gone: home's `main`.
+                if server == ServerId::HOME && self.pending_disconnect.is_some() && !pending.create
+                {
+                    self.show_session_on(ServerId::HOME, "main".to_string(), true, None, None);
+                    return;
+                }
+                self.cancel_pending_disconnect(&message);
+                let label = self
+                    .servers
+                    .get(server)
+                    .map_or_else(String::new, |s| s.label().to_string());
+                if server == self.servers.shown && self.shown_notice.is_some() {
+                    // The shown server came back without the session it showed.
+                    if let Some(s) = self.servers.get_mut(server) {
+                        s.last_session = None;
+                    }
+                    self.reset_shown_state();
+                    self.shown_notice = Some(format!("{label}: {} is gone", pending.session));
+                } else {
+                    if server != self.servers.shown {
+                        // A superseded earlier switch to `server` may have attached it before
+                        // this one was refused; ensure it does not stay attached.
+                        self.send_to(server, &ClientMsg::Leave);
+                    }
+                    let body = format!("{label}: {message}");
+                    self.show_toast("Not switched", body, Duration::from_secs(4));
+                    self.reattach_shown_if_ready();
+                }
+            }
+            _ => {
+                self.cancel_pending_disconnect("unexpected reply to switch");
+            }
+        }
+    }
+
+    /// Give up a switch to another server without cancelling a pending disconnect (used when
+    /// replacing it with a switch to a third server, which will still leave the shown one).
+    fn leave_pending_switch(&mut self) {
         if let Some(p) = self.pending_switch.take()
             && p.server != self.servers.shown
         {
             self.send_to(p.server, &ClientMsg::Leave);
+        }
+    }
+
+    /// Give up a switch still waiting for its answer because the user chose to stay on the shown
+    /// server. A server other than the shown one is told to `Leave`, which it reads after the
+    /// switch, so the window is attached there for a moment at most; any pending disconnect of
+    /// the shown server is also cancelled so waiting `disconnect-host` commands do not hang.
+    pub(super) fn cancel_pending_switch(&mut self) {
+        self.leave_pending_switch();
+        self.cancel_pending_disconnect("cancelled by a session switch");
+    }
+
+    /// Abandon a pending disconnect whose leave did not happen: answer waiting `disconnect-host`
+    /// requests with `reason`, and release any `connect-host` that was waiting to see whether the
+    /// host survived.
+    pub(super) fn cancel_pending_disconnect(&mut self, reason: &str) {
+        let Some(kept) = self.pending_disconnect.take() else {
+            return;
+        };
+        self.answer_host_requests(kept, WireHostOp::Disconnect, Some(reason));
+        let up = self
+            .servers
+            .get(kept)
+            .is_some_and(|s| s.welcomed && s.state == LinkState::Up);
+        if up {
+            self.answer_host_requests(kept, WireHostOp::Connect, None);
         }
     }
 
@@ -885,7 +1157,7 @@ impl AppCore {
         self.pane_pick = None;
         self.hovered_link = None;
         self.last_link_query = None;
-        self.pending_hyperlink_hint = None;
+        self.pending_hyperlink = None;
         self.yank_highlight = None;
         self.agent_send = None;
         self.pending_focus_moves.clear();
@@ -893,6 +1165,7 @@ impl AppCore {
         self.pending_frame_ack = None;
         self.last_title.clear();
         self.focused_pane = None;
+        self.pending_hint_open = None;
         self.kitty_flags = 0;
         self.text.prune_panes(&HashSet::new());
         self.pending_requests.retain(|_, r| {
@@ -903,6 +1176,7 @@ impl AppCore {
                     | PendingRequest::QueryInbox(_)
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
+                    | PendingRequest::SwitchSession(_)
             )
         });
         let about_old_panes = matches!(
@@ -933,6 +1207,7 @@ impl AppCore {
             .map(|srv| ServerSessions {
                 server: srv.id,
                 host: srv.prefix().map(str::to_string),
+                label: srv.label().to_string(),
                 status: if srv.id == ServerId::HOME {
                     None
                 } else {
@@ -1044,6 +1319,20 @@ impl AppCore {
             )
         });
         self.jump_to_attention(&items);
+    }
+
+    /// Where a typed new session goes, and its name: `host:name` names another host as its
+    /// sessions are labelled, anything else is the host on screen.
+    pub(super) fn new_session_target(&self, typed: &str) -> (ServerId, String) {
+        let typed = typed.trim();
+        let hosts = self
+            .servers
+            .iter()
+            .filter_map(|srv| Some((srv.id, srv.prefix()?)));
+        match crate::sidebar::split_host_prefix(typed, hosts) {
+            Some((server, name)) => (server, name.trim().to_string()),
+            None => (self.servers.shown, typed.to_string()),
+        }
     }
 
     /// A row's label for `session` of `server`: `host:session` off the home server.

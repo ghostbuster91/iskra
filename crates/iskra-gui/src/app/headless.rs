@@ -27,7 +27,7 @@ use crate::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, 
 use crate::notify::NotifierEvent;
 use crate::pasted::Pasted;
 use crate::platform::{PasteTarget, PlatformEffect, WindowInfo};
-use crate::servers::{ServerId, TunnelReady};
+use crate::servers::{ServerId, TunnelError, TunnelReady};
 
 /// The pieces the event loop's callbacks reach.
 struct State {
@@ -55,11 +55,14 @@ pub struct Harness {
     /// Other hosts' servers, by host, which `OpenTunnel` reaches: each a real server of its
     /// own, as a daemon on another machine is ([`Self::add_host_server`]).
     hosts: HashMap<String, Rc<TestServer>>,
-    /// Hosts whose tunnel fails to open, with what ssh would say.
-    unreachable: HashMap<String, String>,
+    /// Hosts whose tunnel fails to open, with what `iskra remote` would report.
+    unreachable: HashMap<String, TunnelError>,
     /// Pastes asked for and not answered yet, while [`Self::hold_pastes`] holds them, as a
     /// clipboard owner that answers slowly does.
     held_pastes: Option<Vec<PasteTarget>>,
+    /// Tunnel outcomes captured while [`Self::hold_tunnels`] holds them, as a slow ssh process
+    /// would be while another command logs in.
+    held_tunnels: Option<Vec<(ServerId, Result<TunnelReady, TunnelError>)>>,
     /// Shared with GUIs attached by [`Harness::attach_another`]. Last, so the GUI disconnects
     /// before its server stops.
     server: Rc<TestServer>,
@@ -124,8 +127,20 @@ impl Harness {
     /// Make the tunnel to `host` fail with `reason` from now on, as ssh would.
     pub fn make_unreachable(&mut self, host: &str, reason: &str) {
         let _ = writeln!(self.transcript, "host {host} unreachable: {reason}");
-        self.unreachable
-            .insert(host.to_string(), reason.to_string());
+        self.unreachable.insert(
+            host.to_string(),
+            TunnelError::Unreachable(reason.to_string()),
+        );
+    }
+
+    /// Make the tunnel to `host` fail with a protocol mismatch, as `iskra remote` does when the
+    /// remote runs another protocol version (ADR-0029, point 21).
+    pub fn make_protocol_mismatch(&mut self, host: &str, reason: &str) {
+        let _ = writeln!(self.transcript, "host {host} protocol mismatch: {reason}");
+        self.unreachable.insert(
+            host.to_string(),
+            TunnelError::ProtocolMismatch(reason.to_string()),
+        );
     }
 
     /// Cut the window's connection to `host`, as a dropped ssh link does: the window reads
@@ -273,8 +288,8 @@ impl Harness {
             remote_host,
             server_log: Some(server_log_path(&server)),
             initial_toast: None,
-            agent_send_tx,
-            theme_events_tx,
+            agent_send_tx: agent_send_tx.into(),
+            theme_events_tx: theme_events_tx.into(),
         })
         .expect("attach");
 
@@ -306,6 +321,7 @@ impl Harness {
             hosts,
             unreachable: HashMap::new(),
             held_pastes: None,
+            held_tunnels: None,
             server,
         };
         harness.wait_until("the first pane to attach", |core, _| core.focused_pane);
@@ -335,6 +351,16 @@ impl Harness {
 
     pub fn core(&self) -> &AppCore {
         &self.state.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut AppCore {
+        &mut self.state.core
+    }
+
+    /// Read what is already queued on the home server's socket into `AppCore` without pumping
+    /// another turn yet, for ordering a host request against a user action on the same turn.
+    pub fn read_home_now(&mut self) -> bool {
+        self.state.core.read_server(ServerId::HOME)
     }
 
     /// Ask the server something from outside this window, as the `iskra` CLI does.
@@ -411,24 +437,13 @@ impl Harness {
                                 .handle_notifier_event(NotifierEvent::Shown { tag, id });
                         }
                     }
-                    // As `iskra remote <host> --detach --batch` would, at once.
+                    // As `iskra remote <host> --detach --batch` would, at once (or later while held).
                     PlatformEffect::OpenTunnel { server, host } => {
-                        let result = match (self.unreachable.get(host), self.hosts.get(host)) {
-                            (Some(reason), _) => Err(reason.clone()),
-                            (None, Some(remote)) => Ok(TunnelReady {
-                                socket: remote.socket().to_path_buf(),
-                                target: RemoteTarget {
-                                    host: host.clone(),
-                                    control: remote.dir().join("ssh.ctl"),
-                                    ssh: "ssh".to_string(),
-                                    remote_bin: "iskra".to_string(),
-                                },
-                            }),
-                            (None, None) => Err(format!(
-                                "ssh: Could not resolve hostname {host}: Name or service not known"
-                            )),
-                        };
-                        self.state.core.tunnel_opened(*server, result);
+                        let result = self.resolve_tunnel(host);
+                        match self.held_tunnels.as_mut() {
+                            Some(held) => held.push((*server, result)),
+                            None => self.state.core.tunnel_opened(*server, result),
+                        }
                     }
                     PlatformEffect::WatchServer(server) => {
                         let handle = self.event_loop.handle();
@@ -499,6 +514,11 @@ impl Harness {
     /// The focused pane as the GUI has decoded it, one line per row, trailing blanks trimmed.
     pub fn screen(&self) -> String {
         screen_of(&self.state.core)
+    }
+
+    /// `pane` as the GUI has decoded it, one line per row, trailing blanks trimmed.
+    pub fn pane_screen(&self, pane: PaneId) -> String {
+        pane_text(&self.state.core, pane)
     }
 
     /// Wait until the focused pane's screen satisfies `pred`.
@@ -697,6 +717,49 @@ impl Harness {
         self.pump();
     }
 
+    fn resolve_tunnel(&self, host: &str) -> Result<TunnelReady, TunnelError> {
+        match (self.unreachable.get(host), self.hosts.get(host)) {
+            (Some(err), _) => Err(err.clone()),
+            (None, Some(remote)) => Ok(TunnelReady {
+                socket: remote.socket().to_path_buf(),
+                target: RemoteTarget {
+                    host: host.to_string(),
+                    control: remote.dir().join("ssh.ctl"),
+                    ssh: "ssh".to_string(),
+                    remote_bin: "iskra".to_string(),
+                },
+            }),
+            (None, None) => Err(TunnelError::Unreachable(format!(
+                "ssh: Could not resolve hostname {host}: Name or service not known"
+            ))),
+        }
+    }
+
+    /// Hold `OpenTunnel` outcomes until [`Self::release_tunnels`], capturing what ssh would have
+    /// returned when the attempt began.
+    pub fn hold_tunnels(&mut self) {
+        let _ = writeln!(self.transcript, "hold tunnels");
+        self.held_tunnels = Some(Vec::new());
+    }
+
+    /// Deliver the `OpenTunnel` outcomes held since [`Self::hold_tunnels`], and answer the next
+    /// ones at once again.
+    pub fn release_tunnels(&mut self) {
+        self.release_tunnels_without_pump();
+        self.pump();
+    }
+
+    /// Deliver held `OpenTunnel` outcomes without pumping the loop yet, leaving any resulting
+    /// `SwitchSession` in flight so a test can inject input before `Attached` arrives.
+    pub fn release_tunnels_without_pump(&mut self) {
+        let _ = writeln!(self.transcript, "release tunnels");
+        for (server, result) in self.held_tunnels.take().unwrap_or_default() {
+            self.state.core.tunnel_opened(server, result);
+        }
+        self.run_effects();
+        self.state.core.flush_servers();
+    }
+
     /// Another program put `pasted` on the clipboard, as a file manager does with copied files.
     pub fn copy_elsewhere(&mut self, pasted: Pasted) {
         let _ = writeln!(self.transcript, "clipboard {pasted:?}");
@@ -755,6 +818,14 @@ impl Harness {
         self.pump();
     }
 
+    /// Hold `mods`, with the pointer over a cell of the focused pane, until the next click.
+    pub fn hover(&mut self, row: u16, col: u16, mods: InputMods) {
+        let _ = writeln!(self.transcript, "hover row {row} col {col} {mods:?}");
+        self.state.core.on_modifiers(mods);
+        self.pointer(row, col, PointerKind::Motion);
+        self.pump();
+    }
+
     /// Left-click a cell of the focused pane `times` in a row, holding `mods`.
     pub fn click(&mut self, row: u16, col: u16, times: u8, mods: InputMods) {
         let _ = writeln!(
@@ -772,9 +843,13 @@ impl Harness {
     }
 
     /// Press the left button on one cell of the focused pane, move to another on the same
-    /// row, and release.
-    pub fn drag(&mut self, row: u16, from_col: u16, to_col: u16) {
-        let _ = writeln!(self.transcript, "drag row {row} col {from_col} -> {to_col}");
+    /// row, and release, holding `mods`.
+    pub fn drag(&mut self, row: u16, from_col: u16, to_col: u16, mods: InputMods) {
+        let _ = writeln!(
+            self.transcript,
+            "drag row {row} col {from_col} -> {to_col} {mods:?}"
+        );
+        self.state.core.on_modifiers(mods);
         self.pointer(row, from_col, PointerKind::Motion);
         self.pointer(row, from_col, PointerKind::Press(PointerButton::Left));
         let step: i32 = if to_col >= from_col { 1 } else { -1 };
@@ -784,6 +859,7 @@ impl Harness {
             self.pointer(row, col as u16, PointerKind::Motion);
         }
         self.pointer(row, to_col, PointerKind::Release(PointerButton::Left));
+        self.state.core.on_modifiers(InputMods::default());
         self.pump();
     }
 

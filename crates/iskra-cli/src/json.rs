@@ -1,434 +1,362 @@
-//! Minimal zero-dependency RFC 8259 JSON formatting helpers for `iskra --json` CLI output.
+//! JSON formatting for `iskra --json` CLI output, backed by `serde_json`.
 
 use iskra_proto::{
-    AttentionItem, LayoutSnapshot, PaneId, PaneOverview, PanePlacement, SessionInfo,
+    AttentionItem, LayoutSnapshot, PaneId, PaneOverview, PanePlacement, QuestionId, SessionInfo,
     SessionOverview, TabInfo, TabOverview, WireAgentSession, WireAgentStatus, WireEvent,
-    WireEventKind, WireHumanAnswer, WireHumanQuestion, WireInboxSnapshot, WireMailMessage,
-    WireTurnMeta, WireUiPromptResult,
+    WireEventKind, WireHumanAnswer, WireHumanQuestion, WireInboxSnapshot, WireMailDelivery,
+    WireMailMessage, WireTurnMeta, WireUiPromptResult,
 };
+use serde_json::{Map, Value, json};
 
-pub fn escape_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-pub fn opt_str(v: Option<&str>) -> String {
-    match v {
-        Some(s) => escape_str(s),
-        None => "null".to_string(),
-    }
-}
-
-pub fn agent_session(s: Option<&WireAgentSession>) -> String {
+fn agent_session_val(s: Option<&WireAgentSession>) -> Value {
     match s {
-        Some(s) => format!(
-            "{{\"app\":{},\"id\":{},\"transcript\":{},\"cwd\":{}}}",
-            escape_str(&s.app),
-            escape_str(&s.id),
-            opt_str(s.transcript.as_deref()),
-            opt_str(s.cwd.as_deref()),
-        ),
-        None => "null".to_string(),
+        Some(s) => json!({
+            "app": s.app,
+            "id": s.id,
+            "transcript": s.transcript,
+            "cwd": s.cwd,
+        }),
+        None => Value::Null,
     }
 }
 
-pub fn turn_meta(t: &WireTurnMeta) -> String {
-    format!(
-        "{{\"app\":{},\"prompt\":{},\"bytes\":{},\"lines\":{},\"truncated\":{},\"finished_at_ms\":{}}}",
-        opt_str(t.app.as_deref()),
-        opt_str(t.prompt.as_deref()),
-        t.bytes,
-        t.lines,
-        t.truncated,
-        t.finished_at_ms
-    )
+fn turn_meta_val(t: &WireTurnMeta) -> Value {
+    json!({
+        "app": t.app,
+        "prompt": t.prompt,
+        "bytes": t.bytes,
+        "lines": t.lines,
+        "truncated": t.truncated,
+        "finished_at_ms": t.finished_at_ms,
+    })
 }
 
 /// `iskra capture --last-turn --json`: the turn's metadata plus its text.
 pub fn turn(pane: PaneId, meta: Option<&WireTurnMeta>, text: &str) -> String {
-    format!(
-        "{{\"pane\":{},\"turn\":{},\"text\":{}}}",
-        pane.0,
-        meta.map_or_else(|| "null".to_string(), turn_meta),
-        escape_str(text)
-    )
+    json!({
+        "pane": pane.0,
+        "turn": meta.map(turn_meta_val),
+        "text": text,
+    })
+    .to_string()
 }
 
-pub fn agent_status(st: Option<&WireAgentStatus>) -> String {
+fn agent_status_val(st: Option<&WireAgentStatus>) -> Value {
     match st {
-        Some(a) => {
-            let progress = match a.progress {
-                Some(p) => p.to_string(),
-                None => "null".to_string(),
-            };
-            format!(
-                "{{\"id\":{},\"state\":{},\"kind\":{},\"progress\":{},\"app\":{},\"title\":{},\"message\":{},\"updated_at_ms\":{},\"state_since_ms\":{},\"quiet_since_ms\":{}}}",
-                opt_str(a.id.as_deref()),
-                escape_str(a.state.as_str()),
-                opt_str(a.kind.map(|k| k.as_str())),
-                progress,
-                opt_str(a.app.as_deref()),
-                opt_str(a.title.as_deref()),
-                escape_str(&a.message),
-                a.updated_at_ms,
-                a.state_since_ms,
-                opt_u64(a.quiet_since_ms)
-            )
-        }
-        None => "null".to_string(),
+        Some(a) => json!({
+            "id": a.id,
+            "state": a.state.as_str(),
+            "kind": a.kind.map(|k| k.as_str()),
+            "progress": a.progress,
+            "app": a.app,
+            "title": a.title,
+            "message": a.message,
+            "updated_at_ms": a.updated_at_ms,
+            "state_since_ms": a.state_since_ms,
+            "quiet_since_ms": a.quiet_since_ms,
+        }),
+        None => Value::Null,
     }
+}
+
+fn attention_val(items: &[AttentionItem]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|it| {
+                json!({
+                    "session": it.session.0,
+                    "session_name": it.session_name,
+                    "tab": it.tab.0,
+                    "tab_slot": it.tab_slot,
+                    "tab_name": it.tab_name,
+                    "pane": it.pane.0,
+                    "status": agent_status_val(Some(&it.status)),
+                })
+            })
+            .collect(),
+    )
 }
 
 pub fn attention(items: &[AttentionItem]) -> String {
-    let rows: Vec<String> = items
-        .iter()
-        .map(|it| {
-            format!(
-                "{{\"session\":{},\"session_name\":{},\"tab\":{},\"tab_slot\":{},\"tab_name\":{},\"pane\":{},\"status\":{}}}",
-                it.session.0,
-                escape_str(&it.session_name),
-                it.tab.0,
-                it.tab_slot,
-                escape_str(&it.tab_name),
-                it.pane.0,
-                agent_status(Some(&it.status)),
-            )
-        })
-        .collect();
-    format!("[{}]", rows.join(","))
+    attention_val(items).to_string()
 }
 
 pub fn sessions(list: &[SessionInfo]) -> String {
-    let items: Vec<String> = list
-        .iter()
-        .map(|s| {
-            format!(
-                "{{\"id\":{},\"name\":{},\"active_tab\":{},\"focused_pane\":{},\"tab_count\":{},\"pane_count\":{},\"cols\":{},\"rows\":{},\"attached_clients\":{},\"title\":{}}}",
-                s.id.0,
-                escape_str(&s.name),
-                s.active_tab.0,
-                s.focused_pane.0,
-                s.tab_count,
-                s.pane_count,
-                s.cols,
-                s.rows,
-                s.attached_clients,
-                escape_str(&s.title),
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
+    Value::Array(
+        list.iter()
+            .map(|s| {
+                json!({
+                    "id": s.id.0,
+                    "name": s.name,
+                    "active_tab": s.active_tab.0,
+                    "focused_pane": s.focused_pane.0,
+                    "tab_count": s.tab_count,
+                    "pane_count": s.pane_count,
+                    "cols": s.cols,
+                    "rows": s.rows,
+                    "attached_clients": s.attached_clients,
+                    "title": s.title,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
-fn tab_info(t: &TabInfo) -> String {
-    format!(
-        "{{\"id\":{},\"index\":{},\"name\":{},\"active\":{},\"zoomed\":{},\"pane_count\":{},\"active_pane\":{},\"agent\":{}}}",
-        t.id.0,
-        t.index,
-        escape_str(&t.name),
-        t.active,
-        t.zoomed,
-        t.pane_count,
-        t.active_pane.0,
-        agent_status(t.agent.as_ref()),
-    )
+fn tab_info_val(t: &TabInfo) -> Value {
+    json!({
+        "id": t.id.0,
+        "index": t.index,
+        "name": t.name,
+        "active": t.active,
+        "zoomed": t.zoomed,
+        "pane_count": t.pane_count,
+        "active_pane": t.active_pane.0,
+        "agent": agent_status_val(t.agent.as_ref()),
+    })
 }
 
-fn pane_placement(p: &PanePlacement) -> String {
-    format!(
-        "{{\"id\":{},\"area\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"cols\":{},\"rows\":{},\"focused\":{},\"floating\":{},\"title\":{},\"cwd\":{},\"process\":{},\"agent\":{}}}",
-        p.pane.0,
-        p.area.x,
-        p.area.y,
-        p.area.w,
-        p.area.h,
-        p.cols,
-        p.rows,
-        p.focused,
-        p.floating,
-        escape_str(&p.title),
-        opt_str(p.cwd.as_deref()),
-        opt_str(p.process.as_deref()),
-        agent_status(p.agent.as_ref()),
-    )
+fn pane_placement_val(p: &PanePlacement) -> Value {
+    json!({
+        "id": p.pane.0,
+        "area": { "x": p.area.x, "y": p.area.y, "w": p.area.w, "h": p.area.h },
+        "cols": p.cols,
+        "rows": p.rows,
+        "focused": p.focused,
+        "floating": p.floating,
+        "title": p.title,
+        "cwd": p.cwd,
+        "process": p.process,
+        "agent": agent_status_val(p.agent.as_ref()),
+    })
 }
 
 pub fn layout(l: &LayoutSnapshot) -> String {
-    let tabs: Vec<String> = l.tabs.iter().map(tab_info).collect();
-    let panes: Vec<String> = l.panes.iter().map(pane_placement).collect();
     let vp = &l.viewport;
     let (total_cols, total_rows) = vp.grid(vp.bounds());
-    format!(
-        "{{\"session\":{},\"session_name\":{},\"session_cwd\":{},\"total_cols\":{},\"total_rows\":{},\"viewport\":{{\"width_px\":{},\"height_px\":{},\"padding_px\":{}}},\"active_tab\":{},\"focused_pane\":{},\"zoomed\":{},\"tabs\":[{}],\"panes\":[{}]}}",
-        l.session.0,
-        escape_str(&l.session_name),
-        opt_str(l.session_cwd.as_deref()),
-        total_cols,
-        total_rows,
-        vp.width_px,
-        vp.height_px,
-        vp.padding_px,
-        l.active_tab.0,
-        l.focused_pane.0,
-        l.zoomed,
-        tabs.join(","),
-        panes.join(","),
-    )
+    json!({
+        "session": l.session.0,
+        "session_name": l.session_name,
+        "session_cwd": l.session_cwd,
+        "total_cols": total_cols,
+        "total_rows": total_rows,
+        "viewport": {
+            "width_px": vp.width_px,
+            "height_px": vp.height_px,
+            "padding_px": vp.padding_px,
+        },
+        "active_tab": l.active_tab.0,
+        "focused_pane": l.focused_pane.0,
+        "zoomed": l.zoomed,
+        "tabs": l.tabs.iter().map(tab_info_val).collect::<Vec<_>>(),
+        "panes": l.panes.iter().map(pane_placement_val).collect::<Vec<_>>(),
+    })
+    .to_string()
 }
 
-fn pane_overview(p: &PaneOverview) -> String {
-    let statuses: Vec<String> = p.statuses.iter().map(|s| agent_status(Some(s))).collect();
-    format!(
-        "{{\"id\":{},\"title\":{},\"cwd\":{},\"process\":{},\"focused\":{},\"floating\":{},\"agent\":{},\"statuses\":[{}],\"agent_session\":{}}}",
-        p.id.0,
-        escape_str(&p.title),
-        opt_str(p.cwd.as_deref()),
-        opt_str(p.process.as_deref()),
-        p.focused,
-        p.floating,
-        agent_status(p.agent.as_ref()),
-        statuses.join(","),
-        agent_session(p.agent_session.as_ref()),
-    )
+fn pane_overview_val(p: &PaneOverview) -> Value {
+    json!({
+        "id": p.id.0,
+        "title": p.title,
+        "cwd": p.cwd,
+        "process": p.process,
+        "focused": p.focused,
+        "floating": p.floating,
+        "agent": agent_status_val(p.agent.as_ref()),
+        "statuses": p.statuses.iter().map(|s| agent_status_val(Some(s))).collect::<Vec<_>>(),
+        "agent_session": agent_session_val(p.agent_session.as_ref()),
+        "state_keys": p.state_keys,
+        "rpc_methods": p.rpc_methods,
+    })
 }
 
-fn tab_overview(t: &TabOverview) -> String {
-    let panes: Vec<String> = t.panes.iter().map(pane_overview).collect();
-    format!(
-        "{{\"id\":{},\"index\":{},\"name\":{},\"active\":{},\"zoomed\":{},\"active_pane\":{},\"agent\":{},\"panes\":[{}]}}",
-        t.id.0,
-        t.index,
-        escape_str(&t.name),
-        t.active,
-        t.zoomed,
-        t.active_pane.0,
-        agent_status(t.agent.as_ref()),
-        panes.join(","),
-    )
+fn tab_overview_val(t: &TabOverview) -> Value {
+    json!({
+        "id": t.id.0,
+        "index": t.index,
+        "name": t.name,
+        "active": t.active,
+        "zoomed": t.zoomed,
+        "active_pane": t.active_pane.0,
+        "agent": agent_status_val(t.agent.as_ref()),
+        "panes": t.panes.iter().map(pane_overview_val).collect::<Vec<_>>(),
+    })
 }
 
 pub fn overview(sessions: &[SessionOverview]) -> String {
-    let items: Vec<String> = sessions
-        .iter()
-        .map(|s| {
-            let tabs: Vec<String> = s.tabs.iter().map(tab_overview).collect();
-            let fl = s
-                .floating
-                .as_ref()
-                .map(pane_overview)
-                .unwrap_or_else(|| "null".to_string());
-            format!(
-                "{{\"id\":{},\"name\":{},\"cwd\":{},\"active_tab\":{},\"focused_pane\":{},\"cols\":{},\"rows\":{},\"attached_clients\":{},\"hidden\":{},\"tabs\":[{}],\"floating\":{}}}",
-                s.id.0,
-                escape_str(&s.name),
-                opt_str(s.cwd.as_deref()),
-                s.active_tab.0,
-                s.focused_pane.0,
-                s.cols,
-                s.rows,
-                s.attached_clients,
-                s.hidden,
-                tabs.join(","),
-                fl,
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
-}
-
-fn opt_u64(v: Option<u64>) -> String {
-    match v {
-        Some(n) => n.to_string(),
-        None => "null".to_string(),
-    }
-}
-
-fn opt_i32(v: Option<i32>) -> String {
-    match v {
-        Some(n) => n.to_string(),
-        None => "null".to_string(),
-    }
-}
-
-fn opt_u8(v: Option<u8>) -> String {
-    match v {
-        Some(n) => n.to_string(),
-        None => "null".to_string(),
-    }
+    Value::Array(
+        sessions
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id.0,
+                    "name": s.name,
+                    "cwd": s.cwd,
+                    "active_tab": s.active_tab.0,
+                    "focused_pane": s.focused_pane.0,
+                    "cols": s.cols,
+                    "rows": s.rows,
+                    "attached_clients": s.attached_clients,
+                    "hidden": s.hidden,
+                    "tabs": s.tabs.iter().map(tab_overview_val).collect::<Vec<_>>(),
+                    "floating": s.floating.as_ref().map(pane_overview_val),
+                })
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
 pub fn event(ev: &WireEvent) -> String {
-    let base = format!(
-        "\"seq\":{},\"timestamp_ms\":{},\"type\":{},\"session\":{},\"session_name\":{}",
-        ev.seq,
-        ev.timestamp_ms,
-        escape_str(ev.kind.event_name()),
-        opt_u64(ev.session.map(|s| s.0)),
-        opt_str(ev.session_name.as_deref()),
-    ) + if ev.session_hidden {
-        ",\"session_hidden\":true"
-    } else {
-        ""
-    };
+    let mut obj = Map::new();
+    obj.insert("seq".into(), json!(ev.seq));
+    obj.insert("timestamp_ms".into(), json!(ev.timestamp_ms));
+    obj.insert("type".into(), json!(ev.kind.event_name()));
+    obj.insert("session".into(), json!(ev.session.map(|s| s.0)));
+    obj.insert("session_name".into(), json!(ev.session_name));
+    if ev.session_hidden {
+        obj.insert("session_hidden".into(), json!(true));
+    }
+
     let extra = match &ev.kind {
-        WireEventKind::SessionCreated { cwd } => {
-            if let Some(dir) = cwd {
-                format!(",\"cwd\":{}", escape_str(dir))
-            } else {
-                String::new()
-            }
-        }
-        WireEventKind::SessionClosed | WireEventKind::ConfigReloaded => String::new(),
+        WireEventKind::SessionCreated { cwd } => match cwd {
+            Some(dir) => json!({ "cwd": dir }),
+            None => json!({}),
+        },
+        WireEventKind::SessionClosed | WireEventKind::ConfigReloaded => json!({}),
         WireEventKind::ClientAttached { attached_clients }
         | WireEventKind::ClientDetached { attached_clients } => {
-            format!(",\"attached_clients\":{attached_clients}")
+            json!({ "attached_clients": attached_clients })
         }
         WireEventKind::TabCreated {
             tab,
             slot,
             name,
             pane,
-        } => format!(
-            ",\"tab\":{},\"slot\":{slot},\"name\":{},\"pane\":{}",
-            tab.0,
-            escape_str(name),
-            pane.0
-        ),
+        } => json!({
+            "tab": tab.0,
+            "slot": slot,
+            "name": name,
+            "pane": pane.0,
+        }),
         WireEventKind::TabClosed { tab, slot, name }
-        | WireEventKind::TabSelected { tab, slot, name } => format!(
-            ",\"tab\":{},\"slot\":{slot},\"name\":{}",
-            tab.0,
-            escape_str(name)
-        ),
+        | WireEventKind::TabSelected { tab, slot, name } => json!({
+            "tab": tab.0,
+            "slot": slot,
+            "name": name,
+        }),
         WireEventKind::TabRenamed {
             tab,
             slot,
             name,
             custom,
-        } => format!(
-            ",\"tab\":{},\"slot\":{slot},\"name\":{},\"custom\":{custom}",
-            tab.0,
-            escape_str(name)
-        ),
+        } => json!({
+            "tab": tab.0,
+            "slot": slot,
+            "name": name,
+            "custom": custom,
+        }),
         WireEventKind::TabMoved {
             tab,
             old_slot,
             new_slot,
-        } => format!(
-            ",\"tab\":{},\"old_slot\":{old_slot},\"new_slot\":{new_slot}",
-            tab.0
-        ),
+        } => json!({
+            "tab": tab.0,
+            "old_slot": old_slot,
+            "new_slot": new_slot,
+        }),
         WireEventKind::PaneCreated {
             tab,
             pane,
             floating,
             cwd,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"floating\":{floating},\"cwd\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            opt_str(cwd.as_deref())
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "floating": floating,
+            "cwd": cwd,
+        }),
         WireEventKind::PaneExited {
             tab,
             pane,
             floating,
             exit_code,
             signal,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"floating\":{floating},\"exit_code\":{},\"signal\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            opt_i32(*exit_code),
-            opt_i32(*signal)
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "floating": floating,
+            "exit_code": exit_code,
+            "signal": signal,
+        }),
         WireEventKind::PaneFocused {
             tab,
             pane,
             previous_pane,
             floating,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"previous_pane\":{},\"floating\":{floating}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            opt_u64(previous_pane.map(|p| p.0))
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "previous_pane": previous_pane.map(|p| p.0),
+            "floating": floating,
+        }),
         WireEventKind::LayoutChanged {
             tab,
             zoomed,
             pane_count,
-        } => format!(
-            ",\"tab\":{},\"zoomed\":{zoomed},\"pane_count\":{pane_count}",
-            tab.0
-        ),
-        WireEventKind::PaneTitleChanged { tab, pane, title } => format!(
-            ",\"tab\":{},\"pane\":{},\"title\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            escape_str(title)
-        ),
-        WireEventKind::PanePwdChanged { tab, pane, cwd } => format!(
-            ",\"tab\":{},\"pane\":{},\"cwd\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            opt_str(cwd.as_deref())
-        ),
-        WireEventKind::PaneBell { tab, pane } => {
-            format!(",\"tab\":{},\"pane\":{}", opt_u64(tab.map(|t| t.0)), pane.0)
-        }
+        } => json!({
+            "tab": tab.0,
+            "zoomed": zoomed,
+            "pane_count": pane_count,
+        }),
+        WireEventKind::PaneTitleChanged { tab, pane, title } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "title": title,
+        }),
+        WireEventKind::PanePwdChanged { tab, pane, cwd } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "cwd": cwd,
+        }),
+        WireEventKind::PaneBell { tab, pane } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+        }),
         WireEventKind::PaneNotification {
             tab,
             pane,
             title,
             body,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"title\":{},\"body\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            escape_str(title),
-            escape_str(body)
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "title": title,
+            "body": body,
+        }),
         WireEventKind::PaneProgress {
             tab,
             pane,
             state,
             progress,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"state\":{},\"progress\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            escape_str(state.as_str()),
-            opt_u8(*progress)
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "state": state.as_str(),
+            "progress": progress,
+        }),
         WireEventKind::PaneCommandFinished {
             tab,
             pane,
             exit_code,
             duration_ms,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"exit_code\":{},\"duration_ms\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            opt_i32(*exit_code),
-            opt_u64(*duration_ms)
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+        }),
         WireEventKind::ProgramStatusChanged {
             tab,
             pane,
@@ -436,54 +364,51 @@ pub fn event(ev: &WireEvent) -> String {
             cleared,
             status,
             effective,
-        } => format!(
-            ",\"tab\":{},\"pane\":{},\"record_id\":{},\"cleared\":{cleared},\"status\":{},\"effective\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            opt_str(record_id.as_deref()),
-            agent_status(status.as_deref()),
-            agent_status(effective.as_deref())
-        ),
-        WireEventKind::ProgramStatusStalled { tab, pane, status } => format!(
-            ",\"tab\":{},\"pane\":{},\"status\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            agent_status(Some(status))
-        ),
-        WireEventKind::AgentSessionChanged { tab, pane, session } => format!(
-            ",\"tab\":{},\"pane\":{},\"session\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            agent_session(session.as_deref())
-        ),
-        WireEventKind::AgentTurnFinished { tab, pane, turn } => format!(
-            ",\"tab\":{},\"pane\":{},\"turn\":{}",
-            opt_u64(tab.map(|t| t.0)),
-            pane.0,
-            turn_meta(turn)
-        ),
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "record_id": record_id,
+            "cleared": cleared,
+            "status": agent_status_val(status.as_deref()),
+            "effective": agent_status_val(effective.as_deref()),
+        }),
+        WireEventKind::ProgramStatusStalled { tab, pane, status } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "status": agent_status_val(Some(status)),
+        }),
+        WireEventKind::AgentSessionChanged { tab, pane, session } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "session": agent_session_val(session.as_deref()),
+        }),
+        WireEventKind::AgentTurnFinished { tab, pane, turn } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "turn": turn_meta_val(turn),
+        }),
         WireEventKind::HumanQuestionAdded {
             pane,
             id,
             title,
             question,
-        } => format!(
-            ",\"pane\":{},\"id\":{},\"title\":{},\"question\":{}",
-            opt_u64(pane.map(|p| p.0)),
-            id.0,
-            opt_str(title.as_deref()),
-            escape_str(question)
-        ),
+        } => json!({
+            "pane": pane.map(|p| p.0),
+            "id": id.0,
+            "title": title,
+            "question": question,
+        }),
         WireEventKind::HumanQuestionResolved {
             pane,
             id,
             answered,
             verified,
-        } => format!(
-            ",\"pane\":{},\"id\":{},\"answered\":{answered},\"verified\":{verified}",
-            opt_u64(pane.map(|p| p.0)),
-            id.0
-        ),
+        } => json!({
+            "pane": pane.map(|p| p.0),
+            "id": id.0,
+            "answered": answered,
+            "verified": verified,
+        }),
         WireEventKind::MailSent {
             id,
             kind,
@@ -491,164 +416,165 @@ pub fn event(ev: &WireEvent) -> String {
             to_pane,
             from_human,
             delivery,
-        } => format!(
-            ",\"id\":{},\"kind\":{},\"from_pane\":{},\"to_pane\":{},\"from_human\":{from_human},\"delivery\":{}",
-            id.0,
-            escape_str(kind.as_str()),
-            opt_u64(from_pane.map(|p| p.0)),
-            opt_u64(to_pane.map(|p| p.0)),
-            escape_str(delivery.as_str())
-        ),
-        WireEventKind::MailDelivered { id, to_pane } => {
-            format!(",\"id\":{},\"to_pane\":{}", id.0, to_pane.0)
-        }
+        } => json!({
+            "id": id.0,
+            "kind": kind.as_str(),
+            "from_pane": from_pane.map(|p| p.0),
+            "to_pane": to_pane.map(|p| p.0),
+            "from_human": from_human,
+            "delivery": delivery.as_str(),
+        }),
+        WireEventKind::MailDelivered { id, to_pane } => json!({
+            "id": id.0,
+            "to_pane": to_pane.0,
+        }),
         WireEventKind::MailUpdated {
             id,
             read,
             dismissed,
-        } => format!(",\"id\":{},\"read\":{read},\"dismissed\":{dismissed}", id.0),
+        } => json!({
+            "id": id.0,
+            "read": read,
+            "dismissed": dismissed,
+        }),
+        WireEventKind::PaneStateChanged {
+            tab,
+            pane,
+            changed,
+            removed,
+        } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "changed": changed,
+            "removed": removed,
+        }),
+        WireEventKind::PaneCapabilitiesChanged { tab, pane, methods } => json!({
+            "tab": tab.map(|t| t.0),
+            "pane": pane.0,
+            "methods": methods,
+        }),
     };
-    format!("{{{base}{extra}}}")
+    if let Value::Object(fields) = extra {
+        obj.extend(fields);
+    }
+    Value::Object(obj).to_string()
 }
 
-pub fn human_question(q: &WireHumanQuestion) -> String {
-    let opts: Vec<String> = q
-        .options
-        .iter()
-        .map(|o| {
-            format!(
-                "{{\"value\":{},\"label\":{},\"detail\":{}}}",
-                escape_str(&o.value),
-                escape_str(&o.label),
-                opt_str(o.detail.as_deref())
-            )
-        })
-        .collect();
-    format!(
-        "{{\"id\":{},\"pane\":{},\"session\":{},\"session_name\":{},\"tab_name\":{},\"app\":{},\"title\":{},\"question\":{},\"options\":[{}],\"allow_custom\":{},\"created_at_ms\":{}}}",
-        q.id.0,
-        opt_u64(q.pane.map(|p| p.0)),
-        opt_u64(q.session.map(|s| s.0)),
-        opt_str(q.session_name.as_deref()),
-        opt_str(q.tab_name.as_deref()),
-        opt_str(q.app.as_deref()),
-        opt_str(q.title.as_deref()),
-        escape_str(&q.question),
-        opts.join(","),
-        q.allow_custom,
-        q.created_at_ms
-    )
+fn human_question_val(q: &WireHumanQuestion) -> Value {
+    json!({
+        "id": q.id.0,
+        "pane": q.pane.map(|p| p.0),
+        "session": q.session.map(|s| s.0),
+        "session_name": q.session_name,
+        "tab_name": q.tab_name,
+        "app": q.app,
+        "title": q.title,
+        "question": q.question,
+        "options": q.options.iter().map(|o| json!({
+            "value": o.value,
+            "label": o.label,
+            "detail": o.detail,
+        })).collect::<Vec<_>>(),
+        "allow_custom": q.allow_custom,
+        "created_at_ms": q.created_at_ms,
+    })
 }
 
-pub fn human_answer(id: iskra_proto::QuestionId, answer: &WireHumanAnswer) -> String {
+pub fn human_answer(id: QuestionId, answer: &WireHumanAnswer) -> String {
     match answer {
         WireHumanAnswer::Answered {
             value,
             option_index,
             verified,
-        } => format!(
-            "{{\"status\":\"answered\",\"id\":{},\"value\":{},\"option_index\":{},\"verified\":{verified}}}",
-            id.0,
-            escape_str(value),
-            option_index
-                .map(|i| i.to_string())
-                .unwrap_or_else(|| "null".to_string())
-        ),
-        WireHumanAnswer::Dismissed { reason } => format!(
-            "{{\"status\":\"dismissed\",\"id\":{},\"reason\":{}}}",
-            id.0,
-            escape_str(reason)
-        ),
+        } => json!({
+            "status": "answered",
+            "id": id.0,
+            "value": value,
+            "option_index": option_index,
+            "verified": verified,
+        }),
+        WireHumanAnswer::Dismissed { reason } => json!({
+            "status": "dismissed",
+            "id": id.0,
+            "reason": reason,
+        }),
     }
+    .to_string()
+}
+
+pub fn mail_message_val(m: &WireMailMessage) -> Value {
+    let delivery_error = match &m.delivery {
+        WireMailDelivery::Failed { reason } => Some(reason.as_str()),
+        _ => None,
+    };
+    json!({
+        "id": m.id.0,
+        "kind": m.kind.as_str(),
+        "from_pane": m.from_pane.map(|p| p.0),
+        "from_app": m.from_app,
+        "from_label": m.from_label,
+        "from_human": m.from_human,
+        "to_pane": m.to_pane.map(|p| p.0),
+        "to_session_name": m.to_session_name,
+        "to_tab_name": m.to_tab_name,
+        "subject": m.subject,
+        "body": m.body,
+        "reply_to": m.reply_to.map(|r| r.0),
+        "delivery": m.delivery.as_str(),
+        "delivery_error": delivery_error,
+        "read": m.read,
+        "dismissed": m.dismissed,
+        "created_at_ms": m.created_at_ms,
+    })
 }
 
 pub fn mail_message(m: &WireMailMessage) -> String {
-    let delivery_reason = match &m.delivery {
-        iskra_proto::WireMailDelivery::Failed { reason } => Some(reason.as_str()),
-        _ => None,
-    };
-    format!(
-        "{{\"id\":{},\"kind\":{},\"from_pane\":{},\"from_app\":{},\"from_label\":{},\"from_human\":{},\"to_pane\":{},\"to_session_name\":{},\"to_tab_name\":{},\"subject\":{},\"body\":{},\"reply_to\":{},\"delivery\":{},\"delivery_error\":{},\"read\":{},\"dismissed\":{},\"created_at_ms\":{}}}",
-        m.id.0,
-        escape_str(m.kind.as_str()),
-        opt_u64(m.from_pane.map(|p| p.0)),
-        opt_str(m.from_app.as_deref()),
-        escape_str(&m.from_label),
-        m.from_human,
-        opt_u64(m.to_pane.map(|p| p.0)),
-        opt_str(m.to_session_name.as_deref()),
-        opt_str(m.to_tab_name.as_deref()),
-        opt_str(m.subject.as_deref()),
-        escape_str(&m.body),
-        opt_u64(m.reply_to.map(|r| r.0)),
-        escape_str(m.delivery.as_str()),
-        opt_str(delivery_reason),
-        m.read,
-        m.dismissed,
-        m.created_at_ms
-    )
+    mail_message_val(m).to_string()
 }
 
 pub fn mail_list(list: &[WireMailMessage]) -> String {
-    let rows: Vec<String> = list.iter().map(mail_message).collect();
-    format!("[{}]", rows.join(","))
+    Value::Array(list.iter().map(mail_message_val).collect()).to_string()
 }
 
 pub fn inbox_snapshot(snap: &WireInboxSnapshot) -> String {
-    let qs: Vec<String> = snap.questions.iter().map(human_question).collect();
-    format!(
-        "{{\"attention\":{},\"questions\":[{}],\"mail\":{}}}",
-        attention(&snap.attention),
-        qs.join(","),
-        mail_list(&snap.mail)
-    )
+    json!({
+        "attention": attention_val(&snap.attention),
+        "questions": snap.questions.iter().map(human_question_val).collect::<Vec<_>>(),
+        "mail": snap.mail.iter().map(mail_message_val).collect::<Vec<_>>(),
+    })
+    .to_string()
 }
 
 pub fn ui_prompt_result(result: &WireUiPromptResult, is_input: bool) -> String {
     match result {
         WireUiPromptResult::Submitted { values, indices } => {
             if is_input {
-                let value = values.first().map(String::as_str).unwrap_or("");
-                format!(
-                    "{{\"status\":\"submitted\",\"value\":{}}}",
-                    escape_str(value)
-                )
+                json!({
+                    "status": "submitted",
+                    "value": values.first().map(String::as_str).unwrap_or(""),
+                })
             } else {
-                let first_val = opt_str(values.first().map(String::as_str));
-                let first_idx = indices
-                    .first()
-                    .map(|i| i.to_string())
-                    .unwrap_or_else(|| "null".to_string());
-                let vals_json: Vec<String> = values.iter().map(|v| escape_str(v)).collect();
-                let idxs_json: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
-                format!(
-                    "{{\"status\":\"submitted\",\"value\":{first_val},\"values\":[{}],\"index\":{first_idx},\"indices\":[{}]}}",
-                    vals_json.join(","),
-                    idxs_json.join(","),
-                )
+                json!({
+                    "status": "submitted",
+                    "value": values.first().map(String::as_str),
+                    "values": values,
+                    "index": indices.first().copied(),
+                    "indices": indices,
+                })
             }
         }
-        WireUiPromptResult::Cancelled { reason } => {
-            format!(
-                "{{\"status\":\"cancelled\",\"reason\":{}}}",
-                escape_str(reason)
-            )
-        }
+        WireUiPromptResult::Cancelled { reason } => json!({
+            "status": "cancelled",
+            "reason": reason,
+        }),
     }
+    .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use iskra_proto::{PaneId, SessionId, TabId};
-
-    #[test]
-    fn escapes_json_strings_cleanly() {
-        assert_eq!(
-            escape_str("hi \"world\"\n\\"),
-            "\"hi \\\"world\\\"\\n\\\\\""
-        );
-    }
 
     #[test]
     fn formats_event_ndjson_cleanly() {
@@ -667,8 +593,19 @@ mod tests {
             },
         };
         assert_eq!(
-            event(&ev),
-            "{\"seq\":7,\"timestamp_ms\":1700000000000,\"type\":\"pane.exited\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"floating\":false,\"exit_code\":0,\"signal\":null}"
+            serde_json::from_str::<Value>(&event(&ev)).unwrap(),
+            json!({
+                "seq": 7,
+                "timestamp_ms": 1_700_000_000_000u64,
+                "type": "pane.exited",
+                "session": 1,
+                "session_name": "main",
+                "tab": 2,
+                "pane": 5,
+                "floating": false,
+                "exit_code": 0,
+                "signal": null
+            })
         );
 
         let cmd_ev = WireEvent {
@@ -685,8 +622,18 @@ mod tests {
             },
         };
         assert_eq!(
-            event(&cmd_ev),
-            "{\"seq\":8,\"timestamp_ms\":1700000000123,\"type\":\"pane.command_finished\",\"session\":1,\"session_name\":\"main\",\"tab\":2,\"pane\":5,\"exit_code\":127,\"duration_ms\":2500}"
+            serde_json::from_str::<Value>(&event(&cmd_ev)).unwrap(),
+            json!({
+                "seq": 8,
+                "timestamp_ms": 1_700_000_000_123u64,
+                "type": "pane.command_finished",
+                "session": 1,
+                "session_name": "main",
+                "tab": 2,
+                "pane": 5,
+                "exit_code": 127,
+                "duration_ms": 2500
+            })
         );
     }
 
@@ -697,23 +644,29 @@ mod tests {
             indices: Vec::new(),
         };
         assert_eq!(
-            ui_prompt_result(&inp, true),
-            "{\"status\":\"submitted\",\"value\":\"feat/ui\"}"
+            serde_json::from_str::<Value>(&ui_prompt_result(&inp, true)).unwrap(),
+            json!({ "status": "submitted", "value": "feat/ui" })
         );
         let pick = WireUiPromptResult::Submitted {
             values: vec!["a".to_string(), "b".to_string()],
             indices: vec![0, 2],
         };
         assert_eq!(
-            ui_prompt_result(&pick, false),
-            "{\"status\":\"submitted\",\"value\":\"a\",\"values\":[\"a\",\"b\"],\"index\":0,\"indices\":[0,2]}"
+            serde_json::from_str::<Value>(&ui_prompt_result(&pick, false)).unwrap(),
+            json!({
+                "status": "submitted",
+                "value": "a",
+                "values": ["a", "b"],
+                "index": 0,
+                "indices": [0, 2]
+            })
         );
         let cancel = WireUiPromptResult::Cancelled {
             reason: "escape".to_string(),
         };
         assert_eq!(
-            ui_prompt_result(&cancel, false),
-            "{\"status\":\"cancelled\",\"reason\":\"escape\"}"
+            serde_json::from_str::<Value>(&ui_prompt_result(&cancel, false)).unwrap(),
+            json!({ "status": "cancelled", "reason": "escape" })
         );
     }
 }

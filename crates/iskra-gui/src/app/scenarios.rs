@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use iskra_proto::{
-    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult,
+    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireHostOp, WireTurnOp,
+    WireUiPromptKind, WireUiPromptResult,
 };
 
 use super::headless::Harness;
@@ -552,17 +552,11 @@ fn the_leader_key_splits_the_pane_and_moves_focus_back() {
 #[test]
 fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     let mut h = Harness::start("pane_keys_reach_a_passthrough_program_instead_of_moving_focus");
-    // `fakevim` stands in for Neovim: a script (so its process is named `fakevim` before it
-    // prints anything) running `cat -v`, which shows the keys it gets.
+    // `fakevim` stands in for Neovim: a shell under that name (so its process is named
+    // `fakevim` before it prints anything) running `cat -v`, which shows the keys it gets.
     let dir = std::env::temp_dir().join(format!("iskra-fakevim-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let fakevim = dir.join("fakevim");
-    std::fs::write(&fakevim, "#!/bin/sh\necho ready\ncat -v\n").expect("write fakevim");
-    std::fs::set_permissions(
-        &fakevim,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .expect("chmod fakevim");
+    let fakevim = iskra_server::testing::program_named(&dir, "fakevim");
     h.edit_config("[keys]\npassthrough = [\"fakevim\"]\n");
     let left = h.core().focused_pane.expect("attached");
     h.key("ctrl+b");
@@ -578,7 +572,10 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     };
     let before = widths(&h);
 
-    h.type_text(&format!("{}\n", fakevim.display()));
+    h.type_text(&format!(
+        "{} -c 'echo ready; cat -v; :'\n",
+        fakevim.display()
+    ));
     h.wait_line("ready");
 
     // Alt+Left and Ctrl+Left go to it instead of moving focus or resizing.
@@ -604,6 +601,17 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     h.key("alt+right");
     h.wait_until("focus back on the fakevim pane", |core, _| {
         (core.focused_pane == Some(right)).then_some(())
+    });
+
+    // While Copy Mode is open in a passthrough pane, Alt+Left moves focus instead of leaking
+    // into the program.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode in fakevim pane", |core, _| {
+        (core.copy_mode.as_ref()?.pane == right).then_some(())
+    });
+    h.key("alt+left");
+    h.wait_until("focus back on shell pane from copy mode", |core, _| {
+        (core.focused_pane == Some(left) && core.copy_mode.is_none()).then_some(())
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1038,7 +1046,7 @@ fn double_click_and_drag_copy_what_they_select() {
     );
 
     // A drag selects by character.
-    h.drag(row, col, col + 8);
+    h.drag(row, col, col + 8, InputMods::default());
     h.wait_until("the dragged text on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&"alphaword").then_some(())
     });
@@ -1113,6 +1121,297 @@ fn a_click_opens_a_link_with_the_modifier_the_config_names() {
     h.wait_until("the URL to be opened by Ctrl+click", |_, effects| {
         (opened(effects) == 2).then_some(())
     });
+}
+
+/// Print `uri` as an OSC 8 link reading `text` and Ctrl+click it. Returns what the hover label
+/// said it opens.
+fn click_osc8_link(h: &mut Harness, uri: &str, text: &str) -> String {
+    h.type_text(&format!(
+        "printf '\\033]8;;{uri}\\033\\\\%s\\033]8;;\\033\\\\\\n' {text}\n"
+    ));
+    h.wait_line(text);
+    let (row, col) = h.locate_line(text);
+    let ctrl = InputMods {
+        ctrl: true,
+        ..InputMods::default()
+    };
+    h.hover(row, col + 1, ctrl);
+    let label = h.wait_until("the hover label", |core, _| {
+        core.hovered_link.as_ref().map(|l| l.label.clone())
+    });
+    h.click(row, col + 1, 1, ctrl);
+    label
+}
+
+#[test]
+fn a_link_to_a_pane_goes_to_it_in_another_tab_or_session() {
+    let mut h = Harness::start("a_link_to_a_pane_goes_to_it_in_another_tab_or_session");
+    let first = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("c");
+    let second = h.wait_until("a second tab", |core, _| {
+        core.focused_pane.filter(|p| *p != first)
+    });
+    let ServerMsg::PaneCreated { pane: other, .. } = h.cli_request(&ClientMsg::NewSession {
+        name: "build".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: None,
+        command: Vec::new(),
+        pinned: false,
+        hidden: false,
+    }) else {
+        panic!("no session made");
+    };
+
+    // Under the pointer the link says where it goes, whatever its text says.
+    let label = click_osc8_link(&mut h, &format!("iskra://pane/{}", first.0), "to-the-first");
+    assert_eq!(label, format!("go to pane {}", first.0));
+    h.wait_until("the first tab's pane", |core, _| {
+        (core.focused_pane == Some(first)).then_some(())
+    });
+
+    // As plain text it is a link too, and so is it for hints.
+    let link = format!("iskra://pane/{}", second.0);
+    h.type_text(&format!("echo {link}\n"));
+    h.wait_line(&link);
+    let label = start_hints(&mut h, HintAction::Open, first, &link);
+    h.type_text(&label);
+    h.wait_until("the second tab's pane", |core, _| {
+        (core.focused_pane == Some(second)).then_some(())
+    });
+
+    click_osc8_link(&mut h, &format!("iskra://pane/{}", other.0), "to-the-build");
+    h.wait_until("the pane in the other session", |core, _| {
+        (core.session_name == "build" && core.focused_pane == Some(other)).then_some(())
+    });
+
+    click_osc8_link(&mut h, "iskra://pane/9999", "to-nowhere");
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert_eq!(why, "pane 9999 is gone");
+    assert_eq!(h.core().focused_pane, Some(other));
+    assert!(
+        !h.effects()
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::OpenUrl(_))),
+        "the desktop is never handed a pane's address"
+    );
+}
+
+#[test]
+fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
+    let mut h =
+        Harness::start("a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard");
+    let pane = h.core().focused_pane.expect("attached");
+    let app_link = "vscode://file/tmp/x";
+    click_osc8_link(&mut h, app_link, "an-app-link");
+    h.wait_until("the address on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&app_link).then_some(())
+    });
+    wait_toast(&mut h, "Link copied, not opened");
+
+    // An address with blanks or control characters is refused without touching the clipboard.
+    let bad_link = "https://example.org/a b";
+    click_osc8_link(&mut h, bad_link, "a-bad-link");
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert!(why.contains("blanks or control"), "{why}");
+
+    // Hint OPEN follows the same rules: an unopenable scheme (OSC 8 or plain URL) is copied,
+    // not sent to Neovim, and a link with blanks or control characters is refused.
+    let app_link_2 = "vscode://file/tmp/y";
+    h.type_text(&format!(
+        "printf '\\033]8;;{app_link_2}\\033\\\\%s\\033]8;;\\033\\\\\\n' another-app-link\n"
+    ));
+    h.wait_line("another-app-link");
+    let label = start_hints(&mut h, HintAction::Open, pane, "another-app-link");
+    h.type_text(&label);
+    h.wait_until("the hinted app link on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&app_link_2).then_some(())
+    });
+    wait_toast(&mut h, "Link copied, not opened");
+
+    let label = start_hints(&mut h, HintAction::Open, pane, "a-bad-link");
+    h.type_text(&label);
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert!(why.contains("blanks or control"), "{why}");
+    assert!(
+        !clipboard_sets(h.effects()).contains(&bad_link),
+        "refused links never reach the clipboard"
+    );
+
+    let ssh_link = "ssh://host/repo";
+    h.type_text(&format!("echo {ssh_link}\n"));
+    h.wait_line(ssh_link);
+    let label = start_hints(&mut h, HintAction::Open, pane, ssh_link);
+    h.type_text(&label);
+    h.wait_until("the hinted ssh link on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&ssh_link).then_some(())
+    });
+    wait_toast(&mut h, "Link copied, not opened");
+    assert!(
+        !h.effects()
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::OpenUrl(_)))
+    );
+
+    // What the shell reports when `xdg-open` fails.
+    let url = "https://example.org/e2e/no-browser";
+    click_osc8_link(&mut h, url, "a-web-link");
+    h.wait_until("the link handed to the desktop", |_, effects| {
+        effects
+            .contains(&PlatformEffect::OpenUrl(url.to_string()))
+            .then_some(())
+    });
+    h.core_mut()
+        .link_open_failed(url.to_string(), "xdg-open failed (exit status: 3)");
+    h.wait_until("its address on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&url).then_some(())
+    });
+    let why = wait_toast_body(&mut h, "Link not opened");
+    assert!(why.contains("exit status: 3"), "{why}");
+}
+
+/// Neovim with no user config that keeps its files in the test's directory, as an argv.
+fn clean_nvim(h: &Harness) -> Vec<String> {
+    let mut argv = vec!["env".to_string()];
+    for var in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        argv.push(format!("{var}={}", h.server_dir().join("nvim").display()));
+    }
+    argv.extend(["nvim", "--clean"].map(str::to_string));
+    argv
+}
+
+#[test]
+fn shift_click_opens_a_path_at_its_line_in_a_neovim_popup() {
+    let mut h = Harness::start("shift_click_opens_a_path_at_its_line_in_a_neovim_popup");
+    let shell = h.core().focused_pane.expect("attached");
+    let dir = dir_with_nested("click-path", "notes.txt");
+    std::fs::write(
+        dir.join("nested/notes.txt"),
+        "first line\n./nested/notes.txt\nthird line\n",
+    )
+    .expect("write notes");
+    // The popup is the default place.
+    let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
+    h.edit_config(&format!("[editor]\nrun = [{}]\n", run.join(", ")));
+    let shift = InputMods {
+        shift: true,
+        ..InputMods::default()
+    };
+
+    // A program that takes the mouse shows the path: Shift is what gets past it.
+    let path = "./nested/notes.txt:3";
+    h.type_text(&format!(
+        "cd {} && printf '\\033[?1000h' && echo {path}\n",
+        dir.display()
+    ));
+    h.wait_line(path);
+    let (row, col) = h.locate_line(path);
+
+    // Dragging with Shift from a path still selects text.
+    h.drag(row, col, col + 7, shift);
+    h.wait_until("the dragged text on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&"./nested").then_some(())
+    });
+    h.key("escape");
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+    assert!(!h.core().has_floating_popup(), "a drag opens nothing");
+
+    h.click(row, col + 3, 1, shift);
+    let popup = h.wait_until("a focused popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let placed = layout.panes.iter().find(|p| p.floating && p.focused)?;
+        Some(placed.pane)
+    });
+    h.wait_screen("the file in Neovim, on its third line", |screen| {
+        screen.contains("first line") && screen.contains("3,1")
+    });
+
+    // A path in the popup itself would replace the editor, so it is refused.
+    let (row, col) = h.locate_line("./nested/notes.txt");
+    h.click(row, col + 3, 1, shift);
+    wait_toast(&mut h, "Not opened");
+    assert_eq!(h.core().focused_pane, Some(popup), "the editor stays");
+
+    h.type_in_program(":q");
+    h.key("enter");
+    h.wait_until("the popup to close with Neovim", |core, _| {
+        (!core.has_floating_popup() && core.focused_pane == Some(shell)).then_some(())
+    });
+}
+
+#[test]
+fn a_clicked_path_opens_with_the_key_the_editor_and_the_place_the_config_names() {
+    let mut h = Harness::start(
+        "a_clicked_path_opens_with_the_key_the_editor_and_the_place_the_config_names",
+    );
+    let shell = h.core().focused_pane.expect("attached");
+    let dir = dir_with_nested("click-path-config", "notes.txt");
+    h.edit_config(
+        r#"
+[mouse]
+path_modifier = "alt"
+
+[editor]
+run = ["sh", "-c", 'echo "editing ${1##*/} at $2"; read _', "sh", "{path}", "{line}"]
+in = "split_horizontal"
+"#,
+    );
+    let alt = InputMods {
+        alt: true,
+        ..InputMods::default()
+    };
+    let shift = InputMods {
+        shift: true,
+        ..InputMods::default()
+    };
+    // The program takes the mouse, and a click with Alt on a path is still iskra's.
+    h.type_text(&format!(
+        "cd {} && printf '\\033[?1000h' && echo ./nested/gone.txt && echo ./nested/notes.txt:42\n",
+        dir.display()
+    ));
+    h.wait_line("./nested/notes.txt:42");
+
+    let (row, col) = h.locate_line("./nested/gone.txt");
+    h.click(row, col + 3, 1, alt);
+    wait_toast(&mut h, "Not opened");
+
+    let editor_opens_and_closes = |h: &mut Harness, line: &str| {
+        h.wait_until("a focused split", |core, _| {
+            let layout = core.layout.as_ref()?;
+            let tiled = layout.panes.iter().filter(|p| !p.floating).count();
+            (tiled == 2 && core.focused_pane != Some(shell)).then_some(())
+        });
+        h.wait_line(line);
+        h.key("enter");
+        h.wait_until("the split to close", |core, _| {
+            let layout = core.layout.as_ref()?;
+            (layout.panes.len() == 1 && core.focused_pane == Some(shell)).then_some(())
+        });
+    };
+    let (row, col) = h.locate_line("./nested/notes.txt:42");
+    // Shift is the default no more: were it still, there would be two panes with an editor. The
+    // clicks are on two cells, so they are not a double-click.
+    h.click(row, col + 3, 1, shift);
+    h.click(row, col + 8, 1, alt);
+    editor_opens_and_closes(&mut h, "editing notes.txt at 42");
+
+    // A link to a file opens too, whatever its text says and whatever host it names.
+    h.type_text(&format!(
+        "clear; printf '\\033]8;;file://some-host{}/nested/notes.txt\\033\\\\the-notes\\033]8;;\\033\\\\\\n'\n",
+        dir.display()
+    ));
+    h.wait_line("the-notes");
+    let (row, col) = h.locate_line("the-notes");
+    h.click(row, col + 3, 1, alt);
+    editor_opens_and_closes(&mut h, "editing notes.txt at 1");
 }
 
 #[test]
@@ -1540,7 +1839,7 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     // the whole line under the cursor.
     h.key("ctrl+shift+x");
     h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
-    h.drag(row, col, col + 8);
+    h.drag(row, col, col + 8, InputMods::default());
     h.wait_until("the dragged text on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&"alpha-one").then_some(())
     });
@@ -1550,7 +1849,7 @@ fn a_mouse_selection_is_noted_and_review_drops_only_the_marked_note() {
     h.type_text("first\n");
     // A single click elsewhere after a drag forgets the drag selection: `c` notes only the
     // clicked line, not the span from the old drag anchor to the click.
-    h.drag(row, col + 10, col + 17);
+    h.drag(row, col + 10, col + 17, InputMods::default());
     let (gamma_row, gamma_col) = h.locate_line("gamma-three");
     h.click(gamma_row, gamma_col, 1, InputMods::default());
     h.type_text("c");
@@ -2357,9 +2656,18 @@ fn workspace_cli() -> std::path::PathBuf {
             )
         });
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    for src in ["iskra-cli/src", "iskra-proto/src"] {
+    for src in [
+        "iskra-cli/src",
+        "iskra-proto/src",
+        "iskra-config/src",
+        "iskra-nvim/src",
+        "iskra-lua/src",
+    ] {
         for entry in std::fs::read_dir(crates.join(src)).expect("the crate's sources") {
             let path = entry.expect("a source file").path();
+            if path.is_dir() {
+                continue;
+            }
             let changed = std::fs::metadata(&path).and_then(|m| m.modified());
             assert!(
                 changed.is_ok_and(|t| t <= built),
@@ -2423,16 +2731,8 @@ fn notes_written_in_neovim_on_an_agent_reply_reach_the_agents_prompt() {
         script.display(),
         workspace_cli().display()
     );
-    let mut run = vec!["env".to_string()];
-    for var in [
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-    ] {
-        run.push(format!("{var}={}", h.server_dir().join("nvim").display()));
-    }
-    run.extend(["nvim", "--clean", "-c", &open].map(str::to_string));
+    let mut run = clean_nvim(&h);
+    run.extend(["-c", &open].map(str::to_string));
     let run: Vec<String> = run.iter().map(|a| toml_str(a)).collect();
     h.edit_config(&format!(
         "[commands.annotate]\nrun = [{}]\n\n[keys.leader_bindings]\nr = \"run:annotate\"\n",
@@ -3638,6 +3938,7 @@ fn project_sessions_and_new_tab_cwd() {
     let project_list = ProjectList {
         default_dir: Some(base_s.clone()),
         default_dir_display: Some(base_s.clone()),
+        sessions: Vec::new(),
         projects: vec![
             ProjectEntry {
                 name: "alpha".to_string(),
@@ -4128,7 +4429,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     });
     assert!(h.core().modal.is_none());
 
-    // With a program running the close is asked about, and Esc keeps the pane and the program.
+    // With a program running the close is asked about; Esc and default Enter both keep the pane.
     split(&mut h);
     run_a_program(&mut h);
     h.key("ctrl+b");
@@ -4142,6 +4443,13 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     h.key("ctrl+b");
     h.key("x");
     h.wait_until("to be asked again", |core, _| asked(core));
+    h.key("enter");
+    assert!(h.core().modal.is_none());
+    assert_eq!(panes(h.core()), 2, "default Enter keeps the running pane");
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("to be asked a third time", |core, _| asked(core));
+    h.key("down");
     h.key("enter");
     h.wait_until("the pane to close", |core, _| {
         (panes(core) == 1).then_some(())
@@ -4159,6 +4467,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
         title.starts_with("Close tab “2") && title.ends_with("”? sh is running"),
         "{title}"
     );
+    h.key("down");
     h.key("enter");
     h.wait_until("the tab to close", |core, _| {
         (tabs(core) == 1).then_some(())
@@ -4182,6 +4491,7 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     h.key("x");
     let title = h.wait_until("to be asked about an idle pane", |core, _| asked(core));
     assert_eq!(title, "Close pane?");
+    h.key("down");
     h.key("enter");
     h.wait_until("the pane to close", |core, _| {
         (panes(core) == 1).then_some(())
@@ -4496,6 +4806,98 @@ fn copy_mode_holds_the_view_while_output_arrives() {
     assert!(position(h.core()).is_some());
 }
 
+#[test]
+fn switching_panes_from_copy_mode_exits_copy_mode_and_keeps_scroll_position() {
+    let mut h =
+        Harness::start("switching_panes_from_copy_mode_exits_copy_mode_and_keeps_scroll_position");
+    let left = h.core().focused_pane.expect("attached");
+    h.type_text("seq 1 300; read go; seq 1001 1040\n");
+    h.wait_line("300");
+
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane with focus", |core, _| {
+        (core.layout.as_ref()?.panes.len() == 2).then_some(())?;
+        core.focused_pane.filter(|p| *p != left)
+    });
+
+    // Focus left, enter copy mode, and scroll up into history.
+    h.key("alt+left");
+    h.wait_until("focus on left", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode on left", |core, _| {
+        (core.copy_mode.as_ref()?.pane == left).then_some(())
+    });
+    let before_off = h.core().pane_scrollbars[&left].offset;
+    h.key("ctrl+u");
+    h.wait_until("left scrolled back", |core, _| {
+        (core.pane_scrollbars.get(&left)?.offset < before_off).then_some(())
+    });
+    let after_u = h.core().pane_scrollbars[&left].offset;
+
+    // Leader pressed twice sends the prefix key to copy mode (`Ctrl+b` vi page-up).
+    h.key("ctrl+b");
+    assert!(
+        h.core().keys.is_leader_active(),
+        "leader activates in copy mode"
+    );
+    h.key("ctrl+b");
+    assert!(!h.core().keys.is_leader_active());
+    h.wait_until("left paged further up", |core, _| {
+        (core.pane_scrollbars.get(&left)?.offset < after_u).then_some(())
+    });
+    let reading_left = h.pane_screen(left);
+    let reading_off = h.core().pane_scrollbars[&left].offset;
+
+    // Direct pane focus (`Alt+Right`) switches to right, exits copy mode, and preserves left's
+    // scroll position even while new output arrives in left.
+    h.key("alt+right");
+    h.wait_until("focus moved to right and copy mode closed", |core, _| {
+        (core.focused_pane == Some(right) && core.copy_mode.is_none()).then_some(())
+    });
+    let before_total = h.core().pane_scrollbars[&left].total;
+    let reply = h.cli_request(&ClientMsg::SendText {
+        pane: left,
+        text: "\n".to_string(),
+        refuse_if_waiting: false,
+        bracketed: false,
+        require_bracketed: false,
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("new output arrived in left", |core, _| {
+        (core.pane_scrollbars.get(&left)?.total >= before_total + 40).then_some(())
+    });
+    assert_eq!(
+        h.pane_screen(left),
+        reading_left,
+        "left's scroll position stayed put after switching away from copy mode"
+    );
+    assert_eq!(h.core().pane_scrollbars[&left].offset, reading_off);
+
+    // Typing works normally in right.
+    h.type_text("echo right-is-live\n");
+    h.wait_line("right-is-live");
+
+    // Leader pane focus (`Ctrl+b h`) also switches panes from copy mode.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode on right", |core, _| {
+        (core.copy_mode.as_ref()?.pane == right).then_some(())
+    });
+    h.key("ctrl+b");
+    assert!(h.core().keys.is_leader_active());
+    h.key("h");
+    h.wait_until("focus back on left and copy mode closed", |core, _| {
+        (core.focused_pane == Some(left) && core.copy_mode.is_none()).then_some(())
+    });
+    assert_eq!(
+        h.pane_screen(left),
+        reading_left,
+        "left kept its scroll position on return"
+    );
+}
+
 // ---- One window, several servers (ADR-0029) ---------------------------------------------------
 
 /// The window's server for `host`, once it is connected.
@@ -4650,6 +5052,100 @@ fn the_window_shows_a_session_of_another_host_and_comes_back() {
         (attached_on(&remote, "work") == 0).then_some(())
     });
     assert_eq!(attached_on(&home, "main"), 1);
+}
+
+/// Whether `server` holds a session `name`.
+fn has_session(server: &iskra_server::testing::TestServer, name: &str) -> bool {
+    let mut ctl = server.connect();
+    iskra_proto::framing::write_frame_blocking(&mut ctl, &ClientMsg::ListSessions)
+        .expect("list sessions");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::Sessions(list) => list.iter().any(|s| s.name == name),
+        other => panic!("expected Sessions, got {other:?}"),
+    }
+}
+
+/// The switcher's offers to create a session, in order: each one's server.
+fn new_session_rows(core: &super::AppCore) -> Vec<ServerId> {
+    core.sidebar
+        .visible_rows(&core.session_name)
+        .iter()
+        .filter_map(|r| match r {
+            SidebarRow::NewSession { server, .. } => Some(*server),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Wait until the window shows `session` of `server`, with its pane's frames.
+fn wait_shown(h: &mut Harness, server: ServerId, session: &str) {
+    h.wait_until(&format!("the window to show {session}"), |core, _| {
+        (core.servers.shown == server
+            && core.session_name == session
+            && core.shown_notice.is_none()
+            && core
+                .focused_pane
+                .is_some_and(|p| core.frames.contains_key(&p)))
+        .then_some(())
+    });
+}
+
+/// The index of the switcher's first offer to create a session.
+fn new_session_rows_start(core: &super::AppCore) -> usize {
+    core.sidebar
+        .visible_rows(&core.session_name)
+        .iter()
+        .position(|r| matches!(r, SidebarRow::NewSession { .. }))
+        .expect("an offer to create a session")
+}
+
+#[test]
+fn the_switcher_creates_a_session_on_the_host_picked_or_named() {
+    let mut h = Harness::start_with_hosts(
+        "the_switcher_creates_a_session_on_the_host_picked_or_named",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let home = Rc::clone(h.home_server());
+
+    // `box:` names the host: box alone is offered, and Enter makes the session there.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("box:fresh");
+    h.wait_until("an offer to create fresh on box alone", |core, _| {
+        (new_session_rows(core) == [box_id]).then_some(())
+    });
+    h.key("enter");
+    wait_shown(&mut h, box_id, "fresh");
+    assert!(has_session(&remote, "fresh"));
+    assert!(!has_session(&home, "fresh"));
+
+    // A bare name offers the host on screen first, then this machine; the second one is picked.
+    h.key("ctrl+b");
+    h.key("w");
+    h.type_text("homemade");
+    h.wait_until(
+        "an offer to create homemade on box, then here",
+        |core, _| (new_session_rows(core) == [box_id, ServerId::HOME]).then_some(()),
+    );
+    let first_offer = new_session_rows_start(h.core());
+    assert_eq!(h.core().sidebar.selected_idx, first_offer);
+    h.key("down");
+    h.key("enter");
+    wait_shown(&mut h, ServerId::HOME, "homemade");
+    assert!(has_session(&home, "homemade"));
+    assert!(!has_session(&remote, "homemade"));
+
+    // The palette's prompt takes `host:name` too.
+    run_from_palette(&mut h, "new session", "Session: New Session");
+    h.wait_until("the new session prompt", |core, _| {
+        core.modal.as_ref().map(|_| ())
+    });
+    h.type_text("box:prompted\n");
+    wait_shown(&mut h, box_id, "prompted");
+    assert!(has_session(&remote, "prompted"));
+    assert!(!has_session(&home, "prompted"));
 }
 
 #[test]
@@ -5142,6 +5638,7 @@ fn row_and_inbox_actions_on_another_host_act_there_though_its_ids_match_homes() 
         )
         .then_some(())
     });
+    h.key("down");
     h.key("enter");
     h.wait_until("box's agent tab to close", |core, _| {
         (!box_tabs(core)?.contains(&home_tab)).then_some(())
@@ -5286,4 +5783,1251 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { y = "lua:l
         capture_on(&home, home_pane).contains("LUA_6").then_some(())
     });
     assert!(!capture_on(&remote, work).contains("LUA_"));
+}
+
+/// The daemon's answer to `iskra connect-host` / `disconnect-host` for `host`, asked directly.
+fn request_host(h: &mut Harness, host: &str, op: WireHostOp) -> ServerMsg {
+    let mut cli = h.cli_send(&ClientMsg::RequestHost {
+        host: host.to_string(),
+        op,
+    });
+    // The window answers, so it has to keep running while the reply is awaited.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Harness::cli_reply(&mut cli));
+    });
+    h.wait_until(&format!("the answer about {host}"), |_, _| {
+        rx.try_recv().ok()
+    })
+}
+
+#[test]
+fn connect_host_typed_in_a_pane_adds_the_host_and_disconnect_host_drops_it() {
+    let mut h =
+        Harness::start("connect_host_typed_in_a_pane_adds_the_host_and_disconnect_host_drops_it");
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+
+    // ssh stands in for OpenSSH as in `iskra-cli`'s tests: the master is a file, a forward is a
+    // symlink, and what runs on the host answers for `box`'s server.
+    let dir = h.home_server().dir().join("hosts");
+    let script = |name: &str, body: String| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::create_dir_all(&dir).expect("a directory for the scripts");
+        std::fs::write(&path, body).expect("write a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        path
+    };
+    let ssh = script(
+        "ssh",
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+ctl=""; op=""; fwd=""; master=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) ctl="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    -L) fwd="$2"; shift 2 ;;
+    -o) shift 2 ;;
+    -M) master=1; shift ;;
+    --) break ;;
+    *) shift ;;
+  esac
+done
+case "$op" in
+  check) [ -f "$ctl" ]; exit $? ;;
+  forward) ln -s "${{fwd#*:}}" "${{fwd%%:*}}"; exit $? ;;
+esac
+if [ "$master" = 1 ]; then : > "$ctl"; exit 0; fi
+echo 'socket={socket} protocol={protocol}'
+"#,
+            log = dir.join("ssh.log").display(),
+            socket = remote.socket().display(),
+            protocol = iskra_proto::PROTOCOL_VERSION,
+        ),
+    );
+    script(
+        "i",
+        format!(
+            "#!/bin/sh\nexport ISKRA_SSH='{}' XDG_RUNTIME_DIR='{}'\nexec '{}' \"$@\"\n",
+            ssh.display(),
+            dir.display(),
+            workspace_cli().display()
+        ),
+    );
+
+    h.type_text(&format!("PATH=$PATH:{}\n", dir.display()));
+    h.wait_prompt();
+    h.type_text("i connect-host box\n");
+    h.wait_line("box connected");
+    let id = h
+        .core()
+        .servers
+        .find_host("box")
+        .expect("box is a host now");
+    assert_eq!(
+        h.core().servers.shown,
+        ServerId::HOME,
+        "connecting a host does not move the window there"
+    );
+    show_host_session(&mut h, "box", id, "work");
+    let log = std::fs::read_to_string(dir.join("ssh.log")).expect("ssh ran");
+    assert!(
+        !log.contains("BatchMode"),
+        "ssh may ask in the terminal: {log}"
+    );
+
+    select_sidebar_row(
+        &mut h,
+        "the home session",
+        |r| matches!(r, SidebarRow::Session { server, host: None, .. } if *server == ServerId::HOME),
+    );
+    h.key("enter");
+    h.wait_until("the window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.focused_pane.is_some()).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("i disconnect-host box\n");
+    h.wait_line("box disconnected");
+    assert!(h.core().servers.find_host("box").is_none());
+}
+
+#[test]
+fn a_host_request_is_answered_with_what_became_of_it() {
+    let mut h = Harness::start("a_host_request_is_answered_with_what_became_of_it");
+    h.make_unreachable("gpu", "ssh: Permission denied (publickey)");
+    match request_host(&mut h, "gpu", WireHostOp::Connect) {
+        ServerMsg::Error { message } => assert!(message.contains("Permission denied"), "{message}"),
+        other => panic!("expected why gpu is unreachable, got {other:?}"),
+    }
+    match request_host(&mut h, "nas", WireHostOp::Disconnect) {
+        ServerMsg::Error { message } => assert_eq!(message, "nas is not in this window"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    let id = wait_host_up(&mut h, "box");
+    // Asking again for a host that is connected is no error, and adds no second one.
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    assert_eq!(h.core().servers.find_host("box"), Some(id));
+
+    // The window still hears its own server while it shows another host. A program on that host
+    // cannot ask it for anything.
+    show_host_session(&mut h, "box", id, "work");
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::RequestHost {
+            host: "evil".to_string(),
+            op: WireHostOp::Connect,
+        },
+    )
+    .expect("ask box's server");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::Error { message } => assert!(message.contains("no iskra window"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(h.core().servers.find_host("evil").is_none());
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Disconnect),
+        ServerMsg::Ok
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+    assert!(h.core().servers.find_host("box").is_none());
+}
+
+#[test]
+fn a_window_opened_on_another_host_takes_no_host_requests_from_it() {
+    let mut h = Harness::start_remote(
+        "a_window_opened_on_another_host_takes_no_host_requests_from_it",
+        "box",
+    );
+    match request_host(&mut h, "gpu", WireHostOp::Connect) {
+        ServerMsg::Error { message } => assert!(message.contains("no iskra window"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(h.core().servers.find_host("gpu").is_none());
+}
+
+#[test]
+fn connect_host_retries_when_an_earlier_attempt_was_already_in_flight() {
+    let mut h =
+        Harness::start("connect_host_retries_when_an_earlier_attempt_was_already_in_flight");
+    h.make_unreachable("box", "ssh: Permission denied (publickey)");
+    h.hold_tunnels();
+    // An earlier batch attempt starts before `iskra connect-host` logs in.
+    run_from_palette(&mut h, "connect", "Host: Connect");
+    h.wait_until("the host prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ConnectHost).then_some(())
+    });
+    h.type_text("box");
+    h.key("enter");
+
+    // `iskra connect-host box` opens the master, making `box` reachable, and asks the window.
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    let mut cli = h.cli_send(&ClientMsg::RequestHost {
+        host: "box".to_string(),
+        op: WireHostOp::Connect,
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Harness::cli_reply(&mut cli));
+    });
+    h.wait_until("the window to queue the host request", |core, _| {
+        (!core.host_requests.is_empty()).then_some(())
+    });
+
+    // The earlier batch attempt fails, which triggers one retry against the now-open master.
+    h.release_tunnels();
+    let reply = h.wait_until("connect-host reply after retry", |_, _| rx.try_recv().ok());
+    assert_eq!(reply, ServerMsg::Ok);
+    wait_host_up(&mut h, "box");
+}
+
+#[test]
+fn disconnect_host_recreates_main_when_home_main_was_deleted_while_away() {
+    let mut h =
+        Harness::start("disconnect_host_recreates_main_when_home_main_was_deleted_while_away");
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    let id = wait_host_up(&mut h, "box");
+    show_host_session(&mut h, "box", id, "work");
+    // Close the sidebar so home stops pushing overview updates (leaving `main` in its last
+    // cached overview), then create another session and end `main` on home.
+    h.key("ctrl+b");
+    h.key("b");
+    h.wait_until("sidebar closed", |core, _| {
+        (!core.sidebar.open && !core.overview_subscribed).then_some(())
+    });
+    // Ensure HOME processed the `SubscribeOverview { enabled: false }` before killing `main`.
+    assert!(matches!(
+        h.cli_request(&ClientMsg::ListSessions),
+        ServerMsg::Sessions(_)
+    ));
+    let home = Rc::clone(h.home_server());
+    new_session_on(&home, "other");
+    let mut ctl = home.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::KillSession {
+            target: "main".to_string(),
+        },
+    )
+    .expect("kill main on home");
+    assert_eq!(Harness::cli_reply(&mut ctl), ServerMsg::Ok);
+
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Disconnect),
+        ServerMsg::Ok
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+    assert_eq!(h.core().session_name, "main");
+    assert!(h.core().servers.find_host("box").is_none());
+}
+
+#[test]
+fn cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_later() {
+    let mut h = Harness::start(
+        "cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_later",
+    );
+    let remote = h.add_host_server("box");
+    new_session_on(&remote, "work");
+    new_session_on(&remote, "other");
+    assert_eq!(
+        request_host(&mut h, "box", WireHostOp::Connect),
+        ServerMsg::Ok
+    );
+    let id = wait_host_up(&mut h, "box");
+    show_host_session(&mut h, "box", id, "work");
+
+    // Highlight `box:other` in the sidebar so one `enter` chooses to stay on `box`.
+    select_sidebar_row(
+        &mut h,
+        "box:other",
+        |r| matches!(r, SidebarRow::Session { server, name, .. } if *server == id && name == "other"),
+    );
+
+    // Queue a disconnect, a racing connect, and a fence (`ListSessions`) on one connection so
+    // the server writes both `HostRequest` frames to the GUI socket before we read them.
+    let mut cli = h.cli_send(&ClientMsg::RequestHost {
+        host: "box".to_string(),
+        op: WireHostOp::Disconnect,
+    });
+    iskra_proto::framing::write_frame_blocking(
+        &mut cli,
+        &ClientMsg::RequestHost {
+            host: "box".to_string(),
+            op: WireHostOp::Connect,
+        },
+    )
+    .expect("queue racing connect");
+    iskra_proto::framing::write_frame_blocking(&mut cli, &ClientMsg::ListSessions)
+        .expect("queue fence");
+    assert!(matches!(
+        Harness::cli_reply(&mut cli),
+        ServerMsg::Sessions(_)
+    ));
+
+    // One read pulls both `HostRequest`s into `AppCore` before HOME answers `SwitchSession`.
+    assert!(h.read_home_now());
+    assert_eq!(h.core().pending_disconnect, Some(id));
+    assert_eq!(h.core().host_requests.len(), 2);
+
+    // Staying on `box` (`other`) cancels the pending switch to HOME and the pending disconnect.
+    h.key("enter");
+    h.wait_until("box:other attached", |core, _| {
+        (core.servers.shown == id && core.session_name == "other").then_some(())
+    });
+
+    let disc_reply = Harness::cli_reply(&mut cli);
+    assert!(
+        matches!(disc_reply, ServerMsg::Error { .. }),
+        "expected cancelled error, got {disc_reply:?}"
+    );
+    let conn_reply = Harness::cli_reply(&mut cli);
+    assert_eq!(conn_reply, ServerMsg::Ok);
+    assert!(h.core().pending_disconnect.is_none());
+    assert_eq!(h.core().servers.shown, id);
+    assert_eq!(h.core().servers.find_host("box"), Some(id));
+
+    // Later switching back home voluntarily must NOT drop `box`.
+    select_sidebar_row(
+        &mut h,
+        "home session",
+        |r| matches!(r, SidebarRow::Session { server, host: None, .. } if *server == ServerId::HOME),
+    );
+    h.key("enter");
+    h.wait_until("window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.focused_pane.is_some()).then_some(())
+    });
+    assert_eq!(h.core().servers.find_host("box"), Some(id));
+
+    // When a shown disconnect completes with a racing connect queued behind it, the connect
+    // reports that the host was disconnected rather than falsely succeeding right before removal.
+    show_host_session(&mut h, "box", id, "other");
+    let mut cli2 = h.cli_send(&ClientMsg::RequestHost {
+        host: "box".to_string(),
+        op: WireHostOp::Disconnect,
+    });
+    iskra_proto::framing::write_frame_blocking(
+        &mut cli2,
+        &ClientMsg::RequestHost {
+            host: "box".to_string(),
+            op: WireHostOp::Connect,
+        },
+    )
+    .expect("queue racing connect");
+    iskra_proto::framing::write_frame_blocking(&mut cli2, &ClientMsg::ListSessions)
+        .expect("queue fence");
+    assert!(matches!(
+        Harness::cli_reply(&mut cli2),
+        ServerMsg::Sessions(_)
+    ));
+    assert!(h.read_home_now());
+    assert_eq!(h.core().pending_disconnect, Some(id));
+    assert_eq!(h.core().host_requests.len(), 2);
+    h.wait_until("disconnect finishes and removes box", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.servers.find_host("box").is_none())
+            .then_some(())
+    });
+    assert_eq!(Harness::cli_reply(&mut cli2), ServerMsg::Ok);
+    match Harness::cli_reply(&mut cli2) {
+        ServerMsg::Error { message } => assert!(message.contains("disconnected"), "{message}"),
+        other => panic!("expected disconnected error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_protocol_mismatched_host_is_not_retried_until_the_user_asks() {
+    let mut h = Harness::start("a_protocol_mismatched_host_is_not_retried_until_the_user_asks");
+    h.make_protocol_mismatch(
+        "oldbox",
+        "oldbox runs iskra protocol v1, this machine v54: install the same iskra version on both",
+    );
+    run_from_palette(&mut h, "connect", "Host: Connect");
+    h.wait_until("the host prompt", |core, _| {
+        (core.modal.as_ref()?.origin == ModalOrigin::ConnectHost).then_some(())
+    });
+    h.type_text("oldbox");
+    h.key("enter");
+    wait_toast(&mut h, "oldbox refused this window");
+
+    let id = h.core().servers.find_host("oldbox").expect("oldbox listed");
+    assert!(
+        matches!(
+            &h.core().servers.get(id).expect("oldbox").state,
+            crate::servers::LinkState::Down { retry_at: None, reason }
+                if reason.contains("protocol v1")
+        ),
+        "protocol mismatch must not schedule automatic retries: {:?}",
+        h.core().servers.get(id).map(|s| &s.state)
+    );
+    assert!(
+        h.core().next_server_deadline().is_none(),
+        "no retry timer armed for a protocol-mismatched host"
+    );
+
+    // Once upgraded, pressing Enter on its sidebar row tries again and connects.
+    let remote = h.add_host_server("oldbox");
+    new_session_on(&remote, "work");
+    select_sidebar_row(&mut h, "oldbox's refused row", |r| {
+        matches!(r, SidebarRow::Host { server, status, .. }
+            if *server == id && status.contains("protocol v1"))
+    });
+    h.key("enter");
+    assert_eq!(wait_host_up(&mut h, "oldbox"), id);
+}
+
+#[test]
+fn a_reconnecting_host_drops_keys_and_pastes_and_lets_sidebar_focus_past_a_stale_popup() {
+    let mut h = Harness::start_with_hosts(
+        "a_reconnecting_host_drops_keys_and_pastes_and_lets_sidebar_focus_past_a_stale_popup",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    h.wait_prompt();
+
+    // Open a floating popup on box before the link drops.
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("floating popup on box", |core, _| {
+        core.has_floating_popup().then_some(())
+    });
+    let popup_pane = h.core().focused_pane.expect("popup focused");
+
+    h.hold_tunnels();
+    h.drop_link("box");
+    h.wait_until("box is gone", |core, _| {
+        core.shown_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("box is gone"))
+            .then_some(())
+    });
+    // The stale popup from box's last layout must not trap the user out of the sidebar.
+    assert!(h.core().has_floating_popup());
+    h.key("ctrl+b");
+    h.key("B");
+    assert!(
+        h.core().sidebar.dock_focused(),
+        "Ctrl+b B must reach the sidebar while the shown host is lost"
+    );
+    h.key("escape");
+    assert!(!h.core().sidebar.dock_focused());
+
+    // Paste while lost must not queue a RequestPaste effect.
+    let pastes_before = h
+        .effects()
+        .iter()
+        .filter(|e| matches!(e, PlatformEffect::RequestPaste(_)))
+        .count();
+    h.copy_elsewhere(Pasted::Text("echo SHOULD_NOT_PASTE\n".to_string()));
+    h.key("ctrl+shift+v");
+    let pastes_after = h
+        .effects()
+        .iter()
+        .filter(|e| matches!(e, PlatformEffect::RequestPaste(_)))
+        .count();
+    assert_eq!(pastes_before, pastes_after);
+
+    // Let the retry request OpenTunnel, then reconnect and immediately type/paste before
+    // `SwitchSession` answers: `shown_notice` must keep gating input until `Attached`.
+    h.core_mut().reconnect_now(box_id);
+    h.pump();
+    h.release_tunnels_without_pump();
+    assert!(
+        h.core().shown_notice.is_some(),
+        "still waiting for SwitchSession reply"
+    );
+    h.keys_in_one_turn(&["x", "y", "z", "enter", "ctrl+shift+v"]);
+
+    h.wait_until("box reattached", |core, _| {
+        (core.servers.shown == box_id && core.shown_notice.is_none()).then_some(())
+    });
+    let cap = capture_on(&remote, popup_pane);
+    assert!(!cap.contains("xyz"), "keys leaked before Attached:\n{cap}");
+    assert!(
+        !cap.contains("SHOULD_NOT_PASTE"),
+        "paste leaked before Attached:\n{cap}"
+    );
+    assert!(!capture_on(&remote, work).contains("SHOULD_NOT_PASTE"));
+}
+
+#[test]
+fn a_missing_session_or_bare_error_does_not_abort_a_newer_switch_to_the_same_host() {
+    let mut h = Harness::start_with_hosts(
+        "a_missing_session_or_bare_error_does_not_abort_a_newer_switch_to_the_same_host",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.wait_prompt();
+
+    // Queue a failing switch (`missing`), an unrelated bare `CapturePane` error, and a valid
+    // switch (`work`) to the same host before it replies. The newer switch must win cleanly.
+    h.core_mut()
+        .show_session_on(box_id, "missing".to_string(), false, None, None);
+    h.core_mut().send_to(
+        box_id,
+        &ClientMsg::CapturePane {
+            pane: PaneId(9999),
+            lines: Some(5),
+        },
+    );
+    h.core_mut()
+        .show_session_on(box_id, "work".to_string(), false, None, None);
+
+    h.wait_until("box:work shown despite earlier errors", |core, _| {
+        (core.servers.shown == box_id
+            && core.session_name == "work"
+            && core.focused_pane == Some(work))
+        .then_some(())
+    });
+    let home = Rc::clone(h.home_server());
+    h.wait_until("home detached", |_, _| {
+        (attached_on(&home, "main") == 0).then_some(())
+    });
+    assert_eq!(attached_on(&remote, "work"), 1);
+
+    // Go back home, then queue a valid switch (`work`) immediately superseded by a missing one:
+    // the window must stay home and leave `box` detached.
+    show_home_session(&mut h, "main");
+    h.core_mut()
+        .show_session_on(box_id, "work".to_string(), false, None, None);
+    h.core_mut()
+        .show_session_on(box_id, "missing".to_string(), false, None, None);
+    wait_toast(&mut h, "Not switched");
+    h.wait_until(
+        "box left detached after superseded switch failed",
+        |_, _| (attached_on(&remote, "work") == 0).then_some(()),
+    );
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+    assert_eq!(attached_on(&home, "main"), 1);
+}
+
+fn show_home_session(h: &mut Harness, session: &str) {
+    select_sidebar_row(h, &format!("home:{session}"), |r| {
+        matches!(r, SidebarRow::Session { server, host: None, name, .. }
+            if *server == ServerId::HOME && name == session)
+    });
+    h.key("enter");
+    h.wait_until(&format!("home:{session} shown"), |core, _| {
+        (core.servers.shown == ServerId::HOME
+            && core.session_name == session
+            && core.shown_notice.is_none()
+            && core.focused_pane.is_some())
+        .then_some(())
+    });
+}
+
+#[test]
+fn a_lua_action_window_commands_stay_on_the_host_it_started_on() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("switch_after_prompt", function(ctx)
+  iskra.window.set_theme("nord", { scope = "global" })
+  local name = iskra.ui.input({ prompt = "Session" })
+  if name then
+    iskra.window.reset_theme()
+    iskra.switch_session(name, { create = true })
+  end
+end)
+return { remote = { hosts = { "box" } }, keys = { leader_bindings = { z = "lua:switch_after_prompt" } } }
+"#;
+    let mut h = Harness::start_with_lua_config_on_hosts(
+        "a_lua_action_window_commands_stay_on_the_host_it_started_on",
+        config,
+        &[],
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    h.wait_prompt();
+
+    // Start the Lua action on HOME (sets global theme on HOME and opens prompt).
+    h.key("ctrl+b");
+    h.key("z");
+    h.wait_until("the Lua prompt", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+        .then_some(())
+    });
+
+    // Move the window to box via a notification while the prompt is open.
+    h.set_focus(false);
+    let mut ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::SetAgentStatus {
+            pane: work,
+            id: None,
+            state: Some(WireAgentState::Waiting),
+            kind: Some(iskra_proto::WireBlockedKind::Question),
+            progress: None,
+            app: Some("codex".to_string()),
+            title: None,
+            message: "check?".to_string(),
+        },
+    )
+    .expect("report waiting");
+    h.wait_until("notification from box", |_, effects| {
+        effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::Notify(n) if n.tag.is_some()))
+            .then_some(())
+    });
+    h.notification_action(1, "default");
+    h.wait_until("window moved to box", |core, _| {
+        (core.servers.shown == box_id && core.focused_pane == Some(work)).then_some(())
+    });
+
+    // Answer the prompt while on box: `switch_session` must act on HOME (where the Lua run
+    // started), creating `fromlua` on HOME and never on box.
+    h.set_focus(true);
+    h.type_text("fromlua");
+    h.key("enter");
+    h.wait_until("window switched to HOME:fromlua", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.session_name == "fromlua").then_some(())
+    });
+    assert!(h.core().window_override.theme_global_servers.is_empty());
+
+    let mut box_ctl = remote.connect();
+    iskra_proto::framing::write_frame_blocking(&mut box_ctl, &ClientMsg::ListSessions)
+        .expect("list box sessions");
+    let ServerMsg::Sessions(box_sessions) = Harness::cli_reply(&mut box_ctl) else {
+        panic!("expected Sessions");
+    };
+    assert!(
+        box_sessions.iter().all(|s| s.name != "fromlua"),
+        "Lua switch_session must not create a session on box: {box_sessions:?}"
+    );
+}
+
+/// Run the workspace's `iskra` on `h`'s server from inside `session`, or from outside any pane
+/// when `None`: its exit code and what it printed.
+fn run_cli(
+    server: &iskra_server::testing::TestServer,
+    session: Option<&str>,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let mut cmd = std::process::Command::new(workspace_cli());
+    cmd.args(args).env("ISKRA_SOCKET", server.socket());
+    for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
+        cmd.env_remove(var);
+    }
+    if let Some(session) = session {
+        cmd.env("ISKRA_SESSION", session);
+    }
+    let out = cmd.output().expect("run the iskra CLI");
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), text)
+}
+
+#[test]
+fn focused_target_is_the_pane_in_front_of_the_user() {
+    let mut h = Harness::start("focused_target_is_the_pane_in_front_of_the_user");
+    let server = Rc::clone(h.home_server());
+    let left = h.wait_until("a focused pane", |core, _| core.focused_pane);
+
+    // `split --pane @focused` splits it, and the new pane takes the focus and the target.
+    let (code, out) = run_cli(&server, None, &["split", "-h", "--pane", "@focused"]);
+    assert_eq!(code, Some(0), "{out}");
+    let right = PaneId(out.trim().parse().expect("the new pane's id"));
+    h.wait_until("focus on the new pane", |core, _| {
+        (core.focused_pane == Some(right)).then_some(())
+    });
+    h.wait_prompt();
+    let send = |session, target: &str, text: &str| {
+        run_cli(&server, session, &["send", target, text, "--enter"])
+    };
+    assert_eq!(send(None, "@focused", "echo to-the-right").0, Some(0));
+    h.wait_line("to-the-right");
+
+    h.key("ctrl+b");
+    h.key("h");
+    h.wait_until("focus back on the left", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    assert_eq!(send(None, "@focused", "echo to-the-left").0, Some(0));
+    h.wait_line("to-the-left");
+    assert!(!h.pane_screen(right).contains("to-the-left"));
+
+    // An open popup has the focus.
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("a focused popup", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let popup = layout.panes.iter().find(|p| p.floating && p.focused)?;
+        (core.focused_pane == Some(popup.pane)).then_some(())
+    });
+    h.wait_prompt();
+    assert_eq!(send(None, "@focused", "echo to-the-popup").0, Some(0));
+    h.wait_line("to-the-popup");
+    let (code, out) = run_cli(&server, None, &["close-pane", "@focused"]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("the popup to close", |core, _| {
+        (!core.has_floating_popup() && core.focused_pane == Some(left)).then_some(())
+    });
+
+    // Another session: by name, and as the one the command runs in, whatever the window shows.
+    let work = new_session_on(&server, "work");
+    assert_eq!(send(None, "work:@focused", "echo by-name").0, Some(0));
+    server.wait_capture_contains(work, "by-name");
+    assert_eq!(
+        send(Some("work"), "@focused", "echo from-inside").0,
+        Some(0)
+    );
+    server.wait_capture_contains(work, "from-inside");
+    assert!(!h.pane_screen(left).contains("from-inside"));
+
+    // From outside, the session shown by the window used last.
+    let mut second = h.attach_another("focused_target_is_the_pane__second_window");
+    select_sidebar_row(
+        &mut second,
+        "work",
+        |r| matches!(r, SidebarRow::Session { name, .. } if name == "work"),
+    );
+    second.key("enter");
+    second.wait_until("the second window to show work", |core, _| {
+        (core.focused_pane == Some(work)).then_some(())
+    });
+    h.set_focus(false);
+    second.set_focus(true);
+    second.wait_until("the server to know which window is in use", |_, _| {
+        let (code, out) = run_cli(&server, None, &["capture", "@focused"]);
+        assert_eq!(code, Some(0), "{out}");
+        out.contains("from-inside").then_some(())
+    });
+
+    // A tab name does not pick a pane to close, and with no window open nothing is guessed.
+    let (code, out) = run_cli(&server, None, &["close-pane", "work"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("expected a pane id or @focused"), "{out}");
+    drop(second);
+    drop(h);
+    iskra_server::testing::wait_until("the windows to be gone", || {
+        let (code, out) = run_cli(&server, None, &["send", "@focused", "echo nowhere"]);
+        (code == Some(5) && out.contains("no iskra window")).then_some(())
+    });
+    assert_eq!(send(Some("work"), "@focused", "echo no-window").0, Some(0));
+    server.wait_capture_contains(work, "no-window");
+}
+
+#[test]
+fn pane_structured_state_and_rpc_bridge_between_panes() {
+    let mut h = Harness::start("pane_structured_state_and_rpc_bridge_between_panes");
+    let server = Rc::clone(h.home_server());
+    let pane_a = h.wait_until("initial pane A", |core, _| core.focused_pane);
+    let cli = workspace_cli();
+
+    // Split pane B beside pane A (like an agent in pane A next to a file browser / TUI in pane B).
+    let (code, out) = run_cli(&server, None, &["split", "-h"]);
+    assert_eq!(code, Some(0), "{out}");
+    let pane_b = PaneId(out.trim().parse().expect("pane B id"));
+    h.wait_until("pane B focused", |core, _| {
+        (core.focused_pane == Some(pane_b)).then_some(())
+    });
+    h.wait_prompt();
+
+    // Write a tiny handler script for `--exec` mode that handles `open` and `fail`.
+    let dir = h.server_dir().to_path_buf();
+    let handler = dir.join("tui-handler.sh");
+    std::fs::write(
+        &handler,
+        "#!/bin/sh\n\
+         method=\"$1\"\n\
+         body=$(cat)\n\
+         case \"$method\" in\n\
+           open)\n\
+             printf '{\"opened\":true,\"pane\":%s,\"params\":%s}\\n' \"$ISKRA_RPC_PANE\" \"$body\"\n\
+             ;;\n\
+           fail)\n\
+             echo 'permission denied' >&2\n\
+             exit 1\n\
+             ;;\n\
+           *)\n\
+             echo \"unknown method: $method\" >&2\n\
+             exit 1\n\
+             ;;\n\
+         esac\n",
+    )
+    .expect("write handler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod handler");
+    }
+
+    // Inside pane B (using its inherited $ISKRA_SOCKET and $ISKRA_PANE), publish structured state
+    // and start serving named RPC methods.
+    let start_cmd = format!(
+        "'{}' pane set-state --json '{{\"selected_file\":\"/src/main.rs\",\"cursor\":{{\"line\":42}}}}' && '{}' pane serve --method 'open:Open a file in the TUI' --method fail --schema 'open={{\"path\":\"string\"}}' --exec '{}' &\n",
+        cli.display(),
+        cli.display(),
+        handler.display(),
+    );
+    h.type_text(&start_cmd);
+
+    // Wait until pane B advertises its state and RPC methods in `iskra status --json`.
+    let pane_b_str = pane_b.0.to_string();
+    let status_json = h.wait_until("pane B capabilities visible in status", |_, _| {
+        let (code, out) = run_cli(&server, None, &["status", "--json"]);
+        (code == Some(0)
+            && out.contains("\"state_keys\":[\"cursor\",\"selected_file\"]")
+            && out.contains("\"rpc_methods\":[\"fail\",\"open\"]"))
+        .then_some(out)
+    });
+    assert!(status_json.contains("\"rpc_methods\":[\"fail\",\"open\"]"));
+
+    // Query pane B's structured state (single key and full JSON) from outside / pane A.
+    let (code, single) = run_cli(
+        &server,
+        None,
+        &["pane", "state", &pane_b_str, "selected_file"],
+    );
+    assert_eq!(code, Some(0), "{single}");
+    assert_eq!(single.trim(), "/src/main.rs");
+
+    let (code, state_json) = run_cli(&server, None, &["pane", "state", &pane_b_str, "--json"]);
+    assert_eq!(code, Some(0), "{state_json}");
+    assert!(
+        state_json.contains(r#""selected_file":"/src/main.rs""#)
+            && state_json.contains(r#""cursor":{"line":42}"#),
+        "{state_json}"
+    );
+
+    // Discover capabilities on pane B and across all panes.
+    let (code, caps_json) = run_cli(&server, None, &["pane", "caps", &pane_b_str, "--json"]);
+    assert_eq!(code, Some(0), "{caps_json}");
+    assert!(
+        caps_json.contains(r#""name":"open""#)
+            && caps_json.contains(r#""description":"Open a file in the TUI""#)
+            && caps_json.contains(r#""params_schema":{"path":"string"}"#),
+        "{caps_json}"
+    );
+
+    let (code, all_caps) = run_cli(&server, None, &["pane", "caps", "--all", "--json"]);
+    assert_eq!(code, Some(0), "{all_caps}");
+    assert!(
+        all_caps.contains(&format!("\"pane\":{}", pane_b.0)),
+        "{all_caps}"
+    );
+
+    // Invoke pane B's `open` RPC method and receive structured JSON back.
+    let (code, call_out) = run_cli(
+        &server,
+        None,
+        &[
+            "pane",
+            "call",
+            &pane_b_str,
+            "open",
+            r#"{"path":"/src/lib.rs"}"#,
+            "--json",
+        ],
+    );
+    assert_eq!(code, Some(0), "{call_out}");
+    assert!(
+        call_out.contains(r#""ok":true"#)
+            && call_out.contains(&format!("\"pane\":{}", pane_b.0))
+            && call_out.contains(r#""opened":true"#)
+            && call_out.contains(r#""path":"/src/lib.rs""#),
+        "{call_out}"
+    );
+
+    // Invoke pane B's `fail` RPC method and verify structured error propagation.
+    let (code, err_out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &pane_b_str, "fail", "--json"],
+    );
+    assert_eq!(code, Some(1), "{err_out}");
+    assert!(
+        err_out.contains(r#""ok":false"#) && err_out.contains("permission denied"),
+        "{err_out}"
+    );
+
+    // Also test JSON-lines stdio bridge mode (`iskra pane serve` without `--exec`) for pane A:
+    // register `ping`, send a `set_state` message and reply to a `call` over stdin/stdout.
+    let mut bridge = std::process::Command::new(&cli)
+        .args([
+            "pane",
+            "serve",
+            "--pane",
+            &pane_a.0.to_string(),
+            "--method",
+            "ping:Health check",
+        ])
+        .env("ISKRA_SOCKET", server.socket())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn stdio bridge");
+    let mut bridge_in = bridge.stdin.take().expect("bridge stdin");
+    let bridge_out = bridge.stdout.take().expect("bridge stdout");
+
+    h.wait_until("pane A ping method registered", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &pane_a.0.to_string(), "--json"],
+        );
+        (code == Some(0) && out.contains(r#""name":"ping""#)).then_some(())
+    });
+
+    // Bridge pushes state over the same stdio connection.
+    use std::io::{BufRead, Write};
+    writeln!(
+        bridge_in,
+        r#"{{"type":"set_state","state":{{"mode":"insert"}}}}"#
+    )
+    .expect("write set_state");
+    bridge_in.flush().expect("flush set_state");
+    h.wait_until("pane A state updated via bridge", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "state", &pane_a.0.to_string(), "mode"],
+        );
+        (code == Some(0) && out.trim() == "insert").then_some(())
+    });
+
+    // Call `ping` in a background thread while driving the bridge's stdout -> stdin reply.
+    let server_sock = server.socket().to_path_buf();
+    let cli_for_call = cli.clone();
+    let pane_a_str = pane_a.0.to_string();
+    let caller = std::thread::spawn(move || {
+        std::process::Command::new(cli_for_call)
+            .args(["pane", "call", &pane_a_str, "ping", r#"{"seq":7}"#])
+            .env("ISKRA_SOCKET", server_sock)
+            .output()
+            .expect("call ping")
+    });
+
+    let mut reader = std::io::BufReader::new(bridge_out);
+    let mut req_line = String::new();
+    reader.read_line(&mut req_line).expect("read call line");
+    assert!(
+        req_line.contains(r#""type":"call""#)
+            && req_line.contains(r#""method":"ping""#)
+            && req_line.contains(r#""seq":7"#),
+        "{req_line}"
+    );
+    let rpc_id: u64 = req_line
+        .split("\"id\":")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|s| s.parse().ok())
+        .expect("rpc id in call line");
+    writeln!(bridge_in, r#"{{"id":{rpc_id},"result":{{"pong":7}}}}"#).expect("write reply");
+    bridge_in.flush().expect("flush reply");
+
+    let call_res = caller.join().expect("caller thread");
+    assert!(
+        call_res.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&call_res.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&call_res.stdout).trim(),
+        r#"{"pong":7}"#
+    );
+
+    // Closing bridge stdin cleanly shuts down the bridge and unregisters `ping`.
+    drop(bridge_in);
+    let status = bridge.wait().expect("wait bridge");
+    assert!(status.success(), "bridge exited {status}");
+    h.wait_until("pane A ping method unregistered", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &pane_a.0.to_string(), "--json"],
+        );
+        (code == Some(0) && !out.contains(r#""name":"ping""#)).then_some(())
+    });
+
+    // Clear one key and verify the other remains, then close pane B and confirm cleanup.
+    let (code, out) = run_cli(
+        &server,
+        None,
+        &["pane", "clear-state", "--pane", &pane_b_str, "cursor"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let (code, state_after) = run_cli(&server, None, &["pane", "state", &pane_b_str, "--json"]);
+    assert_eq!(code, Some(0), "{state_after}");
+    assert!(
+        state_after.contains("selected_file") && !state_after.contains("cursor"),
+        "{state_after}"
+    );
+
+    let (code, out) = run_cli(&server, None, &["close-pane", &pane_b_str]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("pane B closed and focus back on pane A", |core, _| {
+        (core.focused_pane == Some(pane_a)).then_some(())
+    });
+    let (code, gone_out) = run_cli(&server, None, &["pane", "call", &pane_b_str, "open"]);
+    assert_eq!(code, Some(5), "expected pane not found (5), got {gone_out}");
+}
+
+#[test]
+fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
+    let mut h = Harness::start("neovim_follow_shim_exposes_structured_state_and_rpc_capabilities");
+    let server = Rc::clone(h.home_server());
+    let shell_pane = h.wait_until("initial shell pane", |core, _| core.focused_pane);
+    let cli = workspace_cli();
+
+    let dir = h.server_dir().to_path_buf();
+    let alpha = dir.join("alpha.txt");
+    let beta = dir.join("beta.txt");
+    std::fs::write(&alpha, "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n").expect("write alpha");
+    std::fs::write(&beta, "beta-1\nbeta-2\nbeta-3\nbeta-4\n").expect("write beta");
+
+    let shim = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/nvim/iskra-follow.lua");
+    assert!(shim.is_file(), "missing {}", shim.display());
+    let init_lua = dir.join("init-follow-caps.lua");
+    std::fs::write(
+        &init_lua,
+        format!(
+            "dofile({:?}).setup({{ enabled = true, notify = false, iskra = {:?}, state_debounce_ms = 20 }})\n",
+            shim.to_string_lossy(),
+            cli.to_string_lossy(),
+        ),
+    )
+    .expect("write init lua");
+
+    let mut nvim_cmd = clean_nvim(&h);
+    nvim_cmd.extend([
+        "-S".to_string(),
+        init_lua.to_string_lossy().into_owned(),
+        alpha.to_string_lossy().into_owned(),
+    ]);
+    let mut split_args: Vec<String> = vec!["split".into(), "-h".into(), "--".into()];
+    split_args.extend(nvim_cmd);
+    let split_refs: Vec<&str> = split_args.iter().map(String::as_str).collect();
+    let (code, out) = run_cli(&server, None, &split_refs);
+    assert_eq!(code, Some(0), "{out}");
+    let nvim_pane = PaneId(out.trim().parse().expect("nvim pane id"));
+    let nvim_pane_str = nvim_pane.0.to_string();
+
+    // Wait until Neovim's `iskra pane serve` bridge publishes its methods and initial state.
+    h.wait_until("neovim structured caps visible in status", |_, _| {
+        let (code, out) = run_cli(&server, None, &["status", "--json"]);
+        (code == Some(0)
+            && out.contains(
+                "\"rpc_methods\":[\"buffers\",\"diagnostics\",\"open\",\"reveal\",\"selection\"]",
+            )
+            && out.contains("\"editor\"")
+            && out.contains("\"file\""))
+        .then_some(())
+    });
+
+    let state_alpha = h.wait_until("neovim state reflects alpha.txt", |_, _| {
+        let (code, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+        (code == Some(0)
+            && out.contains(r#""editor":"nvim""#)
+            && out.contains("alpha.txt")
+            && out.contains(r#""follow":true"#))
+        .then_some(out)
+    });
+    assert!(state_alpha.contains(r#""follow":true"#), "{state_alpha}");
+
+    // Invoke `open` RPC to switch Neovim to beta.txt line 3.
+    let open_params = format!(
+        r#"{{"path":{:?},"line":3,"col":2}}"#,
+        beta.to_string_lossy()
+    );
+    let (code, open_out) = run_cli(
+        &server,
+        None,
+        &[
+            "pane",
+            "call",
+            &nvim_pane_str,
+            "open",
+            &open_params,
+            "--json",
+        ],
+    );
+    assert_eq!(code, Some(0), "{open_out}");
+    assert!(
+        open_out.contains(r#""opened":true"#) && open_out.contains(r#""line":3"#),
+        "{open_out}"
+    );
+
+    // Structured state updates to beta.txt at line 3.
+    h.wait_until("neovim state updated to beta.txt line 3", |_, _| {
+        let (code, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+        (code == Some(0) && out.contains("beta.txt") && out.contains(r#""line":3"#)).then_some(())
+    });
+
+    // Query `selection` and `buffers` RPC methods.
+    let (code, sel_out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &nvim_pane_str, "selection", "--json"],
+    );
+    assert_eq!(code, Some(0), "{sel_out}");
+    assert!(
+        sel_out.contains("beta-3") && sel_out.contains(r#""start_line":3"#),
+        "{sel_out}"
+    );
+
+    let (code, bufs_out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &nvim_pane_str, "buffers", "--json"],
+    );
+    assert_eq!(code, Some(0), "{bufs_out}");
+    assert!(
+        bufs_out.contains("alpha.txt") && bufs_out.contains("beta.txt"),
+        "{bufs_out}"
+    );
+
+    // Run `iskra editor reveal` with XDG_RUNTIME_DIR removed so only capability-first RPC can work.
+    let mut reveal_cmd = std::process::Command::new(&cli);
+    reveal_cmd
+        .args([
+            "editor",
+            "reveal",
+            &alpha.to_string_lossy(),
+            "--line",
+            "4",
+            "--flash",
+            "--pane",
+            &shell_pane.0.to_string(),
+            "--json",
+        ])
+        .env("ISKRA_SOCKET", server.socket())
+        .env_remove("XDG_RUNTIME_DIR");
+    for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
+        reveal_cmd.env_remove(var);
+    }
+    let reveal_res = reveal_cmd.output().expect("run iskra editor reveal");
+    let reveal_stdout = String::from_utf8_lossy(&reveal_res.stdout);
+    let reveal_stderr = String::from_utf8_lossy(&reveal_res.stderr);
+    assert!(
+        reveal_res.status.success(),
+        "stdout={reveal_stdout} stderr={reveal_stderr}"
+    );
+    assert!(
+        reveal_stdout.contains(r#""revealed":true"#)
+            && reveal_stdout.contains(&format!(r#""pane":{}"#, nvim_pane.0)),
+        "{reveal_stdout}"
+    );
+
+    // Confirm Neovim actually moved to alpha.txt line 4 via the reveal RPC.
+    h.wait_until(
+        "neovim state moved to alpha.txt line 4 after reveal",
+        |_, _| {
+            let (code, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+            (code == Some(0) && out.contains("alpha.txt") && out.contains(r#""line":4"#))
+                .then_some(())
+        },
+    );
+
+    // Cleanly close Neovim so its `iskra pane serve` job shuts down.
+    let (code, out) = run_cli(&server, None, &["close-pane", &nvim_pane_str]);
+    assert_eq!(code, Some(0), "{out}");
+}
+
+#[test]
+fn hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present() {
+    let mut h = Harness::start("hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present");
+    let server = Rc::clone(h.home_server());
+    let shell_pane = h.wait_until("initial shell pane", |core, _| core.focused_pane);
+    let cli = workspace_cli();
+
+    let dir = h.server_dir().to_path_buf();
+    let target = dir.join("demo.rs");
+    std::fs::write(&target, "fn main() {}\n").expect("write target");
+    let received_log = dir.join("rpc-open-received.json");
+    let handler = dir.join("open-handler.sh");
+    std::fs::write(
+        &handler,
+        format!(
+            "#!/bin/sh\ncat > {:?}\nprintf '{{\"opened\":true}}\\n'\n",
+            received_log.to_string_lossy()
+        ),
+    )
+    .expect("write handler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod handler");
+    }
+
+    // Split a non-Neovim pane serving an `open` RPC method.
+    let (code, out) = run_cli(&server, None, &["split", "-h"]);
+    assert_eq!(code, Some(0), "{out}");
+    let editor_pane = PaneId(out.trim().parse().expect("editor pane id"));
+    h.wait_until("editor pane focused", |core, _| {
+        (core.focused_pane == Some(editor_pane)).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text(&format!(
+        "'{}' pane serve --method open --exec '{}' &\n",
+        cli.display(),
+        handler.display(),
+    ));
+
+    h.wait_until("server shows open rpc on editor pane", |_, _| {
+        let (code, out) = run_cli(
+            &server,
+            None,
+            &["pane", "caps", &editor_pane.0.to_string(), "--json"],
+        );
+        (code == Some(0) && out.contains(r#""name":"open""#)).then_some(())
+    });
+
+    // Switch back to the shell pane, print a path:line:col, and open it with Hint OPEN.
+    let (code, out) = run_cli(&server, None, &["focus", &shell_pane.0.to_string()]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("focus back on shell pane", |core, _| {
+        (core.focused_pane == Some(shell_pane)).then_some(())
+    });
+    let hint_text = format!("{}:12:4", target.display());
+    h.type_text(&format!("echo {hint_text}\n"));
+    h.wait_line(&hint_text);
+
+    let label = start_hints(&mut h, HintAction::Open, shell_pane, &hint_text);
+    h.type_text(&label);
+
+    wait_toast(&mut h, "Opened in editor");
+    h.wait_until("focus moved to rpc editor pane", |core, _| {
+        (core.focused_pane == Some(editor_pane)).then_some(())
+    });
+    let payload = std::fs::read_to_string(&received_log).expect("read rpc payload");
+    assert!(
+        payload.contains("demo.rs")
+            && payload.contains(r#""line":12"#)
+            && payload.contains(r#""col":4"#),
+        "{payload}"
+    );
 }

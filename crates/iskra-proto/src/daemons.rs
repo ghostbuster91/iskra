@@ -4,7 +4,7 @@
 //! daemon keeps its sessions on a socket the new client never opens (ADR-0016). This module
 //! scans the socket directory and asks each daemon only what every version can answer: the
 //! frozen `Hello`/`Welcome` exchange (unchanged since v1) and, from v31, `Inventory`. The pid comes
-//! from `SO_PEERCRED`, so it is known for any version.
+//! from the socket's peer credentials, so it is known for any version.
 
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -86,8 +86,7 @@ fn socket_files(dir: &Path) -> Vec<(u32, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
+    let euid = iskra_os::current_uid();
     let mut found: Vec<(u32, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -171,29 +170,12 @@ fn ask(
     }
 }
 
-/// The pid of the process listening on the other end, from `SO_PEERCRED`.
+/// The pid of the process listening on the other end, when it is one of ours.
 fn peer_pid(stream: &UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes and `len` holds `cred`'s size, as
-    // `getsockopt(SO_PEERCRED)` requires; the fd is open for the life of `stream`.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
-    (rc == 0 && cred.pid > 0 && cred.uid == euid).then(|| cred.pid.unsigned_abs())
+    let cred = iskra_os::peer_cred(stream).ok()?;
+    (cred.uid == iskra_os::current_uid())
+        .then_some(cred.pid)
+        .flatten()
 }
 
 /// Daemons other than the one at `current` that still hold sessions, worth telling the user about.

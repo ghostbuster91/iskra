@@ -16,6 +16,7 @@ pub mod images;
 pub mod inbox;
 pub mod input;
 pub mod keys;
+pub mod links;
 pub mod notes;
 pub mod notify;
 pub mod palette;

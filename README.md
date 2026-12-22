@@ -1,6 +1,6 @@
 # iskra
 
-**A GPU terminal for Linux/Wayland with `tmux` built in, that knows which of your coding agents is waiting for you.**
+**A GPU terminal for Linux/Wayland (and, experimentally, macOS) with `tmux` built in, that knows which of your coding agents is waiting for you.**
 
 One program instead of a terminal plus a multiplexer. Sessions, tabs, splits and popups live in a daemon that survives closing the window, every byte is parsed once, and the interface is drawn by the GPU instead of with box-drawing characters. Written in Rust on [`libghostty-vt`](https://ghostty.org) and `wgpu`.
 
@@ -58,9 +58,21 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 | Kitty keyboard / graphics under mux | ✅ / ✅ | partial / passthrough | ✅ / ✅ (no mux) | ✅ / ✅ | ✅ / ✅ (no mux) | ✅ / ❌ |
 | Agent status, attention queue, actionable notifications | ✅ (`OSC 7501`) | via plugins/scripts | ❌ | via Lua | ❌ | ❌ |
 | Extensibility | CLI `--json` + event stream + TOML or Lua config with actions | CLI / plugins (WASM in Zellij) | config file | embedded Lua | Python kittens + remote control | config file |
-| Platforms | Linux, Wayland only | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
+| Platforms | Linux (Wayland), macOS (experimental) | everywhere | Linux, macOS | Linux, macOS, Windows | Linux, macOS | Linux (foot: Wayland) |
 
-The closest relatives are WezTerm (built-in multiplexer, but cross-platform and extended with embedded Lua) and [Superlogical Rex](https://www.superlogical.com/rex/docs/) (persistent server, native client, `libghostty`, `OSC 7501`, but macOS-first with multi-user and resume features `iskra` deliberately skips). The daemon runs no user code, and Lua actions run in the GUI in bounded steps that never wait on I/O, so user code can never stall the render or PTY loop. More in [docs/primitives.md](docs/primitives.md#2-how-iskra-differs-from-superlogical-rex).
+Several newer projects share `iskra`'s idea, a daemon that keeps sessions alive and knows what your agents are doing. Most of them do more. `iskra` keeps to a small, deliberate set of features for one platform:
+
+| | What it is | Main difference from `iskra` |
+| :--- | :--- | :--- |
+| [Rex](https://www.superlogical.com/rex/) | Persistent server with native apps, on `libghostty` | Apps for macOS and iOS, with Windows in alpha; on Linux it is server-only for now |
+| [Muxy](https://github.com/muxy-app/muxy) | Multiplexer with desktop and phone apps, on `libghostty` | The closest design, with many more features and platforms; its Linux app is experimental |
+| [Nex](https://github.com/huacnlee/nex) | Clone of Rex for macOS, Windows and Linux | Follows Rex's design and speaks its protocol |
+| [tuios](https://github.com/Gaurav-Gosain/tuios) | Multiplexer and window manager that runs inside your terminal | Works in the terminal you already use, on almost any system |
+| [Unpeel](https://github.com/unpeel-com/unpeel) | Agent-first session host with Mac, iPhone and iPad apps | Made for steering agents from a Mac or phone; Linux hosts sessions |
+| [Diri](https://github.com/cristicretu/diri) | Desktop app for running coding agents, as chats or terminals | An agent workspace first, a terminal second |
+| [Hyla](https://github.com/smallnest/hyla) | Desktop terminal for running many coding agents | Built around racing and orchestrating agents |
+
+[docs/comparison.md](docs/comparison.md) compares them in detail, including when one of them is the better choice.
 
 ## Install
 
@@ -173,7 +185,8 @@ The same config can be written in Lua (`config.lua`), where it can also register
 - [docs/configuration.md](docs/configuration.md): TOML and Lua config, actions, event handlers
 - [docs/workflows.md](docs/workflows.md): agent status, sidebar, attention, `iskra wt`, Neovim, CLI
 - [docs/architecture.md](docs/architecture.md): crate map, design goals, extension points
-- [docs/primitives.md](docs/primitives.md): design philosophy and the Rex comparison
+- [docs/primitives.md](docs/primitives.md): design philosophy
+- [docs/comparison.md](docs/comparison.md): `iskra` next to Rex, Muxy, tuios and other similar projects
 - [docs/performance.md](docs/performance.md): optimizations and invariants that must not regress
 - [docs/adr/](docs/adr/README.md): architecture decision records
 

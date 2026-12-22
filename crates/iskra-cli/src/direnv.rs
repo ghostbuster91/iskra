@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::json_parse::{self, Value};
+use serde_json::Value;
 
 /// Allow `dst`'s `.envrc` (or `.env`, where direnv loads those) if the one in `src` is allowed and
 /// has the same content. Returns whether it did. Anything else, including no direnv at all, leaves
@@ -64,12 +64,13 @@ fn carry_permission_with(
 
 /// The file direnv would load, from `direnv status --json`, if the user has allowed it.
 fn allowed_rc(status: &str) -> Option<String> {
-    let status = json_parse::parse(status).ok()?;
+    let status: Value = serde_json::from_str(status).ok()?;
     let rc = status.get("state")?.get("foundRC")?;
     // 0 = allowed, 1 = not allowed (yet, or since it changed), 2 = denied.
-    match rc.get("allowed")? {
-        Value::Number(n) if n == "0" => rc.str_field("path").map(str::to_string),
-        _ => None,
+    if rc.get("allowed")?.as_u64() == Some(0) {
+        rc.get("path").and_then(Value::as_str).map(str::to_string)
+    } else {
+        None
     }
 }
 

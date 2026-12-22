@@ -837,7 +837,9 @@ impl Osc7501Scanner {
                     }
                     if pos > start {
                         let chunk = &bytes[start..pos];
-                        if matches!(self.kind, OscKind::Osc133C | OscKind::Osc133D) {
+                        if self.kind == OscKind::Osc133C {
+                            // `OSC 133;C` carries no payload we use; skip buffering it.
+                        } else if self.kind == OscKind::Osc133D {
                             // Keep the leading prefix (which carries the exit code) even when
                             // extra OSC 133 key=value metadata exceeds `MAX_OSC133_PAYLOAD_BYTES`.
                             let remaining = crate::osc133::MAX_OSC133_PAYLOAD_BYTES

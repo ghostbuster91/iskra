@@ -6,8 +6,32 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::agent_cli::CliRunner;
+
+/// Maximum concurrent background `iskra projects` worker threads/subprocesses.
+const MAX_CONCURRENT_PROJECT_WORKERS: usize = 4;
+static ACTIVE_PROJECT_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerSlot;
+
+impl WorkerSlot {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_PROJECT_WORKERS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_PROJECT_WORKERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        ACTIVE_PROJECT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// One project directory discovered under `[projects] dirs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +48,9 @@ pub struct ProjectEntry {
 pub struct ProjectList {
     pub default_dir: Option<String>,
     pub default_dir_display: Option<String>,
+    /// Names of all live sessions on that server, so the picker can pick a unique session name
+    /// even when the sidebar (`OverviewUpdate` subscription) is closed.
+    pub sessions: Vec<String>,
     pub projects: Vec<ProjectEntry>,
 }
 
@@ -49,11 +76,7 @@ pub fn create_preview(query: &str, default_dir_display: Option<&str>) -> Option<
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    if trimmed.starts_with('~')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with("./")
-        || trimmed.starts_with("../")
-    {
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with('/') {
         let stripped = trimmed.trim_end_matches('/');
         let name = stripped
             .rsplit('/')
@@ -88,6 +111,12 @@ pub fn spawn_list(
     config_path: Option<&Path>,
     done: impl FnOnce(ProjectWorkerEvent) + Send + 'static,
 ) {
+    let Some(slot) = WorkerSlot::try_acquire() else {
+        done(ProjectWorkerEvent::Listed(Err(
+            "a project scan is already in progress".to_string(),
+        )));
+        return;
+    };
     let mut cmd = runner.command(&["projects", "list", "--json"]);
     if matches!(runner, CliRunner::Local { .. })
         && let Some(cfg) = config_path
@@ -97,6 +126,7 @@ pub fn spawn_list(
     let spawned = std::thread::Builder::new()
         .name("iskra-projects-list".to_string())
         .spawn(move || {
+            let _slot = slot;
             let res = match cmd.stdin(Stdio::null()).output() {
                 Ok(out) if out.status.success() => {
                     parse_project_list(&String::from_utf8_lossy(&out.stdout))
@@ -118,6 +148,12 @@ pub fn spawn_create(
     query: String,
     done: impl FnOnce(ProjectWorkerEvent) + Send + 'static,
 ) {
+    let Some(slot) = WorkerSlot::try_acquire() else {
+        done(ProjectWorkerEvent::Created(Err(
+            "too many project operations in progress".to_string(),
+        )));
+        return;
+    };
     let mut cmd = runner.command(&["projects", "mkdir", "--json", "--", &query]);
     if matches!(runner, CliRunner::Local { .. })
         && let Some(cfg) = config_path
@@ -127,6 +163,7 @@ pub fn spawn_create(
     let spawned = std::thread::Builder::new()
         .name("iskra-projects-mkdir".to_string())
         .spawn(move || {
+            let _slot = slot;
             let res = match cmd.stdin(Stdio::null()).output() {
                 Ok(out) if out.status.success() => {
                     parse_created_project(&String::from_utf8_lossy(&out.stdout))
@@ -141,14 +178,33 @@ pub fn spawn_create(
     }
 }
 
+/// Skip any non-JSON banner lines (e.g. SSH MOTD / shell rc chatter) before the JSON object.
+fn json_payload(raw: &str) -> &str {
+    raw.lines()
+        .find(|line| line.trim_start().starts_with('{'))
+        .unwrap_or(raw)
+}
+
 /// Parse the JSON emitted by `iskra projects list --json`.
 pub fn parse_project_list(raw: &str) -> Result<ProjectList, String> {
-    let val = JsonParser::new(raw).parse_root()?;
+    let val = JsonParser::new(json_payload(raw)).parse_root()?;
     let obj = val
         .as_object()
         .ok_or_else(|| "expected JSON object from `iskra projects list`".to_string())?;
     let default_dir = obj.str_field("default_dir").map(str::to_string);
     let default_dir_display = obj.str_field("default_dir_display").map(str::to_string);
+    let sessions = obj
+        .get("sessions")
+        .and_then(JsonVal::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    JsonVal::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let arr = obj
         .get("projects")
         .and_then(JsonVal::as_array)
@@ -176,13 +232,14 @@ pub fn parse_project_list(raw: &str) -> Result<ProjectList, String> {
     Ok(ProjectList {
         default_dir,
         default_dir_display,
+        sessions,
         projects,
     })
 }
 
 /// Parse the JSON emitted by `iskra projects mkdir --json`.
 pub fn parse_created_project(raw: &str) -> Result<CreatedProject, String> {
-    let val = JsonParser::new(raw).parse_root()?;
+    let val = JsonParser::new(json_payload(raw)).parse_root()?;
     let obj = val
         .as_object()
         .ok_or_else(|| "expected JSON object from `iskra projects mkdir`".to_string())?;
@@ -254,6 +311,7 @@ impl JsonVal {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -261,6 +319,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -407,7 +466,21 @@ impl<'a> JsonParser<'a> {
                             let code = u32::from_str_radix(hex, 16)
                                 .map_err(|_| "invalid hex in \\u escape".to_string())?;
                             self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
+                            if (0xD800..=0xDBFF).contains(&code)
+                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
+                                && let Some(low_hex) = self
+                                    .bytes
+                                    .get(self.pos + 2..self.pos + 6)
+                                    .and_then(|s| std::str::from_utf8(s).ok())
+                                && let Ok(low) = u32::from_str_radix(low_hex, 16)
+                                && (0xDC00..=0xDFFF).contains(&low)
+                            {
+                                self.pos += 6;
+                                let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                if let Some(ch) = char::from_u32(combined) {
+                                    out.push(ch);
+                                }
+                            } else if let Some(ch) = char::from_u32(code) {
                                 out.push(ch);
                             }
                         }
@@ -415,10 +488,8 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 _ => {
-                    // Decode full UTF-8 scalar from `self.pos - 1`.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos - 1..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let Some(ch) = rest.chars().next() else {
+                    // `self.input` is already valid UTF-8 and `self.pos - 1` is on a char boundary.
+                    let Some(ch) = self.input[self.pos - 1..].chars().next() else {
                         return Err("unexpected EOF in JSON string".to_string());
                     };
                     out.push(ch);
