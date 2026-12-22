@@ -76,10 +76,12 @@ pub fn run(args: &[String], current: &Path) {
         }
         Some("stop") => {
             let mut yes = false;
+            let mut list_targets = false;
             let mut target: Option<&str> = None;
             for a in &args[1..] {
                 match a.as_str() {
                     "--yes" | "-y" => yes = true,
+                    "--list-targets" => list_targets = true,
                     s if s.starts_with('-') => {
                         crate::fail(format!("unknown option `{s}` for `iskra daemons stop`"))
                     }
@@ -89,8 +91,17 @@ pub fn run(args: &[String], current: &Path) {
                     )),
                 }
             }
+            if list_targets {
+                if yes || target.is_some() {
+                    crate::fail("`--list-targets` only lists; it takes no daemon and no `--yes`");
+                }
+                for (target, description) in stop_targets(&all(current), current, is_iskra_server) {
+                    println!("{target}\t{description}");
+                }
+                return;
+            }
             let Some(target) = target else {
-                crate::fail("usage: iskra daemons stop <vN|old> [--yes]");
+                crate::fail("usage: iskra daemons stop (<vN|old> [--yes] | --list-targets)");
             };
             stop(target, yes, current);
         }
@@ -279,8 +290,13 @@ fn to_json(probes: &[DaemonProbe], current: &Path) -> String {
     .to_string()
 }
 
-fn stop(target: &str, yes: bool, current: &Path) {
-    let probes = all(current);
+/// The running daemons `target` (`vN` or `old`) names, with their pids, or why `stop` refuses it.
+fn resolve_stop<'a>(
+    target: &str,
+    probes: &'a [DaemonProbe],
+    current: &Path,
+    is_server: impl Fn(u32) -> bool,
+) -> Result<Vec<(&'a DaemonProbe, u32)>, String> {
     let chosen: Vec<&DaemonProbe> = if target == "old" {
         probes
             .iter()
@@ -291,48 +307,82 @@ fn stop(target: &str, yes: bool, current: &Path) {
             .strip_prefix('v')
             .unwrap_or(target)
             .parse()
-            .unwrap_or_else(|_| crate::fail(format!("expected vN or `old`, got `{target}`")));
+            .map_err(|_| format!("expected vN or `old`, got `{target}`"))?;
         probes.iter().filter(|p| p.version == version).collect()
     };
     if chosen.is_empty() {
-        crate::fail(format!(
+        return Err(format!(
             "no iskra-server matches `{target}`; see `iskra daemons`"
         ));
     }
     if chosen.iter().any(|p| p.socket == current) {
-        crate::fail(
-            "refusing to stop the daemon this CLI talks to; close its sessions with `iskra kill-session`",
+        return Err(
+            "refusing to stop the daemon this CLI talks to; close its sessions with `iskra kill-session`"
+                .to_string(),
         );
     }
 
     let mut doomed = Vec::new();
-    for p in &chosen {
-        match p.state {
-            DaemonState::Dead => {
-                if target != "old" {
-                    crate::fail(format!(
-                        "v{} is not running; `iskra daemons prune` removes its socket file",
-                        p.version
-                    ));
-                }
+    for p in chosen {
+        if matches!(p.state, DaemonState::Dead) {
+            if target != "old" {
+                return Err(format!(
+                    "v{} is not running; `iskra daemons prune` removes its socket file",
+                    p.version
+                ));
             }
-            _ => {
-                let Some(pid) = p.pid() else {
-                    crate::fail(format!(
-                        "cannot tell which process holds {}",
-                        p.socket.display()
-                    ));
-                };
-                if !is_iskra_server(pid) {
-                    crate::fail(format!(
-                        "pid {pid} on {} is not an iskra-server; not touching it",
-                        p.socket.display()
-                    ));
-                }
-                doomed.push((*p, pid));
-            }
+            continue;
         }
+        let Some(pid) = p.pid() else {
+            return Err(format!(
+                "cannot tell which process holds {}",
+                p.socket.display()
+            ));
+        };
+        if !is_server(pid) {
+            return Err(format!(
+                "pid {pid} on {} is not an iskra-server; not touching it",
+                p.socket.display()
+            ));
+        }
+        doomed.push((p, pid));
     }
+    Ok(doomed)
+}
+
+/// Every target `stop` would act on, with a description, for shell completion. Each one goes
+/// through [`resolve_stop`], so what is offered is what `stop` accepts.
+fn stop_targets(
+    probes: &[DaemonProbe],
+    current: &Path,
+    is_server: impl Fn(u32) -> bool,
+) -> Vec<(String, String)> {
+    let accepts = |target: &str| {
+        resolve_stop(target, probes, current, &is_server).is_ok_and(|doomed| !doomed.is_empty())
+    };
+    let mut targets: Vec<(String, String)> = probes
+        .iter()
+        .map(|p| {
+            let description = match &p.state {
+                DaemonState::Live {
+                    sessions: Some(s), ..
+                } => format!("{} session(s)", s.len()),
+                _ => state_name(p, current).to_string(),
+            };
+            (format!("v{}", p.version), description)
+        })
+        .filter(|(target, _)| accepts(target))
+        .collect();
+    if accepts("old") {
+        targets.push(("old".to_string(), "every older daemon".to_string()));
+    }
+    targets
+}
+
+fn stop(target: &str, yes: bool, current: &Path) {
+    let probes = all(current);
+    let doomed = resolve_stop(target, &probes, current, is_iskra_server)
+        .unwrap_or_else(|reason| crate::fail(reason));
 
     if !doomed.is_empty() && !yes {
         for (p, pid) in &doomed {
@@ -418,5 +468,109 @@ fn stop(target: &str, yes: bool, current: &Path) {
     }
     if doomed.is_empty() {
         println!("No older daemon is running.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iskra_proto::InventorySession;
+
+    use super::*;
+
+    const OLDER: u32 = PROTOCOL_VERSION - 1;
+    const NEWER: u32 = PROTOCOL_VERSION + 1;
+
+    fn daemon(version: u32, state: DaemonState) -> DaemonProbe {
+        DaemonProbe {
+            socket: PathBuf::from(format!("/run/server-v{version}.sock")),
+            version,
+            state,
+        }
+    }
+
+    fn live(version: u32, sessions: Option<usize>) -> DaemonProbe {
+        let session = |i| InventorySession {
+            name: format!("s{i}"),
+            tabs: 1,
+            panes: 1,
+            attached_clients: 0,
+        };
+        daemon(
+            version,
+            DaemonState::Live {
+                pid: Some(version),
+                sessions: sessions.map(|n| (0..n).map(session).collect()),
+            },
+        )
+    }
+
+    /// `target description` per line, when every pid runs an `iskra-server`.
+    fn targets(probes: &[DaemonProbe], current: &Path) -> Vec<String> {
+        stop_targets(probes, current, |_| true)
+            .into_iter()
+            .map(|(target, description)| format!("{target} {description}"))
+            .collect()
+    }
+
+    #[test]
+    fn stop_targets_are_the_running_daemons_but_the_current_one() {
+        let current = live(PROTOCOL_VERSION, Some(1));
+        let probes = [
+            live(NEWER, Some(0)),
+            current.clone(),
+            live(OLDER, Some(2)),
+            live(30, None),
+            daemon(29, DaemonState::Unresponsive { pid: Some(29) }),
+            daemon(28, DaemonState::Dead),
+        ];
+        assert_eq!(
+            targets(&probes, &current.socket),
+            [
+                format!("v{NEWER} 0 session(s)"),
+                format!("v{OLDER} 2 session(s)"),
+                "v30 live".to_string(),
+                "v29 unresponsive".to_string(),
+                "old every older daemon".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn old_is_a_stop_target_only_when_something_older_runs() {
+        let current = live(PROTOCOL_VERSION, Some(1));
+        let probes = [
+            live(NEWER, Some(1)),
+            current.clone(),
+            daemon(OLDER, DaemonState::Dead),
+        ];
+        assert_eq!(
+            targets(&probes, &current.socket),
+            [format!("v{NEWER} 1 session(s)")]
+        );
+        // No daemon of our own version is needed to tell what is older.
+        assert_eq!(
+            targets(&[live(OLDER, Some(1))], &current.socket),
+            [
+                format!("v{OLDER} 1 session(s)"),
+                "old every older daemon".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_targets_leave_out_what_stop_refuses() {
+        // `ISKRA_SOCKET` outside the default directory: `vN` would name the current daemon too.
+        let current = DaemonProbe {
+            socket: PathBuf::from("/elsewhere/iskra.sock"),
+            ..live(PROTOCOL_VERSION, Some(1))
+        };
+        let probes = [current.clone(), live(PROTOCOL_VERSION, Some(1))];
+        assert!(targets(&probes, &current.socket).is_empty());
+
+        let no_pid = [daemon(OLDER, DaemonState::Unresponsive { pid: None })];
+        assert!(targets(&no_pid, &current.socket).is_empty());
+
+        let not_a_server = [live(OLDER, Some(1))];
+        assert!(stop_targets(&not_a_server, &current.socket, |_| false).is_empty());
     }
 }

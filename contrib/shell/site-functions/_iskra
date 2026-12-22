@@ -122,39 +122,11 @@ _iskra_wt() {
   esac
 }
 
-# What `iskra daemons stop` accepts: every running daemon but the one this CLI talks to, which it
-# refuses, and `old` when one of them is older than that.
+# The CLI itself says what `iskra daemons stop` accepts, one `target<TAB>description` per line.
 _iskra_stoppable_daemons() {
-  local json record version state sessions MATCH
-  # In variables, because quotes written inside the `${(s:...:)}` flag are dropped.
-  local record_sep='{"version":' session_sep='"tabs":'
-  local -i current=0 oldest=0 MBEGIN MEND
-  local -a daemons parts match mbegin mend
-  json=$(_call_program daemons iskra daemons --json 2>/dev/null)
-  # Quotes inside JSON strings are escaped, so these keys match only as keys.
-  for record in "${(@)${(@ps:$record_sep:)json}[2,-1]}"; do
-    version=${record%%,*}
-    [[ $record =~ '"state":"([a-z]+)"' ]] || continue
-    state=$match[1]
-    case $state in
-      dead) continue ;;
-      current) current=version; continue ;;
-    esac
-    sessions=$state
-    if [[ $record != *'"sessions":null'* ]]; then
-      parts=("${(@ps:$session_sep:)record}")
-      sessions="$(( $#parts - 1 )) session(s)"
-    fi
-    daemons+=("v$version:$sessions")
-    (( oldest == 0 || version < oldest )) && oldest=version
-  done
-  if (( oldest && current == 0 )); then
-    local banner=$(_call_program daemons iskra 2>/dev/null)
-    [[ $banner =~ 'proto v([0-9]+)' ]] && current=$match[1]
-  fi
-  if (( oldest && current && oldest < current )); then
-    daemons+=('old:every older daemon')
-  fi
+  local -a daemons
+  daemons=(${(f)"$(_call_program daemons iskra daemons stop --list-targets 2>/dev/null)"})
+  daemons=(${daemons/$'\t'/:})
   _describe -t daemons daemon daemons
 }
 
@@ -176,7 +148,8 @@ _iskra_daemons() {
       case $words[1] in
         stop)
           _arguments \
-            '(-y --yes)'{-y,--yes}"[don't ask first]" \
+            '(-y --yes --list-targets)'{-y,--yes}"[don't ask first]" \
+            '(-y --yes 1)--list-targets[list the daemons it accepts]' \
             '1:daemon:_iskra_stoppable_daemons'
           ;;
       esac

@@ -85,4 +85,5 @@ check 'iskra daemons stop v5' 'iskra daemons stop v51 '
 # Nothing runs behind the v34 socket file.
 check 'iskra daemons stop v3' 'iskra daemons stop v3'
 check 'iskra daemons stop --yes o' 'iskra daemons stop --yes old '
+check 'iskra daemons stop --l' 'iskra daemons stop --list-targets '
 exit $failed

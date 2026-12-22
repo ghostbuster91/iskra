@@ -709,7 +709,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra untrust [path]                     Revoke trust for a project-local .iskra.toml\n  \
            iskra kill-session <name|id>             Terminate a session\n  \
            iskra daemons [--json]                   List every iskra-server, including ones an upgrade left on an older protocol\n  \
-           iskra daemons stop <vN|old> [--yes]      Stop an older daemon and end its sessions (asks first)\n  \
+           iskra daemons stop (<vN|old> [--yes] | --list-targets)  Stop an older daemon and end its sessions (asks first), or list what it accepts\n  \
            iskra daemons prune                      Remove socket files of daemons that are gone\n  \
            iskra stdio [--socket PATH] [--no-spawn] Bridge stdin/stdout to the local iskra-server socket\n  \
            iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground\n\n\

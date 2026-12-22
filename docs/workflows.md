@@ -146,8 +146,11 @@ p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading t
 commands, and for `iskra wt` also the options, worktree handles (with their branch) and branch
 names. `iskra wt remove <Tab>` and `merge` leave out the main checkout, which they refuse.
 `iskra daemons stop <Tab>` offers the running daemons it can stop, with their session count, and
-`old` when one of them is older than the current daemon. The Nix package installs it in `share/zsh/site-functions`, so it works wherever the package is in your
-profile. Without Nix, put it on `fpath` before `compinit`:
+`old` when one of them is older than this `iskra`. That list comes from
+`iskra daemons stop --list-targets`, which prints one `target<TAB>description` per line.
+
+The Nix package installs the completion in `share/zsh/site-functions`, so it works wherever the
+package is in your profile. Without Nix, put it on `fpath` before `compinit`:
 
 ```zsh
 fpath=(/path/to/iskra/contrib/shell/site-functions $fpath)
