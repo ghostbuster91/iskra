@@ -18,7 +18,7 @@ cursor-icon = "1"
 libc = "0.2"
 pollster = "0.4"
 raw-window-handle = "0.6"
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 # `glsl` + `naga-ir`: custom shaders are GLSL, compiled once and handed over as a module.
