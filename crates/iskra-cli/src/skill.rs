@@ -49,7 +49,8 @@ mod tests {
     const NESTED: &[&str] = &["wt", "daemons", "mail", "pane"];
 
     fn is_word(s: &str) -> bool {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        s.starts_with(|c: char| c.is_ascii_lowercase())
+            && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
     }
 
     /// Text that is code in a markdown document: fenced-block lines and inline code spans.

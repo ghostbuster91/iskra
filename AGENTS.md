@@ -59,6 +59,7 @@ Scope boundary (`docs/primitives.md`): **panes stay PTY-backed terminals.** Do n
 - `iskra-vt` — safe FFI wrapper over `libghostty-vt` (`ffi.rs` raw bindings, `lib.rs` safe API). `Terminal` is `!Send`/`!Sync`. Also custom OSC handling (`osc133.rs`, `osc7501.rs` Program Status Protocol).
 - `iskra-config` — hand-written zero-dependency TOML parser, theme presets + chrome palette derivation, keybinding/leader spec parsing. Don't add a TOML crate.
 - `iskra-transfer` — files as a byte stream for `iskra upload`/`download` and pastes into remote panes (ADR-0032). Std only, never linked by the daemon. `AppCore` never copies files itself: it queues `PlatformEffect::StagePaste`.
+- `iskra-version` — what the three binaries print for `--version`: release, commit, protocol. No dependencies.
 - `iskra-cli` — the `iskra` binary: mux verbs, `events --json`, `status`/`wait`/`send`/`capture`, `input`/`pick`, `set-status`, config/theme, and `iskra wt` (git worktree automation lives only here, never in the daemon). Defaults `--session`/`--pane` from injected `ISKRA_SOCKET`/`ISKRA_SESSION`/`ISKRA_PANE`/`ISKRA_TAB`.
 - `iskra-bench` — headless benchmark + JSON regression gate that drives the real server/VT/IPC/shaping code.
 
@@ -79,4 +80,5 @@ Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `
 
 - Significant architectural choices get a new ADR in `docs/adr/` (`NNNN-short-kebab-title.md`: Status & Date, Context, Decision, Consequences) — see `docs/adr/README.md`.
 - Work is organized in "slices". Update the docs a feature touches (`architecture.md`, `workflows.md`, `performance.md`) alongside it; the history of what each slice added lives in git, not in the docs.
+- A release bumps `version` in the root `Cargo.toml` (and `Cargo.lock`) in the commit that gets the `vX.Y.Z` tag: `--version`, `$TERM_PROGRAM_VERSION`, XTVERSION and the Nix package all take it from there.
 - `contrib/` holds user-facing integrations (Claude Code status hook, Neovim `smart-splits`/`claudecode` glue, the `iskra-tui` plugin in `contrib/tui`, packaged by `nix/tui.nix`) that depend on CLI behavior — keep them in sync with CLI changes.

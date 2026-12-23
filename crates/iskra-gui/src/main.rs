@@ -1224,6 +1224,14 @@ fn parse_args() -> (String, PathBuf, PathBuf, bool) {
 }
 
 fn main() -> std::process::ExitCode {
+    if iskra_version::requested() {
+        println!(
+            "{}",
+            iskra_version::line("iskra-gui", iskra_proto::PROTOCOL_VERSION)
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
+
     // A launcher's `stderr` is read by nobody; ours goes to a file then (ADR-0021). A panic is
     // recorded in that file even when `stderr` stays where it is.
     let log = logs::redirect_unwatched_stderr(logs::gui_log_path());

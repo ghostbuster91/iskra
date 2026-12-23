@@ -391,7 +391,7 @@ _iskra_pane() {
 _iskra() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
-  _arguments -C '1: :->verb' '*:: :->args' && return
+  _arguments -C -A '-*' '(- *)--version[print the version]' '1: :->verb' '*:: :->args' && return
 
   case $state in
     verb)

@@ -6,6 +6,7 @@ members = [
     "crates/iskra-lua",
     "crates/iskra-nvim",
     "crates/iskra-transfer",
+    "crates/iskra-version",
     "crates/iskra-vt",
     "crates/iskra-server",
     "crates/iskra-gui",
@@ -15,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -26,6 +27,7 @@ iskra-config = { path = "crates/iskra-config" }
 iskra-lua = { path = "crates/iskra-lua" }
 iskra-nvim = { path = "crates/iskra-nvim" }
 iskra-transfer = { path = "crates/iskra-transfer" }
+iskra-version = { path = "crates/iskra-version" }
 iskra-vt = { path = "crates/iskra-vt" }
 iskra-server = { path = "crates/iskra-server" }
 iskra-gui = { path = "crates/iskra-gui" }
@@ -42,9 +44,19 @@ iskra-lua = ["iskra-config", "iskra-proto", "mlua", "serde_json"]
 iskra-nvim = ["libc"]
 # Files between machines (ADR-0032). The daemon never links it.
 iskra-transfer = []
+iskra-version = []
 iskra-vt = ["memchr", "pkg-config", "png"]
 # `zstd` compresses Kitty image chunks for clients on a slow link (ADR-0028).
-iskra-server = ["calloop", "iskra-config", "iskra-nvim", "iskra-proto", "iskra-vt", "libc", "zstd"]
+iskra-server = [
+    "calloop",
+    "iskra-config",
+    "iskra-nvim",
+    "iskra-proto",
+    "iskra-version",
+    "iskra-vt",
+    "libc",
+    "zstd",
+]
 iskra-gui = [
     "bytemuck",
     "calloop",
@@ -54,6 +66,7 @@ iskra-gui = [
     "iskra-lua",
     "iskra-proto",
     "iskra-transfer",
+    "iskra-version",
     "iskra-vt",
     "libc",
     "pollster",
@@ -72,6 +85,7 @@ iskra-cli = [
     "iskra-nvim",
     "iskra-proto",
     "iskra-transfer",
+    "iskra-version",
     "libc",
     "serde_json",
 ]

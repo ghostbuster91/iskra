@@ -2685,6 +2685,7 @@ fn workspace_cli() -> std::path::PathBuf {
         "iskra-nvim/src",
         "iskra-lua/src",
         "iskra-transfer/src",
+        "iskra-version/src",
     ] {
         for entry in std::fs::read_dir(crates.join(src)).expect("the crate's sources") {
             let path = entry.expect("a source file").path();

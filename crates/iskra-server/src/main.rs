@@ -14,11 +14,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use iskra_config::default_config_path;
-use iskra_proto::default_socket_path;
 use iskra_proto::logs::{self, StderrLog};
+use iskra_proto::{PROTOCOL_VERSION, default_socket_path};
 use iskra_server::server::{ServerOptions, run_server_with_options};
 
 fn main() {
+    if iskra_version::requested() {
+        println!("{}", iskra_version::line("iskra-server", PROTOCOL_VERSION));
+        return;
+    }
+
     // Whoever started the daemon chose where `stderr` goes (ADR-0021); a panic is recorded there.
     logs::install_panic_hook("iskra-server", None);
     logs::announce("iskra-server");

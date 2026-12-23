@@ -712,7 +712,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra daemons stop (<vN|old> [--yes] | --list-targets)  Stop an older daemon and end its sessions (asks first), or list what it accepts\n  \
            iskra daemons prune                      Remove socket files of daemons that are gone\n  \
            iskra stdio [--socket PATH] [--no-spawn] Bridge stdin/stdout to the local iskra-server socket\n  \
-           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground\n\n\
+           iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground\n  \
+           iskra --version                          Print the release, commit and protocol version (also iskra-gui, iskra-server)\n\n\
            A <target> is a pane id (42 or %42), @focused, a tab name or slot, or session:tab.\n\
            @focused is the focused pane of this pane's session, or outside iskra of the window used last;\n\
            session:@focused is that session's. It also works wherever a pane id does (--pane, focus, swap, close-pane).";
@@ -1346,6 +1347,11 @@ fn run_ui_pick(socket: &Path, args: &[String]) {
 }
 
 fn main() {
+    if iskra_version::requested() {
+        println!("{}", iskra_version::line("iskra", PROTOCOL_VERSION));
+        return;
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let socket = default_socket_path();
 

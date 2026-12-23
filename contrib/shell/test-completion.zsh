@@ -70,6 +70,7 @@ check() {
 }
 
 check 'iskra equ' 'iskra equalize '
+check 'iskra --v' 'iskra --version '
 check 'iskra wt rem' 'iskra wt remove '
 check 'iskra wt remove f' 'iskra wt remove feat-auth '
 check 'iskra wt rm --force f' 'iskra wt rm --force feat-auth '

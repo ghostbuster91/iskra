@@ -66,6 +66,9 @@
 
             cargoLock.lockFile = ./Cargo.lock;
 
+            # For `--version`: the source here has no `.git` to read the commit from.
+            env.ISKRA_COMMIT = self.shortRev or self.dirtyShortRev or "";
+
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.patchelf
@@ -429,6 +432,16 @@
               test "$args" = "--plugin-dir ${pkg}/share/iskra/claude-plugin --plugin-dir $tui/share/iskra/tui-plugin -p hello"
               touch $out
             '';
+
+          # Each binary names its release and the commit the flake passed in, without a desktop.
+          version = pkgs.runCommand "iskra-version" { } ''
+            set -eu
+            for bin in iskra iskra-gui iskra-server; do
+              ${pkg}/bin/$bin --version | tee line
+              grep -qE "^$bin ${pkgs.lib.escapeRegex pkg.version} \\(${pkg.ISKRA_COMMIT}(, )?protocol v[0-9]+\\)\$" line
+            done
+            touch $out
+          '';
 
           # Presses Tab in a real zsh with the installed completion function.
           zsh-completion =

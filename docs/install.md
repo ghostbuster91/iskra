@@ -11,7 +11,7 @@ nix run github:ghostbuster91/iskra                        # the GUI
 nix run github:ghostbuster91/iskra#cli -- config init     # the `iskra` CLI
 ```
 
-Nix asks whether to use the [binary cache](#binary-cache); say yes and it downloads iskra instead of compiling it. Append `/v0.1.0` (or another tag) to the flake reference to pin a release. From a checkout, the same commands are `nix run .` and `nix run .#cli -- config init`.
+Nix asks whether to use the [binary cache](#binary-cache); say yes and it downloads iskra instead of compiling it. Append `/v0.2.0` (or another tag) to the flake reference to pin a release. From a checkout, the same commands are `nix run .` and `nix run .#cli -- config init`.
 
 Or add the flake to your system and install `packages.<system>.iskra`, which ships `iskra-gui`, `iskra-server`, the `iskra` CLI, a desktop entry, and the integrations under `$out/share/`. (`packages.<system>.cli` exposes just the `iskra` CLI from the same build, and `packages.<system>.claude-plugin` the Claude Code plugin directory.)
 
