@@ -11,7 +11,9 @@
 #   OSC 133;D;<rc>   command finished       (next precmd, with the exit status)
 #   OSC 7            cwd as file://host/path (on load and on every directory change)
 #
-# Load it from .zshrc, before or after the prompt theme (order doesn't matter):
+# iskra loads it by itself into the zsh a pane starts (`[terminal] shell_integration`). Load it from
+# .zshrc for the shells iskra does not start: over ssh, in a container, after `exec zsh`, in another
+# terminal. Both together are fine. Before or after the prompt theme, order doesn't matter:
 #   source /path/to/iskra.plugin.zsh
 # or as a plugin (oh-my-zsh / antidote / zinit / home-manager `programs.zsh.plugins`).
 #
@@ -70,8 +72,9 @@ _iskra_report_cwd() {
 
 # Run first in precmd so no other hook (prompt themes included) changes `$?` before we read it.
 precmd_functions=(_iskra_precmd ${precmd_functions:#_iskra_precmd})
-preexec_functions+=(_iskra_preexec)
-chpwd_functions+=(_iskra_report_cwd)
+# Not twice either, when a .zshrc carries its own copy of these hooks.
+preexec_functions=(${preexec_functions:#_iskra_preexec} _iskra_preexec)
+chpwd_functions=(${chpwd_functions:#_iskra_report_cwd} _iskra_report_cwd)
 
 autoload -Uz add-zle-hook-widget
 add-zle-hook-widget line-init _iskra_line_init

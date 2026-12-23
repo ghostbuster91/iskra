@@ -1,0 +1,41 @@
+# What iskra-server starts zsh with (ADR-0034): the server writes this file as `.zshenv`, next to
+# `iskra.plugin.zsh`, into a directory of its own and points ZDOTDIR there. It gives ZDOTDIR back
+# its value, reads the user's own .zshenv as zsh would have, and loads the plugin at the first
+# prompt, after every startup file and prompt theme. Not meant to be sourced by hand.
+
+typeset -g _iskra_dir=$ZDOTDIR
+
+# Set only when ZDOTDIR had a value, so an unset one stays unset.
+if (( ${+ISKRA_ZSH_ZDOTDIR} )); then
+  export ZDOTDIR=$ISKRA_ZSH_ZDOTDIR
+  unset ISKRA_ZSH_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+
+{
+  # It may set ZDOTDIR itself: zsh looks there for .zprofile, .zshrc and .zlogin.
+  [[ ! -r ${ZDOTDIR-$HOME}/.zshenv ]] || source ${ZDOTDIR-$HOME}/.zshenv
+} always {
+  if [[ -o interactive ]]; then
+    _iskra_first_prompt() {
+      emulate -L zsh -o no_aliases
+      local dir=$_iskra_dir
+      unset _iskra_dir
+      precmd_functions=(${precmd_functions:#_iskra_first_prompt})
+      unfunction _iskra_first_prompt
+      # A startup file loaded the plugin itself: its hooks are running already.
+      (( ${+_ISKRA_ZSH_LOADED} )) && return 0
+      [[ -r $dir/iskra.plugin.zsh ]] || return 0
+      source $dir/iskra.plugin.zsh
+      # This prompt's `precmd` is already under way, without the hook the plugin just added.
+      # The plugin adds none when ISKRA_SHELL_INTEGRATION=0.
+      (( ${+_ISKRA_ZSH_LOADED} )) && _iskra_precmd
+      return 0
+    }
+    typeset -ga precmd_functions
+    precmd_functions+=(_iskra_first_prompt)
+  else
+    unset _iskra_dir
+  fi
+}

@@ -3,7 +3,7 @@
 //!
 //! Compiled for this crate's tests and, for other crates, behind the `testing` feature.
 
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +21,35 @@ use crate::server::{ServerOptions, run_server_with_options};
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
+static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
+
+/// A home directory for the shells of a test, removed when dropped.
+pub struct TestHome(PathBuf);
+
+impl TestHome {
+    /// A home holding `files`: paths below it, and their contents.
+    pub fn with(files: &[(&str, &str)]) -> Self {
+        let n = NEXT_HOME.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("iskra-home-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, contents) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("below home")).expect("create home");
+            std::fs::write(&path, contents).expect("write startup file");
+        }
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// A running `iskra-server` with `/bin/sh` panes and the default configuration.
 ///
@@ -38,22 +67,44 @@ pub struct TestServer {
 impl TestServer {
     /// Start a server with the default configuration.
     pub fn start() -> Self {
-        Self::spawn(None)
+        Self::spawn(None, "/bin/sh")
+    }
+
+    /// Start a server whose panes run the real zsh with `toml` as the server's config file and
+    /// `home` as the shell's `$HOME`, so that it reads no startup file (and writes no history) of
+    /// whoever runs the test. Of the system's files only `/etc/zshenv` is read.
+    pub fn start_with_zsh(home: &TestHome, toml: &str) -> Self {
+        let shell = home.path().join("bin/zsh");
+        std::fs::create_dir_all(home.path().join("bin")).expect("create bin");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\nHOME='{}' exec zsh -o no_global_rcs \"$@\"\n",
+                home.path().display()
+            ),
+        )
+        .expect("write zsh wrapper");
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700))
+            .expect("make zsh wrapper executable");
+        Self::spawn(
+            Some(("config.toml", toml)),
+            shell.to_str().expect("UTF-8 temp dir"),
+        )
     }
 
     /// Start a server whose config file ([`Self::config_path`]) holds `toml`.
     pub fn start_with_config(toml: &str) -> Self {
-        Self::spawn(Some(("config.toml", toml)))
+        Self::spawn(Some(("config.toml", toml)), "/bin/sh")
     }
 
     /// Start a server told to use a `config.lua` holding `lua`, as a daemon iskra-gui starts
     /// for a Lua user is. It never evaluates it: it starts with the defaults, and a client sends
     /// the settings (ADR-0022).
     pub fn start_with_lua_config(lua: &str) -> Self {
-        Self::spawn(Some(("config.lua", lua)))
+        Self::spawn(Some(("config.lua", lua)), "/bin/sh")
     }
 
-    fn spawn(config: Option<(&str, &str)>) -> Self {
+    fn spawn(config: Option<(&str, &str)>, shell: &str) -> Self {
         let n = NEXT_SERVER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("iskra-test-{}-{n}", std::process::id()));
         // Left over from an earlier process that had the same pid.
@@ -71,7 +122,7 @@ impl TestServer {
         });
 
         let options = ServerOptions {
-            shell_override: Some("/bin/sh".to_string()),
+            shell_override: Some(shell.to_string()),
             config_path,
             runtime_dir: Some(dir.clone()),
             home: Some(dir.clone()),

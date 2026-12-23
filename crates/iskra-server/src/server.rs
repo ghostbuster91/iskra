@@ -49,6 +49,7 @@ use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
+use crate::shell::ShellFiles;
 use crate::status::ProgramStatusStore;
 use crate::turns::{DoneTurn, PaneTurns, TurnAt};
 use crate::view::{Hold, ScrolledView, ViewPlace};
@@ -670,6 +671,9 @@ struct ServerState {
     theme: Theme,
     scrollback_lines: usize,
     config_shell: Option<String>,
+    /// `[terminal] shell_integration`: new panes' shells load iskra's integration.
+    shell_integration: bool,
+    shell_files: ShellFiles,
     new_tab_cwd: NewTabCwd,
     /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left in its session.
     renumber_tabs: bool,
@@ -780,6 +784,8 @@ impl ServerState {
         let theme = wire_theme_to_vt(&cfg.wire_theme());
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
+        let shell_integration = cfg.terminal.shell_integration;
+        let shell_files = ShellFiles::beside(&socket_path);
         let new_tab_cwd = cfg.terminal.new_tab_cwd;
         let renumber_tabs = cfg.terminal.renumber_tabs;
         let graphics = graphics_options(&cfg.graphics);
@@ -793,6 +799,8 @@ impl ServerState {
             theme,
             scrollback_lines,
             config_shell,
+            shell_integration,
+            shell_files,
             new_tab_cwd,
             renumber_tabs,
             graphics,
@@ -4516,12 +4524,14 @@ impl ServerState {
             theme,
             scrollback_lines,
             shell,
+            shell_integration,
             new_tab_cwd,
             renumber_tabs,
             graphics,
             stall_after,
         } = settings;
         self.config_shell = shell;
+        self.shell_integration = shell_integration;
         self.new_tab_cwd = new_tab_cwd;
         self.renumber_tabs = renumber_tabs;
         self.set_stall_after(stall_after);
@@ -4690,6 +4700,14 @@ impl ServerState {
         if let Some(tid) = tab_id {
             env.push(("ISKRA_TAB", tid.0.to_string()));
         }
+        let started_as_shell = command.is_none_or(<[String]>::is_empty);
+        if started_as_shell && self.shell_integration {
+            let login_shell = std::env::var("SHELL").ok();
+            if let Some(shell) = prog_owned.as_deref().or(login_shell.as_deref()) {
+                let added = self.shell_files.env_for(shell, &env);
+                env.extend(added);
+            }
+        }
 
         let pty = Pty::spawn(&PtySpawnConfig {
             cols,
@@ -4722,7 +4740,7 @@ impl ServerState {
                 session_id,
                 tab_id,
                 pty,
-                started_as_shell: command.is_none_or(<[String]>::is_empty),
+                started_as_shell,
                 terminal,
                 cols,
                 rows,

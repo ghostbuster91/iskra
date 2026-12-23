@@ -44,6 +44,7 @@
 ---@class iskra.TerminalConfig
 ---@field scrollback_lines? integer Rows kept per pane; 0 keeps none.
 ---@field shell? string Unset: the login shell.
+---@field shell_integration? boolean Load iskra's integration into the zsh of new panes. Default true.
 ---@field new_tab_cwd? "session"|"pane"|"home" Where new tabs start when no explicit `cwd` is given.
 ---@field renumber_tabs? boolean Closing a tab renumbers the ones left to 1..N. Default true.
 

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 58;
+pub const PROTOCOL_VERSION: u32 = 59;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -808,6 +808,8 @@ pub struct WireServerConfig {
     pub scrollback_lines: u64,
     /// The shell new panes run; `None` is the user's login shell.
     pub shell: Option<String>,
+    /// `[terminal] shell_integration`: load iskra's integration into the shells of new panes.
+    pub shell_integration: bool,
     pub new_tab_cwd: WireNewTabCwd,
     /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left to `1..=N`.
     pub renumber_tabs: bool,

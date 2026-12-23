@@ -36,6 +36,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0031](0031-file-and-uri-opener-routing.md) | One Router for Opening Files and Addresses (`[open]`, `iskra open`) | Accepted |
 | [0032](0032-file-transfer-over-the-ssh-master.md) | File Transfer over the SSH Master (`iskra upload`, `iskra download`, Remote Paste) | Accepted |
 | [0033](0033-server-in-its-own-systemd-scope.md) | The Server Runs in Its Own Systemd Scope | Accepted |
+| [0034](0034-shell-integration-loaded-by-the-server.md) | The Server Loads iskra's Shell Integration | Accepted |
 
 Numbers 0007–0009 are unused.
 

@@ -8,6 +8,8 @@ use iskra_proto::{
     WireUiPromptKind, WireUiPromptResult,
 };
 
+use iskra_server::testing::TestHome;
+
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
 use crate::flash::{FlashMode, HintAction};
@@ -4868,6 +4870,27 @@ fn a_long_command_that_finishes_out_of_view_is_reported() {
     h.type_text(&marked("sleep 1.2", 0, "silenced"));
     h.wait_line("silenced");
     assert_eq!(notified(&h).len(), 1);
+}
+
+#[test]
+fn zsh_reports_its_commands_with_no_setup() {
+    // A plain zsh: nothing in its startup files knows about iskra.
+    let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+    let mut h = Harness::start_with_zsh(
+        "zsh_reports_its_commands_with_no_setup",
+        &home,
+        "[notifications]\ncommand_finished_after = \"1s\"\n",
+    );
+    h.edit_config("[notifications]\ncommand_finished_after = \"1s\"\n");
+    h.set_focus(false);
+    h.type_text("(sleep 1.2; exit 3)\n");
+    let summary = h.wait_until("the notification about the command", |_, effects| {
+        effects.iter().find_map(|e| match e {
+            PlatformEffect::Notify(n) => Some(n.summary.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(summary, "Command failed (exit 3)");
 }
 
 /// A file of escape sequences for a scenario's pane to `cat`, so it need not be typed. Returns its

@@ -31,6 +31,7 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 # "ctrl+shift+p" = "command_palette"      # "none" unbinds a default
 
 [terminal]
+shell_integration = true                  # load iskra's integration into the zsh of new panes (workflows §1.5)
 renumber_tabs = true                      # closing a tab renumbers the ones left; false keeps their numbers
 confirm_close = "running"                 # ask before closing a pane or tab: "running" (a program runs in it), "always", "never"
 

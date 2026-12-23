@@ -17,7 +17,7 @@ use iskra_config::Config;
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction};
-use iskra_server::testing::{TestServer, WAIT_TIMEOUT};
+use iskra_server::testing::{TestHome, TestServer, WAIT_TIMEOUT};
 use iskra_vt::Key;
 
 use super::{AppCore, AppInit};
@@ -79,6 +79,12 @@ impl Harness {
     /// [`Self::start`] with a server whose config file holds `toml`.
     pub fn start_with_server_config(name: &str, toml: &str) -> Self {
         Self::start_with_server(name, TestServer::start_with_config(toml))
+    }
+
+    /// [`Self::start_with_server_config`] with the real zsh in the panes, whose startup files are
+    /// those in `home`. Its prompt must end in `$ `, as the harness expects.
+    pub fn start_with_zsh(name: &str, home: &TestHome, toml: &str) -> Self {
+        Self::start_with_server(name, TestServer::start_with_zsh(home, toml))
     }
 
     fn start_with_server(name: &str, server: TestServer) -> Self {

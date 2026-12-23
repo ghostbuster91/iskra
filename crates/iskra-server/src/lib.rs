@@ -21,6 +21,7 @@ pub mod pane_caps;
 pub mod pty;
 pub mod rowcopy;
 pub mod server;
+mod shell;
 pub mod status;
 // A test fixture for other crates' tests; failing loudly is its job.
 #[cfg(any(test, feature = "testing"))]

@@ -90,11 +90,19 @@ wall-clock step doesn't move it. There is no global tick and nothing on the PTY 
 
 ## 1.5. Shell Integration (zsh)
 
+A pane that starts zsh loads iskra's integration by itself, after your own startup files and prompt
+theme, and without changing them ([ADR-0034](adr/0034-shell-integration-loaded-by-the-server.md)).
+`[terminal] shell_integration = false` turns that off for new panes.
+
 [contrib/shell/iskra.plugin.zsh](../contrib/shell/iskra.plugin.zsh) emits OSC 133 prompt marks
 (`A` prompt, `B` input, `C` output, `D;<exit>` finished) and OSC 7 (cwd). They drive prompt jumps,
 "send last command output", `iskra capture --last-output`, `pane.command_finished` exit codes and
 durations, the notification for a long command (below), and tab names. (Currently zsh is provided;
 bash and fish scripts are not shipped yet.)
+
+iskra only loads it into shells it starts itself. Load it from your `.zshrc` as well to have it over
+ssh, in a container, after `exec zsh` or in a zsh typed at a prompt, in other terminals, or when
+`/etc/zshenv` sets `ZDOTDIR`. Both together are fine: it loads once.
 
 ### Long commands that finish while you look elsewhere
 
@@ -104,6 +112,8 @@ when it ran in another tab, and a desktop notification when the window is unfocu
 whether the command failed, with its exit code, where it ran and for how long. The time is
 measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
 reports nothing. The same duration is the `duration_ms` of `pane.command_finished`.
+
+### Loading it yourself
 
 **Home Manager:**
 
@@ -138,7 +148,8 @@ source /path/to/iskra/contrib/shell/iskra.plugin.zsh
 ```
 
 Its `precmd` hook runs first, so it reads the real exit status even when a prompt theme (starship,
-p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading to turn it off.
+p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading to turn it off,
+also for the shells iskra loads it into.
 
 ### Tab completion
 
