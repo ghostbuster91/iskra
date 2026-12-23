@@ -641,6 +641,8 @@ pub struct TerminalConfig {
     /// Load iskra's shell integration (prompt marks, working directory) into the shells the daemon
     /// starts, where it knows how to: zsh (ADR-0034).
     pub shell_integration: bool,
+    /// The daemon saves its sessions, and opens them again when it starts (ADR-0036).
+    pub restore_sessions: bool,
     pub new_tab_cwd: NewTabCwd,
     /// Closing a tab renumbers the ones left to `1..=N`, so their numbers have no gaps. `false`
     /// leaves every tab the number it had.
@@ -654,6 +656,7 @@ impl Default for TerminalConfig {
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             shell: None,
             shell_integration: true,
+            restore_sessions: true,
             new_tab_cwd: NewTabCwd::Session,
             renumber_tabs: true,
             confirm_close: ConfirmClose::Running,
@@ -1019,6 +1022,7 @@ impl Config {
             scrollback_lines: self.terminal.scrollback_lines,
             shell: self.terminal.shell.clone(),
             shell_integration: self.terminal.shell_integration,
+            restore_sessions: self.terminal.restore_sessions,
             new_tab_cwd: self.terminal.new_tab_cwd,
             renumber_tabs: self.terminal.renumber_tabs,
             graphics: self.graphics,
@@ -1265,8 +1269,9 @@ impl Config {
 }
 
 /// What the daemon takes from a config: colors for terminal color queries, the scrollback limit,
-/// the shell new panes run and whether it gets iskra's integration, where new tabs start, whether closing a tab renumbers the rest, Kitty
-/// graphics and the agent stall timeout. A client that evaluated a
+/// the shell new panes run and whether it gets iskra's integration, whether sessions are restored,
+/// where new tabs start, whether closing a tab renumbers the rest, Kitty graphics and the agent
+/// stall timeout. A client that evaluated a
 /// `config.lua` sends it as `ClientMsg::ApplyServerConfig`, so the daemon never runs Lua
 /// (ADR-0022).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1276,6 +1281,7 @@ pub struct ServerSettings {
     pub scrollback_lines: usize,
     pub shell: Option<String>,
     pub shell_integration: bool,
+    pub restore_sessions: bool,
     pub new_tab_cwd: NewTabCwd,
     pub renumber_tabs: bool,
     pub graphics: GraphicsConfig,
@@ -1289,6 +1295,7 @@ impl ServerSettings {
             scrollback_lines: self.scrollback_lines as u64,
             shell: self.shell.clone(),
             shell_integration: self.shell_integration,
+            restore_sessions: self.restore_sessions,
             new_tab_cwd: self.new_tab_cwd.to_wire(),
             renumber_tabs: self.renumber_tabs,
             graphics: self.graphics.to_wire(),
@@ -1312,6 +1319,7 @@ impl ServerSettings {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             shell_integration: wire.shell_integration,
+            restore_sessions: wire.restore_sessions,
             new_tab_cwd: NewTabCwd::from_wire(wire.new_tab_cwd),
             renumber_tabs: wire.renumber_tabs,
             graphics: GraphicsConfig::from_wire(&wire.graphics),
@@ -1710,6 +1718,10 @@ fn parse_terminal_section(
             "shell_integration" => match v.as_bool() {
                 Some(b) => out.shell_integration = b,
                 None => warnings.push("`terminal.shell_integration` must be a boolean".to_string()),
+            },
+            "restore_sessions" => match v.as_bool() {
+                Some(b) => out.restore_sessions = b,
+                None => warnings.push("`terminal.restore_sessions` must be a boolean".to_string()),
             },
             "new_tab_cwd" => match v.as_str().and_then(NewTabCwd::parse) {
                 Some(mode) => out.new_tab_cwd = mode,
@@ -3289,6 +3301,7 @@ runs = "htop"
 new_tab_cwd = "home"
 renumber_tabs = false
 shell_integration = false
+restore_sessions = false
 
 [projects]
 dirs = ["~/workspace", "~/work"]
@@ -3323,6 +3336,7 @@ R = "set_session_cwd"
         assert_eq!(back.new_tab_cwd, NewTabCwd::Home);
         assert!(!back.renumber_tabs);
         assert!(!back.shell_integration);
+        assert!(!back.restore_sessions);
 
         let (_, bad_warnings) = Config::parse_toml(
             "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n",

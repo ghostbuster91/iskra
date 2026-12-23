@@ -60,6 +60,8 @@ impl Drop for TestHome {
 pub struct TestServer {
     dir: PathBuf,
     socket: PathBuf,
+    shell: String,
+    config: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -121,27 +123,74 @@ impl TestServer {
             path
         });
 
-        let options = ServerOptions {
-            shell_override: Some(shell.to_string()),
-            config_path,
-            runtime_dir: Some(dir.clone()),
-            home: Some(dir.clone()),
-            stderr_log: None,
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let thread = std::thread::spawn({
-            let socket = socket.clone();
-            let shutdown = shutdown.clone();
-            move || {
-                run_server_with_options(&socket, shutdown, options).expect("run_server");
-            }
-        });
-        Self {
+        let mut server = Self {
             dir,
             socket,
-            shutdown,
-            thread: Some(thread),
+            shell: shell.to_string(),
+            config: config_path,
+            shutdown: Arc::default(),
+            thread: None,
+        };
+        server.launch();
+        server
+    }
+
+    fn launch(&mut self) {
+        let options = {
+            let (shell, config, dir) = (self.shell.clone(), self.config.clone(), self.dir.clone());
+            let saved_sessions = self.saved_sessions_path();
+            move || ServerOptions {
+                shell_override: Some(shell.clone()),
+                config_path: config.clone(),
+                runtime_dir: Some(dir.clone()),
+                home: Some(dir.clone()),
+                stderr_log: None,
+                saved_sessions: Some(saved_sessions.clone()),
+            }
+        };
+        self.shutdown = Arc::new(AtomicBool::new(false));
+        self.thread = Some(std::thread::spawn({
+            let socket = self.socket.clone();
+            let shutdown = self.shutdown.clone();
+            move || {
+                let deadline = Instant::now() + WAIT_TIMEOUT;
+                loop {
+                    match run_server_with_options(&socket, shutdown.clone(), options()) {
+                        // After a restart: a pane that another test's server is starting in this
+                        // process has a copy of the last server's lock until its `exec`.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AddrInUse
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        ended => return ended.expect("run_server"),
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Stop the server as `SIGTERM` does and wait for it to end, with its directory kept.
+    pub fn shut_down(&mut self) {
+        self.stop();
+        if let Some(Err(panic)) = self.thread.take().map(JoinHandle::join) {
+            std::panic::resume_unwind(panic);
         }
+    }
+
+    /// Stop the server and start another in the same directory, as after a reboot.
+    pub fn restart(&mut self) {
+        if self.thread.is_some() {
+            self.shut_down();
+        }
+        self.launch();
+    }
+
+    /// Where the server saves its sessions.
+    pub fn saved_sessions_path(&self) -> PathBuf {
+        let file = iskra_proto::daemons::saved_sessions_file_name(&self.socket);
+        self.dir.join("sessions").join(file)
     }
 
     /// The server's private directory. It doubles as the runtime directory and home the server

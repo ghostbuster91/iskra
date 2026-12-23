@@ -28,6 +28,9 @@ scrollback_lines = 100000
 # Load iskra's shell integration into the zsh that new panes start: prompt jumps, the output of
 # the last command, exit codes and durations. Your startup files and prompt stay as they are.
 shell_integration = true
+# Open your sessions again when the daemon starts, after a reboot or an upgrade: their tabs and
+# splits, each with a shell in the directory it was in. `false` also forgets what was saved.
+restore_sessions = true
 # Where new tabs start when no explicit directory is given:
 #   "session"  the session's root directory when set, otherwise the focused pane's directory
 #   "pane"     always the focused pane's directory

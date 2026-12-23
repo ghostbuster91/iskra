@@ -460,6 +460,10 @@ fn stop(target: &str, yes: bool, current: &Path) {
         }
         // A daemon from before v60 ends on SIGTERM without unlinking its socket.
         let _ = std::fs::remove_file(&p.socket);
+        // Its sessions were to end, so the next daemon must not bring them back.
+        if let Some(saved) = iskra_proto::daemons::saved_sessions_path(&p.socket) {
+            let _ = std::fs::remove_file(saved);
+        }
         if already_gone {
             println!("iskra-server v{} (pid {pid}) already exited", p.version);
         } else {

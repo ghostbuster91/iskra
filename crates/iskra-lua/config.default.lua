@@ -56,6 +56,8 @@ return {
     -- shell = "/run/current-system/sw/bin/zsh",
     -- Load iskra's shell integration into the zsh that new panes start.
     shell_integration = true,
+    -- Open your sessions again when the daemon starts, after a reboot or an upgrade.
+    restore_sessions = true,
     -- "session" (use session root dir when set, else focused pane), "pane", or "home".
     new_tab_cwd = "session",
     -- Closing a tab renumbers the ones left (1, 2, 3 without 2 become 1, 2); false keeps 1, 3.

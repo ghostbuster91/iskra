@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use iskra_config::default_config_path;
+use iskra_proto::daemons::saved_sessions_path;
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{PROTOCOL_VERSION, default_socket_path};
 use iskra_server::server::{ServerOptions, run_server_with_options};
@@ -56,6 +57,7 @@ fn main() {
         config_path: Some(cfg_path),
         // Ours to look after only if `stderr` is the log a starter opened for this socket.
         stderr_log: logs::server_log_path(&path).and_then(StderrLog::at),
+        saved_sessions: saved_sessions_path(&path),
         ..ServerOptions::from_env()
     };
     if let Err(e) = run_server_with_options(&path, shutdown, options) {

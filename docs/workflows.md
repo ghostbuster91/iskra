@@ -297,6 +297,17 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
   A program's plugin starts the bridge in the background and has nothing to clean up:
   [contrib/yazi](../contrib/yazi/iskra.yazi/main.lua) does.
 
+### After a reboot
+
+The daemon opens your sessions again when it starts: tabs, splits, names and sizes as they were, and
+a shell in each pane's directory ([ADR-0036](adr/0036-sessions-restored-at-start.md)). Programs are
+not started again. It saves them every few seconds and when it stops, so a crash costs little, and a
+new version of iskra picks up what the old one left once that one has ended.
+
+`[terminal] restore_sessions = false` turns it off and forgets what was saved. The files are in
+`~/.local/state/iskra/sessions/`; the one last restored from is kept as `.previous`, and renaming it
+to `.json` while no daemon runs brings that arrangement back.
+
 ### Sessions left on an older daemon (`iskra daemons`)
 
 Each protocol version runs its own daemon on `server-v{N}.sock`. After an upgrade that bumps the

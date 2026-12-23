@@ -1,0 +1,728 @@
+//! Sessions that come back when the daemon starts again, after a reboot or an upgrade (ADR-0036):
+//! what is saved of them, and the file it is in.
+//!
+//! The file outlives protocol versions, so nothing in it is a wire type. A field added later needs
+//! `#[serde(default)]`; anything a build of today would misread needs a new [`FORMAT`].
+
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use iskra_proto::{PaneId, SplitAxis, WireViewport};
+use serde::{Deserialize, Serialize};
+
+use crate::layout::SplitNode;
+use crate::pty::PtyExitStatus;
+
+const FORMAT: u32 = 1;
+
+/// How often the sessions are compared with what was saved last.
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Nothing is saved for this long after a pane's program was killed, or may have been. At logout
+/// systemd ends the panes together with the daemon, and a layout without them must not replace the
+/// real one.
+const HOLD_AFTER_KILL: Duration = Duration::from_secs(5);
+
+/// How long after the last key a shell can take to end because of it.
+const LEAVING: Duration = Duration::from_secs(2);
+
+/// Whether a shell ended because the user left it (`exit`, Ctrl+D) and was not killed. zsh ends
+/// with exit code 1 on a hangup, as `exit` does after a command that failed; what tells them apart
+/// is that somebody typed the `exit`.
+pub(crate) fn shell_was_left(status: PtyExitStatus, since_input: Option<Duration>) -> bool {
+    match status.exit_code {
+        Some(0) => true,
+        Some(_) => since_input.is_some_and(|t| t < LEAVING),
+        None => false,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedFile {
+    format: u32,
+    /// Whose sessions these are: they are left alone while that daemon runs.
+    socket: PathBuf,
+    sessions: Vec<SavedSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedSession {
+    pub(crate) name: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) size_pinned: bool,
+    pub(crate) last_attached: u64,
+    pub(crate) viewport: SavedViewport,
+    /// Index into `tabs`.
+    pub(crate) active_tab: usize,
+    pub(crate) tabs: Vec<SavedTab>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedTab {
+    pub(crate) slot: usize,
+    /// Only a name the user gave; the others follow the directory.
+    pub(crate) name: Option<String>,
+    pub(crate) zoomed: bool,
+    /// Counted through `layout` from the first pane.
+    pub(crate) active_pane: usize,
+    pub(crate) layout: SavedNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SavedNode {
+    Pane {
+        cwd: Option<String>,
+    },
+    Split {
+        axis: SavedAxis,
+        /// Of the first part.
+        ratio: f32,
+        first: Box<SavedNode>,
+        second: Box<SavedNode>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SavedAxis {
+    LeftRight,
+    TopBottom,
+}
+
+/// The size the session had, so that its shells start with it. A window that attaches sets its own.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedViewport {
+    width_px: u32,
+    height_px: u32,
+    cell_width: u32,
+    cell_height: u32,
+    padding_px: u32,
+}
+
+impl From<WireViewport> for SavedViewport {
+    fn from(v: WireViewport) -> Self {
+        Self {
+            width_px: v.width_px,
+            height_px: v.height_px,
+            cell_width: v.cell_width,
+            cell_height: v.cell_height,
+            padding_px: v.padding_px,
+        }
+    }
+}
+
+impl From<SavedViewport> for WireViewport {
+    fn from(v: SavedViewport) -> Self {
+        Self {
+            width_px: v.width_px,
+            height_px: v.height_px,
+            cell_width: v.cell_width,
+            cell_height: v.cell_height,
+            padding_px: v.padding_px,
+        }
+        .sanitized()
+    }
+}
+
+impl SavedNode {
+    pub(crate) fn of(tree: &SplitNode, cwd: &impl Fn(PaneId) -> Option<String>) -> Self {
+        match tree {
+            SplitNode::Leaf(pane) => Self::Pane { cwd: cwd(*pane) },
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => Self::Split {
+                axis: match axis {
+                    SplitAxis::Horizontal => SavedAxis::LeftRight,
+                    SplitAxis::Vertical => SavedAxis::TopBottom,
+                },
+                ratio: *ratio,
+                first: Box::new(Self::of(first, cwd)),
+                second: Box::new(Self::of(second, cwd)),
+            },
+        }
+    }
+
+    /// The split tree, with a pane from `open` for each saved one, first to last. The space of one
+    /// that can't be opened goes to its neighbour.
+    pub(crate) fn build(
+        &self,
+        open: &mut impl FnMut(Option<&str>) -> Option<PaneId>,
+    ) -> Option<SplitNode> {
+        match self {
+            Self::Pane { cwd } => open(cwd.as_deref()).map(SplitNode::leaf),
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.build(open), second.build(open)) {
+                (Some(first), Some(second)) => Some(SplitNode::split_of(
+                    match axis {
+                        SavedAxis::LeftRight => SplitAxis::Horizontal,
+                        SavedAxis::TopBottom => SplitAxis::Vertical,
+                    },
+                    *ratio,
+                    first,
+                    second,
+                )),
+                (one, other) => one.or(other),
+            },
+        }
+    }
+}
+
+/// The file one daemon saves its sessions in.
+pub(crate) struct SessionStore {
+    file: PathBuf,
+    socket: PathBuf,
+    /// What the file holds; `None` until the first save.
+    saved: Option<Vec<SavedSession>>,
+    /// Files sessions were restored from, to be put aside once these are saved again.
+    restored_from: Vec<PathBuf>,
+    next_save: Instant,
+    held_until: Option<Instant>,
+    /// Writes on a thread of its own: a sync to disk can take long.
+    writer: Option<(mpsc::Sender<Save>, JoinHandle<()>)>,
+}
+
+struct Save {
+    file: PathBuf,
+    /// `None`: there are no sessions, so no file either.
+    contents: Option<Vec<u8>>,
+    put_aside: Vec<PathBuf>,
+}
+
+impl SessionStore {
+    pub(crate) fn new(file: PathBuf, socket: PathBuf) -> Self {
+        Self {
+            file,
+            socket,
+            saved: None,
+            restored_from: Vec::new(),
+            next_save: Instant::now() + SAVE_INTERVAL,
+            held_until: None,
+            writer: None,
+        }
+    }
+
+    /// The sessions to open again: this daemon's from its last run, and those of daemons of other
+    /// versions in the same directory that no longer run. Newest first.
+    pub(crate) fn load(&mut self) -> Vec<SavedSession> {
+        let Some(entries) = self.file.parent().and_then(|dir| dir.read_dir().ok()) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        files.sort_by(|a, b| b.cmp(a));
+        let mut sessions = Vec::new();
+        for (_, path) in files {
+            let saved = match read(&path) {
+                Ok(saved) => saved,
+                Err(e) => {
+                    eprintln!("iskra-server: sessions in {}: {e}", path.display());
+                    continue;
+                }
+            };
+            let ours = saved.socket == self.socket;
+            let left_by_another = saved.socket.parent() == self.socket.parent()
+                && UnixStream::connect(&saved.socket).is_err();
+            if ours || left_by_another {
+                sessions.extend(saved.sessions);
+                self.restored_from.push(path);
+            }
+        }
+        sessions
+    }
+
+    /// The program of a pane was killed, or may have been.
+    pub(crate) fn pane_was_killed(&mut self, now: Instant) {
+        self.held_until = Some(now + HOLD_AFTER_KILL);
+    }
+
+    /// A pane is gone: save without it in this turn of the loop, unless that has to wait.
+    pub(crate) fn save_soon(&mut self) {
+        self.next_save = Instant::now();
+    }
+
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_save && !self.is_held(now)
+    }
+
+    pub(crate) fn is_held(&self, now: Instant) -> bool {
+        self.held_until.is_some_and(|until| now < until)
+    }
+
+    /// Save `sessions`, if they are not what the file holds already.
+    pub(crate) fn save(&mut self, sessions: Vec<SavedSession>, now: Instant) {
+        self.next_save = now + SAVE_INTERVAL;
+        if self.saved.as_ref() == Some(&sessions) {
+            return;
+        }
+        let contents = if sessions.is_empty() {
+            None
+        } else {
+            let file = SavedFile {
+                format: FORMAT,
+                socket: self.socket.clone(),
+                sessions: sessions.clone(),
+            };
+            match serde_json::to_vec_pretty(&file) {
+                Ok(json) => Some(json),
+                Err(e) => {
+                    eprintln!("iskra-server: sessions not saved: {e}");
+                    return;
+                }
+            }
+        };
+        let save = Save {
+            file: self.file.clone(),
+            contents,
+            put_aside: std::mem::take(&mut self.restored_from),
+        };
+        if self
+            .writer()
+            .is_some_and(|writer| writer.send(save).is_ok())
+        {
+            self.saved = Some(sessions);
+        }
+    }
+
+    fn writer(&mut self) -> Option<&mpsc::Sender<Save>> {
+        if self.writer.is_none() {
+            let (tx, rx) = mpsc::channel::<Save>();
+            let thread = std::thread::Builder::new()
+                .name("iskra-save".to_string())
+                .spawn(move || {
+                    for save in rx {
+                        if let Err(e) = save.write() {
+                            eprintln!(
+                                "iskra-server: sessions not saved in {}: {e}",
+                                save.file.display()
+                            );
+                        }
+                    }
+                })
+                .inspect_err(|e| eprintln!("iskra-server: sessions not saved: {e}"))
+                .ok()?;
+            self.writer = Some((tx, thread));
+        }
+        self.writer.as_ref().map(|(tx, _)| tx)
+    }
+
+    /// Wait until everything is written.
+    pub(crate) fn finish(&mut self) {
+        if let Some((tx, thread)) = self.writer.take() {
+            drop(tx);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Save {
+    /// At every point there is a file with the sessions in it, so a crash does not lose them.
+    fn write(&self) -> io::Result<()> {
+        // Kept, once: with a shell that does not start, say, restored sessions are gone at once.
+        // A second name for ours, which stays in place until the new one takes it over.
+        let ours = self.put_aside.iter().find(|p| **p == self.file);
+        if let Some(ours) = ours {
+            let previous = ours.with_extension("previous");
+            remove_if_there(&previous)?;
+            std::fs::hard_link(ours, &previous)?;
+        }
+        match &self.contents {
+            Some(contents) => self.replace(contents)?,
+            None => remove_if_there(&self.file)?,
+        }
+        for other in self.put_aside.iter().filter(|p| **p != self.file) {
+            std::fs::rename(other, other.with_extension("previous"))?;
+        }
+        Ok(())
+    }
+
+    fn replace(&self, contents: &[u8]) -> io::Result<()> {
+        if let Some(dir) = self.file.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        // Renamed into place when it is on the disk, so a crash leaves the old one or the new one.
+        let tmp = self.file.with_extension("new");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &self.file)
+    }
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn read(path: &Path) -> io::Result<SavedFile> {
+    /// Read first, by itself: the rest of another format may look like anything.
+    #[derive(Deserialize)]
+    struct Header {
+        format: u32,
+    }
+    let contents = std::fs::read(path)?;
+    let Header { format } = serde_json::from_slice(&contents)?;
+    if format != FORMAT {
+        return Err(io::Error::other(format!(
+            "written by another version of iskra (format {format})"
+        )));
+    }
+    Ok(serde_json::from_slice(&contents)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+    use iskra_proto::{ClientMsg, RequestId, ServerMsg, WireReply, WireRequest};
+
+    use super::*;
+    use crate::testing::{TestServer, wait_until};
+
+    fn request(srv: &TestServer, request: WireRequest) -> WireReply {
+        let mut ctl = srv.connect();
+        let id = RequestId(1);
+        write_frame_blocking(&mut ctl, &ClientMsg::Request { id, request }).expect("send");
+        match read_frame_blocking(&mut ctl).expect("read") {
+            Some(ServerMsg::Reply { reply, .. }) => reply,
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
+
+    fn created(reply: WireReply) -> PaneId {
+        match reply {
+            WireReply::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        }
+    }
+
+    fn new_session(srv: &TestServer, name: &str, cwd: Option<&Path>, hidden: bool) -> PaneId {
+        created(request(
+            srv,
+            WireRequest::NewSession {
+                name: name.to_string(),
+                cols: 120,
+                rows: 40,
+                cwd: cwd.map(|d| d.display().to_string()),
+                command: Vec::new(),
+                env: Vec::new(),
+                pinned: false,
+                hidden,
+            },
+        ))
+    }
+
+    fn split(srv: &TestServer, pane: PaneId, axis: SplitAxis, ratio: f32, cwd: &Path) -> PaneId {
+        created(request(
+            srv,
+            WireRequest::SplitPane {
+                session: None,
+                pane: Some(pane),
+                axis,
+                ratio,
+                cwd: Some(cwd.display().to_string()),
+                command: None,
+                env: Vec::new(),
+                focus: true,
+            },
+        ))
+    }
+
+    /// What a user sees of the sessions, by line: the tabs with their number and name, and the
+    /// directory of each pane. `*` is an active tab or pane, `z` a zoomed tab.
+    fn describe(srv: &TestServer) -> Vec<String> {
+        let WireReply::Overview(mut sessions) = request(srv, WireRequest::GetOverview) else {
+            panic!("expected the overview");
+        };
+        sessions.sort_by(|a, b| a.name.cmp(&b.name));
+        let mark = |on: bool, mark: &'static str| if on { mark } else { "" };
+        let mut lines = Vec::new();
+        for s in &sessions {
+            lines.push(format!("{} {}x{} {:?}", s.name, s.cols, s.rows, s.cwd));
+            for t in &s.tabs {
+                let panes: Vec<String> = t
+                    .panes
+                    .iter()
+                    .map(|p| {
+                        let cwd = p.cwd.as_deref().unwrap_or("?");
+                        let dir = cwd.rsplit('/').next().unwrap_or(cwd);
+                        format!("{dir}{}", mark(p.id == t.active_pane, "*"))
+                    })
+                    .collect();
+                lines.push(format!(
+                    "{}:{}{}{} {}",
+                    t.index,
+                    t.name,
+                    mark(t.active, "*"),
+                    mark(t.zoomed, "z"),
+                    panes.join(" ")
+                ));
+            }
+        }
+        lines
+    }
+
+    fn saved(srv: &TestServer) -> Vec<SavedSession> {
+        read(&srv.saved_sessions_path()).expect("saved").sessions
+    }
+
+    /// Directories `a`, `b` and `c` in the server's own.
+    fn dirs(srv: &TestServer) -> [PathBuf; 3] {
+        ["a", "b", "c"].map(|name| {
+            let dir = srv.dir().join(name);
+            std::fs::create_dir_all(&dir).expect("create dir");
+            dir
+        })
+    }
+
+    #[test]
+    fn sessions_come_back_with_their_tabs_splits_and_directories() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let [a, b, c] = dirs(&srv);
+        let first = new_session(&srv, "work", Some(&a), false);
+        let right = split(&srv, first, SplitAxis::Horizontal, 0.7, &b);
+        split(&srv, right, SplitAxis::Vertical, 0.25, &c);
+        request(&srv, WireRequest::FocusPane { pane: right });
+        request(
+            &srv,
+            WireRequest::NewTab {
+                session: Some("work".to_string()),
+                name: Some("logs".to_string()),
+                cwd: Some(c.display().to_string()),
+                command: None,
+                env: Vec::new(),
+                focus: false,
+            },
+        );
+        let mut ctl = srv.connect();
+        let zoom = ClientMsg::ToggleZoom {
+            session: Some("work".to_string()),
+        };
+        write_frame_blocking(&mut ctl, &zoom).expect("send");
+        wait_until("the tab to be zoomed", || {
+            describe(&srv)
+                .iter()
+                .any(|l| l.contains("*z "))
+                .then_some(())
+        });
+        new_session(&srv, "other", Some(&b), false);
+        new_session(&srv, "harness", Some(&b), true);
+
+        let root = srv.dir().display().to_string();
+        let expected = [
+            format!("other 120x40 {:?}", Some(format!("{root}/b"))),
+            "1:b* b*".to_string(),
+            format!("work 120x40 {:?}", Some(format!("{root}/a"))),
+            "1:b*z a b* c".to_string(),
+            "2:logs c*".to_string(),
+        ];
+        srv.restart();
+        assert_eq!(describe(&srv), expected);
+        let before = saved(&srv);
+        assert_eq!(before.len(), 2);
+
+        // Again, with nothing lost on the way: the splits have the sizes they had.
+        srv.restart();
+        assert_eq!(describe(&srv), expected);
+        srv.shut_down();
+        assert_eq!(saved(&srv), before);
+        let SavedNode::Split { ratio, second, .. } = &before[0].tabs[0].layout else {
+            panic!("expected a split: {before:?}");
+        };
+        assert_eq!(*ratio, 0.7);
+        assert!(matches!(**second, SavedNode::Split { ratio, .. } if ratio == 0.25));
+
+        // The panes run shells, in those directories.
+        srv.restart();
+        let WireReply::Overview(sessions) = request(&srv, WireRequest::GetOverview) else {
+            panic!("expected the overview");
+        };
+        let work = sessions.iter().find(|s| s.name == "work").expect("work");
+        let pane = work.tabs[1].active_pane;
+        let msg = ClientMsg::SendText {
+            pane,
+            text: "echo in:$PWD:$ISKRA_SESSION\n".to_string(),
+            refuse_if_waiting: false,
+            bracketed: false,
+            require_bracketed: false,
+        };
+        write_frame_blocking(&mut srv.connect(), &msg).expect("send");
+        srv.wait_capture_contains(pane, "/c:work");
+    }
+
+    /// Type `line` into the focused pane of the one session, and wait until that pane is gone.
+    fn end_focused_pane(srv: &TestServer, line: &str) {
+        let WireReply::Overview(sessions) = request(srv, WireRequest::GetOverview) else {
+            panic!("expected the overview");
+        };
+        let pane = sessions[0].focused_pane;
+        let msg = ClientMsg::SendText {
+            pane,
+            text: format!("{line}\n"),
+            refuse_if_waiting: false,
+            bracketed: false,
+            require_bracketed: false,
+        };
+        write_frame_blocking(&mut srv.connect(), &msg).expect("send");
+        wait_until("the pane to end", || {
+            let WireReply::Overview(sessions) = request(srv, WireRequest::GetOverview) else {
+                panic!("expected the overview");
+            };
+            let mut panes = sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.panes);
+            panes.all(|p| p.id != pane).then_some(())
+        });
+    }
+
+    #[test]
+    fn panes_killed_with_the_daemon_come_back_and_those_the_user_left_do_not() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let [a, b, c] = dirs(&srv);
+        let first = new_session(&srv, "work", Some(&a), false);
+        let second = split(&srv, first, SplitAxis::Horizontal, 0.5, &b);
+        split(&srv, second, SplitAxis::Vertical, 0.5, &c);
+        srv.restart();
+        assert_eq!(describe(&srv)[1], "1:c* a b c*");
+
+        // Every shell is killed moments before the daemon ends, as at logout.
+        for _ in 0..3 {
+            end_focused_pane(&srv, "kill -HUP $$");
+        }
+        assert!(describe(&srv).is_empty());
+        srv.restart();
+        assert_eq!(describe(&srv)[1], "1:c* a b c*");
+
+        // One the user left is out of the file at once, not when the daemon stops; also after a
+        // command that failed, which the shell passes on as its own exit code.
+        for (line, left) in [("exit", 2), ("false; exit", 1)] {
+            end_focused_pane(&srv, line);
+            wait_until("the layout to be saved without it", || {
+                let sessions = saved(&srv);
+                let layout = &sessions.first()?.tabs[0].layout;
+                let mut panes = 0;
+                layout.build(&mut |_| {
+                    panes += 1;
+                    Some(PaneId(panes))
+                });
+                (panes == left).then_some(())
+            });
+        }
+        srv.restart();
+        assert_eq!(describe(&srv).len(), 2);
+
+        // And one that was closed from outside.
+        request(
+            &srv,
+            WireRequest::ClosePane {
+                session: Some("work".to_string()),
+                pane: None,
+                if_idle: false,
+            },
+        );
+        srv.restart();
+        assert!(describe(&srv).is_empty());
+    }
+
+    #[test]
+    fn a_shell_was_left_when_it_ended_well_or_right_after_a_key() {
+        let code = |code| PtyExitStatus {
+            exit_code: Some(code),
+            signal: None,
+        };
+        let hangup = PtyExitStatus {
+            exit_code: None,
+            signal: Some(libc::SIGHUP),
+        };
+        let (now, earlier) = (Some(Duration::ZERO), Some(Duration::from_secs(60)));
+        assert!(shell_was_left(code(0), None));
+        assert!(shell_was_left(code(1), now));
+        // What zsh does on a hangup.
+        assert!(!shell_was_left(code(1), earlier));
+        assert!(!shell_was_left(code(1), None));
+        assert!(!shell_was_left(hangup, now));
+    }
+
+    #[test]
+    fn a_new_version_takes_over_from_a_daemon_that_is_gone_but_not_from_a_running_one() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let [a, ..] = dirs(&srv);
+        new_session(&srv, "mine", Some(&a), false);
+        srv.shut_down();
+
+        let mine = srv.saved_sessions_path();
+        let dir = mine.parent().expect("a directory").to_path_buf();
+        let leave = |socket: &Path, name: &str| {
+            let mut file = read(&mine).expect("saved");
+            file.sessions[0].name = name.to_string();
+            file.socket = socket.to_path_buf();
+            let path = dir.join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_vec(&file).expect("json")).expect("write");
+            path
+        };
+        let gone = leave(&srv.dir().join("server-v1.sock"), "gone");
+        let running_socket = srv.dir().join("server-v2.sock");
+        let _running = UnixListener::bind(&running_socket).expect("bind");
+        let running = leave(&running_socket, "running");
+        let elsewhere = leave(Path::new("/nowhere/server-v1.sock"), "elsewhere");
+        std::fs::write(dir.join("broken.json"), "{").expect("write");
+        std::fs::write(dir.join("later.json"), "{\"format\": 99, \"x\": []}").expect("write");
+
+        srv.restart();
+        let names: Vec<String> = describe(&srv).into_iter().step_by(2).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].starts_with("gone ") && names[1].starts_with("mine "));
+
+        // Both are this daemon's now. What it read stays beside it, once.
+        srv.shut_down();
+        assert_eq!(saved(&srv).len(), 2);
+        assert!(!gone.exists() && gone.with_extension("previous").exists());
+        assert!(mine.with_extension("previous").exists());
+        assert!(running.exists() && elsewhere.exists());
+    }
+
+    #[test]
+    fn turned_off_nothing_is_saved_and_what_was_saved_is_forgotten() {
+        let mut srv = TestServer::start_with_config("");
+        drop(srv.connect());
+        let [a, ..] = dirs(&srv);
+        new_session(&srv, "work", Some(&a), false);
+        srv.shut_down();
+        assert!(srv.saved_sessions_path().exists());
+
+        std::fs::write(srv.config_path(), "[terminal]\nrestore_sessions = false\n")
+            .expect("write config");
+        srv.restart();
+        assert!(describe(&srv).is_empty());
+        new_session(&srv, "work", Some(&a), false);
+        srv.shut_down();
+        assert!(!srv.saved_sessions_path().exists());
+    }
+}

@@ -32,6 +32,7 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 
 [terminal]
 shell_integration = true                  # load iskra's integration into the zsh of new panes (workflows §1.5)
+restore_sessions = true                   # open your sessions again after a reboot (workflows, "After a reboot")
 renumber_tabs = true                      # closing a tab renumbers the ones left; false keeps their numbers
 confirm_close = "running"                 # ask before closing a pane or tab: "running" (a program runs in it), "always", "never"
 

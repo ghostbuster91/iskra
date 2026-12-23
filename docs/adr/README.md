@@ -38,6 +38,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0033](0033-server-in-its-own-systemd-scope.md) | The Server Runs in Its Own Systemd Scope | Accepted |
 | [0034](0034-shell-integration-loaded-by-the-server.md) | The Server Loads iskra's Shell Integration | Accepted |
 | [0035](0035-time-marks.md) | Time Marks Come From the Server and Are Switched in the Window | Accepted |
+| [0036](0036-sessions-restored-at-start.md) | The Daemon Opens Its Sessions Again When It Starts | Accepted |
 
 Numbers 0007–0009 are unused.
 

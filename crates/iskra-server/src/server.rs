@@ -49,6 +49,7 @@ use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtySpawnConfig};
+use crate::restore::{SavedNode, SavedSession, SavedTab, SessionStore, shell_was_left};
 use crate::rowcopy::RowShadow;
 use crate::shell::ShellFiles;
 use crate::status::ProgramStatusStore;
@@ -244,6 +245,8 @@ struct Pane {
     last_status_report: Option<Instant>,
     /// When the shell marked the start of the command now running (`OSC 133;C`).
     command_started: Option<Instant>,
+    /// When a client last typed into it.
+    last_input: Option<Instant>,
     /// When the shell's commands ran, and on which rows.
     commands: PaneCommands,
     perf: PanePerf,
@@ -703,6 +706,9 @@ struct ServerState {
     config_shell: Option<String>,
     /// `[terminal] shell_integration`: new panes' shells load iskra's integration.
     shell_integration: bool,
+    /// `[terminal] restore_sessions`: keep `session_store` up to date.
+    restore_sessions: bool,
+    session_store: Option<SessionStore>,
     shell_files: ShellFiles,
     new_tab_cwd: NewTabCwd,
     /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left in its session.
@@ -779,6 +785,7 @@ impl ServerState {
             runtime_dir,
             home,
             stderr_log,
+            saved_sessions,
         } = options;
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
             .map(|v| !v.is_empty() && v != "0")
@@ -815,6 +822,8 @@ impl ServerState {
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
         let shell_integration = cfg.terminal.shell_integration;
+        let restore_sessions = cfg.terminal.restore_sessions;
+        let session_store = saved_sessions.map(|file| SessionStore::new(file, socket_path.clone()));
         let shell_files = ShellFiles::beside(&socket_path);
         let new_tab_cwd = cfg.terminal.new_tab_cwd;
         let renumber_tabs = cfg.terminal.renumber_tabs;
@@ -830,6 +839,8 @@ impl ServerState {
             scrollback_lines,
             config_shell,
             shell_integration,
+            restore_sessions,
+            session_store,
             shell_files,
             new_tab_cwd,
             renumber_tabs,
@@ -2951,6 +2962,7 @@ impl ServerState {
                 }
                 let bytes = p.terminal.encode_key(&wire_to_key_input(&event));
                 if !bytes.is_empty() {
+                    p.last_input = Some(Instant::now());
                     if !p.pty.queue_write(&bytes) {
                         self.send_to_client(
                             client_id,
@@ -3985,6 +3997,7 @@ impl ServerState {
                         reason: "bracketed_paste_disabled".to_string(),
                     };
                 }
+                p.last_input = Some(Instant::now());
                 let queued = if bracketed || require_bracketed {
                     // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
                     let encoded = p.terminal.encode_paste(&text);
@@ -4108,6 +4121,7 @@ impl ServerState {
         }
         if let Some(p) = self.panes.get_mut(&pane) {
             p.pty.queue_write(&self.key_encode_scratch);
+            p.last_input = Some(Instant::now());
             p.immediate_flush_requested = true;
             if self.debug_render {
                 p.perf.key_inputs += 1;
@@ -4555,6 +4569,7 @@ impl ServerState {
             scrollback_lines,
             shell,
             shell_integration,
+            restore_sessions,
             new_tab_cwd,
             renumber_tabs,
             graphics,
@@ -4562,6 +4577,7 @@ impl ServerState {
         } = settings;
         self.config_shell = shell;
         self.shell_integration = shell_integration;
+        self.restore_sessions = restore_sessions;
         self.new_tab_cwd = new_tab_cwd;
         self.renumber_tabs = renumber_tabs;
         self.set_stall_after(stall_after);
@@ -4757,7 +4773,7 @@ impl ServerState {
                 if state.handle_pty_readable(pane_id) {
                     Ok(PostAction::Continue)
                 } else {
-                    state.handle_pane_exited(pane_id);
+                    state.handle_pane_ended(pane_id);
                     Ok(PostAction::Remove)
                 }
             })
@@ -4795,6 +4811,7 @@ impl ServerState {
                 stall_timer: None,
                 last_status_report: None,
                 command_started: None,
+                last_input: None,
                 commands: PaneCommands::default(),
                 perf: PanePerf::default(),
             },
@@ -4958,6 +4975,203 @@ impl ServerState {
             cwd: initial_cwd,
         });
         Ok(session_id)
+    }
+
+    /// The sessions as [`Self::restore_sessions`] opens them again. Hidden ones belong to whoever
+    /// started them, and a popup is over with its program.
+    fn sessions_to_save(&self) -> Vec<SavedSession> {
+        if !self.restore_sessions {
+            return Vec::new();
+        }
+        let mut sessions: Vec<&Session> = self.sessions.values().filter(|s| !s.hidden).collect();
+        sessions.sort_by_key(|s| s.id.0);
+        sessions
+            .into_iter()
+            .map(|s| SavedSession {
+                name: s.name.clone(),
+                cwd: s.cwd.clone(),
+                size_pinned: s.size_pinned,
+                last_attached: s.last_attached,
+                viewport: s.viewport.into(),
+                active_tab: s.active_tab_idx,
+                tabs: s
+                    .tabs
+                    .iter()
+                    .map(|t| SavedTab {
+                        slot: t.slot,
+                        name: t.custom_name.then(|| t.name.clone()),
+                        zoomed: t.zoomed,
+                        active_pane: t
+                            .tree
+                            .panes()
+                            .iter()
+                            .position(|&p| p == t.active_pane)
+                            .unwrap_or(0),
+                        layout: SavedNode::of(&t.tree, &|pane| self.pane_cwd(pane)),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn save_sessions(&mut self, now: Instant) {
+        if self.session_store.as_ref().is_some_and(|s| s.is_due(now)) {
+            let sessions = self.sessions_to_save();
+            if let Some(store) = &mut self.session_store {
+                store.save(sessions, now);
+            }
+        }
+    }
+
+    /// The daemon is about to end. Panes that ended just before it did so for the same reason, so
+    /// what was saved with them still in it stays.
+    fn save_sessions_last(&mut self) {
+        let now = Instant::now();
+        if self.session_store.as_ref().is_some_and(|s| !s.is_held(now)) {
+            let sessions = self.sessions_to_save();
+            if let Some(store) = &mut self.session_store {
+                store.save(sessions, now);
+            }
+        }
+        if let Some(store) = &mut self.session_store {
+            store.finish();
+        }
+    }
+
+    /// Open the sessions saved by the last daemon again (ADR-0036).
+    fn restore_sessions(&mut self) {
+        if !self.restore_sessions {
+            return;
+        }
+        let Some(store) = &mut self.session_store else {
+            return;
+        };
+        for saved in store.load() {
+            let name = saved.name.clone();
+            // The newest of the same name was first.
+            if self.sessions.values().any(|s| s.name == name) {
+                continue;
+            }
+            if let Err(e) = self.restore_session(saved) {
+                eprintln!("iskra-server: session `{name}` not restored: {e}");
+            }
+        }
+    }
+
+    fn restore_session(&mut self, saved: SavedSession) -> io::Result<()> {
+        validate_session_name(&saved.name).map_err(io::Error::other)?;
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::other(format!(
+                "session limit ({MAX_SESSIONS}) reached"
+            )));
+        }
+        let viewport = WireViewport::from(saved.viewport);
+        let session_id = SessionId(self.next_session_id);
+        self.next_session_id += 1;
+        let mut tabs: Vec<Tab> = Vec::new();
+        let mut active_tab_idx = 0;
+        for (i, saved_tab) in saved.tabs.iter().enumerate() {
+            if let Some(tab) = self.restore_tab(session_id, &saved.name, viewport, saved_tab) {
+                if i <= saved.active_tab {
+                    active_tab_idx = tabs.len();
+                }
+                let lowest = tabs.last().map_or(1, |t: &Tab| t.slot + 1);
+                tabs.push(Tab {
+                    slot: tab.slot.max(lowest),
+                    ..tab
+                });
+            }
+        }
+        if tabs.is_empty() {
+            return Err(io::Error::other("none of its panes could be opened"));
+        }
+        self.next_attach_seq = self
+            .next_attach_seq
+            .max(saved.last_attached.saturating_add(1));
+        self.sessions.insert(
+            session_id,
+            Session {
+                id: session_id,
+                name: saved.name,
+                cwd: sanitize_session_cwd(saved.cwd).unwrap_or_default(),
+                tabs,
+                active_tab_idx,
+                floating: None,
+                viewport,
+                window_focused: true,
+                size_pinned: saved.size_pinned,
+                hidden: false,
+                last_attached: saved.last_attached,
+                theme_override: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// A tab with a shell in each of its panes, or `None` when none could be started.
+    fn restore_tab(
+        &mut self,
+        session_id: SessionId,
+        session_name: &str,
+        viewport: WireViewport,
+        saved: &SavedTab,
+    ) -> Option<Tab> {
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        // Where each pane goes, numbered in the order they are opened in.
+        let mut count = 0;
+        let numbered = saved.layout.build(&mut |_| {
+            count += 1;
+            Some(PaneId(count - 1))
+        })?;
+        let bounds = viewport.bounds();
+        let mut areas: HashMap<PaneId, PxRect> =
+            numbered.compute_rects(bounds).into_iter().collect();
+        if saved.zoomed {
+            areas.insert(PaneId(saved.active_pane as u64), bounds);
+        }
+        let (cell_width_px, cell_height_px) = viewport.cell_px();
+
+        let mut opened: Vec<Option<PaneId>> = Vec::new();
+        let tree = saved.layout.build(&mut |cwd| {
+            let area = areas.get(&PaneId(opened.len() as u64)).copied();
+            let (cols, rows) = viewport.grid(area.unwrap_or(bounds));
+            let pane = self
+                .spawn_pane(
+                    session_id,
+                    session_name,
+                    Some(tab_id),
+                    cols,
+                    rows,
+                    cell_width_px,
+                    cell_height_px,
+                    PaneSpawn {
+                        cwd,
+                        ..PaneSpawn::default()
+                    },
+                )
+                .inspect_err(|e| eprintln!("iskra-server: a pane was not restored: {e}"))
+                .ok();
+            opened.push(pane);
+            pane
+        })?;
+        let active_pane = opened
+            .get(saved.active_pane)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| tree.first_pane());
+        let custom_name = saved.name.clone().filter(|n| is_valid_tab_name(n));
+        Some(Tab {
+            id: tab_id,
+            slot: saved.slot,
+            custom_name: custom_name.is_some(),
+            name: custom_name
+                .or_else(|| tab_name_from_cwd(&self.pane_cwd(active_pane)?))
+                .unwrap_or_else(|| saved.slot.to_string()),
+            zoomed: saved.zoomed && tree.pane_count() > 1,
+            tree,
+            active_pane,
+        })
     }
 
     fn add_tab(
@@ -7399,6 +7613,26 @@ impl ServerState {
         self.targets_scratch = targets;
     }
 
+    /// A pane's program ended by itself, as opposed to a pane somebody closed.
+    fn handle_pane_ended(&mut self, pane_id: PaneId) {
+        if let Some(store) = &mut self.session_store
+            && let Some(pane) = self.panes.get_mut(&pane_id)
+            && pane.tab_id.is_some()
+        {
+            let now = Instant::now();
+            let since_input = pane.last_input.map(|t| now.duration_since(t));
+            let left_by_user = pane.started_as_shell
+                && pane
+                    .pty
+                    .reap_soon()
+                    .is_some_and(|status| shell_was_left(status, since_input));
+            if !left_by_user {
+                store.pane_was_killed(now);
+            }
+        }
+        self.handle_pane_exited(pane_id);
+    }
+
     fn handle_pane_exited(&mut self, pane_id: PaneId) {
         if self.dirty_panes.remove(&pane_id) {
             self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
@@ -7406,6 +7640,9 @@ impl ServerState {
         let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
         };
+        if let Some(store) = &mut self.session_store {
+            store.save_soon();
+        }
         self.drop_views_of_pane(pane_id);
         for client in self.clients.values_mut() {
             client.listed_outputs.remove(&pane_id);
@@ -7791,7 +8028,7 @@ impl ServerState {
             if self.panes.contains_key(&pid) {
                 let _ = self.handle_pty_readable(pid);
             }
-            self.handle_pane_exited(pid);
+            self.handle_pane_ended(pid);
         }
         if !cwd_check_panes.is_empty() {
             let mut changed_sessions = HashSet::new();
@@ -8038,11 +8275,13 @@ pub struct ServerOptions {
     /// The log file this process's `stderr` is, when its starter gave it one (ADR-0021). The
     /// daemon keeps it bounded while it runs. `None`: `stderr` is left alone.
     pub stderr_log: Option<StderrLog>,
+    /// The file to save the sessions in, and to restore them from. `None`: neither.
+    pub saved_sessions: Option<PathBuf>,
 }
 
 impl ServerOptions {
     /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
-    /// override, and no log to look after.
+    /// override, no log to look after, and no sessions saved.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
@@ -8050,6 +8289,7 @@ impl ServerOptions {
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             home: std::env::var_os("HOME").map(PathBuf::from),
             stderr_log: None,
+            saved_sessions: None,
         }
     }
 }
@@ -8241,6 +8481,8 @@ pub fn run_server_with_options(
         .map_err(|e| io::Error::other(e.to_string()))?;
 
     let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), options);
+    // Before the first client is answered: it finds the session it attaches to.
+    state.restore_sessions();
 
     while !shutdown.load(Ordering::Relaxed) {
         let timeout = state.next_dispatch_timeout(Instant::now());
@@ -8255,7 +8497,9 @@ pub fn run_server_with_options(
         state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();
         state.broadcast_dirty_panes(now);
+        state.save_sessions(now);
     }
+    state.save_sessions_last();
 
     Ok(())
 }

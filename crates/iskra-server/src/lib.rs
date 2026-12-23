@@ -20,6 +20,7 @@ pub mod nvim;
 pub mod outputs;
 pub mod pane_caps;
 pub mod pty;
+mod restore;
 pub mod rowcopy;
 pub mod server;
 mod shell;

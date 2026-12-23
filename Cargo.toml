@@ -55,6 +55,8 @@ iskra-server = [
     "iskra-version",
     "iskra-vt",
     "libc",
+    "serde",
+    "serde_json",
     "zstd",
 ]
 iskra-gui = [
