@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 59;
+pub const PROTOCOL_VERSION: u32 = 60;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1323,6 +1323,30 @@ pub struct WireFrameUpdate {
     /// Always `Some` when `full` is `true`. Every referenced image is delivered via
     /// `ServerMsg::ImageData` before the update that first references it.
     pub placements: Option<Vec<WirePlacement>>,
+    /// When the shell commands visible in this pane's viewport ran, newest first, as far as the
+    /// shell marks them (`OSC 133`). `None` and `Some(vec![])` as for `placements`.
+    pub command_times: Option<Vec<WireCommandTime>>,
+}
+
+/// When a shell command ran, for the row its prompt starts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCommandTime {
+    /// Viewport row.
+    pub row: u16,
+    /// Unix time in milliseconds, on the server's clock.
+    pub started_ms: u64,
+    pub outcome: WireCommandOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireCommandOutcome {
+    Running,
+    Finished {
+        duration_ms: u64,
+        exit_code: Option<i32>,
+    },
+    /// The shell came back to a prompt without saying how the command ended.
+    Unknown,
 }
 
 /// Maximum pixel payload bytes carried by a single `ServerMsg::ImageData` chunk.
@@ -2885,6 +2909,14 @@ mod tests {
             dirty_row_count: 0,
             rows_blob: Vec::new(),
             placements: Some(vec![placement]),
+            command_times: Some(vec![WireCommandTime {
+                row: 3,
+                started_ms: 1_798_052_357_754,
+                outcome: WireCommandOutcome::Finished {
+                    duration_ms: 2300,
+                    exit_code: Some(-1),
+                },
+            }]),
         });
         let mut wire = Vec::new();
         encode_frame(&msg, &mut wire).unwrap();

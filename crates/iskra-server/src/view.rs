@@ -7,6 +7,7 @@
 
 use iskra_vt::{CursorState, DirtyFrame, MarkId, Rgb, Scrollbar, Terminal};
 
+use crate::commands::SentTimes;
 use crate::kitty::PaneKitty;
 use crate::rowcopy::RowShadow;
 
@@ -68,20 +69,29 @@ pub(crate) struct ScrolledView {
     pub(crate) shadow: RowShadow,
     /// The Kitty placements the client holds for the pane.
     pub(crate) kitty: PaneKitty,
+    /// The command times the client holds for the pane.
+    pub(crate) times: SentTimes,
     pub(crate) hold: Hold,
     sent: Option<SentHeader>,
 }
 
 impl ScrolledView {
     /// A view with its top on the absolute screen row `top`, for a client that holds the rows
-    /// in `shadow` and the placements in `kitty`.
-    pub(crate) fn new(term: &mut Terminal, top: u64, shadow: RowShadow, kitty: PaneKitty) -> Self {
+    /// in `shadow`, the placements in `kitty` and the command times in `times`.
+    pub(crate) fn new(
+        term: &mut Terminal,
+        top: u64,
+        shadow: RowShadow,
+        kitty: PaneKitty,
+        times: SentTimes,
+    ) -> Self {
         Self {
             mark: term.mark_screen_row(top),
             top_row: top,
             alternate: term.is_alternate_screen(),
             shadow,
             kitty,
+            times,
             hold: Hold::Free,
             sent: None,
         }

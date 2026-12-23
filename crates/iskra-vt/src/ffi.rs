@@ -655,6 +655,10 @@ unsafe extern "C" {
         tag: c_int,
         out_point: *mut GhosttyPointCoordinate,
     ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_snapshot(
+        tracked: GhosttyTrackedGridRef,
+        out_ref: *mut GhosttyGridRef,
+    ) -> GhosttyResult;
     pub fn ghostty_terminal_grid_ref(
         terminal: GhosttyTerminal,
         point: GhosttyPoint,

@@ -197,6 +197,8 @@ pub fn extract(
 
 #[cfg(test)]
 mod tests {
+    use iskra_vt::TerminalEvent;
+
     use super::*;
 
     fn run(term: &mut Terminal, command: &str, output: &str) {
@@ -206,6 +208,14 @@ mod tests {
             )
             .as_bytes(),
         );
+        // The server takes the events and with them the marks they hold.
+        for event in term.take_events() {
+            if let TerminalEvent::PromptStarted { mark: Some(mark) }
+            | TerminalEvent::CommandStarted { mark: Some(mark) } = event
+            {
+                term.release_mark(mark);
+            }
+        }
     }
 
     fn label(output: WirePastOutput) -> String {

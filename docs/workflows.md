@@ -104,6 +104,22 @@ iskra only loads it into shells it starts itself. Load it from your `.zshrc` as 
 ssh, in a container, after `exec zsh` or in a zsh typed at a prompt, in other terminals, or when
 `/etc/zshenv` sets `ZDOTDIR`. Both together are fine: it loads once.
 
+### Time marks
+
+`Ctrl+b t` shows when each command ran, how long it took and how it failed, at the right edge of its
+pane ([ADR-0035](adr/0035-time-marks.md)):
+
+```text
+~/work/iskra                                         19:59:16 · 2.3s · exit 3
+$ cargo test
+```
+
+It works for commands that already ran, since iskra keeps the times either way, and also in the
+scrollback. The label is not part of the text: it never covers any, and it is not copied. A command
+still running says `running`, and one from another day has its date. `[window] time_marks = true`
+shows them from the start, `toggle_time_marks` binds another key. With them on, a clock in the
+prompt (`right_format = "$time"` in starship) says nothing new.
+
 ### Long commands that finish while you look elsewhere
 
 A command that ran for `[notifications] command_finished_after` (10 s by default, `"off"` to turn

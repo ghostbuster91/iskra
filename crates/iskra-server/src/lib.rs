@@ -11,6 +11,7 @@
     clippy::unreachable
 )]
 
+mod commands;
 pub mod convert;
 pub mod inbox;
 pub mod kitty;

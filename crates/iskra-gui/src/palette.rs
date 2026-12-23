@@ -1425,6 +1425,12 @@ fn build_command_palette_entries(
         PaletteAction::Local(LocalAction::DisconnectHost),
     );
 
+    push(
+        "Pane: Toggle Time Marks".to_string(),
+        l("t"),
+        PaletteAction::Local(LocalAction::ToggleTimeMarks),
+    );
+
     // Agent Sidebar
     push(
         "Sidebar: Toggle Agent Sidebar".to_string(),

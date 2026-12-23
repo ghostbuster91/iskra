@@ -12,8 +12,8 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
-    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireImageLayer,
-    WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
+    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
+    WireImageLayer, WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
 };
 use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
 use raw_window_handle::{
@@ -35,6 +35,7 @@ use crate::sidebar::{
     format_elapsed,
 };
 use crate::text::{ATLAS_SIZE, AtlasEntry, PositionedGlyph, TextEngine};
+use crate::time_marks::time_marks;
 use crate::titlebar::{Decorations, TitlebarButton};
 
 const KIND_SOLID: u32 = 0;
@@ -182,6 +183,10 @@ pub struct SceneChrome<'a> {
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     /// Kitty graphics placements per visible pane (viewport-relative).
     pub pane_placements: &'a HashMap<PaneId, Vec<WirePlacement>>,
+    /// When the commands in each visible pane ran; `None` while time marks are off.
+    pub command_times: Option<&'a HashMap<PaneId, Vec<WireCommandTime>>>,
+    /// Wall-clock now (Unix ms), set while time marks are on.
+    pub local_now_ms: u64,
     pub rename_prompt: Option<&'a str>,
     /// Active "swap with…" picker: labels drawn over the active tab's panes.
     pub pane_pick: Option<&'a PanePick>,
@@ -1941,6 +1946,40 @@ impl GpuRenderer {
         }
     }
 
+    /// When each command on screen ran, at the right edge of `p` (ADR-0035).
+    fn emit_time_marks(
+        instances: &mut Vec<Instance>,
+        text: &mut TextEngine,
+        chrome: &SceneChrome<'_>,
+        p: &PanePlacement,
+        frame: &Frame,
+        origin: (f32, f32),
+    ) {
+        let Some(times) = chrome.command_times.and_then(|t| t.get(&p.pane)) else {
+            return;
+        };
+        let cell = text.metrics();
+        let mut glyphs = Vec::new();
+        for mark in time_marks(times, frame, p.cols, chrome.local_now_ms) {
+            if mark.row >= p.rows {
+                continue;
+            }
+            let color = if mark.failed {
+                chrome.chrome_colors.status_error
+            } else {
+                chrome.chrome_colors.overlay_muted_fg
+            };
+            // A label's font advance is not exactly a cell, so it is placed by its right edge.
+            let end = origin.0 + f32::from(p.cols.min(frame.cols)) * cell.width;
+            let pos = (
+                end - text.measure_label(&mark.text, false),
+                origin.1 + f32::from(mark.row) * cell.height,
+            );
+            text.shape_label(&mark.text, pos, false, color, &mut glyphs);
+        }
+        instances.extend(glyphs.iter().map(Instance::glyph));
+    }
+
     fn emit_border(
         instances: &mut Vec<Instance>,
         x: f32,
@@ -2385,6 +2424,18 @@ impl GpuRenderer {
                                 self.pane_cache.remove(&p.pane);
                             }
                         }
+                    }
+
+                    // Outside the pane's cache: it is drawn from more than the pane's frame.
+                    if let Some(frame) = frames.get(&p.pane) {
+                        Self::emit_time_marks(
+                            &mut self.instances,
+                            text,
+                            chrome,
+                            p,
+                            frame,
+                            (ox, oy),
+                        );
                     }
 
                     // Subtle dim veil on inactive tiled panes when split.
@@ -3254,6 +3305,14 @@ impl GpuRenderer {
                                 textures: &self.gpu_images,
                                 marks: &mut self.image_marks,
                             },
+                        );
+                        Self::emit_time_marks(
+                            &mut self.instances,
+                            text,
+                            chrome,
+                            pop,
+                            frame,
+                            (ox, oy),
                         );
                     }
                     if matches!(

@@ -40,6 +40,7 @@
 ---@field width? integer At least 240.
 ---@field height? integer At least 160.
 ---@field titlebar? boolean
+---@field time_marks? boolean Show when each shell command ran, from the start. Default false.
 
 ---@class iskra.TerminalConfig
 ---@field scrollback_lines? integer Rows kept per pane; 0 keeps none.

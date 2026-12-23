@@ -25,10 +25,10 @@ use iskra_lua::{
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus,
-    WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireHostOp, WireImageEncoding,
-    WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireNote, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
-    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind, WireHostOp,
+    WireImageEncoding, WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton,
+    WireMouseEvent, WireNote, WirePassthrough, WirePlacement, WireProgressState, WireReply,
+    WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -76,6 +76,7 @@ use crate::sidebar::{
     tab_agent_pane,
 };
 use crate::text::TextEngine;
+use crate::time_marks::{TimeMark, time_marks};
 use crate::titlebar::{
     DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
     ResizeEdge, TitlebarButton,
@@ -513,6 +514,10 @@ pub struct AppCore {
     pub pane_mouse_tracking: HashMap<PaneId, bool>,
     /// Kitty graphics placements per visible pane (replaced whenever the server sends `Some`).
     pub pane_placements: HashMap<PaneId, Vec<WirePlacement>>,
+    /// When the commands visible in each pane ran (replaced whenever the server sends `Some`).
+    pub pane_command_times: HashMap<PaneId, Vec<WireCommandTime>>,
+    /// Whether this window shows them (`[window] time_marks`, `toggle_time_marks`).
+    pub show_time_marks: bool,
     /// Reassembles `ImageData` chunks; drained into GPU textures at draw time.
     pub images: ImageAssembler,
     pub fallback_frame: Frame,
@@ -875,6 +880,8 @@ impl AppCore {
             pane_scrollbars: HashMap::new(),
             pane_mouse_tracking: HashMap::new(),
             pane_placements: HashMap::new(),
+            pane_command_times: HashMap::new(),
+            show_time_marks: config.window.time_marks,
             images: ImageAssembler::default(),
             fallback_frame,
             tab_hitboxes: Vec::new(),
@@ -1277,6 +1284,11 @@ impl AppCore {
                         self.titlebar_hover = None;
                         self.titlebar_pressed = None;
                     }
+                }
+
+                // Any other edit leaves the marks as the user toggled them.
+                if new_cfg.window.time_marks != self.config.window.time_marks {
+                    self.show_time_marks = new_cfg.window.time_marks;
                 }
 
                 self.config = new_cfg;
@@ -1951,6 +1963,24 @@ impl AppCore {
             if changed {
                 self.send_to(id, &ClientMsg::SubscribeOverview { enabled: wanted });
             }
+        }
+    }
+
+    /// Show or hide when each command ran. The server sends that either way, so commands that ran
+    /// while it was hidden are labelled too.
+    fn toggle_time_marks(&mut self) {
+        self.show_time_marks = !self.show_time_marks;
+        let body = if self.show_time_marks { "On" } else { "Off" };
+        self.show_toast("Time marks", body, Duration::from_millis(1200));
+        self.request_redraw();
+    }
+
+    /// The time marks drawn on `pane` now.
+    pub fn time_marks(&self, pane: PaneId) -> Vec<TimeMark> {
+        let times = self.pane_command_times.get(&pane);
+        match (self.show_time_marks, times, self.frames.get(&pane)) {
+            (true, Some(times), Some(frame)) => time_marks(times, frame, frame.cols, unix_now_ms()),
+            _ => Vec::new(),
         }
     }
 
@@ -2955,6 +2985,12 @@ impl AppCore {
             config: &self.config,
             pane_scrollbars: &self.pane_scrollbars,
             pane_placements: &self.pane_placements,
+            command_times: self.show_time_marks.then_some(&self.pane_command_times),
+            local_now_ms: if self.show_time_marks {
+                unix_now_ms()
+            } else {
+                0
+            },
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             pane_pick: self.pane_pick.as_ref(),
             attention_tabs: &self.attention_tabs,
@@ -3422,6 +3458,7 @@ impl AppCore {
                 self.last_title.clear();
                 self.images.clear();
                 self.pane_placements.clear();
+                self.pane_command_times.clear();
                 self.set_window_title(initial_window_title(&self.session_name, self.shown_host()));
                 self.sync_sidebar_overview();
                 self.sync_overview_subscription();
@@ -3482,6 +3519,8 @@ impl AppCore {
                 self.pane_mouse_tracking
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_placements
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_command_times
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_progress
                     .retain(|pid, _| visible_ids.contains(&pid.0));
@@ -3787,6 +3826,9 @@ impl AppCore {
                         self.pane_placements.insert(pane_id, p);
                     }
                     None => {}
+                }
+                if let Some(times) = upd.command_times.take() {
+                    self.pane_command_times.insert(pane_id, times);
                 }
                 if upd.seq != 0 {
                     self.pending_frame_ack = Some(upd.seq);
@@ -6703,6 +6745,9 @@ impl AppCore {
                         }
                     }
                 }
+            }
+            LocalAction::ToggleTimeMarks if action == WireKeyAction::Press => {
+                self.toggle_time_marks();
             }
             LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
                 self.toggle_sidebar();

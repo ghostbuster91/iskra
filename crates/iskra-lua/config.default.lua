@@ -46,6 +46,8 @@ return {
     height = 680,
     -- Window title bar (drawn by iskra on compositors without server-side decorations).
     titlebar = true,
+    -- Show when each shell command ran at the right edge of its pane (Ctrl+b t switches it).
+    time_marks = false,
   },
 
   terminal = {

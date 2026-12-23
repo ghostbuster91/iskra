@@ -16,6 +16,9 @@ height = 680
 # Window title bar (drawn by iskra on compositors without server-side decorations,
 # e.g. GNOME). `false` hides it, and asks KDE & co. to drop theirs too.
 titlebar = true
+# Show when each shell command ran, how long it took and how it failed, at the right edge of its
+# pane. `toggle_time_marks` (Ctrl+b t) switches it in a window. Needs the shell integration.
+time_marks = false
 
 [terminal]
 # Rows of scrollback per pane; 0 keeps none. The daemon only uses memory for rows that were
@@ -93,6 +96,7 @@ leader = "ctrl+b"
 # "s" = "flash_jump"
 # "/" = "search_scrollback"
 # "u" = "hints"
+# "t" = "toggle_time_marks"
 # "b" = "toggle_sidebar"
 # "B" = "focus_sidebar"
 # "q" = "close_sidebar"                  # not bound by default; does nothing when it is closed

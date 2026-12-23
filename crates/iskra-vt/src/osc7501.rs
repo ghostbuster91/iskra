@@ -388,7 +388,7 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
     })
 }
 
-/// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;C` and `OSC 133;D`,
+/// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;A`, `;C` and `;D`,
 /// `ESC c` (RIS),
 /// `CSI ? 2026 l` (synchronized output end), and `CSI ? 2048 h/l` (in-band resize reporting).
 /// All protocols share one SIMD `memchr2` pass over PTY output so non-escape bytes and unrelated
@@ -422,15 +422,17 @@ enum OscKind {
     #[default]
     Osc7501,
     Osc7502,
+    Osc133A,
     Osc133C,
     Osc133D,
 }
 
-/// Where an `OSC 7502` `begin` or `end` ended inside the chunk passed to [`Osc7501Scanner::feed`],
-/// so the terminal can mark the cursor row at exactly that point of the stream.
+/// Where an `OSC 7502` `begin` or `end`, or an `OSC 133;A` or `;C`, ended inside the chunk passed
+/// to [`Osc7501Scanner::feed`], so the terminal can mark the cursor row at exactly that point of
+/// the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TurnMarkAt {
-    /// Index of the `TerminalEvent::AgentTurn` begin/end event in the event vector.
+    /// Index of the event that takes the mark in the event vector.
     pub event_index: usize,
     /// Byte offset just past the sequence terminator.
     pub offset: usize,
@@ -449,9 +451,9 @@ enum Osc7501Phase {
     OscStart,
     /// Matched `'7'`, matching `"7501;"` / `"7502;"` at index `1..5`.
     Prefix750x(u8),
-    /// Matched `'1'`, matching `"133;"` at index `1..4`, then `C` or `D`.
+    /// Matched `'1'`, matching `"133;"` at index `1..4`, then `A`, `C` or `D`.
     Prefix133(u8),
-    /// Immediately after `"133;C"` or `"133;D"`: expects terminator (`BEL`/`ST`/`0x9c`) or `';'`.
+    /// Immediately after `"133;A"`, `"133;C"` or `"133;D"`: expects terminator (`BEL`/`ST`/`0x9c`) or `';'`.
     Osc133AfterMark,
     /// Collecting payload until BEL (`0x07`), ST (`ESC \`), or 8-bit ST (`0x9c`).
     Payload,
@@ -779,11 +781,11 @@ impl Osc7501Scanner {
                 Osc7501Phase::Prefix133(idx) => {
                     let b = bytes[pos];
                     pos += 1;
-                    if idx as usize == Self::PREFIX_133.len() && matches!(b, b'C' | b'D') {
-                        self.kind = if b == b'C' {
-                            OscKind::Osc133C
-                        } else {
-                            OscKind::Osc133D
+                    if idx as usize == Self::PREFIX_133.len() && matches!(b, b'A' | b'C' | b'D') {
+                        self.kind = match b {
+                            b'A' => OscKind::Osc133A,
+                            b'C' => OscKind::Osc133C,
+                            _ => OscKind::Osc133D,
                         };
                         self.payload.clear();
                         self.overflowed = false;
@@ -820,7 +822,7 @@ impl Osc7501Scanner {
                         self.seq_bytes = 1;
                     } else {
                         pos += 1;
-                        // Not a valid `133;C` / `133;D` command (e.g. `133;DX`).
+                        // Not a valid `133;A` / `133;C` / `133;D` command (e.g. `133;DX`).
                         self.reset();
                     }
                 }
@@ -839,7 +841,7 @@ impl Osc7501Scanner {
                         let chunk = &bytes[start..pos];
                         if self.kind == OscKind::Osc133C {
                             // `OSC 133;C` carries no payload we use; skip buffering it.
-                        } else if self.kind == OscKind::Osc133D {
+                        } else if matches!(self.kind, OscKind::Osc133A | OscKind::Osc133D) {
                             // Keep the leading prefix (which carries the exit code) even when
                             // extra OSC 133 key=value metadata exceeds `MAX_OSC133_PAYLOAD_BYTES`.
                             let remaining = crate::osc133::MAX_OSC133_PAYLOAD_BYTES
@@ -920,8 +922,21 @@ impl Osc7501Scanner {
         pty_writes: &mut Vec<Vec<u8>>,
         turn_marks: &mut Vec<TurnMarkAt>,
     ) {
-        if self.kind == OscKind::Osc133C {
-            out.push(TerminalEvent::CommandStarted);
+        if self.kind == OscKind::Osc133C
+            || (self.kind == OscKind::Osc133A && crate::osc133::starts_prompt(&self.payload))
+        {
+            turn_marks.push(TurnMarkAt {
+                event_index: out.len(),
+                offset: end_offset,
+            });
+            out.push(if self.kind == OscKind::Osc133C {
+                TerminalEvent::CommandStarted { mark: None }
+            } else {
+                TerminalEvent::PromptStarted { mark: None }
+            });
+            return;
+        }
+        if self.kind == OscKind::Osc133A {
             return;
         }
         if self.kind == OscKind::Osc133D {

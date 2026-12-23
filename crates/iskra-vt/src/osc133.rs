@@ -1,8 +1,9 @@
-//! Zero-overhead streaming scanner for `OSC 133;C` (command started) and `OSC 133;D` (command
-//! finished) sequences.
+//! `OSC 133;A` (prompt starts), `OSC 133;C` (command started) and `OSC 133;D` (command finished).
 //!
 //! Wire formats per the FinalTerm / Ghostty / Kitty / WezTerm shell integration spec:
 //! ```text
+//! ESC ] 133 ; A ST
+//! ESC ] 133 ; A ; <key>=<value>... ST
 //! ESC ] 133 ; C ST
 //! ESC ] 133 ; C ; <key>=<value>... ST
 //! ESC ] 133 ; D ST
@@ -13,6 +14,15 @@
 
 /// Upper bound on an `OSC 133;D...` payload we buffer (extra key/value params rarely exceed ~64 B).
 pub const MAX_OSC133_PAYLOAD_BYTES: usize = 256;
+
+/// Whether an `OSC 133;A` with this payload starts a new prompt. `k=` names other kinds: a
+/// continuation line (`c`, `s`) or a right prompt (`r`) belongs to the prompt before it.
+pub(crate) fn starts_prompt(payload: &[u8]) -> bool {
+    payload
+        .split(|&b| b == b';')
+        .filter_map(|param| param.strip_prefix(b"k="))
+        .all(|kind| kind == b"i")
+}
 
 /// Parse the optional payload following `OSC 133;D` (`""`, `";0"`, `";127;aid=42"`, `";err=1"`).
 pub fn parse_command_finished_payload(payload: &str) -> Option<i32> {
@@ -75,8 +85,11 @@ mod tests {
         feed(b"\x1b]133;D;127;aid=99\x07");
         // 8-bit OSC/ST framing with err= parameter.
         feed(b"\x9d133;D;;err=2\x9c");
-        // Prompt marks and malformed `133;DX` / `133;CX` must be ignored.
-        feed(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;CX\x07\x1b]133;DX;0\x07");
+        // Input marks and malformed `133;DX` / `133;CX` must be ignored, as well as prompts that
+        // continue another one.
+        feed(b"\x1b]133;B\x07\x1b]133;CX\x07\x1b]133;DX;0\x07\x1b]133;A;k=s\x07");
+        // A prompt start, bare and with metadata.
+        feed(b"\x1b]133;A\x07\x1b]133;A;aid=7;k=i\x07");
         // A command start: bare, and split across chunks with metadata longer than is kept.
         feed(b"\x1b]133;C\x07");
         feed(b"\x1b]133");
@@ -98,8 +111,10 @@ mod tests {
                     exit_code: Some(127),
                 },
                 TerminalEvent::CommandFinished { exit_code: Some(2) },
-                TerminalEvent::CommandStarted,
-                TerminalEvent::CommandStarted,
+                TerminalEvent::PromptStarted { mark: None },
+                TerminalEvent::PromptStarted { mark: None },
+                TerminalEvent::CommandStarted { mark: None },
+                TerminalEvent::CommandStarted { mark: None },
                 TerminalEvent::CommandFinished {
                     exit_code: Some(42),
                 },

@@ -37,6 +37,7 @@ use iskra_vt::{
     TurnMessage,
 };
 
+use crate::commands::{PaneCommands, SentTimes};
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
@@ -243,18 +244,24 @@ struct Pane {
     last_status_report: Option<Instant>,
     /// When the shell marked the start of the command now running (`OSC 133;C`).
     command_started: Option<Instant>,
+    /// When the shell's commands ran, and on which rows.
+    commands: PaneCommands,
     perf: PanePerf,
+}
+
+/// What changed on a pane's live screen, for the clients that follow it.
+struct LiveChange {
+    dirty: DirtyFrame,
+    placements: Option<Vec<iskra_proto::WirePlacement>>,
+    command_times: Option<Vec<iskra_proto::WireCommandTime>>,
 }
 
 impl Pane {
     /// Snapshot what changed on the live screen since its last snapshot (every row with
     /// `forced_full`), planned against the shared `RowShadow`: the rows to send every follower,
-    /// and the placements if those changed. `None` when nothing did. The caller commits the
+    /// and the placements and command times if those changed. `None` when nothing did. The caller commits the
     /// frame with `row_shadow.commit_owned` once it is encoded.
-    fn snapshot_live(
-        &mut self,
-        forced_full: bool,
-    ) -> Option<(DirtyFrame, Option<Vec<iskra_proto::WirePlacement>>)> {
+    fn snapshot_live(&mut self, forced_full: bool) -> Option<LiveChange> {
         // After a scrolled view borrowed the viewport every row is snapshotted, and `RowShadow`
         // finds the ones that changed.
         let snapshot_full = forced_full || std::mem::take(&mut self.live_stale);
@@ -262,15 +269,38 @@ impl Pane {
         let placements = self
             .kitty
             .refresh(&mut self.terminal, dirty.is_some(), forced_full);
+        self.commands.check_prompt(&mut self.terminal);
+        let visible = self.commands.visible(&self.terminal);
+        let command_times = self.commands.sent.update(visible, forced_full);
         let mut dirty = match dirty {
             Some(dirty) => dirty,
-            // Placement-only change (e.g. image retransmitted under an existing placement):
-            // ship a row-less header update instead of a full snapshot.
-            None if placements.is_some() => self.terminal.snapshot_header(),
+            // Only placements (e.g. image retransmitted under an existing placement) or command
+            // times changed: ship a row-less header update instead of a full snapshot.
+            None if placements.is_some() || command_times.is_some() => {
+                self.terminal.snapshot_header()
+            }
             None => return None,
         };
         self.row_shadow.plan(&mut dirty, forced_full);
-        Some((dirty, placements))
+        Some(LiveChange {
+            dirty,
+            placements,
+            command_times,
+        })
+    }
+
+    /// What a client holds of the pane when its own scrolled view begins: a viewer was sent the
+    /// shared frames until then, anyone else nothing.
+    fn held_by_client(&self, viewing: bool) -> (RowShadow, PaneKitty, SentTimes) {
+        if viewing {
+            (
+                self.row_shadow.fork(),
+                self.kitty.fork(),
+                self.commands.sent.clone(),
+            )
+        } else {
+            Default::default()
+        }
     }
 
     /// Rows where agent turns start, sorted: stops for prompt jumps besides OSC 133 prompts.
@@ -4159,12 +4189,8 @@ impl ServerState {
             None => {
                 // A viewer was sent the pane's shared frames until now, so it holds the rows
                 // and placements those describe. Anyone else holds nothing.
-                let (shadow, kitty) = if viewing {
-                    (pane.row_shadow.fork(), pane.kitty.fork())
-                } else {
-                    (RowShadow::default(), PaneKitty::default())
-                };
-                let view = ScrolledView::new(&mut pane.terminal, target, shadow, kitty);
+                let (shadow, kitty, times) = pane.held_by_client(viewing);
+                let view = ScrolledView::new(&mut pane.terminal, target, shadow, kitty, times);
                 client.scrolled.insert(pane_id, view);
                 self.scrolled_views += 1;
                 true
@@ -4226,12 +4252,8 @@ impl ServerState {
         }
         // A viewer was sent the pane's shared frames until now, so it holds the rows and
         // placements those describe. Anyone else holds nothing.
-        let (shadow, kitty) = if viewing {
-            (pane.row_shadow.fork(), pane.kitty.fork())
-        } else {
-            (RowShadow::default(), PaneKitty::default())
-        };
-        let mut view = ScrolledView::new(&mut pane.terminal, bottom, shadow, kitty);
+        let (shadow, kitty, times) = pane.held_by_client(viewing);
+        let mut view = ScrolledView::new(&mut pane.terminal, bottom, shadow, kitty, times);
         view.hold = Hold::FromBottom;
         client.scrolled.insert(pane_id, view);
         self.scrolled_views += 1;
@@ -4282,9 +4304,9 @@ impl ServerState {
             // Nobody to send a frame: only the shared rows change, and the client's frame
             // below carries what did.
             if let Some(pane) = self.panes.get_mut(&pane_id)
-                && let Some((dirty, _)) = pane.snapshot_live(!pane.row_shadow.is_complete())
+                && let Some(change) = pane.snapshot_live(!pane.row_shadow.is_complete())
             {
-                pane.row_shadow.commit_owned(dirty);
+                pane.row_shadow.commit_owned(change.dirty);
                 self.note_pane_frame_sent(pane_id);
             }
         } else if let Some(update) = self.build_frame_update(pane_id, FrameSnapshotMode::Dirty) {
@@ -4296,7 +4318,7 @@ impl ServerState {
             let header = pane.terminal.snapshot_header();
             let mut rows = pane.row_shadow.published(header)?;
             view.shadow.plan(&mut rows, false);
-            Some(dirty_frame_to_wire(
+            let mut wire = dirty_frame_to_wire(
                 pane_id,
                 &rows,
                 pane.terminal.scrollbar(),
@@ -4304,7 +4326,9 @@ impl ServerState {
                 pane.terminal.mouse_tracking_enabled(),
                 (!pane.title.is_empty()).then(|| pane.title.clone()),
                 Some(pane.kitty.placements().to_vec()),
-            ))
+            );
+            wire.command_times = Some(pane.commands.sent.times().to_vec());
+            Some(wire)
         });
         match update {
             Some(update) => {
@@ -4384,6 +4408,7 @@ impl ServerState {
                 shows_live_rows
                     || refresh != ViewRefresh::PaneChanged
                     || view.kitty.generation_changed(&pane.terminal)
+                    || view.times.outdated(&pane.commands)
             }
         };
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
@@ -4393,11 +4418,14 @@ impl ServerState {
             let forced = refresh == ViewRefresh::Forced;
             let top = view.top(&pane.terminal);
             let kitty = &mut view.kitty;
-            let (dirty, scrollbar, placements) = pane.terminal.with_viewport_at(top, |term| {
-                let dirty = term.snapshot_dirty(true);
-                let placements = kitty.refresh(term, true, forced);
-                (dirty, term.scrollbar(), placements)
-            });
+            let commands = &pane.commands;
+            let (dirty, scrollbar, placements, visible) =
+                pane.terminal.with_viewport_at(top, |term| {
+                    let dirty = term.snapshot_dirty(true);
+                    let placements = kitty.refresh(term, true, forced);
+                    (dirty, term.scrollbar(), placements, commands.visible(term))
+                });
+            let command_times = view.times.update(visible, forced);
             pane.live_stale = true;
             let Some(mut dirty) = dirty else {
                 return ViewOutcome::UpToDate;
@@ -4408,13 +4436,14 @@ impl ServerState {
                 && dirty.dirty_rows.is_empty()
                 && dirty.row_copies.is_empty()
                 && placements.is_none()
+                && command_times.is_none()
                 && view.header_matches(&dirty, scrollbar, kitty_flags, mouse_tracking, &pane.title)
             {
                 view.shadow.commit_owned(dirty);
                 return ViewOutcome::UpToDate;
             }
             view.sent_rows(&dirty, scrollbar, kitty_flags, mouse_tracking, &pane.title);
-            let wire = dirty_frame_to_wire(
+            let mut wire = dirty_frame_to_wire(
                 pane_id,
                 &dirty,
                 scrollbar,
@@ -4423,6 +4452,7 @@ impl ServerState {
                 title,
                 placements,
             );
+            wire.command_times = command_times;
             view.shadow.commit_owned(dirty);
             wire
         } else {
@@ -4765,6 +4795,7 @@ impl ServerState {
                 stall_timer: None,
                 last_status_report: None,
                 command_started: None,
+                commands: PaneCommands::default(),
                 perf: PanePerf::default(),
             },
         );
@@ -5637,9 +5668,16 @@ impl ServerState {
                         &ServerMsg::Bell { pane: pane_id },
                     );
                 }
-                TerminalEvent::CommandStarted => {
+                TerminalEvent::PromptStarted { mark } => {
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.commands.prompt_started(&mut p.terminal, mark);
+                    }
+                }
+                TerminalEvent::CommandStarted { mark } => {
                     if let Some(p) = self.panes.get_mut(&pane_id) {
                         p.command_started = Some(Instant::now());
+                        p.commands
+                            .started(&mut p.terminal, mark, Self::unix_now_ms());
                     }
                 }
                 TerminalEvent::CommandFinished { exit_code } => {
@@ -5663,6 +5701,9 @@ impl ServerState {
                         duration_ms,
                     });
                     if let Some(duration_ms) = duration_ms {
+                        if let Some(p) = self.panes.get_mut(&pane_id) {
+                            p.commands.finished(exit_code, duration_ms);
+                        }
                         let msg = ServerMsg::CommandFinished {
                             pane: pane_id,
                             tab: tab_id,
@@ -5687,6 +5728,9 @@ impl ServerState {
                 }
                 TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
                 TerminalEvent::TerminalReset => {
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.commands.clear(&mut p.terminal);
+                    }
                     let mut released = Vec::new();
                     if let Some(p) = self.panes.get_mut(&pane_id)
                         && let Some(turns) = p.turns.as_mut()
@@ -7011,7 +7055,11 @@ impl ServerState {
         mode: FrameSnapshotMode,
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
-        let (dirty, placements) = pane.snapshot_live(mode == FrameSnapshotMode::ForcedFull)?;
+        let LiveChange {
+            dirty,
+            placements,
+            command_times,
+        } = pane.snapshot_live(mode == FrameSnapshotMode::ForcedFull)?;
         let scrollbar = pane.terminal.scrollbar();
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
         let mouse_tracking = pane.terminal.mouse_tracking_enabled();
@@ -7020,7 +7068,7 @@ impl ServerState {
         } else {
             Some(pane.title.clone())
         };
-        let wire = dirty_frame_to_wire(
+        let mut wire = dirty_frame_to_wire(
             pane.id,
             &dirty,
             scrollbar,
@@ -7029,6 +7077,7 @@ impl ServerState {
             title,
             placements,
         );
+        wire.command_times = command_times;
         pane.row_shadow.commit_owned(dirty);
         Some(wire)
     }

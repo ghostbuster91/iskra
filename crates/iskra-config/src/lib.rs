@@ -557,6 +557,9 @@ pub struct WindowConfig {
     /// Show the window title bar. Drawn by iskra itself when the compositor doesn't
     /// provide server-side decorations (GNOME); `false` also asks KDE & co. to drop theirs.
     pub titlebar: bool,
+    /// Show when each shell command ran at the right edge of its pane, from the start. The
+    /// `toggle_time_marks` action switches it in a window (ADR-0035).
+    pub time_marks: bool,
 }
 
 impl Default for WindowConfig {
@@ -566,6 +569,7 @@ impl Default for WindowConfig {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             titlebar: true,
+            time_marks: false,
         }
     }
 }
@@ -784,6 +788,8 @@ pub enum ConfigAction {
     StartFlash,
     StartSearch,
     StartHints,
+    /// Show or hide when each shell command ran (ADR-0035).
+    ToggleTimeMarks,
     ToggleSidebar,
     CloseSidebar,
     FocusSidebar,
@@ -1573,6 +1579,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "flash_jump" | "flash" | "start_flash" => Ok(ConfigAction::StartFlash),
         "search_scrollback" | "search" | "start_search" => Ok(ConfigAction::StartSearch),
         "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
+        "toggle_time_marks" => Ok(ConfigAction::ToggleTimeMarks),
         "toggle_sidebar" => Ok(ConfigAction::ToggleSidebar),
         "close_sidebar" => Ok(ConfigAction::CloseSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
@@ -1663,6 +1670,10 @@ fn parse_window_section(
             "titlebar" => match v.as_bool() {
                 Some(b) => out.titlebar = b,
                 None => warnings.push("`window.titlebar` must be a boolean".to_string()),
+            },
+            "time_marks" => match v.as_bool() {
+                Some(b) => out.time_marks = b,
+                None => warnings.push("`window.time_marks` must be a boolean".to_string()),
             },
             other => warnings.push(format!("unknown key `window.{other}`")),
         }

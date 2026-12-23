@@ -63,6 +63,7 @@ Direct and leader bindings also work inside Vi Copy Mode (switching panes or tab
 | `V` | Review Changes in a Separate Agent Split |
 | `X` | Hand Off Agent Session to Another Agent |
 | `M` | Merge / Finish Current Worktree (`iskra wt finish`) |
+| `t` | Show / Hide [Time Marks](workflows.md#time-marks): when each command ran |
 | `b` / `B` | Toggle / Focus Sidebar |
 | `:` | Command Palette |
 | `[` | Vi Copy Mode |

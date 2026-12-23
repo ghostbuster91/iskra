@@ -4893,6 +4893,139 @@ fn zsh_reports_its_commands_with_no_setup() {
     assert_eq!(summary, "Command failed (exit 3)");
 }
 
+/// The time marks on the focused pane, top to bottom: the text of the row each is on, and what
+/// it says after the time.
+fn time_marks(core: &super::AppCore) -> Vec<(String, String)> {
+    let Some((pane, frame)) = core
+        .focused_pane
+        .and_then(|pane| Some((pane, core.frames.get(&pane)?)))
+    else {
+        return Vec::new();
+    };
+    let mut marks = core.time_marks(pane);
+    marks.sort_by_key(|m| m.row);
+    marks
+        .into_iter()
+        .map(|m| {
+            let row: String = (0..frame.cols)
+                .filter_map(|col| Some(frame.cell(m.row, col)?.text.as_str()))
+                .collect();
+            let (time, outcome) = m.text.split_at(8);
+            assert!(
+                time.bytes().filter(u8::is_ascii_digit).count() == 6,
+                "{time}"
+            );
+            // A duration depends on the machine.
+            let outcome = outcome
+                .split(" · ")
+                .map(|part| if part.ends_with("ms") { "ms" } else { part })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (row.trim().to_string(), outcome.trim().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn time_marks_label_commands_also_those_run_before_they_were_shown() {
+    // A prompt of an empty line, the directory and the input, as themes like starship print.
+    // `wipe` prints what `clear` does, which is not installed everywhere.
+    let zshrc = "PS1=$'\\n~\\n$ '\nwipe() { print -n '\\e[H\\e[2J\\e[3J' }\n";
+    let home = TestHome::with(&[(".zshrc", zshrc)]);
+    let mut h = Harness::start_with_zsh(
+        "time_marks_label_commands_also_those_run_before_they_were_shown",
+        &home,
+        "",
+    );
+    fn expect(h: &mut Harness, what: &str, outcomes: &[&str]) {
+        let expected: Vec<(String, String)> = outcomes
+            .iter()
+            .map(|o| ("~".to_string(), (*o).to_string()))
+            .collect();
+        h.wait_until(what, |core, _| (time_marks(core) == expected).then_some(()));
+    }
+    h.type_text("print one\n");
+    h.wait_line("one");
+    h.wait_prompt();
+    h.type_text("(print two; exit 3)\n");
+    h.wait_line("two");
+    h.wait_prompt();
+    assert_eq!(time_marks(h.core()), []);
+
+    h.key("ctrl+b");
+    h.key("t");
+    expect(&mut h, "both commands labelled", &["ms", "ms exit 3"]);
+
+    // One that runs now, and an Enter on an empty line, which is no command.
+    h.type_text("read answer\n");
+    expect(
+        &mut h,
+        "the running command labelled",
+        &["ms", "ms exit 3", "running"],
+    );
+    h.type_in_program("x\n");
+    h.wait_until("the command to end", |core, _| {
+        time_marks(core)
+            .last()
+            .is_some_and(|(_, outcome)| outcome != "running")
+            .then_some(())
+    });
+    h.wait_prompt();
+    h.type_text("\n");
+    h.wait_prompt();
+    assert_eq!(time_marks(h.core()).len(), 3);
+
+    // Scrolled away and found again in the scrollback.
+    h.type_text("seq 200\n");
+    h.wait_line("200");
+    expect(&mut h, "no label left on screen", &[]);
+    h.key("shift+home");
+    h.wait_until("the labels in the scrollback", |core, _| {
+        (time_marks(core).len() == 4).then_some(())
+    });
+    assert!(time_marks(h.core()).iter().all(|(row, _)| row == "~"));
+    h.key("shift+end");
+    expect(&mut h, "no label at the bottom", &[]);
+
+    // Splitting the pane makes every row narrower and the shell draws its prompt again.
+    h.wait_prompt();
+    h.type_text("print narrow\n");
+    h.wait_line("narrow");
+    expect(&mut h, "a label before the split", &["ms"]);
+    h.wait_prompt();
+    h.key("ctrl+b");
+    h.key("%");
+    h.wait_until("two panes", |core, _| {
+        (core.layout.as_ref()?.panes.len() == 2).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("h");
+    expect(&mut h, "the label after the split", &["ms"]);
+
+    // Wiped rows take their labels along, by a command and by Ctrl+L at the prompt.
+    h.wait_prompt();
+    h.type_text("wipe; print cleared\n");
+    h.wait_line("cleared");
+    h.wait_prompt();
+    expect(&mut h, "no label on a cleared screen", &[]);
+    h.type_text("print three\n");
+    h.wait_line("three");
+    expect(&mut h, "a label after clearing", &["ms"]);
+    h.wait_prompt();
+    h.key("ctrl+l");
+    expect(&mut h, "no label after Ctrl+L", &[]);
+    h.wait_prompt();
+
+    h.type_text("print four\n");
+    h.wait_line("four");
+    h.wait_until("a label after Ctrl+L", |core, _| {
+        (time_marks(core).len() == 1).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("t");
+    assert_eq!(time_marks(h.core()), []);
+}
+
 /// A file of escape sequences for a scenario's pane to `cat`, so it need not be typed. Returns its
 /// path.
 fn escape_file(name: &str, contents: &str) -> std::path::PathBuf {

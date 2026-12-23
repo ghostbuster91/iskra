@@ -686,8 +686,17 @@ pub enum TerminalEvent {
         body: String,
     },
     ProgressReport(ProgressReport),
-    /// Shell integration mark that a command starts running (`OSC 133;C[;...] ST/BEL`).
-    CommandStarted,
+    /// Shell integration mark that a prompt starts (`OSC 133;A[;...] ST/BEL`). `mark` tracks the
+    /// row it starts on, on the primary screen; the consumer releases it, as with `AgentTurn`.
+    PromptStarted {
+        mark: Option<MarkId>,
+    },
+    /// Shell integration mark that a command starts running (`OSC 133;C[;...] ST/BEL`). `mark`
+    /// tracks the cursor's row at that point, usually the one below the command line; the
+    /// consumer releases it.
+    CommandStarted {
+        mark: Option<MarkId>,
+    },
     /// Shell integration command-finished mark (`OSC 133;D[;<exit_code>] ST/BEL`).
     CommandFinished {
         exit_code: Option<i32>,
@@ -1510,9 +1519,10 @@ extern "C" fn on_device_attributes(
     true
 }
 
-/// Maximum live tracked row marks per terminal (32 turns × 2 marks + headroom).
-/// Bounds `libghostty-vt` tracked grid-ref bookkeeping against hostile `OSC 7502` floods.
-pub const MAX_TRACKED_MARKS: usize = 128;
+/// Maximum live tracked row marks per terminal (500 commands, 32 turns × 2 marks, headroom).
+/// Bounds `libghostty-vt` tracked grid-ref bookkeeping against hostile `OSC 133` and `OSC 7502`
+/// floods.
+pub const MAX_TRACKED_MARKS: usize = 640;
 
 /// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
 ///
@@ -1922,7 +1932,7 @@ impl Terminal {
             }
             return;
         }
-        // `OSC 7502` begin and end mark the cursor row as it is right after each sequence, so feed
+        // These sequences mark the cursor row as it is right after each of them, so feed
         // the VT up to each mark point, pin the cursor row, then continue with the rest of the chunk.
         let marks = std::mem::take(&mut self.turn_marks);
         let mut done = 0usize;
@@ -1946,7 +1956,9 @@ impl Terminal {
             let matched_slot = match self.callbacks_mut().events.get_mut(at.event_index) {
                 Some(
                     TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })
-                    | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. }),
+                    | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. })
+                    | TerminalEvent::PromptStarted { mark: slot }
+                    | TerminalEvent::CommandStarted { mark: slot },
                 ) => {
                     *slot = mark;
                     true
@@ -2056,6 +2068,34 @@ impl Terminal {
             ffi::ghostty_tracked_grid_ref_point(mark.raw, ffi::GHOSTTY_POINT_TAG_SCREEN, &mut out)
         };
         (res == ffi::GHOSTTY_SUCCESS).then_some(u64::from(out.y))
+    }
+
+    /// Row of a mark counted from the top of the viewport: past its height when the mark is below
+    /// it, `None` when it is above it or [`Self::mark_row`] has none. Cheaper than that one for a
+    /// row in or near the viewport, which it is counted from.
+    pub fn mark_viewport_row(&self, id: MarkId) -> Option<u32> {
+        let mark = self.marks.get(&id)?;
+        if mark.screen != self.active_screen() {
+            return None;
+        }
+        let mut out = ffi::GhosttyPointCoordinate::default();
+        let res = unsafe {
+            ffi::ghostty_tracked_grid_ref_point(mark.raw, ffi::GHOSTTY_POINT_TAG_VIEWPORT, &mut out)
+        };
+        (res == ffi::GHOSTTY_SUCCESS).then_some(out.y)
+    }
+
+    /// Whether a mark's row is one where a prompt starts (`OSC 133;A`). A row that was wiped is
+    /// not, also with the prompt drawn there again. `None` where [`Self::mark_row`] has none.
+    pub fn mark_starts_prompt(&self, id: MarkId) -> Option<bool> {
+        let mark = self.marks.get(&id)?;
+        if mark.screen != self.active_screen() {
+            return None;
+        }
+        let mut gref = ffi::GhosttyGridRef::default();
+        let res = unsafe { ffi::ghostty_tracked_grid_ref_snapshot(mark.raw, &mut gref) };
+        (res == ffi::GHOSTTY_SUCCESS)
+            .then(|| Self::semantic_prompt(&gref) == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT)
     }
 
     /// Stop tracking a mark. Unknown ids are ignored.
@@ -2248,11 +2288,15 @@ impl Terminal {
     }
 
     fn row_semantic_prompt(&self, row: u64) -> c_int {
-        let Some(gref) = self.row_grid_ref(row) else {
-            return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
-        };
+        self.row_grid_ref(row)
+            .map_or(ffi::GHOSTTY_ROW_SEMANTIC_NONE, |gref| {
+                Self::semantic_prompt(&gref)
+            })
+    }
+
+    fn semantic_prompt(gref: &ffi::GhosttyGridRef) -> c_int {
         let mut raw_row: ffi::GhosttyRow = 0;
-        if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
+        if unsafe { ffi::ghostty_grid_ref_row(gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
             return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
         }
         let mut sem: c_int = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
@@ -4893,7 +4937,7 @@ mod tests {
 
         // Even without OSC 7501, OSC 7502 marks are created and capped at MAX_TRACKED_MARKS.
         let mut flood = Vec::new();
-        for i in 0..300 {
+        for i in 0..MAX_TRACKED_MARKS + 100 {
             flood.extend_from_slice(format!("\x1b]7502;t=begin:id={i}\x07").as_bytes());
         }
         term.vt_write(&flood);

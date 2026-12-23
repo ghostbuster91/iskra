@@ -348,6 +348,7 @@ pub fn wire_selection_mode_to_extract(mode: WireSelectionMode) -> ExtractMode {
     }
 }
 
+/// `command_times` is left as unchanged, for the caller to fill in.
 pub fn dirty_frame_to_wire(
     pane: PaneId,
     dirty: &DirtyFrame,
@@ -384,6 +385,7 @@ pub fn dirty_frame_to_wire(
         dirty_row_count: dirty.dirty_rows.len() as u16,
         rows_blob,
         placements,
+        command_times: None,
     }
 }
 
