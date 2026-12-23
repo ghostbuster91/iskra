@@ -8,7 +8,7 @@ This file provides guidance to ai agents when working with code in this reposito
 
 ## Environment & commands
 
-All native deps (`libghostty-vt`, wayland, xkbcommon, vulkan, fontconfig/freetype/harfbuzz) come from the Nix flake; `.envrc` uses `use flake`. Run cargo inside the dev shell (`nix develop` / direnv) — `iskra-vt/build.rs` finds `libghostty-vt` via `pkg-config` and the GUI needs the dev shell's `LD_LIBRARY_PATH`. When `cargo` is not on your PATH, your shell has not loaded it: prefix commands with `direnv exec .` (cached, so much faster than `nix develop -c`). The dev shell also has Node.js 24 and `iskra-tui` (`contrib/tui`).
+All native deps (`libghostty-vt`, wayland, xkbcommon, vulkan, fontconfig/freetype/harfbuzz) come from the Nix flake; `.envrc` uses `use flake`. Run cargo inside the dev shell (`nix develop` / direnv) — `iskra-vt/build.rs` finds `libghostty-vt` via `pkg-config` and the GUI needs the dev shell's `LD_LIBRARY_PATH`. When `cargo` is not on your PATH, your shell has not loaded it: prefix commands with `direnv exec .` (cached, so much faster than `nix develop -c`). The dev shell also has Node.js 24 and `iskra-tui` (`contrib/tui`). It links with `lld`, and dev builds carry line tables only: set `CARGO_PROFILE_DEV_DEBUG=full` to see local variables in a debugger.
 
 ```bash
 cargo build --workspace

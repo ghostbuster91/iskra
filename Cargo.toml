@@ -106,5 +106,10 @@ iskra-proto = ["iskra-*", "mlua*"]
 [workspace.lints.clippy]
 all = "warn"
 
+# Backtraces keep file and line; a debugger shows no local variables. Build with
+# `CARGO_PROFILE_DEV_DEBUG=full` for those.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"

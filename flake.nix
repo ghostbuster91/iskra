@@ -575,6 +575,11 @@
             # For bindgen if/when generating C FFI bindings against libghostty-vt or Wayland headers.
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            # Link with lld for faster rebuilds. The wrapped one, since a bare `ld.lld` leaves out the
+            # rpath to the libraries above. Dev shell only: the package and the checks keep the
+            # default linker. A `RUSTFLAGS` of your own replaces this.
+            "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+              "-Clink-arg=--ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld";
           };
         }
       );
