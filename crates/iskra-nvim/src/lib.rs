@@ -2,9 +2,9 @@
 //!
 //! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default, where `<pid>` is the
 //! embedded server process: a child of the TUI process that owns the terminal's foreground
-//! process group. Connections and writes are fully non-blocking (`SOCK_NONBLOCK`) and send a
-//! single msgpack-rpc *notification* (no reply to wait for), verifying socket type and
-//! `SO_PEERCRED` so a wedged or spoofed socket can never stall or hijack the caller.
+//! process group. Connections and writes are non-blocking (`SOCK_NONBLOCK`) and verify the socket
+//! type and `SO_PEERCRED`, so a spoofed socket cannot hijack the caller. Follow mode sends a
+//! msgpack-rpc *notification*; opening a file sends a request and waits a bounded time for it.
 
 // A panic in the daemon ends every session at once, so code it links never unwraps or panics
 // (ADR-0017). Tests may; `clippy.toml` allows it there.
@@ -17,18 +17,23 @@
     clippy::unreachable
 )]
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Cap on candidate Neovim sockets probed per pane.
 const MAX_CANDIDATE_SOCKETS: usize = 16;
 
 /// Cap on `location` byte length accepted before path resolution.
 pub const MAX_LOCATION_BYTES: usize = 4096;
+
+/// How long [`open_file`] waits for Neovim to have opened the file. One that shows a prompt does
+/// not answer until the user does.
+const OPEN_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runs inside Neovim for explicit file open (hint `OPEN`). Leaves floating windows
 /// (pickers, popups) for a normal window, edits the file, then places the cursor
@@ -407,10 +412,15 @@ pub fn exec_lua(
             "msgpack payload exceeds u32 length limit",
         )
     })?;
+    send(socket, allowed_pids, &msg).map(drop)
+}
+
+/// Write `msg` to the Neovim behind `socket` without blocking, and return the connection.
+fn send(socket: &Path, allowed_pids: &[u32], msg: &[u8]) -> io::Result<UnixStream> {
     let mut stream = connect_nonblocking(socket)?;
     verify_peer_cred(&stream, allowed_pids)?;
     let written = loop {
-        match stream.write(&msg) {
+        match stream.write(msg) {
             Ok(n) => break n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -422,10 +432,14 @@ pub fn exec_lua(
             "short non-blocking write to neovim socket",
         ));
     }
-    Ok(())
+    Ok(stream)
 }
 
 /// Ask the Neovim behind `socket` to open `path` at `line`/`col` (1-based, `0` = unset).
+///
+/// This is a request, and waits up to [`OPEN_REPLY_TIMEOUT`] for the answer: Neovim drops what it
+/// has not run yet when a connection closes, so of several files opened in a row, or while it
+/// starts, only the first would show. Never call it on the daemon's event loop.
 pub fn open_file(
     socket: &Path,
     allowed_pids: &[u32],
@@ -434,9 +448,7 @@ pub fn open_file(
     col: u32,
 ) -> io::Result<()> {
     validate_editor_path_arg(path)?;
-    exec_lua(
-        socket,
-        allowed_pids,
+    let msg = exec_lua_request(
         OPEN_LUA,
         &[
             MsgpackArg::Str(path),
@@ -444,6 +456,18 @@ pub fn open_file(
             MsgpackArg::Uint(col),
         ],
     )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "msgpack payload exceeds u32 length limit",
+        )
+    })?;
+    let mut stream = send(socket, allowed_pids, &msg)?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(OPEN_REPLY_TIMEOUT))?;
+    // Any answer means the request was run. Neovim has shown an error to the user itself.
+    let _ = stream.read(&mut [0; 16]);
+    Ok(())
 }
 
 /// Ask the Neovim behind `socket` to checktime `path` and, if follow mode is active (or `force`),
@@ -476,20 +500,34 @@ pub fn reveal_file(
 /// or the argument slice exceeds msgpack's `u32` length limit.
 pub fn try_exec_lua_notification(lua: &str, args: &[MsgpackArg<'_>]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(lua.len().saturating_add(64));
-    out.push(0x93);
-    put_uint(&mut out, 2);
-    put_str(&mut out, "nvim_exec_lua")?;
+    out.extend_from_slice(&[0x93, 2]);
+    put_exec_lua(&mut out, lua, args)?;
+    Some(out)
+}
+
+/// msgpack-rpc request `[0, 1, "nvim_exec_lua", [lua, [args...]]]`, or `None` as for
+/// [`try_exec_lua_notification`].
+fn exec_lua_request(lua: &str, args: &[MsgpackArg<'_>]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(lua.len().saturating_add(64));
+    out.extend_from_slice(&[0x94, 0, 1]);
+    put_exec_lua(&mut out, lua, args)?;
+    Some(out)
+}
+
+/// The method and params that end a request or a notification.
+fn put_exec_lua(out: &mut Vec<u8>, lua: &str, args: &[MsgpackArg<'_>]) -> Option<()> {
+    put_str(out, "nvim_exec_lua")?;
     out.push(0x92);
-    put_str(&mut out, lua)?;
-    put_array_len(&mut out, args.len())?;
+    put_str(out, lua)?;
+    put_array_len(out, args.len())?;
     for arg in args {
         match *arg {
-            MsgpackArg::Str(s) => put_str(&mut out, s)?,
-            MsgpackArg::Uint(v) => put_uint(&mut out, v),
+            MsgpackArg::Str(s) => put_str(out, s)?,
+            MsgpackArg::Uint(v) => put_uint(out, v),
             MsgpackArg::Bool(b) => out.push(if b { 0xc3 } else { 0xc2 }),
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// msgpack-rpc notification `[2, "nvim_exec_lua", [lua, [args...]]]`.
@@ -737,7 +775,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let me = std::process::id();
         let real_sock = dir.join(format!("nvim.{me}.0"));
-        let _listener = UnixListener::bind(&real_sock).unwrap();
+        let listener = UnixListener::bind(&real_sock).unwrap();
         // Regular file, symlink to real socket, non-numeric suffix, wrong PID: all rejected.
         std::fs::write(dir.join(format!("nvim.{me}.1")), b"").unwrap();
         std::os::unix::fs::symlink(&real_sock, dir.join(format!("nvim.{me}.2"))).unwrap();
@@ -750,8 +788,24 @@ mod tests {
         assert_eq!(found.sockets, vec![real_sock.clone()]);
         assert!(found.allowed_pids.contains(&me));
 
-        // Non-blocking open_file & reveal_file verify SO_PEERCRED and write notifications.
+        // `open_file` keeps the connection until its request is answered.
+        let neovim = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = [0; 3];
+            conn.read_exact(&mut head).unwrap();
+            assert_eq!(head, [0x94, 0, 1], "a request");
+            conn.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let mut rest = Vec::new();
+            let open = conn.read_to_end(&mut rest).unwrap_err();
+            assert_eq!(open.kind(), io::ErrorKind::WouldBlock, "still connected");
+            conn.write_all(&[0x94, 1, 1, 0xc0, 0xc0]).unwrap();
+            listener
+        });
         open_file(&real_sock, &found.allowed_pids, "/tmp/demo.rs", 10, 2).unwrap();
+        let _listener = neovim.join().unwrap();
+
+        // `reveal_file` sends a notification. Both verify SO_PEERCRED.
         reveal_file(
             &real_sock,
             &found.allowed_pids,
