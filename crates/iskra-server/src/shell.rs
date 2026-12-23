@@ -240,6 +240,38 @@ mod tests {
     }
 
     #[test]
+    fn a_zsh_typed_at_the_prompt_has_the_integration_too() {
+        const LOADED: &str = "print -r -- depth=$SHLVL loaded=${+functions[_iskra_precmd]}";
+        let home = TestHome::with(&[
+            (".zshrc", "seen=home\nPS1='$ '\n"),
+            ("cfg/.zshrc", "seen=cfg\nPS1='$ '\n"),
+        ]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open_shell(&srv, &[]);
+        let run = |line: &str, output: &str| {
+            type_line(&srv, pane, line);
+            wait_until("the command's output to be found", || {
+                (last_output(&srv, pane)? == output).then_some(())
+            });
+        };
+        run("SHLVL=1; print start", "start");
+        type_line(&srv, pane, "zsh");
+        run(LOADED, "depth=2 loaded=1");
+        run(SHOW_ZDOTDIR, "zdotdir=[unset] left=[none]");
+        // From inside that one, with a ZDOTDIR of the user's and an option.
+        run("export ZDOTDIR=$HOME/cfg; print set", "set");
+        type_line(&srv, pane, "zsh -i");
+        run(LOADED, "depth=3 loaded=1");
+        run("print -r -- $seen ${ZDOTDIR:t}", "cfg cfg");
+        // One that reads no startup files, or runs a command, gets nothing of ours.
+        run(
+            "zsh -fc 'print -r -- ${ZDOTDIR:t} ${ISKRA_ZSH_ZDOTDIR-none}'",
+            "cfg none",
+        );
+        run("print 'print -r -- ${ZDOTDIR:t}' | zsh", "cfg");
+    }
+
+    #[test]
     fn a_zshrc_that_loads_the_plugin_or_copies_its_hooks_gets_them_once() {
         const COUNT: &str = "print -r -- hooks=${#${(M)precmd_functions:#_iskra*}},\
                              ${#${(M)preexec_functions:#_iskra*}}";

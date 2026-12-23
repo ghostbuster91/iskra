@@ -21,7 +21,6 @@ fi
     _iskra_first_prompt() {
       emulate -L zsh -o no_aliases
       local dir=$_iskra_dir
-      unset _iskra_dir
       precmd_functions=(${precmd_functions:#_iskra_first_prompt})
       unfunction _iskra_first_prompt
       # A startup file loaded the plugin itself: its hooks are running already.
@@ -30,7 +29,19 @@ fi
       source $dir/iskra.plugin.zsh
       # This prompt's `precmd` is already under way, without the hook the plugin just added.
       # The plugin adds none when ISKRA_SHELL_INTEGRATION=0.
-      (( ${+_ISKRA_ZSH_LOADED} )) && _iskra_precmd
+      (( ${+_ISKRA_ZSH_LOADED} )) || return 0
+      _iskra_precmd
+      # A zsh typed at the prompt loads the integration the same way. Only one that is sure to
+      # read this file: with `-f` it would be left with our ZDOTDIR.
+      (( ${+functions[zsh]} )) || function zsh {
+        if [[ -n ${@:#(-i|-l|-il|-li|--interactive|--login)} || ! -r $_iskra_dir/.zshenv ]]; then
+          command zsh "$@"
+        elif [[ ${(t)ZDOTDIR} == *export* ]]; then
+          ISKRA_ZSH_ZDOTDIR=$ZDOTDIR ZDOTDIR=$_iskra_dir command zsh "$@"
+        else
+          ZDOTDIR=$_iskra_dir command zsh "$@"
+        fi
+      }
       return 0
     }
     typeset -ga precmd_functions

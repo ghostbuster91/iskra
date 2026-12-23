@@ -101,8 +101,10 @@ durations, the notification for a long command (below), and tab names. (Currentl
 bash and fish scripts are not shipped yet.)
 
 iskra only loads it into shells it starts itself. Load it from your `.zshrc` as well to have it over
-ssh, in a container, after `exec zsh` or in a zsh typed at a prompt, in other terminals, or when
-`/etc/zshenv` sets `ZDOTDIR`. Both together are fine: it loads once.
+ssh, in a container, after `exec zsh`, in a zsh another program starts (`nix develop -c zsh`), in
+other terminals, or when `/etc/zshenv` sets `ZDOTDIR`. Both together are fine: it loads once. A
+plain `zsh` typed at the prompt has it without that, and so do sessions on another host opened with
+`iskra remote`, whose server starts their shells.
 
 ### Time marks
 

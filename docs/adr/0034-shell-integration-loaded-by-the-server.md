@@ -34,9 +34,9 @@ Not chosen:
 
 - Everything built on `OSC 133` works in zsh with no setup. Time marks and session restore can rely on it.
 - Starting a zsh costs the server two `stat` calls, on the runtime directory's tmpfs.
-- **A shell iskra did not start has no integration:** over ssh, in a container, a `zsh` typed at a prompt, and after `exec zsh`, since `ZDOTDIR` is the user's own again by then. Sourcing the plugin in `.zshrc` covers these.
+- **A shell iskra did not start has no integration:** over ssh, in a container, one another program starts, and after `exec zsh`, since `ZDOTDIR` is the user's own again by then. Sourcing the plugin in `.zshrc` covers these. A `zsh` typed at the prompt is covered by a function of that name, for calls without arguments other than `-i` and `-l`: any other might not read our `.zshenv` and keep our `ZDOTDIR`.
 - If `/etc/zshenv` sets `ZDOTDIR`, zsh never reads our `.zshenv` and the integration is missing.
 - bash, fish and the rest are unchanged. bash can follow through `--rcfile`.
 - **The marks are not proof of anything.** Any text a program prints can contain them, so they may drive what is displayed, and never what is executed. Restoring programs needs a report that is authenticated.
-- **Guardrails:** `bootstrap.zshenv` runs before the user's files, so it leaves nothing behind but the one hook. The plugin has to stay safe to load twice, and in a terminal that is not iskra.
+- **Guardrails:** `bootstrap.zshenv` runs before the user's files, so it leaves nothing behind but the hook, the `zsh` function and the variable they share. The plugin has to stay safe to load twice, and in a terminal that is not iskra.
 - **Testing:** `iskra-server`'s `shell` tests run the real zsh with a home of their own (`TestServer::start_with_zsh`); the scenario `zsh_reports_its_commands_with_no_setup` follows a command to the desktop notification.
