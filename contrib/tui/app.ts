@@ -477,6 +477,9 @@ if (command === "prompt") {
     spec: await checked(path),
     mouse: true,
     agent: {
+      // `runApp` asks first whether this process is the library's own MCP server (`app mcp`).
+      // It never is: the pane bridge below serves the TUI instead.
+      serve: () => false,
       listen(agentApp: AgentApp) {
         driver = createAgent(agentApp, { allow: () => true });
       },

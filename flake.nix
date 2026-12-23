@@ -442,7 +442,9 @@
               '';
 
           # The packaged helper checks and draws a spec off-screen, and the prompt it gives agents
-          # asks for real data, not json-render's made-up samples.
+          # asks for real data, not json-render's made-up samples. `show`, which `open` runs in the
+          # pane, starts with no terminal and no iskra: it takes a patch from the feed, and Enter
+          # on the focused button ends it with the outcome.
           tui =
             let
               tui = self.packages.${pkgs.stdenv.hostPlatform.system}.tui;
@@ -458,6 +460,12 @@
               ! grep -qi 'realistic sample data' prompt
               echo '{"root":"x","elements":{"x":{"type":"Nope","props":{},"children":[]}}}' > bad.json
               ! ${tui}/bin/iskra-tui check bad.json 2>/dev/null
+              echo '{"op":"replace","path":"/state/branch","value":"feat/parser"}' > feed.jsonl
+              printf '\r' | ${tui.nodejs}/bin/node ${tui}/share/iskra/tui-plugin/app.ts show \
+                ${./contrib/tui/examples/approve.json} outcome.json --feed feed.jsonl > shown
+              grep -q 'Merge feat/parser into main?' shown
+              grep -q '"result":"merge"' outcome.json
+              grep -q '"branch":"feat/parser"' outcome.json
               test -f ${tui}/share/iskra/tui-plugin/.claude-plugin/plugin.json
               test -f ${tui}/share/iskra/tui-plugin/skills/tui/SKILL.md
               touch $out
