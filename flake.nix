@@ -468,6 +468,51 @@
               grep -q '"branch":"feat/parser"' outcome.json
               test -f ${tui}/share/iskra/tui-plugin/.claude-plugin/plugin.json
               test -f ${tui}/share/iskra/tui-plugin/skills/tui/SKILL.md
+
+              # The progress template draws with no data, and `preview --feed` draws the state a
+              # feed leaves. The skill's short reference names every component the helper has.
+              examples=${tui}/share/iskra/tui-plugin/examples
+              ${tui}/bin/iskra-tui preview $examples/progress.json --size 100x30 > empty
+              grep -q 'Nothing has run yet.' empty
+              grep -q 'No rows yet.' empty
+              grep -q 'A Meter.s .value. goes from 0 to 1' prompt
+              for name in $(sed -n 's/^- \([A-Z][A-Za-z]*\): .*/\1/p' prompt); do
+                grep -q "^- \*\*$name\*\*" ${tui}/share/iskra/tui-plugin/skills/tui/SKILL.md
+              done
+
+              # The cargo feed, against a cargo that prints what libtest prints for one target
+              # with a passing, a failing and an ignored test.
+              mkdir fake
+              cat > fake/cargo <<'EOF'
+              #!${pkgs.runtimeShell}
+              target='     Running unittests src/lib.rs (target/debug/deps/demo-0123456789abcdef)'
+              case "$*" in
+                *--no-run*) echo '   Compiling demo v0.1.0 (/src/demo)' >&2 ;;
+                *--list*)
+                  echo "$target" >&2
+                  printf '%s: test\n' tests::passes tests::fails tests::skipped
+                  ;;
+                *)
+                  echo "$target" >&2
+                  printf '%s\n' "" 'running 3 tests' 'test tests::passes ... ok' \
+                    'test tests::fails ... FAILED' 'test tests::skipped ... ignored' "" 'failures:' "" \
+                    '---- tests::fails stdout ----' 'assertion failed: left == right' "" \
+                    'test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+                  exit 101
+                  ;;
+              esac
+              EOF
+              chmod +x fake/cargo
+              code=0
+              PATH="$PWD/fake:$PATH" $examples/cargo-test.ts run.feed -p demo > summary || code=$?
+              test "$code" = 101
+              grep -q '"failedTests":\["demo :: tests::fails"\]' summary
+              ${tui}/bin/iskra-tui preview $examples/progress.json --feed run.feed --size 100x40 > ran
+              grep -q 'cargo test -p demo' ran
+              grep -q '3/3 tests · 1 passed · 1 failed · 1 ignored' ran
+              grep -q '✗ demo :: tests::fails' ran
+              grep -q 'assertion failed: left == right' ran
+              grep -q 'FAILED  tests::fails' ran
               touch $out
             '';
 
@@ -513,6 +558,9 @@
               pkgs.neovim-unwrapped
               pkgs.vtebench
               pkgs.notcurses
+              # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.
+              pkgs.nodejs_24
+              (pkgs.callPackage ./nix/tui.nix { })
             ]
             ++ libs.buildInputs;
 

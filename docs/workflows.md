@@ -747,25 +747,30 @@ Claude Code (or any other agent/script) can open a terminal UI it writes for the
 The UI is a [json-render](https://github.com/vercel-labs/json-render) spec, drawn by `@json-render/tui`. `contrib/tui/` is a separate Claude Code plugin, `iskra-tui`, because it needs Node.js 24 or later, which iskra itself never depends on. It brings the `tui` skill and the `iskra-tui` helper:
 
 ```bash
-iskra-tui prompt                         # components, props, actions and the spec format
+iskra-tui prompt                         # components, props, actions, layout and the spec format
 iskra-tui check spec.json                # the spec's problems, exit 1 if any
-iskra-tui preview spec.json --size 100x30   # the first screen as text, drawn off-screen
+iskra-tui preview spec.json --size 100x30 [--feed feed.jsonl]
+                                         # the screen as text, drawn off-screen, after the feed's patches
 iskra-tui open spec.json [--feed feed.jsonl] [--down|--popup]
                                          # split right of $ISKRA_PANE, focus it, print pane=<id> on stderr,
                                          # wait for it to close, print {"exitCode","result","state"}
+iskra-tui open - --feed feed.jsonl <<'EOF' … EOF
+                                         # the same, with the spec on stdin: written and opened in one command
 iskra pane caps --all --json             # find the running TUI's pane id and RPC methods
 iskra pane call <pane> patch '{"op":"add","path":"/state/rows/-","value":{"value":"t1","cells":["cargo test","ok"]}}'
 iskra pane call <pane> snapshot --json   # inspect rendered components, state, and screen
 iskra pane call <pane> act '{"steps":[{"ref":"ok","action":"press","args":["enter"]}]}'
 ```
 
+- **On screen first:** the `tui` skill is written so that an agent's first command after loading it opens the TUI, and the data follows. The skill holds the component and layout reference itself, `open` refuses a spec with problems and prints them, and the spec can come on stdin, so nothing has to be read, checked or previewed before the pane appears.
+- **A progress dashboard with no spec to write:** `examples/progress.json` in the plugin is a template for a test run, a build, a benchmark or any job with steps. It draws a header, a meter, a trend line, a table, a Problems box and a Log box from state alone (`title`, `phase`, `detail`, `elapsed`, `bad`, `progress`, `summary`, `trend`, `trend_label`, `columns`, `rows`, `problems`, `log`), so opening it with `--feed` and appending `replace` patches is all it takes. `examples/cargo-test.ts FEED [cargo test arguments]` is such a feed for `cargo test`: it counts the tests first, turns libtest's output into patches a few times a second, reports the same progress to the sidebar with `iskra set-status --id tests`, and exits with cargo's code.
 - **Live data:** send JSON patches directly with `iskra pane call <pane> patch …` (works across `iskra remote` with zero polling), or pass `--feed feed.jsonl` so a separate shell script can append JSONL patch lines. Values you changed in the TUI are not overwritten.
 - **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until live updates fill it.
 - **No separate MCP daemon:** the TUI registers `snapshot`, `act`, `patch`, and `exit` on its own `$ISKRA_PANE` via `iskra pane serve` and publishes `tui`, `status`, `opened_by`, and `state` as structured pane state, so Claude Code, Codex, Gemini, and Lua/shell scripts all use the same `iskra pane` verbs.
 - **Waiting:** the helper waits with `iskra wait <pane>`, which returns when the TUI's pane exits (code 7), so there is no polling. Claude runs `open` as a background command and is told when it ends.
 - For one question or one pick, `iskra input` / `iskra pick` above are lighter: they need no Node.js and draw as GPU chrome.
 
-Install: `nix build .#tui` gives `iskra-tui` and the plugin at `$out/share/iskra/tui-plugin` (`claude --plugin-dir …`), with Node.js and `iskra` pinned to the store. The NixOS module adds it to its `claude` wrapper with `programs.iskra.claudeCode.tui.enable = true`. Without Nix, `claude plugin install iskra-tui@iskra` from the repository's marketplace, then run `npm ci --omit=dev` in the installed plugin's folder (the helper says where if you don't).
+Install: `nix build .#tui` gives `iskra-tui` and the plugin at `$out/share/iskra/tui-plugin` (`claude --plugin-dir …`), with Node.js and `iskra` pinned to the store. The repository's dev shell has `iskra-tui` too, built to run the `iskra` on PATH, and Node.js 24 for working on `contrib/tui`. The NixOS module adds it to its `claude` wrapper with `programs.iskra.claudeCode.tui.enable = true`. Without Nix, `claude plugin install iskra-tui@iskra` from the repository's marketplace, then run `npm ci --omit=dev` in the installed plugin's folder (the helper says where if you don't).
 
 ---
 

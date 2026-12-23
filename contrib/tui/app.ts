@@ -5,7 +5,9 @@
 //
 //   node app.ts prompt                          how to write a spec
 //   node app.ts check SPEC                      prints the problems in a spec
-//   node app.ts preview SPEC [--size COLSxROWS] draws a spec off-screen and prints the screen
+//   node app.ts preview SPEC [--size COLSxROWS] [--feed F]
+//                                               draws a spec off-screen, after the patches in F,
+//                                               and prints the screen
 //   node app.ts show SPEC OUT [--feed F] [--iskra BIN] [--opened-by PANE]
 //                                               draws a spec, serves pane RPCs on $ISKRA_PANE,
 //                                               optionally tails F for JSONL patches, and writes
@@ -450,9 +452,16 @@ function prompt(): string {
     .join("\n");
   return `${generic}
 
+LAYOUT IN THE TERMINAL:
+- \`size\` is how much of its parent Stack an element takes along the Stack's direction: a positive integer is that many cells (rows in a vertical Stack, columns in a horizontal one), a negative integer is a share of the room left over (-2 gets twice what -1 gets).
+- Without \`size\`, in a vertical Stack: Text takes its lines, Button 1 row, Meter 1 (2 with a label), Sparkline 3 (4 with a label), Chart and Canvas 8, a Table or Listbox of up to 8 rows takes its rows, and a longer one and a ScrollArea share what is left. In a horizontal Stack: a Button and a one-line Text take their width, everything else shares what is left.
+- Give a horizontal Stack that is one row of a screen its own \`size\` (1 for a line of Text). Otherwise a child's \`size\`, meant as its width, also counts as the row's height.
+- A Meter's \`value\` goes from 0 to 1.
+- \`label\` is drawn above a Meter, Sparkline, Table, Listbox, CheckboxGroup, Input and Textarea. A ScrollArea's label is not drawn: put it in a Stack with a \`border\` and a \`title\`.
+
 IN ISKRA:
 - Show only real data: values you read, measured, computed or were given. Never invent sample numbers, rows, names or results to fill a component. When there is no data yet, seed an empty array or a Text that says so, and fill it later with \`iskra pane call <pane> patch\` or a \`--feed\` file.
-- The spec is a file, not a stream: write the patches (or one JSON object with root, elements and state) to it, then validate with the helper's \`check FILE\` and \`preview FILE\` subcommands.
+- The spec is a file, not a stream: write the patches (or one JSON object with root, elements and state) to it. The helper's \`open\` refuses a spec with problems and prints them; \`check FILE\` does only that, and \`preview FILE [--feed FEED]\` prints the screen as text, after the patches in FEED.
 - Live data: while the TUI runs, it registers \`patch\`, \`snapshot\`, \`act\` and \`exit\` RPC methods on its pane (\`iskra pane caps --all --json\` finds it). Send live JSON patches with \`iskra pane call <pane> patch '{"op":"replace","path":"/state/progress","value":0.8}'\`, or pass \`--feed FEED\` to tail JSONL patch lines appended by a background script. Values the person changed in the TUI are not overwritten.
 - Give each button that ends the TUI an exit action whose result says what the person chose.
 `;
@@ -467,6 +476,18 @@ if (command === "prompt") {
 } else if (command === "preview" && args.length >= 1) {
   const spec = await checked(args[0]);
   const tui = createTestTui({ spec, ...size(args.slice(1)) });
+  // With a feed, the screen is the one the TUI would show after the patches the file holds.
+  const from = option(args.slice(1), "--feed");
+  if (from) {
+    let patches: string;
+    try {
+      patches = readFileSync(from, "utf8");
+    } catch (err) {
+      process.stderr.write(`can't read the feed ${from}: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+    tui.session.dispatch({ type: "stream.chunk", chunk: patches.endsWith("\n") ? patches : `${patches}\n` });
+  }
   tui.settle();
   process.stdout.write(`${tui.screen().map((line) => line.trimEnd()).join("\n")}\n`);
   process.exit(0);
@@ -500,7 +521,7 @@ if (command === "prompt") {
   process.exit(0);
 } else {
   process.stderr.write(
-    "usage: app.ts prompt | check SPEC | preview SPEC [--size COLSxROWS] | show SPEC OUT [--feed FILE] [--iskra BIN] [--opened-by PANE]\n",
+    "usage: app.ts prompt | check SPEC | preview SPEC [--size COLSxROWS] [--feed FILE] | show SPEC OUT [--feed FILE] [--iskra BIN] [--opened-by PANE]\n",
   );
   process.exit(2);
 }

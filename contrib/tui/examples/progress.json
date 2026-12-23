@@ -1,0 +1,130 @@
+{
+  "root": "main",
+  "state": {
+    "title": "Progress",
+    "phase": "Starting",
+    "detail": "",
+    "elapsed": "",
+    "bad": false,
+    "progress": 0,
+    "summary": "Nothing has run yet.",
+    "trend_label": "",
+    "trend": [],
+    "columns": [],
+    "rows": [],
+    "problems": [],
+    "log": []
+  },
+  "elements": {
+    "main": {
+      "type": "Stack",
+      "props": {
+        "direction": "vertical",
+        "gap": 1,
+        "padding": [0, 1],
+        "border": "rounded",
+        "title": { "$state": "/title" }
+      },
+      "children": ["head", "meter", "trend", "rows", "no-rows", "bottom", "close"]
+    },
+    "head": {
+      "type": "Stack",
+      "props": { "direction": "horizontal", "gap": 2, "size": 1 },
+      "children": ["phase", "detail", "elapsed"]
+    },
+    "phase": {
+      "type": "Text",
+      "props": {
+        "content": { "$state": "/phase" },
+        "bold": true,
+        "tone": { "$cond": { "$state": "/bad" }, "$then": "destructive", "$else": "primary" },
+        "size": 16
+      },
+      "children": []
+    },
+    "detail": {
+      "type": "Text",
+      "props": { "content": { "$state": "/detail" }, "tone": "muted", "wrap": false, "size": -1 },
+      "children": []
+    },
+    "elapsed": {
+      "type": "Text",
+      "props": { "content": { "$state": "/elapsed" }, "tone": "muted", "size": 7 },
+      "children": []
+    },
+    "meter": {
+      "type": "Meter",
+      "props": {
+        "value": { "$state": "/progress" },
+        "label": { "$state": "/summary" },
+        "tone": { "$cond": { "$state": "/bad" }, "$then": "destructive", "$else": "success" }
+      },
+      "children": []
+    },
+    "trend": {
+      "type": "Sparkline",
+      "props": {
+        "values": { "$state": "/trend" },
+        "label": { "$state": "/trend_label" },
+        "min": 0,
+        "tone": "primary"
+      },
+      "visible": { "$state": "/trend/0", "gte": 0 },
+      "children": []
+    },
+    "rows": {
+      "type": "Table",
+      "props": {
+        "columns": { "$state": "/columns" },
+        "rows": { "$state": "/rows" },
+        "size": -3
+      },
+      "visible": { "$state": "/rows/0" },
+      "children": []
+    },
+    "no-rows": {
+      "type": "Text",
+      "props": { "content": "No rows yet.", "tone": "muted", "size": -3 },
+      "visible": { "$state": "/rows/0", "not": true },
+      "children": []
+    },
+    "bottom": {
+      "type": "Stack",
+      "props": { "direction": "horizontal", "gap": 2, "size": -2 },
+      "children": ["problems-box", "log-box"]
+    },
+    "problems-box": {
+      "type": "Stack",
+      "props": { "direction": "vertical", "border": "single", "title": "Problems", "size": -1 },
+      "children": ["problems", "no-problems"]
+    },
+    "problems": {
+      "type": "ScrollArea",
+      "props": { "lines": { "$state": "/problems" } },
+      "visible": { "$state": "/problems/0" },
+      "children": []
+    },
+    "no-problems": {
+      "type": "Text",
+      "props": { "content": "None.", "tone": "muted" },
+      "visible": { "$state": "/problems/0", "not": true },
+      "children": []
+    },
+    "log-box": {
+      "type": "Stack",
+      "props": { "direction": "vertical", "border": "single", "title": "Log", "size": -1 },
+      "children": ["log"]
+    },
+    "log": {
+      "type": "ScrollArea",
+      "props": { "lines": { "$state": "/log" }, "stickToEnd": true },
+      "children": []
+    },
+    "close": {
+      "type": "Button",
+      "props": { "label": "Close", "tone": "muted" },
+      "on": { "press": { "action": "exit", "params": { "result": "closed" } } },
+      "children": []
+    }
+  }
+}

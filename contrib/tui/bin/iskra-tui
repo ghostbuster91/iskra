@@ -6,9 +6,12 @@
 #
 #   iskra-tui prompt                                  how to write a spec
 #   iskra-tui check SPEC                              the problems in a spec, exit 1 if any
-#   iskra-tui preview SPEC [--size COLSxROWS]         the TUI's first screen, drawn off-screen
-#   iskra-tui open SPEC [--feed FILE] [--down|--popup]
-#                                                     open it beside this pane, print the outcome
+#   iskra-tui preview SPEC [--size COLSxROWS] [--feed FILE]
+#                                                     the TUI's screen as text, drawn off-screen,
+#                                                     after the patches FILE holds
+#   iskra-tui open SPEC|- [--feed FILE] [--down|--popup]
+#                                                     open it beside this pane, print the outcome;
+#                                                     `-` reads the spec from stdin
 
 # The Nix package pins these to the store (still overridable).
 ISKRA_BIN="${ISKRA_BIN:-iskra}"
@@ -27,7 +30,7 @@ die() {
 }
 
 usage() {
-  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] | open SPEC [--feed FILE] [--down|--popup]"
+  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] [--feed FILE] | open SPEC|- [--feed FILE] [--down|--popup]"
 }
 
 # Absolute, so the pane the daemon starts finds the same Node.js the agent has on PATH.
@@ -54,10 +57,37 @@ open_tui() {
     *[!0-9]*) die "ISKRA_PANE must be numeric, got: $ISKRA_PANE" ;;
   esac
   [ $# -ge 1 ] || usage
-  spec=$(readlink -f -- "$1") && [ -f "$spec" ] || die "no spec at $1"
+  out=""
+  pane=""
+  finished=0
+  place="right"
+  stdin_spec=""
+  cleanup() {
+    if [ "$finished" -eq 0 ] && [ -n "$pane" ]; then
+      if [ "$place" = "popup" ]; then
+        "$ISKRA_BIN" close-popup >/dev/null 2>&1 || true
+      else
+        "$ISKRA_BIN" close-pane "$pane" >/dev/null 2>&1 || true
+      fi
+    fi
+    [ -z "$out" ] || rm -f "$out" "${out}.tmp"
+    [ -z "$stdin_spec" ] || rm -f "$stdin_spec"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  if [ "$1" = "-" ]; then
+    # The spec comes on stdin, so an agent writes and opens it in one command.
+    stdin_spec=$(mktemp "${TMPDIR:-/tmp}/iskra-tui-spec-XXXXXX.json") || die "can't make a temporary file"
+    cat >"$stdin_spec" || die "can't read the spec from stdin"
+    spec="$stdin_spec"
+  else
+    spec=$(readlink -f -- "$1") && [ -f "$spec" ] || die "no spec at $1"
+  fi
   shift
   feed_arg=""
-  place="right"
   place_set=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -92,22 +122,6 @@ open_tui() {
   fi
 
   out=$(mktemp "${TMPDIR:-/tmp}/iskra-tui-XXXXXX.json") || die "can't make a temporary file"
-  pane=""
-  finished=0
-  cleanup() {
-    if [ "$finished" -eq 0 ] && [ -n "$pane" ]; then
-      if [ "$place" = "popup" ]; then
-        "$ISKRA_BIN" close-popup >/dev/null 2>&1 || true
-      else
-        "$ISKRA_BIN" close-pane "$pane" >/dev/null 2>&1 || true
-      fi
-    fi
-    rm -f "$out" "${out}.tmp"
-  }
-  trap cleanup EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  trap 'exit 129' HUP
 
   set -- "$node" "$app" show "$spec" "$out" --iskra "$ISKRA_BIN" --opened-by "$ISKRA_PANE"
   [ -n "$feed" ] && set -- "$@" --feed "$feed"
