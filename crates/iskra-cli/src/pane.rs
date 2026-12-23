@@ -4,12 +4,15 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use iskra_config::open::expand_placeholders;
+use iskra_config::split_shell_words;
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::pane_caps::{validate_cap_name, validate_trimmed};
 use iskra_proto::{
@@ -28,7 +31,7 @@ pub(crate) const PANE_USAGE: &str = "Usage:\n  \
   iskra pane clear-state [--pane ID] [key...]\n  \
   iskra pane caps [target] [--all] [--json]\n  \
   iskra pane call <target> <method> [PARAMS_JSON] [--params JSON] [--stdin] [--timeout SEC] [--json]\n  \
-  iskra pane serve [--pane ID] --method NAME[:DESC]... [--schema NAME=JSON]... [--exec CMD...]";
+  iskra pane serve [--pane ID] [--while-pid PID [--state KEY]...] (--method NAME[:DESC] [--schema NAME=JSON] [--exec CMD])...";
 
 fn request_rpc(
     socket: &Path,
@@ -842,6 +845,123 @@ fn parse_serve_stdin_line(
     }
 }
 
+/// `argv` with each `{name}` in its arguments replaced by the param of that name: text as it is,
+/// anything else as JSON. The command itself is never taken from a call. A param that is not
+/// given, or is `null`, is an error. An argument that is only a placeholder and would start with
+/// `-` gets a `--` before it, so a program does not read a caller's text as an option.
+fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String> {
+    let mut missing = None;
+    let mut ended_options = false;
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    for (i, arg) in argv.iter().enumerate() {
+        if i == 0 {
+            out.push(arg.clone());
+            continue;
+        }
+        ended_options |= arg == "--";
+        let mut whole_text = false;
+        let expanded = expand_placeholders(arg, |name| {
+            validate_cap_name("param", name).ok()?;
+            match params.get(name) {
+                None | Some(Value::Null) => {
+                    missing.get_or_insert_with(|| name.to_string());
+                    None
+                }
+                Some(Value::String(s)) => {
+                    whole_text = arg.len() == name.len() + 2;
+                    Some(s.clone())
+                }
+                Some(other) => Some(other.to_string()),
+            }
+        });
+        if whole_text && expanded.starts_with('-') && !ended_options {
+            out.push("--".to_string());
+            ended_options = true;
+        }
+        out.push(expanded);
+    }
+    match missing {
+        Some(name) => Err(format!("param `{name}` is required")),
+        None => Ok(out),
+    }
+}
+
+/// Clear `keys` on `pane`. The pane or its server may be gone, and the keys with them.
+fn clear_keys(socket: &Path, pane: PaneId, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let entries = keys.iter().map(|k| (k.clone(), None)).collect();
+    let _ = request_rpc(
+        socket,
+        WireRequest::SetPaneState {
+            pane,
+            entries,
+            replace: false,
+        },
+        Some(Duration::from_secs(2)),
+    );
+}
+
+/// A process of any parent, to wait for the end of.
+struct WatchedProcess {
+    pid: libc::pid_t,
+    /// Stays with the process when its id is used again. `None` where there is no `pidfd_open`.
+    pidfd: Option<OwnedFd>,
+}
+
+impl WatchedProcess {
+    fn open(pid: u32) -> std::io::Result<Self> {
+        let pid = libc::pid_t::try_from(pid).map_err(std::io::Error::other)?;
+        let process = Self {
+            pid,
+            pidfd: pidfd_open(pid),
+        };
+        if process.pidfd.is_none() && !process.alive() {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(process)
+    }
+
+    fn alive(&self) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        let rc = unsafe { libc::kill(self.pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    fn wait(&self) {
+        let Some(fd) = &self.pidfd else {
+            while self.alive() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            return;
+        };
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd`, whose descriptor `self` keeps open.
+        while unsafe { libc::poll(&mut poll, 1, -1) } < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: libc::pid_t) -> Option<OwnedFd> {
+    // SAFETY: a plain syscall; a descriptor it returns is new and owned by nothing else.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let fd = i32::try_from(fd).ok().filter(|&fd| fd >= 0)?;
+    // SAFETY: as above.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pidfd_open(_pid: libc::pid_t) -> Option<OwnedFd> {
+    None
+}
+
 fn run_exec_handler(
     exec_cmd: &[String],
     id: PaneRpcId,
@@ -849,11 +969,18 @@ fn run_exec_handler(
     method: &str,
     params_json: &str,
 ) -> WirePaneRpcResult {
+    let params = serde_json::from_str(params_json).unwrap_or(Value::Null);
+    let exec_cmd = match expand_command(exec_cmd, &params) {
+        Ok(argv) => argv,
+        Err(message) => {
+            return WirePaneRpcResult::Error {
+                code: "invalid_params".to_string(),
+                message,
+            };
+        }
+    };
     let mut cmd = Command::new(&exec_cmd[0]);
-    if exec_cmd.len() > 1 {
-        cmd.args(&exec_cmd[1..]);
-    }
-    cmd.arg(method)
+    cmd.args(&exec_cmd[1..])
         .env("ISKRA_RPC_METHOD", method)
         .env("ISKRA_RPC_PANE", pane.0.to_string())
         .env("ISKRA_RPC_ID", id.0.to_string())
@@ -915,19 +1042,24 @@ fn run_exec_handler(
     }
 }
 
-/// `iskra pane serve [--pane ID] --method NAME[:DESC]... [--schema NAME=JSON]... [--exec CMD...]`
+/// `iskra pane serve [--pane ID] [--while-pid PID [--state KEY]...] (--method NAME[:DESC] [--schema NAME=JSON] [--exec CMD])...`
+///
+/// With `--exec` after each method, calls run commands; with none, calls and replies are JSON
+/// lines on stdio. The methods last as long as this process, or as `--while-pid`'s.
 fn run_serve(socket: &Path, args: &[String]) {
     let mut pane: Option<PaneId> = None;
     let mut methods: Vec<(String, Option<String>)> = Vec::new();
     let mut schemas: BTreeMap<String, String> = BTreeMap::new();
-    let mut exec_cmd: Vec<String> = Vec::new();
+    let mut commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut while_pid: Option<u32> = None;
+    let mut state_keys: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: iskra pane serve [--pane ID] --method NAME[:DESC]... [--schema NAME=JSON]... [--exec CMD...]"
+                    "Usage: iskra pane serve [--pane ID] [--while-pid PID [--state KEY]...] (--method NAME[:DESC] [--schema NAME=JSON] [--exec CMD])..."
                 );
                 return;
             }
@@ -963,11 +1095,45 @@ fn run_serve(socket: &Path, args: &[String]) {
                 schemas.insert(name.to_string(), valid);
             }
             "--exec" => {
-                exec_cmd.extend(args[i + 1..].iter().cloned());
-                break;
+                i += 1;
+                let argv = split_shell_words(
+                    args.get(i)
+                        .unwrap_or_else(|| fail("--exec requires a command")),
+                );
+                if argv.is_empty() {
+                    fail("--exec requires a command");
+                }
+                let Some((method, _)) = methods.last() else {
+                    fail("--exec goes after the --method it runs for");
+                };
+                if commands.insert(method.clone(), argv).is_some() {
+                    fail(format!("method `{method}` has more than one --exec"));
+                }
+            }
+            "--while-pid" => {
+                i += 1;
+                let pid = args
+                    .get(i)
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                    .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok())
+                    .unwrap_or_else(|| fail("--while-pid requires a process id"));
+                while_pid = Some(pid);
+            }
+            "--state" => {
+                i += 1;
+                let key = args
+                    .get(i)
+                    .unwrap_or_else(|| fail("--state requires a state key"));
+                if let Err(e) = validate_cap_name("state key", key) {
+                    fail(e);
+                }
+                state_keys.push(key.clone());
             }
             other => {
-                fail(format!("unknown argument `{other}` for `iskra pane serve`"));
+                fail(format!(
+                    "unknown argument `{other}` for `iskra pane serve` (quote a command with \
+                     arguments: --exec 'CMD ARG')"
+                ));
             }
         }
         i += 1;
@@ -975,6 +1141,17 @@ fn run_serve(socket: &Path, args: &[String]) {
 
     if methods.is_empty() {
         fail("`iskra pane serve` requires at least one --method");
+    }
+    if !commands.is_empty()
+        && let Some((name, _)) = methods.iter().find(|(n, _)| !commands.contains_key(n))
+    {
+        fail(format!(
+            "method `{name}` has no --exec; give one to every method, or to none for JSON lines \
+             on stdio"
+        ));
+    }
+    if !state_keys.is_empty() && while_pid.is_none() {
+        fail("--state names the keys to clear when --while-pid ends; give both");
     }
 
     let wire_methods: Vec<WirePaneMethod> = methods
@@ -995,6 +1172,14 @@ fn run_serve(socket: &Path, args: &[String]) {
     }
 
     let pane = default_or_fail_pane(pane, "serve");
+    // Taken before anything is registered, so a process that ends at once is not missed.
+    let watched = while_pid.map(|pid| match WatchedProcess::open(pid) {
+        Ok(process) => process,
+        Err(e) => {
+            clear_keys(socket, pane, &state_keys);
+            fail(format!("--while-pid {pid}: {e}"));
+        }
+    });
     let mut stream = connect_handshake(socket).unwrap_or_else(|e| fail(e));
     write_frame_blocking(
         &mut stream,
@@ -1021,7 +1206,17 @@ fn run_serve(socket: &Path, args: &[String]) {
         other => fail(format!("unexpected registration reply: {other:?}")),
     }
 
-    if !exec_cmd.is_empty() {
+    if let Some(process) = watched {
+        let socket = socket.to_path_buf();
+        std::thread::spawn(move || {
+            process.wait();
+            clear_keys(&socket, pane, &state_keys);
+            // Closing the connection unregisters the methods.
+            std::process::exit(0);
+        });
+    }
+
+    if !commands.is_empty() {
         loop {
             match read_frame_blocking::<_, ServerMsg>(&mut stream) {
                 Ok(Some(ServerMsg::PaneRpcRequest {
@@ -1030,8 +1225,13 @@ fn run_serve(socket: &Path, args: &[String]) {
                     method,
                     params_json,
                 })) => {
-                    let result =
-                        run_exec_handler(&exec_cmd, id, target_pane, &method, &params_json);
+                    let result = match commands.get(&method) {
+                        Some(cmd) => run_exec_handler(cmd, id, target_pane, &method, &params_json),
+                        None => WirePaneRpcResult::Error {
+                            code: "unknown_method".to_string(),
+                            message: format!("method `{method}` is not served here"),
+                        },
+                    };
                     if let Err(e) =
                         write_frame_blocking(&mut stream, &ClientMsg::RespondPaneRpc { id, result })
                     {
@@ -1162,6 +1362,38 @@ mod tests {
             ]
         );
         assert!(parse_state_object_entries("[1,2]").is_err());
+    }
+
+    #[test]
+    fn commands_take_params_without_reading_them_as_more_words_or_options() {
+        let run = |cmd: &str, params: Value| expand_command(&split_shell_words(cmd), &params);
+        assert_eq!(
+            run(
+                "ed --at={line} {path} '{print}' {}",
+                json!({"path": "/a {line}'s \"b\"", "line": 4, "print": true}),
+            )
+            .unwrap(),
+            ["ed", "--at=4", "/a {line}'s \"b\"", "true", "{}"]
+        );
+        assert_eq!(
+            run("ed {path} {other}", json!({"path": "-rf", "other": "-x"})).unwrap(),
+            ["ed", "--", "-rf", "-x"]
+        );
+        assert_eq!(
+            run("ed -- {path}", json!({"path": "-rf"})).unwrap(),
+            ["ed", "--", "-rf"]
+        );
+        assert_eq!(
+            run("{path} {line}", json!({"path": "rm", "line": -4})).unwrap(),
+            ["{path}", "-4"],
+            "the command is not the caller's to choose, and a number is not an option"
+        );
+        for params in [json!({}), json!({"path": null}), Value::Null] {
+            assert_eq!(
+                run("ed {path}", params).unwrap_err(),
+                "param `path` is required"
+            );
+        }
     }
 
     #[test]

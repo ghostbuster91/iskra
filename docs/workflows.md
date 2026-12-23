@@ -235,7 +235,7 @@ iskra pane set-state --json '{"selected_file":"/src/main.rs","cursor":{"line":42
 iskra pane state 42 selected_file                    # unquoted string or JSON value
 iskra pane state 42 --json                           # {"pane":42,"state":{...}}
 iskra pane caps --all --json                         # discover panes exposing state or RPC methods
-iskra pane serve --method open:"Open a file" --schema open='{"path":"string"}' --exec ./handler.sh
+iskra pane serve --method open:"Open a file" --schema open='{"path":"string"}' --exec './handler.sh {path}'
 iskra pane call 42 open '{"path":"/src/lib.rs"}' --json
 ```
 
@@ -255,6 +255,18 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
 - `--pane`, `focus`, `swap` and `close-pane` take it in place of a pane ID.
 - It is looked up on every call, so a script that does several things to one pane should keep the
   ID: focus can move in between.
+
+**Serving methods with commands.** Each `--exec` belongs to the `--method` before it:
+
+- The command is split into words like `[editor] run` and runs without a shell. `{path}` becomes the
+  call's `path` param, as one argument whatever it holds; a call without it fails with
+  `invalid_params`. A text that would start with `-` gets a `--` before it.
+- All params are on the command's stdin as JSON, for optional ones, and `$ISKRA_RPC_METHOD` and
+  `$ISKRA_RPC_PANE` say what was called. What it prints must be JSON and is the result.
+- With no `--exec` at all, calls and replies are JSON lines on stdout and stdin.
+- `--while-pid PID` serves until that process ends, then clears the state keys named with `--state`.
+  A program's plugin starts the bridge in the background and has nothing to clean up:
+  [contrib/yazi](../contrib/yazi/iskra.yazi/main.lua) does.
 
 ### Sessions left on an older daemon (`iskra daemons`)
 
@@ -638,7 +650,12 @@ iskra open ./build --right            # override where a new pane goes: --right|
 iskra open https://example.org -b     # -b leaves the focus where it is
 iskra open data.csv --dry-run --json  # which rule matches, and the argv it would run
 iskra open --list                     # the rules, in order
+iskra open a.rs:3 b.rs c.csv          # several targets, each by its own rule
 ```
+
+With several targets, files for a new `[editor]` all go to the one Neovim that the first starts, and
+a target whose rule wants the popup that an earlier one is in fails instead of closing it. The rest
+still open, and the exit code is 1. `--json` prints one object per line.
 
 A relative path resolves against the directory `iskra open` runs in (`--cwd`, or `--pane ID` for
 that pane's directory). The source pane is `$ISKRA_PANE`: a split splits it, `when_cwd` matches its
@@ -646,11 +663,11 @@ directory, and a pane a rule starts gets it as `ISKRA_SOURCE_PANE`. From a popup
 the tab under it.
 
 **yazi.** Let yazi hand every file it opens to iskra, so images, tables and code open where your
-rules say (`~/.config/yazi/yazi.toml`; yazi before 25.5 calls `url` `name`):
+rules say (`~/.config/yazi/yazi.toml`, for yazi 26.9; older versions differ):
 
 ```toml
 [opener]
-iskra = [{ run = 'iskra open "$@"', desc = "iskra open" }]
+iskra = [{ run = "iskra open %s", desc = "iskra open" }]
 
 [open]
 prepend_rules = [{ url = "*", use = "iskra" }]
@@ -659,6 +676,18 @@ prepend_rules = [{ url = "*", use = "iskra" }]
 yazi in a popup opening an image in a popup replaces itself with the image (`[open]
 replace_popup = true`, the default). Set it to `false` to have such opens refused, or give images
 `in = "tab"`.
+
+The other way round, the plugin in [contrib/yazi](../contrib/yazi/iskra.yazi/main.lua) lets agents
+and scripts see where yazi is and move it. Link it to `~/.config/yazi/plugins/iskra.yazi` (the Nix
+package has it in `$out/share/iskra/yazi/iskra.yazi`; in Home Manager,
+`programs.yazi.plugins.iskra = "${inputs.iskra}/contrib/yazi/iskra.yazi"`) and add
+`require("iskra"):setup()` to `~/.config/yazi/init.lua`:
+
+```bash
+iskra pane state 42 hovered                       # the file under yazi's cursor; `cwd` is its directory
+iskra pane call 42 show '{"path":"/src/lib.rs"}'  # move the cursor to a file
+iskra pane call 42 cd '{"path":"/src"}'
+```
 
 **fzf.** Pick a file and open it as the rules say:
 

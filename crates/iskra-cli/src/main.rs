@@ -655,7 +655,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
            iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear)  Report the agent conversation a pane runs\n  \
            iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
-           iskra open <target> [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say
+           iskra open <target>... [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say
   \
            iskra open --list [--json]               List the [open] rules and defaults
   \

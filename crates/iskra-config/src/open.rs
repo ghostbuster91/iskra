@@ -787,6 +787,11 @@ pub const PLACEHOLDERS: &[&str] = &[
 /// Replace `{path}`, `{line}`, ... in `text`, in one pass, so nothing a value holds is read as
 /// a placeholder. An unknown `{word}` stays as it is.
 pub fn expand_text(text: &str, t: &ResolvedTarget, source_pane: Option<u64>) -> String {
+    expand_placeholders(text, |name| placeholder(name, t, source_pane))
+}
+
+/// Replace each `{name}` in `text` that `value` knows, in one pass. The rest stays as it is.
+pub fn expand_placeholders(text: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('{') {
@@ -794,7 +799,7 @@ pub fn expand_text(text: &str, t: &ResolvedTarget, source_pane: Option<u64>) -> 
         let after = &rest[start + 1..];
         match after
             .find('}')
-            .and_then(|end| Some((placeholder(&after[..end], t, source_pane)?, end)))
+            .and_then(|end| Some((value(&after[..end])?, end)))
         {
             Some((value, end)) => {
                 out.push_str(&value);

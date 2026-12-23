@@ -32,12 +32,15 @@ use serde_json::{Value, json};
 use crate::lua_do::SocketScriptHost;
 use crate::{env_pane, env_session, fail, pane_option};
 
-pub(crate) const OPEN_USAGE: &str = "usage: iskra open <target> [--pane ID] [--cwd DIR] [--line N] [--col N] \
+pub(crate) const OPEN_USAGE: &str = "usage: iskra open <target>... [--pane ID] [--cwd DIR] [--line N] [--col N] \
 [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]\n       \
 iskra open --list [--json]";
 
 /// How deep `iskra.open` may call itself from openers it runs.
 const MAX_OPEN_DEPTH: u32 = 4;
+
+/// How long the second of several files waits for the editor started for the first to take it.
+const EDITOR_START_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What `iskra open` was asked, besides the config.
 #[derive(Debug, Clone, Default)]
@@ -61,7 +64,7 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
     let mut open = OpenArgs::default();
     let mut json = false;
     let mut list = false;
-    let mut target = None;
+    let mut targets: Vec<String> = Vec::new();
     let mut i = 0;
     let value = |i: &mut usize, flag: &str| -> String {
         *i += 1;
@@ -127,25 +130,18 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
                 }
             }
             "--" => {
-                if let Some(t) = args.get(i + 1) {
-                    target = Some(t.clone());
-                }
-                if args.len() > i + 2 {
-                    fail(format!("one target at a time\n{OPEN_USAGE}"));
-                }
+                targets.extend_from_slice(&args[i + 1..]);
                 break;
             }
             flag if flag.starts_with('-') && flag.len() > 1 => fail(format!(
                 "unknown argument `{flag}` for `iskra open`\n{OPEN_USAGE}"
             )),
-            _ => {
-                if target.is_some() {
-                    fail(format!("one target at a time\n{OPEN_USAGE}"));
-                }
-                target = Some(args[i].clone());
-            }
+            _ => targets.push(args[i].clone()),
         }
         i += 1;
+    }
+    if targets.len() > 1 && (open.line.is_some() || open.col.is_some()) {
+        fail("--line and --col go with one target; write `path:line:col` for several");
     }
 
     let (config, warnings, runtime) = load_config().unwrap_or_else(|e| fail(e));
@@ -156,17 +152,31 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
         print_rules(&config, json);
         return;
     }
-    let Some(target) = target else {
+    if targets.is_empty() {
         fail(OPEN_USAGE);
-    };
-    open.target = target;
+    }
     if open.pane.is_none() {
         open.pane = env_pane();
     }
     let mut opener = Opener::new(socket, config, runtime);
-    match opener.open_target(&open) {
+    if let [target] = targets.as_slice() {
+        open.target = target.clone();
+        match opener.open_target(&open) {
+            Ok(done) => print_done(&done, json),
+            Err(e) => fail(e),
+        }
+        return;
+    }
+    let mut failed = false;
+    opener.open_each(&targets, &open, |target, opened| match opened {
         Ok(done) => print_done(&done, json),
-        Err(e) => fail(e),
+        Err(e) => {
+            eprintln!("error: {target}: {e}");
+            failed = true;
+        }
+    });
+    if failed {
+        std::process::exit(1);
     }
 }
 
@@ -324,6 +334,19 @@ pub(crate) struct Opener {
     lua: Option<Rc<RefCell<LuaRuntime>>>,
     next_task: u64,
     depth: u32,
+    /// Set while several targets are opened by one command.
+    batch: Option<Batch>,
+}
+
+/// What a command with several targets started so far, so that a later target joins an earlier
+/// one's pane or leaves it alone, and never closes it.
+#[derive(Debug, Default)]
+struct Batch {
+    popup: Option<PaneId>,
+    /// The `[editor]` started for an earlier file, until it proves not to take more files.
+    editor: Option<PaneId>,
+    /// An editor started by this command did not take a second file: each file gets its own.
+    separate_editors: bool,
 }
 
 /// Where in the rules an open got to, for a Lua opener that declines.
@@ -342,6 +365,86 @@ impl Opener {
             lua: lua.map(|rt| Rc::new(RefCell::new(rt))),
             next_task: 1,
             depth: 0,
+            batch: None,
+        }
+    }
+
+    /// Open `targets` in order, each as `args` says, and `report` how each went. One that fails
+    /// does not stop the rest.
+    pub(crate) fn open_each(
+        &mut self,
+        targets: &[String],
+        args: &OpenArgs,
+        mut report: impl FnMut(&str, Result<Done, String>),
+    ) {
+        self.batch = Some(Batch::default());
+        for target in targets {
+            let args = OpenArgs {
+                target: target.clone(),
+                ..args.clone()
+            };
+            report(target, self.open_target(&args));
+        }
+        self.batch = None;
+    }
+
+    /// Whether opening a popup now is allowed: not over one this command opened for an earlier
+    /// target, and not over any with `replace_popup = false`.
+    fn check_popup(&self, sessions: &[SessionOverview], site: &SpawnSite) -> Result<(), String> {
+        let earlier = self.batch.as_ref().and_then(|b| b.popup);
+        if earlier.is_some()
+            && sessions
+                .iter()
+                .any(|s| s.floating.as_ref().map(|p| p.id) == earlier)
+        {
+            return Err(
+                "the popup shows an earlier one of these targets and opening another would close \
+                 it; pick another placement (--right, --down, --tab)"
+                    .to_string(),
+            );
+        }
+        if self.config.open.replace_popup {
+            return Ok(());
+        }
+        refuse_over_popup(sessions, site)
+    }
+
+    /// Remember a pane started for one of several targets.
+    fn note_started(&mut self, pane: PaneId, where_to: CommandTarget, action: &str) {
+        let Some(batch) = &mut self.batch else {
+            return;
+        };
+        if where_to == CommandTarget::Popup {
+            batch.popup = Some(pane);
+        }
+        if action == "editor" && !batch.separate_editors {
+            batch.editor = Some(pane);
+        }
+    }
+
+    /// The Neovim near `source` that took `t`. When this command has just started an editor for
+    /// an earlier target, wait until that one is up and takes this file too.
+    fn open_in_running_editor(&mut self, source: PaneId, t: &ResolvedTarget) -> Option<PaneId> {
+        let started = self.batch.as_ref().and_then(|b| b.editor);
+        let deadline = Instant::now() + EDITOR_START_TIMEOUT;
+        loop {
+            let opened = self.request(WireRequest::OpenInEditor {
+                pane: started.unwrap_or(source),
+                location: t.location(),
+                cd_pane: source,
+            });
+            if let Ok(WireReply::OpenResult(WireOpenOutcome::Editor(pane))) = opened {
+                return Some(pane);
+            }
+            started?;
+            if opened.is_err() || Instant::now() >= deadline {
+                if let Some(batch) = &mut self.batch {
+                    batch.editor = None;
+                    batch.separate_editors = true;
+                }
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -604,12 +707,13 @@ impl Opener {
             done.dry_run = true;
             return Ok(done);
         }
-        if where_to == CommandTarget::Popup && !self.config.open.replace_popup {
-            refuse_over_popup(r.sessions, site)?;
+        if where_to == CommandTarget::Popup {
+            self.check_popup(r.sessions, site)?;
         }
         let request = spawn_request(argv, placement, fallback, r.target, site);
         match self.request(request)? {
             WireReply::PaneCreated { pane, .. } => {
+                self.note_started(pane, where_to, done.action);
                 done.pane = Some(pane);
                 Ok(done)
             }
@@ -645,21 +749,17 @@ impl Opener {
                             return Ok(done);
                         }
                     }
-                    if t.kind == TargetKind::File && !r.args.dry_run {
-                        let opened = self.request(WireRequest::OpenInEditor {
-                            pane: source,
-                            location: t.location(),
-                            cd_pane: source,
-                        });
-                        if let Ok(WireReply::OpenResult(WireOpenOutcome::Editor(pane))) = opened {
-                            if focus {
-                                self.request(WireRequest::FocusPane { pane })?;
-                            }
-                            let mut done = Done::new(t, name, "editor");
-                            done.pane = Some(pane);
-                            done.reused = true;
-                            return Ok(done);
+                    if t.kind == TargetKind::File
+                        && !r.args.dry_run
+                        && let Some(pane) = self.open_in_running_editor(source, t)
+                    {
+                        if focus {
+                            self.request(WireRequest::FocusPane { pane })?;
                         }
+                        let mut done = Done::new(t, name, "editor");
+                        done.pane = Some(pane);
+                        done.reused = true;
+                        return Ok(done);
                     }
                 }
                 self.spawn_editor(r, name, placement, site)
@@ -751,8 +851,8 @@ impl Opener {
             done.dry_run = true;
             return Ok(done);
         }
-        if where_to == CommandTarget::Popup && !self.config.open.replace_popup {
-            refuse_over_popup(r.sessions, site)?;
+        if where_to == CommandTarget::Popup {
+            self.check_popup(r.sessions, site)?;
         }
         let mut request = spawn_request(Vec::new(), placement, fallback, r.target, site);
         match &mut request {
@@ -763,6 +863,7 @@ impl Opener {
         }
         match self.request(request)? {
             WireReply::PaneCreated { pane, .. } => {
+                self.note_started(pane, where_to, done.action);
                 done.pane = Some(pane);
                 Ok(done)
             }
@@ -1250,6 +1351,31 @@ use = "editor"
             w.sessions()[0].floating.as_ref().map(|p| p.id),
             Some(replaced)
         );
+    }
+
+    #[test]
+    fn several_targets_never_close_a_popup_opened_for_an_earlier_one() {
+        let w = World::new("several");
+        let mut opener = w.opener(RULES);
+        let targets = ["a.png", "b.png", "c.csv"].map(str::to_string);
+        let mut results = Vec::new();
+        opener.open_each(&targets, &w.args("", w.shell), |target, opened| {
+            results.push((target.to_string(), opened));
+        });
+
+        let popup = results[0].1.as_ref().unwrap().pane;
+        let err = results[1].1.as_ref().unwrap_err();
+        assert!(err.contains("an earlier one of these targets"), "{err}");
+        assert_eq!(w.sessions()[0].floating.as_ref().map(|p| p.id), popup);
+        assert_eq!(
+            results[2].1.as_ref().unwrap().placement,
+            Some("split_horizontal"),
+            "one that fails does not stop the rest"
+        );
+
+        // The next command is free to replace it.
+        let next = opener.open_target(&w.args("d.png", w.shell)).unwrap();
+        assert_eq!(w.sessions()[0].floating.as_ref().map(|p| p.id), next.pane);
     }
 
     #[test]

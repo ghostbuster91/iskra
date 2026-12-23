@@ -129,6 +129,10 @@ Drop-in Lua shims in [`contrib/nvim/`](../contrib/nvim): `iskra-follow.lua` (`:I
 - **NixOS (`programs.neovim.configure.customRC`):** wrap the same `dofile(...)` calls in `lua << EOF ... EOF`, with `${config.programs.iskra.package}/share/iskra/nvim/...` as the path.
 - **Non-Nix (`init.lua`):** `dofile("/path/to/iskra/contrib/nvim/iskra-follow.lua").setup({ enabled = false })` (and same for `iskra-annotate.lua` / `smart-splits-iskra.lua` / `claudecode-iskra.lua`).
 
+### yazi plugin
+
+[`contrib/yazi/iskra.yazi`](../contrib/yazi/iskra.yazi/main.lua) publishes yazi's directory and hovered file on its pane and lets `iskra pane call` move it. Setup, and opening files from yazi through `[open]`, are in [docs/workflows.md](workflows.md#opening-files-and-links-iskra-open-open).
+
 ### Custom shaders
 
 A shader written for Ghostty's `custom-shader` runs over the focused pane. Copy [`contrib/shaders/lantern-cursor.glsl`](../contrib/shaders/lantern-cursor.glsl) (a gliding cursor with a trail, glow and embers) next to your config and name it:

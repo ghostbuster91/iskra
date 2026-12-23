@@ -211,7 +211,7 @@ _iskra_open() {
     '--ratio[split ratio, 0.1 to 0.9]:ratio: ' \
     '--width[popup width in percent]:percent: ' \
     '--height[popup height in percent]:percent: ' \
-    '1:path or address:_files'
+    '*:path or address:_files'
 }
 
 _iskra_projects() {
@@ -379,7 +379,9 @@ _iskra_pane() {
             '--pane[target pane]:pane:(@focused)' \
             '*'{-m,--method}'[method NAME or NAME:DESC]:method: ' \
             '*--schema[params schema NAME=JSON]:schema: ' \
-            '--exec[command to run per call]:command:_command_names'
+            '*--exec[command that runs the method before it, with {param} placeholders]:command: ' \
+            '--while-pid[serve until this process ends]:process:_pids' \
+            '*--state[state key to clear when that process ends]:key: '
           ;;
       esac
       ;;

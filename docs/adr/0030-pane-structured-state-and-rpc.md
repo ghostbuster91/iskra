@@ -37,7 +37,7 @@ Add two lightweight, bounded, daemon-agnostic primitives to the wire protocol (p
    - `pane.state_changed` and `pane.capabilities_changed` travel on the existing event stream (ADR-0005), costing a single branch when nobody subscribes.
 
 4. **CLI (`iskra pane`):**
-   - `iskra pane state`, `iskra pane set-state`, `iskra pane clear-state`, `iskra pane caps`, `iskra pane call`, and `iskra pane serve` (supporting both a newline-delimited JSON stdio bridge for any language and `--exec <cmd>` for shell handlers).
+   - `iskra pane state`, `iskra pane set-state`, `iskra pane clear-state`, `iskra pane caps`, `iskra pane call`, and `iskra pane serve` (supporting both a newline-delimited JSON stdio bridge for any language and `--exec <cmd>` after each method, a command with `{param}` placeholders that never goes through a shell). `--while-pid <pid>` ends the methods, and clears the `--state` keys, with a program that did not start the bridge as its child.
    - Because everything speaks the existing binary Unix-socket protocol, cross-host access works automatically over `iskra remote <host>` (ADR-0014) with zero extra transport code.
 
 ## Consequences

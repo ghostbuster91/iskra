@@ -128,6 +128,10 @@
                 install -Dm644 "$f" "$out/share/iskra/nvim/$(basename "$f")"
               done
 
+              # yazi plugin: state and methods of its pane.
+              install -Dm644 contrib/yazi/iskra.yazi/main.lua \
+                "$out/share/iskra/yazi/iskra.yazi/main.lua"
+
               # lua-language-server types for `config.lua` (ADR-0022).
               install -Dm644 contrib/lua/iskra.meta.lua "$out/share/iskra/lua/iskra.meta.lua"
 

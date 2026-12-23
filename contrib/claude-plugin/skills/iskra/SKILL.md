@@ -167,6 +167,7 @@ iskra pane state 42 selected_file                         # read one key
 iskra pane call 42 open '{"path":"/src/lib.rs"}' --json   # invoke a registered RPC method
 iskra pane set-state --json '{"selected_file":"/src/main.rs"}'  # publish state on $ISKRA_PANE
 iskra pane clear-state selected_file                      # remove one key (or omit keys to clear all)
+iskra pane serve --method show --exec './show.sh {path}'  # serve a method; {path} is the call's param
 ```
 
 ## Test a TUI

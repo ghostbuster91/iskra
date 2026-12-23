@@ -115,7 +115,7 @@ tab_name = "{name}"
 - `rpc = "open"` calls a method of a pane in the tab that serves it ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), with `{ path, line, col, uri, kind }`. As a table: `{ method = "open", scope = "session", fallback = { use = "editor_spawn" } }`.
 - `lua = "name"` runs an opener `config.lua` registered (below).
 
-`iskra open --list` prints the rules in order, and `iskra open <target> --dry-run --json` says which rule matches and what it would run.
+`iskra open --list` prints the rules in order, and `iskra open <target>... --dry-run --json` says which rule matches and what it would run.
 
 ## Lua
 

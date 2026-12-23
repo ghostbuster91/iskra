@@ -6855,7 +6855,7 @@ fn pane_structured_state_and_rpc_bridge_between_panes() {
     std::fs::write(
         &handler,
         "#!/bin/sh\n\
-         method=\"$1\"\n\
+         method=\"$ISKRA_RPC_METHOD\"\n\
          body=$(cat)\n\
          case \"$method\" in\n\
            open)\n\
@@ -6882,9 +6882,10 @@ fn pane_structured_state_and_rpc_bridge_between_panes() {
     // Inside pane B (using its inherited $ISKRA_SOCKET and $ISKRA_PANE), publish structured state
     // and start serving named RPC methods.
     let start_cmd = format!(
-        "'{}' pane set-state --json '{{\"selected_file\":\"/src/main.rs\",\"cursor\":{{\"line\":42}}}}' && '{}' pane serve --method 'open:Open a file in the TUI' --method fail --schema 'open={{\"path\":\"string\"}}' --exec '{}' &\n",
+        "'{}' pane set-state --json '{{\"selected_file\":\"/src/main.rs\",\"cursor\":{{\"line\":42}}}}' && '{}' pane serve --method 'open:Open a file in the TUI' --schema 'open={{\"path\":\"string\"}}' --exec '{}' --method fail --exec '{}' &\n",
         cli.display(),
         cli.display(),
+        handler.display(),
         handler.display(),
     );
     h.type_text(&start_cmd);
@@ -7089,6 +7090,136 @@ fn pane_structured_state_and_rpc_bridge_between_panes() {
     });
     let (code, gone_out) = run_cli(&server, None, &["pane", "call", &pane_b_str, "open"]);
     assert_eq!(code, Some(5), "expected pane not found (5), got {gone_out}");
+}
+
+/// The way a file manager's plugin serves its pane: commands filled in from the call, for as long
+/// as the file manager runs, though its shell and pane go on.
+#[test]
+fn pane_methods_run_commands_until_their_process_ends() {
+    let mut h = Harness::start("pane_methods_run_commands_until_their_process_ends");
+    let server = Rc::clone(h.home_server());
+    let pane = h.wait_until("the shell pane", |core, _| core.focused_pane);
+    let pane_arg = pane.0.to_string();
+    let log = h.server_dir().join("calls.log");
+    let mut program = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .expect("start the program");
+
+    let serve = [
+        "pane",
+        "serve",
+        "--pane",
+        &pane_arg,
+        "--while-pid",
+        &program.id().to_string(),
+        "--state",
+        "cwd",
+        "--method",
+        "show",
+        "--exec",
+        &format!(
+            "sh -c 'printf \"[%s]\" \"$@\" >> \"$0\"' {} {{path}} {{line}}",
+            log.display()
+        ),
+    ]
+    .map(str::to_string);
+    let mut bridge = std::process::Command::new(workspace_cli())
+        .args(&serve)
+        .env("ISKRA_SOCKET", server.socket())
+        .spawn()
+        .expect("start `iskra pane serve`");
+    let (code, out) = run_cli(
+        &server,
+        None,
+        &[
+            "pane",
+            "set-state",
+            "--pane",
+            &pane_arg,
+            "cwd=/src",
+            "keep=1",
+        ],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let caps = |server: &iskra_server::testing::TestServer| {
+        run_cli(server, None, &["pane", "caps", &pane_arg, "--json"]).1
+    };
+    h.wait_until("the method", |_, _| {
+        caps(&server).contains(r#""name":"show""#).then_some(())
+    });
+
+    let call = |params: &str| {
+        run_cli(
+            &server,
+            None,
+            &["pane", "call", &pane_arg, "show", params, "--json"],
+        )
+    };
+    let (code, out) = call(r#"{"path":"/src/a 'b' $(id).rs","line":7}"#);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&log).expect("the command's log"),
+        "[/src/a 'b' $(id).rs][7]"
+    );
+    let (code, out) = call(r#"{"path":"/src/b.rs"}"#);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("invalid_params") && out.contains("param `line` is required"),
+        "{out}"
+    );
+
+    program.kill().expect("end the program");
+    program.wait().expect("reap the program");
+    assert!(bridge.wait().expect("the bridge ends too").success());
+    h.wait_until("its method and its state gone, other state kept", |_, _| {
+        let caps = caps(&server);
+        (caps.contains(r#""methods":[]"#) && caps.contains(r#""state":{"keep":"1"}"#)).then_some(())
+    });
+}
+
+/// Several files opened at once (a file manager's selection) end up in one editor: the popup
+/// started for the first is not replaced by the second.
+#[test]
+fn several_files_open_in_the_one_neovim_they_start() {
+    let mut h = Harness::start("several_files_open_in_the_one_neovim_they_start");
+    let server = Rc::clone(h.home_server());
+    let shell = h.wait_until("the shell pane", |core, _| core.focused_pane);
+    let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
+    let config = h.server_dir().join("open.toml");
+    std::fs::write(&config, format!("[editor]\nrun = [{}]\n", run.join(", ")))
+        .expect("write the config");
+    let files = ["one", "two", "three"].map(|name| {
+        let file = h.server_dir().join(format!("{name}.txt"));
+        std::fs::write(&file, format!("text of {name}\n")).expect("write a file");
+        file.display().to_string()
+    });
+
+    let out = std::process::Command::new(workspace_cli())
+        .arg("open")
+        .args(&files)
+        .env("ISKRA_SOCKET", server.socket())
+        .env("ISKRA_PANE", shell.0.to_string())
+        .env("ISKRA_CONFIG", &config)
+        .output()
+        .expect("run `iskra open`");
+    assert!(out.status.success(), "{out:?}");
+    let popup = PaneId(
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("one new pane"),
+    );
+    h.wait_until("the popup", |core, _| {
+        (core.focused_pane == Some(popup)).then_some(())
+    });
+    h.wait_screen("the last file", |screen| screen.contains("text of three"));
+    h.type_in_program(":ls\n");
+    h.wait_screen("every file in the one Neovim", |screen| {
+        ["one.txt", "two.txt", "three.txt"]
+            .iter()
+            .all(|name| screen.contains(name))
+    });
 }
 
 #[test]
