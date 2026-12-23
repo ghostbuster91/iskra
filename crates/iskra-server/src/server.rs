@@ -8195,9 +8195,13 @@ pub fn run_server_with_options(
 
     while !shutdown.load(Ordering::Relaxed) {
         let timeout = state.next_dispatch_timeout(Instant::now());
-        event_loop
-            .dispatch(timeout, &mut state)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        if let Err(e) = event_loop.dispatch(timeout, &mut state) {
+            // The signal that set `shutdown` can also interrupt the wait.
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            return Err(io::Error::other(e.to_string()));
+        }
         let now = Instant::now();
         state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();

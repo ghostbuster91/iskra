@@ -9,6 +9,8 @@
     clippy::unreachable
 )]
 
+mod signals;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -47,6 +49,9 @@ fn main() {
     let path = socket_path.unwrap_or_else(default_socket_path);
     let cfg_path = config_path.unwrap_or_else(default_config_path);
     let shutdown = Arc::new(AtomicBool::new(false));
+    if let Err(e) = signals::stop_on_signal(shutdown.clone()) {
+        eprintln!("iskra-server: cannot handle SIGTERM, it will end the daemon at once: {e}");
+    }
     let options = ServerOptions {
         config_path: Some(cfg_path),
         // Ours to look after only if `stderr` is the log a starter opened for this socket.
