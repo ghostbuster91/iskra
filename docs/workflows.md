@@ -232,15 +232,12 @@ which command it was, whether it failed, with its exit code, where it ran and fo
 is measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
 reports nothing.
 
-`pane.command_finished` has the same for scripts, of every command: `exit_code`, `duration_ms` and
-`command`, the whole text as it was typed:
+A command that the [history](#history-of-commands) does not record is not named: one with a space in
+front, one that `[history] ignore` matches, or any with `enabled = false`. An `ssh` into a shell that
+marks its own prompts is not reported when you leave it.
 
-```bash
-iskra events --json --filter pane.command_finished | jq -r 'select(.exit_code != 0) | .command'
-```
-
-A command that the [history](#history-of-commands) does not record is not named in either: one with a
-space in front, one that `[history] ignore` matches, or any with `enabled = false`.
+The same duration is the `duration_ms` of `pane.command_finished`, which has no name: for scripts,
+`iskra history --failed --json` has the commands with where they ran and how they ended.
 
 ### Loading it yourself
 

@@ -590,7 +590,6 @@ function iskra.window.reset_shader() end
 ---@field body? string
 ---@field exit_code? integer
 ---@field duration_ms? integer `pane.command_finished`: how long the command ran, when the shell marked its start (`OSC 133;C`).
----@field command? string `pane.command_finished`: what was typed, if the history records it.
 ---@field signal? integer
 ---@field zoomed? boolean
 ---@field pane_count? integer

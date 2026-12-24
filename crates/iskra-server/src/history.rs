@@ -246,9 +246,17 @@ impl Recorder {
         }
     }
 
-    /// Whether `text` is recorded, as far as is known.
+    /// Whether `text` is recorded. False as long as the settings are not known.
     pub(crate) fn keeps(&self, text: &str) -> bool {
         self.settings.as_ref().is_some_and(|s| is_kept(text, s))
+    }
+
+    /// Whether [`Self::keeps`] can become true once they are.
+    pub(crate) fn may_keep(&self, text: &str) -> bool {
+        match &self.settings {
+            Some(settings) => is_kept(text, settings),
+            None => is_kept(text, &HistoryConfig::default()),
+        }
     }
 
     /// Keep what a shell reported, if it is to be kept. `session` is the one its pane is in.
@@ -808,8 +816,7 @@ mod tests {
     use iskra_history::Run;
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
     use iskra_proto::{
-        ClientMsg, RequestId, ServerMsg, WireEventKind, WireReply, WireRequest, WireUiPromptKind,
-        WireViewport,
+        ClientMsg, RequestId, ServerMsg, WireReply, WireRequest, WireUiPromptKind, WireViewport,
     };
 
     use super::*;
@@ -1140,58 +1147,110 @@ mod tests {
         );
     }
 
+    /// A window that shows the session `work`: the exit code and name of the next command that it
+    /// hears has ended.
+    fn finished(srv: &TestServer) -> impl FnMut() -> (Option<i32>, Option<String>) + use<> {
+        let mut window = srv.connect();
+        let attach = ClientMsg::Attach {
+            session: Some("work".to_string()),
+            viewport: WireViewport::for_grid(80, 24, 10, 20),
+        };
+        write_frame_blocking(&mut window, &attach).expect("attach");
+        move || loop {
+            if let ServerMsg::CommandFinished {
+                exit_code, command, ..
+            } = read_frame_blocking(&mut window)
+                .expect("read")
+                .expect("an end")
+            {
+                return (exit_code, command);
+            }
+        }
+    }
+
     #[test]
-    fn a_finished_command_is_named_if_it_is_recorded() {
-        let home = TestHome::with(&[(".zshrc", "PS1='$ '\niskra() { true }\n")]);
+    fn a_window_hears_the_name_of_a_command_that_is_recorded() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\niskra() { sleep 0.3 }\n")]);
         let srv = TestServer::start_with_zsh(&home, "[history]\nignore = [\"*secret*\"]\n");
         let pane = open(&srv, "work", None, false);
-        let other = open(&srv, "hidden", None, true);
-        for pane in [pane, other] {
-            type_text(&srv, pane, "print re''ady\n");
-            srv.wait_capture_contains(pane, "\nready");
+        srv.wait_capture_contains(pane, "$");
+        let mut next = finished(&srv);
+        for (typed, named) in [
+            ("sleep 0.3; (exit 3)", true),
+            ("sleep 0.3 # secret", false),
+            (" sleep 0.3", false),
+            ("iskra history delete x", false),
+            ("sleep 0.3 # last", true),
+        ] {
+            type_text(&srv, pane, &format!("{typed}\n"));
+            assert_eq!(next().1, named.then(|| typed.to_string()), "{typed}");
         }
-        let mut events = srv.connect();
-        let subscribe = ClientMsg::SubscribeEvents {
-            enabled: true,
-            session: None,
-            filters: vec!["pane.command_finished".to_string()],
-        };
-        write_frame_blocking(&mut events, &subscribe).expect("subscribe");
-        let mut next = move || loop {
-            match read_frame_blocking(&mut events).expect("read") {
-                Some(ServerMsg::Event(e)) => match e.kind {
-                    WireEventKind::PaneCommandFinished {
-                        exit_code, command, ..
-                    } => return (exit_code, command),
-                    other => panic!("unexpected {other:?}"),
-                },
-                Some(ServerMsg::Ok) => {}
-                other => panic!("expected an event, got {other:?}"),
+    }
+
+    #[test]
+    fn an_end_is_named_after_its_own_command_once_the_settings_are_known() {
+        let srv = TestServer::start_with_lua_config("return {}");
+        let pane = open(&srv, "work", None, false);
+        let mut next = finished(&srv);
+        // A report is through once a later one of another connection has been written, or, as long
+        // as nothing is, once the daemon has answered a search.
+        let start = |id: &str, text: &str| {
+            let socket = srv.socket().with_extension("history");
+            let mut shell = wait_until("the history socket", || UnixStream::connect(&socket).ok());
+            let report = format!("start\x001000\0{id}\0{}\0/\0{text}", pane.0);
+            shell.write_all(report.as_bytes()).expect("report");
+            drop(shell);
+            for _ in 0..2 {
+                found(&srv, "", WireHistoryScope::Everything);
             }
         };
-        let named = |text: &str| Some(text.to_string());
+        let mark = |mark: &str| type_text(&srv, pane, &format!("printf '\\033]133;{mark}\\007'\n"));
 
-        // Too quick for the name to be there first every time.
-        for i in 0..20 {
-            type_text(&srv, pane, &format!("(exit {i})\n"));
-        }
-        for i in 0..20 {
-            assert_eq!(next(), (Some(i), named(&format!("(exit {i})"))));
-        }
-        for unnamed in ["true secret", " true", "iskra history delete x"] {
-            type_text(&srv, pane, &format!("{unnamed}\n"));
-            assert_eq!(next(), (Some(0), None), "{unnamed}");
-        }
-        type_text(&srv, other, "true hidden\n");
-        assert_eq!(next(), (Some(0), None));
+        start("a", "make early");
+        mark("C;iskra=a");
+        let mut cfg = iskra_config::Config::default();
+        cfg.history.ignore = vec!["*secret".to_string()];
+        let config = cfg.server_settings().to_wire();
+        let announce = false;
+        ask(&srv, &ClientMsg::ApplyServerConfig { config, announce });
+        mark("D;1");
+        assert_eq!(next(), (Some(1), Some("make early".to_string())));
 
-        // One nobody has said anything about is not waited for for long, and the next is not
-        // announced before it.
-        let forged = "printf '\\e]133;C;iskra=1.2\\a\\e]133;D;7\\a'";
-        type_text(&srv, pane, &format!("{forged}\ntrue after\n"));
-        assert_eq!(next(), (Some(7), None));
-        assert_eq!(next(), (Some(0), None), "the start of this one was forged");
-        assert_eq!(next(), (Some(0), named("true after")));
+        // Another shell takes over, and marks only prompts and ends.
+        start("b", "exec bash");
+        mark("C;iskra=b");
+        mark("A");
+        mark("D;2");
+        // One that marks starts, but has no name for them.
+        mark("C");
+        mark("D;3");
+        assert_eq!(next(), (Some(3), None), "the end before has no start");
+    }
+
+    #[test]
+    fn a_split_from_the_history_has_its_command_on_the_line_with_a_plugin_of_the_user() {
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/shell");
+        let zshrc = format!("PS1='$ '\nsource '{}/iskra.plugin.zsh'\n", plugin.display());
+        let home = TestHome::with(&[(".zshrc", &zshrc)]);
+        for toml in ["", "[terminal]\nshell_integration = false\n"] {
+            let srv = TestServer::start_with_zsh(&home, toml);
+            let request = WireRequest::NewSession {
+                name: "work".to_string(),
+                cols: 100,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                env: vec![("ISKRA_PREFILL".to_string(), "print one".to_string())],
+                pinned: false,
+                hidden: false,
+            };
+            let WireReply::PaneCreated { pane, .. } = self::request(&srv, request) else {
+                panic!("expected a pane");
+            };
+            srv.wait_capture_contains(pane, "$ print one");
+            type_text(&srv, pane, "-${ISKRA_PREFILL-gone}\n");
+            srv.wait_capture_contains(pane, "\none-gone");
+        }
     }
 
     #[test]

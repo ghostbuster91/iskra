@@ -3,7 +3,7 @@
 //! Domain model: `Session → Vec<Tab> → SplitNode` + optional `FloatingPane` popup layer.
 //! All PTYs and `libghostty-vt` terminals live strictly here with zero mutexes and zero dual parsing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -38,7 +38,7 @@ use iskra_vt::{
     TurnMessage,
 };
 
-use crate::commands::{Announcements, Finished, NAME_WAIT, PaneCommands, SentTimes};
+use crate::commands::{PaneCommands, SentTimes};
 use crate::conversation::{Conversation, Owner};
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
@@ -251,7 +251,8 @@ struct Pane {
     /// When the shell marked the start of the command now running (`OSC 133;C`), and what it
     /// calls this run.
     command_started: Option<(Instant, Option<String>)>,
-    announcements: Announcements,
+    /// The last commands its shell reported for the history, by run: at most [`MAX_REPORTED`].
+    reported: VecDeque<(String, String)>,
     /// When a client last typed into it.
     last_input: Option<Instant>,
     /// When the shell's commands ran, and on which rows.
@@ -645,6 +646,10 @@ struct StatusWaiter {
     stalled: bool,
     any: bool,
 }
+
+/// Commands remembered per pane until they end, to name them in a notification. One that is worth
+/// a notification is the last for as long as it runs.
+const MAX_REPORTED: usize = 8;
 
 /// Who is told the answer to a prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5017,7 +5022,7 @@ impl ServerState {
                 stall_timer: None,
                 last_status_report: None,
                 command_started: None,
-                announcements: Announcements::default(),
+                reported: VecDeque::new(),
                 last_input: None,
                 commands: PaneCommands::default(),
                 perf: PanePerf::default(),
@@ -5234,81 +5239,7 @@ impl ServerState {
         }
     }
 
-    /// Tell who wants to know of the commands of `pane_id` that ended, those that need not wait
-    /// for their name at `now`.
-    fn announce_finished(&mut self, pane_id: PaneId, now: Instant) {
-        while let Some(p) = self.panes.get_mut(&pane_id)
-            && let Some((end, command)) = p.announcements.next(now)
-        {
-            let session_id = p.session_id;
-            self.emit_session_event(session_id, || WireEventKind::PaneCommandFinished {
-                tab: end.tab,
-                pane: pane_id,
-                exit_code: end.exit_code,
-                duration_ms: end.duration_ms,
-                command: command.clone(),
-            });
-            let Some(duration_ms) = end.duration_ms else {
-                continue;
-            };
-            let msg = ServerMsg::CommandFinished {
-                pane: pane_id,
-                tab: end.tab,
-                exit_code: end.exit_code,
-                duration_ms,
-                command,
-            };
-            let attached: Vec<ClientId> = self
-                .clients
-                .iter()
-                .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
-                .collect();
-            if !attached.is_empty() {
-                for cid in attached {
-                    self.send_to_client(cid, &msg);
-                }
-            } else if let Some(cid) = self.most_recent_client(None) {
-                self.send_to_client(cid, &msg);
-            }
-        }
-    }
-
-    /// Announce what still waits for its name once that has taken too long.
-    fn announce_later(&mut self, pane_id: PaneId) {
-        if !self
-            .panes
-            .get(&pane_id)
-            .is_some_and(|p| p.announcements.is_waiting())
-        {
-            return;
-        }
-        let timer = Timer::from_duration(NAME_WAIT);
-        let armed = self
-            .loop_handle
-            .insert_source(timer, move |_, _, state: &mut ServerState| {
-                state.announce_finished(pane_id, Instant::now());
-                TimeoutAction::Drop
-            });
-        if armed.is_err() {
-            self.announce_finished(pane_id, Instant::now() + NAME_WAIT);
-        }
-    }
-
     fn on_shell_report(&mut self, report: Report) {
-        if let Report::Started {
-            pane: Some(pane),
-            id,
-            text,
-            ..
-        } = &report
-            && let Some(p) = self.panes.get_mut(pane)
-        {
-            let hidden = self.sessions.get(&p.session_id).is_some_and(|s| s.hidden);
-            let kept = !hidden && self.recorder.as_ref().is_some_and(|r| r.keeps(text));
-            p.announcements
-                .named(id.clone(), kept.then(|| text.clone()));
-            self.announce_finished(*pane, Instant::now());
-        }
         let session = match &report {
             Report::Started { pane, .. } => pane
                 .and_then(|pane| self.panes.get(&pane))
@@ -5319,6 +5250,20 @@ impl ServerState {
             return;
         }
         let session = session.map(|s| s.name.clone());
+        if let Report::Started {
+            pane: Some(pane),
+            id,
+            text,
+            ..
+        } = &report
+            && self.recorder.as_ref().is_some_and(|r| r.may_keep(text))
+            && let Some(p) = self.panes.get_mut(pane)
+        {
+            if p.reported.len() == MAX_REPORTED {
+                p.reported.pop_front();
+            }
+            p.reported.push_back((id.clone(), text.clone()));
+        }
         if let Some(recorder) = &mut self.recorder {
             recorder.record(report, session);
         }
@@ -6222,6 +6167,12 @@ impl ServerState {
                 }
                 TerminalEvent::PromptStarted { mark } => {
                     if let Some(p) = self.panes.get_mut(&pane_id) {
+                        // Another shell took over (`exec bash`, `ssh`): the end it marks next is
+                        // not that of the command which started it. Not a program on the
+                        // alternate screen, which gets no mark.
+                        if mark.is_some() {
+                            p.command_started = None;
+                        }
                         p.commands.prompt_started(&mut p.terminal, mark);
                     }
                 }
@@ -6248,20 +6199,50 @@ impl ServerState {
                             pane_id.0
                         );
                     }
-                    if let Some(p) = self.panes.get_mut(&pane_id) {
-                        if let Some(duration_ms) = duration_ms {
+                    self.emit_session_event(session_id, || WireEventKind::PaneCommandFinished {
+                        tab: tab_id,
+                        pane: pane_id,
+                        exit_code,
+                        duration_ms,
+                    });
+                    if let Some(duration_ms) = duration_ms {
+                        let mut command = None;
+                        if let Some(p) = self.panes.get_mut(&pane_id) {
                             p.commands.finished(exit_code, duration_ms);
+                            let run = run.flatten();
+                            let at = p
+                                .reported
+                                .iter()
+                                .position(|(id, _)| Some(id) == run.as_ref());
+                            command = at
+                                .and_then(|at| p.reported.remove(at))
+                                .map(|(_, text)| text)
+                                .filter(|text| {
+                                    self.recorder.as_ref().is_some_and(|r| r.keeps(text))
+                                });
                         }
-                        p.announcements.finished(Finished {
-                            run: run.flatten().filter(|_| self.recorder.is_some()),
+                        let msg = ServerMsg::CommandFinished {
+                            pane: pane_id,
                             tab: tab_id,
                             exit_code,
                             duration_ms,
-                            at: Instant::now(),
-                        });
+                            command,
+                        };
+                        let attached: Vec<ClientId> = self
+                            .clients
+                            .iter()
+                            .filter_map(|(&cid, c)| {
+                                (c.attached_session == Some(session_id)).then_some(cid)
+                            })
+                            .collect();
+                        if !attached.is_empty() {
+                            for cid in attached {
+                                self.send_to_client(cid, &msg);
+                            }
+                        } else if let Some(cid) = self.most_recent_client(None) {
+                            self.send_to_client(cid, &msg);
+                        }
                     }
-                    self.announce_finished(pane_id, Instant::now());
-                    self.announce_later(pane_id);
                 }
                 TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
                 TerminalEvent::TerminalReset => {
@@ -7998,7 +7979,6 @@ impl ServerState {
         if self.dirty_panes.remove(&pane_id) {
             self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
         }
-        self.announce_finished(pane_id, Instant::now() + NAME_WAIT);
         let Some(mut pane) = self.panes.remove(&pane_id) else {
             return;
         };
@@ -8251,7 +8231,6 @@ impl ServerState {
             self.end_watches(pid);
             self.dirty_panes.remove(&pid);
             self.drop_views_of_pane(pid);
-            self.announce_finished(pid, Instant::now() + NAME_WAIT);
             let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
                 if !pane.notes.is_empty() {
                     let msg = ServerMsg::PaneNotes {

@@ -151,4 +151,11 @@ if (( _iskra_reports )); then
     bindkey -M viins '^R' iskra-history
 fi
 
+# A split opened from the history starts with that command on its line. The shells iskra starts have
+# taken it from the environment before their startup files.
+if [[ -n ${ISKRA_PREFILL-} ]]; then
+  print -rz -- "$ISKRA_PREFILL"
+  unset ISKRA_PREFILL
+fi
+
 _iskra_report_cwd

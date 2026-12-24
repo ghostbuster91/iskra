@@ -2,71 +2,12 @@
 //! one the shell marked with `OSC 133`, and which of them a client was last sent.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
 
-use iskra_proto::{TabId, WireCommandOutcome, WireCommandTime};
+use iskra_proto::{WireCommandOutcome, WireCommandTime};
 use iskra_vt::{ExtractMode, MarkId, Terminal};
 
 /// Commands remembered per pane. Each holds one of the terminal's `MAX_TRACKED_MARKS`.
 const MAX_COMMANDS: usize = 500;
-
-/// How long the end of a command waits to be announced for what the command is called. The shell
-/// says that before it runs it, but on another way (ADR-0038).
-pub(crate) const NAME_WAIT: Duration = Duration::from_millis(500);
-
-/// Names kept per pane until the command ends. More than one only when the shell is ahead of its
-/// output, or runs another.
-const MAX_NAMES: usize = 8;
-
-/// The end of a command, to be announced.
-pub(crate) struct Finished {
-    /// What the shell calls this run, if its name is to be waited for.
-    pub(crate) run: Option<String>,
-    pub(crate) tab: Option<TabId>,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) duration_ms: Option<u64>,
-    pub(crate) at: Instant,
-}
-
-/// The names of a pane's commands and the ends that wait for one, each in the order they came.
-#[derive(Default)]
-pub(crate) struct Announcements {
-    /// By run. `None` for one that is not to be named.
-    names: VecDeque<(String, Option<String>)>,
-    ends: VecDeque<Finished>,
-}
-
-impl Announcements {
-    /// The shell says what `run` is; `None` if that is not recorded, so not to be told either.
-    pub(crate) fn named(&mut self, run: String, name: Option<String>) {
-        if self.names.len() == MAX_NAMES {
-            self.names.pop_front();
-        }
-        self.names.push_back((run, name));
-    }
-
-    pub(crate) fn finished(&mut self, end: Finished) {
-        self.ends.push_back(end);
-    }
-
-    /// The next end to announce now, and its command. One waits for those before it.
-    pub(crate) fn next(&mut self, now: Instant) -> Option<(Finished, Option<String>)> {
-        let first = self.ends.front()?;
-        let named = first
-            .run
-            .as_ref()
-            .and_then(|run| self.names.iter().position(|(id, _)| id == run));
-        if first.run.is_some() && named.is_none() && now < first.at + NAME_WAIT {
-            return None;
-        }
-        let name = named.and_then(|at| self.names.remove(at)?.1);
-        Some((self.ends.pop_front()?, name))
-    }
-
-    pub(crate) fn is_waiting(&self) -> bool {
-        !self.ends.is_empty()
-    }
-}
 
 struct Command {
     /// What the shell calls this run, if it is iskra's integration that marks it.

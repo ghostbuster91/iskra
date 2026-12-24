@@ -2839,11 +2839,7 @@ fn server_event_table(lua: &Lua, ev: &WireEvent) -> mlua::Result<Table> {
             pane,
             exit_code,
             duration_ms,
-            command,
         } => {
-            if let Some(command) = command {
-                t.set("command", command.as_str())?;
-            }
             if let Some(tid) = tab {
                 t.set("tab", tid.0)?;
             }

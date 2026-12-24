@@ -351,13 +351,11 @@ pub fn event(ev: &WireEvent) -> String {
             pane,
             exit_code,
             duration_ms,
-            command,
         } => json!({
             "tab": tab.map(|t| t.0),
             "pane": pane.0,
             "exit_code": exit_code,
             "duration_ms": duration_ms,
-            "command": command,
         }),
         WireEventKind::ProgramStatusChanged {
             tab,
@@ -621,7 +619,6 @@ mod tests {
                 pane: PaneId(5),
                 exit_code: Some(127),
                 duration_ms: Some(2500),
-                command: Some("make".to_string()),
             },
         };
         assert_eq!(
@@ -635,8 +632,7 @@ mod tests {
                 "tab": 2,
                 "pane": 5,
                 "exit_code": 127,
-                "duration_ms": 2500,
-                "command": "make"
+                "duration_ms": 2500
             })
         );
     }
