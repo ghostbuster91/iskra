@@ -188,7 +188,8 @@ enum Job {
 /// The event loop's side of the history.
 pub(crate) struct Recorder {
     socket: PathBuf,
-    /// `None`: not known yet, a client has to send those of a `config.lua`.
+    /// `None`: not known yet. A client has to send those of a `config.lua`, or the config has an
+    /// error.
     settings: Option<HistoryConfig>,
     waiting: VecDeque<Job>,
     thread: Option<(Sender<Job>, JoinHandle<()>)>,
@@ -294,9 +295,11 @@ impl Recorder {
             }
             WireRequest::ImportHistory { path } => match &self.settings {
                 None => {
-                    return Err("the settings of config.lua are not here yet: \
-                                open a window, or run `iskra reload-config`"
-                        .to_string());
+                    return Err(
+                        "the daemon has not read `[history]` yet: open a window, or \
+                                run `iskra reload-config`, which names an error in the config"
+                            .to_string(),
+                    );
                 }
                 Some(settings) if !settings.enabled => {
                     return Err("the history is turned off (`[history] enabled`)".to_string());
@@ -1030,6 +1033,43 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_written_with_a_config_that_has_an_error_until_it_is_mended() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let ignore = "[history]\nignore = [\"*secret*\"]\n";
+        let srv = TestServer::start_with_zsh(&home, &format!("{ignore}[terminal]\nshell = \n"));
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, "print a-secret\nprint other\n");
+        srv.wait_capture_contains(pane, "\nother");
+        found(&srv, "", WireHistoryScope::Everything);
+        assert!(!srv.history_path().exists() || texts(&srv).is_empty());
+
+        std::fs::write(srv.config_path(), ignore).expect("write config");
+        assert_eq!(ask(&srv, &ClientMsg::ReloadConfig), ServerMsg::Ok);
+        type_text(&srv, pane, "print last\n");
+        wait_ended(&srv, "print last");
+        assert_eq!(texts(&srv), ["print other", "print last"]);
+    }
+
+    #[test]
+    fn ctrl_r_still_works_after_the_completion_for_iskra() {
+        let completion = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contrib/shell/site-functions")
+            .display()
+            .to_string();
+        let zshrc = format!(
+            "PS1='$ '\nfpath=('{completion}' $fpath)\nautoload -Uz compinit && compinit -u\n"
+        );
+        let home = TestHome::with(&[(".zshrc", &zshrc)]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        srv.wait_capture_contains(pane, "$");
+        type_text(&srv, pane, "iskra reload-con\t");
+        srv.wait_capture_contains(pane, "iskra reload-config");
+        type_text(&srv, pane, "\x15\x12");
+        srv.wait_capture_contains(pane, "bck-i-search: _");
+    }
+
+    #[test]
     fn ctrl_r_is_zshs_own_search_without_a_window_and_another_programs_stays() {
         let zshrc = "PS1='$ '\nmine() { BUFFER='echo mine'; zle accept-line }\nzle -N mine\n\
              [[ $ISKRA_SESSION == bound ]] && bindkey '^R' mine\n";
@@ -1177,10 +1217,10 @@ mod tests {
         let mut next = finished(&srv);
         for (typed, named) in [
             ("sleep 0.3; (exit 3)", true),
-            ("sleep 0.3 # secret", false),
+            ("sleep 0.3; : secret", false),
             (" sleep 0.3", false),
             ("iskra history delete x", false),
-            ("sleep 0.3 # last", true),
+            ("sleep 0.3; : last", true),
         ] {
             type_text(&srv, pane, &format!("{typed}\n"));
             assert_eq!(next().1, named.then(|| typed.to_string()), "{typed}");

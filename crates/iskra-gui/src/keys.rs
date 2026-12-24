@@ -390,6 +390,10 @@ impl KeyDispatcher {
             }
             return KeyDisposition::Forward;
         }
+        if action == WireKeyAction::Press {
+            // A release that never came, as when the window lost the focus.
+            self.swallow_releases.remove(&key);
+        }
 
         // Leader mode (prefix key already pressed).
         if self.leader_active {
@@ -458,6 +462,11 @@ impl KeyDispatcher {
         if let Some(local) = check_direct_action(key, mods) {
             self.swallow_releases.insert(key);
             return KeyDisposition::Action(local);
+        }
+
+        // The program was not told of the press, as of an Enter that closed a prompt.
+        if action == WireKeyAction::Repeat && self.swallow_releases.contains(&key) {
+            return KeyDisposition::Consumed { redraw: false };
         }
 
         KeyDisposition::Forward

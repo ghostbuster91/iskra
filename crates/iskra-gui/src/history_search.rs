@@ -98,7 +98,7 @@ struct Part {
 /// Counts what was asked. An answer to another `view` is of no use any more; one to an earlier
 /// `words` is shown until the next comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Question {
+pub struct Question {
     view: u32,
     words: u32,
 }
@@ -117,7 +117,7 @@ pub struct HistorySearch {
     /// About the last key, until the next one.
     pub notice: Option<String>,
     pub keys: HistoryKeys,
-    question: Question,
+    pub question: Question,
     parts: Vec<Part>,
     /// The server of the shell that asks.
     home: ServerId,
@@ -229,9 +229,16 @@ impl HistorySearch {
             .collect()
     }
 
-    /// `server` answered what it was asked last.
-    pub fn answered(&mut self, server: ServerId, found: Result<Vec<WireHistoryEntry>, String>) {
-        let Some(part) = self.parts.iter_mut().find(|p| p.server == server) else {
+    /// `server` answered `question`. That is of no use when it has been asked another since, as
+    /// after its scope was left and entered again.
+    pub fn answered(
+        &mut self,
+        server: ServerId,
+        question: Question,
+        found: Result<Vec<WireHistoryEntry>, String>,
+    ) {
+        let asked = |p: &&mut Part| p.server == server && p.asked == Some(question);
+        let Some(part) = self.parts.iter_mut().find(asked) else {
             return;
         };
         let Some(asked) = part.asked.take_if(|asked| asked.view == self.question.view) else {
@@ -362,6 +369,21 @@ impl HistorySearch {
             Some(row) => HistoryKey::Take(row.entry.text.clone()),
             None => HistoryKey::None,
         }
+    }
+
+    /// Whether the key does something else than typing or moving.
+    pub fn is_command(&self, key: Key, mods: &InputMods) -> bool {
+        let keys = &self.keys;
+        let commands = [
+            &keys.scope,
+            &keys.failed,
+            &keys.every_run,
+            &keys.split,
+            &keys.output,
+            &keys.copy,
+            &keys.delete,
+        ];
+        commands.iter().any(|chord| matches_chord(chord, key, mods))
     }
 
     pub fn handle_key(&mut self, key: Key, utf8: Option<&str>, mods: &InputMods) -> HistoryKey {
@@ -645,6 +667,17 @@ mod tests {
         search.handle_key(key, text, &InputMods::default())
     }
 
+    /// `server` answers what it was asked last.
+    fn answer(
+        search: &mut HistorySearch,
+        server: ServerId,
+        found: Result<Vec<WireHistoryEntry>, String>,
+    ) {
+        let part = search.parts.iter().find(|p| p.server == server);
+        let question = part.and_then(|p| p.asked).expect("a question");
+        search.answered(server, question, found);
+    }
+
     fn texts(search: &HistorySearch) -> Vec<&str> {
         search.rows.iter().map(|r| r.entry.text.as_str()).collect()
     }
@@ -660,19 +693,19 @@ mod tests {
 
         // The answer to nothing typed is shown, but not taken.
         assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
-        s.answered(HOME, Ok(vec![entry("rm -r x", 9, 0)]));
+        answer(&mut s, HOME, Ok(vec![entry("rm -r x", 9, 0)]));
         assert_eq!(s.awaited(), None);
         assert_eq!(texts(&s), ["rm -r x"]);
         assert_eq!(s.to_ask(&up), [HOME]);
         assert_eq!(s.query().words, "l");
-        s.answered(HOME, Ok(vec![entry("ls", 1, 5)]));
+        answer(&mut s, HOME, Ok(vec![entry("ls", 1, 5)]));
         assert_eq!(s.awaited().as_deref(), Some("ls"));
 
         // A row that was moved to is the one that is meant, and stays it.
         let two = || Ok(vec![entry("ls", 3, 5), entry("ls -l", 2, 4)]);
         press(&mut s, Key::KeyS, Some("s"));
         s.to_ask(&up);
-        s.answered(HOME, two());
+        answer(&mut s, HOME, two());
         press(&mut s, Key::ArrowDown, None);
         assert_eq!(
             press(&mut s, Key::Enter, None),
@@ -688,7 +721,7 @@ mod tests {
         };
         s.handle_key(Key::KeyR, None, &ctrl);
         assert_eq!(s.scope, HistoryScope::Session);
-        s.answered(HOME, Ok(vec![entry("old", 1, 1)]));
+        answer(&mut s, HOME, Ok(vec![entry("old", 1, 1)]));
         assert_ne!(texts(&s), ["old"]);
         assert_eq!(s.to_ask(&up), [HOME]);
     }
@@ -701,11 +734,15 @@ mod tests {
         assert_eq!(s.to_ask(&up), [HOME], "only its own host, at first");
         s.scope = HistoryScope::AllHosts;
         s.ask_anew(false);
-        s.answered(HOME, Ok(Vec::new()));
+        answer(&mut s, HOME, Ok(Vec::new()));
         assert_eq!(s.to_ask(&up), [HOME, other]);
-        s.answered(HOME, Ok(vec![entry("ls", 1, 9), entry("tail", 8, 1)]));
+        answer(
+            &mut s,
+            HOME,
+            Ok(vec![entry("ls", 1, 9), entry("tail", 8, 1)]),
+        );
         assert!(!s.is_current());
-        s.answered(other, Ok(vec![entry("less", 5, 4)]));
+        answer(&mut s, other, Ok(vec![entry("less", 5, 4)]));
         assert!(s.is_current());
         assert_eq!(texts(&s), ["ls", "less", "tail"]);
 
@@ -727,11 +764,40 @@ mod tests {
         s.field.clear();
         s.ask_anew(true);
         s.to_ask(&up);
-        s.answered(HOME, Ok(vec![entry("tail", 8, 1), entry("ls", 1, 9)]));
+        answer(
+            &mut s,
+            HOME,
+            Ok(vec![entry("tail", 8, 1), entry("ls", 1, 9)]),
+        );
         assert!(!s.is_current());
         assert_eq!(s.to_ask(&up[..1]), []);
         assert!(s.is_current());
         assert_eq!(texts(&s), ["tail", "ls"], "its rows are gone, too");
+    }
+
+    #[test]
+    fn an_answer_from_before_the_scope_was_left_is_not_that_to_a_later_question() {
+        let other = ServerId(7);
+        let up = [(HOME, "here".to_string()), (other, "there".to_string())];
+        let ctrl = InputMods {
+            ctrl: true,
+            ..InputMods::default()
+        };
+        let mut s = search("", true);
+        s.scope = HistoryScope::AllHosts;
+        assert_eq!(s.to_ask(&up), [HOME, other]);
+        let early = s.question;
+        s.handle_key(Key::KeyR, None, &ctrl);
+        s.to_ask(&up);
+        press(&mut s, Key::KeyL, Some("l"));
+        while s.scope != HistoryScope::AllHosts {
+            s.handle_key(Key::KeyR, None, &ctrl);
+        }
+        assert_eq!(s.to_ask(&up), [other], "this host still answers the last");
+        s.answered(other, early, Ok(vec![entry("make", 9, 0)]));
+        assert!(texts(&s).is_empty());
+        answer(&mut s, other, Ok(vec![entry("less", 5, 4)]));
+        assert_eq!(texts(&s), ["less"]);
     }
 
     #[test]
@@ -743,12 +809,20 @@ mod tests {
         };
         let mut s = search("", false);
         s.to_ask(&up);
-        s.answered(HOME, Ok(vec![entry("typo", 9, 0), entry("make", 8, 0)]));
+        answer(
+            &mut s,
+            HOME,
+            Ok(vec![entry("typo", 9, 0), entry("make", 8, 0)]),
+        );
         s.handle_key(Key::KeyF, None, &alt);
         s.to_ask(&up);
         assert_eq!(s.handle_key(Key::KeyD, None, &alt), HistoryKey::Changed);
         // The list without it comes between the two.
-        s.answered(HOME, Ok(vec![entry("ls", 7, 0), entry("make", 6, 0)]));
+        answer(
+            &mut s,
+            HOME,
+            Ok(vec![entry("ls", 7, 0), entry("make", 6, 0)]),
+        );
         assert_eq!(s.handle_key(Key::KeyD, None, &alt), HistoryKey::Changed);
         assert_eq!(
             s.handle_key(Key::KeyD, None, &alt),
@@ -765,11 +839,11 @@ mod tests {
         let mut s = search("l", true);
         s.scope = HistoryScope::AllHosts;
         s.to_ask(&up);
-        s.answered(other, Ok(vec![entry("less", 5, 4)]));
-        s.answered(HOME, Ok(vec![entry("ls", 1, 9)]));
+        answer(&mut s, other, Ok(vec![entry("less", 5, 4)]));
+        answer(&mut s, HOME, Ok(vec![entry("ls", 1, 9)]));
         press(&mut s, Key::KeyS, Some("s"));
         s.to_ask(&up);
-        s.answered(HOME, Ok(vec![entry("ls", 1, 9)]));
+        answer(&mut s, HOME, Ok(vec![entry("ls", 1, 9)]));
         press(&mut s, Key::Enter, None);
         assert_eq!(s.awaited(), None);
         assert_eq!(s.to_ask(&up[..1]), []);
@@ -782,7 +856,11 @@ mod tests {
         let up = [(HOME, "here".to_string())];
         let mut s = search("", false);
         s.to_ask(&up);
-        s.answered(HOME, Ok(vec![entry("echo a\n\necho \u{1b}b", 1, 1)]));
+        answer(
+            &mut s,
+            HOME,
+            Ok(vec![entry("echo a\n\necho \u{1b}b", 1, 1)]),
+        );
         assert_eq!(s.preview(80, 80, 5), ["echo a", "", "echo \\u{1b}b"]);
         assert_eq!(s.preview(80, 4, 3), ["echo", " a", "…"]);
     }

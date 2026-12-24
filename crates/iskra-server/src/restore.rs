@@ -8,7 +8,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,9 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// systemd ends the panes together with the daemon, and a layout without them must not replace the
 /// real one.
 const HOLD_AFTER_KILL: Duration = Duration::from_secs(5);
+
+/// The longest that panes which keep ending can put off a save.
+const MAX_HOLD: Duration = Duration::from_secs(30);
 
 /// How long after the last key a shell can take to end because of it.
 const LEAVING: Duration = Duration::from_secs(2);
@@ -47,7 +51,18 @@ struct SavedFile {
     format: u32,
     /// Whose sessions these are: they are left alone while that daemon runs.
     socket: PathBuf,
+    #[serde(default)]
+    shell: Option<SavedShell>,
     sessions: Vec<SavedSession>,
+}
+
+/// What the config said about shells. A daemon that cannot read the config itself (a `config.lua`,
+/// one with an error) starts the restored panes with it, before a client has sent the settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedShell {
+    /// `None` is the user's login shell.
+    pub(crate) program: Option<String>,
+    pub(crate) integration: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,11 +245,15 @@ pub(crate) struct SessionStore {
     file: PathBuf,
     socket: PathBuf,
     /// What the file holds; `None` until the first save.
-    saved: Option<Vec<SavedSession>>,
+    saved: Option<(SavedShell, Vec<SavedSession>)>,
+    /// Set by the writer when it could not write what it was given.
+    failed: Arc<AtomicBool>,
     /// Files sessions were restored from, to be put aside once these are saved again.
     restored_from: Vec<PathBuf>,
     next_save: Instant,
     held_until: Option<Instant>,
+    /// When the first pane was killed since the last save.
+    killed_since: Option<Instant>,
     /// Writes on a thread of its own: a sync to disk can take long.
     writer: Option<(mpsc::Sender<Save>, JoinHandle<()>)>,
 }
@@ -252,18 +271,21 @@ impl SessionStore {
             file,
             socket,
             saved: None,
+            failed: Arc::default(),
             restored_from: Vec::new(),
             next_save: Instant::now() + SAVE_INTERVAL,
             held_until: None,
+            killed_since: None,
             writer: None,
         }
     }
 
     /// The sessions to open again: this daemon's from its last run, and those of daemons of other
-    /// versions in the same directory that no longer run. Newest first.
-    pub(crate) fn load(&mut self) -> Vec<SavedSession> {
+    /// versions in the same directory that no longer run. Newest first, with the shell of the
+    /// newest.
+    pub(crate) fn load(&mut self) -> (Option<SavedShell>, Vec<SavedSession>) {
         let Some(entries) = self.file.parent().and_then(|dir| dir.read_dir().ok()) else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let mut files: Vec<_> = entries
             .flatten()
@@ -272,6 +294,7 @@ impl SessionStore {
             .collect();
         files.sort_by(|a, b| b.cmp(a));
         let mut sessions = Vec::new();
+        let mut shell = None;
         for (_, path) in files {
             let saved = match read(&path) {
                 Ok(saved) => saved,
@@ -284,16 +307,18 @@ impl SessionStore {
             let left_by_another = saved.socket.parent() == self.socket.parent()
                 && UnixStream::connect(&saved.socket).is_err();
             if ours || left_by_another {
+                shell = shell.or(saved.shell);
                 sessions.extend(saved.sessions);
                 self.restored_from.push(path);
             }
         }
-        sessions
+        (shell, sessions)
     }
 
     /// The program of a pane was killed, or may have been.
     pub(crate) fn pane_was_killed(&mut self, now: Instant) {
-        self.held_until = Some(now + HOLD_AFTER_KILL);
+        let since = *self.killed_since.get_or_insert(now);
+        self.held_until = Some((now + HOLD_AFTER_KILL).min(since + MAX_HOLD));
     }
 
     /// A pane is gone: save without it in this turn of the loop, unless that has to wait.
@@ -310,17 +335,24 @@ impl SessionStore {
     }
 
     /// Save `sessions`, if they are not what the file holds already.
-    pub(crate) fn save(&mut self, sessions: Vec<SavedSession>, now: Instant) {
+    pub(crate) fn save(&mut self, shell: SavedShell, sessions: Vec<SavedSession>, now: Instant) {
         self.next_save = now + SAVE_INTERVAL;
-        if self.saved.as_ref() == Some(&sessions) {
+        self.killed_since = None;
+        if self.failed.swap(false, Ordering::Relaxed) {
+            self.saved = None;
+        }
+        let state = (shell, sessions);
+        if self.saved.as_ref() == Some(&state) {
             return;
         }
+        let (shell, sessions) = &state;
         let contents = if sessions.is_empty() {
             None
         } else {
             let file = SavedFile {
                 format: FORMAT,
                 socket: self.socket.clone(),
+                shell: Some(shell.clone()),
                 sessions: sessions.clone(),
             };
             match serde_json::to_vec_pretty(&file) {
@@ -340,23 +372,32 @@ impl SessionStore {
             .writer()
             .is_some_and(|writer| writer.send(save).is_ok())
         {
-            self.saved = Some(sessions);
+            self.saved = Some(state);
         }
     }
 
     fn writer(&mut self) -> Option<&mpsc::Sender<Save>> {
         if self.writer.is_none() {
             let (tx, rx) = mpsc::channel::<Save>();
+            let failed = Arc::clone(&self.failed);
             let thread = std::thread::Builder::new()
                 .name("iskra-save".to_string())
                 .spawn(move || {
-                    for save in rx {
-                        if let Err(e) = save.write() {
-                            eprintln!(
-                                "iskra-server: sessions not saved in {}: {e}",
-                                save.file.display()
-                            );
+                    // Those a failed write has left for the next one.
+                    let mut put_aside = Vec::new();
+                    let mut last_error = None;
+                    for mut save in rx {
+                        put_aside.append(&mut save.put_aside);
+                        let error = save.write(&mut put_aside).err().map(|e| e.to_string());
+                        if let Some(e) = &error {
+                            failed.store(true, Ordering::Relaxed);
+                            // Tried every few seconds, so said once.
+                            if error != last_error {
+                                let file = save.file.display();
+                                eprintln!("iskra-server: sessions not saved in {file}: {e}");
+                            }
                         }
+                        last_error = error;
                     }
                 })
                 .inspect_err(|e| eprintln!("iskra-server: sessions not saved: {e}"))
@@ -377,21 +418,25 @@ impl SessionStore {
 
 impl Save {
     /// At every point there is a file with the sessions in it, so a crash does not lose them.
-    fn write(&self) -> io::Result<()> {
+    /// What was put aside is taken out of `put_aside`.
+    fn write(&self, put_aside: &mut Vec<PathBuf>) -> io::Result<()> {
         // Kept, once: with a shell that does not start, say, restored sessions are gone at once.
         // A second name for ours, which stays in place until the new one takes it over.
-        let ours = self.put_aside.iter().find(|p| **p == self.file);
-        if let Some(ours) = ours {
-            let previous = ours.with_extension("previous");
+        if put_aside.contains(&self.file) && self.file.exists() {
+            let previous = self.file.with_extension("previous");
             remove_if_there(&previous)?;
-            std::fs::hard_link(ours, &previous)?;
+            // Not every file system has hard links.
+            std::fs::hard_link(&self.file, &previous)
+                .or_else(|_| std::fs::copy(&self.file, &previous).map(drop))?;
         }
         match &self.contents {
             Some(contents) => self.replace(contents)?,
             None => remove_if_there(&self.file)?,
         }
-        for other in self.put_aside.iter().filter(|p| **p != self.file) {
-            std::fs::rename(other, other.with_extension("previous"))?;
+        put_aside.retain(|p| *p != self.file);
+        while let Some(other) = put_aside.last() {
+            unless_gone(std::fs::rename(other, other.with_extension("previous")))?;
+            put_aside.pop();
         }
         Ok(())
     }
@@ -418,7 +463,11 @@ impl Save {
 }
 
 fn remove_if_there(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
+    unless_gone(std::fs::remove_file(path))
+}
+
+fn unless_gone(done: io::Result<()>) -> io::Result<()> {
+    match done {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -448,7 +497,7 @@ mod tests {
     use iskra_proto::{ClientMsg, RequestId, ServerMsg, WireAgentReport, WireReply, WireRequest};
 
     use super::*;
-    use crate::testing::{TestServer, wait_until};
+    use crate::testing::{TestHome, TestServer, wait_until};
 
     fn request(srv: &TestServer, request: WireRequest) -> WireReply {
         let mut ctl = srv.connect();
@@ -693,6 +742,106 @@ mod tests {
         );
         srv.restart();
         assert!(describe(&srv).is_empty());
+    }
+
+    #[test]
+    fn panes_that_keep_ending_put_off_a_save_only_so_long() {
+        // One that ended in a hidden session does not put off anything.
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        new_session(&srv, "work", None, false);
+        request(
+            &srv,
+            WireRequest::NewSession {
+                name: "hidden".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: vec!["true".to_string()],
+                env: Vec::new(),
+                pinned: false,
+                hidden: true,
+            },
+        );
+        wait_until("the hidden session to end", || {
+            let WireReply::Overview(sessions) = request(&srv, WireRequest::GetOverview) else {
+                panic!("expected the overview");
+            };
+            (sessions.len() == 1).then_some(())
+        });
+        srv.shut_down();
+        assert_eq!(saved(&srv).len(), 1);
+
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut store = SessionStore::new(PathBuf::from("/x"), PathBuf::from("/x.sock"));
+        for secs in 0..30 {
+            store.pane_was_killed(at(secs));
+            assert!(store.is_held(at(secs)));
+        }
+        store.pane_was_killed(at(30));
+        assert!(!store.is_held(at(30)));
+    }
+
+    #[test]
+    fn a_save_that_failed_is_tried_again_and_keeps_what_was_restored() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        new_session(&srv, "work", None, false);
+        srv.shut_down();
+        // The copy can't be made where a directory is.
+        let previous = srv.saved_sessions_path().with_extension("previous");
+        std::fs::create_dir_all(previous.join("x")).expect("create dir");
+
+        let path = srv.saved_sessions_path();
+        let socket = srv.socket().to_path_buf();
+        let mut store = SessionStore::new(path.clone(), socket);
+        let (shell, sessions) = store.load();
+        let shell = shell.expect("a shell");
+        let renamed = |name: &str| {
+            let mut sessions = sessions.clone();
+            sessions[0].name = name.to_string();
+            sessions
+        };
+        let names = |path: &Path| read(path).expect("saved").sessions[0].name.clone();
+        store.save(shell.clone(), renamed("new"), Instant::now());
+        wait_until("the save to fail", || {
+            store.failed.load(Ordering::Relaxed).then_some(())
+        });
+        assert_eq!(names(&path), "work");
+        std::fs::remove_dir_all(&previous).expect("remove dir");
+        store.save(shell, renamed("new"), Instant::now());
+        store.finish();
+        assert_eq!(names(&path), "new");
+        assert_eq!(names(&previous), "work");
+    }
+
+    #[test]
+    fn restored_shells_start_as_a_config_lua_said_before_it_is_sent_again() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let mut srv = TestServer::start_with_zsh_and_lua_config(&home);
+        drop(srv.connect());
+        let mut cfg = iskra_config::Config::default();
+        cfg.terminal.shell = Some("/usr/bin/fish".to_string());
+        cfg.terminal.shell_integration = false;
+        let config = cfg.server_settings().to_wire();
+        let announce = false;
+        send(&srv, &ClientMsg::ApplyServerConfig { config, announce });
+        new_session(&srv, "work", None, false);
+        for _ in 0..2 {
+            srv.restart();
+            drop(srv.connect());
+            let pane = panes(&srv)[0];
+            srv.wait_capture_contains(pane, "$");
+            type_line(&srv, pane, "print -${+functions[_iskra_precmd]}-");
+            srv.wait_capture_contains(pane, "\n-0-");
+        }
+        srv.shut_down();
+        let shell = read(&srv.saved_sessions_path()).expect("saved").shell;
+        assert_eq!(
+            shell.and_then(|s| s.program).as_deref(),
+            Some("/usr/bin/fish")
+        );
     }
 
     #[test]

@@ -76,6 +76,15 @@ impl TestServer {
     /// `home` as the shell's `$HOME`, so that it reads no startup file (and writes no history) of
     /// whoever runs the test. Of the system's files only `/etc/zshenv` is read.
     pub fn start_with_zsh(home: &TestHome, toml: &str) -> Self {
+        Self::spawn_with_zsh(home, ("config.toml", toml))
+    }
+
+    /// [`Self::start_with_zsh`] with an empty `config.lua`, as [`Self::start_with_lua_config`].
+    pub fn start_with_zsh_and_lua_config(home: &TestHome) -> Self {
+        Self::spawn_with_zsh(home, ("config.lua", "return {}"))
+    }
+
+    fn spawn_with_zsh(home: &TestHome, config: (&str, &str)) -> Self {
         let shell = home.path().join("bin/zsh");
         std::fs::create_dir_all(home.path().join("bin")).expect("create bin");
         std::fs::write(
@@ -88,10 +97,7 @@ impl TestServer {
         .expect("write zsh wrapper");
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700))
             .expect("make zsh wrapper executable");
-        Self::spawn(
-            Some(("config.toml", toml)),
-            shell.to_str().expect("UTF-8 temp dir"),
-        )
+        Self::spawn(Some(config), shell.to_str().expect("UTF-8 temp dir"))
     }
 
     /// Start a server whose config file ([`Self::config_path`]) holds `toml`.

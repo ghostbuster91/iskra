@@ -4961,11 +4961,12 @@ fn ctrl_r_searches_the_history_in_the_window() {
         h.wait_prompt();
     }
 
-    // It opens on the project, with what is on the line, and Enter only changes the line.
+    // It opens on the project, with what is on the line, and Enter only changes the line, held or
+    // not.
     h.type_text("eco main");
     h.key("ctrl+r");
     wait_history(&mut h, &["echo checkout main"]);
-    h.key("enter");
+    h.hold_key("enter");
     h.wait_until("the command on the line", |core, _| {
         core.modal.is_none().then_some(())
     });
@@ -5068,8 +5069,14 @@ fn ctrl_r_searches_the_history_in_the_window() {
     h.key("down");
     h.key("up");
     assert_eq!(history_rows(&mut h).len(), 2);
+    // Not when it is held.
     let gone = history_rows(&mut h)[0].clone();
-    h.key("alt+d");
+    h.hold_key("alt+d");
+    h.wait_until("the question", |core, _| {
+        let notice = history_search(core)?.notice.as_deref()?;
+        notice.contains("again deletes").then_some(())
+    });
+    assert_eq!(history_rows(&mut h).len(), 2);
     h.key("alt+d");
     h.wait_until("one to be gone", |core, _| {
         let search = history_search(core)?;
@@ -5186,6 +5193,14 @@ echo "agent ended"
     };
     assert_eq!(ask(&start), ServerMsg::Ok);
     server.wait_capture_contains(pane, "agent [--verbose] in work");
+
+    // With a config that has an error nothing is resumed, and nothing is lost.
+    let config = home.path().join("config.toml");
+    std::fs::write(&config, "[terminal]\nshell = \n").expect("write config");
+    server.restart();
+    drop(server.connect());
+    server.wait_capture_contains(PaneId(1), "syntax error");
+    std::fs::write(&config, "").expect("write config");
     server.restart();
 
     let mut h = Harness::start_with_server(

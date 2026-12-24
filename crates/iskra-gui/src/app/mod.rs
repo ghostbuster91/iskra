@@ -46,7 +46,7 @@ use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
 use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
 use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
 use crate::focus_history::FocusHistory;
-use crate::history_search::{HistoryCommand, SearchFrom};
+use crate::history_search::{HistoryCommand, Question, SearchFrom};
 use crate::images::ImageAssembler;
 use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxState};
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
@@ -167,7 +167,7 @@ pub enum PendingRequest {
     /// Pinning the session's root directory to the focused pane's cwd (`LocalAction::SetSessionCwd`).
     SetSessionCwd(ServerId),
     /// Commands of this server's history, for the search that is open.
-    SearchHistory(ServerId),
+    SearchHistory(ServerId, Question),
     /// A command deleted from it there.
     DeleteFromHistory(String),
     /// Whether the directory is still there that a split is to be opened in, from the search.
@@ -2311,7 +2311,7 @@ impl AppCore {
                     | PendingRequest::SwitchSession(_)
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
-                    | PendingRequest::SearchHistory(_)
+                    | PendingRequest::SearchHistory(..)
                     | PendingRequest::DeleteFromHistory(_)
                     | PendingRequest::Open(..) => true,
                 });
@@ -3370,7 +3370,7 @@ impl AppCore {
                 self.pending_requests.retain(|_, r| {
                     !matches!(
                         r,
-                        PendingRequest::SearchHistory(_)
+                        PendingRequest::SearchHistory(..)
                             | PendingRequest::DeleteFromHistory(_)
                             | PendingRequest::HistorySplit { .. }
                     )
@@ -3486,7 +3486,7 @@ impl AppCore {
                             | PendingRequest::InboxAction(..)
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
-                            | PendingRequest::SearchHistory(_)
+                            | PendingRequest::SearchHistory(..)
                             | PendingRequest::DeleteFromHistory(_)
                             | PendingRequest::Open(..)
                     )
@@ -4449,7 +4449,9 @@ impl AppCore {
                 _ => {}
             },
             PendingRequest::Open(id, step) => self.open_reply(id, step, reply),
-            PendingRequest::SearchHistory(server) => self.history_found(server, reply),
+            PendingRequest::SearchHistory(server, question) => {
+                self.history_found(server, question, reply);
+            }
             PendingRequest::DeleteFromHistory(text) => {
                 if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
                     match reply {
@@ -6023,17 +6025,17 @@ impl AppCore {
             });
             return;
         }
-        let query = search.query();
+        let (query, question) = (search.query(), search.question);
         for server in servers {
             self.request_on(
                 server,
                 WireRequest::SearchHistory(query.clone()),
-                PendingRequest::SearchHistory(server),
+                PendingRequest::SearchHistory(server, question),
             );
         }
     }
 
-    fn history_found(&mut self, server: ServerId, reply: WireReply) {
+    fn history_found(&mut self, server: ServerId, question: Question, reply: WireReply) {
         let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
             return;
         };
@@ -6042,7 +6044,7 @@ impl AppCore {
             WireReply::Error { message } => Err(message),
             _ => Err("not an answer to a search".to_string()),
         };
-        search.answered(server, found);
+        search.answered(server, question, found);
         self.ask_history();
         self.request_redraw();
     }
@@ -6345,6 +6347,13 @@ impl AppCore {
         }
         let key = event.key;
         if is_modifier_key(key) {
+            return;
+        }
+        // Held a little too long, a key must not confirm its own delete or run through the scopes.
+        if action == WireKeyAction::Repeat
+            && let Some(search) = self.modal.as_mut().and_then(UiModal::history_search)
+            && search.is_command(key, &self.modifiers)
+        {
             return;
         }
         let Some(outcome) = self

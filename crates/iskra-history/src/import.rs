@@ -38,10 +38,11 @@ enum Source {
 impl Import {
     /// Open the file at `path`, a history of `host`. Of a histdb only the runs of that one are read.
     pub fn open(path: &Path, host: &str) -> Result<Self, Error> {
-        let mut file = File::open(path)?;
-        if !file.metadata()?.is_file() {
+        // Before it is opened: that would wait for somebody to write to a named pipe.
+        if !std::fs::metadata(path)?.is_file() {
             return Err(io::Error::other("not a file").into());
         }
+        let mut file = File::open(path)?;
         let mut magic = Vec::new();
         file.by_ref().take(16).read_to_end(&mut magic)?;
         let source = if magic == b"SQLite format 3\0" {

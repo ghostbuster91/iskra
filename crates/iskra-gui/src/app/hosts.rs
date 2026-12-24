@@ -534,7 +534,7 @@ impl AppCore {
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
             | PendingRequest::SetSessionCwd(s)
-            | PendingRequest::SearchHistory(s) => *s != server,
+            | PendingRequest::SearchHistory(s, _) => *s != server,
             PendingRequest::Open(id, _) => self.open_flows.contains_key(id),
             _ => true,
         });

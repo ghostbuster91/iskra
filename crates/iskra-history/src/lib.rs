@@ -712,6 +712,15 @@ mod tests {
     }
 
     #[test]
+    fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+        let dir = Dir::new();
+        let pipe = dir.0.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo").success());
+        assert!(Import::open(&pipe, "here").is_err());
+    }
+
+    #[test]
     fn what_is_no_history_is_imported_without_reading_it_whole() {
         let dir = Dir::new();
         let mut history = History::open(&dir.db()).expect("open");

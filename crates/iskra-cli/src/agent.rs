@@ -295,6 +295,8 @@ pub fn run_resume(socket: &Path, args: &[String]) -> Result<(), CliError> {
         return Err(format!("unknown argument `{arg}`\nusage: iskra resume").into());
     }
     let pane = env_pane().ok_or_else(|| "run it inside an iskra pane".to_string())?;
+    // First: the server hands the conversation out once, and a config with an error can be mended.
+    let config = load_config()?;
     let request = ClientMsg::Request {
         id: RequestId(1),
         request: WireRequest::TakeRestoredAgentSession { pane },
@@ -311,7 +313,7 @@ pub fn run_resume(socket: &Path, args: &[String]) -> Result<(), CliError> {
         | ServerMsg::Error { message } => return Err(message.into()),
         other => return Err(format!("unexpected reply: {other:?}").into()),
     };
-    let argv = resume_argv(&load_config()?, &session)?;
+    let argv = resume_argv(&config, &session)?;
     let Some((program, args)) = argv.split_first() else {
         return Ok(());
     };

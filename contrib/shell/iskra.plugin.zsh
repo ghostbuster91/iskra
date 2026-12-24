@@ -78,7 +78,8 @@ _iskra_preexec() {
 }
 
 # Search the history in the window, with what is on the line, and put the command chosen there.
-_iskra_history() {
+# Not `_iskra_history`: that is a function of the completion for `iskra`.
+_iskra_history_widget() {
   emulate -L zsh
   local REPLY answer= text=
   # Not at a continuation prompt, where only the last line could be replaced.
@@ -142,7 +143,7 @@ autoload -Uz add-zle-hook-widget
 add-zle-hook-widget line-init _iskra_line_init
 
 # Where nothing is reported it is zsh's own search, so a .zshrc can bind it in any pane.
-zle -N iskra-history _iskra_history
+zle -N iskra-history _iskra_history_widget
 if (( _iskra_reports )); then
   # Only over what zsh binds by itself.
   [[ $(bindkey -M emacs '^R') != *' history-incremental-search-backward' ]] ||

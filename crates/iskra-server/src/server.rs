@@ -53,7 +53,8 @@ use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::restore::{
-    SavedAgent, SavedNode, SavedPane, SavedSession, SavedTab, SessionStore, shell_was_left,
+    SavedAgent, SavedNode, SavedPane, SavedSession, SavedShell, SavedTab, SessionStore,
+    shell_was_left,
 };
 use crate::rowcopy::RowShadow;
 use crate::shell::ShellFiles;
@@ -730,6 +731,9 @@ struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
+    /// Whether the settings are those of the config. If not, it is a `config.lua` or has an error,
+    /// and they are defaults until a client sends or reloads them.
+    config_read: bool,
     /// Where Neovim sockets are scanned for (see [`ServerOptions::runtime_dir`]).
     runtime_dir: Option<PathBuf>,
     /// Home directory for `~` in editor locations (see [`ServerOptions::home`]).
@@ -831,7 +835,7 @@ impl ServerState {
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
         let is_lua = |path: &PathBuf| ConfigFormat::of(path) == ConfigFormat::Lua;
-        let cfg = match &config_path {
+        let read = match &config_path {
             // The daemon never runs Lua (ADR-0022): the client that evaluates it sends its
             // settings with `ApplyServerConfig`.
             Some(path) if is_lua(path) => {
@@ -840,22 +844,24 @@ impl ServerState {
                      settings here; defaults apply until then",
                     path.display()
                 );
-                Config::default()
+                None
             }
             Some(path) => match Config::load_from_path(path) {
                 Ok((c, warnings)) => {
                     for w in warnings {
                         eprintln!("iskra-server config warning ({}): {w}", path.display());
                     }
-                    c
+                    Some(c)
                 }
                 Err(err) => {
                     eprintln!("iskra-server config error ({}): {err}", path.display());
-                    Config::default()
+                    None
                 }
             },
-            None => Config::default(),
+            None => Some(Config::default()),
         };
+        let config_read = read.is_some();
+        let cfg = read.unwrap_or_default();
         let theme = wire_theme_to_vt(&cfg.wire_theme());
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
@@ -863,8 +869,8 @@ impl ServerState {
         let restore_sessions = cfg.terminal.restore_sessions;
         let session_store = saved_sessions.map(|file| SessionStore::new(file, socket_path.clone()));
         let shell_files = ShellFiles::beside(&socket_path);
-        // What is not to be recorded is not known yet with a `config.lua`.
-        let history_settings = (!config_path.as_ref().is_some_and(is_lua)).then_some(cfg.history);
+        // Otherwise what is not to be recorded is not known yet.
+        let history_settings = config_read.then_some(cfg.history);
         let recorder = history.and_then(|database| {
             start_recorder(&loop_handle, &socket_path, database, history_settings)
                 .inspect_err(|e| eprintln!("iskra-server: no command history: {e}"))
@@ -878,6 +884,7 @@ impl ServerState {
             loop_handle,
             socket_path,
             config_path,
+            config_read,
             runtime_dir,
             home,
             theme,
@@ -5271,10 +5278,18 @@ impl ServerState {
 
     fn save_sessions(&mut self, now: Instant) {
         if self.session_store.as_ref().is_some_and(|s| s.is_due(now)) {
-            let sessions = self.sessions_to_save();
-            if let Some(store) = &mut self.session_store {
-                store.save(sessions, now);
-            }
+            self.save_sessions_now(now);
+        }
+    }
+
+    fn save_sessions_now(&mut self, now: Instant) {
+        let sessions = self.sessions_to_save();
+        let shell = SavedShell {
+            program: self.config_shell.clone(),
+            integration: self.shell_integration,
+        };
+        if let Some(store) = &mut self.session_store {
+            store.save(shell, sessions, now);
         }
     }
 
@@ -5283,10 +5298,7 @@ impl ServerState {
     fn save_sessions_last(&mut self) {
         let now = Instant::now();
         if self.session_store.as_ref().is_some_and(|s| !s.is_held(now)) {
-            let sessions = self.sessions_to_save();
-            if let Some(store) = &mut self.session_store {
-                store.save(sessions, now);
-            }
+            self.save_sessions_now(now);
         }
         if let Some(store) = &mut self.session_store {
             store.finish();
@@ -5301,8 +5313,13 @@ impl ServerState {
         let Some(store) = &mut self.session_store else {
             return;
         };
+        let (shell, sessions) = store.load();
+        if let Some(shell) = shell.filter(|_| !self.config_read) {
+            self.config_shell = shell.program;
+            self.shell_integration = shell.integration;
+        }
         let mut resumed = HashSet::new();
-        for saved in store.load() {
+        for saved in sessions {
             let name = saved.name.clone();
             // The newest of the same name was first.
             if self.sessions.values().any(|s| s.name == name) {
@@ -7960,6 +7977,8 @@ impl ServerState {
         if let Some(store) = &mut self.session_store
             && let Some(pane) = self.panes.get_mut(&pane_id)
             && pane.tab_id.is_some()
+            // Hidden sessions are not saved, so nothing of them can get lost.
+            && self.sessions.get(&pane.session_id).is_some_and(|s| !s.hidden)
         {
             let now = Instant::now();
             let since_input = pane.last_input.map(|t| now.duration_since(t));
