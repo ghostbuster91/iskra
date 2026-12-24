@@ -61,7 +61,7 @@ iskra already knows most of this. Since [ADR-0034](0034-shell-integration-loaded
 23. **This goes beyond [ADR-0034](0034-shell-integration-loaded-by-the-server.md), point 7**, by which the integration only reports and does not handle history. It still does nothing on its own: the line changes when the user has pressed a key and chosen an entry. zsh keeps its own history; arrow keys, `!!` and suggestions work as before.
 24. **`iskra history import`** takes a `.zsh_history` (texts, and times with `EXTENDED_HISTORY`) or a histdb database (directories, exit codes and durations too). The daemon reads them in batches. A run that is already there, the same text started in the same second or the one next to it, is not added again, so importing twice adds nothing and neither does what both have recorded; it only gets the directory and outcome it did not have.
 
-The text of what is recorded also goes into `pane.command_finished` and into the notification for a long command, which then says what finished. What is not recorded is not named there either.
+The text of what is recorded also goes into `pane.command_finished` and into the notification for a long command, which then says what finished. What is not recorded is not named there either. The text comes over the socket and the end of the command through the terminal, so for a quick one the end can be first. The daemon then waits for the text before it announces the end, for half a second at most, and announces the ends of a pane in their order. It takes the text only from the shell that says it runs in that pane.
 
 ## Not chosen
 

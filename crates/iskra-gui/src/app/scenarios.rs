@@ -4885,14 +4885,30 @@ fn zsh_reports_its_commands_with_no_setup() {
     );
     h.edit_config("[notifications]\ncommand_finished_after = \"1s\"\n");
     h.set_focus(false);
-    h.type_text("(sleep 1.2; exit 3)\n");
-    let summary = h.wait_until("the notification about the command", |_, effects| {
-        effects.iter().find_map(|e| match e {
-            PlatformEffect::Notify(n) => Some(n.summary.clone()),
+    let notified = |effects: &[PlatformEffect], count: usize| {
+        let mut notes = effects.iter().filter_map(|e| match e {
+            PlatformEffect::Notify(n) => Some((n.summary.clone(), n.body.clone())),
             _ => None,
-        })
+        });
+        notes.nth(count - 1)
+    };
+    h.type_text("(sleep 1.2; exit 3)\n");
+    let (summary, body) = h.wait_until("the notification about the command", |_, effects| {
+        notified(effects, 1)
     });
     assert_eq!(summary, "Command failed (exit 3)");
+    assert!(body.starts_with("(sleep 1.2; exit 3) · tab 1"), "{body}");
+
+    // One that is not recorded is not named, and of a long one the start is.
+    h.wait_prompt();
+    h.type_text(" sleep 1.2\n");
+    let (_, body) = h.wait_until("the second one", |_, effects| notified(effects, 2));
+    assert!(body.starts_with("tab 1"), "{body}");
+    h.wait_prompt();
+    h.type_text("sleep 1.2 && echo this is a long command\n");
+    let (_, body) = h.wait_until("the third one", |_, effects| notified(effects, 3));
+    let start = "sleep 1.2 && echo this is a long com… · tab 1";
+    assert!(body.starts_with(start), "{body}");
 }
 
 /// The search of the command history, when it shows the answer to what is typed.

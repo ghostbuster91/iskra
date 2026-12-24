@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 67;
+pub const PROTOCOL_VERSION: u32 = 68;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1066,6 +1066,8 @@ pub enum WireEventKind {
         exit_code: Option<i32>,
         /// How long the command ran, when the shell marked its start (`OSC 133;C`).
         duration_ms: Option<u64>,
+        /// What was typed, if the history records it (ADR-0038).
+        command: Option<String>,
     },
     ProgramStatusChanged {
         tab: Option<TabId>,
@@ -2828,6 +2830,8 @@ pub enum ServerMsg {
         tab: Option<TabId>,
         exit_code: Option<i32>,
         duration_ms: u64,
+        /// As in [`WireEventKind::PaneCommandFinished`].
+        command: Option<String>,
     },
     /// A `ClientMsg::RequestHost` for this window to carry out and answer with
     /// `ClientMsg::HostRequestDone`.

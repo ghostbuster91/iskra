@@ -119,6 +119,10 @@ pub enum ExtractFor {
     PasteBack(PaneId),
 }
 
+/// What a notification shows of the command that finished. A toast has room for this, the tab and
+/// the time.
+const MAX_COMMAND_CHARS: usize = 36;
+
 /// What a `ClientMsg::Request` in flight is for; its `ServerMsg::Reply` finishes it (ADR-0018).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingRequest {
@@ -3274,6 +3278,7 @@ impl AppCore {
         tab: Option<TabId>,
         exit_code: Option<i32>,
         ran: Duration,
+        command: Option<&str>,
     ) {
         let Some(min) = self.config.notifications.command_finished_after else {
             return;
@@ -3307,12 +3312,16 @@ impl AppCore {
         let tab_part = tab
             .and_then(|t| self.tab_label(from, t))
             .map(|label| format!("tab {label}"));
-        let body = match (host_prefix, tab_part) {
-            (Some(host), Some(tab)) => format!("{host} · {tab} · {took}"),
-            (Some(host), None) => format!("{host} · {took}"),
-            (None, Some(tab)) => format!("{tab} · {took}"),
-            (None, None) => took,
-        };
+        let command = command.map(|text| {
+            let mut chars = iskra_proto::visible(text);
+            let mut shown: String = chars.by_ref().take(MAX_COMMAND_CHARS).collect();
+            if chars.next().is_some() {
+                shown.push('…');
+            }
+            shown
+        });
+        let parts = [command, host_prefix, tab_part, Some(took)];
+        let body = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
         if !self.focused {
             self.effects.push(PlatformEffect::Notify(Notification {
                 summary: title.clone(),
@@ -3669,12 +3678,14 @@ impl AppCore {
                 tab,
                 exit_code,
                 duration_ms,
+                command,
             } => self.on_command_finished(
                 from,
                 pane,
                 tab,
                 exit_code,
                 Duration::from_millis(duration_ms),
+                command.as_deref(),
             ),
             ServerMsg::HyperlinkUri {
                 pane,

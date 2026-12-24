@@ -246,6 +246,11 @@ impl Recorder {
         }
     }
 
+    /// Whether `text` is recorded, as far as is known.
+    pub(crate) fn keeps(&self, text: &str) -> bool {
+        self.settings.as_ref().is_some_and(|s| is_kept(text, s))
+    }
+
     /// Keep what a shell reported, if it is to be kept. `session` is the one its pane is in.
     pub(crate) fn record(&mut self, report: Report, session: Option<String>) {
         self.submit(match report {
@@ -803,7 +808,8 @@ mod tests {
     use iskra_history::Run;
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
     use iskra_proto::{
-        ClientMsg, RequestId, ServerMsg, WireReply, WireRequest, WireUiPromptKind, WireViewport,
+        ClientMsg, RequestId, ServerMsg, WireEventKind, WireReply, WireRequest, WireUiPromptKind,
+        WireViewport,
     };
 
     use super::*;
@@ -1132,6 +1138,60 @@ mod tests {
             matches!(&prompt, WireUiPromptKind::History { words, .. } if words == "caf\u{fffd}"),
             "{prompt:?}"
         );
+    }
+
+    #[test]
+    fn a_finished_command_is_named_if_it_is_recorded() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\niskra() { true }\n")]);
+        let srv = TestServer::start_with_zsh(&home, "[history]\nignore = [\"*secret*\"]\n");
+        let pane = open(&srv, "work", None, false);
+        let other = open(&srv, "hidden", None, true);
+        for pane in [pane, other] {
+            type_text(&srv, pane, "print re''ady\n");
+            srv.wait_capture_contains(pane, "\nready");
+        }
+        let mut events = srv.connect();
+        let subscribe = ClientMsg::SubscribeEvents {
+            enabled: true,
+            session: None,
+            filters: vec!["pane.command_finished".to_string()],
+        };
+        write_frame_blocking(&mut events, &subscribe).expect("subscribe");
+        let mut next = move || loop {
+            match read_frame_blocking(&mut events).expect("read") {
+                Some(ServerMsg::Event(e)) => match e.kind {
+                    WireEventKind::PaneCommandFinished {
+                        exit_code, command, ..
+                    } => return (exit_code, command),
+                    other => panic!("unexpected {other:?}"),
+                },
+                Some(ServerMsg::Ok) => {}
+                other => panic!("expected an event, got {other:?}"),
+            }
+        };
+        let named = |text: &str| Some(text.to_string());
+
+        // Too quick for the name to be there first every time.
+        for i in 0..20 {
+            type_text(&srv, pane, &format!("(exit {i})\n"));
+        }
+        for i in 0..20 {
+            assert_eq!(next(), (Some(i), named(&format!("(exit {i})"))));
+        }
+        for unnamed in ["true secret", " true", "iskra history delete x"] {
+            type_text(&srv, pane, &format!("{unnamed}\n"));
+            assert_eq!(next(), (Some(0), None), "{unnamed}");
+        }
+        type_text(&srv, other, "true hidden\n");
+        assert_eq!(next(), (Some(0), None));
+
+        // One nobody has said anything about is not waited for for long, and the next is not
+        // announced before it.
+        let forged = "printf '\\e]133;C;iskra=1.2\\a\\e]133;D;7\\a'";
+        type_text(&srv, pane, &format!("{forged}\ntrue after\n"));
+        assert_eq!(next(), (Some(7), None));
+        assert_eq!(next(), (Some(0), None), "the start of this one was forged");
+        assert_eq!(next(), (Some(0), named("true after")));
     }
 
     #[test]

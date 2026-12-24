@@ -823,11 +823,21 @@ fn format_event_human(ev: &WireEvent) -> String {
             None => format!("pane={} state={}", pane.0, state.as_str()),
         },
         WireEventKind::PaneCommandFinished {
-            pane, exit_code, ..
-        } => match exit_code {
-            Some(code) => format!("pane={} exit={code}", pane.0),
-            None => format!("pane={}", pane.0),
-        },
+            pane,
+            exit_code,
+            command,
+            ..
+        } => {
+            let mut s = format!("pane={}", pane.0);
+            if let Some(code) = exit_code {
+                s += &format!(" exit={code}");
+            }
+            if let Some(command) = command {
+                s += " command=";
+                s.extend(iskra_proto::visible(command));
+            }
+            s
+        }
         WireEventKind::ProgramStatusChanged {
             pane,
             record_id,

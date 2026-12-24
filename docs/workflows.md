@@ -228,9 +228,19 @@ commands are in it with their arguments, as in `.zsh_history`.
 A command that ran for `[notifications] command_finished_after` (10 s by default, `"off"` to turn
 it off) and finishes in a pane you are not looking at is reported: a toast and a mark on its tab
 when it ran in another tab, and a desktop notification when the window is unfocused. It says
-whether the command failed, with its exit code, where it ran and for how long. The time is
-measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
-reports nothing. The same duration is the `duration_ms` of `pane.command_finished`.
+which command it was, whether it failed, with its exit code, where it ran and for how long. The time
+is measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
+reports nothing.
+
+`pane.command_finished` has the same for scripts, of every command: `exit_code`, `duration_ms` and
+`command`, the whole text as it was typed:
+
+```bash
+iskra events --json --filter pane.command_finished | jq -r 'select(.exit_code != 0) | .command'
+```
+
+A command that the [history](#history-of-commands) does not record is not named in either: one with a
+space in front, one that `[history] ignore` matches, or any with `enabled = false`.
 
 ### Loading it yourself
 
