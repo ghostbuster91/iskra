@@ -481,6 +481,16 @@ impl AppCore {
             self.modal = None;
             self.request_redraw();
         }
+        // What the shown server asked for: its answer has nowhere to go.
+        if server == self.servers.shown
+            && matches!(
+                self.modal.as_ref().map(|m| &m.origin),
+                Some(ModalOrigin::Remote(_))
+            )
+        {
+            self.modal = None;
+            self.request_redraw();
+        }
         if self.preview_captured.is_some_and(|((s, _), _)| s == server) {
             self.preview_captured = None;
         }
@@ -534,7 +544,9 @@ impl AppCore {
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
             | PendingRequest::SetSessionCwd(s)
-            | PendingRequest::SearchHistory(s, _) => *s != server,
+            | PendingRequest::SearchHistory(s, _)
+            | PendingRequest::DeleteFromHistory(s, _)
+            | PendingRequest::HistorySplit { server: s, .. } => *s != server,
             PendingRequest::Open(id, _) => self.open_flows.contains_key(id),
             _ => true,
         });

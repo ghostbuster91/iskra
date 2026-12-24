@@ -5,7 +5,8 @@
 # names / new-pane cwd. Other terminals that speak OSC 133 / OSC 7 (Ghostty,
 # kitty, WezTerm, foot, …) benefit too, so the marks are emitted everywhere, not only inside iskra.
 #
-#   OSC 133;A        prompt starts          (precmd)
+#   OSC 133;A;k=s    output is over         (precmd, before what other hooks print)
+#   OSC 133;A        prompt starts          (precmd, after it)
 #   OSC 133;B        command input starts   (zle line-init, i.e. after the prompt is drawn)
 #   OSC 133;C        command output starts  (preexec; `;iskra=<id>` when the history has the command)
 #   OSC 133;D;<rc>   command finished       (next precmd, with the exit status)
@@ -24,13 +25,23 @@
 #
 # Set ISKRA_SHELL_INTEGRATION=0 before loading to turn it off.
 
+# Read again with zsh's own options and without aliases, whatever a .zshrc has set before it loads
+# this. The functions keep them (`emulate -c`). Not when this is a part of another file, a .zshrc it
+# was copied into.
+if [[ -z ${_iskra_file-} && ${(%):-%x} == *iskra.plugin.zsh && -r ${${(%):-%x}:A} ]]; then
+  \builtin \typeset -g _iskra_file=${${(%):-%x}:A}
+  \builtin \emulate zsh -o no_aliases -c '\builtin \source $_iskra_file'
+  \builtin \unset _iskra_file
+  \builtin \return 0
+fi
+
 [[ -o interactive ]] || return 0
 [[ "${ISKRA_SHELL_INTEGRATION:-1}" == 0 ]] && return 0
 [[ "$TERM" == (dumb|linux) ]] && return 0
 # Loaded once, but over an older copy: /etc/zshrc can have that of an installed iskra while a newer
 # daemon brings its own. Raise the number when the hooks change.
-(( ${_ISKRA_ZSH_LOADED:-0} >= 3 )) && return 0
-typeset -g _ISKRA_ZSH_LOADED=3
+(( ${_ISKRA_ZSH_LOADED:-0} >= 4 )) && return 0
+typeset -g _ISKRA_ZSH_LOADED=4
 typeset -gi _iskra_cmd_running=0
 # The id of the command that was reported as started. Empty when there is none.
 typeset -g _iskra_reported=
@@ -60,7 +71,15 @@ _iskra_precmd() {
     _iskra_cmd_running=0
     [[ -z $_iskra_reported ]] || _iskra_report end $_iskra_reported $rc
     _iskra_reported=
+    # What the other hooks print is not output of the command. It is no prompt to stop at, either.
+    printf '\e]133;A;k=s\a'
   fi
+  # Another hook may have been added after ours, which then changes places at the next prompt.
+  precmd_functions=(${precmd_functions:#_iskra_prompt} _iskra_prompt)
+}
+
+# The prompt starts here, after what the other hooks have printed (direnv, an empty line).
+_iskra_prompt() {
   printf '\e]133;A\a'
 }
 
@@ -81,7 +100,7 @@ _iskra_preexec() {
 # Not `_iskra_history`: that is a function of the completion for `iskra`.
 _iskra_history_widget() {
   emulate -L zsh
-  local REPLY answer= text=
+  local REPLY answer= text= took=
   # Not at a continuation prompt, where only the last line could be replaced.
   if (( _iskra_reports )) && [[ $CONTEXT == start ]] && zsocket $ISKRA_HISTORY 2>/dev/null; then
     local fd=$REPLY
@@ -91,14 +110,15 @@ _iskra_history_widget() {
       print -rnu $fd -- "${(pj:\0:)request}" 2>/dev/null
       # The daemon answers when the user has chosen, and hangs up at once if no window can ask.
       IFS= read -rd '' -u $fd answer && [[ $answer == take ]] &&
-        IFS= read -rd '' -u $fd text
+        IFS= read -rd '' -u $fd text && took=1
     } always {
       # Interrupted, too: that takes the search in the window along.
       exec {fd}>&-
     }
   fi
   case $answer in
-    (take) BUFFER=$text CURSOR=${#text} ;;
+    # The line stays when the daemon ended before all of it was here.
+    (take) [[ -z $took ]] || BUFFER=$text CURSOR=${#text} ;;
     (cancelled) ;;
     (*) zle .history-incremental-search-backward ;;
   esac
@@ -127,6 +147,7 @@ _iskra_urlencode() {
 }
 
 _iskra_report_cwd() {
+  local REPLY
   local host=${HOST:-localhost}
   host=${host//[^A-Za-z0-9._-]/}
   _iskra_urlencode "$PWD"
@@ -134,7 +155,7 @@ _iskra_report_cwd() {
 }
 
 # Run first in precmd so no other hook (prompt themes included) changes `$?` before we read it.
-precmd_functions=(_iskra_precmd ${precmd_functions:#_iskra_precmd})
+precmd_functions=(_iskra_precmd ${precmd_functions:#(_iskra_precmd|_iskra_prompt)} _iskra_prompt)
 # Not twice either, when a .zshrc carries its own copy of these hooks.
 preexec_functions=(${preexec_functions:#_iskra_preexec} _iskra_preexec)
 chpwd_functions=(${chpwd_functions:#_iskra_report_cwd} _iskra_report_cwd)

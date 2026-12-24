@@ -32,18 +32,11 @@ const HOLD_AFTER_KILL: Duration = Duration::from_secs(5);
 /// The longest that panes which keep ending can put off a save.
 const MAX_HOLD: Duration = Duration::from_secs(30);
 
-/// How long after the last key a shell can take to end because of it.
-const LEAVING: Duration = Duration::from_secs(2);
-
-/// Whether a shell ended because the user left it (`exit`, Ctrl+D) and was not killed. zsh ends
-/// with exit code 1 on a hangup, as `exit` does after a command that failed; what tells them apart
-/// is that somebody typed the `exit`.
-pub(crate) fn shell_was_left(status: PtyExitStatus, since_input: Option<Duration>) -> bool {
-    match status.exit_code {
-        Some(0) => true,
-        Some(_) => since_input.is_some_and(|t| t < LEAVING),
-        None => false,
-    }
+/// Whether a shell ended because the user left it (`exit`, Ctrl+D) for sure, and was not killed. zsh
+/// ends with exit code 1 on a hangup, as `exit` does after a command that failed, and a key right
+/// before does not tell them apart: it can be the Enter of `reboot`.
+pub(crate) fn shell_was_left(status: PtyExitStatus) -> bool {
+    status.exit_code == Some(0)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -363,17 +356,23 @@ impl SessionStore {
                 }
             }
         };
-        let save = Save {
+        let mut save = Save {
             file: self.file.clone(),
             contents,
             put_aside: std::mem::take(&mut self.restored_from),
         };
-        if self
-            .writer()
-            .is_some_and(|writer| writer.send(save).is_ok())
-        {
-            self.saved = Some(state);
+        if let Some(writer) = self.writer() {
+            match writer.send(save) {
+                Ok(()) => {
+                    self.saved = Some(state);
+                    return;
+                }
+                // The thread is gone. The next save starts another.
+                Err(mpsc::SendError(unsent)) => save = unsent,
+            }
+            self.writer = None;
         }
+        self.restored_from = save.put_aside;
     }
 
     fn writer(&mut self) -> Option<&mpsc::Sender<Save>> {
@@ -713,23 +712,23 @@ mod tests {
         srv.restart();
         assert_eq!(describe(&srv)[1], "1:c* a b c*");
 
-        // One the user left is out of the file at once, not when the daemon stops; also after a
-        // command that failed, which the shell passes on as its own exit code.
-        for (line, left) in [("exit", 2), ("false; exit", 1)] {
-            end_focused_pane(&srv, line);
-            wait_until("the layout to be saved without it", || {
-                let sessions = saved(&srv);
-                let layout = &sessions.first()?.tabs[0].layout;
-                let mut panes = 0;
-                layout.build(&mut |_| {
-                    panes += 1;
-                    Some(PaneId(panes))
-                });
-                (panes == left).then_some(())
+        // One the user left is out of the file at once, not when the daemon stops.
+        end_focused_pane(&srv, "exit");
+        wait_until("the layout to be saved without it", || {
+            let sessions = saved(&srv);
+            let layout = &sessions.first()?.tabs[0].layout;
+            let mut panes = 0;
+            layout.build(&mut |_| {
+                panes += 1;
+                Some(PaneId(panes))
             });
-        }
+            (panes == 2).then_some(())
+        });
+        // One that ends with an error may have been killed, like a zsh in which `reboot` was typed.
+        end_focused_pane(&srv, "exit 1");
         srv.restart();
-        assert_eq!(describe(&srv).len(), 2);
+        assert_eq!(describe(&srv)[1], "1:b* a b*");
+        end_focused_pane(&srv, "exit");
 
         // And one that was closed from outside.
         request(
@@ -842,25 +841,6 @@ mod tests {
             shell.and_then(|s| s.program).as_deref(),
             Some("/usr/bin/fish")
         );
-    }
-
-    #[test]
-    fn a_shell_was_left_when_it_ended_well_or_right_after_a_key() {
-        let code = |code| PtyExitStatus {
-            exit_code: Some(code),
-            signal: None,
-        };
-        let hangup = PtyExitStatus {
-            exit_code: None,
-            signal: Some(libc::SIGHUP),
-        };
-        let (now, earlier) = (Some(Duration::ZERO), Some(Duration::from_secs(60)));
-        assert!(shell_was_left(code(0), None));
-        assert!(shell_was_left(code(1), now));
-        // What zsh does on a hangup.
-        assert!(!shell_was_left(code(1), earlier));
-        assert!(!shell_was_left(code(1), None));
-        assert!(!shell_was_left(hangup, now));
     }
 
     /// The conversation `iskra resume` would get in each pane, in the order the panes are in.

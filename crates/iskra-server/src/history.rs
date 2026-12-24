@@ -490,11 +490,13 @@ impl Thread {
             }
             Job::AnswerShell(shell, answer) => {
                 if let Some(mut stream) = self.asking.remove(&shell) {
-                    let _ = match answer {
-                        ShellAnswer::Take(text) => write!(stream, "take\0{text}\0"),
-                        ShellAnswer::Cancelled => write!(stream, "cancelled\0"),
-                        ShellAnswer::Nobody => Ok(()),
+                    let answer = match answer {
+                        ShellAnswer::Take(text) => format!("take\0{text}\0"),
+                        ShellAnswer::Cancelled => "cancelled\0".to_string(),
+                        ShellAnswer::Nobody => String::new(),
                     };
+                    // At once: half of it would be of no use.
+                    let _ = stream.write_all(answer.as_bytes());
                     // Ends the watch of its other end, too.
                     let _ = stream.shutdown(Shutdown::Both);
                 }
@@ -1225,6 +1227,91 @@ mod tests {
             type_text(&srv, pane, &format!("{typed}\n"));
             assert_eq!(next().1, named.then(|| typed.to_string()), "{typed}");
         }
+    }
+
+    #[test]
+    fn a_window_does_not_hear_of_what_was_deleted_is_hidden_or_runs_in_a_full_screen_program() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        let hidden = open(&srv, "hidden", None, true);
+        srv.wait_capture_contains(pane, "$");
+        srv.wait_capture_contains(hidden, "$");
+        let mut next = finished(&srv);
+
+        type_text(&srv, hidden, "(exit 9); print do''ne\n");
+        srv.wait_capture_contains(hidden, "\ndone");
+        // A shell in it that marks its own command.
+        let inner = "\\e]133;A\\a\\e]133;C\\a\\e]133;D;5\\a";
+        let tui = format!("printf '\\e[?1049h{inner}\\e[?1049l'; sleep 0.3; (exit 2)");
+        type_text(&srv, pane, &format!("{tui}\n"));
+        assert_eq!(next(), (Some(2), Some(tui)));
+
+        type_text(&srv, pane, "print sta''rted; read; : secret\n");
+        srv.wait_capture_contains(pane, "\nstarted");
+        let text = "print sta''rted; read; : secret".to_string();
+        wait_until("the command to be recorded", || {
+            texts(&srv).contains(&text).then_some(())
+        });
+        let delete = WireRequest::DeleteFromHistory { text };
+        assert!(matches!(
+            request(&srv, delete),
+            WireReply::HistoryDeleted { runs: 1, .. }
+        ));
+        type_text(&srv, pane, "\n");
+        assert_eq!(next(), (Some(0), None));
+    }
+
+    #[test]
+    fn the_line_stays_when_the_answer_to_ctrl_r_is_cut_off() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let socket = home.path().join("cut-off");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, &format!("ISKRA_HISTORY={}\n", socket.display()));
+        let answered = std::thread::spawn(move || {
+            for shell in listener.incoming() {
+                let mut shell = shell.expect("accept");
+                let mut start = [0; 6];
+                if shell.read_exact(&mut start).is_ok() && &start == b"search" {
+                    shell.write_all(b"take\0print ot").expect("answer");
+                    return;
+                }
+            }
+        });
+        type_text(&srv, pane, "print mi''ne");
+        srv.wait_capture_contains(pane, "$ print mi''ne");
+        type_text(&srv, pane, "\x12");
+        answered.join().expect("the search");
+        type_text(&srv, pane, "\n");
+        srv.wait_capture_contains(pane, "\nmine");
+    }
+
+    #[test]
+    fn a_zshrc_with_other_options_can_load_the_plugin_and_keeps_its_hooks() {
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contrib/shell/iskra.plugin.zsh")
+            .display()
+            .to_string();
+        let zshrc = format!(
+            "PS1='$ '\none() {{ : }}\ntwo() {{ : }}\npreexec_functions=(one two)\n\
+             alias printf=false exec=false\nsetopt ksh_arrays nounset sh_glob err_return\n\
+             source '{plugin}'\nsetopt no_err_return\nIFS=.\nREPLY=kept\n"
+        );
+        let home = TestHome::with(&[(".zshrc", &zshrc)]);
+        let toml = "[terminal]\nshell_integration = false\n";
+        let srv = TestServer::start_with_zsh(&home, toml);
+        let pane = open(&srv, "work", None, false);
+        srv.wait_capture_contains(pane, "$");
+        type_text(
+            &srv,
+            pane,
+            "cd /; echo \"${preexec_functions[@]} $REPLY\"; false\n",
+        );
+        srv.wait_capture_contains(pane, "\none two _iskra_preexec kept");
+        let text = "cd /; echo \"${preexec_functions[@]} $REPLY\"; false";
+        assert_eq!(wait_ended(&srv, text).outcome.map(|o| o.exit), Some(1));
     }
 
     #[test]

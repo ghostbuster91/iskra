@@ -953,6 +953,10 @@ impl Osc7501Scanner {
             };
             let prefix = std::str::from_utf8(&self.payload[..valid_len]).unwrap_or("");
             let exit_code = crate::osc133::parse_command_finished_payload(prefix);
+            turn_marks.push(TurnMarkAt {
+                event_index: out.len(),
+                offset: end_offset,
+            });
             out.push(TerminalEvent::CommandFinished { exit_code });
             return;
         }

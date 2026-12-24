@@ -4957,8 +4957,7 @@ fn ctrl_r_searches_the_history_in_the_window() {
         format!("cd {dir}/repo"),
         "echo checkout main".to_string(),
     ] {
-        h.type_text(&format!("{line}\n"));
-        h.wait_prompt();
+        h.run_line(&line);
     }
 
     // It opens on the project, with what is on the line, and Enter only changes the line, held or
@@ -4978,8 +4977,7 @@ fn ctrl_r_searches_the_history_in_the_window() {
     h.key("ctrl+r");
     assert_eq!(history_rows(&mut h), ["echo checkout main"]);
     h.key("escape");
-    h.type_text(" again\n");
-    h.wait_line("checkout main again");
+    h.run_line(" again");
 
     // From the project to the directory, the session, the host and back; and what failed.
     h.key("ctrl+r");
@@ -5014,8 +5012,7 @@ fn ctrl_r_searches_the_history_in_the_window() {
         s.contains("print -l line-") && s.contains("\nline-1")
     });
     // The shell got its line back, and keys go to it.
-    h.type_text("echo back\n");
-    h.wait_line("back");
+    h.run_line("echo back");
 
     // A split where the command ran, with the command on its prompt; several lines are kept.
     h.type_text("two");
@@ -5036,16 +5033,11 @@ fn ctrl_r_searches_the_history_in_the_window() {
 
     // Not where the directory is gone; and every run by itself.
     let gone_dir = home.path().join("other/gone");
-    h.type_text(&format!("mkdir {0}; cd {0}\n", gone_dir.display()));
-    h.wait_prompt();
+    h.run_line(&format!("mkdir {0}; cd {0}", gone_dir.display()));
     for _ in 0..2 {
-        h.type_text("true nowhere\n");
-        h.wait_prompt();
+        h.run_line("true nowhere");
     }
-    h.type_text("cd ../../repo; rmdir ../other/gone; echo rem''oved\n");
-    h.wait_pane(split, "the directory to be gone", |s| {
-        s.contains("\nremoved")
-    });
+    h.run_line("cd ../../repo; rmdir ../other/gone");
     h.edit_config("[history]\nscope = \"host\"\n");
     h.type_text("nowhere");
     h.key("ctrl+r");
@@ -5219,6 +5211,58 @@ echo "agent ended"
         let saved = std::fs::read_to_string(&saved).ok()?;
         (saved.contains("work") && !saved.contains("conv-1")).then_some(())
     });
+}
+
+/// The Enter was pressed before the answer to what was typed was there, and is still held when the
+/// search closes.
+#[test]
+fn an_enter_held_until_the_history_answers_does_not_run_the_command() {
+    let home = TestHome::with(&[(".zshrc", "PS1='$ '\nbindkey -e\n")]);
+    let mut h = Harness::start_with_zsh(
+        "an_enter_held_until_the_history_answers_does_not_run_the_command",
+        &home,
+        "",
+    );
+    h.run_line("echo a-$((40+2))");
+    h.run_line("echo b");
+    h.key("ctrl+r");
+    history_rows(&mut h);
+    h.hold_key_until(&["a", "-"], "enter", |core| core.modal.is_none());
+    h.wait_screen("the command on the line", |s| {
+        s.contains("\n$ echo b\nb\n$ echo a-$((40+2))")
+    });
+    h.key("ctrl+u");
+    h.type_text("echo last\n");
+    h.wait_line("last");
+    assert_eq!(h.screen().matches("\na-42").count(), 1, "{}", h.screen());
+}
+
+/// What `direnv` says before a prompt belongs to neither the prompt nor the last command.
+#[test]
+fn a_hook_that_prints_before_the_prompt_is_not_marked() {
+    let zshrc = "PS1='$ '\nhook() { print 'direnv: loading' }\nprecmd_functions+=(hook)\n";
+    let home = TestHome::with(&[(".zshrc", zshrc)]);
+    let mut h = Harness::start_with_zsh(
+        "a_hook_that_prints_before_the_prompt_is_not_marked",
+        &home,
+        "",
+    );
+    h.run_line("seq 60");
+    h.run_line("(print two; exit 3)");
+    h.wait_until("the bar beside the command only", |core, _| {
+        (failure_marks(core) == [["$ (print two; exit 3)"]]).then_some(())
+    });
+    let pane = h.core().focused_pane.expect("a pane");
+    let last_output = ClientMsg::QueryCommandOutput {
+        pane,
+        at_row: None,
+        yank: true,
+        source: iskra_proto::WireBlockSource::Command,
+    };
+    match h.cli_request(&last_output) {
+        ServerMsg::CommandOutputRange { text, .. } => assert_eq!(text.as_deref(), Some("two")),
+        other => panic!("expected the output, got {other:?}"),
+    }
 }
 
 /// The time marks on the focused pane, top to bottom: the text of the row each is on, and what
@@ -6116,6 +6160,21 @@ fn a_lost_host_keeps_its_last_frames_and_takes_no_keys_until_it_is_back() {
     h.type_text("echo BEFORE_$((1+1))\n");
     h.wait_line("BEFORE_2");
 
+    // A question from there goes with it.
+    let mut cli = remote.connect();
+    let question = ClientMsg::RequestUiPrompt {
+        session: Some("work".to_string()),
+        prompt: WireUiPromptKind::Input {
+            title: "From box".to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: false,
+            required: false,
+        },
+    };
+    write_frame_blocking(&mut cli, &question).expect("ask");
+    h.wait_until("the question", |core, _| core.modal.as_ref().map(|_| ()));
     h.drop_link("box");
     h.wait_until("the window to say box is gone", |core, _| {
         core.shown_notice
@@ -6123,6 +6182,7 @@ fn a_lost_host_keeps_its_last_frames_and_takes_no_keys_until_it_is_back() {
             .is_some_and(|n| n.contains("box is gone"))
             .then_some(())
     });
+    assert!(h.core().modal.is_none());
     assert_eq!(
         h.core().servers.shown,
         box_id,

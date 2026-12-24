@@ -169,9 +169,13 @@ pub enum PendingRequest {
     /// Commands of this server's history, for the search that is open.
     SearchHistory(ServerId, Question),
     /// A command deleted from it there.
-    DeleteFromHistory(String),
+    DeleteFromHistory(ServerId, String),
     /// Whether the directory is still there that a split is to be opened in, from the search.
-    HistorySplit { pane: PaneId, text: String },
+    HistorySplit {
+        server: ServerId,
+        pane: PaneId,
+        text: String,
+    },
     /// A step of the open with this id (ADR-0031, `open.rs`).
     Open(u64, open::OpenStep),
 }
@@ -2312,7 +2316,7 @@ impl AppCore {
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
                     | PendingRequest::SearchHistory(..)
-                    | PendingRequest::DeleteFromHistory(_)
+                    | PendingRequest::DeleteFromHistory(..)
                     | PendingRequest::Open(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -3371,7 +3375,7 @@ impl AppCore {
                     !matches!(
                         r,
                         PendingRequest::SearchHistory(..)
-                            | PendingRequest::DeleteFromHistory(_)
+                            | PendingRequest::DeleteFromHistory(..)
                             | PendingRequest::HistorySplit { .. }
                     )
                 });
@@ -3487,7 +3491,7 @@ impl AppCore {
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
                             | PendingRequest::SearchHistory(..)
-                            | PendingRequest::DeleteFromHistory(_)
+                            | PendingRequest::DeleteFromHistory(..)
                             | PendingRequest::Open(..)
                     )
                 });
@@ -4452,7 +4456,7 @@ impl AppCore {
             PendingRequest::SearchHistory(server, question) => {
                 self.history_found(server, question, reply);
             }
-            PendingRequest::DeleteFromHistory(text) => {
+            PendingRequest::DeleteFromHistory(_, text) => {
                 if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
                     match reply {
                         WireReply::HistoryDeleted { runs, erased } => {
@@ -4465,7 +4469,9 @@ impl AppCore {
                 self.ask_history();
                 self.request_redraw();
             }
-            PendingRequest::HistorySplit { pane, text } => self.history_split(pane, text, reply),
+            PendingRequest::HistorySplit { server, pane, text } => {
+                self.history_split(server, pane, text, reply);
+            }
         }
     }
 
@@ -6058,14 +6064,18 @@ impl AppCore {
             }
             HistoryCommand::Delete(text) => {
                 let request = WireRequest::DeleteFromHistory { text: text.clone() };
-                self.request_on(server, request, PendingRequest::DeleteFromHistory(text));
+                self.request_on(
+                    server,
+                    request,
+                    PendingRequest::DeleteFromHistory(server, text),
+                );
             }
             HistoryCommand::Split { pane, dir, text } => {
                 let request = WireRequest::LocatePath {
                     pane,
                     location: dir,
                 };
-                let pending = PendingRequest::HistorySplit { pane, text };
+                let pending = PendingRequest::HistorySplit { server, pane, text };
                 self.request_on(server, request, pending);
             }
             HistoryCommand::GoToOutput(output) => {
@@ -6091,7 +6101,7 @@ impl AppCore {
     }
 
     /// Open a split of `pane` with `text` on its prompt, in the directory that `reply` has found.
-    fn history_split(&mut self, pane: PaneId, text: String, reply: WireReply) {
+    fn history_split(&mut self, server: ServerId, pane: PaneId, text: String, reply: WireReply) {
         let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
             return;
         };
@@ -6115,7 +6125,6 @@ impl AppCore {
             env: vec![("ISKRA_PREFILL".to_string(), text)],
             focus: true,
         };
-        let server = self.servers.shown;
         self.request_on(server, request, PendingRequest::SpawnCommand(server));
     }
 
@@ -6363,14 +6372,9 @@ impl AppCore {
         else {
             return;
         };
-        if matches!(
-            outcome,
-            ModalOutcome::Submitted { .. }
-                | ModalOutcome::Cancelled { .. }
-                | ModalOutcome::History(_)
-        ) {
-            self.keys.swallow_release(event.key);
-        }
+        // Neither its repeat nor its release is for the program, if the modal closes before them. It
+        // can do so later, when the answer an Enter was waiting for is here.
+        self.keys.swallow_release(event.key);
         self.complete_modal_outcome(outcome);
     }
 

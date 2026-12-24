@@ -233,6 +233,8 @@ impl History {
     /// Delete every run of `text`, and say how many there were. It is gone from the disk only
     /// once [`Self::erase_deleted`] has succeeded, too.
     pub fn delete(&mut self, text: &str) -> Result<u32, Error> {
+        // What the last search has read has it, too.
+        self.forget();
         let tx = self.write()?;
         let runs = tx.execute(
             "DELETE FROM runs WHERE command = (SELECT id FROM commands WHERE text = ?1)",

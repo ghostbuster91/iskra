@@ -2248,7 +2248,13 @@ impl GpuRenderer {
                 cols = cols.saturating_sub(note.chars().count() + 2);
             }
             text.shape_label(
-                &Self::truncate_chars(&entry.one_line(), cols),
+                // It can be long, and this is for every frame.
+                &Self::truncate_chars(
+                    &iskra_proto::visible(&entry.text)
+                        .take(cols + 1)
+                        .collect::<String>(),
+                    cols,
+                ),
                 (command_x, y + 2.0),
                 selected,
                 colors.overlay_body_fg,

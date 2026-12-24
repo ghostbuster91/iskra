@@ -95,7 +95,8 @@ fn score_from(word: &[char], text: &[char], start: usize) -> Option<i32> {
     let mut score = 0;
     let mut left = word.iter().peekable();
     let mut last = start;
-    for (i, c) in text.iter().enumerate().skip(start) {
+    let longest = (MAX_BETWEEN + 1) * word.len();
+    for (i, c) in text.iter().enumerate().skip(start).take(longest) {
         if left.next_if_eq(&c).is_none() {
             continue;
         }
@@ -117,9 +118,6 @@ fn score_from(word: &[char], text: &[char], start: usize) -> Option<i32> {
         return None;
     }
     let between = last + 1 - start - word.len();
-    if between > MAX_BETWEEN * word.len() {
-        return None;
-    }
     if between == 0 {
         score += 45;
     }

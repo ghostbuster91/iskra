@@ -2083,6 +2083,12 @@ impl ServerState {
                     client: client_id,
                     request: id,
                 };
+                if let WireRequest::DeleteFromHistory { text } = &request {
+                    // One that still runs is not named when it ends.
+                    for p in self.panes.values_mut() {
+                        p.reported.retain(|(_, reported)| reported != text);
+                    }
+                }
                 let asked = match &mut self.recorder {
                     Some(recorder) => recorder.ask(asker, request),
                     None => Err("this daemon keeps no history of commands".to_string()),
@@ -6256,7 +6262,9 @@ impl ServerState {
                             for cid in attached {
                                 self.send_to_client(cid, &msg);
                             }
-                        } else if let Some(cid) = self.most_recent_client(None) {
+                        } else if !self.sessions.get(&session_id).is_some_and(|s| s.hidden)
+                            && let Some(cid) = self.most_recent_client(None)
+                        {
                             self.send_to_client(cid, &msg);
                         }
                     }
@@ -7981,12 +7989,8 @@ impl ServerState {
             && self.sessions.get(&pane.session_id).is_some_and(|s| !s.hidden)
         {
             let now = Instant::now();
-            let since_input = pane.last_input.map(|t| now.duration_since(t));
-            let left_by_user = pane.started_as_shell
-                && pane
-                    .pty
-                    .reap_soon()
-                    .is_some_and(|status| shell_was_left(status, since_input));
+            let left_by_user =
+                pane.started_as_shell && pane.pty.reap_soon().is_some_and(shell_was_left);
             if !left_by_user {
                 store.pane_was_killed(now);
             }
@@ -8889,6 +8893,9 @@ pub fn run_server_with_options(
                 break;
             }
             return Err(io::Error::other(e.to_string()));
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            break;
         }
         let now = Instant::now();
         state.flush_all_ptys_and_reap(now);

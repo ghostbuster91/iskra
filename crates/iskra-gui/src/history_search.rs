@@ -251,6 +251,10 @@ impl HistorySearch {
             self.take_first = false;
             Vec::new()
         });
+        // What another host sends is not checked by anybody else. The shell would take only the
+        // part before a NUL, which is not what the list shows.
+        part.found.retain(|entry| !entry.text.contains('\0'));
+        part.found.truncate(LIMIT as usize);
         self.merge();
     }
 
@@ -559,7 +563,7 @@ impl HistorySearch {
             let mut chars = visible(line).peekable();
             let mut lines: Vec<String> = Vec::new();
             // An empty line is one, too.
-            while lines.is_empty() || chars.peek().is_some() {
+            while lines.is_empty() || (chars.peek().is_some() && lines.len() <= max) {
                 lines.push(chars.by_ref().take(cols.max(1)).collect());
             }
             lines
@@ -830,6 +834,16 @@ mod tests {
         );
         s.deleted("ls", 1, true);
         assert_eq!(texts(&s), ["make"], "gone before the next answer");
+    }
+
+    #[test]
+    fn a_command_with_a_nul_is_not_listed() {
+        let up = [(HOME, "here".to_string())];
+        let mut s = search("", false);
+        s.to_ask(&up);
+        let found = vec![entry("ls\0rm", 9, 0), entry("ls", 8, 0)];
+        answer(&mut s, HOME, Ok(found));
+        assert_eq!(texts(&s), ["ls"]);
     }
 
     #[test]

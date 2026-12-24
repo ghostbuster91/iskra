@@ -645,6 +645,29 @@ impl Harness {
         self.pump();
     }
 
+    /// Press `chords` and then `chord` before the loop turns once, hold that until `done`, and let
+    /// it repeat then.
+    pub fn hold_key_until(
+        &mut self,
+        chords: &[&str],
+        chord: &str,
+        done: impl Fn(&AppCore) -> bool,
+    ) {
+        let _ = writeln!(self.transcript, "keys {chords:?}, hold {chord}");
+        for chord in chords {
+            let (mods, key, utf8) = parse_chord(chord);
+            self.press(mods, key, utf8);
+        }
+        let (mods, key, utf8) = parse_chord(chord);
+        self.press_as(mods, key, utf8, &[WireKeyAction::Press]);
+        self.wait_until("a held key to do its work", |core, _| {
+            done(core).then_some(())
+        });
+        let ending = [WireKeyAction::Repeat, WireKeyAction::Release];
+        self.press_as(mods, key, utf8, &ending);
+        self.pump();
+    }
+
     /// Press `chords` one after another before the loop turns once: a user faster than any
     /// server's answer.
     pub fn keys_in_one_turn(&mut self, chords: &[&str]) {
@@ -686,6 +709,22 @@ impl Harness {
     pub fn type_text(&mut self, text: &str) {
         self.wait_for_shell();
         self.type_in_program(text);
+    }
+
+    /// Type a line that a shell runs, and wait until it is back at a new prompt and reads keys
+    /// again. Until then the terminal has some of them for itself, such as Ctrl+R.
+    pub fn run_line(&mut self, line: &str) {
+        self.type_text(line);
+        let last = line.lines().last().unwrap_or(line);
+        let end: String = last.chars().skip(last.chars().count().max(8) - 8).collect();
+        self.wait_until("the line to be echoed", |core, _| {
+            screen_of(core)
+                .trim_end()
+                .ends_with(end.trim())
+                .then_some(())
+        });
+        self.type_in_program("\n");
+        self.wait_prompt();
     }
 
     /// [`Self::type_text`] into a program that is not a shell (an editor, a TUI): typed at once,

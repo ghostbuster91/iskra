@@ -2,7 +2,7 @@
 //! (ADR-0038).
 
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use iskra_proto::{
@@ -107,6 +107,21 @@ fn working_dir() -> Result<PathBuf, String> {
         .unwrap_or(real))
 }
 
+/// `path` without `.` and `..`, as `cd` makes it: the history has the directories like that.
+fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
 fn refusal(reply: WireReply) -> String {
     match reply {
         WireReply::Error { message } => message,
@@ -159,7 +174,7 @@ fn parse(args: &[String], context: &Context) -> Result<Command, String> {
     let mut words: Vec<&str> = Vec::new();
     let mut scope: Option<In> = None;
     let mut session = None;
-    let mut cwd = context.cwd.clone();
+    let mut cwd = None;
     let mut output = Output::Text;
     let (mut failed, mut every_run, mut limit) = (false, false, DEFAULT_LIMIT);
     let mut args = args.iter().map(String::as_str).peekable();
@@ -193,7 +208,7 @@ fn parse(args: &[String], context: &Context) -> Result<Command, String> {
                 .ok_or_else(|| wrong(format!("missing value for {arg}")))
         };
         match arg {
-            "--cwd" => cwd = context.cwd.join(value()?),
+            "--cwd" => cwd = Some(plain(&context.cwd.join(value()?))),
             "-n" => {
                 let n = value()?;
                 limit = n
@@ -210,6 +225,10 @@ fn parse(args: &[String], context: &Context) -> Result<Command, String> {
             word => words.push(word),
         }
     }
+    if cwd.is_some() && !matches!(scope, Some(In::Project | In::Dir)) {
+        return Err(wrong("--cwd goes with --project or --dir".to_string()));
+    }
+    let cwd = cwd.unwrap_or_else(|| context.cwd.clone());
     let dir = || {
         cwd.to_str()
             .map(str::to_string)
@@ -346,6 +365,20 @@ mod tests {
             Ok(Command::Search(query, output)) => (query, output),
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_directory_is_named_as_cd_would_and_only_where_one_is_searched() {
+        for (line, dir) in [
+            ("--dir --cwd .", "/src/app"),
+            ("--cwd ../lib/./x/ --dir", "/src/lib/x"),
+            ("--dir --cwd /srv/a/..", "/srv"),
+        ] {
+            let scope = WireHistoryScope::Dir(dir.to_string());
+            assert_eq!(search(line).0.scope, scope, "{line}");
+        }
+        assert!(parse_line("--cwd /srv").is_err());
+        assert!(parse_line("--session --cwd /srv").is_err());
     }
 
     #[test]

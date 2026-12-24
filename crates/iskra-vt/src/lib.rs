@@ -1938,10 +1938,8 @@ impl Terminal {
         // the VT up to each mark point, pin the cursor row, then continue with the rest of the chunk.
         let marks = std::mem::take(&mut self.turn_marks);
         let mut done = 0usize;
+        let mut not_ours = Vec::new();
         for at in &marks {
-            if self.marks.len() >= MAX_TRACKED_MARKS {
-                break;
-            }
             let upto = at.offset.min(bytes.len());
             if upto > done {
                 unsafe {
@@ -1949,11 +1947,26 @@ impl Terminal {
                 }
                 done = upto;
             }
+            let alternate = self.is_alternate_screen();
+            match self.callbacks_mut().events.get(at.event_index) {
+                // A shell inside a full-screen program (tmux) says nothing about the command that
+                // runs in the pane, which is that program.
+                Some(
+                    TerminalEvent::PromptStarted { .. }
+                    | TerminalEvent::CommandStarted { .. }
+                    | TerminalEvent::CommandFinished { .. },
+                ) if alternate => {
+                    not_ours.push(at.event_index);
+                    continue;
+                }
+                Some(TerminalEvent::CommandFinished { .. }) => continue,
+                _ => {}
+            }
             // Per `agent-turn-protocol.md`, do not record marks while the alternate screen is active.
-            let mark = if self.active_screen() == ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY {
-                self.mark_cursor_row()
-            } else {
+            let mark = if alternate || self.marks.len() >= MAX_TRACKED_MARKS {
                 None
+            } else {
+                self.mark_cursor_row()
             };
             let matched_slot = match self.callbacks_mut().events.get_mut(at.event_index) {
                 Some(
@@ -1979,6 +1992,9 @@ impl Terminal {
                     bytes.len() - done,
                 );
             }
+        }
+        for index in not_ours.into_iter().rev() {
+            self.callbacks_mut().events.remove(index);
         }
         self.turn_marks = marks;
         self.turn_marks.clear();

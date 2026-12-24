@@ -51,13 +51,12 @@ fi
       [[ -z $_iskra_prefill ]] || print -rz -- "$_iskra_prefill"
       unset _iskra_resume _iskra_prefill
       # A startup file may have loaded the plugin itself. Ours then only replaces an older one.
-      local -i running=${+_ISKRA_ZSH_LOADED}
       [[ -r $dir/iskra.plugin.zsh ]] || return 0
       source $dir/iskra.plugin.zsh
       # The plugin adds no hooks when ISKRA_SHELL_INTEGRATION=0.
       (( ${+_ISKRA_ZSH_LOADED} )) || return 0
-      # This prompt's `precmd` is already under way, without the hook the plugin just added.
-      (( running )) || _iskra_precmd
+      # This prompt's `precmd` is already under way, without the hooks the plugin just added.
+      _iskra_prompt
       # A zsh typed at the prompt loads the integration the same way. Only one that is sure to
       # read this file: with `-f` it would be left with our ZDOTDIR.
       (( ${+functions[zsh]} )) || function zsh {

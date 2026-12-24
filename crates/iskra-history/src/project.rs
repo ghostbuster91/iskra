@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 ///
 /// Reads the file system and runs no `git`.
 pub fn project_of(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
     let root = dir.ancestors().find(|d| d.join(".git").exists())?;
     let project = main_worktree(&root.join(".git")).unwrap_or_else(|| root.to_path_buf());
     // git writes real paths where a shell's `$PWD` can go through a symbolic link.
