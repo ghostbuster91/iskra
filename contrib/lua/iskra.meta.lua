@@ -164,6 +164,7 @@
 ---@field fork? string[]
 ---@field prompt? string[]
 ---@field review? string[]
+---@field resume? string[] After a reboot. `{}` turns it off.
 
 ---@class iskra.GraphicsConfig
 ---@field enabled? boolean

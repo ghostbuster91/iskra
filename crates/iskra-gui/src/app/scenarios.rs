@@ -8,7 +8,8 @@ use iskra_proto::{
     WireUiPromptKind, WireUiPromptResult,
 };
 
-use iskra_server::testing::TestHome;
+use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+use iskra_server::testing::{TestHome, TestServer};
 
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
@@ -4891,6 +4892,84 @@ fn zsh_reports_its_commands_with_no_setup() {
         })
     });
     assert_eq!(summary, "Command failed (exit 3)");
+}
+
+/// A reboot under a running agent: its pane is back in the same conversation, started by the
+/// shell from the user's own command, and a conversation the user ended stays ended.
+#[test]
+fn an_agent_is_back_in_its_conversation_after_a_restart() {
+    let cli = workspace_cli();
+    // Reports as an agent's hooks do, and shows what it was started with.
+    let agent = r#"#!/bin/sh
+id=conv-1
+[ "$1" = --resume ] && id=$2
+iskra set-agent-session --app claude-code --id "$id" --cwd "$PWD" --owner $$
+echo "agent [$*] in ${PWD##*/}"
+read -r line
+iskra set-agent-session --clear --owner $$
+echo "agent ended"
+"#;
+    let home = TestHome::with(&[("agent/claude", agent), ("config.toml", ""), ("work/x", "")]);
+    let claude = home.path().join("agent/claude");
+    std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the agent executable");
+    // `precmd` puts the agent on PATH, as direnv does: later than the startup files.
+    let zshrc = format!(
+        "PS1='$ '\nexport ISKRA_CONFIG='{home}/config.toml'\npath=('{cli}' $path)\n\
+         precmd() {{ path=('{home}/agent' ${{path:#*/agent}}) }}\n",
+        home = home.path().display(),
+        cli = cli.parent().expect("a directory").display(),
+    );
+    std::fs::write(home.path().join(".zshrc"), zshrc).expect("write .zshrc");
+
+    let mut server = TestServer::start_with_zsh(&home, "");
+    let mut ctl = server.connect();
+    let mut ask = |msg: &ClientMsg| -> ServerMsg {
+        write_frame_blocking(&mut ctl, msg).expect("send");
+        read_frame_blocking(&mut ctl)
+            .expect("read")
+            .expect("an answer")
+    };
+    let pane = match ask(&ClientMsg::NewSession {
+        name: "main".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: Some(home.path().join("work").display().to_string()),
+        command: Vec::new(),
+        pinned: false,
+        hidden: false,
+    }) {
+        ServerMsg::PaneCreated { pane, .. } => pane,
+        other => panic!("expected PaneCreated, got {other:?}"),
+    };
+    server.wait_capture_contains(pane, "$");
+    let start = ClientMsg::SendText {
+        pane,
+        text: "claude --verbose\n".to_string(),
+        refuse_if_waiting: false,
+        bracketed: false,
+        require_bracketed: false,
+    };
+    assert_eq!(ask(&start), ServerMsg::Ok);
+    server.wait_capture_contains(pane, "agent [--verbose] in work");
+    server.restart();
+
+    let mut h = Harness::start_with_server(
+        "an_agent_is_back_in_its_conversation_after_a_restart",
+        server,
+    );
+    h.wait_line("agent [--resume conv-1] in work");
+    assert!(h.screen().contains("iskra resume"), "{}", h.screen());
+    h.type_in_program("bye\n");
+    h.wait_line("agent ended");
+    // Back in the shell, which can start it again; the user ended the conversation, so nothing
+    // will.
+    h.wait_prompt();
+    let saved = h.home_server().saved_sessions_path();
+    h.wait_until("the conversation to be forgotten", |_, _| {
+        let saved = std::fs::read_to_string(&saved).ok()?;
+        (saved.contains("work") && !saved.contains("conv-1")).then_some(())
+    });
 }
 
 /// The time marks on the focused pane, top to bottom: the text of the row each is on, and what

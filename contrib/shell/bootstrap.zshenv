@@ -5,6 +5,11 @@
 
 typeset -g _iskra_dir=$ZDOTDIR
 
+# Set in a pane with a conversation to resume (ADR-0037). Unset before anything else runs, so that
+# no program inherits it.
+typeset -g _iskra_resume=${ISKRA_RESUME-}
+unset ISKRA_RESUME
+
 # Set only when ZDOTDIR had a value, so an unset one stays unset.
 if (( ${+ISKRA_ZSH_ZDOTDIR} )); then
   export ZDOTDIR=$ISKRA_ZSH_ZDOTDIR
@@ -23,6 +28,21 @@ fi
       local dir=$_iskra_dir
       precmd_functions=(${precmd_functions:#_iskra_first_prompt})
       unfunction _iskra_first_prompt
+      if [[ -n $_iskra_resume && ${ISKRA_SHELL_INTEGRATION:-1} != 0 ]]; then
+        # Entered as a line once every `precmd` hook has run. Not over what the user has typed
+        # meanwhile, which would go to the agent.
+        _iskra_enter_resume() {
+          add-zle-hook-widget -d line-init _iskra_enter_resume
+          unfunction _iskra_enter_resume
+          (( PENDING || ${#BUFFER} || ! ${+commands[iskra]} )) && return 0
+          BUFFER=' iskra resume'
+          zle .accept-line
+        }
+        zmodload zsh/zle
+        autoload -Uz add-zle-hook-widget
+        add-zle-hook-widget line-init _iskra_enter_resume
+      fi
+      unset _iskra_resume
       # A startup file loaded the plugin itself: its hooks are running already.
       (( ${+_ISKRA_ZSH_LOADED} )) && return 0
       [[ -r $dir/iskra.plugin.zsh ]] || return 0
@@ -47,6 +67,6 @@ fi
     typeset -ga precmd_functions
     precmd_functions+=(_iskra_first_prompt)
   else
-    unset _iskra_dir
+    unset _iskra_dir _iskra_resume
   fi
 }

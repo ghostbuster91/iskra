@@ -224,12 +224,14 @@ handoff_max_bytes = 8192
 # `status.stalled` event, `iskra wait --stalled`. "90s", "10m", "1h", or "off".
 stall_after = "10m"
 
-# Per-agent CLI argv templates for `iskra fork`, `iskra review`, and `iskra handoff`.
+# Per-agent CLI argv templates for `iskra fork`, `iskra review`, and `iskra handoff`, and to go on
+# with a conversation after a reboot (`resume`; `[]` turns it off).
 # Placeholders (`{id}`, `{prompt}`, `{prompt?}`) are expanded per element without a shell.
 # [agents.adapters.claude-code]
 # fork = ["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]
 # prompt = ["claude", "{prompt}"]
 # review = ["claude", "--permission-mode", "plan", "{prompt}"]
+# resume = ["claude", "--resume", "{id}"]
 
 # One-key approve/deny keys for the Inbox modal (`Ctrl+b i`) and desktop notifications.
 # Values accept a single character, "enter", "esc", or "none"; `"*"` sets a fallback.

@@ -341,4 +341,63 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn a_pane_with_a_conversation_resumes_it_at_its_first_prompt() {
+        // Stands in for the CLI: says that it ran, and what a program started here inherits.
+        let cli = "#!/bin/sh\necho \"iskra $* [${ISKRA_RESUME-unset}]\"\n";
+        let with_zshrc = |zshrc: &str| {
+            let home = TestHome::with(&[("cli/iskra", cli), (".zshrc", "")]);
+            let path = home.path().join("cli/iskra");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            let zshrc = format!(
+                "PS1='$ '\npath=('{}/cli' $path)\nprint \"zshrc [${{ISKRA_RESUME-unset}}]\"\n{zshrc}",
+                home.path().display()
+            );
+            std::fs::write(home.path().join(".zshrc"), zshrc).expect("write .zshrc");
+            home
+        };
+        let open = |home: &TestHome| {
+            let srv = TestServer::start_with_zsh(home, "");
+            let pane = open_shell(&srv, &[("ISKRA_RESUME", "1")]);
+            srv.wait_capture_contains(pane, "zshrc [unset]");
+            (srv, pane)
+        };
+
+        // With line editor widgets and a plugin of the user's own, and hooks after ours.
+        let plugin = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contrib/shell/iskra.plugin.zsh"
+        );
+        let home = with_zshrc(&format!(
+            "zle-line-init() {{ : }}\nzle -N zle-line-init\nsource '{plugin}'\n\
+             later() {{ late=1 }}\nprecmd_functions+=(later)\n"
+        ));
+        let (srv, pane) = open(&home);
+        srv.wait_capture_contains(pane, "iskra resume [unset]");
+        type_line(&srv, pane, "print once more $late");
+        let screen = srv.wait_capture_contains(pane, "once more 1");
+        assert_eq!(screen.matches("iskra resume [").count(), 1, "{screen}");
+
+        // What the user typed while the shell was starting is theirs, not the agent's.
+        let home = with_zshrc(": < $HOME/go\n");
+        let fifo = home.path().join("go");
+        let name = std::ffi::CString::new(fifo.to_str().expect("UTF-8")).expect("no NUL");
+        // SAFETY: `name` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (srv, pane) = open(&home);
+        type_line(&srv, pane, "print typed ahead");
+        // Opening it for reading waits for a writer.
+        std::fs::write(&fifo, "").expect("let the shell go on");
+        srv.wait_capture_contains(pane, "\ntyped ahead");
+        type_line(&srv, pane, "print the end");
+        let screen = srv.wait_capture_contains(pane, "\nthe end");
+        assert!(!screen.contains("iskra resume"), "{screen}");
+
+        let home = with_zshrc("ISKRA_SHELL_INTEGRATION=0\n");
+        let (srv, pane) = open(&home);
+        type_line(&srv, pane, "print the end");
+        let screen = srv.wait_capture_contains(pane, "\nthe end");
+        assert!(!screen.contains("iskra resume"), "{screen}");
+    }
 }

@@ -4886,7 +4886,8 @@ impl AppCore {
             | WireReply::CloseBlocked { .. }
             | WireReply::Located { .. }
             | WireReply::PaneCaps(_)
-            | WireReply::PaneRpcResult(_) => {}
+            | WireReply::PaneRpcResult(_)
+            | WireReply::AgentSession(_) => {}
         }
         self.request_redraw();
     }

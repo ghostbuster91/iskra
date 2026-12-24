@@ -88,7 +88,7 @@ Anyone who can reach the server's socket can already run commands as the user, s
 ## Consequences
 
 - After a reboot every Claude pane is back in its conversation, waiting at its prompt.
-- **An agent that ran without permission checks comes back with them.** Safer, and a surprise for those who rely on it.
+- **A Claude that ran with `--dangerously-skip-permissions` comes back with its permission checks.** Safer, and a surprise for those who rely on it. Other permission modes, such as plan mode, Claude brings back by itself: they belong to the conversation.
 - Aliases and shell functions named `claude` are not used.
 - `iskra` on `PATH` has to match the daemon's version. During an upgrade it may not; the pane then shows the error and is a shell.
 - If the agent reported another directory than the shell's, `direnv` has loaded the shell's.
@@ -101,4 +101,4 @@ Anyone who can reach the server's socket can already run commands as the user, s
 - The hook script stays as it is: the CLI it calls finds the owner.
 - The record is an optional field of a saved pane, so the file's `FORMAT` stays 1 (ADR-0036).
 - **Guardrail:** nothing read from the saved file or a report may become a program name, a flag or shell text. A new field that would needs a new ADR.
-- **To check while building:** that a resumed Claude does nothing until it is spoken to, and which permission mode it starts in.
+- A resumed Claude does nothing until it is spoken to (checked with 2.1.354).

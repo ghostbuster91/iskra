@@ -47,5 +47,5 @@ id and the right argv.
 - Forks are real conversation forks made by the agent itself, so their history is exact.
 - An agent without hooks has no session record until it gets one. Discovery from `/proc` or the
   agent's files can be added in the CLI later without touching the server.
-- The record is not persisted across server restarts (no resume feature yet).
+- The record is not persisted across server restarts (added in [ADR-0037](0037-conversations-resumed-after-a-restore.md)).
 - `PROTOCOL_VERSION` 21.

@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use iskra_proto::{PaneId, SplitAxis, WireViewport};
+use iskra_proto::{PaneId, SplitAxis, WireAgentSession, WireViewport};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::SplitNode;
@@ -76,9 +76,7 @@ pub(crate) struct SavedTab {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SavedNode {
-    Pane {
-        cwd: Option<String>,
-    },
+    Pane(SavedPane),
     Split {
         axis: SavedAxis,
         /// Of the first part.
@@ -86,6 +84,53 @@ pub(crate) enum SavedNode {
         first: Box<SavedNode>,
         second: Box<SavedNode>,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedPane {
+    pub(crate) cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<SavedAgent>,
+}
+
+/// The conversation to resume in a pane. How to do that is in the user's config: nothing here may
+/// ever name a program or a flag (ADR-0037).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedAgent {
+    app: String,
+    id: String,
+    transcript: Option<String>,
+    cwd: Option<String>,
+}
+
+impl From<&WireAgentSession> for SavedAgent {
+    fn from(s: &WireAgentSession) -> Self {
+        Self {
+            app: s.app.clone(),
+            id: s.id.clone(),
+            transcript: s.transcript.clone(),
+            cwd: s.cwd.clone(),
+        }
+    }
+}
+
+impl SavedAgent {
+    /// Checked as when it was reported, since anything may have been written to the file.
+    pub(crate) fn session(&self) -> Result<WireAgentSession, String> {
+        let session = WireAgentSession {
+            app: self.app.clone(),
+            id: self.id.clone(),
+            transcript: self.transcript.clone(),
+            cwd: self.cwd.clone(),
+        };
+        session.validate()?;
+        let relative =
+            |path: &Option<String>| path.as_ref().is_some_and(|p| !Path::new(p).is_absolute());
+        if relative(&session.transcript) || relative(&session.cwd) {
+            return Err("a path of an agent session is not absolute".to_string());
+        }
+        Ok(session)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -131,9 +176,9 @@ impl From<SavedViewport> for WireViewport {
 }
 
 impl SavedNode {
-    pub(crate) fn of(tree: &SplitNode, cwd: &impl Fn(PaneId) -> Option<String>) -> Self {
+    pub(crate) fn of(tree: &SplitNode, saved: &impl Fn(PaneId) -> SavedPane) -> Self {
         match tree {
-            SplitNode::Leaf(pane) => Self::Pane { cwd: cwd(*pane) },
+            SplitNode::Leaf(pane) => Self::Pane(saved(*pane)),
             SplitNode::Split {
                 axis,
                 ratio,
@@ -145,8 +190,8 @@ impl SavedNode {
                     SplitAxis::Vertical => SavedAxis::TopBottom,
                 },
                 ratio: *ratio,
-                first: Box::new(Self::of(first, cwd)),
-                second: Box::new(Self::of(second, cwd)),
+                first: Box::new(Self::of(first, saved)),
+                second: Box::new(Self::of(second, saved)),
             },
         }
     }
@@ -155,10 +200,10 @@ impl SavedNode {
     /// that can't be opened goes to its neighbour.
     pub(crate) fn build(
         &self,
-        open: &mut impl FnMut(Option<&str>) -> Option<PaneId>,
+        open: &mut impl FnMut(&SavedPane) -> Option<PaneId>,
     ) -> Option<SplitNode> {
         match self {
-            Self::Pane { cwd } => open(cwd.as_deref()).map(SplitNode::leaf),
+            Self::Pane(pane) => open(pane).map(SplitNode::leaf),
             Self::Split {
                 axis,
                 ratio,
@@ -400,7 +445,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
-    use iskra_proto::{ClientMsg, RequestId, ServerMsg, WireReply, WireRequest};
+    use iskra_proto::{ClientMsg, RequestId, ServerMsg, WireAgentReport, WireReply, WireRequest};
 
     use super::*;
     use crate::testing::{TestServer, wait_until};
@@ -667,6 +712,127 @@ mod tests {
         assert!(!shell_was_left(code(1), earlier));
         assert!(!shell_was_left(code(1), None));
         assert!(!shell_was_left(hangup, now));
+    }
+
+    /// The conversation `iskra resume` would get in each pane, in the order the panes are in.
+    fn take_conversations(srv: &TestServer, panes: &[PaneId]) -> Vec<Option<String>> {
+        let take = |&pane| match request(srv, WireRequest::TakeRestoredAgentSession { pane }) {
+            WireReply::AgentSession(session) => session.map(|s| s.id),
+            other => panic!("expected AgentSession, got {other:?}"),
+        };
+        panes.iter().map(take).collect()
+    }
+
+    impl SavedNode {
+        fn conversations(&self) -> Vec<String> {
+            let mut ids = Vec::new();
+            self.build(&mut |pane| {
+                ids.extend(pane.agent.as_ref().map(|a| a.id.clone()));
+                None
+            });
+            ids
+        }
+    }
+
+    fn panes(srv: &TestServer) -> Vec<PaneId> {
+        let WireReply::Overview(sessions) = request(srv, WireRequest::GetOverview) else {
+            panic!("expected the overview");
+        };
+        let tabs = sessions.iter().flat_map(|s| &s.tabs);
+        tabs.flat_map(|t| t.panes.iter().map(|p| p.id)).collect()
+    }
+
+    fn send(srv: &TestServer, msg: &ClientMsg) {
+        let mut ctl = srv.connect();
+        write_frame_blocking(&mut ctl, msg).expect("send");
+        assert_eq!(
+            read_frame_blocking(&mut ctl).expect("read"),
+            Some(ServerMsg::Ok)
+        );
+    }
+
+    fn type_line(srv: &TestServer, pane: PaneId, line: &str) {
+        let text = format!("{line}\n");
+        let (refuse_if_waiting, bracketed, require_bracketed) = (false, false, false);
+        send(
+            srv,
+            &ClientMsg::SendText {
+                pane,
+                text,
+                refuse_if_waiting,
+                bracketed,
+                require_bracketed,
+            },
+        );
+    }
+
+    #[test]
+    fn a_conversation_comes_back_once_and_only_to_a_pane_that_was_not_used() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let [a, b, c] = dirs(&srv);
+        let first = new_session(&srv, "work", Some(&a), false);
+        let second = split(&srv, first, SplitAxis::Horizontal, 0.5, &b);
+        let third = split(&srv, second, SplitAxis::Horizontal, 0.5, &c);
+        // Each shell is its own agent. The first two have the same conversation open.
+        for (pane, id) in [(first, "x"), (second, "x"), (third, "y")] {
+            let pid_file = srv.dir().join(format!("pid-{}", pane.0));
+            type_line(&srv, pane, &format!("echo $$ > '{}'", pid_file.display()));
+            let pid = wait_until("the shell's pid", || {
+                std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
+            });
+            let session = WireAgentSession {
+                app: "claude-code".to_string(),
+                id: id.to_string(),
+                transcript: None,
+                cwd: None,
+            };
+            send(
+                &srv,
+                &ClientMsg::SetAgentSession {
+                    pane,
+                    report: WireAgentReport::Started(session),
+                    owner: Some(pid),
+                },
+            );
+        }
+        let some = |id: &str| Some(id.to_string());
+        srv.restart();
+        let now = panes(&srv);
+        assert_eq!(take_conversations(&srv, &now[..2]), [some("x"), None]);
+        // Fetched, and not reported again: it did not work.
+        assert_eq!(take_conversations(&srv, &now[..1]), [None]);
+
+        // Nobody has looked at the third yet, which a restart does not change.
+        srv.restart();
+        assert_eq!(saved(&srv)[0].tabs[0].layout.conversations(), ["y"]);
+        type_line(&srv, panes(&srv)[2], "echo something else");
+        srv.restart();
+        assert_eq!(take_conversations(&srv, &panes(&srv)), [None, None, None]);
+    }
+
+    #[test]
+    fn a_saved_conversation_is_checked_before_it_is_used() {
+        let agent = |id: &str, cwd: &str| SavedAgent {
+            app: "claude-code".to_string(),
+            id: id.to_string(),
+            transcript: None,
+            cwd: Some(cwd.to_string()),
+        };
+        assert!(agent("abc-1", "/w").session().is_ok());
+        assert!(
+            agent("--dangerously-skip-permissions", "/w")
+                .session()
+                .is_err()
+        );
+        assert!(agent("abc-1", "w").session().is_err());
+
+        // Written by a build that saved no conversations.
+        let old: SavedNode = serde_json::from_str(r#"{"pane":{"cwd":"/w"}}"#).expect("parse");
+        assert!(matches!(
+            old,
+            SavedNode::Pane(SavedPane { agent: None, .. })
+        ));
     }
 
     #[test]

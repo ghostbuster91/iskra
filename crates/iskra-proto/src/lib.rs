@@ -19,6 +19,7 @@ pub mod debug;
 pub mod framing;
 pub mod logs;
 pub mod pane_caps;
+pub mod process;
 pub mod remote;
 pub mod rows_blob;
 pub mod spawn;
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 61;
+pub const PROTOCOL_VERSION: u32 = 62;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -194,6 +195,16 @@ pub struct WireAgentSession {
     pub transcript: Option<String>,
     /// Working directory the agent reported for the session.
     pub cwd: Option<String>,
+}
+
+/// A step in the life of the conversation in a pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireAgentReport {
+    /// It runs now, in place of the one before.
+    Started(WireAgentSession),
+    /// The user ended the one with this id, or whichever there is. Nothing happens when the pane
+    /// already runs another.
+    Ended { id: Option<String> },
 }
 
 impl WireAgentSession {
@@ -1970,11 +1981,15 @@ pub enum ClientMsg {
     DisplayRefresh {
         millihertz: u32,
     },
-    /// Set, replace or clear (`session: None`) the agent conversation a pane runs
-    /// (`iskra set-agent-session`). Replies `Ok`, or `Error` for an unknown pane or invalid record.
+    /// Report the agent conversation a pane runs (`iskra set-agent-session`). Replies `Ok`, or
+    /// `Error` for an unknown pane, an invalid record, or an agent that is not the pane's.
     SetAgentSession {
         pane: PaneId,
-        session: Option<WireAgentSession>,
+        report: WireAgentReport,
+        /// The agent's process. It must have the pane's terminal. Without one the report is
+        /// refused while an agent that named itself runs, and is not kept for a restart
+        /// (ADR-0037).
+        owner: Option<u32>,
     },
     /// Report an agent turn step for a pane (`iskra set-turn`). Replies `Ok`, or `Error` for an
     /// unknown pane or invalid `app`.
@@ -2305,6 +2320,9 @@ pub enum WireRequest {
         method: String,
         params_json: String,
     },
+    /// The conversation `pane` had before the daemon was started again, for `iskra resume`. It is
+    /// given out once. Answered with [`WireReply::AgentSession`] or `Error`.
+    TakeRestoredAgentSession { pane: PaneId },
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -2402,6 +2420,8 @@ pub enum WireReply {
     PaneCaps(WirePaneCaps),
     /// Answer to [`WireRequest::CallPaneMethod`].
     PaneRpcResult(WirePaneRpcResult),
+    /// Answer to [`WireRequest::TakeRestoredAgentSession`].
+    AgentSession(Option<WireAgentSession>),
 }
 
 impl WireReply {
@@ -2428,7 +2448,8 @@ impl WireReply {
             | Self::Located { .. }
             | Self::OpenResult(_)
             | Self::PaneCaps(_)
-            | Self::PaneRpcResult(_) => ServerMsg::Error {
+            | Self::PaneRpcResult(_)
+            | Self::AgentSession(_) => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }
@@ -3217,7 +3238,8 @@ mod tests {
     fn roundtrips_agent_session_wire_messages() {
         let msg = ClientMsg::SetAgentSession {
             pane: PaneId(7),
-            session: Some(session("claude-code", "abc")),
+            report: WireAgentReport::Started(session("claude-code", "abc")),
+            owner: Some(42),
         };
         let mut wire = Vec::new();
         encode_frame(&msg, &mut wire).unwrap();

@@ -12,6 +12,7 @@
 )]
 
 mod commands;
+mod conversation;
 pub mod convert;
 pub mod inbox;
 pub mod kitty;

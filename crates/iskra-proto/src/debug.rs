@@ -193,6 +193,7 @@ impl WireRequest {
             Self::RegisterPaneMethods { .. } => "RegisterPaneMethods",
             Self::UnregisterPaneMethods { .. } => "UnregisterPaneMethods",
             Self::CallPaneMethod { .. } => "CallPaneMethod",
+            Self::TakeRestoredAgentSession { .. } => "TakeRestoredAgentSession",
         }
     }
 }
@@ -220,6 +221,7 @@ impl WireReply {
             Self::OpenResult(_) => "OpenResult",
             Self::PaneCaps(_) => "PaneCaps",
             Self::PaneRpcResult(_) => "PaneRpcResult",
+            Self::AgentSession(_) => "AgentSession",
         }
     }
 
@@ -246,7 +248,8 @@ impl WireReply {
             | Self::Located { .. }
             | Self::OpenResult(_)
             | Self::PaneCaps(_)
-            | Self::PaneRpcResult(_) => None,
+            | Self::PaneRpcResult(_)
+            | Self::AgentSession(_) => None,
         }
     }
 }

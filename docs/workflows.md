@@ -300,9 +300,27 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
 ### After a reboot
 
 The daemon opens your sessions again when it starts: tabs, splits, names and sizes as they were, and
-a shell in each pane's directory ([ADR-0036](adr/0036-sessions-restored-at-start.md)). Programs are
-not started again. It saves them every few seconds and when it stops, so a crash costs little, and a
-new version of iskra picks up what the old one left once that one has ended.
+a shell in each pane's directory ([ADR-0036](adr/0036-sessions-restored-at-start.md)). It saves them
+every few seconds and when it stops, so a crash costs little, and a new version of iskra picks up what
+the old one left once that one has ended.
+
+**Claude Code comes back in its conversation**
+([ADR-0037](adr/0037-conversations-resumed-after-a-restore.md)). Where it was running, zsh enters
+`iskra resume` at its first prompt, and that runs `claude --resume <id>`. It needs the
+[plugin](#46-claude-code-plugin--hooks), which reports the conversation. Good to know:
+
+- Claude starts without the flags it had before. It brings back plan mode and the like by itself, but
+  not `--dangerously-skip-permissions`. To have a flag every time, put it in the command:
+
+  ```toml
+  [agents.adapters.claude-code]
+  resume = ["claude", "--model", "opus", "--resume", "{id}"]   # [] turns it off
+  ```
+- In bash and other shells, type `iskra resume` in the pane. The same goes for a pane where you typed
+  something before zsh was ready.
+- It is tried once. A conversation you had ended, or that had no message yet, does not come back.
+
+Other programs are not started again.
 
 `[terminal] restore_sessions = false` turns it off and forgets what was saved. The files are in
 `~/.local/state/iskra/sessions/`; the one last restored from is kept as `.previous`, and renaming it
@@ -942,7 +960,10 @@ on both events.
 The hook reads Claude Code's hook JSON from stdin, prints nothing and always exits 0, also outside
 iskra. `iskra status --json` then shows `agent_session: {app, id, transcript, cwd}` on that pane; `/clear`
 replaces it and quitting clears it. Other agents can report themselves with
-`iskra set-agent-session --app A --id ID [--transcript P] [--cwd D]`.
+`iskra set-agent-session --app A --id ID [--transcript P] [--cwd D] [--owner PID]`. With the pid of the
+agent the conversation also comes back [after a reboot](#after-a-reboot), and only that agent can
+change the record while it runs. It has to run in the pane's terminal, so an agent started by another
+agent doesn't count.
 
 ```bash
 # Fork the conversation into a split next to it (or --down / --tab / --popup)
@@ -1024,6 +1045,7 @@ prompt = ["pi", "{prompt}"]
 
 `{id}` is the session id and `{prompt}` the first prompt. An element that is exactly `{prompt?}` is
 dropped when there is no prompt. Placeholders are substituted per argument, never through a shell.
+`resume` goes on with a conversation [after a reboot](#after-a-reboot).
 
 ### 4.6. Claude Code plugin & hooks
 

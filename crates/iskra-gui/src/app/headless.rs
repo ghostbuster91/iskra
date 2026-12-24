@@ -87,7 +87,8 @@ impl Harness {
         Self::start_with_server(name, TestServer::start_with_zsh(home, toml))
     }
 
-    fn start_with_server(name: &str, server: TestServer) -> Self {
+    /// Attach to a server the scenario has started, and restarted, itself.
+    pub fn start_with_server(name: &str, server: TestServer) -> Self {
         // Returns once the socket accepts connections.
         drop(server.connect());
         Self::attach(name, Rc::new(server), None, None)

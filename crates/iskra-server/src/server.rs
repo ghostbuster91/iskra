@@ -26,11 +26,11 @@ use iskra_proto::{
     AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot, MailId,
     PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PaneRpcId, PxRect, RequestId, ServerMsg,
     SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
-    WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind,
-    WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot, WireKeyAction,
-    WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage, WireNote, WireOpenOutcome,
-    WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta,
-    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
+    WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
+    WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot,
+    WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage, WireNote,
+    WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireSessionCwd,
+    WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
@@ -38,6 +38,7 @@ use iskra_vt::{
 };
 
 use crate::commands::{PaneCommands, SentTimes};
+use crate::conversation::{Conversation, Owner};
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
@@ -49,7 +50,9 @@ use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtySpawnConfig};
-use crate::restore::{SavedNode, SavedSession, SavedTab, SessionStore, shell_was_left};
+use crate::restore::{
+    SavedAgent, SavedNode, SavedPane, SavedSession, SavedTab, SessionStore, shell_was_left,
+};
 use crate::rowcopy::RowShadow;
 use crate::shell::ShellFiles;
 use crate::status::ProgramStatusStore;
@@ -217,7 +220,7 @@ struct Pane {
     cwd_dirty: bool,
     status_store: ProgramStatusStore,
     /// Agent conversation reported by the agent's hooks (`SetAgentSession`); opaque here.
-    agent_session: Option<Box<WireAgentSession>>,
+    conversation: Conversation,
     /// Agent turns (`OSC 7502` / `iskra set-turn`), created on the first turn message.
     turns: Option<Box<PaneTurns>>,
     /// Notes the user took on this pane's text, oldest first; every window shows the same ones.
@@ -412,12 +415,14 @@ struct SessionSpawn {
 
 /// What a new pane runs and where. Missing parts are the defaults: the directory of the pane it
 /// is opened from (or the daemon's), the configured shell, no added environment.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PaneSpawn<'a> {
     cwd: Option<&'a str>,
     command: Option<&'a [String]>,
     /// Checked with `check_pane_env`; iskra's own `ISKRA_*` variables are set after it.
     env: &'a [(String, String)],
+    /// The conversation the pane had before the daemon was started again.
+    resume: Option<WireAgentSession>,
 }
 
 /// What a request leaves to do once its answer has been sent: the answer goes first, as it
@@ -753,6 +758,7 @@ struct ServerState {
     reap_pids: Vec<libc::pid_t>,
     start_time: Instant,
     last_reap_check: Instant,
+    last_agent_check: Instant,
     last_cwd_check: Instant,
     /// See [`ServerOptions::stderr_log`].
     stderr_log: Option<StderrLog>,
@@ -880,6 +886,7 @@ impl ServerState {
             reap_pids: Vec::new(),
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
+            last_agent_check: Instant::now(),
             last_cwd_check: Instant::now(),
             stderr_log,
             last_log_check: Instant::now(),
@@ -2618,23 +2625,16 @@ impl ServerState {
                     }
                 }
             }
-            ClientMsg::SetAgentSession { pane, session } => {
-                let checked = match session.as_ref().map(WireAgentSession::validate) {
-                    Some(Err(e)) => Err(e),
-                    _ if !self.panes.contains_key(&pane) => {
-                        Err(format!("pane {} not found", pane.0))
-                    }
-                    _ => Ok(()),
+            ClientMsg::SetAgentSession {
+                pane,
+                report,
+                owner,
+            } => {
+                let reply = match self.report_agent_session(pane, report, owner) {
+                    Ok(()) => ServerMsg::Ok,
+                    Err(message) => ServerMsg::Error { message },
                 };
-                match checked {
-                    Ok(()) => {
-                        self.set_pane_agent_session(pane, session);
-                        self.send_to_client(client_id, &ServerMsg::Ok);
-                    }
-                    Err(message) => {
-                        self.send_to_client(client_id, &ServerMsg::Error { message });
-                    }
-                }
+                self.send_to_client(client_id, &reply);
             }
             ClientMsg::WaitForStatus {
                 targets,
@@ -3341,6 +3341,7 @@ impl ServerState {
                         cwd: cwd.as_deref(),
                         command: command.as_deref(),
                         env: &env,
+                        ..PaneSpawn::default()
                     },
                     focus,
                 );
@@ -3466,6 +3467,7 @@ impl ServerState {
                         cwd: cwd.as_deref(),
                         command: command.as_deref(),
                         env: &env,
+                        ..PaneSpawn::default()
                     },
                     focus,
                 );
@@ -3531,6 +3533,7 @@ impl ServerState {
                         cwd: cwd.as_deref(),
                         command: command.as_deref(),
                         env: &env,
+                        ..PaneSpawn::default()
                     },
                 );
                 match opened {
@@ -3862,6 +3865,13 @@ impl ServerState {
                     Err(message) => error(message),
                 }
             }
+            WireRequest::TakeRestoredAgentSession { pane } => match self.panes.get_mut(&pane) {
+                Some(p) => (
+                    WireReply::AgentSession(p.conversation.take_restored()),
+                    AfterReply::Nothing,
+                ),
+                None => error(format!("pane {} not found", pane.0)),
+            },
             WireRequest::LocatePath { .. }
             | WireRequest::OpenInEditor { .. }
             | WireRequest::CallPaneMethod { .. } => {
@@ -3948,7 +3958,8 @@ impl ServerState {
             | WireRequest::GetPaneCaps { .. }
             | WireRequest::RegisterPaneMethods { .. }
             | WireRequest::UnregisterPaneMethods { .. }
-            | WireRequest::CallPaneMethod { .. } => WireReply::Error {
+            | WireRequest::CallPaneMethod { .. }
+            | WireRequest::TakeRestoredAgentSession { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -4695,7 +4706,12 @@ impl ServerState {
         cell_height_px: u32,
         spawn: PaneSpawn<'_>,
     ) -> io::Result<PaneId> {
-        let PaneSpawn { cwd, command, env } = spawn;
+        let PaneSpawn {
+            cwd,
+            command,
+            env,
+            resume,
+        } = spawn;
         if self.panes.len() >= MAX_PANES {
             return Err(io::Error::other(format!(
                 "pane limit ({MAX_PANES}) reached"
@@ -4751,6 +4767,9 @@ impl ServerState {
             let login_shell = std::env::var("SHELL").ok();
             if let Some(shell) = prog_owned.as_deref().or(login_shell.as_deref()) {
                 let added = self.shell_files.env_for(shell, &env);
+                if resume.is_some() && !added.is_empty() {
+                    env.push(("ISKRA_RESUME", "1".to_string()));
+                }
                 env.extend(added);
             }
         }
@@ -4796,7 +4815,7 @@ impl ServerState {
                 pwd: None,
                 cwd_dirty: false,
                 status_store: ProgramStatusStore::default(),
-                agent_session: None,
+                conversation: Conversation::restored(resume),
                 turns: None,
                 notes: Vec::new(),
                 live_stale: false,
@@ -4917,6 +4936,7 @@ impl ServerState {
                 cwd: spawn.cwd.as_deref(),
                 command: spawn.command.as_deref(),
                 env: &spawn.env,
+                ..PaneSpawn::default()
             },
         )?;
 
@@ -5007,11 +5027,22 @@ impl ServerState {
                             .iter()
                             .position(|&p| p == t.active_pane)
                             .unwrap_or(0),
-                        layout: SavedNode::of(&t.tree, &|pane| self.pane_cwd(pane)),
+                        layout: SavedNode::of(&t.tree, &|pane| self.pane_to_save(pane)),
                     })
                     .collect(),
             })
             .collect()
+    }
+
+    fn pane_to_save(&self, pane: PaneId) -> SavedPane {
+        SavedPane {
+            cwd: self.pane_cwd(pane),
+            agent: self
+                .panes
+                .get(&pane)
+                .and_then(|p| p.conversation.to_save(p.last_input.is_some()))
+                .map(SavedAgent::from),
+        }
     }
 
     fn save_sessions(&mut self, now: Instant) {
@@ -5046,19 +5077,24 @@ impl ServerState {
         let Some(store) = &mut self.session_store else {
             return;
         };
+        let mut resumed = HashSet::new();
         for saved in store.load() {
             let name = saved.name.clone();
             // The newest of the same name was first.
             if self.sessions.values().any(|s| s.name == name) {
                 continue;
             }
-            if let Err(e) = self.restore_session(saved) {
+            if let Err(e) = self.restore_session(saved, &mut resumed) {
                 eprintln!("iskra-server: session `{name}` not restored: {e}");
             }
         }
     }
 
-    fn restore_session(&mut self, saved: SavedSession) -> io::Result<()> {
+    fn restore_session(
+        &mut self,
+        saved: SavedSession,
+        resumed: &mut HashSet<(String, String)>,
+    ) -> io::Result<()> {
         validate_session_name(&saved.name).map_err(io::Error::other)?;
         if self.sessions.len() >= MAX_SESSIONS {
             return Err(io::Error::other(format!(
@@ -5071,7 +5107,9 @@ impl ServerState {
         let mut tabs: Vec<Tab> = Vec::new();
         let mut active_tab_idx = 0;
         for (i, saved_tab) in saved.tabs.iter().enumerate() {
-            if let Some(tab) = self.restore_tab(session_id, &saved.name, viewport, saved_tab) {
+            if let Some(tab) =
+                self.restore_tab(session_id, &saved.name, viewport, saved_tab, resumed)
+            {
                 if i <= saved.active_tab {
                     active_tab_idx = tabs.len();
                 }
@@ -5109,12 +5147,29 @@ impl ServerState {
     }
 
     /// A tab with a shell in each of its panes, or `None` when none could be started.
+    /// The conversation to resume in one pane; `resumed` holds the agent and id of those that other
+    /// panes got already.
+    fn agent_to_resume(
+        &self,
+        saved: &SavedAgent,
+        resumed: &mut HashSet<(String, String)>,
+    ) -> Option<WireAgentSession> {
+        let session = saved
+            .session()
+            .inspect_err(|e| eprintln!("iskra-server: a conversation is not resumed: {e}"))
+            .ok()?;
+        resumed
+            .insert((session.app.clone(), session.id.clone()))
+            .then_some(session)
+    }
+
     fn restore_tab(
         &mut self,
         session_id: SessionId,
         session_name: &str,
         viewport: WireViewport,
         saved: &SavedTab,
+        resumed: &mut HashSet<(String, String)>,
     ) -> Option<Tab> {
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
@@ -5133,7 +5188,7 @@ impl ServerState {
         let (cell_width_px, cell_height_px) = viewport.cell_px();
 
         let mut opened: Vec<Option<PaneId>> = Vec::new();
-        let tree = saved.layout.build(&mut |cwd| {
+        let tree = saved.layout.build(&mut |saved_pane| {
             let area = areas.get(&PaneId(opened.len() as u64)).copied();
             let (cols, rows) = viewport.grid(area.unwrap_or(bounds));
             let pane = self
@@ -5146,7 +5201,11 @@ impl ServerState {
                     cell_width_px,
                     cell_height_px,
                     PaneSpawn {
-                        cwd,
+                        cwd: saved_pane.cwd.as_deref(),
+                        resume: saved_pane
+                            .agent
+                            .as_ref()
+                            .and_then(|agent| self.agent_to_resume(agent, resumed)),
                         ..PaneSpawn::default()
                     },
                 )
@@ -6312,18 +6371,56 @@ impl ServerState {
         }
     }
 
-    fn set_pane_agent_session(&mut self, pane_id: PaneId, session: Option<WireAgentSession>) {
-        let Some(p) = self.panes.get_mut(&pane_id) else {
-            return;
-        };
-        let session = session.map(Box::new);
-        if p.agent_session == session {
+    fn report_agent_session(
+        &mut self,
+        pane_id: PaneId,
+        report: WireAgentReport,
+        owner: Option<u32>,
+    ) -> Result<(), String> {
+        if let WireAgentReport::Started(session) = &report {
+            session.validate()?;
+        }
+        let ended = matches!(report, WireAgentReport::Ended { .. });
+        let p = self
+            .panes
+            .get_mut(&pane_id)
+            .ok_or_else(|| format!("pane {} not found", pane_id.0))?;
+        let owner = owner
+            .map(|pid| Owner::in_pane(pid, p.pty.child_pid().unsigned_abs()))
+            .transpose()?;
+        if p.conversation.report(report, owner)? {
+            // One the user ended must not come back, however soon the daemon stops.
+            if ended && let Some(store) = &mut self.session_store {
+                store.save_soon();
+            }
+            self.agent_session_changed(pane_id);
+        }
+        Ok(())
+    }
+
+    /// Forget the conversations of agents that ended without saying so.
+    fn expire_agent_sessions(&mut self, now: Instant) {
+        if now.duration_since(self.last_agent_check) < Duration::from_secs(1) {
             return;
         }
-        p.agent_session = session;
+        self.last_agent_check = now;
+        let expired: Vec<PaneId> = self
+            .panes
+            .iter_mut()
+            .filter_map(|(&id, p)| p.conversation.expire(now).then_some(id))
+            .collect();
+        for pane in expired {
+            self.agent_session_changed(pane);
+        }
+    }
+
+    fn agent_session_changed(&mut self, pane_id: PaneId) {
+        let Some(p) = self.panes.get(&pane_id) else {
+            return;
+        };
         let (sid, tab_id) = (p.session_id, p.tab_id);
         let snapshot = if self.event_subscriber_count > 0 {
-            p.agent_session.clone()
+            p.conversation.current().cloned().map(Box::new)
         } else {
             None
         };
@@ -6733,7 +6830,7 @@ impl ServerState {
             .status_store
             .effective_status()
             .and_then(|st| st.app)
-            .or_else(|| p.agent_session.as_ref().map(|a| a.app.clone()));
+            .or_else(|| p.conversation.current().map(|a| a.app.clone()));
         Some((s.id, s.name.clone(), tab_name, app))
     }
 
@@ -7114,7 +7211,7 @@ impl ServerState {
                 floating,
                 agent: p.status_store.effective_status(),
                 statuses: p.status_store.all_statuses(),
-                agent_session: p.agent_session.as_deref().cloned(),
+                agent_session: p.conversation.current().cloned(),
                 state_keys: self.pane_caps.state_keys(pid),
                 rpc_methods: self.pane_caps.method_names(pid),
             },
@@ -8497,6 +8594,7 @@ pub fn run_server_with_options(
         state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();
         state.broadcast_dirty_panes(now);
+        state.expire_agent_sessions(now);
         state.save_sessions(now);
     }
     state.save_sessions_last();
@@ -10685,14 +10783,16 @@ mod tests {
         assert!(matches!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: Some(bad)
+                report: WireAgentReport::Started(bad),
+                owner: None,
             }),
             Some(ServerMsg::Error { .. })
         ));
         assert!(matches!(
             rpc(ClientMsg::SetAgentSession {
                 pane: PaneId(9999),
-                session: Some(record.clone())
+                report: WireAgentReport::Started(record.clone()),
+                owner: None,
             }),
             Some(ServerMsg::Error { .. })
         ));
@@ -10700,7 +10800,8 @@ mod tests {
         assert_eq!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: Some(record.clone())
+                report: WireAgentReport::Started(record.clone()),
+                owner: None,
             }),
             Some(ServerMsg::Ok)
         );
@@ -10727,18 +10828,30 @@ mod tests {
             other => panic!("expected Event, got {other:?}"),
         }
 
+        // A process without the pane's terminal, as an agent run by another agent is.
+        assert!(matches!(
+            rpc(ClientMsg::SetAgentSession {
+                pane,
+                report: WireAgentReport::Ended { id: None },
+                owner: Some(std::process::id()),
+            }),
+            Some(ServerMsg::Error { message }) if message.contains("terminal")
+        ));
+
         // Re-reporting the same record is a no-op; clearing emits `session: None`.
         assert_eq!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: Some(record.clone())
+                report: WireAgentReport::Started(record.clone()),
+                owner: None,
             }),
             Some(ServerMsg::Ok)
         );
         assert_eq!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: None
+                report: WireAgentReport::Ended { id: None },
+                owner: None,
             }),
             Some(ServerMsg::Ok)
         );
