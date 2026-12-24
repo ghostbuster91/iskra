@@ -110,7 +110,7 @@ impl Report {
 enum Job {
     Start {
         id: String,
-        /// Without the project, which the thread looks up.
+        /// Without the project and the host, which the thread looks up.
         run: NewRun,
     },
     End {
@@ -188,6 +188,7 @@ impl Recorder {
                 id,
                 run: NewRun {
                     text,
+                    host: String::new(),
                     dir,
                     project: None,
                     session,
@@ -338,7 +339,7 @@ impl Thread {
                 let found = self.writer.search(query).map(WireReply::History);
                 self.answer(asker, found);
             }
-            Job::Import(asker, path, settings) => match Import::open(&path, &host_name()) {
+            Job::Import(asker, path, settings) => match Import::open(&path, &self.writer.host) {
                 Ok(file) => self.imports.push_back(Importing {
                     asker,
                     file,
@@ -434,6 +435,8 @@ impl Incoming {
 /// Keeps the database, opened when there is something to write.
 struct Writer {
     path: PathBuf,
+    /// The name of this machine.
+    host: String,
     history: Option<History>,
     /// Commands that have not ended, oldest first.
     running: VecDeque<(String, RunId, i64)>,
@@ -449,6 +452,7 @@ impl Writer {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
+            host: host_name(),
             history: None,
             running: VecDeque::new(),
             early: VecDeque::new(),
@@ -532,6 +536,7 @@ impl Writer {
         match job {
             Job::Start { id, mut run } => {
                 run.project = project(&run.dir);
+                run.host.clone_from(&self.host);
                 let started = run.started_ms;
                 let run = history.start(&run)?;
                 match take(&mut self.early, &id) {
@@ -585,6 +590,7 @@ fn entry(found: Found) -> WireHistoryEntry {
     let command = found.run.command;
     WireHistoryEntry {
         text: command.text,
+        host: command.host,
         dir: Some(command.dir).filter(|dir| !dir.is_empty()),
         project: command.project,
         session: command.session,
@@ -723,6 +729,8 @@ mod tests {
         assert_eq!(run.command.dir, dir.display().to_string());
         assert_eq!(run.command.project, Some(repo.display().to_string()));
         assert_eq!(run.command.session.as_deref(), Some("work"));
+        assert_eq!(run.command.host, host_name());
+        assert!(!run.command.host.is_empty());
         assert_eq!(run.outcome.expect("ended").exit, 3);
         let now = std::time::UNIX_EPOCH
             .elapsed()

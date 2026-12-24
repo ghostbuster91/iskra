@@ -50,11 +50,12 @@ CREATE TABLE commands(
 );
 CREATE TABLE places(
     id INTEGER PRIMARY KEY,
+    host TEXT NOT NULL,
     dir TEXT NOT NULL,
     project TEXT
 );
 -- A UNIQUE constraint would let a directory without a project in again and again.
-CREATE UNIQUE INDEX place ON places(dir, ifnull(project, ''));
+CREATE UNIQUE INDEX place ON places(dir, host, ifnull(project, ''));
 CREATE TABLE runs(
     -- Never used again after a run was deleted, which can still be running.
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,6 +107,8 @@ impl From<rusqlite::Error> for Error {
 pub struct NewRun {
     /// As typed.
     pub text: String,
+    /// The name of the machine it ran on.
+    pub host: String,
     /// Empty when it is not known, as in an imported history.
     pub dir: String,
     /// See [`project_of`].
@@ -272,13 +275,14 @@ fn insert(tx: &Transaction, run: &NewRun) -> Result<RunId, Error> {
 
 /// The row of where `run` ran, added if it is new.
 fn place(tx: &Transaction, run: &NewRun) -> Result<i64, Error> {
-    let place = params![run.dir, run.project];
+    let place = params![run.dir, run.project, run.host];
     tx.execute(
-        "INSERT OR IGNORE INTO places(dir, project) VALUES (?1, ?2)",
+        "INSERT OR IGNORE INTO places(dir, project, host) VALUES (?1, ?2, ?3)",
         place,
     )?;
     Ok(tx.query_row(
-        "SELECT id FROM places WHERE dir = ?1 AND ifnull(project, '') = ifnull(?2, '')",
+        "SELECT id FROM places
+         WHERE dir = ?1 AND ifnull(project, '') = ifnull(?2, '') AND host = ?3",
         place,
         |row| row.get(0),
     )?)
@@ -380,6 +384,7 @@ mod tests {
     fn run(text: &str, project: Option<&str>) -> NewRun {
         NewRun {
             text: text.to_string(),
+            host: "here".to_string(),
             dir: "/src/app".to_string(),
             project: project.map(str::to_string),
             session: Some("work".to_string()),
@@ -439,6 +444,15 @@ mod tests {
         );
         assert_eq!(count(&dir.db(), "commands"), 1);
         assert_eq!(count(&dir.db(), "places"), 2);
+
+        // The same directory of another machine is another place.
+        let mut there = run("cargo test", None);
+        there.host = "there".to_string();
+        let mut history = History::open(&dir.db()).expect("open");
+        history.start(&there).expect("start");
+        let found = history.search(&every_run(), 0).expect("search");
+        assert_eq!(found[0].run.command, there);
+        assert_eq!(count(&dir.db(), "places"), 3);
     }
 
     #[test]
@@ -524,6 +538,7 @@ mod tests {
         ] {
             let run = NewRun {
                 text: text.to_string(),
+                host: "here".to_string(),
                 dir: dir.to_string(),
                 project: project.map(str::to_string),
                 session: Some(session.to_string()),
@@ -715,6 +730,7 @@ mod tests {
         assert_eq!(import(&mut history, &histdb), (counts(0, 0, 3), 1));
 
         let found = history.search(&every_run(), 0).expect("search");
+        assert!(found[1..].iter().all(|f| f.run.command.host != "there"));
         let found: Vec<_> = found
             .iter()
             .map(|f| {

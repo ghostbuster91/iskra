@@ -140,13 +140,14 @@ impl History {
 
     fn run(&self, candidate: Candidate) -> Result<Run, Error> {
         let run = self.0.query_row(
-            "SELECT dir, project, session, ms, exit FROM runs JOIN places ON places.id = place
+            "SELECT dir, project, session, ms, exit, host FROM runs JOIN places ON places.id = place
              WHERE runs.id = ?1",
             [candidate.id.0],
             |row| {
                 Ok(Run {
                     command: NewRun {
                         text: candidate.text,
+                        host: row.get(5)?,
                         dir: row.get(0)?,
                         project: row.get(1)?,
                         session: row.get(2)?,

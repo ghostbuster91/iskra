@@ -252,6 +252,7 @@ fn print_found(found: &[WireHistoryEntry], output: Output) -> Result<(), String>
 fn entry_json(e: &WireHistoryEntry) -> Value {
     json!({
         "command": e.text,
+        "host": e.host,
         "cwd": e.dir,
         "project": e.project,
         "session": e.session,
@@ -401,6 +402,7 @@ mod tests {
     #[test]
     fn a_row_is_one_line_a_terminal_only_shows() {
         let mut entry = WireHistoryEntry {
+            host: "here".to_string(),
             text: "echo 'a\x1b]0;x\x07'\nls ż".to_string(),
             dir: None,
             project: None,

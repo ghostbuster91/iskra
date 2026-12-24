@@ -15,6 +15,7 @@ const BATCH: usize = 500;
 /// A file that is being read.
 pub struct Import {
     source: Source,
+    host: String,
     /// Projects of directories, `None` for one that has none.
     projects: HashMap<String, Option<String>>,
     /// Entries that can't be taken over: not UTF-8, or run on another host.
@@ -25,14 +26,13 @@ enum Source {
     Zsh(BufReader<File>),
     Histdb {
         db: Connection,
-        host: String,
         /// The last entry that was read.
         after: i64,
     },
 }
 
 impl Import {
-    /// Open the file at `path`. Of a histdb only the runs of `host` are read.
+    /// Open the file at `path`, a history of `host`. Of a histdb only the runs of that one are read.
     pub fn open(path: &Path, host: &str) -> Result<Self, Error> {
         let mut file = File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -45,7 +45,6 @@ impl Import {
             db.busy_timeout(crate::BUSY_TIMEOUT)?;
             Source::Histdb {
                 db,
-                host: short_name(host),
                 after: i64::MIN,
             }
         } else {
@@ -54,6 +53,7 @@ impl Import {
         };
         Ok(Self {
             source,
+            host: host.to_string(),
             projects: HashMap::new(),
             unusable: 0,
         })
@@ -62,9 +62,9 @@ impl Import {
     /// The next runs, oldest first, or `None` at the end. A batch can be empty.
     pub fn next_batch(&mut self) -> Result<Option<Vec<Run>>, Error> {
         match &mut self.source {
-            Source::Zsh(file) => zsh_batch(file, &mut self.unusable),
-            Source::Histdb { db, host, after } => {
-                let mut batch = histdb_batch(db, host, after, &mut self.unusable)?;
+            Source::Zsh(file) => zsh_batch(file, &self.host, &mut self.unusable),
+            Source::Histdb { db, after } => {
+                let mut batch = histdb_batch(db, &self.host, after, &mut self.unusable)?;
                 for run in batch.iter_mut().flatten() {
                     let dir = &run.command.dir;
                     if !self.projects.contains_key(dir) {
@@ -80,7 +80,11 @@ impl Import {
     }
 }
 
-fn zsh_batch(file: &mut impl BufRead, unusable: &mut u64) -> Result<Option<Vec<Run>>, Error> {
+fn zsh_batch(
+    file: &mut impl BufRead,
+    host: &str,
+    unusable: &mut u64,
+) -> Result<Option<Vec<Run>>, Error> {
     let mut batch = Vec::new();
     for read in 0..BATCH {
         let mut entry = Vec::new();
@@ -96,7 +100,7 @@ fn zsh_batch(file: &mut impl BufRead, unusable: &mut u64) -> Result<Option<Vec<R
             entry.pop();
         }
         match String::from_utf8(unmetafy(&entry)) {
-            Ok(entry) => batch.push(zsh_run(&entry)),
+            Ok(entry) => batch.push(zsh_run(&entry, host)),
             Err(_) => *unusable += 1,
         }
     }
@@ -115,7 +119,7 @@ fn unmetafy(entry: &[u8]) -> Vec<u8> {
 
 /// A command, with `: <start>:<seconds>;` in front when `EXTENDED_HISTORY` is on. The seconds are
 /// often 0 for a command that took longer, so they are not taken over.
-fn zsh_run(entry: &str) -> Run {
+fn zsh_run(entry: &str, host: &str) -> Run {
     let extended = || {
         let (times, text) = entry.strip_prefix(": ")?.split_once(';')?;
         let (started, took) = times.split_once(':')?;
@@ -131,6 +135,7 @@ fn zsh_run(entry: &str) -> Run {
     Run {
         command: NewRun {
             text: text.to_string(),
+            host: host.to_string(),
             dir: String::new(),
             project: None,
             session: None,
@@ -164,7 +169,7 @@ fn histdb_batch(
         let (Ok(text), Ok(dir), true) = (
             text,
             dir,
-            ran_on.is_some_and(|name| short_name(&name) == host),
+            ran_on.is_some_and(|name| short_name(&name) == short_name(host)),
         ) else {
             *unusable += 1;
             continue;
@@ -173,6 +178,7 @@ fn histdb_batch(
         batch.push(Run {
             command: NewRun {
                 text,
+                host: host.to_string(),
                 dir,
                 project: None,
                 session: None,
