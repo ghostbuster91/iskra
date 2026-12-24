@@ -26,9 +26,9 @@ use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
     ServerMsg, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus,
     WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind, WireHostOp,
-    WireImageEncoding, WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton,
-    WireMouseEvent, WireNote, WirePassthrough, WirePlacement, WireProgressState, WireReply,
-    WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction,
+    WireMouseButton, WireMouseEvent, WireNote, WirePassthrough, WirePlacement, WireProgressState,
+    WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -76,7 +76,7 @@ use crate::sidebar::{
     tab_agent_pane,
 };
 use crate::text::TextEngine;
-use crate::time_marks::{TimeMark, time_marks};
+use crate::time_marks::{FailureMark, TimeMark, failure_marks, time_marks};
 use crate::titlebar::{
     DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
     ResizeEdge, TitlebarButton,
@@ -127,11 +127,14 @@ pub enum PendingRequest {
     ListOutputs { pane: PaneId },
     /// The output of the command picked from that list.
     CopyOutput { pane: PaneId },
-    /// Where copy mode's cursor goes on `pane`: `delta` prompts away from row `from`.
-    PromptJump {
+    /// Where copy mode's cursor goes on `pane`: `delta` stops away from row `from`, and from there
+    /// on by the jumps in `then`.
+    Jump {
         pane: PaneId,
+        stop: WireJumpStop,
         from: u64,
         delta: isize,
+        then: VecDeque<(WireJumpStop, isize)>,
     },
     /// A note typed for `pane`.
     AddNote { pane: PaneId },
@@ -1984,6 +1987,19 @@ impl AppCore {
         }
     }
 
+    /// The bars drawn beside failed commands on `pane` now.
+    pub fn failure_marks(&self, pane: PaneId) -> Vec<FailureMark> {
+        let times = self.pane_command_times.get(&pane);
+        match (
+            self.config.window.failure_marks,
+            times,
+            self.frames.get(&pane),
+        ) {
+            (true, Some(times), Some(frame)) => failure_marks(times, frame),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn toggle_sidebar(&mut self) {
         self.sidebar.open = !self.sidebar.open;
         if !self.sidebar.open {
@@ -2273,7 +2289,7 @@ impl AppCore {
                     | PendingRequest::CopyOutput { pane: p }
                     | PendingRequest::AddNote { pane: p }
                     | PendingRequest::DropNotes { pane: p }
-                    | PendingRequest::PromptJump { pane: p, .. } => *p != pane,
+                    | PendingRequest::Jump { pane: p, .. } => *p != pane,
                     // The action hears of it from the daemon.
                     PendingRequest::AgentSend { .. }
                     | PendingRequest::Lua(_)
@@ -2985,7 +3001,8 @@ impl AppCore {
             config: &self.config,
             pane_scrollbars: &self.pane_scrollbars,
             pane_placements: &self.pane_placements,
-            command_times: self.show_time_marks.then_some(&self.pane_command_times),
+            command_times: &self.pane_command_times,
+            show_time_marks: self.show_time_marks,
             local_now_ms: if self.show_time_marks {
                 unix_now_ms()
             } else {
@@ -4334,9 +4351,17 @@ impl AppCore {
                 notes,
             } => self.finish_agent_paste(server, &target, notes, reply),
             PendingRequest::Lua(task) => self.resume_lua(task, Resume::Reply(reply)),
-            PendingRequest::PromptJump { pane, delta, .. } => {
-                if let WireReply::PromptRow { row, .. } = reply {
-                    self.finish_prompt_jump(pane, delta, row);
+            PendingRequest::Jump {
+                pane,
+                delta,
+                mut then,
+                ..
+            } => {
+                if let WireReply::StopRow { row, .. } = reply {
+                    self.finish_jump(pane, delta, row);
+                    if let Some((stop, delta)) = then.pop_front() {
+                        self.start_jump(pane, stop, delta, then);
+                    }
                 }
             }
             PendingRequest::AddNote { pane } => self.finish_add_note(pane, reply),
@@ -4767,45 +4792,78 @@ impl AppCore {
         }
     }
 
-    /// Ask the server where the prompt `delta` away from copy mode's cursor is. A jump still
-    /// waiting for its answer is replaced by one that covers both, so quick presses add up.
-    fn start_prompt_jump(&mut self, pane: PaneId, delta: isize) {
-        let Some(cursor_row) = self
-            .copy_mode
-            .as_ref()
-            .filter(|cm| cm.pane == pane)
-            .map(|cm| cm.cursor.0)
-        else {
-            return;
-        };
-        let waiting = self.pending_requests.iter().find_map(|(id, r)| match r {
-            PendingRequest::PromptJump {
-                pane: p,
-                from,
-                delta,
-            } if *p == pane => Some((*id, *from, *delta)),
-            _ => None,
-        });
-        let (from, delta) = match waiting {
-            Some((id, from, before)) => {
+    /// Move copy mode's cursor by `delta` stops. While the answer for an earlier jump is awaited,
+    /// one of the same kind is added to it and another kind follows it, so quick presses add up.
+    fn jump(&mut self, pane: PaneId, stop: WireJumpStop, delta: isize) {
+        let waiting = self
+            .pending_requests
+            .iter_mut()
+            .find_map(|(id, r)| match r {
+                PendingRequest::Jump {
+                    pane: p,
+                    stop,
+                    from,
+                    delta,
+                    then,
+                } if *p == pane => Some((*id, *stop, *from, delta, then)),
+                _ => None,
+            });
+        match waiting {
+            None => self.start_jump(pane, stop, delta, VecDeque::new()),
+            Some((id, first, from, before, then)) if then.is_empty() && first == stop => {
+                let delta = before.saturating_add(delta);
                 self.pending_requests.remove(&id);
-                (from, before.saturating_add(delta))
+                self.find_stop(pane, stop, from, delta, VecDeque::new());
             }
-            None => (cursor_row, delta),
-        };
+            Some((.., then)) => match then.back_mut() {
+                Some((last, before)) if *last == stop => *before = before.saturating_add(delta),
+                _ => then.push_back((stop, delta)),
+            },
+        }
+    }
+
+    /// Jump from where copy mode's cursor is now, and on by the jumps in `then`.
+    fn start_jump(
+        &mut self,
+        pane: PaneId,
+        stop: WireJumpStop,
+        delta: isize,
+        then: VecDeque<(WireJumpStop, isize)>,
+    ) {
+        let copy_mode = self.copy_mode.as_ref().filter(|cm| cm.pane == pane);
+        if let Some(from) = copy_mode.map(|cm| cm.cursor.0) {
+            self.find_stop(pane, stop, from, delta, then);
+        }
+    }
+
+    fn find_stop(
+        &mut self,
+        pane: PaneId,
+        stop: WireJumpStop,
+        from: u64,
+        delta: isize,
+        then: VecDeque<(WireJumpStop, isize)>,
+    ) {
         self.request(
-            WireRequest::FindPrompt {
+            WireRequest::FindStop {
                 pane,
+                stop,
                 from_row: from,
                 delta,
             },
-            PendingRequest::PromptJump { pane, from, delta },
+            PendingRequest::Jump {
+                pane,
+                stop,
+                from,
+                delta,
+                then,
+            },
         );
     }
 
-    /// Move copy mode's cursor to the prompt the server found. With none below, it goes to the
+    /// Move copy mode's cursor to the row the server found. With none below, it goes to the
     /// last row; with none above, it stays.
-    fn finish_prompt_jump(&mut self, pane: PaneId, delta: isize, row: Option<u64>) {
+    fn finish_jump(&mut self, pane: PaneId, delta: isize, row: Option<u64>) {
         let Some(frame) = self.frames.get(&pane).cloned() else {
             return;
         };
@@ -4874,7 +4932,7 @@ impl AppCore {
             }
             WireReply::ExtractedText { .. }
             | WireReply::CommandOutputs { .. }
-            | WireReply::PromptRow { .. }
+            | WireReply::StopRow { .. }
             | WireReply::OpenResult(_)
             | WireReply::PaneCreated { .. }
             | WireReply::CapturedText { .. }
@@ -5220,7 +5278,7 @@ impl AppCore {
             CopyCommand::ScrollToRow(row) => {
                 self.send(&ClientMsg::ScrollToRow { pane, row });
             }
-            CopyCommand::JumpPrompt(delta) => self.start_prompt_jump(pane, delta),
+            CopyCommand::JumpTo(stop, delta) => self.jump(pane, stop, delta),
             CopyCommand::YankCommandOutput { at_row } => {
                 self.send(&ClientMsg::QueryCommandOutput {
                     pane,
@@ -6368,7 +6426,7 @@ impl AppCore {
                     | LocalAction::ScrollDown(_)
                     | LocalAction::ScrollTop
                     | LocalAction::ScrollBottom
-                    | LocalAction::JumpPrompt(_)
+                    | LocalAction::JumpTo(..)
                     | LocalAction::AgentCli(_)
                     | LocalAction::SendLastOutputToAgent
                     | LocalAction::SendReplyNotes
@@ -6473,12 +6531,12 @@ impl AppCore {
                     }
                 }
             }
-            LocalAction::JumpPrompt(delta) => {
+            LocalAction::JumpTo(stop, delta) => {
                 if let Some(pane) = self.focused_pane {
                     if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane) {
-                        self.start_prompt_jump(pane, delta);
+                        self.jump(pane, stop, delta);
                     } else {
-                        self.send(&ClientMsg::JumpPrompt { pane, delta });
+                        self.send(&ClientMsg::JumpTo { pane, stop, delta });
                     }
                 }
             }

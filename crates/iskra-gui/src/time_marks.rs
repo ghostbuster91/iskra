@@ -1,5 +1,7 @@
-//! Time marks (ADR-0035): what the label at the right edge of a command's first row says, and
-//! where it fits. The server sends when each command ran; whether to show it is up to the window.
+//! What a window draws beside the commands of a shell (ADR-0035). Time marks: what the label at the
+//! right edge of a command's first row says, and where it fits. Failure marks: the bar left of a
+//! command that failed. The server sends when each command ran and how it ended; whether to show
+//! it is up to the window.
 
 use std::time::Duration;
 
@@ -14,8 +16,42 @@ pub struct TimeMark {
     /// Where the label starts; it ends at the pane's last column.
     pub col: u16,
     pub text: String,
-    /// The command ended with an exit code other than 0.
+    /// Drawn as an error: see [`WireCommandOutcome::failed`].
     pub failed: bool,
+}
+
+/// The bar beside a failed command, over the rows of its prompt and what was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureMark {
+    pub row: u16,
+    pub rows: u16,
+}
+
+/// The bars for `times` on a pane showing `frame`. A command wiped off the screen has none.
+pub fn failure_marks(times: &[WireCommandTime], frame: &Frame) -> Vec<FailureMark> {
+    times
+        .iter()
+        .filter(|time| {
+            let rows = time.row..time.row.saturating_add(time.rows).min(frame.rows);
+            time.outcome.failed()
+                && rows
+                    .into_iter()
+                    .any(|row| used_cols(frame, row, frame.cols) > 0)
+        })
+        .map(|time| FailureMark {
+            row: time.row,
+            rows: time.rows,
+        })
+        .collect()
+}
+
+/// Where that bar goes in `pad` px of padding left of the text, on a pane whose cells are `cell` px
+/// wide: how far left of the text it starts, and its width. It is a third of the padding and as far
+/// from the text, up to a quarter of a cell. So it is beside the text with any padding, and from
+/// 4 px on clear of the 2 px border of the focused pane.
+pub fn failure_bar(pad: f32, cell: f32) -> Option<(f32, f32)> {
+    let width = (pad / 3.0).floor().min((cell / 4.0).round().max(1.0));
+    (width >= 1.0).then_some((width * 2.0, width))
 }
 
 /// Columns kept free between a row's text and its label.
@@ -34,13 +70,15 @@ pub fn time_marks(
     let today = LocalTime::at(now_ms);
     times
         .iter()
+        // The row a label belongs to is the first.
+        .filter(|time| time.above == 0)
         .filter_map(|time| {
             let used = used_cols(frame, time.row, cols);
             if used == 0 {
                 return None;
             }
             let clock = LocalTime::at(time.started_ms).label(&today);
-            let (outcome, failed) = outcome_label(time.outcome);
+            let outcome = outcome_label(time.outcome);
             let full = format!("{clock}{outcome}");
             [full, clock].into_iter().find_map(|text| {
                 let width = u16::try_from(text.chars().count()).ok()?;
@@ -49,7 +87,7 @@ pub fn time_marks(
                     row: time.row,
                     col,
                     text,
-                    failed,
+                    failed: time.outcome.failed(),
                 })
             })
         })
@@ -68,18 +106,18 @@ fn used_cols(frame: &Frame, row: u16, cols: u16) -> u16 {
         .map_or(0, |col| col + 1)
 }
 
-fn outcome_label(outcome: WireCommandOutcome) -> (String, bool) {
+fn outcome_label(outcome: WireCommandOutcome) -> String {
     match outcome {
-        WireCommandOutcome::Running => (" · running".to_string(), false),
-        WireCommandOutcome::Unknown => (String::new(), false),
+        WireCommandOutcome::Running => " · running".to_string(),
+        WireCommandOutcome::Unknown => String::new(),
         WireCommandOutcome::Finished {
             duration_ms,
             exit_code,
         } => {
             let took = took_label(duration_ms);
             match exit_code {
-                Some(code) if code != 0 => (format!(" · {took} · exit {code}"), true),
-                _ => (format!(" · {took}"), false),
+                Some(code) if code != 0 => format!(" · {took} · exit {code}"),
+                _ => format!(" · {took}"),
             }
         }
     }
@@ -154,6 +192,8 @@ mod tests {
     fn finished(row: u16, exit_code: i32) -> WireCommandTime {
         WireCommandTime {
             row,
+            rows: 1,
+            above: 0,
             started_ms: NOW,
             outcome: WireCommandOutcome::Finished {
                 duration_ms: 2300,
@@ -170,11 +210,15 @@ mod tests {
             finished(1, 3),
             WireCommandTime {
                 row: 2,
+                rows: 1,
+                above: 0,
                 started_ms: NOW,
                 outcome: WireCommandOutcome::Running,
             },
             WireCommandTime {
                 row: 3,
+                rows: 1,
+                above: 0,
                 started_ms: NOW - 3 * DAY_MS,
                 outcome: WireCommandOutcome::Unknown,
             },
@@ -193,6 +237,22 @@ mod tests {
         for mark in &marks {
             assert_eq!(usize::from(mark.col) + mark.text.chars().count(), 40);
         }
+    }
+
+    #[test]
+    fn a_failure_bar_is_clear_of_the_text_and_the_border() {
+        const BORDER: f32 = 2.0;
+        for pad in 4..=128u8 {
+            let pad = f32::from(pad);
+            for cell in [6.0, 10.0, 20.0, 40.0] {
+                let (left, width) = failure_bar(pad, cell).expect("room for a bar");
+                assert!(left > width, "touches the text: {pad} {cell}");
+                assert!(pad - left >= BORDER, "under the border: {pad} {cell}");
+                assert!(width <= cell / 2.0, "wide: {pad} {cell}");
+            }
+        }
+        assert_eq!(failure_bar(6.0, 10.0), Some((4.0, 2.0)));
+        assert_eq!(failure_bar(2.0, 10.0), None);
     }
 
     #[test]

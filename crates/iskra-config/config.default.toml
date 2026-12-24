@@ -19,6 +19,9 @@ titlebar = true
 # Show when each shell command ran, how long it took and how it failed, at the right edge of its
 # pane. `toggle_time_marks` (Ctrl+b t) switches it in a window. Needs the shell integration.
 time_marks = false
+# Draw a red bar in the padding beside each shell command that failed (not one ended with Ctrl+C).
+# Needs the shell integration, and some `padding`.
+failure_marks = true
 
 [terminal]
 # Rows of scrollback per pane; 0 keeps none. The daemon only uses memory for rows that were

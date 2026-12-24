@@ -48,6 +48,8 @@ return {
     titlebar = true,
     -- Show when each shell command ran at the right edge of its pane (Ctrl+b t switches it).
     time_marks = false,
+    -- Draw a red bar in the padding beside each shell command that failed.
+    failure_marks = true,
   },
 
   terminal = {

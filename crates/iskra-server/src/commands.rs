@@ -12,9 +12,34 @@ const MAX_COMMANDS: usize = 500;
 struct Command {
     /// The first row of its prompt that shows anything.
     row: MarkId,
+    /// Rows from there to the end of what was typed. Not kept up with a resize that wraps them
+    /// elsewhere, which a second tracked mark per command would take.
+    rows: u16,
     prompt: Prompt,
     started_ms: u64,
     outcome: WireCommandOutcome,
+}
+
+impl Command {
+    /// What is in the viewport of a failed command that starts above it.
+    fn reaching_into_viewport(&self, term: &Terminal) -> Option<WireCommandTime> {
+        if !self.outcome.failed() {
+            return None;
+        }
+        let above = term
+            .scrollbar()
+            .offset
+            .checked_sub(term.mark_row(self.row)?)?;
+        let above = u16::try_from(above).ok()?;
+        let rows = self.rows.checked_sub(above).filter(|&rows| rows > 0)?;
+        Some(WireCommandTime {
+            row: 0,
+            rows,
+            above,
+            started_ms: self.started_ms,
+            outcome: self.outcome,
+        })
+    }
 }
 
 /// How to tell that a command's prompt was wiped off the screen.
@@ -58,7 +83,7 @@ impl PaneCommands {
     pub(crate) fn started(&mut self, term: &mut Terminal, cursor: Option<MarkId>, now_ms: u64) {
         let Some(cursor) = cursor else { return };
         self.end_running(WireCommandOutcome::Unknown);
-        self.check_prompt(term);
+        self.check_prompt_row(term);
         let prompt = self.prompt.take();
         let cursor_row = term.mark_row(cursor);
         let place = cursor_row.map(|cursor_row| match prompt.and_then(|m| term.mark_row(m)) {
@@ -75,7 +100,10 @@ impl PaneCommands {
         for mark in [prompt, Some(cursor)].into_iter().flatten() {
             term.release_mark(mark);
         }
-        let Some((row, prompt)) = place else { return };
+        let (Some((row, prompt)), Some(cursor_row)) = (place, cursor_row) else {
+            return;
+        };
+        let rows = u16::try_from(cursor_row - row).unwrap_or(u16::MAX).max(1);
         self.drop_from(term, row);
         // Rows that left the scrollback, and more commands than are kept.
         while let Some(oldest) = self.list.front()
@@ -87,6 +115,7 @@ impl PaneCommands {
         if let Some(mark) = term.mark_screen_row(row) {
             self.list.push_back(Command {
                 row: mark,
+                rows,
                 prompt,
                 started_ms: now_ms,
                 outcome: WireCommandOutcome::Running,
@@ -135,6 +164,21 @@ impl PaneCommands {
     /// Notice that the screen was wiped at the prompt (Ctrl+L), which the shell does not announce.
     /// To be called before [`Self::visible`] on the live screen.
     pub(crate) fn check_prompt(&mut self, term: &mut Terminal) {
+        self.check_prompt_row(term);
+        // Wiping can also move the screen into the scrollback, with the prompt as it was. The one
+        // the shell reads at now was drawn again.
+        if let Some(prompt) = self.prompt
+            && term.mark_starts_prompt(prompt).is_some()
+            && term.mark_viewport_row(prompt).is_none()
+        {
+            self.prompt = None;
+            term.release_mark(prompt);
+        }
+    }
+
+    /// The part of [`Self::check_prompt`] that holds when a command starts too. Its output can be
+    /// in the terminal already, and have moved the prompt off the live screen.
+    fn check_prompt_row(&mut self, term: &mut Terminal) {
         if let Some(prompt) = self.prompt
             && term.mark_starts_prompt(prompt) == Some(false)
         {
@@ -171,14 +215,33 @@ impl PaneCommands {
         }
     }
 
-    /// The commands whose row is in the terminal's viewport, newest first. Stops at the first one
-    /// above it, so a pane at its live screen looks at those it shows and one more.
+    /// The row of the `delta`-th failed command above (`delta < 0`) or below the absolute screen
+    /// row `from`; with fewer than that, the furthest one. `None` without any.
+    pub(crate) fn failed_from(&self, term: &Terminal, from: u64, delta: isize) -> Option<u64> {
+        let rows = |command: &Command| {
+            let failed = command.outcome.failed();
+            failed.then(|| term.mark_row(command.row)).flatten()
+        };
+        let count = delta.unsigned_abs();
+        if delta < 0 {
+            let above = self.list.iter().rev().filter_map(rows);
+            above.filter(|&row| row < from).take(count).last()
+        } else {
+            let below = self.list.iter().filter_map(rows);
+            below.filter(|&row| row > from).take(count).last()
+        }
+    }
+
+    /// The commands whose row is in the terminal's viewport, newest first, and a failed one that
+    /// starts above it and reaches into it. Stops at the first one above it, so a pane at its live
+    /// screen looks at those it shows and one more.
     pub(crate) fn visible(&self, term: &Terminal) -> VisibleTimes {
         let mut times = Vec::new();
         if !self.list.is_empty() {
             let rows = u32::try_from(term.scrollbar().len).unwrap_or(u32::MAX);
             for command in self.list.iter().rev() {
                 let Some(row) = term.mark_viewport_row(command.row) else {
+                    times.extend(command.reaching_into_viewport(term));
                     break;
                 };
                 if row < rows
@@ -186,6 +249,8 @@ impl PaneCommands {
                 {
                     times.push(WireCommandTime {
                         row,
+                        rows: command.rows,
+                        above: 0,
                         started_ms: command.started_ms,
                         outcome: command.outcome,
                     });

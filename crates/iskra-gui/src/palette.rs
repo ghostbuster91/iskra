@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{Config, ConfigAction, KeysConfig, ThemePalette};
 use iskra_proto::{
-    Direction, PaneId, SplitAxis, TabId, UiPromptId, WirePastOutput, WirePickOption,
+    Direction, PaneId, SplitAxis, TabId, UiPromptId, WireJumpStop, WirePastOutput, WirePickOption,
     WireUiPromptKind,
 };
 use iskra_vt::Key;
@@ -1542,12 +1542,22 @@ fn build_command_palette_entries(
     push(
         "Prompt: Jump to Previous Shell Prompt / Agent Turn".to_string(),
         Some("Ctrl+Shift+Up".to_string()),
-        PaletteAction::Local(LocalAction::JumpPrompt(-1)),
+        PaletteAction::Local(LocalAction::JumpTo(WireJumpStop::Prompt, -1)),
     );
     push(
         "Prompt: Jump to Next Shell Prompt / Agent Turn".to_string(),
         Some("Ctrl+Shift+Down".to_string()),
-        PaletteAction::Local(LocalAction::JumpPrompt(1)),
+        PaletteAction::Local(LocalAction::JumpTo(WireJumpStop::Prompt, 1)),
+    );
+    push(
+        "Prompt: Jump to Previous Failed Command".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::JumpTo(WireJumpStop::FailedCommand, -1)),
+    );
+    push(
+        "Prompt: Jump to Next Failed Command".to_string(),
+        None,
+        PaletteAction::Local(LocalAction::JumpTo(WireJumpStop::FailedCommand, 1)),
     );
     push(
         "Prompt: Yank Last Command Output / Agent Reply".to_string(),

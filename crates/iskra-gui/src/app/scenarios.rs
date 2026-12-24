@@ -5062,7 +5062,8 @@ fn time_marks_label_commands_also_those_run_before_they_were_shown() {
     h.wait_until("the labels in the scrollback", |core, _| {
         (time_marks(core).len() == 4).then_some(())
     });
-    assert!(time_marks(h.core()).iter().all(|(row, _)| row == "~"));
+    let rows: Vec<String> = time_marks(h.core()).into_iter().map(|m| m.0).collect();
+    assert_eq!(rows, ["~"; 4]);
     h.key("shift+end");
     expect(&mut h, "no label at the bottom", &[]);
 
@@ -5116,6 +5117,163 @@ fn time_marks_label_commands_also_those_run_before_they_were_shown() {
     h.key("ctrl+b");
     h.key("t");
     assert_eq!(time_marks(h.core()), []);
+}
+
+/// What the bars on the focused pane are beside, top to bottom: the text of the rows of each.
+fn failure_marks(core: &super::AppCore) -> Vec<Vec<String>> {
+    let Some((pane, frame)) = core
+        .focused_pane
+        .and_then(|pane| Some((pane, core.frames.get(&pane)?)))
+    else {
+        return Vec::new();
+    };
+    let mut marks = core.failure_marks(pane);
+    marks.sort_by_key(|m| m.row);
+    let row_text = |row: u16| -> String {
+        let cells = (0..frame.cols).filter_map(|col| Some(frame.cell(row, col)?.text.as_str()));
+        cells.collect::<String>().trim().to_string()
+    };
+    marks
+        .into_iter()
+        .map(|m| (m.row..m.row + m.rows).map(row_text).collect())
+        .collect()
+}
+
+#[test]
+fn failed_commands_are_marked_and_can_be_jumped_to() {
+    let home = TestHome::with(&[(".zshrc", "PS1=$'\\n~\\n$ '\n")]);
+    let mut h =
+        Harness::start_with_zsh("failed_commands_are_marked_and_can_be_jumped_to", &home, "");
+    let keys = "[keys.direct]
+\"ctrl+shift+j\" = \"failed_command_next\"
+\
+                \"ctrl+shift+k\" = \"failed_command_prev\"
+";
+    h.edit_config(keys);
+    let first = ["~", "$ (print one; exit 3)"].map(str::to_string).to_vec();
+    let second = ["~", "$ (print two; exit 1)"].map(str::to_string).to_vec();
+
+    h.type_text("(print one; exit 3)\n");
+    h.wait_line("one");
+    h.wait_until("a bar beside the prompt and the command", |core, _| {
+        (failure_marks(core) == [first.clone()]).then_some(())
+    });
+    // Neither one that worked nor one the user stopped.
+    h.wait_prompt();
+    // The program says so itself, so it has the terminal, and gets the Ctrl+C, by then.
+    h.type_text("sh -c 'echo fine; exec sleep 30'\n");
+    h.wait_line("fine");
+    h.key("ctrl+c");
+    h.wait_prompt();
+    h.type_text("(print two; exit 1)\n");
+    h.wait_line("two");
+    h.wait_until("a bar beside the second failure", |core, _| {
+        (failure_marks(core) == [first.clone(), second.clone()]).then_some(())
+    });
+
+    h.wait_prompt();
+    h.type_text("seq 200\n");
+    h.wait_line("200");
+    h.wait_prompt();
+    assert_eq!(failure_marks(h.core()), Vec::<Vec<String>>::new());
+
+    // Each jump puts the command at the top of the pane.
+    fn at_top(h: &mut Harness, what: &str, command: &[String]) {
+        h.wait_until(what, |core, _| {
+            let pane = core.focused_pane?;
+            let marks = core.failure_marks(pane);
+            let top = marks.iter().any(|m| m.row == 0);
+            (top && failure_marks(core).first()?.as_slice() == command).then_some(())
+        });
+    }
+    h.key("ctrl+shift+k");
+    at_top(&mut h, "the last failure at the top", &second);
+    h.key("ctrl+shift+k");
+    at_top(&mut h, "the one before it", &first);
+    h.key("ctrl+shift+j");
+    at_top(&mut h, "the last one again", &second);
+    h.key("ctrl+shift+j");
+    h.wait_until("back at the bottom", |core, _| {
+        let sb = core.pane_scrollbars.get(&core.focused_pane?)?;
+        (sb.offset + sb.len == sb.total).then_some(())
+    });
+
+    // In copy mode the cursor goes there.
+    h.key("ctrl+shift+x");
+    h.key("ctrl+shift+k");
+    h.key("ctrl+shift+k");
+    h.wait_until("the cursor on the first failure", |core, _| {
+        let row = core.copy_mode.as_ref()?.cursor.0;
+        let sb = core.pane_scrollbars.get(&core.focused_pane?)?;
+        let marks = core.failure_marks(core.focused_pane?);
+        let first = marks.iter().map(|m| sb.offset + u64::from(m.row)).min()?;
+        (row == first && failure_marks(core).len() == 2).then_some(())
+    });
+
+    // Jumps of two kinds without waiting for the first one's answer: the prompt after it.
+    h.key("G");
+    h.key("ctrl+shift+k");
+    h.key("ctrl+shift+k");
+    h.key("}");
+    h.wait_until("the cursor on the command after it", |core, _| {
+        let cm = core.copy_mode.as_ref()?;
+        let sb = core.pane_scrollbars.get(&core.focused_pane?)?;
+        let frame = core.frames.get(&cm.pane)?;
+        let below = u16::try_from(cm.cursor.0.checked_sub(sb.offset)? + 2).ok()?;
+        let cells = (0..frame.cols).filter_map(|col| Some(frame.cell(below, col)?.text.as_str()));
+        let text = cells.collect::<String>();
+        text.contains("echo fine").then_some(())
+    });
+    h.key("escape");
+    h.key("shift+end");
+
+    // The bar stays beside what is left of the command when its first row is off the screen.
+    h.key("ctrl+shift+k");
+    at_top(&mut h, "the second failure at the top", &second);
+    h.edit_config(&format!("{keys}\"shift+page_down\" = \"scroll_down:1\"\n"));
+    h.key("shift+page_down");
+    h.wait_until("a bar beside the row that is left", |core, _| {
+        (failure_marks(core) == [second[1..].to_vec()]).then_some(())
+    });
+    h.key("shift+end");
+
+    // Ctrl+L on a full screen moves the old prompt into the scrollback.
+    h.wait_prompt();
+    h.key("ctrl+l");
+    h.wait_until("a cleared screen", |core, _| {
+        let row = |row: u16| -> String {
+            let frame = core.focused_pane.and_then(|p| core.frames.get(&p));
+            let cell = |col| Some(frame?.cell(row, col)?.text.as_str());
+            (0..5).filter_map(cell).collect()
+        };
+        (row(2).starts_with('$') && row(4).trim().is_empty()).then_some(())
+    });
+    h.type_text("(print three; exit 4)\n");
+    h.wait_line("three");
+    h.wait_until("a bar beside the command after Ctrl+L", |core, _| {
+        (failure_marks(core) == [["$ (print three; exit 4)".to_string()]]).then_some(())
+    });
+
+    h.edit_config(&format!("[window]\nfailure_marks = false\n{keys}"));
+    h.wait_until("no bars once turned off", |core, _| {
+        failure_marks(core).is_empty().then_some(())
+    });
+}
+
+#[test]
+fn a_failed_command_is_marked_when_its_output_arrives_with_its_start() {
+    let mut h = Harness::start("a_failed_command_is_marked_when_its_output_arrives_with_its_start");
+    let output = (1..=200).map(|n| format!("{n}\r\n")).collect::<String>();
+    let burst = format!(
+        "\x1b]133;A\x07~\r\n$ burst\r\n\x1b]133;C\x07{output}\x1b]133;D;1\x07\x1b]133;A\x07"
+    );
+    let path = escape_file("burst", &burst);
+    h.type_text(&format!("cat {}\n", path.display()));
+    h.wait_line("200");
+    h.key("shift+home");
+    h.wait_until("the bar in the scrollback", |core, _| {
+        (failure_marks(core) == [["~", "$ burst"]]).then_some(())
+    });
 }
 
 /// A file of escape sequences for a scenario's pane to `cat`, so it need not be typed. Returns its

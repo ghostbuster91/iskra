@@ -4,7 +4,9 @@
 //! cursor positions survive scrolling across arbitrary scrollback history.
 
 use iskra_config::FlashScope;
-use iskra_proto::{Direction, PaneId, WireScrollbar, WireSearchMatch, WireSelectionMode};
+use iskra_proto::{
+    Direction, PaneId, WireJumpStop, WireScrollbar, WireSearchMatch, WireSelectionMode,
+};
 use iskra_vt::{CellWidth, Frame, Key};
 
 use crate::flash::{
@@ -62,9 +64,9 @@ pub enum CopyCommand {
     ScrollTop,
     ScrollBottom,
     ScrollToRow(u64),
-    /// Move the cursor this many prompts or agent turns up (negative) or down. The server knows
+    /// Move the cursor this many stops up (negative) or down. The server knows
     /// where they are; [`CopyMode::jump_to_row`] finishes it.
-    JumpPrompt(isize),
+    JumpTo(WireJumpStop, isize),
     YankCommandOutput {
         at_row: Option<u64>,
     },
@@ -797,8 +799,8 @@ impl CopyMode {
                 self.cursor = (sb.total.saturating_sub(1), 0);
                 CopyCommand::ScrollBottom
             }
-            Some("{") | Some("[") => CopyCommand::JumpPrompt(-1),
-            Some("}") | Some("]") => CopyCommand::JumpPrompt(1),
+            Some("{") | Some("[") => CopyCommand::JumpTo(WireJumpStop::Prompt, -1),
+            Some("}") | Some("]") => CopyCommand::JumpTo(WireJumpStop::Prompt, 1),
             Some("v") | Some(" ") => {
                 self.toggle_visual(SelectionMode::Char);
                 CopyCommand::Redraw

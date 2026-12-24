@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use iskra_config::{
     ConfigAction, DEFAULT_SCROLL_LINES, KeyChord, KeysConfig, ModSpec, parse_key_chord,
 };
-use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
+use iskra_proto::{Direction, SplitAxis, WireJumpStop, WireKeyAction, WireKeyEvent};
 
 use crate::agent_cli::AgentCliKind;
 use crate::input::{InputMods, KeyInput};
@@ -22,7 +22,7 @@ pub enum LocalAction {
     ScrollDown(isize),
     ScrollTop,
     ScrollBottom,
-    JumpPrompt(isize),
+    JumpTo(WireJumpStop, isize),
     YankLastOutput,
     SelectLastOutput,
     /// List the focused pane's past commands; Enter copies the output of one.
@@ -119,7 +119,7 @@ impl LocalAction {
             | Self::ScrollDown(_)
             | Self::ScrollTop
             | Self::ScrollBottom
-            | Self::JumpPrompt(_)
+            | Self::JumpTo(..)
             | Self::YankLastOutput
             | Self::SelectLastOutput
             | Self::EnterCopyMode
@@ -187,7 +187,7 @@ pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::ScrollDown(d) => Some(LocalAction::ScrollDown(d)),
         ConfigAction::ScrollTop => Some(LocalAction::ScrollTop),
         ConfigAction::ScrollBottom => Some(LocalAction::ScrollBottom),
-        ConfigAction::JumpPrompt(d) => Some(LocalAction::JumpPrompt(d)),
+        ConfigAction::JumpTo(stop, d) => Some(LocalAction::JumpTo(stop, d)),
         ConfigAction::YankLastOutput => Some(LocalAction::YankLastOutput),
         ConfigAction::SelectLastOutput => Some(LocalAction::SelectLastOutput),
         ConfigAction::OutputHistory => Some(LocalAction::OutputHistory),
@@ -943,8 +943,8 @@ fn check_direct_action(key: Key, mods: &InputMods) -> Option<LocalAction> {
             Key::KeyA => return Some(LocalAction::NextAttention),
             Key::KeyS => return Some(LocalAction::SessionSwitcher),
             Key::KeyP => return Some(LocalAction::CommandPalette),
-            Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
-            Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
+            Key::ArrowUp => return Some(LocalAction::JumpTo(WireJumpStop::Prompt, -1)),
+            Key::ArrowDown => return Some(LocalAction::JumpTo(WireJumpStop::Prompt, 1)),
             _ => {}
         }
     }
@@ -1368,7 +1368,7 @@ mod tests {
                 &ctrl_shift,
                 WireKeyAction::Press
             ),
-            KeyDisposition::Action(LocalAction::JumpPrompt(-1))
+            KeyDisposition::Action(LocalAction::JumpTo(WireJumpStop::Prompt, -1))
         );
         assert_eq!(
             disp.process(
@@ -1376,7 +1376,7 @@ mod tests {
                 &ctrl_shift,
                 WireKeyAction::Press
             ),
-            KeyDisposition::Action(LocalAction::JumpPrompt(1))
+            KeyDisposition::Action(LocalAction::JumpTo(WireJumpStop::Prompt, 1))
         );
     }
 

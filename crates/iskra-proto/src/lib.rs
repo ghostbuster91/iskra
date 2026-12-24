@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 62;
+pub const PROTOCOL_VERSION: u32 = 63;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1346,6 +1346,11 @@ pub struct WireFrameUpdate {
 pub struct WireCommandTime {
     /// Viewport row.
     pub row: u16,
+    /// Rows from there to the end of what was typed, as they were when the command started.
+    pub rows: u16,
+    /// Rows of it above the viewport: `row` is then the viewport's first. Such a command is only
+    /// sent when it failed, for its mark.
+    pub above: u16,
     /// Unix time in milliseconds, on the server's clock.
     pub started_ms: u64,
     pub outcome: WireCommandOutcome,
@@ -1360,6 +1365,27 @@ pub enum WireCommandOutcome {
     },
     /// The shell came back to a prompt without saying how the command ended.
     Unknown,
+}
+
+impl WireCommandOutcome {
+    /// Whether the command failed: it ended with an exit code other than 0, and not because the
+    /// user pressed Ctrl+C.
+    pub fn failed(self) -> bool {
+        const INTERRUPTED: i32 = 128 + 2;
+        matches!(
+            self,
+            Self::Finished { exit_code: Some(code), .. } if code != 0 && code != INTERRUPTED
+        )
+    }
+}
+
+/// What a jump through a pane's history stops at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireJumpStop {
+    /// OSC 133 prompts and agent turn starts.
+    Prompt,
+    /// Commands that failed ([`WireCommandOutcome::failed`]).
+    FailedCommand,
 }
 
 /// Maximum pixel payload bytes carried by a single `ServerMsg::ImageData` chunk.
@@ -1720,10 +1746,10 @@ pub enum ClientMsg {
         end_col: u16,
         mode: WireSelectionMode,
     },
-    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt or
-    /// agent turn start.
-    JumpPrompt {
+    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) `stop`.
+    JumpTo {
         pane: PaneId,
+        stop: WireJumpStop,
         delta: isize,
     },
     /// Locate (and optionally extract) an OSC 133 command's output range or an agent turn.
@@ -2138,11 +2164,11 @@ pub enum WireRequest {
     /// [`WireReply::ExtractedText`], or `Error` when the pane was listed again since, a command's
     /// output has left scrollback or the pane was resized, or a reply is no longer kept.
     ExtractCommandOutput { pane: PaneId, list: u64, index: u32 },
-    /// The row of the `delta`-th OSC 133 prompt or agent turn start above (`delta < 0`) or below
-    /// `from_row`, or the furthest one there is. Nothing scrolls. Answered with
-    /// [`WireReply::PromptRow`].
-    FindPrompt {
+    /// The row of the `delta`-th `stop` above (`delta < 0`) or below `from_row`, or the furthest
+    /// one there is. Nothing scrolls. Answered with [`WireReply::StopRow`].
+    FindStop {
         pane: PaneId,
+        stop: WireJumpStop,
         from_row: u64,
         delta: isize,
     },
@@ -2381,8 +2407,8 @@ pub enum WireReply {
         list: u64,
         outputs: Vec<WirePastOutput>,
     },
-    /// Absolute screen row, `None` when there is no prompt that way.
-    PromptRow {
+    /// Absolute screen row, `None` when there is no such stop that way.
+    StopRow {
         pane: PaneId,
         row: Option<u64>,
     },
@@ -2439,7 +2465,7 @@ impl WireReply {
             Self::Overview(overview) => ServerMsg::OverviewUpdate(overview),
             // Only a wrapped request asks for these.
             Self::CommandOutputs { .. }
-            | Self::PromptRow { .. }
+            | Self::StopRow { .. }
             | Self::Inbox(_)
             | Self::MailSent(_)
             | Self::MailList(_)
@@ -2934,6 +2960,8 @@ mod tests {
             placements: Some(vec![placement]),
             command_times: Some(vec![WireCommandTime {
                 row: 3,
+                rows: 2,
+                above: 0,
                 started_ms: 1_798_052_357_754,
                 outcome: WireCommandOutcome::Finished {
                     duration_ms: 2300,

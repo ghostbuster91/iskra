@@ -2209,6 +2209,16 @@ impl Terminal {
     /// down otherwise, and on to the bottom past the last stop. `None` when it would not move.
     /// Nothing scrolls.
     pub fn jump_target(&self, from: u64, delta: isize, extra: &[u64]) -> Option<u64> {
+        self.jump_target_among(from, delta, |cur| self.anchor_from(cur, delta, extra))
+    }
+
+    /// Like [`Self::jump_target`], with `find` giving the stop `delta` away from a row.
+    pub fn jump_target_among(
+        &self,
+        from: u64,
+        delta: isize,
+        find: impl FnOnce(u64) -> Option<u64>,
+    ) -> Option<u64> {
         if delta == 0 {
             return None;
         }
@@ -2219,7 +2229,7 @@ impl Terminal {
         let max_offset = sb.total.saturating_sub(sb.len);
         let cur = from.min(max_offset);
 
-        let target = self.anchor_from(cur, delta, extra);
+        let target = find(cur);
         let target = if delta < 0 {
             target
         } else {

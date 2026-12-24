@@ -90,6 +90,11 @@ impl PaneGeom {
         (a.x + self.pad_x, a.y + self.pad_y)
     }
 
+    /// Width of the padding left and right of a pane's grid.
+    pub fn pad_x(&self) -> f32 {
+        self.pad_x
+    }
+
     /// Layout-pixel to local-window-pixel scale factors (1.0 on the sizing window).
     pub fn scale(&self) -> (f32, f32) {
         (self.scale_x, self.scale_y)

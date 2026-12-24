@@ -35,7 +35,7 @@ use crate::sidebar::{
     format_elapsed,
 };
 use crate::text::{ATLAS_SIZE, AtlasEntry, PositionedGlyph, TextEngine};
-use crate::time_marks::time_marks;
+use crate::time_marks::{failure_bar, failure_marks, time_marks};
 use crate::titlebar::{Decorations, TitlebarButton};
 
 const KIND_SOLID: u32 = 0;
@@ -183,8 +183,9 @@ pub struct SceneChrome<'a> {
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     /// Kitty graphics placements per visible pane (viewport-relative).
     pub pane_placements: &'a HashMap<PaneId, Vec<WirePlacement>>,
-    /// When the commands in each visible pane ran; `None` while time marks are off.
-    pub command_times: Option<&'a HashMap<PaneId, Vec<WireCommandTime>>>,
+    /// When the commands in each visible pane ran and how they ended.
+    pub command_times: &'a HashMap<PaneId, Vec<WireCommandTime>>,
+    pub show_time_marks: bool,
     /// Wall-clock now (Unix ms), set while time marks are on.
     pub local_now_ms: u64,
     pub rename_prompt: Option<&'a str>,
@@ -1946,19 +1947,39 @@ impl GpuRenderer {
         }
     }
 
-    /// When each command on screen ran, at the right edge of `p` (ADR-0035).
-    fn emit_time_marks(
+    /// Which commands on screen failed, in the padding left of `p`, and when each ran, at its right
+    /// edge (ADR-0035).
+    fn emit_command_marks(
         instances: &mut Vec<Instance>,
         text: &mut TextEngine,
         chrome: &SceneChrome<'_>,
         p: &PanePlacement,
         frame: &Frame,
         origin: (f32, f32),
+        pad_x: f32,
     ) {
-        let Some(times) = chrome.command_times.and_then(|t| t.get(&p.pane)) else {
+        let Some(times) = chrome.command_times.get(&p.pane) else {
             return;
         };
         let cell = text.metrics();
+        if chrome.config.window.failure_marks
+            && let Some((left, width)) = failure_bar(pad_x, cell.width)
+        {
+            for mark in failure_marks(times, frame) {
+                let end = mark.row.saturating_add(mark.rows).min(p.rows);
+                let rows = f32::from(end.saturating_sub(mark.row));
+                instances.push(Instance::solid(
+                    origin.0 - left,
+                    origin.1 + f32::from(mark.row) * cell.height,
+                    width,
+                    rows * cell.height,
+                    chrome.chrome_colors.status_error,
+                ));
+            }
+        }
+        if !chrome.show_time_marks {
+            return;
+        }
         let mut glyphs = Vec::new();
         for mark in time_marks(times, frame, p.cols, chrome.local_now_ms) {
             if mark.row >= p.rows {
@@ -2428,13 +2449,14 @@ impl GpuRenderer {
 
                     // Outside the pane's cache: it is drawn from more than the pane's frame.
                     if let Some(frame) = frames.get(&p.pane) {
-                        Self::emit_time_marks(
+                        Self::emit_command_marks(
                             &mut self.instances,
                             text,
                             chrome,
                             p,
                             frame,
                             (ox, oy),
+                            geom.pad_x(),
                         );
                     }
 
@@ -3306,13 +3328,15 @@ impl GpuRenderer {
                                 marks: &mut self.image_marks,
                             },
                         );
-                        Self::emit_time_marks(
+                        Self::emit_command_marks(
                             &mut self.instances,
                             text,
                             chrome,
                             pop,
                             frame,
                             (ox, oy),
+                            // The popup's card ends there.
+                            geom.pad_x().min(frame_pad),
                         );
                     }
                     if matches!(

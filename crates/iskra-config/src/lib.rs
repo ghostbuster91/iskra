@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iskra_proto::{
-    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireNewTabCwd, WireRgb,
+    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireJumpStop, WireNewTabCwd, WireRgb,
     WireServerConfig, WireTheme,
 };
 pub use theme::{
@@ -560,6 +560,8 @@ pub struct WindowConfig {
     /// Show when each shell command ran at the right edge of its pane, from the start. The
     /// `toggle_time_marks` action switches it in a window (ADR-0035).
     pub time_marks: bool,
+    /// Draw a bar in the padding beside each shell command that failed (ADR-0035).
+    pub failure_marks: bool,
 }
 
 impl Default for WindowConfig {
@@ -570,6 +572,7 @@ impl Default for WindowConfig {
             height: DEFAULT_WINDOW_HEIGHT,
             titlebar: true,
             time_marks: false,
+            failure_marks: true,
         }
     }
 }
@@ -763,7 +766,8 @@ pub enum ConfigAction {
     ScrollDown(isize),
     ScrollTop,
     ScrollBottom,
-    JumpPrompt(isize),
+    /// To the previous (negative) or next prompt or failed command.
+    JumpTo(WireJumpStop, isize),
     YankLastOutput,
     SelectLastOutput,
     /// List the focused pane's past commands, to copy the output of one.
@@ -1556,8 +1560,10 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "scroll_down" => Ok(ConfigAction::ScrollDown(DEFAULT_SCROLL_LINES)),
         "scroll_top" | "scroll_to_top" => Ok(ConfigAction::ScrollTop),
         "scroll_bottom" | "scroll_to_bottom" => Ok(ConfigAction::ScrollBottom),
-        "prompt_prev" | "jump_prompt_prev" => Ok(ConfigAction::JumpPrompt(-1)),
-        "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpPrompt(1)),
+        "prompt_prev" | "jump_prompt_prev" => Ok(ConfigAction::JumpTo(WireJumpStop::Prompt, -1)),
+        "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpTo(WireJumpStop::Prompt, 1)),
+        "failed_command_prev" => Ok(ConfigAction::JumpTo(WireJumpStop::FailedCommand, -1)),
+        "failed_command_next" => Ok(ConfigAction::JumpTo(WireJumpStop::FailedCommand, 1)),
         "yank_last_output" | "copy_last_output" => Ok(ConfigAction::YankLastOutput),
         "select_last_output" => Ok(ConfigAction::SelectLastOutput),
         "output_history" | "command_outputs" => Ok(ConfigAction::OutputHistory),
@@ -1682,6 +1688,10 @@ fn parse_window_section(
             "time_marks" => match v.as_bool() {
                 Some(b) => out.time_marks = b,
                 None => warnings.push("`window.time_marks` must be a boolean".to_string()),
+            },
+            "failure_marks" => match v.as_bool() {
+                Some(b) => out.failure_marks = b,
+                None => warnings.push("`window.failure_marks` must be a boolean".to_string()),
             },
             other => warnings.push(format!("unknown key `window.{other}`")),
         }

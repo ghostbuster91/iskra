@@ -122,6 +122,22 @@ still running says `running`, and one from another day has its date. `[window] t
 shows them from the start, `toggle_time_marks` binds another key. With them on, a clock in the
 prompt (`right_format = "$time"` in starship) says nothing new.
 
+### Failed commands
+
+A command that failed has a red bar beside it, in the padding left of its prompt and what you typed.
+It stays with the command, in the scrollback too, and is not copied. One that ended with exit code
+130, as most do when you press Ctrl+C, has none. `[window] failure_marks = false` turns the bars off.
+They need a `padding` of 3 px, and of 4 px to be clear of the border of a split.
+
+The palette's `Prompt: Jump to Previous / Next Failed Command` scrolls from one to the next, or moves
+the cursor in copy mode. They have no default key:
+
+```toml
+[keys.direct]
+"ctrl+shift+k" = "failed_command_prev"
+"ctrl+shift+j" = "failed_command_next"
+```
+
 ### Long commands that finish while you look elsewhere
 
 A command that ran for `[notifications] command_finished_after` (10 s by default, `"off"` to turn

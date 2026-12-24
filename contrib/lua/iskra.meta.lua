@@ -41,6 +41,7 @@
 ---@field height? integer At least 160.
 ---@field titlebar? boolean
 ---@field time_marks? boolean Show when each shell command ran, from the start. Default false.
+---@field failure_marks? boolean Mark shell commands that failed with a bar in the padding. Default true.
 
 ---@class iskra.TerminalConfig
 ---@field scrollback_lines? integer Rows kept per pane; 0 keeps none.

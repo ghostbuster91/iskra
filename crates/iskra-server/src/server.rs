@@ -28,9 +28,10 @@ use iskra_proto::{
     SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
     WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
     WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot,
-    WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage, WireNote,
-    WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireSessionCwd,
-    WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
+    WireJumpStop, WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage,
+    WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply, WireRequest,
+    WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
+    check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
@@ -174,8 +175,8 @@ enum ScrollTo {
     Top,
     Bottom,
     Row(u64),
-    /// This many prompts or agent turns up (negative) or down.
-    Stop(isize),
+    /// This many stops up (negative) or down.
+    Stop(WireJumpStop, isize),
 }
 
 /// Pacing interval for unprompted frames on a display refreshing at `millihertz`.
@@ -315,6 +316,15 @@ impl Pane {
             .as_deref()
             .map(|t| t.anchor_rows(|m| self.terminal.mark_row(m)))
             .unwrap_or_default()
+    }
+
+    /// The row of the `delta`-th `stop` above (`delta < 0`) or below the absolute screen row
+    /// `from`, or the furthest one there is.
+    fn stop_from(&self, stop: WireJumpStop, from: u64, delta: isize) -> Option<u64> {
+        match stop {
+            WireJumpStop::Prompt => self.terminal.anchor_from(from, delta, &self.turn_rows()),
+            WireJumpStop::FailedCommand => self.commands.failed_from(&self.terminal, from, delta),
+        }
     }
 
     /// Whether a line typed into the pane lands on an interactive shell's prompt: the pane was
@@ -1906,11 +1916,11 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
                 self.finish_request(after);
             }
-            ClientMsg::JumpPrompt { pane, delta } => {
-                let moved = self.scroll_client_view(client_id, pane, ScrollTo::Stop(delta));
+            ClientMsg::JumpTo { pane, stop, delta } => {
+                let moved = self.scroll_client_view(client_id, pane, ScrollTo::Stop(stop, delta));
                 if self.debug_osc {
                     eprintln!(
-                        "[iskra:osc] pane={} jump_prompt delta={delta} moved={moved}",
+                        "[iskra:osc] pane={} jump_to {stop:?} delta={delta} moved={moved}",
                         pane.0
                     );
                 }
@@ -3766,7 +3776,7 @@ impl ServerState {
             | WireRequest::SendText { .. }
             | WireRequest::ListCommandOutputs { .. }
             | WireRequest::ExtractCommandOutput { .. }
-            | WireRequest::FindPrompt { .. }
+            | WireRequest::FindStop { .. }
             | WireRequest::AddNote { .. }
             | WireRequest::DropNotes { .. }) => (
                 self.answer_pane_request(client_id, pane_request),
@@ -4025,14 +4035,15 @@ impl ServerState {
                 p.immediate_flush_requested = true;
                 WireReply::Ok
             }
-            WireRequest::FindPrompt {
+            WireRequest::FindStop {
                 pane,
+                stop,
                 from_row,
                 delta,
             } => match self.panes.get(&pane) {
-                Some(p) => WireReply::PromptRow {
+                Some(p) => WireReply::StopRow {
                     pane,
-                    row: p.terminal.anchor_from(from_row, delta, &p.turn_rows()),
+                    row: p.stop_from(stop, from_row, delta),
                 },
                 None => not_found(pane),
             },
@@ -4172,12 +4183,10 @@ impl ServerState {
             ScrollTo::Top => 0,
             ScrollTo::Bottom => bottom,
             ScrollTo::Row(row) => row,
-            ScrollTo::Stop(delta) => {
-                let stops = pane.turn_rows();
-                pane.terminal
-                    .jump_target(from, delta, &stops)
-                    .unwrap_or(from)
-            }
+            ScrollTo::Stop(stop, delta) => pane
+                .terminal
+                .jump_target_among(from, delta, |row| pane.stop_from(stop, row, delta))
+                .unwrap_or(from),
         }
         .min(bottom);
         let hold = view.as_ref().map_or(Hold::Free, |v| v.hold);

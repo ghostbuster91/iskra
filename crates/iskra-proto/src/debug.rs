@@ -70,7 +70,7 @@ impl ClientMsg {
             Self::ScrollToRow { .. } => "ScrollToRow",
             Self::SearchScrollback { .. } => "SearchScrollback",
             Self::ExtractRange { .. } => "ExtractRange",
-            Self::JumpPrompt { .. } => "JumpPrompt",
+            Self::JumpTo { .. } => "JumpTo",
             Self::QueryCommandOutput { .. } => "QueryCommandOutput",
             Self::QueryHyperlink { .. } => "QueryHyperlink",
             Self::FrameAck { .. } => "FrameAck",
@@ -162,7 +162,7 @@ impl WireRequest {
             Self::SendText { .. } => "SendText",
             Self::ListCommandOutputs { .. } => "ListCommandOutputs",
             Self::ExtractCommandOutput { .. } => "ExtractCommandOutput",
-            Self::FindPrompt { .. } => "FindPrompt",
+            Self::FindStop { .. } => "FindStop",
             Self::AddNote { .. } => "AddNote",
             Self::DropNotes { .. } => "DropNotes",
             Self::NewSession { .. } => "NewSession",
@@ -208,7 +208,7 @@ impl WireReply {
             Self::SendRefused { .. } => "SendRefused",
             Self::ExtractedText { .. } => "ExtractedText",
             Self::CommandOutputs { .. } => "CommandOutputs",
-            Self::PromptRow { .. } => "PromptRow",
+            Self::StopRow { .. } => "StopRow",
             Self::PaneCreated { .. } => "PaneCreated",
             Self::CapturedText { .. } => "CapturedText",
             Self::Overview(_) => "Overview",
@@ -237,7 +237,7 @@ impl WireReply {
             Self::Ok
             | Self::ExtractedText { .. }
             | Self::CommandOutputs { .. }
-            | Self::PromptRow { .. }
+            | Self::StopRow { .. }
             | Self::CapturedText { .. }
             | Self::Overview(_)
             | Self::Inbox(_)
