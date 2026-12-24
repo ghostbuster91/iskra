@@ -15,6 +15,7 @@ use iskra_proto::{
 use iskra_vt::Key;
 
 use crate::agent_cli::AgentCliKind;
+use crate::history_search::{Asker, HistoryCommand, HistoryKey, HistorySearch, SearchFrom};
 use crate::input::InputMods;
 use crate::keys::LocalAction;
 use crate::projects::{ProjectEntry, ProjectList, create_preview};
@@ -125,6 +126,8 @@ pub enum ModalOutcome {
     None,
     Redraw,
     RequestPaste,
+    /// A key of the history search.
+    History(HistoryCommand),
     Submitted {
         origin: ModalOrigin,
         values: Vec<String>,
@@ -447,6 +450,7 @@ impl PickModalState {
 pub enum ModalKind {
     Input(InputModalState),
     Pick(PickModalState),
+    History(Box<HistorySearch>),
 }
 
 /// Active native GPU modal overlay (Command Palette, local sub-prompt, or remote `iskra input`/`pick`).
@@ -464,12 +468,12 @@ impl UiModal {
         }
     }
 
-    pub fn from_wire(id: UiPromptId, prompt: WireUiPromptKind) -> Self {
-        Self::prompt(ModalOrigin::Remote(id), prompt)
+    pub fn from_wire(id: UiPromptId, prompt: WireUiPromptKind, from: &SearchFrom) -> Self {
+        Self::prompt(ModalOrigin::Remote(id), prompt, from)
     }
 
-    /// An `input` or `pick` prompt answered to `origin`.
-    pub fn prompt(origin: ModalOrigin, prompt: WireUiPromptKind) -> Self {
+    /// A prompt answered to `origin`. `from` is for a search of the history.
+    pub fn prompt(origin: ModalOrigin, prompt: WireUiPromptKind, from: &SearchFrom) -> Self {
         let kind = match prompt {
             WireUiPromptKind::Input {
                 title,
@@ -502,6 +506,21 @@ impl UiModal {
                 allow_custom,
                 multi,
             )),
+            WireUiPromptKind::History {
+                pane,
+                session,
+                dir,
+                project,
+                words,
+            } => {
+                let asker = Asker {
+                    pane,
+                    session,
+                    dir,
+                    project,
+                };
+                ModalKind::History(Box::new(HistorySearch::new(asker, &words, from)))
+            }
         };
         Self { origin, kind }
     }
@@ -942,6 +961,28 @@ impl UiModal {
                 }
                 changed
             }
+            ModalKind::History(search) => search.insert_text(first_line),
+        }
+    }
+
+    pub fn history_search(&mut self) -> Option<&mut HistorySearch> {
+        match &mut self.kind {
+            ModalKind::History(search) => Some(search),
+            _ => None,
+        }
+    }
+
+    /// What `key` of a history search comes to.
+    fn history_outcome(&self, key: HistoryKey) -> ModalOutcome {
+        match key {
+            HistoryKey::None => ModalOutcome::None,
+            HistoryKey::Changed => ModalOutcome::Redraw,
+            HistoryKey::Command(command) => ModalOutcome::History(command),
+            HistoryKey::Take(text) => ModalOutcome::Submitted {
+                origin: self.origin.clone(),
+                values: vec![text],
+                indices: Vec::new(),
+            },
         }
     }
 
@@ -952,12 +993,18 @@ impl UiModal {
         match &mut self.kind {
             ModalKind::Input(_) => false,
             ModalKind::Pick(st) => st.move_selection(steps as isize),
+            ModalKind::History(search) => search.move_selection(steps as isize),
         }
     }
 
     pub fn handle_row_click(&mut self, filtered_pos: usize) -> ModalOutcome {
-        let ModalKind::Pick(st) = &mut self.kind else {
-            return ModalOutcome::None;
+        let st = match &mut self.kind {
+            ModalKind::Pick(st) => st,
+            ModalKind::Input(_) => return ModalOutcome::None,
+            ModalKind::History(search) => {
+                let taken = search.take_row(filtered_pos);
+                return self.history_outcome(taken);
+            }
         };
         let Some(&(opt_idx, _)) = st.filtered.get(filtered_pos) else {
             return ModalOutcome::None;
@@ -994,6 +1041,10 @@ impl UiModal {
         }
 
         match &mut self.kind {
+            ModalKind::History(search) => {
+                let done = search.handle_key(key, utf8, mods);
+                self.history_outcome(done)
+            }
             ModalKind::Input(st) => {
                 if matches!(key, Key::Enter | Key::NumpadEnter) {
                     if st.required && st.field.value.trim().is_empty() {
@@ -1115,7 +1166,7 @@ impl UiModal {
     }
 }
 
-fn handle_text_field_key(
+pub(crate) fn handle_text_field_key(
     field: &mut TextField,
     key: Key,
     utf8: Option<&str>,
@@ -1574,6 +1625,8 @@ fn lua_action_shortcut(leader: &str, keys: &KeysConfig, index: usize) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use iskra_config::HistorySearchConfig;
+
     use super::*;
 
     #[test]
@@ -1622,6 +1675,12 @@ mod tests {
 
     #[test]
     fn input_modal_submits_and_cancels() {
+        let config = HistorySearchConfig::default();
+        let from = SearchFrom {
+            config: &config,
+            home: ServerId::HOME,
+            several: false,
+        };
         let mods = InputMods::default();
         let mut m = UiModal::from_wire(
             UiPromptId(7),
@@ -1633,6 +1692,7 @@ mod tests {
                 password: false,
                 required: false,
             },
+            &from,
         );
         assert_eq!(
             m.handle_key(Key::KeyA, Some("ui"), &mods),
@@ -1657,6 +1717,12 @@ mod tests {
 
     #[test]
     fn pick_modal_supports_fuzzy_multi_and_custom_entries() {
+        let config = HistorySearchConfig::default();
+        let from = SearchFrom {
+            config: &config,
+            home: ServerId::HOME,
+            several: false,
+        };
         let mods = InputMods::default();
         let mut m = UiModal::from_wire(
             UiPromptId(9),
@@ -1679,6 +1745,7 @@ mod tests {
                 allow_custom: true,
                 multi: true,
             },
+            &from,
         );
         // Tab checks Alpha and advances to Beta; Tab checks Beta.
         assert_eq!(m.handle_key(Key::Tab, None, &mods), ModalOutcome::Redraw);
@@ -1707,6 +1774,7 @@ mod tests {
                 allow_custom: true,
                 multi: false,
             },
+            &from,
         );
         assert_eq!(
             custom.handle_key(Key::KeyZ, Some("brand-new"), &mods),

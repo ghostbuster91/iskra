@@ -27,11 +27,11 @@ use iskra_proto::{
     PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PaneRpcId, PxRect, RequestId, ServerMsg,
     SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
     WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot,
-    WireJumpStop, WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage,
-    WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply, WireRequest,
-    WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
-    check_pane_env,
+    WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHistoryEntry, WireHostOp,
+    WireInboxSnapshot, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind,
+    WireMailMessage, WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply,
+    WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
+    WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
@@ -45,7 +45,7 @@ use crate::convert::{
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
     wire_to_key_input, wire_to_mouse_input,
 };
-use crate::history::{Asker, FromThread, Recorder, Report};
+use crate::history::{Asker, FromThread, Recorder, Report, ShellAnswer, ShellId, ShellSearch};
 use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
@@ -644,9 +644,17 @@ struct StatusWaiter {
     any: bool,
 }
 
+/// Who is told the answer to a prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptCaller {
+    Client(ClientId),
+    /// One that searches the history (ADR-0038).
+    Shell(ShellId),
+}
+
 struct PendingUiPrompt {
     id: UiPromptId,
-    caller_id: ClientId,
+    caller: PromptCaller,
     gui_id: ClientId,
     prompt: WireUiPromptKind,
     dispatched: bool,
@@ -1296,15 +1304,16 @@ impl ServerState {
         if self.ui_prompts.is_empty() {
             return;
         }
-        let mut notify_callers: Vec<(ClientId, UiPromptId)> = Vec::new();
+        let caller = PromptCaller::Client(client_id);
+        let mut notify_callers: Vec<(PromptCaller, UiPromptId)> = Vec::new();
         let mut cancel_guis: Vec<(ClientId, UiPromptId)> = Vec::new();
         let mut remaining = Vec::with_capacity(self.ui_prompts.len());
         for p in self.ui_prompts.drain(..) {
             if p.gui_id == client_id {
-                if p.caller_id != client_id {
-                    notify_callers.push((p.caller_id, p.id));
+                if p.caller != caller {
+                    notify_callers.push((p.caller, p.id));
                 }
-            } else if !detached_only && p.caller_id == client_id {
+            } else if !detached_only && p.caller == caller {
                 if p.dispatched {
                     cancel_guis.push((p.gui_id, p.id));
                 }
@@ -1314,21 +1323,135 @@ impl ServerState {
         }
         self.ui_prompts = remaining;
 
-        for (caller_id, id) in notify_callers {
-            self.send_to_client(
-                caller_id,
-                &ServerMsg::UiPromptResponse {
-                    id,
-                    result: WireUiPromptResult::Cancelled {
-                        reason: "client_disconnected".to_string(),
-                    },
-                },
-            );
+        for (caller, id) in notify_callers {
+            let result = WireUiPromptResult::Cancelled {
+                reason: "client_disconnected".to_string(),
+            };
+            self.answer_ui_prompt(caller, id, result);
         }
         for (gui_id, id) in cancel_guis {
             self.send_to_client(gui_id, &ServerMsg::UiPromptCancel { id });
             self.dispatch_next_ui_prompt_for_gui(gui_id);
         }
+    }
+
+    fn answer_ui_prompt(
+        &mut self,
+        caller: PromptCaller,
+        id: UiPromptId,
+        result: WireUiPromptResult,
+    ) {
+        match caller {
+            PromptCaller::Client(client) => {
+                self.send_to_client(client, &ServerMsg::UiPromptResponse { id, result });
+            }
+            PromptCaller::Shell(shell) => {
+                let picked = match result {
+                    WireUiPromptResult::Submitted { values, .. } => values.into_iter().next(),
+                    WireUiPromptResult::Cancelled { .. } => None,
+                };
+                let answer = picked.map_or(ShellAnswer::Cancelled, ShellAnswer::Take);
+                if let Some(recorder) = &self.recorder {
+                    recorder.answer_shell(shell, answer);
+                }
+            }
+        }
+    }
+
+    fn queue_ui_prompt(
+        &mut self,
+        caller: PromptCaller,
+        gui_id: ClientId,
+        prompt: WireUiPromptKind,
+    ) {
+        let id = UiPromptId(self.next_ui_prompt_id);
+        self.next_ui_prompt_id = self.next_ui_prompt_id.wrapping_add(1).max(1);
+        self.ui_prompts.push(PendingUiPrompt {
+            id,
+            caller,
+            gui_id,
+            prompt,
+            dispatched: false,
+        });
+        self.dispatch_next_ui_prompt_for_gui(gui_id);
+    }
+
+    /// The shell of a pane asks for a command of the history: show the search in the window
+    /// someone sits at.
+    fn on_shell_search(&mut self, shell: ShellId, search: ShellSearch) {
+        let Some(recorder) = self.recorder.as_ref() else {
+            return;
+        };
+        let session = self
+            .panes
+            .get(&search.pane)
+            .and_then(|p| self.sessions.get(&p.session_id))
+            .map(|s| s.name.clone());
+        let window = session
+            .as_deref()
+            .filter(|_| recorder.enabled())
+            .and_then(|name| self.pick_ui_prompt_gui(Some(name)));
+        let (Some(session), Some(window)) = (session, window) else {
+            recorder.answer_shell(shell, ShellAnswer::Nobody);
+            return;
+        };
+        let prompt = WireUiPromptKind::History {
+            pane: search.pane,
+            session,
+            dir: search.dir,
+            project: search.project,
+            words: search.line,
+        };
+        self.queue_ui_prompt(PromptCaller::Shell(shell), window, prompt);
+    }
+
+    /// The shell waits no longer: the search was interrupted, or its pane closed.
+    fn on_shell_search_dropped(&mut self, shell: ShellId) {
+        let caller = PromptCaller::Shell(shell);
+        if let Some(pos) = self.ui_prompts.iter().position(|p| p.caller == caller) {
+            let prompt = self.ui_prompts.remove(pos);
+            if prompt.dispatched {
+                let id = prompt.id;
+                self.send_to_client(prompt.gui_id, &ServerMsg::UiPromptCancel { id });
+                self.dispatch_next_ui_prompt_for_gui(prompt.gui_id);
+            }
+        }
+    }
+
+    /// Say of each entry where the output of its run still is.
+    fn with_outputs(
+        &self,
+        found: Vec<(WireHistoryEntry, Option<String>)>,
+    ) -> Vec<WireHistoryEntry> {
+        let mut outputs: HashMap<&str, Option<WireRunOutput>> = found
+            .iter()
+            .filter_map(|(_, run)| Some((run.as_deref()?, None)))
+            .collect();
+        if !outputs.is_empty() {
+            for (&pane, p) in &self.panes {
+                for (run, row) in p.commands.runs(&p.terminal) {
+                    if let Some(output) = outputs.get_mut(run)
+                        && row().is_some()
+                        && let Some(session) = self.sessions.get(&p.session_id)
+                    {
+                        *output = Some(WireRunOutput {
+                            session: session.name.clone(),
+                            pane,
+                            run: run.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        let outputs: Vec<Option<WireRunOutput>> = found
+            .iter()
+            .map(|(_, run)| outputs.get(run.as_deref()?).cloned().flatten())
+            .collect();
+        found
+            .into_iter()
+            .zip(outputs)
+            .map(|((entry, _), output)| WireHistoryEntry { output, ..entry })
+            .collect()
     }
 
     /// Pass a host request to the most recently used window that takes them, attached here or
@@ -1833,6 +1956,15 @@ impl ServerState {
             }
             ClientMsg::ScrollBottom { pane } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
+            }
+            ClientMsg::ScrollToRun { pane, run } => {
+                let row = self.panes.get(&pane).and_then(|p| {
+                    let mut runs = p.commands.runs(&p.terminal);
+                    runs.find_map(|(id, row)| (id == run).then(row))?
+                });
+                if let Some(row) = row {
+                    self.scroll_client_view(client_id, pane, ScrollTo::Row(row));
+                }
             }
             ClientMsg::ScrollToRow { pane, row } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Row(row));
@@ -3071,16 +3203,7 @@ impl ServerState {
                     );
                     return true;
                 };
-                let id = UiPromptId(self.next_ui_prompt_id);
-                self.next_ui_prompt_id = self.next_ui_prompt_id.wrapping_add(1).max(1);
-                self.ui_prompts.push(PendingUiPrompt {
-                    id,
-                    caller_id: client_id,
-                    gui_id,
-                    prompt,
-                    dispatched: false,
-                });
-                self.dispatch_next_ui_prompt_for_gui(gui_id);
+                self.queue_ui_prompt(PromptCaller::Client(client_id), gui_id, prompt);
             }
             ClientMsg::RespondUiPrompt { id, result } => {
                 if let Some(pos) = self
@@ -3089,10 +3212,7 @@ impl ServerState {
                     .position(|p| p.id == id && p.gui_id == client_id)
                 {
                     let pending = self.ui_prompts.remove(pos);
-                    self.send_to_client(
-                        pending.caller_id,
-                        &ServerMsg::UiPromptResponse { id, result },
-                    );
+                    self.answer_ui_prompt(pending.caller, id, result);
                     self.dispatch_next_ui_prompt_for_gui(client_id);
                 }
             }
@@ -6025,11 +6145,11 @@ impl ServerState {
                         p.commands.prompt_started(&mut p.terminal, mark);
                     }
                 }
-                TerminalEvent::CommandStarted { mark } => {
+                TerminalEvent::CommandStarted { mark, run } => {
                     if let Some(p) = self.panes.get_mut(&pane_id) {
                         p.command_started = Some(Instant::now());
                         p.commands
-                            .started(&mut p.terminal, mark, Self::unix_now_ms());
+                            .started(&mut p.terminal, mark, run, Self::unix_now_ms());
                     }
                 }
                 TerminalEvent::CommandFinished { exit_code } => {
@@ -8498,6 +8618,17 @@ fn start_recorder(
             calloop::channel::Event::Msg(FromThread::Answer(asker, reply)) => {
                 let id = asker.request;
                 state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
+            }
+            calloop::channel::Event::Msg(FromThread::Found(asker, found)) => {
+                let id = asker.request;
+                let reply = WireReply::History(state.with_outputs(found));
+                state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
+            }
+            calloop::channel::Event::Msg(FromThread::Pick(shell, search)) => {
+                state.on_shell_search(shell, search);
+            }
+            calloop::channel::Event::Msg(FromThread::PickDropped(shell)) => {
+                state.on_shell_search_dropped(shell);
             }
             calloop::channel::Event::Closed => {}
         })

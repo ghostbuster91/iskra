@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 66;
+pub const PROTOCOL_VERSION: u32 = 67;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1657,6 +1657,18 @@ pub enum WireUiPromptKind {
         allow_custom: bool,
         multi: bool,
     },
+    /// Search of the command history (ADR-0038), asked for by the shell of `pane`. The value
+    /// submitted is the command to put on its line.
+    History {
+        pane: PaneId,
+        /// The one `pane` is in.
+        session: String,
+        /// The shell's directory, and the project it is in.
+        dir: String,
+        project: Option<String>,
+        /// What is on the line.
+        words: String,
+    },
 }
 
 /// Outcome of a native GPU UI prompt returned from GUI -> Server -> CLI caller.
@@ -1732,6 +1744,12 @@ pub enum ClientMsg {
     ScrollToRow {
         pane: PaneId,
         row: u64,
+    },
+    /// Scroll to the prompt of a command by its [`WireRunOutput::run`]. The view stays where it is
+    /// if that row is gone.
+    ScrollToRun {
+        pane: PaneId,
+        run: String,
     },
     /// Search the pane's full scrollback + active screen for `query`.
     /// `case_sensitive: None` selects smart-case.
@@ -2404,6 +2422,59 @@ pub struct WireHistoryEntry {
     pub runs: u32,
     /// Comparable with those of other daemons.
     pub score: i32,
+    /// Where the output of that run still is.
+    pub output: Option<WireRunOutput>,
+}
+
+impl WireHistoryEntry {
+    /// The command on one line, with nothing in it a terminal would act on.
+    pub fn one_line(&self) -> String {
+        self.text
+            .chars()
+            .flat_map(|c| {
+                let escaped = c.is_control().then(|| c.escape_default());
+                let plain = (!c.is_control()).then_some(c);
+                escaped.into_iter().flatten().chain(plain)
+            })
+            .collect()
+    }
+
+    /// How long ago the run started, as `3h`, or `now`.
+    pub fn age(&self, now_ms: i64) -> Option<String> {
+        let ago = now_ms.saturating_sub(self.started_ms?);
+        Some(if ago < 1000 {
+            "now".to_string()
+        } else {
+            in_one_unit(ago)
+        })
+    }
+
+    /// How long it took, as `850ms`.
+    pub fn took(&self) -> Option<String> {
+        self.duration_ms.map(in_one_unit)
+    }
+}
+
+/// `850ms`, `12s`, `5m`, `3h`, `40d`.
+fn in_one_unit(ms: i64) -> String {
+    let seconds = ms / 1000;
+    match seconds {
+        0 => format!("{ms}ms"),
+        1..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+/// The output of a run of a command, in the scrollback of a pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRunOutput {
+    /// The session the pane is in now.
+    pub session: String,
+    pub pane: PaneId,
+    /// The run, for [`ClientMsg::ScrollToRun`].
+    pub run: String,
 }
 
 /// What became of the runs of an imported history.

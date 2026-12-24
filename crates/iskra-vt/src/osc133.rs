@@ -24,6 +24,24 @@ pub(crate) fn starts_prompt(payload: &[u8]) -> bool {
         .all(|kind| kind == b"i")
 }
 
+/// The longest id of a run that is taken.
+const MAX_RUN_ID: usize = 64;
+
+/// The id in the payload of an `OSC 133;C` (`iskra=<id>`), by which the history finds the output of
+/// a run (ADR-0038). Anything can print one, so it is only ever compared.
+pub(crate) fn run_of(payload: &[u8]) -> Option<String> {
+    // The end of a longer payload is not here.
+    if payload.len() >= MAX_OSC133_PAYLOAD_BYTES {
+        return None;
+    }
+    let id = payload
+        .split(|&b| b == b';')
+        .find_map(|param| param.strip_prefix(b"iskra="))?;
+    let valid = (1..=MAX_RUN_ID).contains(&id.len())
+        && id.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.');
+    valid.then(|| String::from_utf8_lossy(id).into_owned())
+}
+
 /// Parse the optional payload following `OSC 133;D` (`""`, `";0"`, `";127;aid=42"`, `";err=1"`).
 pub fn parse_command_finished_payload(payload: &str) -> Option<i32> {
     let rest = payload.strip_prefix(';').unwrap_or(payload);
@@ -96,12 +114,18 @@ mod tests {
         feed(b";C;cmdline_url=");
         feed(&[b'x'; 600]);
         feed(b"\x1b\\");
+        // One of iskra's own shell integration, and one that is not an id.
+        feed(b"\x1b]133;C;aid=7;iskra=12.34\x07\x1b]133;C;iskra=a b\x07");
         // Aborted via CAN (0x18) followed by a valid sequence.
         feed(b"\x1b]133;D;9\x18\x1b]133;D;42\x07");
         // DEC 2026 end split across chunks.
         assert!(!feed(b"\x1b[?20"));
         assert!(feed(b"26l"));
 
+        let started = |run: Option<&str>| TerminalEvent::CommandStarted {
+            mark: None,
+            run: run.map(str::to_string),
+        };
         assert_eq!(
             events,
             vec![
@@ -113,8 +137,10 @@ mod tests {
                 TerminalEvent::CommandFinished { exit_code: Some(2) },
                 TerminalEvent::PromptStarted { mark: None },
                 TerminalEvent::PromptStarted { mark: None },
-                TerminalEvent::CommandStarted { mark: None },
-                TerminalEvent::CommandStarted { mark: None },
+                started(None),
+                started(None),
+                started(Some("12.34")),
+                started(None),
                 TerminalEvent::CommandFinished {
                     exit_code: Some(42),
                 },

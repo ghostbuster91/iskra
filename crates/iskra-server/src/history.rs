@@ -5,8 +5,9 @@
 //! What is to be kept goes back to the thread, the only one that touches the database: the event
 //! loop never waits for a disk.
 
-use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,12 @@ const MAX_WAITING: usize = 1000;
 /// About how much text one answer has, however many entries were asked for.
 const MAX_ANSWER: usize = 8 * 1024 * 1024;
 
+/// Runs whose output can be found again. The oldest make room.
+const MAX_FINDABLE: usize = 20_000;
+
+/// How long the texts of a scope stay in memory after a search in them.
+const FORGET_AFTER: Duration = Duration::from_secs(10);
+
 /// How often to try to remove deleted text from the disk while another daemon is in the way.
 const ERASE_AGAIN: Duration = Duration::from_secs(1);
 
@@ -45,6 +52,55 @@ const ERASE_AGAIN: Duration = Duration::from_secs(1);
 pub(crate) enum FromThread {
     Report(Report),
     Answer(Asker, WireReply),
+    /// What a search found, each with the id its shell gave the run.
+    Found(Asker, Vec<(WireHistoryEntry, Option<String>)>),
+    /// A shell asks for a command to put on its line, and waits.
+    Pick(ShellId, ShellSearch),
+    /// It waits no longer.
+    PickDropped(ShellId),
+}
+
+/// A shell that waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ShellId(u64);
+
+/// The search a shell asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ShellSearch {
+    pub(crate) pane: PaneId,
+    pub(crate) dir: String,
+    pub(crate) project: Option<String>,
+    /// What is on its line.
+    pub(crate) line: String,
+}
+
+impl ShellSearch {
+    /// `search`, time, pane, directory and line, each with a NUL after it: the shell keeps the
+    /// connection open for the answer, so that is how the end is seen. Without the project.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let message = std::str::from_utf8(bytes).ok()?;
+        let mut fields = message.strip_prefix("search\0")?.split('\0').skip(1);
+        let (pane, dir) = (fields.next()?, fields.next()?);
+        let (line, "") = (fields.next()?, fields.next()?) else {
+            return None;
+        };
+        Some(Self {
+            pane: PaneId(pane.parse().ok()?),
+            dir: dir.to_string(),
+            project: None,
+            line: line.to_string(),
+        })
+    }
+}
+
+/// What a shell that asked for a search is told.
+pub(crate) enum ShellAnswer {
+    /// Put this on the line.
+    Take(String),
+    /// Leave the line as it is.
+    Cancelled,
+    /// Nobody could show the search.
+    Nobody,
 }
 
 /// Who waits for an answer: a client and its request.
@@ -121,6 +177,7 @@ enum Job {
     Search(Asker, WireHistoryQuery),
     Import(Asker, PathBuf, HistoryConfig),
     Delete(Asker, String),
+    AnswerShell(ShellId, ShellAnswer),
 }
 
 /// The event loop's side of the history.
@@ -166,6 +223,15 @@ impl Recorder {
     /// Where the shells of panes report, for their environment.
     pub(crate) fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// False when `[history]` turns it off.
+    pub(crate) fn enabled(&self) -> bool {
+        self.settings.as_ref().is_none_or(|s| s.enabled)
+    }
+
+    pub(crate) fn answer_shell(&self, shell: ShellId, answer: ShellAnswer) {
+        self.send(Job::AnswerShell(shell, answer));
     }
 
     pub(crate) fn set_settings(&mut self, settings: HistoryConfig) {
@@ -268,6 +334,11 @@ struct Thread {
     imports: VecDeque<Importing>,
     /// When to try again to remove deleted text from the disk.
     erase_at: Option<Instant>,
+    /// When to free the texts of the last search.
+    forget_at: Option<Instant>,
+    /// Shells that wait for an answer.
+    asking: HashMap<ShellId, UnixStream>,
+    next_shell: u64,
     /// The daemon ends.
     ended: bool,
 }
@@ -311,13 +382,16 @@ fn run_thread(
         handle,
         imports: VecDeque::new(),
         erase_at: None,
+        forget_at: None,
+        asking: HashMap::new(),
+        next_shell: 0,
         ended: false,
     };
     while !thread.ended {
         let timeout = if thread.imports.is_empty() {
-            thread
-                .erase_at
-                .map(|at| at.saturating_duration_since(Instant::now()))
+            let next = [thread.erase_at, thread.forget_at];
+            let next = next.into_iter().flatten().min();
+            next.map(|at| at.saturating_duration_since(Instant::now()))
         } else {
             Some(Duration::ZERO)
         };
@@ -328,6 +402,10 @@ fn run_thread(
         if thread.erase_at.is_some_and(|at| at <= Instant::now()) {
             thread.erase();
         }
+        if thread.forget_at.is_some_and(|at| at <= Instant::now()) {
+            thread.forget_at = None;
+            thread.writer.forget();
+        }
     }
     Ok(())
 }
@@ -336,8 +414,13 @@ impl Thread {
     fn work(&mut self, job: Job) {
         match job {
             Job::Search(asker, query) => {
-                let found = self.writer.search(query).map(WireReply::History);
-                self.answer(asker, found);
+                match self.writer.search(query) {
+                    Ok(found) => {
+                        let _ = self.events.send(FromThread::Found(asker, found));
+                    }
+                    Err(e) => self.answer(asker, Err(e)),
+                }
+                self.forget_at = Some(Instant::now() + FORGET_AFTER);
             }
             Job::Import(asker, path, settings) => match Import::open(&path, &self.writer.host) {
                 Ok(file) => self.imports.push_back(Importing {
@@ -359,6 +442,17 @@ impl Thread {
                     }
                 });
                 self.answer(asker, deleted);
+            }
+            Job::AnswerShell(shell, answer) => {
+                if let Some(mut stream) = self.asking.remove(&shell) {
+                    let _ = match answer {
+                        ShellAnswer::Take(text) => write!(stream, "take\0{text}\0"),
+                        ShellAnswer::Cancelled => write!(stream, "cancelled\0"),
+                        ShellAnswer::Nobody => Ok(()),
+                    };
+                    // Ends the watch of its other end, too.
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
             }
             Job::Start { .. } | Job::End { .. } => self.writer.write(job),
         }
@@ -393,42 +487,65 @@ impl Thread {
 
     /// Read one report. A shell writes all of it at once, so it is almost always there already.
     fn take_report(&mut self, stream: UnixStream) {
-        let mut report = Incoming::default();
-        if stream.set_nonblocking(true).is_err() || report.read(&stream, &self.events) {
+        let mut incoming = Incoming::default();
+        if stream.set_nonblocking(true).is_err() || self.read(&mut incoming, &stream) {
             return;
         }
         let source = Generic::new(stream, Interest::READ, Mode::Level);
         let _ = self
             .handle
             .insert_source(source, move |_, stream, thread: &mut Thread| {
-                Ok(if report.read(stream, &thread.events) {
+                Ok(if thread.read(&mut incoming, stream) {
                     PostAction::Remove
                 } else {
                     PostAction::Continue
                 })
             });
     }
+
+    /// Read what there is, and pass on what is whole. True when nothing more is to come.
+    fn read(&mut self, incoming: &mut Incoming, stream: &UnixStream) -> bool {
+        let ended = incoming.read(stream);
+        if incoming.asked.is_none()
+            && let Some(mut search) = ShellSearch::parse(&incoming.bytes)
+            && let Ok(answers) = stream.try_clone()
+        {
+            search.project = project(&search.dir);
+            let shell = ShellId(self.next_shell);
+            self.next_shell += 1;
+            self.asking.insert(shell, answers);
+            incoming.asked = Some(shell);
+            let _ = self.events.send(FromThread::Pick(shell, search));
+        }
+        if !ended {
+            return false;
+        }
+        if let Some(shell) = incoming.asked {
+            if self.asking.remove(&shell).is_some() {
+                let _ = self.events.send(FromThread::PickDropped(shell));
+            }
+        } else if (incoming.bytes.len() as u64) < MAX_REPORT
+            && let Some(report) = Report::parse(&incoming.bytes)
+        {
+            let _ = self.events.send(FromThread::Report(report));
+        }
+        true
+    }
 }
 
 #[derive(Default)]
 struct Incoming {
     bytes: Vec<u8>,
+    /// It was a search, and this shell waits for the answer.
+    asked: Option<ShellId>,
 }
 
 impl Incoming {
-    /// Read what there is, and pass the report on when it is whole. False while more may come.
-    fn read(&mut self, stream: &UnixStream, events: &Sender<FromThread>) -> bool {
+    /// False while more may come.
+    fn read(&mut self, stream: &UnixStream) -> bool {
         let room = MAX_REPORT.saturating_sub(self.bytes.len() as u64);
-        match stream.take(room).read_to_end(&mut self.bytes) {
-            Ok(_) if (self.bytes.len() as u64) < MAX_REPORT => {
-                if let Some(report) = Report::parse(&self.bytes) {
-                    let _ = events.send(FromThread::Report(report));
-                }
-                true
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
-            _ => true,
-        }
+        let read = stream.take(room).read_to_end(&mut self.bytes);
+        !read.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
     }
 }
 
@@ -443,6 +560,8 @@ struct Writer {
     /// Ends whose start is not here. It can come later, when the thread was held up between a
     /// shell's connecting and its writing. That of a command not to be kept never does.
     early: VecDeque<(String, i32, i64)>,
+    /// What the shells called the runs they reported.
+    ids: BTreeMap<RunId, String>,
     /// A newer iskra changed the format: nothing more is written.
     stopped: bool,
     complained: bool,
@@ -456,6 +575,7 @@ impl Writer {
             history: None,
             running: VecDeque::new(),
             early: VecDeque::new(),
+            ids: BTreeMap::new(),
             stopped: false,
             complained: false,
         }
@@ -486,7 +606,17 @@ impl Writer {
         }
     }
 
-    fn search(&mut self, query: WireHistoryQuery) -> Result<Vec<WireHistoryEntry>, Error> {
+    fn forget(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.forget();
+        }
+    }
+
+    /// The runs found, with what their shells called them.
+    fn search(
+        &mut self,
+        query: WireHistoryQuery,
+    ) -> Result<Vec<(WireHistoryEntry, Option<String>)>, Error> {
         // Looking for something does not start a history.
         if self.history.is_none() && !self.path.exists() {
             return Ok(Vec::new());
@@ -517,7 +647,10 @@ impl Writer {
                 room = room.saturating_sub(f.run.command.text.len() + 100);
                 room > 0
             })
-            .map(entry)
+            .map(|f| {
+                let id = self.ids.get(&f.id).cloned();
+                (entry(f), id)
+            })
             .collect())
     }
 
@@ -539,6 +672,10 @@ impl Writer {
                 run.host.clone_from(&self.host);
                 let started = run.started_ms;
                 let run = history.start(&run)?;
+                if self.ids.len() >= MAX_FINDABLE {
+                    self.ids.pop_first();
+                }
+                self.ids.insert(run, id.clone());
                 match take(&mut self.early, &id) {
                     Some((_, exit, ended)) => history.end(run, outcome(started, ended, exit))?,
                     None => push(&mut self.running, (id, run, started)),
@@ -548,7 +685,7 @@ impl Writer {
                 Some((_, run, started)) => history.end(run, outcome(started, at_ms, exit))?,
                 None => push(&mut self.early, (id, exit, at_ms)),
             },
-            Job::Search(..) | Job::Import(..) | Job::Delete(..) => {}
+            Job::Search(..) | Job::Import(..) | Job::Delete(..) | Job::AnswerShell(..) => {}
         }
         Ok(())
     }
@@ -599,6 +736,7 @@ fn entry(found: Found) -> WireHistoryEntry {
         exit: found.run.outcome.map(|o| o.exit),
         runs: found.runs,
         score: found.score,
+        output: None,
     }
 }
 
@@ -625,11 +763,11 @@ fn push<T>(list: &mut VecDeque<T>, entry: T) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use iskra_history::Run;
     use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
-    use iskra_proto::{ClientMsg, RequestId, ServerMsg, WireReply, WireRequest};
+    use iskra_proto::{
+        ClientMsg, RequestId, ServerMsg, WireReply, WireRequest, WireUiPromptKind, WireViewport,
+    };
 
     use super::*;
     use crate::testing::{TestHome, TestServer, wait_until};
@@ -686,7 +824,7 @@ mod tests {
             limit: 100,
         };
         let runs = History::open(&srv.history_path())
-            .and_then(|h| h.search(&query, 0))
+            .and_then(|mut h| h.search(&query, 0))
             .expect("read the history");
         runs.into_iter().rev().map(|found| found.run).collect()
     }
@@ -839,6 +977,81 @@ mod tests {
         drop(silent);
         srv.shut_down();
         assert_eq!(texts(&srv), ["true kept"]);
+    }
+
+    #[test]
+    fn ctrl_r_is_zshs_own_search_without_a_window_and_another_programs_stays() {
+        let zshrc = "PS1='$ '\nmine() { BUFFER='echo mine'; zle accept-line }\nzle -N mine\n\
+             [[ $ISKRA_SESSION == bound ]] && bindkey '^R' mine\n";
+        let home = TestHome::with(&[(".zshrc", zshrc)]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let bindings = "bindkey -M emacs '^R'; bindkey -M viins '^R'; print done\n";
+
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, bindings);
+        srv.wait_capture_contains(pane, "\"^R\" iskra-history\n\"^R\" iskra-history\ndone");
+        type_text(&srv, pane, "\x12");
+        srv.wait_capture_contains(pane, "bck-i-search: _");
+        type_text(&srv, pane, "print d\n");
+        srv.wait_capture_contains(pane, "print done\n\"^R\" iskra-history");
+
+        let bound = open(&srv, "bound", None, false);
+        srv.wait_capture_contains(bound, "$");
+        type_text(&srv, bound, "\x12");
+        srv.wait_capture_contains(bound, "\nmine");
+    }
+
+    #[test]
+    fn a_shell_that_no_longer_waits_takes_its_search_along() {
+        let home = home();
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        let mut window = srv.connect();
+        let attach = ClientMsg::Attach {
+            session: Some("work".to_string()),
+            viewport: WireViewport::for_grid(80, 24, 10, 20),
+        };
+        write_frame_blocking(&mut window, &attach).expect("attach");
+        let mut next = |what: &str| loop {
+            let msg = read_frame_blocking(&mut window).expect("read").expect(what);
+            if matches!(
+                msg,
+                ServerMsg::UiPromptRequest { .. } | ServerMsg::UiPromptCancel { .. }
+            ) {
+                return msg;
+            }
+        };
+        let socket = srv.socket().with_extension("history");
+        let shell = |line: &str| {
+            let mut shell = wait_until("the history socket", || UnixStream::connect(&socket).ok());
+            let search = format!("search\x001000\0{}\0/srv\0{line}\0", pane.0);
+            shell.write_all(search.as_bytes()).expect("ask");
+            shell
+        };
+        let first = shell("one\ntwo");
+        let mut second = shell("");
+        let ServerMsg::UiPromptRequest { id, prompt } = next("the search") else {
+            panic!("expected a prompt");
+        };
+        let want = WireUiPromptKind::History {
+            pane,
+            session: "work".to_string(),
+            dir: "/srv".to_string(),
+            project: None,
+            words: "one\ntwo".to_string(),
+        };
+        assert_eq!(prompt, want);
+        // The one after it had to wait, and is shown now.
+        drop(first);
+        assert_eq!(next("the cancel"), ServerMsg::UiPromptCancel { id });
+        assert!(matches!(
+            next("the other"),
+            ServerMsg::UiPromptRequest { .. }
+        ));
+        drop(window);
+        let mut answer = String::new();
+        second.read_to_string(&mut answer).expect("read");
+        assert_eq!(answer, "cancelled\0");
     }
 
     fn request(srv: &TestServer, request: WireRequest) -> WireReply {

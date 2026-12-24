@@ -1,0 +1,720 @@
+//! The search of the command history (ADR-0038) that a shell asks for with `Ctrl+R`.
+//!
+//! Pure state machine with zero I/O or Wayland dependencies. The daemons search: this says what to
+//! ask which of them, and merges what they answer.
+
+use iskra_config::{HistoryKeys, HistoryScope, HistorySearchConfig, KeyChord};
+use iskra_fuzzy::Pattern;
+use iskra_proto::{PaneId, WireHistoryEntry, WireHistoryQuery, WireHistoryScope, WireRunOutput};
+use iskra_vt::Key;
+
+use crate::input::InputMods;
+use crate::keys::matches_chord;
+use crate::palette::{TextField, handle_text_field_key};
+use crate::servers::ServerId;
+
+/// Rows asked for. Who has not found it among these types another letter.
+const LIMIT: u32 = 200;
+
+const MAX_WORDS_CHARS: usize = 512;
+
+/// Rows a page key moves by.
+const PAGE: isize = 10;
+
+/// What the shell that asks said about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asker {
+    pub pane: PaneId,
+    pub session: String,
+    pub dir: String,
+    pub project: Option<String>,
+}
+
+/// The window a search opens in.
+#[derive(Debug)]
+pub struct SearchFrom<'a> {
+    pub config: &'a HistorySearchConfig,
+    /// The server of the shell.
+    pub home: ServerId,
+    /// The window is connected to other hosts than that one's.
+    pub several: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub server: ServerId,
+    /// Its host, shown when several are searched.
+    pub host: String,
+    pub entry: WireHistoryEntry,
+}
+
+impl HistoryRow {
+    fn is_same(&self, other: &Self) -> bool {
+        self.server == other.server
+            && self.entry.text == other.entry.text
+            && self.entry.started_ms == other.entry.started_ms
+    }
+}
+
+/// What a key does with the selected entry, besides putting it on the prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryCommand {
+    /// Open a split of `pane` in `dir`, with `text` on its prompt.
+    Split {
+        pane: PaneId,
+        dir: String,
+        text: String,
+    },
+    GoToOutput(WireRunOutput),
+    Copy(String),
+    Delete(String),
+}
+
+/// What became of a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryKey {
+    None,
+    /// Something changed, perhaps what to ask for.
+    Changed,
+    /// Put this on the prompt.
+    Take(String),
+    Command(HistoryCommand),
+}
+
+/// What one server was asked and answered.
+#[derive(Debug, Clone)]
+struct Part {
+    server: ServerId,
+    host: String,
+    /// The question whose answer is awaited.
+    asked: Option<Question>,
+    /// The one `found` answers.
+    answered: Option<Question>,
+    found: Vec<WireHistoryEntry>,
+}
+
+/// Counts what was asked. An answer to another `view` is of no use any more; one to an earlier
+/// `words` is shown until the next comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Question {
+    view: u32,
+    words: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistorySearch {
+    pub field: TextField,
+    pub asker: Asker,
+    /// Those that differ here, from the fewest commands to the most.
+    pub scopes: Vec<HistoryScope>,
+    pub scope: HistoryScope,
+    pub failed: bool,
+    pub every_run: bool,
+    pub rows: Vec<HistoryRow>,
+    pub selected: usize,
+    /// About the last key, until the next one.
+    pub notice: Option<String>,
+    pub keys: HistoryKeys,
+    question: Question,
+    parts: Vec<Part>,
+    /// The server of the shell that asks.
+    home: ServerId,
+    /// The selection was moved since the last letter, so it stays on its entry.
+    moved: bool,
+    /// Take the first row once the answers to what was typed are here.
+    take_first: bool,
+    /// The delete key was pressed once.
+    deleting: bool,
+}
+
+impl HistorySearch {
+    /// Search for what is on the line of the shell, `words`.
+    pub fn new(asker: Asker, words: &str, from: &SearchFrom) -> Self {
+        let SearchFrom {
+            config,
+            home,
+            several,
+        } = *from;
+        let mut scopes = vec![
+            HistoryScope::Directory,
+            HistoryScope::Session,
+            HistoryScope::Host,
+        ];
+        if asker.project.is_some() {
+            scopes.insert(0, HistoryScope::Project);
+        }
+        if several {
+            scopes.push(HistoryScope::AllHosts);
+        }
+        let scope = match config.scope {
+            HistoryScope::Project if asker.project.is_none() => HistoryScope::Directory,
+            HistoryScope::AllHosts if !several => HistoryScope::Host,
+            scope => scope,
+        };
+        // A command of several lines is one line of words.
+        let words: String = words
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(MAX_WORDS_CHARS)
+            .collect();
+        Self {
+            field: TextField::new(words.trim_end()),
+            asker,
+            scopes,
+            scope,
+            failed: false,
+            every_run: false,
+            rows: Vec::new(),
+            selected: 0,
+            notice: None,
+            keys: config.keys.clone(),
+            question: Question { view: 0, words: 0 },
+            parts: Vec::new(),
+            home,
+            moved: false,
+            take_first: false,
+            deleting: false,
+        }
+    }
+
+    pub fn query(&self) -> WireHistoryQuery {
+        let dir = || self.asker.dir.clone();
+        WireHistoryQuery {
+            words: self.field.value.clone(),
+            scope: match self.scope {
+                HistoryScope::Project => WireHistoryScope::ProjectOf(dir()),
+                HistoryScope::Directory => WireHistoryScope::Dir(dir()),
+                HistoryScope::Session => WireHistoryScope::Session(self.asker.session.clone()),
+                HistoryScope::Host | HistoryScope::AllHosts => WireHistoryScope::Everything,
+            },
+            failed: self.failed,
+            every_run: self.every_run,
+            limit: LIMIT,
+        }
+    }
+
+    /// The servers to send [`Self::query`] to now, of those that are `up` with their hosts. One that
+    /// has not answered yet is not asked again before it has, so typing never queues up searches.
+    pub fn to_ask(&mut self, up: &[(ServerId, String)]) -> Vec<ServerId> {
+        let everywhere = self.scope == HistoryScope::AllHosts;
+        let searched = |server: ServerId| everywhere || server == self.home;
+        self.parts
+            .retain(|p| searched(p.server) && up.iter().any(|(id, _)| *id == p.server));
+        for (server, host) in up {
+            if searched(*server) && self.parts.iter().all(|p| p.server != *server) {
+                self.parts.push(Part {
+                    server: *server,
+                    host: host.clone(),
+                    asked: None,
+                    answered: None,
+                    found: Vec::new(),
+                });
+            }
+        }
+        let question = self.question;
+        self.parts
+            .iter_mut()
+            .filter(|p| p.asked.is_none() && p.answered != Some(question))
+            .map(|p| {
+                p.asked = Some(question);
+                p.server
+            })
+            .collect()
+    }
+
+    /// `server` answered what it was asked last. Returns the command to put on the prompt when
+    /// `Enter` was waiting for this.
+    pub fn answered(
+        &mut self,
+        server: ServerId,
+        found: Result<Vec<WireHistoryEntry>, String>,
+    ) -> Option<String> {
+        let part = self.parts.iter_mut().find(|p| p.server == server)?;
+        let asked = part.asked.take()?;
+        if asked.view != self.question.view {
+            return None;
+        }
+        part.answered = Some(asked);
+        part.found = found.unwrap_or_else(|e| {
+            self.notice = Some(e);
+            self.take_first = false;
+            Vec::new()
+        });
+        self.merge();
+        if self.take_first && self.is_current() {
+            self.take_first = false;
+            return self.rows.first().map(|row| row.entry.text.clone());
+        }
+        None
+    }
+
+    /// Whether the rows are the answer to what is typed now.
+    pub fn is_current(&self) -> bool {
+        !self.parts.is_empty()
+            && self
+                .parts
+                .iter()
+                .all(|p| p.answered == Some(self.question) && p.asked.is_none())
+    }
+
+    fn merge(&mut self) {
+        let selected = self.rows.get(self.selected).cloned();
+        let view = self.question.view;
+        self.rows = self
+            .parts
+            .iter()
+            .filter(|p| p.answered.is_some_and(|q| q.view == view))
+            .flat_map(|p| {
+                p.found.iter().map(|entry| HistoryRow {
+                    server: p.server,
+                    host: p.host.clone(),
+                    entry: entry.clone(),
+                })
+            })
+            .collect();
+        // Each server's are in this order already.
+        let newest_first = Pattern::new(&self.field.value).is_empty();
+        self.rows.sort_by_key(|row| {
+            let score = if newest_first { 0 } else { row.entry.score };
+            std::cmp::Reverse((score, row.entry.started_ms))
+        });
+        self.rows.truncate(LIMIT as usize);
+        let same = selected
+            .filter(|_| self.moved)
+            .and_then(|old| self.rows.iter().position(|row| row.is_same(&old)));
+        self.selected = same.unwrap_or(0);
+    }
+
+    pub fn selected_row(&self) -> Option<&HistoryRow> {
+        self.rows.get(self.selected)
+    }
+
+    /// Whether the entry is of the machine the shell runs on.
+    pub fn is_local(&self, row: &HistoryRow) -> bool {
+        row.server == self.home
+    }
+
+    /// Something else is searched for, or the history changed.
+    fn ask_anew(&mut self, words_only: bool) {
+        if words_only {
+            self.question.words += 1;
+        } else {
+            self.question.view += 1;
+        }
+        self.moved = false;
+        self.take_first = false;
+        self.selected = 0;
+    }
+
+    /// Every run of a command was deleted.
+    pub fn deleted(&mut self, runs: u32, erased: bool) {
+        let mut notice = format!("Deleted {runs} run{}", if runs == 1 { "" } else { "s" });
+        notice += if erased {
+            ". zsh may still have it in its own history file"
+        } else {
+            ". It leaves the disk once another daemon has finished reading"
+        };
+        self.notice = Some(notice);
+        let selected = self.selected;
+        self.ask_anew(false);
+        self.selected = selected;
+    }
+
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        let changed = self.field.insert_str(text, MAX_WORDS_CHARS);
+        if changed {
+            self.ask_anew(true);
+        }
+        changed
+    }
+
+    /// Move the selection by `delta` rows, up to the first or last.
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        let last = self.rows.len().saturating_sub(1);
+        let next = self.selected.saturating_add_signed(delta).min(last);
+        let changed = next != self.selected;
+        self.selected = next;
+        self.moved = true;
+        self.deleting = false;
+        changed
+    }
+
+    pub fn take_row(&mut self, index: usize) -> HistoryKey {
+        match self.rows.get(index) {
+            Some(row) => HistoryKey::Take(row.entry.text.clone()),
+            None => HistoryKey::None,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: Key, utf8: Option<&str>, mods: &InputMods) -> HistoryKey {
+        self.notice = None;
+        let deleting = std::mem::take(&mut self.deleting);
+        let pressed = |chord: &KeyChord| matches_chord(chord, key, mods);
+        if pressed(&self.keys.scope) {
+            let at = self.scopes.iter().position(|s| *s == self.scope);
+            let next = at.map_or(0, |i| (i + 1) % self.scopes.len());
+            self.scope = self.scopes[next];
+            self.ask_anew(false);
+            return HistoryKey::Changed;
+        }
+        if pressed(&self.keys.failed) {
+            self.failed = !self.failed;
+            self.ask_anew(false);
+            return HistoryKey::Changed;
+        }
+        if pressed(&self.keys.every_run) {
+            self.every_run = !self.every_run;
+            self.ask_anew(false);
+            return HistoryKey::Changed;
+        }
+        let with_entry = [
+            &self.keys.split,
+            &self.keys.output,
+            &self.keys.copy,
+            &self.keys.delete,
+        ];
+        if with_entry.into_iter().any(pressed) {
+            return match self.command(key, mods, deleting) {
+                Ok(Some(command)) => HistoryKey::Command(command),
+                Ok(None) => HistoryKey::Changed,
+                Err(why_not) => {
+                    self.notice = Some(why_not.to_string());
+                    HistoryKey::Changed
+                }
+            };
+        }
+
+        let ctrl = mods.ctrl && !mods.alt && !mods.logo;
+        match key {
+            Key::Enter | Key::NumpadEnter => {
+                if !self.moved && !self.is_current() {
+                    // What is shown first is not what will be.
+                    self.take_first = true;
+                    return HistoryKey::Changed;
+                }
+                self.take_row(self.selected)
+            }
+            Key::ArrowDown => self.after_move(1),
+            Key::ArrowUp => self.after_move(-1),
+            Key::PageDown => self.after_move(PAGE),
+            Key::PageUp => self.after_move(-PAGE),
+            Key::KeyN | Key::KeyJ if ctrl => self.after_move(1),
+            Key::KeyP | Key::KeyK if ctrl => self.after_move(-1),
+            _ => {
+                let before = self.field.value.clone();
+                handle_text_field_key(&mut self.field, key, utf8, mods, MAX_WORDS_CHARS);
+                if self.field.value != before {
+                    self.ask_anew(true);
+                }
+                HistoryKey::Changed
+            }
+        }
+    }
+
+    fn after_move(&mut self, delta: isize) -> HistoryKey {
+        self.move_selection(delta);
+        HistoryKey::Changed
+    }
+
+    /// What the key does with the selected entry, or why it does nothing. `None`: it waits for the
+    /// key to be pressed again.
+    fn command(
+        &mut self,
+        key: Key,
+        mods: &InputMods,
+        deleting: bool,
+    ) -> Result<Option<HistoryCommand>, &'static str> {
+        let Some(row) = self.rows.get(self.selected) else {
+            return Err("Nothing is selected");
+        };
+        let entry = &row.entry;
+        let text = entry.text.clone();
+        let pressed = |chord: &KeyChord| matches_chord(chord, key, mods);
+        if pressed(&self.keys.copy) {
+            return Ok(Some(HistoryCommand::Copy(text)));
+        }
+        if !self.is_local(row) {
+            return Err("That entry is of another host");
+        }
+        if pressed(&self.keys.split) {
+            let dir = entry.dir.clone().ok_or("Where it ran is not known")?;
+            let pane = self.asker.pane;
+            return Ok(Some(HistoryCommand::Split { pane, dir, text }));
+        }
+        if pressed(&self.keys.output) {
+            let output = entry.output.clone();
+            let output = output.ok_or("Its output is not in any pane now")?;
+            return Ok(Some(HistoryCommand::GoToOutput(output)));
+        }
+        if deleting {
+            return Ok(Some(HistoryCommand::Delete(text)));
+        }
+        self.deleting = true;
+        // The selection must not move to another entry between the two presses.
+        self.moved = true;
+        let again = self.keys.delete.display_label();
+        self.notice = Some(format!("{again} again deletes every run of this command"));
+        Ok(None)
+    }
+
+    /// The scopes as the header names them, and whether each is the one searched.
+    pub fn scope_labels(&self) -> Vec<(String, bool)> {
+        self.scopes
+            .iter()
+            .map(|&scope| {
+                let project = self.asker.project.as_deref();
+                let label = match scope {
+                    HistoryScope::Project => format!("project {}", last_name(project)),
+                    HistoryScope::Directory => {
+                        format!("directory {}", last_name(Some(&self.asker.dir)))
+                    }
+                    HistoryScope::Session => format!("session {}", self.asker.session),
+                    HistoryScope::Host => "this host".to_string(),
+                    HistoryScope::AllHosts => "all hosts".to_string(),
+                };
+                (label, scope == self.scope)
+            })
+            .collect()
+    }
+
+    /// What is left out or listed apart, and how many rows there are.
+    pub fn counts(&self) -> String {
+        let shown = self.rows.len();
+        let more = if shown == LIMIT as usize { "+" } else { "" };
+        let failed = if self.failed { "failed only · " } else { "" };
+        let every_run = if self.every_run { "every run · " } else { "" };
+        format!("{failed}{every_run}{shown}{more}")
+    }
+
+    /// Where the selected entry ran, and what else is known about it.
+    pub fn detail(&self) -> String {
+        let Some(row) = self.selected_row() else {
+            return String::new();
+        };
+        let entry = &row.entry;
+        let mut parts = Vec::new();
+        parts.extend(entry.dir.as_ref().map(|dir| format!("in {dir}")));
+        parts.extend(entry.session.as_ref().map(|name| format!("session {name}")));
+        if entry.runs > 1 {
+            parts.push(format!("{} runs", entry.runs));
+        }
+        if self.scope == HistoryScope::AllHosts {
+            parts.push(format!("on {}", row.host));
+        }
+        parts.join(" · ")
+    }
+
+    /// The whole text of the selected entry in lines of `cols`, at most `max` of them; nothing when
+    /// its row, with room for `row_cols`, shows all of it.
+    pub fn preview(&self, row_cols: usize, cols: usize, max: usize) -> Vec<String> {
+        let Some(row) = self.selected_row() else {
+            return Vec::new();
+        };
+        let text = &row.entry.text;
+        if !text.contains('\n') && text.chars().count() <= row_cols {
+            return Vec::new();
+        }
+        let mut lines = text.lines().flat_map(|line| {
+            let chars: Vec<char> = line
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let lines: Vec<String> = chars
+                .chunks(cols.max(1))
+                .map(|chunk| chunk.iter().collect())
+                .collect();
+            lines
+        });
+        let mut shown: Vec<String> = lines.by_ref().take(max).collect();
+        if lines.next().is_some()
+            && let Some(last) = shown.last_mut()
+        {
+            *last = "…".to_string();
+        }
+        shown
+    }
+
+    /// The keys for the selected entry, and those for the list.
+    pub fn hints(&self) -> [String; 2] {
+        let hint = |chord: &KeyChord, what: &str| format!("{} {what}", chord.display_label());
+        let keys = &self.keys;
+        let mut entry = vec!["Enter use".to_string()];
+        if let Some(row) = self.selected_row() {
+            let local = self.is_local(row);
+            if local && row.entry.output.is_some() {
+                entry.push(hint(&keys.output, "its output"));
+            }
+            if local && row.entry.dir.is_some() {
+                entry.push(hint(&keys.split, "split there"));
+            }
+            entry.push(hint(&keys.copy, "copy"));
+            if local {
+                entry.push(hint(&keys.delete, "delete"));
+            }
+        }
+        let every_run = if self.every_run {
+            "one row each"
+        } else {
+            "every run"
+        };
+        let failed = if self.failed { "all" } else { "failed only" };
+        let list = [
+            hint(&keys.scope, "next scope"),
+            hint(&keys.failed, failed),
+            hint(&keys.every_run, every_run),
+            "Esc cancel".to_string(),
+        ];
+        [entry.join(" · "), list.join(" · ")]
+    }
+
+    /// What to say in place of rows.
+    pub fn empty_message(&self) -> &'static str {
+        if self.is_current() {
+            "No command matches"
+        } else {
+            "Searching…"
+        }
+    }
+}
+
+/// The last name of a path.
+fn last_name(path: Option<&str>) -> &str {
+    let path = path.unwrap_or_default();
+    match path.trim_end_matches('/').rsplit('/').next() {
+        Some("") | None => path,
+        Some(name) => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: ServerId = ServerId::HOME;
+
+    fn entry(text: &str, started_ms: i64, score: i32) -> WireHistoryEntry {
+        WireHistoryEntry {
+            text: text.to_string(),
+            host: String::new(),
+            dir: None,
+            project: None,
+            session: None,
+            started_ms: Some(started_ms),
+            duration_ms: None,
+            exit: None,
+            runs: 1,
+            score,
+            output: None,
+        }
+    }
+
+    fn search(words: &str, several: bool) -> HistorySearch {
+        let asker = Asker {
+            pane: PaneId(1),
+            session: "work".to_string(),
+            dir: "/src/app".to_string(),
+            project: None,
+        };
+        let config = HistorySearchConfig::default();
+        let from = SearchFrom {
+            config: &config,
+            home: HOME,
+            several,
+        };
+        HistorySearch::new(asker, words, &from)
+    }
+
+    fn press(search: &mut HistorySearch, key: Key, text: Option<&str>) -> HistoryKey {
+        search.handle_key(key, text, &InputMods::default())
+    }
+
+    fn texts(search: &HistorySearch) -> Vec<&str> {
+        search.rows.iter().map(|r| r.entry.text.as_str()).collect()
+    }
+
+    #[test]
+    fn enter_waits_for_the_answer_to_what_was_typed() {
+        let up = [(HOME, "here".to_string())];
+        let mut s = search("", false);
+        assert_eq!(s.scope, HistoryScope::Directory, "outside of a repository");
+        assert_eq!(s.to_ask(&up), [HOME]);
+        press(&mut s, Key::KeyL, Some("l"));
+        assert_eq!(s.to_ask(&up), [], "one search at a time");
+
+        // The answer to nothing typed is shown, but not taken.
+        assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
+        assert_eq!(s.answered(HOME, Ok(vec![entry("rm -r x", 9, 0)])), None);
+        assert_eq!(texts(&s), ["rm -r x"]);
+        assert_eq!(s.to_ask(&up), [HOME]);
+        assert_eq!(s.query().words, "l");
+        assert_eq!(
+            s.answered(HOME, Ok(vec![entry("ls", 1, 5)])).as_deref(),
+            Some("ls")
+        );
+
+        // A row that was moved to is the one that is meant, and stays it.
+        let two = || Ok(vec![entry("ls", 3, 5), entry("ls -l", 2, 4)]);
+        press(&mut s, Key::KeyS, Some("s"));
+        s.to_ask(&up);
+        s.answered(HOME, two());
+        press(&mut s, Key::ArrowDown, None);
+        assert_eq!(
+            press(&mut s, Key::Enter, None),
+            HistoryKey::Take("ls -l".to_string())
+        );
+
+        // An answer from before the scope changed is of no use.
+        press(&mut s, Key::KeyX, Some("x"));
+        s.to_ask(&up);
+        let ctrl = InputMods {
+            ctrl: true,
+            ..InputMods::default()
+        };
+        s.handle_key(Key::KeyR, None, &ctrl);
+        assert_eq!(s.scope, HistoryScope::Session);
+        assert_eq!(s.answered(HOME, Ok(vec![entry("old", 1, 1)])), None);
+        assert_ne!(texts(&s), ["old"]);
+        assert_eq!(s.to_ask(&up), [HOME]);
+    }
+
+    #[test]
+    fn answers_of_several_hosts_are_one_list() {
+        let other = ServerId(7);
+        let up = [(HOME, "here".to_string()), (other, "there".to_string())];
+        let mut s = search("l", true);
+        assert_eq!(s.to_ask(&up), [HOME], "only its own host, at first");
+        s.scope = HistoryScope::AllHosts;
+        s.ask_anew(false);
+        s.answered(HOME, Ok(Vec::new()));
+        assert_eq!(s.to_ask(&up), [HOME, other]);
+        s.answered(HOME, Ok(vec![entry("ls", 1, 9), entry("tail", 8, 1)]));
+        assert!(!s.is_current());
+        s.answered(other, Ok(vec![entry("less", 5, 4)]));
+        assert!(s.is_current());
+        assert_eq!(texts(&s), ["ls", "less", "tail"]);
+
+        // What is of another host can only be used and copied.
+        s.move_selection(1);
+        assert_eq!(s.selected_row().map(|r| r.host.as_str()), Some("there"));
+        let alt = InputMods {
+            alt: true,
+            ..InputMods::default()
+        };
+        assert_eq!(s.handle_key(Key::KeyD, None, &alt), HistoryKey::Changed);
+        assert_eq!(s.notice.as_deref(), Some("That entry is of another host"));
+        assert_eq!(
+            s.handle_key(Key::KeyC, None, &alt),
+            HistoryKey::Command(HistoryCommand::Copy("less".to_string()))
+        );
+
+        // Without words the newest is first. A host that is lost is not waited for.
+        s.field.clear();
+        s.ask_anew(true);
+        s.to_ask(&up);
+        s.answered(HOME, Ok(vec![entry("tail", 8, 1), entry("ls", 1, 9)]));
+        assert!(!s.is_current());
+        assert_eq!(s.to_ask(&up[..1]), []);
+        assert!(s.is_current());
+        assert_eq!(texts(&s)[..2], ["tail", "less"]);
+    }
+}

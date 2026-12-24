@@ -10,6 +10,8 @@ use iskra_vt::{ExtractMode, MarkId, Terminal};
 const MAX_COMMANDS: usize = 500;
 
 struct Command {
+    /// What the shell calls this run, if it is iskra's integration that marks it.
+    run: Option<String>,
     /// The first row of its prompt that shows anything.
     row: MarkId,
     /// Rows from there to the end of what was typed. Not kept up with a resize that wraps them
@@ -80,7 +82,13 @@ impl PaneCommands {
     }
 
     /// A command starts running, with the cursor on the row of `cursor`.
-    pub(crate) fn started(&mut self, term: &mut Terminal, cursor: Option<MarkId>, now_ms: u64) {
+    pub(crate) fn started(
+        &mut self,
+        term: &mut Terminal,
+        cursor: Option<MarkId>,
+        run: Option<String>,
+        now_ms: u64,
+    ) {
         let Some(cursor) = cursor else { return };
         self.end_running(WireCommandOutcome::Unknown);
         self.check_prompt_row(term);
@@ -114,6 +122,7 @@ impl PaneCommands {
         }
         if let Some(mark) = term.mark_screen_row(row) {
             self.list.push_back(Command {
+                run,
                 row: mark,
                 rows,
                 prompt,
@@ -230,6 +239,15 @@ impl PaneCommands {
             let below = self.list.iter().filter_map(rows);
             below.filter(|&row| row > from).take(count).last()
         }
+    }
+
+    /// The commands the shell gave an id, with the row of each that is still there.
+    pub(crate) fn runs<'a>(
+        &'a self,
+        term: &'a Terminal,
+    ) -> impl Iterator<Item = (&'a str, impl FnOnce() -> Option<u64>)> {
+        let runs = self.list.iter().rev();
+        runs.filter_map(|c| Some((c.run.as_deref()?, || term.mark_row(c.row))))
     }
 
     /// The commands whose row is in the terminal's viewport, newest first, and a failed one that

@@ -62,6 +62,16 @@ command_finished_after = "10s"            # notify when a command this long fini
 [history]
 enabled = true                            # record the commands typed in zsh (workflows, "History of commands")
 # ignore = ["*--password*"]               # patterns of commands that are not recorded
+scope = "project"                         # where Ctrl+R in zsh searches first: "project", "directory", "session", "host", "all_hosts"
+
+[history.keys]                            # in that search
+scope = "ctrl+r"                          # next scope
+failed = "alt+f"                          # only what failed
+every_run = "alt+e"                       # every run, or one row for the same text
+split = "alt+s"                           # a split where it ran, with the command on its prompt
+output = "alt+o"                          # go to its output
+copy = "alt+c"
+delete = "alt+d"                          # pressed twice
 
 [remote]
 # hosts = ["build-box"]                   # other machines whose sessions this window shows too (workflows §6.1)

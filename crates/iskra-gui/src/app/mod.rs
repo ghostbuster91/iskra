@@ -24,7 +24,7 @@ use iskra_lua::{
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
-    ServerMsg, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus,
+    ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview, WireAgentState, WireAgentStatus,
     WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind, WireHostOp,
     WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction,
     WireMouseButton, WireMouseEvent, WireNote, WirePassthrough, WirePlacement, WireProgressState,
@@ -46,6 +46,7 @@ use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
 use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
 use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
 use crate::focus_history::FocusHistory;
+use crate::history_search::{HistoryCommand, SearchFrom};
 use crate::images::ImageAssembler;
 use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxState};
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
@@ -161,6 +162,12 @@ pub enum PendingRequest {
     SpawnCommand(ServerId),
     /// Pinning the session's root directory to the focused pane's cwd (`LocalAction::SetSessionCwd`).
     SetSessionCwd(ServerId),
+    /// Commands of this server's history, for the search that is open.
+    SearchHistory(ServerId),
+    /// A command deleted from it there.
+    DeleteFromHistory,
+    /// Whether the directory is still there that a split is to be opened in, from the search.
+    HistorySplit { pane: PaneId, text: String },
     /// A step of the open with this id (ADR-0031, `open.rs`).
     Open(u64, open::OpenStep),
 }
@@ -2289,7 +2296,8 @@ impl AppCore {
                     | PendingRequest::CopyOutput { pane: p }
                     | PendingRequest::AddNote { pane: p }
                     | PendingRequest::DropNotes { pane: p }
-                    | PendingRequest::Jump { pane: p, .. } => *p != pane,
+                    | PendingRequest::Jump { pane: p, .. }
+                    | PendingRequest::HistorySplit { pane: p, .. } => *p != pane,
                     // The action hears of it from the daemon.
                     PendingRequest::AgentSend { .. }
                     | PendingRequest::Lua(_)
@@ -2299,6 +2307,8 @@ impl AppCore {
                     | PendingRequest::SwitchSession(_)
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
+                    | PendingRequest::SearchHistory(_)
+                    | PendingRequest::DeleteFromHistory
                     | PendingRequest::Open(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -3345,7 +3355,9 @@ impl AppCore {
             | ServerMsg::PaneRpcCancel { .. }
             | ServerMsg::PaneRpcEnded { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
-                self.open_prompt(UiModal::from_wire(id, prompt));
+                let modal = UiModal::from_wire(id, prompt, &self.search_from());
+                self.open_prompt(modal);
+                self.ask_history();
             }
             ServerMsg::UiPromptCancel { id } => {
                 if self.modal.as_ref().and_then(UiModal::remote_id) == Some(id) {
@@ -3456,6 +3468,8 @@ impl AppCore {
                             | PendingRequest::InboxAction(..)
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
+                            | PendingRequest::SearchHistory(_)
+                            | PendingRequest::DeleteFromHistory
                             | PendingRequest::Open(..)
                     )
                 });
@@ -4415,6 +4429,19 @@ impl AppCore {
                 _ => {}
             },
             PendingRequest::Open(id, step) => self.open_reply(id, step, reply),
+            PendingRequest::SearchHistory(server) => self.history_found(server, reply),
+            PendingRequest::DeleteFromHistory => {
+                if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
+                    match reply {
+                        WireReply::HistoryDeleted { runs, erased } => search.deleted(runs, erased),
+                        WireReply::Error { message } => search.notice = Some(message),
+                        _ => {}
+                    }
+                }
+                self.ask_history();
+                self.request_redraw();
+            }
+            PendingRequest::HistorySplit { pane, text } => self.history_split(pane, text, reply),
         }
     }
 
@@ -5942,10 +5969,145 @@ impl AppCore {
         });
     }
 
+    fn search_from(&self) -> SearchFrom<'_> {
+        SearchFrom {
+            config: &self.config.history_search,
+            home: self.servers.shown,
+            several: self.servers.up().len() > 1,
+        }
+    }
+
+    /// Ask the servers for what an open history search wants to know and has not asked.
+    pub(super) fn ask_history(&mut self) {
+        let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
+            return;
+        };
+        let up: Vec<(ServerId, String)> = self
+            .servers
+            .iter()
+            .filter(|s| s.is_up())
+            .map(|s| (s.id, s.label().to_string()))
+            .collect();
+        let servers = search.to_ask(&up);
+        let query = search.query();
+        for server in servers {
+            self.request_on(
+                server,
+                WireRequest::SearchHistory(query.clone()),
+                PendingRequest::SearchHistory(server),
+            );
+        }
+    }
+
+    fn history_found(&mut self, server: ServerId, reply: WireReply) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let origin = modal.origin.clone();
+        let Some(search) = modal.history_search() else {
+            return;
+        };
+        let found = match reply {
+            WireReply::History(found) => Ok(found),
+            WireReply::Error { message } => Err(message),
+            _ => Err("not an answer to a search".to_string()),
+        };
+        match search.answered(server, found) {
+            Some(text) => self.complete_modal_outcome(ModalOutcome::Submitted {
+                origin,
+                values: vec![text],
+                indices: Vec::new(),
+            }),
+            None => self.ask_history(),
+        }
+        self.request_redraw();
+    }
+
+    fn run_history_command(&mut self, command: HistoryCommand) {
+        let server = self.servers.shown;
+        match command {
+            HistoryCommand::Copy(text) => {
+                self.close_history_search();
+                self.finish_yank(text, false);
+            }
+            HistoryCommand::Delete(text) => {
+                let request = WireRequest::DeleteFromHistory { text };
+                self.request_on(server, request, PendingRequest::DeleteFromHistory);
+            }
+            HistoryCommand::Split { pane, dir, text } => {
+                let request = WireRequest::LocatePath {
+                    pane,
+                    location: dir,
+                };
+                let pending = PendingRequest::HistorySplit { pane, text };
+                self.request_on(server, request, pending);
+            }
+            HistoryCommand::GoToOutput(output) => {
+                let in_popup = self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.panes.iter().any(|p| p.floating && p.pane == output.pane));
+                if !in_popup && self.popup_covers(server, &output.session) {
+                    if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
+                        search.notice = Some("Its output is under the popup".to_string());
+                    }
+                } else {
+                    self.close_history_search();
+                    self.focus_pane_on(server, &output.session, output.pane);
+                    self.send(&ClientMsg::ScrollToRun {
+                        pane: output.pane,
+                        run: output.run,
+                    });
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Open a split of `pane` with `text` on its prompt, in the directory that `reply` has found.
+    fn history_split(&mut self, pane: PaneId, text: String, reply: WireReply) {
+        let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
+            return;
+        };
+        let WireReply::Located {
+            path, is_dir: true, ..
+        } = reply
+        else {
+            search.notice = Some("The directory it ran in is gone".to_string());
+            self.request_redraw();
+            return;
+        };
+        self.close_history_search();
+        let request = WireRequest::SplitPane {
+            session: None,
+            pane: Some(pane),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: Some(path),
+            command: None,
+            // zsh's integration puts it on the first prompt.
+            env: vec![("ISKRA_PREFILL".to_string(), text)],
+            focus: true,
+        };
+        let server = self.servers.shown;
+        self.request_on(server, request, PendingRequest::SpawnCommand(server));
+    }
+
+    /// Close the search and leave the shell's line as it is.
+    fn close_history_search(&mut self) {
+        if let Some(modal) = self.modal.take() {
+            self.modal_dropped(modal.origin, "closed");
+        }
+    }
+
     pub fn complete_modal_outcome(&mut self, outcome: ModalOutcome) {
         match outcome {
             ModalOutcome::None => {}
-            ModalOutcome::Redraw => self.request_redraw(),
+            ModalOutcome::Redraw => {
+                self.ask_history();
+                self.request_redraw();
+            }
+            ModalOutcome::History(command) => self.run_history_command(command),
             ModalOutcome::RequestPaste => self.paste_into_modal(),
             ModalOutcome::Cancelled { origin, reason } => {
                 self.modal = None;
@@ -6170,7 +6332,9 @@ impl AppCore {
         };
         if matches!(
             outcome,
-            ModalOutcome::Submitted { .. } | ModalOutcome::Cancelled { .. }
+            ModalOutcome::Submitted { .. }
+                | ModalOutcome::Cancelled { .. }
+                | ModalOutcome::History(_)
         ) {
             self.keys.swallow_release(event.key);
         }
@@ -7157,7 +7321,8 @@ impl AppCore {
             }
             Step::Waiting(HostRequest::Prompt(prompt)) => {
                 self.lua_prompts.push(task);
-                self.open_prompt(UiModal::prompt(ModalOrigin::Lua(task), prompt));
+                let modal = UiModal::prompt(ModalOrigin::Lua(task), prompt, &self.search_from());
+                self.open_prompt(modal);
             }
             Step::Waiting(
                 HostRequest::Wait(_) | HostRequest::OpenEvents(_) | HostRequest::NextEvent { .. },
@@ -7665,6 +7830,7 @@ impl AppCore {
             PasteTarget::Modal => {
                 let taken = self.modal.as_mut().is_some_and(|m| m.paste_text(&text));
                 if taken {
+                    self.ask_history();
                     self.request_redraw();
                 }
                 taken

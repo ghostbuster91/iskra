@@ -299,6 +299,7 @@
                 pkgs.gnugrep
                 pkgs.gnused
                 pkgs.openssh
+                pkgs.zsh
               ]
             }:$PATH
             export ISKRA_BIN_DIR=${pkg}/bin

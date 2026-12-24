@@ -839,9 +839,10 @@ impl Osc7501Scanner {
                     }
                     if pos > start {
                         let chunk = &bytes[start..pos];
-                        if self.kind == OscKind::Osc133C {
-                            // `OSC 133;C` carries no payload we use; skip buffering it.
-                        } else if matches!(self.kind, OscKind::Osc133A | OscKind::Osc133D) {
+                        if matches!(
+                            self.kind,
+                            OscKind::Osc133A | OscKind::Osc133C | OscKind::Osc133D
+                        ) {
                             // Keep the leading prefix (which carries the exit code) even when
                             // extra OSC 133 key=value metadata exceeds `MAX_OSC133_PAYLOAD_BYTES`.
                             let remaining = crate::osc133::MAX_OSC133_PAYLOAD_BYTES
@@ -930,7 +931,10 @@ impl Osc7501Scanner {
                 offset: end_offset,
             });
             out.push(if self.kind == OscKind::Osc133C {
-                TerminalEvent::CommandStarted { mark: None }
+                TerminalEvent::CommandStarted {
+                    mark: None,
+                    run: crate::osc133::run_of(&self.payload),
+                }
             } else {
                 TerminalEvent::PromptStarted { mark: None }
             });

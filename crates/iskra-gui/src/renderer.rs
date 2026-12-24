@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
+use iskra_config::{ChromeColors, ClickModifier, Config, HistoryScope, ThemePalette};
 use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
     WireImageLayer, WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
@@ -24,9 +24,10 @@ use wgpu::util::DeviceExt;
 use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
+use crate::history_search::HistorySearch;
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::inbox::{InboxHitbox, InboxInputMode, InboxItem, InboxState, mail_badge};
-use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
+use crate::palette::{ModalBounds, ModalHitbox, ModalKind, TextField, UiModal};
 use crate::pane_geom::{Area, PaneGeom};
 use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
@@ -2001,6 +2002,266 @@ impl GpuRenderer {
         instances.extend(glyphs.iter().map(Instance::glyph));
     }
 
+    /// The box a prompt filters its list with, `(x, y, width)` being its text line.
+    fn emit_filter_box(
+        instances: &mut Vec<Instance>,
+        text: &mut TextEngine,
+        colors: &ChromeColors,
+        (box_x, y, box_w): (f32, f32, f32),
+        (field, placeholder): (&TextField, Option<&str>),
+        glyphs: &mut Vec<PositionedGlyph>,
+    ) {
+        let m = text.metrics();
+        let box_h = m.height + 6.0;
+        instances.push(Instance::solid(
+            box_x,
+            y - 2.0,
+            box_w,
+            box_h,
+            colors.tab_bar_bg,
+        ));
+        let prompt_prefix = "> ";
+        let prefix_w = text.measure_label(prompt_prefix, true);
+        text.shape_label(
+            prompt_prefix,
+            (box_x + 8.0, y + 1.0),
+            true,
+            colors.active_border,
+            glyphs,
+        );
+        let query_x = box_x + 8.0 + prefix_w;
+        let query_cols = ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
+        if field.value.is_empty() {
+            if let Some(ph) = placeholder {
+                text.shape_label(
+                    &Self::truncate_chars(ph, query_cols),
+                    (query_x, y + 1.0),
+                    false,
+                    colors.overlay_muted_fg,
+                    glyphs,
+                );
+            }
+            instances.push(Instance::solid(
+                query_x,
+                y + 1.0,
+                2.0,
+                m.height,
+                colors.active_border,
+            ));
+        } else {
+            let chars: Vec<char> = field.value.chars().collect();
+            let win_start = field.cursor.saturating_sub(query_cols.saturating_sub(1));
+            let visible: String = chars.iter().skip(win_start).take(query_cols).collect();
+            let cursor_col = field.cursor.saturating_sub(win_start).min(query_cols);
+            let before: String = chars.iter().skip(win_start).take(cursor_col).collect();
+            let cursor_x = query_x + text.measure_label(&before, false);
+            text.shape_label(
+                &visible,
+                (query_x, y + 1.0),
+                false,
+                colors.overlay_body_fg,
+                glyphs,
+            );
+            instances.push(Instance::solid(
+                cursor_x.min(box_x + box_w - 6.0),
+                y + 1.0,
+                2.0,
+                m.height,
+                colors.active_border,
+            ));
+        }
+    }
+
+    /// The search of the command history. The card grows downwards for the whole text of the
+    /// selected entry, so the list stays where it is.
+    fn emit_history_search(
+        instances: &mut Vec<Instance>,
+        hitboxes: &mut SceneHitboxes,
+        text: &mut TextEngine,
+        colors: &ChromeColors,
+        (vw, vh): (f32, f32),
+        search: &HistorySearch,
+        glyphs: &mut Vec<PositionedGlyph>,
+    ) {
+        const MAX_ROWS: f32 = 14.0;
+        const MAX_PREVIEW: usize = 5;
+        let m = text.metrics();
+        let row_h = (m.height + 4.0).round();
+        let card_w = (vw * 0.75).clamp(400.0, 1100.0).min((vw - 24.0).max(240.0));
+        let card_x = ((vw - card_w) * 0.5).round();
+        let (left, right) = (card_x + 16.0, card_x + card_w - 16.0);
+        let max_cols = ((right - left) / m.width).floor().max(10.0) as usize;
+
+        // Age, duration and exit code, then the command.
+        let columns = [5.0, 6.0, 4.0].map(|cols: f32| cols * m.width);
+        let command_x = left + columns.iter().sum::<f32>() + m.width * 2.0;
+        let command_cols = ((right - command_x) / m.width).floor().max(4.0) as usize;
+        let preview = search.preview(command_cols, max_cols, MAX_PREVIEW);
+
+        let head_h = 12.0 + (m.height + 6.0) * 2.0 + m.height + 12.0;
+        let foot_h = 8.0 + (m.height + 4.0) * 3.0 + 6.0;
+        let room = (vh - 32.0 - head_h - foot_h - row_h * MAX_PREVIEW as f32) / row_h;
+        let visible = room.floor().clamp(3.0, MAX_ROWS) as usize;
+        let list_h = visible as f32 * row_h;
+        let card_h = head_h + list_h + foot_h + preview.len() as f32 * m.height;
+        let full_h = head_h + list_h + foot_h + MAX_PREVIEW as f32 * m.height;
+        let card_y = ((vh - full_h) * 0.3).round().max(8.0);
+        hitboxes.modal_bounds = ModalBounds {
+            card_x0: card_x,
+            card_y0: card_y,
+            card_x1: card_x + card_w,
+            card_y1: card_y + card_h,
+            active: true,
+        };
+        instances.push(Instance::rounded(
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            colors.overlay_bg,
+        ));
+        Self::emit_border(
+            instances,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            1.5,
+            colors.active_border,
+        );
+
+        let mut y = card_y + 12.0;
+        text.shape_label("History", (left, y), true, colors.overlay_title_fg, glyphs);
+        let counts = search.counts();
+        let counts_x = right - text.measure_label(&counts, false);
+        text.shape_label(
+            &counts,
+            (counts_x, y),
+            false,
+            colors.overlay_muted_fg,
+            glyphs,
+        );
+        y += m.height + 6.0;
+        let mut x = left;
+        for (label, searched) in search.scope_labels() {
+            let color = if searched {
+                colors.active_border
+            } else {
+                colors.overlay_muted_fg
+            };
+            let label = Self::truncate_chars(&label, 30);
+            text.shape_label(&label, (x, y), searched, color, glyphs);
+            x += text.measure_label(&label, searched) + m.width * 3.0;
+        }
+        y += m.height + 6.0;
+        Self::emit_filter_box(
+            instances,
+            text,
+            colors,
+            (card_x + 14.0, y, card_w - 28.0),
+            (&search.field, Some("Type to search…")),
+            glyphs,
+        );
+
+        let list_y = card_y + head_h;
+        if search.rows.is_empty() {
+            text.shape_label(
+                search.empty_message(),
+                (left, list_y + 2.0),
+                false,
+                colors.overlay_muted_fg,
+                glyphs,
+            );
+        }
+        let now_ms = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let first = (search.selected + 1).saturating_sub(visible);
+        for (index, row) in search.rows.iter().enumerate().skip(first).take(visible) {
+            let y = list_y + (index - first) as f32 * row_h;
+            let selected = index == search.selected;
+            hitboxes.modal_rows.push(ModalHitbox {
+                filtered_pos: index,
+                x0: card_x + 10.0,
+                x1: card_x + card_w - 10.0,
+                y0: y,
+                y1: y + row_h,
+            });
+            if selected {
+                instances.push(Instance::solid(
+                    card_x + 10.0,
+                    y,
+                    card_w - 20.0,
+                    row_h,
+                    colors.sidebar_item_selected_bg,
+                ));
+                instances.push(Instance::solid(
+                    card_x + 10.0,
+                    y + 2.0,
+                    2.5,
+                    row_h - 4.0,
+                    colors.active_border,
+                ));
+            }
+            let entry = &row.entry;
+            let failed = entry.exit.filter(|&code| code != 0);
+            let cells = [
+                (entry.age(now_ms), colors.overlay_muted_fg),
+                (entry.took(), colors.overlay_muted_fg),
+                (failed.map(|code| code.to_string()), colors.status_error),
+            ];
+            let mut end = left;
+            for ((cell, color), width) in cells.into_iter().zip(columns) {
+                end += width;
+                if let Some(cell) = cell {
+                    let x = end - text.measure_label(&cell, false);
+                    text.shape_label(&cell, (x, y + 2.0), false, color, glyphs);
+                }
+            }
+            let mut cols = command_cols;
+            let mut notes = Vec::new();
+            if entry.runs > 1 {
+                notes.push(format!("×{}", entry.runs));
+            }
+            if search.scope == HistoryScope::AllHosts {
+                notes.push(Self::truncate_chars(&row.host, 16));
+            }
+            if !notes.is_empty() {
+                let note = notes.join("  ");
+                let x = right - text.measure_label(&note, false);
+                text.shape_label(&note, (x, y + 2.0), false, colors.overlay_muted_fg, glyphs);
+                cols = cols.saturating_sub(note.chars().count() + 2);
+            }
+            text.shape_label(
+                &Self::truncate_chars(&entry.one_line(), cols),
+                (command_x, y + 2.0),
+                selected,
+                colors.overlay_body_fg,
+                glyphs,
+            );
+        }
+
+        let mut y = list_y + list_h + 8.0;
+        for line in &preview {
+            text.shape_label(line, (left, y), false, colors.overlay_body_fg, glyphs);
+            y += m.height;
+        }
+        let [entry_keys, list_keys] = search.hints();
+        let about = match &search.notice {
+            Some(notice) => (notice.clone(), colors.leader_bg),
+            None => (search.detail(), colors.overlay_body_fg),
+        };
+        for (line, color) in [
+            about,
+            (entry_keys, colors.overlay_muted_fg),
+            (list_keys, colors.overlay_muted_fg),
+        ] {
+            let line = Self::truncate_chars(&line, max_cols);
+            text.shape_label(&line, (left, y), false, color, glyphs);
+            y += m.height + 4.0;
+        }
+    }
+
     fn emit_border(
         instances: &mut Vec<Instance>,
         x: f32,
@@ -3798,6 +4059,15 @@ impl GpuRenderer {
                             &mut modal_glyphs,
                         );
                     }
+                    ModalKind::History(search) => Self::emit_history_search(
+                        &mut self.instances,
+                        &mut hitboxes,
+                        text,
+                        colors,
+                        (vw, vh),
+                        search,
+                        &mut modal_glyphs,
+                    ),
                     ModalKind::Pick(st) => {
                         let row_h = (m.height + 6.0).round();
                         let chrome_overhead = m.height * 3.8 + 26.0;
@@ -3870,72 +4140,14 @@ impl GpuRenderer {
                         );
                         y += m.height + 8.0;
 
-                        // Filter input box.
-                        let box_x = card_x + 14.0;
-                        let box_w = (card_w - 28.0).max(0.0);
-                        let box_h = m.height + 6.0;
-                        self.instances.push(Instance::solid(
-                            box_x,
-                            y - 2.0,
-                            box_w,
-                            box_h,
-                            colors.tab_bar_bg,
-                        ));
-                        let prompt_prefix = "> ";
-                        let prefix_w = text.measure_label(prompt_prefix, true);
-                        text.shape_label(
-                            prompt_prefix,
-                            (box_x + 8.0, y + 1.0),
-                            true,
-                            colors.active_border,
+                        Self::emit_filter_box(
+                            &mut self.instances,
+                            text,
+                            colors,
+                            (card_x + 14.0, y, (card_w - 28.0).max(0.0)),
+                            (&st.field, st.placeholder.as_deref()),
                             &mut modal_glyphs,
                         );
-                        let query_x = box_x + 8.0 + prefix_w;
-                        let query_cols =
-                            ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
-                        if st.field.value.is_empty() {
-                            if let Some(ref ph) = st.placeholder {
-                                text.shape_label(
-                                    &Self::truncate_chars(ph, query_cols),
-                                    (query_x, y + 1.0),
-                                    false,
-                                    colors.overlay_muted_fg,
-                                    &mut modal_glyphs,
-                                );
-                            }
-                            self.instances.push(Instance::solid(
-                                query_x,
-                                y + 1.0,
-                                2.0,
-                                m.height,
-                                colors.active_border,
-                            ));
-                        } else {
-                            let chars: Vec<char> = st.field.value.chars().collect();
-                            let win_start =
-                                st.field.cursor.saturating_sub(query_cols.saturating_sub(1));
-                            let visible: String =
-                                chars.iter().skip(win_start).take(query_cols).collect();
-                            let cursor_col =
-                                st.field.cursor.saturating_sub(win_start).min(query_cols);
-                            let before: String =
-                                chars.iter().skip(win_start).take(cursor_col).collect();
-                            let cursor_x = query_x + text.measure_label(&before, false);
-                            text.shape_label(
-                                &visible,
-                                (query_x, y + 1.0),
-                                false,
-                                colors.overlay_body_fg,
-                                &mut modal_glyphs,
-                            );
-                            self.instances.push(Instance::solid(
-                                cursor_x.min(box_x + box_w - 6.0),
-                                y + 1.0,
-                                2.0,
-                                m.height,
-                                colors.active_border,
-                            ));
-                        }
                         y += m.height + 12.0;
 
                         let list_bottom = card_y + card_h - m.height - 12.0;

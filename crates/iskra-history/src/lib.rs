@@ -146,7 +146,11 @@ pub struct Imported {
 }
 
 /// An open history.
-pub struct History(Connection);
+pub struct History {
+    db: Connection,
+    /// Of the last search.
+    candidates: Option<search::Candidates>,
+}
 
 impl History {
     /// Open the database at `path`, or create it, readable by the user only.
@@ -174,7 +178,10 @@ impl History {
         }
         check_format(&tx)?;
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self {
+            db,
+            candidates: None,
+        })
     }
 
     /// Record that a command starts.
@@ -239,20 +246,20 @@ impl History {
     /// Empty the write-ahead log, which still has what was deleted. False when another daemon was
     /// reading: try again later.
     pub fn erase_deleted(&mut self) -> Result<bool, Error> {
-        self.0.busy_timeout(ERASE_TIMEOUT)?;
+        self.db.busy_timeout(ERASE_TIMEOUT)?;
         let busy = self
-            .0
+            .db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 row.get::<_, i64>(0)
             });
-        self.0.busy_timeout(BUSY_TIMEOUT)?;
+        self.db.busy_timeout(BUSY_TIMEOUT)?;
         Ok(busy? == 0)
     }
 
     /// A newer daemon can change the database while this one has it open, so every write looks.
     fn write(&mut self) -> Result<Transaction<'_>, Error> {
         let tx = self
-            .0
+            .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_format(&tx)?;
         Ok(tx)
@@ -427,7 +434,7 @@ mod tests {
         drop((one, other));
 
         let runs = History::open(&dir.db())
-            .and_then(|h| h.search(&every_run(), 0))
+            .and_then(|mut h| h.search(&every_run(), 0))
             .expect("read");
         let runs: Vec<Run> = runs.into_iter().map(|found| found.run).collect();
         let of = |project, outcome| Run {
@@ -452,6 +459,13 @@ mod tests {
         history.start(&there).expect("start");
         let found = history.search(&every_run(), 0).expect("search");
         assert_eq!(found[0].run.command, there);
+        // What another daemon does shows in the next search, though the texts are kept.
+        assert_eq!(history.search(&every_run(), 0).expect("search"), found);
+        let mut other = History::open(&dir.db()).expect("open again");
+        other.delete("cargo test").expect("delete");
+        assert_eq!(history.search(&every_run(), 0).expect("search"), []);
+        other.start(&there).expect("start");
+        assert_eq!(history.search(&every_run(), 0).expect("search").len(), 1);
         assert_eq!(count(&dir.db(), "places"), 3);
     }
 
@@ -650,7 +664,7 @@ mod tests {
         // Another daemon in the middle of a search holds the log.
         let other = History::open(&dir.db()).expect("open again");
         other
-            .0
+            .db
             .execute_batch("BEGIN; SELECT * FROM runs;")
             .expect("read");
         assert_eq!(
@@ -659,7 +673,7 @@ mod tests {
         );
         assert!(!history.erase_deleted().expect("try"));
         assert!(on_disk());
-        other.0.execute_batch("COMMIT").expect("done reading");
+        other.db.execute_batch("COMMIT").expect("done reading");
         assert!(history.erase_deleted().expect("erase"));
         assert!(!on_disk());
         assert_eq!(history.search(&every_run(), 0).expect("search").len(), 1);

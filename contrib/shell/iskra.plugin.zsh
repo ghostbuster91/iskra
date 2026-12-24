@@ -7,12 +7,14 @@
 #
 #   OSC 133;A        prompt starts          (precmd)
 #   OSC 133;B        command input starts   (zle line-init, i.e. after the prompt is drawn)
-#   OSC 133;C        command output starts  (preexec)
+#   OSC 133;C        command output starts  (preexec; `;iskra=<id>` when the history has the command)
 #   OSC 133;D;<rc>   command finished       (next precmd, with the exit status)
 #   OSC 7            cwd as file://host/path (on load and on every directory change)
 #
 # Inside iskra it also reports each command for the history (ADR-0038), over the socket in
 # $ISKRA_HISTORY and not in the terminal's output. One typed with a space in front is not reported.
+# Ctrl+R searches that history in the window (the widget `iskra-history`), unless something else than
+# zsh's own search is bound to it. To keep zsh's: bindkey '^R' .history-incremental-search-backward
 #
 # iskra loads it by itself into the zsh a pane starts (`[terminal] shell_integration`). Load it from
 # .zshrc for the shells iskra does not start: over ssh, in a container, after `exec zsh`, in another
@@ -27,8 +29,8 @@
 [[ "$TERM" == (dumb|linux) ]] && return 0
 # Loaded once, but over an older copy: /etc/zshrc can have that of an installed iskra while a newer
 # daemon brings its own. Raise the number when the hooks change.
-(( ${_ISKRA_ZSH_LOADED:-0} >= 2 )) && return 0
-typeset -g _ISKRA_ZSH_LOADED=2
+(( ${_ISKRA_ZSH_LOADED:-0} >= 3 )) && return 0
+typeset -g _ISKRA_ZSH_LOADED=3
 typeset -gi _iskra_cmd_running=0
 # The id of the command that was reported as started. Empty when there is none.
 typeset -g _iskra_reported=
@@ -64,11 +66,36 @@ _iskra_precmd() {
 
 _iskra_preexec() {
   _iskra_cmd_running=1
-  printf '\e]133;C\a'
   # `$1` is the line as typed. Nobody types one this long.
-  (( _iskra_reports && ${#1} <= 16384 )) && [[ -n $1 && $1 != ' '* ]] || return 0
+  if (( ! _iskra_reports || ${#1} > 16384 )) || [[ -z $1 || $1 == ' '* ]]; then
+    printf '\e]133;C\a'
+    return 0
+  fi
   _iskra_reported=$$.${(j:.:)epochtime[@]}
+  # The id leads from the entry in the history to this command's output.
+  printf '\e]133;C;iskra=%s\a' $_iskra_reported
   _iskra_report start $_iskra_reported "${ISKRA_PANE-}" "$PWD" "$1"
+}
+
+# Search the history in the window, with what is on the line, and put the command chosen there.
+_iskra_history() {
+  emulate -L zsh
+  local REPLY answer= text=
+  # Not at a continuation prompt, where only the last line could be replaced.
+  if (( _iskra_reports )) && [[ $CONTEXT == start ]] && zsocket $ISKRA_HISTORY 2>/dev/null; then
+    local fd=$REPLY
+    local -a request=(search ${epochtime[1]}000 "${ISKRA_PANE-}" "$PWD" "$BUFFER" '')
+    print -rnu $fd -- "${(pj:\0:)request}" 2>/dev/null
+    # The daemon answers when the user has chosen, and hangs up at once if no window can ask.
+    IFS= read -rd '' -u $fd answer && [[ $answer == take ]] &&
+      IFS= read -rd '' -u $fd text
+    exec {fd}>&-
+  fi
+  case $answer in
+    (take) BUFFER=$text CURSOR=${#text} ;;
+    (cancelled) ;;
+    (*) zle .history-incremental-search-backward ;;
+  esac
 }
 
 _iskra_line_init() {
@@ -108,5 +135,20 @@ chpwd_functions=(${chpwd_functions:#_iskra_report_cwd} _iskra_report_cwd)
 
 autoload -Uz add-zle-hook-widget
 add-zle-hook-widget line-init _iskra_line_init
+
+if (( _iskra_reports )); then
+  zle -N iskra-history _iskra_history
+  # Only over what zsh binds by itself.
+  [[ $(bindkey -M emacs '^R') != *' history-incremental-search-backward' ]] ||
+    bindkey -M emacs '^R' iskra-history
+  [[ $(bindkey -M viins '^R') != *' '(redisplay|history-incremental-search-backward) ]] ||
+    bindkey -M viins '^R' iskra-history
+fi
+
+# A split opened from the history starts with that command on its line.
+if [[ -n ${ISKRA_PREFILL-} ]]; then
+  print -rz -- "$ISKRA_PREFILL"
+  unset ISKRA_PREFILL
+fi
 
 _iskra_report_cwd

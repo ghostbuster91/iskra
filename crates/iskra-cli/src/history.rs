@@ -260,45 +260,20 @@ fn entry_json(e: &WireHistoryEntry) -> Value {
         "duration_ms": e.duration_ms,
         "exit": e.exit,
         "runs": e.runs,
+        "pane": e.output.as_ref().map(|o| o.pane.0),
     })
 }
 
 /// How long ago, how long it took, the exit code of one that failed, and the command.
 fn row(e: &WireHistoryEntry, now_ms: i64) -> String {
-    let age = e
-        .started_ms
-        .map(|started| in_one_unit((now_ms - started).max(0)))
-        .unwrap_or_default();
-    let took = e.duration_ms.map(in_one_unit).unwrap_or_default();
+    let age = e.age(now_ms).unwrap_or_default();
+    let took = e.took().unwrap_or_default();
     let exit = match e.exit {
         None | Some(0) => format!("{:>3}", ""),
         // Padded before it is colored: the escape sequences have a width for `format!`.
         Some(code) => format!("\x1b[31m{:>3}\x1b[0m", code),
     };
-    format!("{age:>4}  {took:>5}  {exit}  {}\n", printable(&e.text))
-}
-
-/// `850ms`, `12s`, `5m`, `3h`, `40d`.
-fn in_one_unit(ms: i64) -> String {
-    let seconds = ms / 1000;
-    match seconds {
-        0 => format!("{ms}ms"),
-        1..60 => format!("{seconds}s"),
-        60..3600 => format!("{}m", seconds / 60),
-        3600..86_400 => format!("{}h", seconds / 3600),
-        _ => format!("{}d", seconds / 86_400),
-    }
-}
-
-/// `text` on one line, with nothing in it a terminal would act on.
-fn printable(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            let escaped = c.is_control().then(|| c.escape_default());
-            let plain = (!c.is_control()).then_some(c);
-            escaped.into_iter().flatten().chain(plain)
-        })
-        .collect()
+    format!("{age:>4}  {took:>5}  {exit}  {}\n", e.one_line())
 }
 
 fn imported_text(done: &WireHistoryImport) -> String {
@@ -412,6 +387,7 @@ mod tests {
             exit: Some(2),
             runs: 1,
             score: 0,
+            output: None,
         };
         assert_eq!(
             row(&entry, 3 * 3600 * 1000 + 1_000),

@@ -533,10 +533,13 @@ impl AppCore {
             | PendingRequest::Close(s, _)
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
-            | PendingRequest::SetSessionCwd(s) => *s != server,
+            | PendingRequest::SetSessionCwd(s)
+            | PendingRequest::SearchHistory(s) => *s != server,
             PendingRequest::Open(id, _) => self.open_flows.contains_key(id),
             _ => true,
         });
+        // A search does not wait for it.
+        self.ask_history();
     }
 
     /// `iskra remote <host> --detach --batch` finished for `server`: connect to its forward, or

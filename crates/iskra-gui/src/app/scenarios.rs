@@ -14,6 +14,7 @@ use iskra_server::testing::{TestHome, TestServer};
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
 use crate::flash::{FlashMode, HintAction};
+use crate::history_search::HistorySearch;
 use crate::inbox::InboxItem;
 use crate::input::InputMods;
 use crate::notify::Urgency;
@@ -2888,7 +2889,7 @@ fn ctrl_u_clears_a_prefilled_prompt_wherever_the_cursor_is() {
     let mut h = Harness::start("ctrl_u_clears_a_prefilled_prompt_wherever_the_cursor_is");
     let prompt = |h: &Harness| match &h.core().modal.as_ref().expect("a prompt").kind {
         ModalKind::Input(st) => (st.field.value.clone(), st.footer()),
-        ModalKind::Pick(_) => panic!("expected a text prompt"),
+        ModalKind::Pick(_) | ModalKind::History(_) => panic!("expected a text prompt"),
     };
     run_from_palette(&mut h, "rename tab", "Tab: Rename Tab");
     h.wait_until("the rename prompt", |core, _| {
@@ -2929,7 +2930,7 @@ fn a_prompt_that_needs_an_answer_stays_open_when_confirmed_blank() {
     h.wait_until("the prompt", |core, _| core.modal.as_ref().map(|_| ()));
     let footer = |h: &Harness| match &h.core().modal.as_ref().expect("the prompt").kind {
         ModalKind::Input(st) => st.footer(),
-        ModalKind::Pick(_) => panic!("expected a text prompt"),
+        ModalKind::Pick(_) | ModalKind::History(_) => panic!("expected a text prompt"),
     };
 
     h.key("ctrl+u");
@@ -2997,7 +2998,7 @@ fn a_notification_that_has_gone_is_read_back_and_copied_from_the_history() {
                     .map(|o| o.label.clone())
                     .collect::<Vec<_>>(),
             ),
-            ModalKind::Input(_) => None,
+            ModalKind::Input(_) | ModalKind::History(_) => None,
         }
     });
     assert_eq!(rows, vec!["CI: tests passed".to_string(), long.to_string()]);
@@ -4892,6 +4893,196 @@ fn zsh_reports_its_commands_with_no_setup() {
         })
     });
     assert_eq!(summary, "Command failed (exit 3)");
+}
+
+/// The search of the command history, when it shows the answer to what is typed.
+fn history_search(core: &super::AppCore) -> Option<&HistorySearch> {
+    match &core.modal.as_ref()?.kind {
+        ModalKind::History(search) => search.is_current().then_some(search),
+        _ => None,
+    }
+}
+
+fn history_rows(h: &mut Harness) -> Vec<String> {
+    h.wait_until("the history search", |core, _| {
+        let rows = &history_search(core)?.rows;
+        Some(rows.iter().map(|r| r.entry.text.clone()).collect())
+    })
+}
+
+/// Wait until the search lists exactly `want`.
+fn wait_history(h: &mut Harness, want: &[&str]) {
+    h.wait_until(&format!("the history to list {want:?}"), |core, _| {
+        let rows = &history_search(core)?.rows;
+        rows.iter()
+            .map(|r| r.entry.text.as_str())
+            .eq(want.iter().copied())
+            .then_some(())
+    });
+}
+
+#[test]
+fn ctrl_r_searches_the_history_in_the_window() {
+    let home = TestHome::with(&[
+        (".zshrc", "PS1='$ '\nbindkey -e\n"),
+        ("repo/.git/HEAD", "ref: refs/heads/main\n"),
+        ("repo/lib/x", ""),
+        ("other/x", ""),
+    ]);
+    let mut h = Harness::start_with_zsh("ctrl_r_searches_the_history_in_the_window", &home, "");
+    let dir = home.path().display().to_string();
+    for line in [
+        format!("cd {dir}/other"),
+        "echo out of the repository".to_string(),
+        format!("cd {dir}/repo/lib"),
+        "print -l line-{1..60}".to_string(),
+        "echo 'two\nlines'".to_string(),
+        "(exit 3)".to_string(),
+        format!("cd {dir}/repo"),
+        "echo checkout main".to_string(),
+    ] {
+        h.type_text(&format!("{line}\n"));
+        h.wait_prompt();
+    }
+
+    // It opens on the project, with what is on the line, and Enter only changes the line.
+    h.type_text("eco main");
+    h.key("ctrl+r");
+    wait_history(&mut h, &["echo checkout main"]);
+    h.key("enter");
+    h.wait_until("the command on the line", |core, _| {
+        core.modal.is_none().then_some(())
+    });
+    h.wait_screen("the command on the line", |s| {
+        s.trim_end().ends_with("$ echo checkout main")
+    });
+
+    // Cancelling leaves the line alone.
+    h.key("ctrl+r");
+    assert_eq!(history_rows(&mut h), ["echo checkout main"]);
+    h.key("escape");
+    h.type_text(" again\n");
+    h.wait_line("checkout main again");
+
+    // From the project to the directory, the session, the host and back; and what failed.
+    h.key("ctrl+r");
+    let project = history_rows(&mut h);
+    assert!(project.contains(&"(exit 3)".to_string()), "{project:?}");
+    assert!(!project.contains(&"echo out of the repository".to_string()));
+    h.key("ctrl+r");
+    let in_dir = history_rows(&mut h);
+    assert_eq!(in_dir[0], "echo checkout main again");
+    h.key("ctrl+r");
+    let session = history_rows(&mut h);
+    assert!(session.contains(&"echo out of the repository".to_string()));
+    h.key("ctrl+r");
+    assert_eq!(history_rows(&mut h).len(), session.len());
+    h.key("ctrl+r");
+    assert_eq!(history_rows(&mut h), project);
+    h.key("alt+f");
+    wait_history(&mut h, &["(exit 3)"]);
+    h.key("alt+f");
+
+    // To the output of a command that has left the screen.
+    h.type_text("line");
+    h.wait_until("the listing", |core, _| {
+        let rows = &history_search(core)?.rows;
+        (rows.len() == 2).then_some(())
+    });
+    h.key("backspace");
+    h.type_text("e-");
+    wait_history(&mut h, &["print -l line-{1..60}"]);
+    h.key("alt+o");
+    h.wait_screen("its output", |s| {
+        s.contains("print -l line-") && s.contains("\nline-1")
+    });
+    // The shell got its line back, and keys go to it.
+    h.type_text("echo back\n");
+    h.wait_line("back");
+
+    // A split where the command ran, with the command on its prompt; several lines are kept.
+    h.type_text("two");
+    h.key("ctrl+r");
+    wait_history(&mut h, &["echo 'two\nlines'"]);
+    h.key("alt+s");
+    let split = h.wait_until("the split", |core, _| {
+        let panes = &core.layout.as_ref()?.panes;
+        (panes.len() == 2).then_some(core.focused_pane?)
+    });
+    h.wait_pane(split, "the command on its prompt", |s| {
+        s.contains("$ echo 'two") && s.contains("lines'")
+    });
+    h.key("enter");
+    h.wait_pane(split, "its output", |s| s.contains("\ntwo"));
+    h.type_text("echo in ${PWD##*/} -$ISKRA_PREFILL-\n");
+    h.wait_pane(split, "where it is", |s| s.contains("in lib --"));
+
+    // Deleting takes the key twice.
+    h.type_text("cekout");
+    h.key("ctrl+r");
+    assert_eq!(history_rows(&mut h).len(), 2);
+    h.key("alt+d");
+    h.key("down");
+    h.key("up");
+    assert_eq!(history_rows(&mut h).len(), 2);
+    let gone = history_rows(&mut h)[0].clone();
+    h.key("alt+d");
+    h.key("alt+d");
+    h.wait_until("one to be gone", |core, _| {
+        let search = history_search(core)?;
+        (search.rows.len() == 1 && search.rows[0].entry.text != gone).then_some(())
+    });
+    let left = history_rows(&mut h)[0].clone();
+    h.key("alt+c");
+    h.wait_until("the copy", |core, effects| {
+        let copied = effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::SetClipboard(text) if *text == left));
+        (copied && core.modal.is_none()).then_some(())
+    });
+}
+
+#[test]
+fn a_history_search_covers_every_connected_host() {
+    let home = TestHome::with(&[(".zshrc", "PS1='$ '\nbindkey -v\n")]);
+    let mut h = Harness::start_with_zsh("a_history_search_covers_every_connected_host", &home, "");
+    let there = h.add_host_server("there");
+    // What the shell of that host reports.
+    let report = |id: u32, text: &str| {
+        let socket = there.socket().with_extension("history");
+        let mut shell = std::os::unix::net::UnixStream::connect(socket).expect("connect");
+        let report = format!("start\0{}\0{id}\0\0/srv\0{text}", 1000 * id);
+        std::io::Write::write_all(&mut shell, report.as_bytes()).expect("report");
+    };
+    report(1, "echo remote one");
+    report(2, "echo remote two");
+    h.core_mut().connect_host("there");
+    h.wait_until("the host", |core, _| {
+        (core.servers.up().len() == 2).then_some(())
+    });
+    h.type_text("echo local one\n");
+    h.wait_line("local one");
+
+    // This host is the scope after the last.
+    h.edit_config("[history]\nscope = \"host\"\n");
+    h.type_text("one");
+    h.key("ctrl+r");
+    wait_history(&mut h, &["echo local one"]);
+    h.key("ctrl+r");
+    h.wait_until("both hosts", |core, _| {
+        let hosts = history_search(core)?.rows.iter().map(|r| r.host.as_str());
+        hosts.eq(["this machine", "there"]).then_some(())
+    });
+    h.key("down");
+    h.key("alt+o");
+    h.wait_until("why not", |core, _| {
+        let notice = history_search(core)?.notice.as_deref()?;
+        (notice == "That entry is of another host").then_some(())
+    });
+    h.key("enter");
+    h.wait_screen("the command of the other host", |s| {
+        s.trim_end().ends_with("$ echo remote one")
+    });
 }
 
 /// A reboot under a running agent: its pane is back in the same conversation, started by the

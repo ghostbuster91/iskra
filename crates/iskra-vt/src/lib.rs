@@ -693,9 +693,11 @@ pub enum TerminalEvent {
     },
     /// Shell integration mark that a command starts running (`OSC 133;C[;...] ST/BEL`). `mark`
     /// tracks the cursor's row at that point, usually the one below the command line; the
-    /// consumer releases it.
+    /// consumer releases it. `run` is what iskra's shell integration calls this run of a command
+    /// (`iskra=<id>`).
     CommandStarted {
         mark: Option<MarkId>,
+        run: Option<String>,
     },
     /// Shell integration command-finished mark (`OSC 133;D[;<exit_code>] ST/BEL`).
     CommandFinished {
@@ -1958,7 +1960,7 @@ impl Terminal {
                     TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })
                     | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. })
                     | TerminalEvent::PromptStarted { mark: slot }
-                    | TerminalEvent::CommandStarted { mark: slot },
+                    | TerminalEvent::CommandStarted { mark: slot, .. },
                 ) => {
                     *slot = mark;
                     true

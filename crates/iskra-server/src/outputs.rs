@@ -211,7 +211,9 @@ mod tests {
         // The server takes the events and with them the marks they hold.
         for event in term.take_events() {
             if let TerminalEvent::PromptStarted { mark: Some(mark) }
-            | TerminalEvent::CommandStarted { mark: Some(mark) } = event
+            | TerminalEvent::CommandStarted {
+                mark: Some(mark), ..
+            } = event
             {
                 term.release_mark(mark);
             }

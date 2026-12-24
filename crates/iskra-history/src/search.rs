@@ -1,7 +1,7 @@
 //! Finding commands.
 
 use iskra_fuzzy::Pattern;
-use rusqlite::{ToSql, params_from_iter};
+use rusqlite::{Connection, ToSql, params_from_iter};
 
 use crate::{Error, History, NewRun, Outcome, Run, RunId};
 
@@ -39,12 +39,22 @@ pub struct Query {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
+    pub id: RunId,
     /// The latest one of the runs looked at.
     pub run: Run,
     /// How many of those have this text.
     pub runs: u32,
     /// Comparable with those of other histories.
     pub score: i32,
+}
+
+/// The texts of one scope, kept from one search to the next: a search is repeated with every letter
+/// typed.
+pub(crate) struct Candidates {
+    query: Query,
+    /// Of the database when they were read, see [`History::version`].
+    version: (i64, u64),
+    list: Vec<Candidate>,
 }
 
 struct Candidate {
@@ -55,12 +65,23 @@ struct Candidate {
 }
 
 impl History {
-    /// The runs that match best at `now_ms`, best first. With no words the newest first.
-    pub fn search(&self, query: &Query, now_ms: i64) -> Result<Vec<Found>, Error> {
+    /// The runs that match best at `now_ms`, best first. With no words the newest first. Keeps the
+    /// texts it looked at in memory until [`Self::forget`].
+    pub fn search(&mut self, query: &Query, now_ms: i64) -> Result<Vec<Found>, Error> {
+        let version = self.version()?;
+        let candidates = match self.candidates.take() {
+            Some(last) if last.version == version && last.query.same_runs(query) => last,
+            _ => Candidates {
+                query: query.clone(),
+                version,
+                list: self.candidates(query)?,
+            },
+        };
+        let candidates = self.candidates.insert(candidates);
         let pattern = Pattern::new(&query.words);
-        let mut found: Vec<(i32, Candidate)> = self
-            .candidates(query)?
-            .into_iter()
+        let mut found: Vec<(i32, &Candidate)> = candidates
+            .list
+            .iter()
             .filter_map(|c| {
                 let score = pattern.score(start_of(&c.text), None)?;
                 Some((score + recency(c.started_ms, now_ms), c))
@@ -76,12 +97,26 @@ impl History {
             .map(|(score, c)| {
                 let runs = c.runs;
                 Ok(Found {
-                    run: self.run(c)?,
+                    id: c.id,
+                    run: run(&self.db, c)?,
                     runs,
                     score,
                 })
             })
             .collect()
+    }
+
+    /// Free the texts that [`Self::search`] keeps.
+    pub fn forget(&mut self) {
+        self.candidates = None;
+    }
+
+    /// Changes with every write to the database, by another daemon or by this one.
+    fn version(&self) -> Result<(i64, u64), Error> {
+        let others = self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok((others, self.db.total_changes()))
     }
 
     fn candidates(&self, query: &Query) -> Result<Vec<Candidate>, Error> {
@@ -121,7 +156,7 @@ impl History {
         } else {
             ("max(started)", "count(*)", "GROUP BY command")
         };
-        let mut statement = self.0.prepare(&format!(
+        let mut statement = self.db.prepare(&format!(
             "SELECT run, text, started, runs
              FROM (SELECT id AS run, command, {started} AS started, {runs} AS runs
                    FROM runs {conditions} {group})
@@ -137,31 +172,40 @@ impl History {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
 
-    fn run(&self, candidate: Candidate) -> Result<Run, Error> {
-        let run = self.0.query_row(
-            "SELECT dir, project, session, ms, exit, host FROM runs JOIN places ON places.id = place
-             WHERE runs.id = ?1",
-            [candidate.id.0],
-            |row| {
-                Ok(Run {
-                    command: NewRun {
-                        text: candidate.text,
-                        host: row.get(5)?,
-                        dir: row.get(0)?,
-                        project: row.get(1)?,
-                        session: row.get(2)?,
-                        started_ms: candidate.started_ms,
-                    },
-                    outcome: match (row.get(3)?, row.get(4)?) {
-                        (Some(duration_ms), Some(exit)) => Some(Outcome { duration_ms, exit }),
-                        _ => None,
-                    },
-                })
-            },
-        )?;
-        Ok(run)
+impl Query {
+    /// Whether `other` looks at the same runs, whatever it finds in them.
+    fn same_runs(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.failed == other.failed
+            && self.every_run == other.every_run
     }
+}
+
+fn run(db: &Connection, candidate: &Candidate) -> Result<Run, Error> {
+    let run = db.query_row(
+        "SELECT dir, project, session, ms, exit, host FROM runs JOIN places ON places.id = place
+             WHERE runs.id = ?1",
+        [candidate.id.0],
+        |row| {
+            Ok(Run {
+                command: NewRun {
+                    text: candidate.text.clone(),
+                    host: row.get(5)?,
+                    dir: row.get(0)?,
+                    project: row.get(1)?,
+                    session: row.get(2)?,
+                    started_ms: candidate.started_ms,
+                },
+                outcome: match (row.get(3)?, row.get(4)?) {
+                    (Some(duration_ms), Some(exit)) => Some(Outcome { duration_ms, exit }),
+                    _ => None,
+                },
+            })
+        },
+    )?;
+    Ok(run)
 }
 
 fn start_of(text: &str) -> &str {

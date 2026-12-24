@@ -68,6 +68,7 @@ impl ClientMsg {
             Self::ScrollTop { .. } => "ScrollTop",
             Self::ScrollBottom { .. } => "ScrollBottom",
             Self::ScrollToRow { .. } => "ScrollToRow",
+            Self::ScrollToRun { .. } => "ScrollToRun",
             Self::SearchScrollback { .. } => "SearchScrollback",
             Self::ExtractRange { .. } => "ExtractRange",
             Self::JumpTo { .. } => "JumpTo",

@@ -158,7 +158,38 @@ code ([ADR-0038](adr/0038-command-history.md)). zsh keeps its own history as bef
 - Commands typed in an `ssh` or a container are not recorded. Those in a session of `iskra remote`
   are, on that host.
 
-`iskra history` finds them, best match first, or the newest when you give no words:
+**Search with `Ctrl+R`.** The window opens a search with what is on your line, over the commands of this
+project, or of this directory outside a repository. Every word has to match, in any order, and its
+letters can have others between them: `gco main` finds `git checkout main`, `'main` only these letters
+together. `Enter` puts the selected command on your prompt, where you can still change it; `Escape`
+leaves the line as it was. Nothing runs before you press `Enter` in the shell.
+
+| Key | In the search |
+| --- | --- |
+| `Ctrl+R` | Next scope: project, directory, session, this host, all connected hosts |
+| `Alt+F` | Only commands that failed |
+| `Alt+E` | Every run instead of one row for the same text |
+| `Alt+S` | Open a split in the directory it ran in, with the command on its prompt |
+| `Alt+O` | Go to its output, while its pane is open and still has it |
+| `Alt+C` | Copy it |
+| `Alt+D`, twice | Delete every run of it |
+
+An entry of another host can be put on the prompt and copied. The keys and the first scope can be set:
+
+```toml
+[history]
+scope = "session"     # "project" (default), "directory", "session", "host" or "all_hosts"
+
+[history.keys]
+failed = "ctrl+x"     # also: scope, every_run, split, output, copy, delete
+```
+
+`Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. Bind the search
+to any key with `bindkey '^R' iskra-history`, and keep zsh's own with
+`bindkey '^R' .history-incremental-search-backward`, both in `.zshrc`. zsh's own search also opens when
+no window shows the pane's session, at a continuation prompt, and with `enabled = false`.
+
+**`iskra history`** finds them in a shell, best match first, or the newest when you give no words:
 
 ```bash
 iskra history gco main            # every word has to match; the letters of one can have others between them

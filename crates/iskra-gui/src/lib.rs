@@ -12,6 +12,7 @@ pub mod copymode;
 pub mod custom_shader;
 pub mod flash;
 pub mod focus_history;
+pub mod history_search;
 pub mod images;
 pub mod inbox;
 pub mod input;

@@ -471,7 +471,7 @@ fn mods_match(spec: ModSpec, mods: &InputMods) -> bool {
         && spec.logo == mods.logo
 }
 
-fn matches_chord(chord: &KeyChord, key: Key, mods: &InputMods) -> bool {
+pub(crate) fn matches_chord(chord: &KeyChord, key: Key, mods: &InputMods) -> bool {
     mods_match(chord.mods, mods) && key_to_config_token(key) == Some(chord.key.as_str())
 }
 

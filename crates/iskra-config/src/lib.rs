@@ -667,8 +667,7 @@ impl Default for TerminalConfig {
     }
 }
 
-/// `[projects]`: directory roots for the project session picker (`iskra projects` / `open_project`).
-/// `[history]`: the history of shell commands the daemon keeps (ADR-0038).
+/// `[history]`: which shell commands the daemon records (ADR-0038).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryConfig {
     pub enabled: bool,
@@ -685,6 +684,65 @@ impl Default for HistoryConfig {
     }
 }
 
+/// Which commands a search of the history looks at, from the fewest to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryScope {
+    /// The repository, or the directory outside of one.
+    Project,
+    Directory,
+    Session,
+    /// The machine the shell runs on.
+    Host,
+    /// Every host the window is connected to.
+    AllHosts,
+}
+
+/// `[history] scope` and `[history.keys]`: how the window searches the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySearchConfig {
+    /// The one a search starts with.
+    pub scope: HistoryScope,
+    pub keys: HistoryKeys,
+}
+
+/// The keys of a search. The others are those of every prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryKeys {
+    pub scope: KeyChord,
+    pub failed: KeyChord,
+    pub every_run: KeyChord,
+    pub split: KeyChord,
+    pub output: KeyChord,
+    pub copy: KeyChord,
+    pub delete: KeyChord,
+}
+
+impl Default for HistorySearchConfig {
+    fn default() -> Self {
+        let chord = |ctrl: bool, key: &str| KeyChord {
+            mods: ModSpec {
+                ctrl,
+                alt: !ctrl,
+                ..ModSpec::default()
+            },
+            key: key.to_string(),
+        };
+        Self {
+            scope: HistoryScope::Project,
+            keys: HistoryKeys {
+                scope: chord(true, "r"),
+                failed: chord(false, "f"),
+                every_run: chord(false, "e"),
+                split: chord(false, "s"),
+                output: chord(false, "o"),
+                copy: chord(false, "c"),
+                delete: chord(false, "d"),
+            },
+        }
+    }
+}
+
+/// `[projects]`: directory roots for the project session picker (`iskra projects` / `open_project`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectsConfig {
     /// Parent directories scanned for projects (`~` and `$VAR` expanded).
@@ -922,6 +980,7 @@ pub struct Config {
     pub worktree: WorktreeConfig,
     pub projects: ProjectsConfig,
     pub history: HistoryConfig,
+    pub history_search: HistorySearchConfig,
     pub remote: RemoteConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
     /// `[commands.*]`, sorted by name.
@@ -952,6 +1011,7 @@ impl Default for Config {
             worktree: WorktreeConfig::default(),
             projects: ProjectsConfig::default(),
             history: HistoryConfig::default(),
+            history_search: HistorySearchConfig::default(),
             remote: RemoteConfig::default(),
             layouts: BTreeMap::new(),
             commands: Vec::new(),
@@ -1226,7 +1286,12 @@ impl Config {
                         warnings.push("`history` must be a table".to_string());
                         continue;
                     };
-                    parse_history_section(tbl, &mut cfg.history, &mut warnings);
+                    parse_history_section(
+                        tbl,
+                        &mut cfg.history,
+                        &mut cfg.history_search,
+                        &mut warnings,
+                    );
                 }
                 "remote" => {
                     let Some(tbl) = value.as_table() else {
@@ -2383,6 +2448,7 @@ fn parse_worktree_section(
 fn parse_history_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut HistoryConfig,
+    search: &mut HistorySearchConfig,
     warnings: &mut Vec<String>,
 ) {
     for (k, v) in tbl {
@@ -2396,7 +2462,54 @@ fn parse_history_section(
                     out.ignore = items;
                 }
             }
+            "scope" => {
+                search.scope = match v.as_str() {
+                    Some("project") => HistoryScope::Project,
+                    Some("directory") => HistoryScope::Directory,
+                    Some("session") => HistoryScope::Session,
+                    Some("host") => HistoryScope::Host,
+                    Some("all_hosts") => HistoryScope::AllHosts,
+                    _ => {
+                        warnings.push(
+                            "`history.scope` must be \"project\", \"directory\", \"session\", \"host\" or \"all_hosts\""
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                }
+            }
+            "keys" => match v.as_table() {
+                Some(tbl) => parse_history_keys(tbl, &mut search.keys, warnings),
+                None => warnings.push("`history.keys` must be a table".to_string()),
+            },
             other => warnings.push(format!("unknown key `history.{other}`")),
+        }
+    }
+}
+
+fn parse_history_keys(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut HistoryKeys,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        let slot = match k.as_str() {
+            "scope" => &mut out.scope,
+            "failed" => &mut out.failed,
+            "every_run" => &mut out.every_run,
+            "split" => &mut out.split,
+            "output" => &mut out.output,
+            "copy" => &mut out.copy,
+            "delete" => &mut out.delete,
+            other => {
+                warnings.push(format!("unknown key `history.keys.{other}`"));
+                continue;
+            }
+        };
+        match v.as_str().map(parse_key_chord) {
+            Some(Ok(chord)) => *slot = chord,
+            Some(Err(e)) => warnings.push(format!("`history.keys.{k}`: {e}")),
+            None => warnings.push(format!("`history.keys.{k}` must be a string")),
         }
     }
 }
@@ -3377,6 +3490,10 @@ default_dir = "~/work"
 [history]
 enabled = false
 ignore = ["*--password*"]
+scope = "session"
+
+[history.keys]
+failed = "ctrl+x"
 
 [keys.leader_bindings]
 O = "open_project"
@@ -3408,14 +3525,18 @@ R = "set_session_cwd"
         assert!(!back.restore_sessions);
         assert_eq!(back.history, cfg.history);
         assert!(!back.history.enabled);
+        assert_eq!(cfg.history_search.scope, HistoryScope::Session);
+        let keys = &cfg.history_search.keys;
+        assert_eq!(keys.failed.display_label(), "Ctrl+x");
+        assert_eq!(keys.scope.display_label(), "Ctrl+r");
         assert_eq!(back.history.ignore, ["*--password*"]);
         assert!(Config::default().history.enabled, "on by default");
 
         let (_, bad_warnings) = Config::parse_toml(
-            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n[history]\nenabled = 1\nignore = \"ls\"\n",
+            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n[history]\nenabled = 1\nignore = \"ls\"\nscope = 1\n[history.keys]\nfailed = \"hyper+x\"\n",
         )
         .unwrap();
-        assert_eq!(bad_warnings.len(), 6, "{bad_warnings:?}");
+        assert_eq!(bad_warnings.len(), 8, "{bad_warnings:?}");
     }
 
     #[test]

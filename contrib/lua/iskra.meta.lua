@@ -201,6 +201,17 @@
 ---@class iskra.HistoryConfig
 ---@field enabled? boolean Record the commands typed in zsh. Default true.
 ---@field ignore? string[] Commands not to record: `*` is any text, `?` one character, over the whole command.
+---@field scope? "project"|"directory"|"session"|"host"|"all_hosts" What a search (`Ctrl+R`) looks at first. Default "project".
+---@field keys? iskra.HistoryKeys
+
+---@class iskra.HistoryKeys Keys of the search.
+---@field scope? string The next scope. Default "ctrl+r".
+---@field failed? string Only what failed. Default "alt+f".
+---@field every_run? string Every run, or one row for each command. Default "alt+e".
+---@field split? string Open a split in the directory it ran in. Default "alt+s".
+---@field output? string Go to its output. Default "alt+o".
+---@field copy? string Default "alt+c".
+---@field delete? string Default "alt+d".
 
 ---@class iskra.Layout
 ---@field panes iskra.LayoutPane[]

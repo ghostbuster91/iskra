@@ -79,3 +79,9 @@ Direct and leader bindings also work inside Vi Copy Mode (switching panes or tab
 default key; bind them under `[keys.leader_bindings]` or `[keys.direct]` to use them often, or run
 `iskra connect-host <host>` / `iskra disconnect-host <host>` in a shell. See
 [workflows §6.1](workflows.md#61-several-hosts-in-one-window).
+
+## History Search
+
+`Ctrl+R` in zsh is a key of the shell, not of iskra: it opens the
+[search of your commands](workflows.md#history-of-commands). The keys inside it are set under
+`[history.keys]`.
