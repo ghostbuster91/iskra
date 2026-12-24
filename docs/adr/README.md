@@ -40,6 +40,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0035](0035-time-marks.md) | Time Marks Come From the Server and Are Switched in the Window | Accepted |
 | [0036](0036-sessions-restored-at-start.md) | The Daemon Opens Its Sessions Again When It Starts | Accepted |
 | [0037](0037-conversations-resumed-after-a-restore.md) | Agent Conversations Are Resumed After a Restore, by a Command From the User's Config | Accepted |
+| [0038](0038-command-history.md) | iskra Keeps the History of Shell Commands, With Where They Ran and How They Ended | Accepted |
 
 Numbers 0007–0009 are unused.
 

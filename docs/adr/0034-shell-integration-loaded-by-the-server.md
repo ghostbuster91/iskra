@@ -19,7 +19,7 @@ Those features can only be built on marks that are there by default.
 4. **The plugin loads at the first prompt**, from a `precmd` hook that removes itself. By then every startup file and prompt theme has run, so nothing overwrites its hooks. A plugin the user already sources stays the one in use, and a `.zshrc` with its own copy of the hooks does not get them twice.
 5. **The scripts are compiled into `iskra-server`** and written beside its socket (`server-v<N>.shell/`), when the first zsh starts. They match the daemon whether it came from Nix, from `cargo run` or runs on another host. The directory stays when the daemon stops, and the next one writes it again.
 6. **What can't be done safely isn't done.** The directory must belong to the user and be writable by nobody else, since shells run what is in it. If it is not, or can't be written, the pane starts its shell without the integration and the reason goes to the server's log.
-7. **iskra does not become the shell.** It does not draw the prompt, edit the command line, or handle completion and history. The integration reports; it changes nothing the user sees.
+7. **iskra does not become the shell.** It does not draw the prompt, edit the command line, or handle completion and history. The integration reports; it changes nothing the user sees. ([ADR-0038](0038-command-history.md) goes beyond this for the history: a key the user presses can change the line.)
 
 Not chosen:
 
