@@ -2143,13 +2143,23 @@ impl GpuRenderer {
         );
         y += m.height + 6.0;
         let mut x = left;
-        for (label, searched) in search.scope_labels() {
+        let scopes = search.scope_labels();
+        // Long names are cut as far as it takes to fit all of them.
+        let fits = |cols: &usize| {
+            let names: usize = scopes
+                .iter()
+                .map(|(label, _)| label.chars().count().min(*cols) + 3)
+                .sum();
+            names <= max_cols + 3
+        };
+        let cols = (6..=30).rev().find(fits).unwrap_or(6);
+        for (label, searched) in scopes {
             let color = if searched {
                 colors.active_border
             } else {
                 colors.overlay_muted_fg
             };
-            let label = Self::truncate_chars(&label, 30);
+            let label = Self::truncate_chars(&label, cols);
             text.shape_label(&label, (x, y), searched, color, glyphs);
             x += text.measure_label(&label, searched) + m.width * 3.0;
         }
@@ -2204,11 +2214,16 @@ impl GpuRenderer {
                 ));
             }
             let entry = &row.entry;
-            let failed = entry.exit.filter(|&code| code != 0);
+            let exit = entry.exit.filter(|&code| code != 0);
+            let exit_color = if entry.failed() {
+                colors.status_error
+            } else {
+                colors.overlay_muted_fg
+            };
             let cells = [
                 (entry.age(now_ms), colors.overlay_muted_fg),
                 (entry.took(), colors.overlay_muted_fg),
-                (failed.map(|code| code.to_string()), colors.status_error),
+                (exit.map(|code| code.to_string()), exit_color),
             ];
             let mut end = left;
             for ((cell, color), width) in cells.into_iter().zip(columns) {

@@ -84,12 +84,17 @@ _iskra_history() {
   # Not at a continuation prompt, where only the last line could be replaced.
   if (( _iskra_reports )) && [[ $CONTEXT == start ]] && zsocket $ISKRA_HISTORY 2>/dev/null; then
     local fd=$REPLY
-    local -a request=(search ${epochtime[1]}000 "${ISKRA_PANE-}" "$PWD" "$BUFFER" '')
-    print -rnu $fd -- "${(pj:\0:)request}" 2>/dev/null
-    # The daemon answers when the user has chosen, and hangs up at once if no window can ask.
-    IFS= read -rd '' -u $fd answer && [[ $answer == take ]] &&
-      IFS= read -rd '' -u $fd text
-    exec {fd}>&-
+    # NUL separates the fields.
+    local -a request=(search ${epochtime[1]}000 "${ISKRA_PANE-}" "$PWD" "${BUFFER//$'\0'/ }" '')
+    {
+      print -rnu $fd -- "${(pj:\0:)request}" 2>/dev/null
+      # The daemon answers when the user has chosen, and hangs up at once if no window can ask.
+      IFS= read -rd '' -u $fd answer && [[ $answer == take ]] &&
+        IFS= read -rd '' -u $fd text
+    } always {
+      # Interrupted, too: that takes the search in the window along.
+      exec {fd}>&-
+    }
   fi
   case $answer in
     (take) BUFFER=$text CURSOR=${#text} ;;
@@ -136,19 +141,14 @@ chpwd_functions=(${chpwd_functions:#_iskra_report_cwd} _iskra_report_cwd)
 autoload -Uz add-zle-hook-widget
 add-zle-hook-widget line-init _iskra_line_init
 
+# Where nothing is reported it is zsh's own search, so a .zshrc can bind it in any pane.
+zle -N iskra-history _iskra_history
 if (( _iskra_reports )); then
-  zle -N iskra-history _iskra_history
   # Only over what zsh binds by itself.
   [[ $(bindkey -M emacs '^R') != *' history-incremental-search-backward' ]] ||
     bindkey -M emacs '^R' iskra-history
   [[ $(bindkey -M viins '^R') != *' '(redisplay|history-incremental-search-backward) ]] ||
     bindkey -M viins '^R' iskra-history
-fi
-
-# A split opened from the history starts with that command on its line.
-if [[ -n ${ISKRA_PREFILL-} ]]; then
-  print -rz -- "$ISKRA_PREFILL"
-  unset ISKRA_PREFILL
 fi
 
 _iskra_report_cwd

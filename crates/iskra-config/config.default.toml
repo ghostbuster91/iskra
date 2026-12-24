@@ -303,6 +303,18 @@ enabled = true
 # Commands that are not recorded either: `*` stands for any text, `?` for one character, and the
 # pattern has to match the whole command.
 # ignore = ["*--password*", "export *_TOKEN=*"]
+# Where Ctrl+R in zsh searches first: "project", "directory", "session", "host" or "all_hosts".
+scope = "project"
+
+[history.keys]
+# In that search, for the selected command and the list. `delete` takes two presses.
+scope = "ctrl+r"
+failed = "alt+f"
+every_run = "alt+e"
+split = "alt+s"
+output = "alt+o"
+copy = "alt+c"
+delete = "alt+d"
 
 [remote]
 # Other machines whose sessions this window shows too, beside its own (ADR-0029): their agents

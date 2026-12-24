@@ -116,22 +116,35 @@ fn refusal(reply: WireReply) -> String {
 
 fn parse(args: &[String], context: &Context) -> Result<Command, String> {
     let wrong = |what: String| format!("{what}\n{HISTORY_USAGE}");
+    // `None` when it asks for help. After `--` nothing is a flag.
     let one = |args: &[String]| {
-        let json = args.iter().any(|a| a == "--json");
-        let mut rest = args.iter().filter(|a| *a != "--json" && *a != "--");
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let (flags, words) = args.split_at(end);
+        if flags.iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(None);
+        }
+        let json = flags.iter().any(|a| a == "--json");
+        let mut rest = flags
+            .iter()
+            .filter(|a| *a != "--json")
+            .chain(words.iter().skip(1));
         match (rest.next(), rest.next()) {
-            (Some(one), None) => Ok((one.clone(), json)),
+            (Some(one), None) => Ok(Some((one.clone(), json))),
             _ => Err(wrong("expected one argument, in quotes".to_string())),
         }
     };
     match args.first().map(String::as_str) {
         Some("import") => {
-            let (file, json) = one(&args[1..])?;
+            let Some((file, json)) = one(&args[1..])? else {
+                return Ok(Command::Help);
+            };
             let file = context.cwd.join(file);
             return Ok(Command::Import { file, json });
         }
         Some("delete") => {
-            let (text, json) = one(&args[1..])?;
+            let Some((text, json)) = one(&args[1..])? else {
+                return Ok(Command::Help);
+            };
             return Ok(Command::Delete { text, json });
         }
         _ => {}
@@ -160,6 +173,10 @@ fn parse(args: &[String], context: &Context) -> Result<Command, String> {
             "--project" => Some(In::Project),
             "--dir" => Some(In::Dir),
             "--session" => Some(In::Session),
+            _ if arg.starts_with("--session=") => {
+                session = arg.strip_prefix("--session=").map(str::to_string);
+                Some(In::Session)
+            }
             _ => None,
         };
         if let Some(chosen) = chosen {
@@ -187,10 +204,6 @@ fn parse(args: &[String], context: &Context) -> Result<Command, String> {
             "--every-run" => every_run = true,
             "--null" => output = Output::Null,
             "--json" => output = Output::Json,
-            _ if arg.starts_with("--session=") => {
-                scope = Some(In::Session);
-                session = arg.strip_prefix("--session=").map(str::to_string);
-            }
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(wrong(format!("unknown flag `{arg}`")));
             }
@@ -270,6 +283,7 @@ fn row(e: &WireHistoryEntry, now_ms: i64) -> String {
     let took = e.took().unwrap_or_default();
     let exit = match e.exit {
         None | Some(0) => format!("{:>3}", ""),
+        Some(code) if !e.failed() => format!("{code:>3}"),
         // Padded before it is colored: the escape sequences have a width for `format!`.
         Some(code) => format!("\x1b[31m{:>3}\x1b[0m", code),
     };
@@ -364,6 +378,7 @@ mod tests {
         assert_eq!(search("-- import --json").0.words, "import --json");
         for wrong in [
             "--project --dir",
+            "--project --session=b",
             "-n x",
             "-n",
             "--nope",
@@ -372,6 +387,14 @@ mod tests {
         ] {
             assert!(parse_line(wrong).is_err(), "{wrong}");
         }
+        for (line, text, json) in [
+            ("delete --json ls", "ls", true),
+            ("delete -- --json", "--json", false),
+        ] {
+            let text = text.to_string();
+            assert_eq!(parse_line(line), Ok(Command::Delete { text, json }));
+        }
+        assert_eq!(parse_line("delete --help"), Ok(Command::Help));
     }
 
     #[test]
@@ -393,6 +416,9 @@ mod tests {
             row(&entry, 3 * 3600 * 1000 + 1_000),
             "  3h     1m  \x1b[31m  2\x1b[0m  echo 'a\\u{1b}]0;x\\u{7}'\\nls ż\n"
         );
+        // Interrupted, not failed.
+        entry.exit = Some(130);
+        assert!(row(&entry, 0).contains("  130  echo"), "{}", row(&entry, 0));
         entry.text = "true".to_string();
         (entry.started_ms, entry.duration_ms, entry.exit) = (None, Some(12), Some(0));
         assert_eq!(row(&entry, 0), "       12ms       true\n");

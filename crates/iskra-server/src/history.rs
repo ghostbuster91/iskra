@@ -77,18 +77,23 @@ pub(crate) struct ShellSearch {
 impl ShellSearch {
     /// `search`, time, pane, directory and line, each with a NUL after it: the shell keeps the
     /// connection open for the answer, so that is how the end is seen. Without the project.
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let message = std::str::from_utf8(bytes).ok()?;
-        let mut fields = message.strip_prefix("search\0")?.split('\0').skip(1);
-        let (pane, dir) = (fields.next()?, fields.next()?);
-        let (line, "") = (fields.next()?, fields.next()?) else {
-            return None;
-        };
-        Some(Self {
-            pane: PaneId(pane.parse().ok()?),
-            dir: dir.to_string(),
-            project: None,
-            line: line.to_string(),
+    ///
+    /// `None` while it is not whole. An `Err` is whole and makes no sense: the shell waits, so it
+    /// has to be told.
+    fn parse(bytes: &[u8]) -> Option<Result<Self, ()>> {
+        let mut fields = bytes.strip_prefix(b"search\0")?.split(|b| *b == 0).skip(1);
+        let (pane, dir, line) = (fields.next()?, fields.next()?, fields.next()?);
+        let end = fields.next()?;
+        // A name or a line in another encoding still finds something.
+        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+        Some(match text(pane).parse() {
+            Ok(pane) if end.is_empty() && fields.next().is_none() => Ok(Self {
+                pane: PaneId(pane),
+                dir: text(dir),
+                project: None,
+                line: text(line),
+            }),
+            _ => Err(()),
         })
     }
 }
@@ -269,7 +274,11 @@ impl Recorder {
     pub(crate) fn ask(&mut self, asker: Asker, request: WireRequest) -> Result<(), String> {
         let job = match request {
             WireRequest::SearchHistory(query) => Job::Search(asker, query),
-            WireRequest::DeleteFromHistory { text } => Job::Delete(asker, text),
+            WireRequest::DeleteFromHistory { text } => {
+                self.waiting
+                    .retain(|job| !matches!(job, Job::Start { run, .. } if run.text == text));
+                Job::Delete(asker, text)
+            }
             WireRequest::ImportHistory { path } => match &self.settings {
                 None => {
                     return Err("the settings of config.lua are not here yet: \
@@ -323,7 +332,22 @@ fn is_kept(text: &str, settings: &HistoryConfig) -> bool {
         && !text.trim().is_empty()
         && !text.starts_with(' ')
         && text.len() <= MAX_TEXT
+        // It separates the fields of what a shell is told.
+        && !text.contains('\0')
+        && !deletes_from_history(text)
         && !settings.ignore.iter().any(|p| matches(p, text))
+}
+
+/// Whether `text` runs `iskra history delete`: it has the very text in it that is to be gone.
+fn deletes_from_history(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.windows(3).any(|words| {
+        words[1..] == ["history", "delete"]
+            && words[0]
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name == "iskra")
+    })
 }
 
 struct Thread {
@@ -399,8 +423,10 @@ fn run_thread(
             .dispatch(timeout, &mut thread)
             .map_err(|e| failed(&e))?;
         thread.import_batch();
-        if thread.erase_at.is_some_and(|at| at <= Instant::now()) {
-            thread.erase();
+        if thread.erase_at.is_some_and(|at| at <= Instant::now())
+            && let Err(e) = thread.erase()
+        {
+            eprintln!("iskra-server: deleted commands may still be on the disk: {e}");
         }
         if thread.forget_at.is_some_and(|at| at <= Instant::now()) {
             thread.forget_at = None;
@@ -433,12 +459,15 @@ impl Thread {
             },
             Job::Delete(asker, text) => {
                 let deleted = self.writer.delete(&text).map(|runs| {
-                    if runs > 0 {
-                        self.erase();
-                    }
-                    WireReply::HistoryDeleted {
-                        runs,
-                        erased: self.erase_at.is_none(),
+                    let erased = if runs > 0 { self.erase() } else { Ok(()) };
+                    match erased {
+                        Ok(()) => WireReply::HistoryDeleted {
+                            runs,
+                            erased: self.erase_at.is_none(),
+                        },
+                        Err(e) => WireReply::Error {
+                            message: format!("deleted, but it may still be on the disk: {e}"),
+                        },
                     }
                 });
                 self.answer(asker, deleted);
@@ -465,9 +494,14 @@ impl Thread {
         let _ = self.events.send(FromThread::Answer(asker, reply));
     }
 
-    fn erase(&mut self) {
-        let erased = self.writer.history().and_then(History::erase_deleted);
-        self.erase_at = (!erased.unwrap_or(false)).then(|| Instant::now() + ERASE_AGAIN);
+    /// Remove what was deleted from the disk, or try again later if another daemon is reading. An
+    /// error would come again, so then it is left to SQLite, which reuses the log.
+    fn erase(&mut self) -> Result<(), Error> {
+        self.erase_at = None;
+        if !self.writer.history().and_then(History::erase_deleted)? {
+            self.erase_at = Some(Instant::now() + ERASE_AGAIN);
+        }
+        Ok(())
     }
 
     /// Go on with the import that is under way.
@@ -507,9 +541,12 @@ impl Thread {
     fn read(&mut self, incoming: &mut Incoming, stream: &UnixStream) -> bool {
         let ended = incoming.read(stream);
         if incoming.asked.is_none()
-            && let Some(mut search) = ShellSearch::parse(&incoming.bytes)
-            && let Ok(answers) = stream.try_clone()
+            && let Some(search) = ShellSearch::parse(&incoming.bytes)
         {
+            // Hanging up is the answer that nobody can search.
+            let (Ok(mut search), Ok(answers)) = (search, stream.try_clone()) else {
+                return true;
+            };
             search.project = project(&search.dir);
             let shell = ShellId(self.next_shell);
             self.next_shell += 1;
@@ -999,6 +1036,115 @@ mod tests {
         srv.wait_capture_contains(bound, "$");
         type_text(&srv, bound, "\x12");
         srv.wait_capture_contains(bound, "\nmine");
+
+        // Bound in a .zshrc, it is there in a session that is not recorded, too.
+        let hidden = open(&srv, "hidden", None, true);
+        type_text(&srv, hidden, "bindkey '^R' iskra-history; print bound\n");
+        srv.wait_capture_contains(hidden, "\nbound");
+        type_text(&srv, hidden, "\x12");
+        srv.wait_capture_contains(hidden, "bck-i-search: _");
+    }
+
+    /// A window that shows the session `work`, and the next prompt it is asked to show or drop.
+    fn window(srv: &TestServer) -> impl FnMut() -> ServerMsg + use<> {
+        let mut window = srv.connect();
+        let attach = ClientMsg::Attach {
+            session: Some("work".to_string()),
+            viewport: WireViewport::for_grid(80, 24, 10, 20),
+        };
+        write_frame_blocking(&mut window, &attach).expect("attach");
+        move || loop {
+            let msg = read_frame_blocking(&mut window)
+                .expect("read")
+                .expect("a prompt");
+            if matches!(
+                msg,
+                ServerMsg::UiPromptRequest { .. } | ServerMsg::UiPromptCancel { .. }
+            ) {
+                return msg;
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_shell_takes_its_search_along() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, "print re''ady\n");
+        srv.wait_capture_contains(pane, "\nready");
+        let mut next = window(&srv);
+
+        // At a continuation prompt it is zsh's own.
+        type_text(&srv, pane, "print 'one\n\x12");
+        srv.wait_capture_contains(pane, "bck-i-search: _");
+        type_text(&srv, pane, "\x07two'\n");
+        srv.wait_capture_contains(pane, "\none\ntwo");
+
+        type_text(&srv, pane, "\x12");
+        let ServerMsg::UiPromptRequest { id, .. } = next() else {
+            panic!("expected a prompt");
+        };
+        type_text(&srv, pane, "\x03");
+        assert_eq!(next(), ServerMsg::UiPromptCancel { id });
+        type_text(&srv, pane, "print al''ive\n");
+        srv.wait_capture_contains(pane, "\nalive");
+    }
+
+    #[test]
+    fn ctrl_r_is_zshs_own_search_with_the_history_turned_off() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let srv = TestServer::start_with_zsh(&home, "[history]\nenabled = false\n");
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, "print re''ady\n");
+        srv.wait_capture_contains(pane, "\nready");
+        let _window = window(&srv);
+        type_text(&srv, pane, "\x12");
+        srv.wait_capture_contains(pane, "bck-i-search: _");
+    }
+
+    #[test]
+    fn a_search_that_makes_no_sense_leaves_no_shell_waiting() {
+        let home = home();
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        let mut next = window(&srv);
+        let socket = srv.socket().with_extension("history");
+        let shell = |fields: &[u8]| {
+            let mut shell = wait_until("the history socket", || UnixStream::connect(&socket).ok());
+            shell.write_all(b"search\x001000\0").expect("ask");
+            shell.write_all(fields).expect("ask");
+            shell
+        };
+        for fields in [&b"\0/srv\0x\0"[..], b"one\0/srv\0x\0", b"1\0/srv\0a\0b\0"] {
+            let mut answer = Vec::new();
+            shell(fields).read_to_end(&mut answer).expect("read");
+            assert!(answer.is_empty(), "{answer:?}");
+        }
+        // A line in another encoding is searched for.
+        let mut fields = pane.0.to_string().into_bytes();
+        fields.extend(b"\0/srv\0caf\xe9\0");
+        let _waits = shell(&fields);
+        let ServerMsg::UiPromptRequest { prompt, .. } = next() else {
+            panic!("expected a prompt");
+        };
+        assert!(
+            matches!(&prompt, WireUiPromptKind::History { words, .. } if words == "caf\u{fffd}"),
+            "{prompt:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_that_deletes_from_the_history_is_not_in_it() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\niskra() { true }\n")]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, "iskra history delete 'curl hunter2'\n");
+        type_text(&srv, pane, "LC_ALL=C ./bin/iskra  history delete hunter2\n");
+        type_text(&srv, pane, "iskra history deleted\n");
+        wait_ended(&srv, "iskra history deleted");
+        let texts: Vec<String> = runs(&srv).into_iter().map(|r| r.command.text).collect();
+        assert_eq!(texts, ["iskra history deleted"]);
     }
 
     #[test]
@@ -1006,21 +1152,7 @@ mod tests {
         let home = home();
         let srv = TestServer::start_with_zsh(&home, "");
         let pane = open(&srv, "work", None, false);
-        let mut window = srv.connect();
-        let attach = ClientMsg::Attach {
-            session: Some("work".to_string()),
-            viewport: WireViewport::for_grid(80, 24, 10, 20),
-        };
-        write_frame_blocking(&mut window, &attach).expect("attach");
-        let mut next = |what: &str| loop {
-            let msg = read_frame_blocking(&mut window).expect("read").expect(what);
-            if matches!(
-                msg,
-                ServerMsg::UiPromptRequest { .. } | ServerMsg::UiPromptCancel { .. }
-            ) {
-                return msg;
-            }
-        };
+        let mut next = window(&srv);
         let socket = srv.socket().with_extension("history");
         let shell = |line: &str| {
             let mut shell = wait_until("the history socket", || UnixStream::connect(&socket).ok());
@@ -1030,7 +1162,7 @@ mod tests {
         };
         let first = shell("one\ntwo");
         let mut second = shell("");
-        let ServerMsg::UiPromptRequest { id, prompt } = next("the search") else {
+        let ServerMsg::UiPromptRequest { id, prompt } = next() else {
             panic!("expected a prompt");
         };
         let want = WireUiPromptKind::History {
@@ -1043,12 +1175,9 @@ mod tests {
         assert_eq!(prompt, want);
         // The one after it had to wait, and is shown now.
         drop(first);
-        assert_eq!(next("the cancel"), ServerMsg::UiPromptCancel { id });
-        assert!(matches!(
-            next("the other"),
-            ServerMsg::UiPromptRequest { .. }
-        ));
-        drop(window);
+        assert_eq!(next(), ServerMsg::UiPromptCancel { id });
+        assert!(matches!(next(), ServerMsg::UiPromptRequest { .. }));
+        drop(next);
         let mut answer = String::new();
         second.read_to_string(&mut answer).expect("read");
         assert_eq!(answer, "cancelled\0");

@@ -5,7 +5,9 @@
 
 use iskra_config::{HistoryKeys, HistoryScope, HistorySearchConfig, KeyChord};
 use iskra_fuzzy::Pattern;
-use iskra_proto::{PaneId, WireHistoryEntry, WireHistoryQuery, WireHistoryScope, WireRunOutput};
+use iskra_proto::{
+    PaneId, WireHistoryEntry, WireHistoryQuery, WireHistoryScope, WireRunOutput, visible,
+};
 use iskra_vt::Key;
 
 use crate::input::InputMods;
@@ -123,8 +125,8 @@ pub struct HistorySearch {
     moved: bool,
     /// Take the first row once the answers to what was typed are here.
     take_first: bool,
-    /// The delete key was pressed once.
-    deleting: bool,
+    /// The command the delete key was pressed on once.
+    deleting: Option<String>,
 }
 
 impl HistorySearch {
@@ -173,7 +175,7 @@ impl HistorySearch {
             home,
             moved: false,
             take_first: false,
-            deleting: false,
+            deleting: None,
         }
     }
 
@@ -197,9 +199,14 @@ impl HistorySearch {
     /// has not answered yet is not asked again before it has, so typing never queues up searches.
     pub fn to_ask(&mut self, up: &[(ServerId, String)]) -> Vec<ServerId> {
         let everywhere = self.scope == HistoryScope::AllHosts;
-        let searched = |server: ServerId| everywhere || server == self.home;
-        self.parts
-            .retain(|p| searched(p.server) && up.iter().any(|(id, _)| *id == p.server));
+        let home = self.home;
+        let searched = |server: ServerId| everywhere || server == home;
+        let is_up = |server: ServerId| up.iter().any(|(id, _)| *id == server);
+        let lost = self.parts.iter().any(|p| !is_up(p.server));
+        self.parts.retain(|p| searched(p.server) && is_up(p.server));
+        if lost {
+            self.merge();
+        }
         for (server, host) in up {
             if searched(*server) && self.parts.iter().all(|p| p.server != *server) {
                 self.parts.push(Part {
@@ -222,18 +229,15 @@ impl HistorySearch {
             .collect()
     }
 
-    /// `server` answered what it was asked last. Returns the command to put on the prompt when
-    /// `Enter` was waiting for this.
-    pub fn answered(
-        &mut self,
-        server: ServerId,
-        found: Result<Vec<WireHistoryEntry>, String>,
-    ) -> Option<String> {
-        let part = self.parts.iter_mut().find(|p| p.server == server)?;
-        let asked = part.asked.take()?;
-        if asked.view != self.question.view {
-            return None;
-        }
+    /// `server` answered what it was asked last.
+    pub fn answered(&mut self, server: ServerId, found: Result<Vec<WireHistoryEntry>, String>) {
+        let Some(part) = self.parts.iter_mut().find(|p| p.server == server) else {
+            return;
+        };
+        let Some(asked) = part.asked.take_if(|asked| asked.view == self.question.view) else {
+            part.asked = None;
+            return;
+        };
         part.answered = Some(asked);
         part.found = found.unwrap_or_else(|e| {
             self.notice = Some(e);
@@ -241,11 +245,16 @@ impl HistorySearch {
             Vec::new()
         });
         self.merge();
-        if self.take_first && self.is_current() {
-            self.take_first = false;
-            return self.rows.first().map(|row| row.entry.text.clone());
+    }
+
+    /// The command to put on the prompt, once, when `Enter` was waiting for the answers that are
+    /// here now.
+    pub fn awaited(&mut self) -> Option<String> {
+        if !self.take_first || !self.is_current() {
+            return None;
         }
-        None
+        self.take_first = false;
+        self.rows.first().map(|row| row.entry.text.clone())
     }
 
     /// Whether the rows are the answer to what is typed now.
@@ -282,7 +291,11 @@ impl HistorySearch {
         let same = selected
             .filter(|_| self.moved)
             .and_then(|old| self.rows.iter().position(|row| row.is_same(&old)));
-        self.selected = same.unwrap_or(0);
+        self.selected = match same {
+            Some(at) => at,
+            None if self.moved => self.selected.min(self.rows.len().saturating_sub(1)),
+            None => 0,
+        };
     }
 
     pub fn selected_row(&self) -> Option<&HistoryRow> {
@@ -303,11 +316,12 @@ impl HistorySearch {
         }
         self.moved = false;
         self.take_first = false;
+        self.deleting = None;
         self.selected = 0;
     }
 
-    /// Every run of a command was deleted.
-    pub fn deleted(&mut self, runs: u32, erased: bool) {
+    /// Every run of `text` was deleted. The selection moves to what takes its place.
+    pub fn deleted(&mut self, text: &str, runs: u32, erased: bool) {
         let mut notice = format!("Deleted {runs} run{}", if runs == 1 { "" } else { "s" });
         notice += if erased {
             ". zsh may still have it in its own history file"
@@ -317,7 +331,11 @@ impl HistorySearch {
         self.notice = Some(notice);
         let selected = self.selected;
         self.ask_anew(false);
-        self.selected = selected;
+        let home = self.home;
+        self.rows
+            .retain(|row| row.server != home || row.entry.text != text);
+        self.selected = selected.min(self.rows.len().saturating_sub(1));
+        self.moved = true;
     }
 
     pub fn insert_text(&mut self, text: &str) -> bool {
@@ -335,7 +353,7 @@ impl HistorySearch {
         let changed = next != self.selected;
         self.selected = next;
         self.moved = true;
-        self.deleting = false;
+        self.deleting = None;
         changed
     }
 
@@ -422,7 +440,7 @@ impl HistorySearch {
         &mut self,
         key: Key,
         mods: &InputMods,
-        deleting: bool,
+        deleting: Option<String>,
     ) -> Result<Option<HistoryCommand>, &'static str> {
         let Some(row) = self.rows.get(self.selected) else {
             return Err("Nothing is selected");
@@ -446,10 +464,11 @@ impl HistorySearch {
             let output = output.ok_or("Its output is not in any pane now")?;
             return Ok(Some(HistoryCommand::GoToOutput(output)));
         }
-        if deleting {
+        // The list can have changed since the first press.
+        if deleting.as_ref() == Some(&text) {
             return Ok(Some(HistoryCommand::Delete(text)));
         }
-        self.deleting = true;
+        self.deleting = Some(text);
         // The selection must not move to another entry between the two presses.
         self.moved = true;
         let again = self.keys.delete.display_label();
@@ -515,14 +534,12 @@ impl HistorySearch {
             return Vec::new();
         }
         let mut lines = text.lines().flat_map(|line| {
-            let chars: Vec<char> = line
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            let lines: Vec<String> = chars
-                .chunks(cols.max(1))
-                .map(|chunk| chunk.iter().collect())
-                .collect();
+            let mut chars = visible(line).peekable();
+            let mut lines: Vec<String> = Vec::new();
+            // An empty line is one, too.
+            while lines.is_empty() || chars.peek().is_some() {
+                lines.push(chars.by_ref().take(cols.max(1)).collect());
+            }
             lines
         });
         let mut shown: Vec<String> = lines.by_ref().take(max).collect();
@@ -643,14 +660,13 @@ mod tests {
 
         // The answer to nothing typed is shown, but not taken.
         assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
-        assert_eq!(s.answered(HOME, Ok(vec![entry("rm -r x", 9, 0)])), None);
+        s.answered(HOME, Ok(vec![entry("rm -r x", 9, 0)]));
+        assert_eq!(s.awaited(), None);
         assert_eq!(texts(&s), ["rm -r x"]);
         assert_eq!(s.to_ask(&up), [HOME]);
         assert_eq!(s.query().words, "l");
-        assert_eq!(
-            s.answered(HOME, Ok(vec![entry("ls", 1, 5)])).as_deref(),
-            Some("ls")
-        );
+        s.answered(HOME, Ok(vec![entry("ls", 1, 5)]));
+        assert_eq!(s.awaited().as_deref(), Some("ls"));
 
         // A row that was moved to is the one that is meant, and stays it.
         let two = || Ok(vec![entry("ls", 3, 5), entry("ls -l", 2, 4)]);
@@ -672,7 +688,7 @@ mod tests {
         };
         s.handle_key(Key::KeyR, None, &ctrl);
         assert_eq!(s.scope, HistoryScope::Session);
-        assert_eq!(s.answered(HOME, Ok(vec![entry("old", 1, 1)])), None);
+        s.answered(HOME, Ok(vec![entry("old", 1, 1)]));
         assert_ne!(texts(&s), ["old"]);
         assert_eq!(s.to_ask(&up), [HOME]);
     }
@@ -715,6 +731,59 @@ mod tests {
         assert!(!s.is_current());
         assert_eq!(s.to_ask(&up[..1]), []);
         assert!(s.is_current());
-        assert_eq!(texts(&s)[..2], ["tail", "less"]);
+        assert_eq!(texts(&s), ["tail", "ls"], "its rows are gone, too");
+    }
+
+    #[test]
+    fn a_delete_takes_the_key_twice_on_the_same_command() {
+        let up = [(HOME, "here".to_string())];
+        let alt = InputMods {
+            alt: true,
+            ..InputMods::default()
+        };
+        let mut s = search("", false);
+        s.to_ask(&up);
+        s.answered(HOME, Ok(vec![entry("typo", 9, 0), entry("make", 8, 0)]));
+        s.handle_key(Key::KeyF, None, &alt);
+        s.to_ask(&up);
+        assert_eq!(s.handle_key(Key::KeyD, None, &alt), HistoryKey::Changed);
+        // The list without it comes between the two.
+        s.answered(HOME, Ok(vec![entry("ls", 7, 0), entry("make", 6, 0)]));
+        assert_eq!(s.handle_key(Key::KeyD, None, &alt), HistoryKey::Changed);
+        assert_eq!(
+            s.handle_key(Key::KeyD, None, &alt),
+            HistoryKey::Command(HistoryCommand::Delete("ls".to_string()))
+        );
+        s.deleted("ls", 1, true);
+        assert_eq!(texts(&s), ["make"], "gone before the next answer");
+    }
+
+    #[test]
+    fn a_host_that_is_lost_takes_its_rows_and_is_not_waited_for() {
+        let other = ServerId(7);
+        let up = [(HOME, "here".to_string()), (other, "there".to_string())];
+        let mut s = search("l", true);
+        s.scope = HistoryScope::AllHosts;
+        s.to_ask(&up);
+        s.answered(other, Ok(vec![entry("less", 5, 4)]));
+        s.answered(HOME, Ok(vec![entry("ls", 1, 9)]));
+        press(&mut s, Key::KeyS, Some("s"));
+        s.to_ask(&up);
+        s.answered(HOME, Ok(vec![entry("ls", 1, 9)]));
+        press(&mut s, Key::Enter, None);
+        assert_eq!(s.awaited(), None);
+        assert_eq!(s.to_ask(&up[..1]), []);
+        assert_eq!(texts(&s), ["ls"]);
+        assert_eq!(s.awaited().as_deref(), Some("ls"));
+    }
+
+    #[test]
+    fn the_preview_shows_every_line_and_control_character() {
+        let up = [(HOME, "here".to_string())];
+        let mut s = search("", false);
+        s.to_ask(&up);
+        s.answered(HOME, Ok(vec![entry("echo a\n\necho \u{1b}b", 1, 1)]));
+        assert_eq!(s.preview(80, 80, 5), ["echo a", "", "echo \\u{1b}b"]);
+        assert_eq!(s.preview(80, 4, 3), ["echo", " a", "…"]);
     }
 }

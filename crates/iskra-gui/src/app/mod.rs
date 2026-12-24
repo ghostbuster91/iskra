@@ -165,7 +165,7 @@ pub enum PendingRequest {
     /// Commands of this server's history, for the search that is open.
     SearchHistory(ServerId),
     /// A command deleted from it there.
-    DeleteFromHistory,
+    DeleteFromHistory(String),
     /// Whether the directory is still there that a split is to be opened in, from the search.
     HistorySplit { pane: PaneId, text: String },
     /// A step of the open with this id (ADR-0031, `open.rs`).
@@ -2308,7 +2308,7 @@ impl AppCore {
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
                     | PendingRequest::SearchHistory(_)
-                    | PendingRequest::DeleteFromHistory
+                    | PendingRequest::DeleteFromHistory(_)
                     | PendingRequest::Open(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -3357,6 +3357,15 @@ impl AppCore {
             ServerMsg::UiPromptRequest { id, prompt } => {
                 let modal = UiModal::from_wire(id, prompt, &self.search_from());
                 self.open_prompt(modal);
+                // What a search before this one asked for is not for this one.
+                self.pending_requests.retain(|_, r| {
+                    !matches!(
+                        r,
+                        PendingRequest::SearchHistory(_)
+                            | PendingRequest::DeleteFromHistory(_)
+                            | PendingRequest::HistorySplit { .. }
+                    )
+                });
                 self.ask_history();
             }
             ServerMsg::UiPromptCancel { id } => {
@@ -3469,7 +3478,7 @@ impl AppCore {
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
                             | PendingRequest::SearchHistory(_)
-                            | PendingRequest::DeleteFromHistory
+                            | PendingRequest::DeleteFromHistory(_)
                             | PendingRequest::Open(..)
                     )
                 });
@@ -4430,10 +4439,12 @@ impl AppCore {
             },
             PendingRequest::Open(id, step) => self.open_reply(id, step, reply),
             PendingRequest::SearchHistory(server) => self.history_found(server, reply),
-            PendingRequest::DeleteFromHistory => {
+            PendingRequest::DeleteFromHistory(text) => {
                 if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
                     match reply {
-                        WireReply::HistoryDeleted { runs, erased } => search.deleted(runs, erased),
+                        WireReply::HistoryDeleted { runs, erased } => {
+                            search.deleted(&text, runs, erased);
+                        }
                         WireReply::Error { message } => search.notice = Some(message),
                         _ => {}
                     }
@@ -5979,7 +5990,11 @@ impl AppCore {
 
     /// Ask the servers for what an open history search wants to know and has not asked.
     pub(super) fn ask_history(&mut self) {
-        let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let origin = modal.origin.clone();
+        let Some(search) = modal.history_search() else {
             return;
         };
         let up: Vec<(ServerId, String)> = self
@@ -5989,6 +6004,14 @@ impl AppCore {
             .map(|s| (s.id, s.label().to_string()))
             .collect();
         let servers = search.to_ask(&up);
+        if let Some(text) = search.awaited() {
+            self.complete_modal_outcome(ModalOutcome::Submitted {
+                origin,
+                values: vec![text],
+                indices: Vec::new(),
+            });
+            return;
+        }
         let query = search.query();
         for server in servers {
             self.request_on(
@@ -6000,11 +6023,7 @@ impl AppCore {
     }
 
     fn history_found(&mut self, server: ServerId, reply: WireReply) {
-        let Some(modal) = self.modal.as_mut() else {
-            return;
-        };
-        let origin = modal.origin.clone();
-        let Some(search) = modal.history_search() else {
+        let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
             return;
         };
         let found = match reply {
@@ -6012,14 +6031,8 @@ impl AppCore {
             WireReply::Error { message } => Err(message),
             _ => Err("not an answer to a search".to_string()),
         };
-        match search.answered(server, found) {
-            Some(text) => self.complete_modal_outcome(ModalOutcome::Submitted {
-                origin,
-                values: vec![text],
-                indices: Vec::new(),
-            }),
-            None => self.ask_history(),
-        }
+        search.answered(server, found);
+        self.ask_history();
         self.request_redraw();
     }
 
@@ -6031,8 +6044,8 @@ impl AppCore {
                 self.finish_yank(text, false);
             }
             HistoryCommand::Delete(text) => {
-                let request = WireRequest::DeleteFromHistory { text };
-                self.request_on(server, request, PendingRequest::DeleteFromHistory);
+                let request = WireRequest::DeleteFromHistory { text: text.clone() };
+                self.request_on(server, request, PendingRequest::DeleteFromHistory(text));
             }
             HistoryCommand::Split { pane, dir, text } => {
                 let request = WireRequest::LocatePath {

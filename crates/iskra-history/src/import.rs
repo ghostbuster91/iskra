@@ -12,6 +12,10 @@ use crate::{Error, NewRun, Outcome, Run, project_of};
 /// How many entries of the file one batch is made of.
 const BATCH: usize = 500;
 
+/// The longest entry that is read, in bytes. One of a shell is far shorter, and what is no history
+/// at all may have no line break in it.
+const MAX_ENTRY: usize = 128 * 1024;
+
 /// A file that is being read.
 pub struct Import {
     source: Source,
@@ -87,12 +91,10 @@ fn zsh_batch(
 ) -> Result<Option<Vec<Run>>, Error> {
     let mut batch = Vec::new();
     for read in 0..BATCH {
-        let mut entry = Vec::new();
-        // A line break inside a command has a backslash before it.
-        while file.read_until(b'\n', &mut entry)? > 0 && entry.ends_with(b"\\\n") {
-            entry.truncate(entry.len() - 2);
-            entry.push(b'\n');
-        }
+        let Some(mut entry) = zsh_entry(file)? else {
+            *unusable += 1;
+            continue;
+        };
         if entry.is_empty() {
             return Ok((read > 0).then_some(batch));
         }
@@ -105,6 +107,28 @@ fn zsh_batch(
         }
     }
     Ok(Some(batch))
+}
+
+/// The next entry, empty at the end of the file, or `None` for one that is too long.
+fn zsh_entry(file: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut entry = Vec::new();
+    let mut whole = true;
+    loop {
+        let mut piece = file.by_ref().take(MAX_ENTRY as u64);
+        let read = piece.read_until(b'\n', &mut entry)?;
+        // A line break inside a command has a backslash before it.
+        if read > 0 && entry.ends_with(b"\\\n") {
+            entry.truncate(entry.len() - 2);
+            entry.push(b'\n');
+        } else if read == 0 || entry.ends_with(b"\n") {
+            return Ok(whole.then_some(entry));
+        }
+        if entry.len() > MAX_ENTRY {
+            whole = false;
+            // The last byte may be the backslash before a line break.
+            entry.drain(..entry.len() - 1);
+        }
+    }
 }
 
 /// zsh writes some bytes as `0x83` and the byte with one bit changed.

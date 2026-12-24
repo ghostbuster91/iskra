@@ -200,6 +200,17 @@ return {
     -- Record the commands typed in zsh. One typed with a space in front never is.
     enabled = true,
     -- ignore = { "*--password*", "export *_TOKEN=*" },
+    -- Where Ctrl+R in zsh searches first, and the keys in that search.
+    scope = "project",
+    keys = {
+      scope = "ctrl+r",
+      failed = "alt+f",
+      every_run = "alt+e",
+      split = "alt+s",
+      output = "alt+o",
+      copy = "alt+c",
+      delete = "alt+d",
+    },
   },
 
   -- Named commands, run from a key bound to "run:<name>" or from the command palette.

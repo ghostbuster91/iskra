@@ -5017,6 +5017,33 @@ fn ctrl_r_searches_the_history_in_the_window() {
     h.type_text("echo in ${PWD##*/} -$ISKRA_PREFILL-\n");
     h.wait_pane(split, "where it is", |s| s.contains("in lib --"));
 
+    // Not where the directory is gone; and every run by itself.
+    let gone_dir = home.path().join("other/gone");
+    h.type_text(&format!("mkdir {0}; cd {0}\n", gone_dir.display()));
+    h.wait_prompt();
+    for _ in 0..2 {
+        h.type_text("true nowhere\n");
+        h.wait_prompt();
+    }
+    h.type_text("cd ../../repo; rmdir ../other/gone; echo rem''oved\n");
+    h.wait_pane(split, "the directory to be gone", |s| {
+        s.contains("\nremoved")
+    });
+    h.edit_config("[history]\nscope = \"host\"\n");
+    h.type_text("nowhere");
+    h.key("ctrl+r");
+    wait_history(&mut h, &["true nowhere"]);
+    h.key("alt+e");
+    wait_history(&mut h, &["true nowhere", "true nowhere"]);
+    h.key("alt+s");
+    h.wait_until("why not", |core, _| {
+        let notice = history_search(core)?.notice.as_deref()?;
+        (notice == "The directory it ran in is gone").then_some(())
+    });
+    h.key("escape");
+    h.key("ctrl+u");
+    h.edit_config("");
+
     // Deleting takes the key twice.
     h.type_text("cekout");
     h.key("ctrl+r");

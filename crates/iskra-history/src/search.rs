@@ -68,6 +68,8 @@ impl History {
     /// The runs that match best at `now_ms`, best first. With no words the newest first. Keeps the
     /// texts it looked at in memory until [`Self::forget`].
     pub fn search(&mut self, query: &Query, now_ms: i64) -> Result<Vec<Found>, Error> {
+        // So that no other daemon deletes a run between finding it and reading it.
+        let _snapshot = self.db.unchecked_transaction()?;
         let version = self.version()?;
         let candidates = match self.candidates.take() {
             Some(last) if last.version == version && last.query.same_runs(query) => last,
@@ -120,7 +122,7 @@ impl History {
     }
 
     fn candidates(&self, query: &Query) -> Result<Vec<Candidate>, Error> {
-        let below;
+        let (itself, below);
         let mut conditions = Vec::new();
         let mut values: Vec<&dyn ToSql> = Vec::new();
         match &query.scope {
@@ -130,12 +132,14 @@ impl History {
                 values.push(project);
             }
             Scope::Dir(dir) => {
-                below = format!("{}/", dir.trim_end_matches('/'));
+                let trimmed = dir.trim_end_matches('/');
+                below = format!("{trimmed}/");
+                itself = if trimmed.is_empty() { "/" } else { trimmed };
                 conditions.push(
                     "place IN (SELECT id FROM places
                                WHERE dir = ?1 OR substr(dir, 1, length(?2)) = ?2)",
                 );
-                values.push(dir);
+                values.push(&itself);
                 values.push(&below);
             }
             Scope::Session(session) => {

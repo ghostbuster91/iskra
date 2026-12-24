@@ -5235,10 +5235,13 @@ impl ServerState {
         let session = match &report {
             Report::Started { pane, .. } => pane
                 .and_then(|pane| self.panes.get(&pane))
-                .and_then(|p| self.sessions.get(&p.session_id))
-                .map(|s| s.name.clone()),
+                .and_then(|p| self.sessions.get(&p.session_id)),
             Report::Ended { .. } => None,
         };
+        if session.is_some_and(|s| s.hidden) {
+            return;
+        }
+        let session = session.map(|s| s.name.clone());
         if let Some(recorder) = &mut self.recorder {
             recorder.record(report, session);
         }

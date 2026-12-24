@@ -540,6 +540,7 @@ impl AppCore {
         });
         // A search does not wait for it.
         self.ask_history();
+        self.request_redraw();
     }
 
     /// `iskra remote <host> --detach --batch` finished for `server`: connect to its forward, or

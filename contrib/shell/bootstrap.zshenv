@@ -10,6 +10,11 @@ typeset -g _iskra_dir=$ZDOTDIR
 typeset -g _iskra_resume=${ISKRA_RESUME-}
 unset ISKRA_RESUME
 
+# The same for a split opened from the history (ADR-0038), which starts with that command on its
+# line.
+typeset -g _iskra_prefill=${ISKRA_PREFILL-}
+unset ISKRA_PREFILL
+
 # Set only when ZDOTDIR had a value, so an unset one stays unset.
 if (( ${+ISKRA_ZSH_ZDOTDIR} )); then
   export ZDOTDIR=$ISKRA_ZSH_ZDOTDIR
@@ -43,7 +48,8 @@ fi
         autoload -Uz add-zle-hook-widget
         add-zle-hook-widget line-init _iskra_enter_resume
       fi
-      unset _iskra_resume
+      [[ -z $_iskra_prefill ]] || print -rz -- "$_iskra_prefill"
+      unset _iskra_resume _iskra_prefill
       # A startup file may have loaded the plugin itself. Ours then only replaces an older one.
       local -i running=${+_ISKRA_ZSH_LOADED}
       [[ -r $dir/iskra.plugin.zsh ]] || return 0
@@ -69,6 +75,6 @@ fi
     typeset -ga precmd_functions
     precmd_functions+=(_iskra_first_prompt)
   else
-    unset _iskra_dir _iskra_resume
+    unset _iskra_dir _iskra_resume _iskra_prefill
   fi
 }

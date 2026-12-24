@@ -309,7 +309,13 @@ fn same_run(tx: &Transaction, run: &NewRun) -> Result<Option<(RunId, String)>, E
     let second = run.started_ms.div_euclid(1000);
     let (from, to) = match run.started_ms {
         0 => (i64::MIN, i64::MAX),
-        _ => ((second - 1) * 1000, (second + 1) * 1000 + 999),
+        _ => {
+            let start_of = |second: i64| second.saturating_mul(1000);
+            (
+                start_of(second - 1),
+                start_of(second + 1).saturating_add(999),
+            )
+        }
     };
     Ok(tx
         .query_row(
@@ -623,6 +629,10 @@ mod tests {
                 ("git checkout main", 1),
             ],
         );
+        assert_eq!(
+            find(in_scope(Scope::Dir("/a/".to_string()))),
+            find(in_scope(Scope::Dir("/a".to_string())))
+        );
         assert_eq!(find(in_scope(Scope::Dir("/".to_string()))).len(), 5);
         check(
             in_scope(Scope::Session("one".to_string())),
@@ -699,6 +709,22 @@ mod tests {
             completed,
             known,
         }
+    }
+
+    #[test]
+    fn what_is_no_history_is_imported_without_reading_it_whole() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        let file = dir.0.join("file");
+        // Longer than an entry can be, with the backslash and the line break in different pieces.
+        let mut bytes = vec![b'x'; 128 * 1024 - 1];
+        bytes.extend(b"\\\nstill the same\\\n");
+        bytes.resize(1024 * 1024, b'y');
+        bytes.extend(b"\n: 1700000000:0;make\n: 9223372036854775807:0;late\n");
+        bytes.resize(bytes.len() + 1024 * 1024, 0);
+        std::fs::write(&file, bytes).expect("write");
+        assert_eq!(import(&mut history, &file), (counts(2, 0, 0), 2));
+        assert_eq!(import(&mut history, &file), (counts(0, 0, 2), 2));
     }
 
     #[test]

@@ -184,9 +184,14 @@ scope = "session"     # "project" (default), "directory", "session", "host" or "
 failed = "ctrl+x"     # also: scope, every_run, split, output, copy, delete
 ```
 
-`Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. Bind the search
-to any key with `bindkey '^R' iskra-history`, and keep zsh's own with
-`bindkey '^R' .history-incremental-search-backward`, both in `.zshrc`. zsh's own search also opens when
+`Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. To bind the search
+over them, or to another key, put this at the end of `.zshrc`. The widget is there only in iskra:
+
+```zsh
+[[ -z ${ISKRA_PANE-} ]] || bindkey '^R' iskra-history
+```
+
+`bindkey '^R' .history-incremental-search-backward` keeps zsh's own. zsh's own search also opens when
 no window shows the pane's session, at a continuation prompt, and with `enabled = false`.
 
 **`iskra history`** finds them in a shell, best match first, or the newest when you give no words:
@@ -213,7 +218,7 @@ applies, a command that is already there is not added again, and the file is onl
 both, or one twice, is fine.
 
 **Delete one:** `iskra history delete 'the whole command'` deletes every run of exactly this text, from
-the disk too. zsh's own `.zsh_history` may still have it, and importing that brings it back.
+the disk too. That line itself is not recorded, here. zsh's own `.zsh_history` may still have it, and importing that brings it back.
 
 The history is in `~/.local/state/iskra/history.db`, an SQLite database that only you can read. Your
 commands are in it with their arguments, as in `.zsh_history`.

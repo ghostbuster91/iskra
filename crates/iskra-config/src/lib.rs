@@ -2507,10 +2507,26 @@ fn parse_history_keys(
             }
         };
         match v.as_str().map(parse_key_chord) {
+            // Every prompt has them.
+            Some(Ok(chord)) if is_prompt_key(&chord) => warnings.push(format!(
+                "`history.keys.{k}`: {} already does something else there",
+                chord.display_label()
+            )),
             Some(Ok(chord)) => *slot = chord,
             Some(Err(e)) => warnings.push(format!("`history.keys.{k}`: {e}")),
             None => warnings.push(format!("`history.keys.{k}` must be a string")),
         }
+    }
+}
+
+/// The keys that end a prompt of the window or paste into it.
+fn is_prompt_key(chord: &KeyChord) -> bool {
+    let mods = &chord.mods;
+    match chord.key.as_str() {
+        "escape" => true,
+        "enter" => *mods == ModSpec::default(),
+        "c" | "g" | "v" => mods.ctrl && !mods.alt && !mods.logo,
+        _ => false,
     }
 }
 
@@ -3533,10 +3549,10 @@ R = "set_session_cwd"
         assert!(Config::default().history.enabled, "on by default");
 
         let (_, bad_warnings) = Config::parse_toml(
-            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n[history]\nenabled = 1\nignore = \"ls\"\nscope = 1\n[history.keys]\nfailed = \"hyper+x\"\n",
+            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n[history]\nenabled = 1\nignore = \"ls\"\nscope = 1\n[history.keys]\nfailed = \"hyper+x\"\ncopy = \"ctrl+c\"\n",
         )
         .unwrap();
-        assert_eq!(bad_warnings.len(), 8, "{bad_warnings:?}");
+        assert_eq!(bad_warnings.len(), 9, "{bad_warnings:?}");
     }
 
     #[test]

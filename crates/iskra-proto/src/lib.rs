@@ -1370,15 +1370,16 @@ pub enum WireCommandOutcome {
     Unknown,
 }
 
+fn is_failure(exit_code: i32) -> bool {
+    const INTERRUPTED: i32 = 128 + 2;
+    exit_code != 0 && exit_code != INTERRUPTED
+}
+
 impl WireCommandOutcome {
     /// Whether the command failed: it ended with an exit code other than 0, and not because the
     /// user pressed Ctrl+C.
     pub fn failed(self) -> bool {
-        const INTERRUPTED: i32 = 128 + 2;
-        matches!(
-            self,
-            Self::Finished { exit_code: Some(code), .. } if code != 0 && code != INTERRUPTED
-        )
+        matches!(self, Self::Finished { exit_code: Some(code), .. } if is_failure(code))
     }
 }
 
@@ -2429,14 +2430,12 @@ pub struct WireHistoryEntry {
 impl WireHistoryEntry {
     /// The command on one line, with nothing in it a terminal would act on.
     pub fn one_line(&self) -> String {
-        self.text
-            .chars()
-            .flat_map(|c| {
-                let escaped = c.is_control().then(|| c.escape_default());
-                let plain = (!c.is_control()).then_some(c);
-                escaped.into_iter().flatten().chain(plain)
-            })
-            .collect()
+        visible(&self.text).collect()
+    }
+
+    /// Whether the run failed, as [`WireCommandOutcome::failed`] says.
+    pub fn failed(&self) -> bool {
+        self.exit.is_some_and(is_failure)
     }
 
     /// How long ago the run started, as `3h`, or `now`.
@@ -2453,6 +2452,15 @@ impl WireHistoryEntry {
     pub fn took(&self) -> Option<String> {
         self.duration_ms.map(in_one_unit)
     }
+}
+
+/// `text` with its control characters escaped.
+pub fn visible(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(|c| {
+        let escaped = c.is_control().then(|| c.escape_default());
+        let plain = (!c.is_control()).then_some(c);
+        escaped.into_iter().flatten().chain(plain)
+    })
 }
 
 /// `850ms`, `12s`, `5m`, `3h`, `40d`.
