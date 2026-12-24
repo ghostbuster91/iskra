@@ -1795,6 +1795,7 @@ impl ServerState {
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
+                        p.last_input = Some(Instant::now());
                         p.immediate_flush_requested = true;
                     }
                 }

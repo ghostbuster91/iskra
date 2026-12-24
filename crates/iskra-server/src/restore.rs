@@ -806,7 +806,17 @@ mod tests {
         // Nobody has looked at the third yet, which a restart does not change.
         srv.restart();
         assert_eq!(saved(&srv)[0].tabs[0].layout.conversations(), ["y"]);
-        type_line(&srv, panes(&srv)[2], "echo something else");
+        let third_pane = panes(&srv)[2];
+        let mut ctl = srv.connect();
+        write_frame_blocking(
+            &mut ctl,
+            &ClientMsg::Paste {
+                pane: third_pane,
+                text: "echo pasted\n".to_string(),
+            },
+        )
+        .expect("send paste");
+        srv.wait_capture_contains(third_pane, "pasted");
         srv.restart();
         assert_eq!(take_conversations(&srv, &panes(&srv)), [None, None, None]);
     }

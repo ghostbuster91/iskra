@@ -5100,6 +5100,19 @@ fn time_marks_label_commands_also_those_run_before_they_were_shown() {
     h.wait_until("a label after Ctrl+L", |core, _| {
         (time_marks(core).len() == 1).then_some(())
     });
+    // An alternate-screen app emitting OSC 133 must not end the outer command's running mark.
+    h.wait_prompt();
+    h.type_text("(print -n '\\e[?1049h\\e]133;A\\a\\e]133;C\\a\\e[?1049l'; print alt; exit 2)\n");
+    h.wait_line("alt");
+    h.wait_prompt();
+    h.wait_until(
+        "alt-screen OSC 133 leaves the outer command's duration and exit code intact",
+        |core, _| {
+            let marks = time_marks(core);
+            (marks.len() == 2 && marks[1] == ("~".to_string(), "ms exit 2".to_string()))
+                .then_some(())
+        },
+    );
     h.key("ctrl+b");
     h.key("t");
     assert_eq!(time_marks(h.core()), []);

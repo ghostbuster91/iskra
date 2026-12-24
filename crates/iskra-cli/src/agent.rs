@@ -132,7 +132,9 @@ fn ask_branch(
 enum HookAction {
     Report(WireAgentReport),
     /// The agent is being ended, by a signal say. The user did not end the conversation.
-    Killed,
+    Killed {
+        id: Option<String>,
+    },
     Ignore,
 }
 
@@ -158,12 +160,15 @@ fn claude_hook_action(input: &str, app: &str) -> Result<HookAction, String> {
                 },
             )))
         }
-        Some("SessionEnd") => match str_field("reason") {
-            None | Some("other") => Ok(HookAction::Killed),
-            Some(_) => Ok(HookAction::Report(WireAgentReport::Ended {
-                id: str_field("session_id").map(str::to_string),
-            })),
-        },
+        Some("SessionEnd") => {
+            let id = str_field("session_id")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match str_field("reason") {
+                None | Some("other") => Ok(HookAction::Killed { id }),
+                Some(_) => Ok(HookAction::Report(WireAgentReport::Ended { id })),
+            }
+        }
         _ => Ok(HookAction::Ignore),
     }
 }
@@ -235,8 +240,8 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
         let report = match claude_hook_action(&input, &app) {
             Ok(HookAction::Report(report)) => report,
             // The server sees by itself that the agent is gone, when it knows its process.
-            Ok(HookAction::Killed) if owner.is_none() => WireAgentReport::Ended { id: None },
-            Ok(HookAction::Killed | HookAction::Ignore) | Err(_) => return Ok(()),
+            Ok(HookAction::Killed { id }) if owner.is_none() => WireAgentReport::Ended { id },
+            Ok(HookAction::Killed { .. } | HookAction::Ignore) | Err(_) => return Ok(()),
         };
         let _ = rpc(
             socket,
@@ -1597,9 +1602,19 @@ mod tests {
                 id: Some("abc-1".into())
             })
         );
+        let end_empty_id = r#"{"session_id":"","hook_event_name":"SessionEnd","reason":"clear"}"#;
+        assert_eq!(
+            claude_hook_action(end_empty_id, "x").unwrap(),
+            HookAction::Report(WireAgentReport::Ended { id: None })
+        );
         // What Claude reports at logout.
         let killed = r#"{"session_id":"abc-1","hook_event_name":"SessionEnd","reason":"other"}"#;
-        assert_eq!(claude_hook_action(killed, "x").unwrap(), HookAction::Killed);
+        assert_eq!(
+            claude_hook_action(killed, "x").unwrap(),
+            HookAction::Killed {
+                id: Some("abc-1".into())
+            }
+        );
         let other = r#"{"session_id":"abc-1","hook_event_name":"Stop"}"#;
         assert_eq!(claude_hook_action(other, "x").unwrap(), HookAction::Ignore);
         let no_id = r#"{"hook_event_name":"SessionStart","transcript_path":""}"#;

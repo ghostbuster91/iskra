@@ -32,6 +32,7 @@ fi
         # Entered as a line once every `precmd` hook has run. Not over what the user has typed
         # meanwhile, which would go to the agent.
         _iskra_enter_resume() {
+          emulate -L zsh -o no_aliases
           add-zle-hook-widget -d line-init _iskra_enter_resume
           unfunction _iskra_enter_resume
           (( PENDING || ${#BUFFER} || ! ${+commands[iskra]} )) && return 0
@@ -54,6 +55,7 @@ fi
       # A zsh typed at the prompt loads the integration the same way. Only one that is sure to
       # read this file: with `-f` it would be left with our ZDOTDIR.
       (( ${+functions[zsh]} )) || function zsh {
+        emulate -L zsh -o no_aliases
         if [[ -n ${@:#(-i|-l|-il|-li|--interactive|--login)} || ! -r $_iskra_dir/.zshenv ]]; then
           command zsh "$@"
         elif [[ ${(t)ZDOTDIR} == *export* ]]; then

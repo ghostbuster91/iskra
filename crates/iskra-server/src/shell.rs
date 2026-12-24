@@ -63,9 +63,11 @@ impl ShellFiles {
         added
     }
 
-    /// Write the files, once: another build may have left its own there. Later calls only check
-    /// that they still exist, since a cleaner of `/tmp` can remove them under a running daemon.
+    /// Write the files, once: another build may have left its own there. Later calls still check
+    /// that the directory is private and the files exist, since a cleaner of `/tmp` can remove them
+    /// under a running daemon.
     fn ensure_written(&mut self) -> io::Result<()> {
+        ensure_private_dir(&self.dir)?;
         if self.written
             && ZSH_FILES
                 .iter()
@@ -73,7 +75,6 @@ impl ShellFiles {
         {
             return Ok(());
         }
-        ensure_private_dir(&self.dir)?;
         for (name, contents) in ZSH_FILES {
             // Renamed into place, so a shell starting meanwhile never reads half a file.
             let tmp = self.dir.join(format!("{name}.new"));
@@ -243,8 +244,8 @@ mod tests {
     fn a_zsh_typed_at_the_prompt_has_the_integration_too() {
         const LOADED: &str = "print -r -- depth=$SHLVL loaded=${+functions[_iskra_precmd]}";
         let home = TestHome::with(&[
-            (".zshrc", "seen=home\nPS1='$ '\n"),
-            ("cfg/.zshrc", "seen=cfg\nPS1='$ '\n"),
+            (".zshrc", "setopt nounset\nseen=home\nPS1='$ '\n"),
+            ("cfg/.zshrc", "setopt nounset\nseen=cfg\nPS1='$ '\n"),
         ]);
         let srv = TestServer::start_with_zsh(&home, "");
         let pane = open_shell(&srv, &[]);
@@ -340,6 +341,21 @@ mod tests {
                 (last_output(&srv, pane)? == "marked").then_some(())
             });
         }
+        // Replacing the directory with a world-writable one after it was already written must
+        // still be rejected.
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+        std::fs::create_dir(&dir).expect("create dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        std::fs::write(dir.join(".zshenv"), "print hijacked\n").expect("write");
+        std::fs::write(dir.join("iskra.plugin.zsh"), "").expect("write");
+        let pane = open_session(&srv, "third", &[]);
+        type_line(
+            &srv,
+            pane,
+            "print -r -- loaded=${+functions[_iskra_precmd]}",
+        );
+        let screen = srv.wait_capture_contains(pane, "loaded=0");
+        assert!(!screen.contains("hijacked"), "{screen}");
     }
 
     #[test]
@@ -370,7 +386,7 @@ mod tests {
             "/../../contrib/shell/iskra.plugin.zsh"
         );
         let home = with_zshrc(&format!(
-            "zle-line-init() {{ : }}\nzle -N zle-line-init\nsource '{plugin}'\n\
+            "setopt nounset\nzle-line-init() {{ : }}\nzle -N zle-line-init\nsource '{plugin}'\n\
              later() {{ late=1 }}\nprecmd_functions+=(later)\n"
         ));
         let (srv, pane) = open(&home);

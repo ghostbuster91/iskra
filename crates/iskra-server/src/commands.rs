@@ -41,11 +41,14 @@ pub(crate) struct PaneCommands {
 impl PaneCommands {
     /// The shell starts a prompt on the row of `mark`.
     pub(crate) fn prompt_started(&mut self, term: &mut Terminal, mark: Option<MarkId>) {
+        // Without a mark (e.g. an alternate-screen app emitting OSC 133), leave the primary
+        // screen's running command alone.
+        let Some(mark) = mark else { return };
         self.end_running(WireCommandOutcome::Unknown);
-        if let Some(old) = std::mem::replace(&mut self.prompt, mark) {
+        if let Some(old) = self.prompt.replace(mark) {
             term.release_mark(old);
         }
-        if let Some(row) = mark.and_then(|m| term.mark_row(m)) {
+        if let Some(row) = term.mark_row(mark) {
             self.drop_from(term, row);
             self.drop_wiped(term, false);
         }
@@ -53,10 +56,11 @@ impl PaneCommands {
 
     /// A command starts running, with the cursor on the row of `cursor`.
     pub(crate) fn started(&mut self, term: &mut Terminal, cursor: Option<MarkId>, now_ms: u64) {
+        let Some(cursor) = cursor else { return };
         self.end_running(WireCommandOutcome::Unknown);
         self.check_prompt(term);
         let prompt = self.prompt.take();
-        let cursor_row = cursor.and_then(|m| term.mark_row(m));
+        let cursor_row = term.mark_row(cursor);
         let place = cursor_row.map(|cursor_row| match prompt.and_then(|m| term.mark_row(m)) {
             Some(top) if top <= cursor_row => {
                 let row = first_row_with_text(term, top, cursor_row);
@@ -68,7 +72,7 @@ impl PaneCommands {
                 (row, Prompt::Redrawn { text })
             }
         });
-        for mark in [prompt, cursor].into_iter().flatten() {
+        for mark in [prompt, Some(cursor)].into_iter().flatten() {
             term.release_mark(mark);
         }
         let Some((row, prompt)) = place else { return };
