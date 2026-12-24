@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 63;
+pub const PROTOCOL_VERSION: u32 = 64;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -829,6 +829,9 @@ pub struct WireServerConfig {
     pub graphics: WireGraphicsConfig,
     /// `[agents] stall_after`; `None` turns stall detection off.
     pub stall_after_ms: Option<u64>,
+    /// `[history]`: whether commands are recorded, and the patterns of those that are not.
+    pub history_enabled: bool,
+    pub history_ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

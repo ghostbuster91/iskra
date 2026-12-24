@@ -48,6 +48,13 @@ pub fn saved_sessions_path(socket: &Path) -> Option<PathBuf> {
     Some(dir.join(saved_sessions_file_name(socket)))
 }
 
+/// Where the daemon on `socket` keeps the history of shell commands (ADR-0038): one file for every
+/// version. `None` for a socket not named by [`socket_file_name`], as above.
+pub fn history_path(socket: &Path) -> Option<PathBuf> {
+    parse_socket_file_name(socket.file_name()?.to_str()?)?;
+    Some(crate::logs::log_dir()?.join("history.db"))
+}
+
 /// One `server-v{N}.sock` and what answered on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonProbe {

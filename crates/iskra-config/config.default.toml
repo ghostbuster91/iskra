@@ -295,6 +295,15 @@ git_only = true
 # Where new projects created from the picker are made (defaults to `dirs[0]`).
 # default_dir = "~/workspace"
 
+[history]
+# The daemon records the commands you type in zsh with where they ran, how long they took and how
+# they ended, in ~/.local/state/iskra/history.db. It needs `[terminal] shell_integration`. A
+# command typed with a space in front is never recorded.
+enabled = true
+# Commands that are not recorded either: `*` stands for any text, `?` for one character, and the
+# pattern has to match the whole command.
+# ignore = ["*--password*", "export *_TOKEN=*"]
+
 [remote]
 # Other machines whose sessions this window shows too, beside its own (ADR-0029): their agents
 # are in the sidebar, the attention queue and the Inbox. Each is reached in the background through

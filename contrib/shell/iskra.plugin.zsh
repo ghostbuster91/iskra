@@ -11,6 +11,9 @@
 #   OSC 133;D;<rc>   command finished       (next precmd, with the exit status)
 #   OSC 7            cwd as file://host/path (on load and on every directory change)
 #
+# Inside iskra it also reports each command for the history (ADR-0038), over the socket in
+# $ISKRA_HISTORY and not in the terminal's output. One typed with a space in front is not reported.
+#
 # iskra loads it by itself into the zsh a pane starts (`[terminal] shell_integration`). Load it from
 # .zshrc for the shells iskra does not start: over ssh, in a container, after `exec zsh`, in another
 # terminal. Both together are fine. Before or after the prompt theme, order doesn't matter:
@@ -22,9 +25,30 @@
 [[ -o interactive ]] || return 0
 [[ "${ISKRA_SHELL_INTEGRATION:-1}" == 0 ]] && return 0
 [[ "$TERM" == (dumb|linux) ]] && return 0
-(( ${+_ISKRA_ZSH_LOADED} )) && return 0
-typeset -g _ISKRA_ZSH_LOADED=1
+# Loaded once, but over an older copy: /etc/zshrc can have that of an installed iskra while a newer
+# daemon brings its own. Raise the number when the hooks change.
+(( ${_ISKRA_ZSH_LOADED:-0} >= 2 )) && return 0
+typeset -g _ISKRA_ZSH_LOADED=2
 typeset -gi _iskra_cmd_running=0
+# The id of the command that was reported as started. Empty when there is none.
+typeset -g _iskra_reported=
+# Both modules come with zsh. Without them there is no history, and the marks work as before.
+typeset -gi _iskra_reports=0
+[[ -n ${ISKRA_HISTORY-} ]] && zmodload -F zsh/net/socket b:zsocket 2>/dev/null &&
+  zmodload -F zsh/datetime p:epochtime 2>/dev/null && _iskra_reports=1
+
+# Send the kind of report, the time in milliseconds and the other arguments, separated by NUL.
+# Nothing happens when nobody listens.
+_iskra_report() {
+  emulate -L zsh
+  local REPLY
+  local -a now=($epochtime)
+  argv[1]+=$'\0'$(( now[1] * 1000 + now[2] / 1000000 ))
+  zsocket $ISKRA_HISTORY 2>/dev/null || return 0
+  local fd=$REPLY
+  print -rnu $fd -- "${(pj:\0:)@}" 2>/dev/null
+  exec {fd}>&-
+}
 
 _iskra_precmd() {
   # First statement: `$?` is still the exit status of the command that just ran.
@@ -32,6 +56,8 @@ _iskra_precmd() {
   if (( _iskra_cmd_running )); then
     printf '\e]133;D;%s\a' "$rc"
     _iskra_cmd_running=0
+    [[ -z $_iskra_reported ]] || _iskra_report end $_iskra_reported $rc
+    _iskra_reported=
   fi
   printf '\e]133;A\a'
 }
@@ -39,6 +65,10 @@ _iskra_precmd() {
 _iskra_preexec() {
   _iskra_cmd_running=1
   printf '\e]133;C\a'
+  # `$1` is the line as typed. Nobody types one this long.
+  (( _iskra_reports && ${#1} <= 16384 )) && [[ -n $1 && $1 != ' '* ]] || return 0
+  _iskra_reported=$$.${(j:.:)epochtime[@]}
+  _iskra_report start $_iskra_reported "${ISKRA_PANE-}" "$PWD" "$1"
 }
 
 _iskra_line_init() {

@@ -59,6 +59,10 @@ scope = "window"                          # flash jump and hints label every vis
 agents = true                             # notify when an agent needs you
 command_finished_after = "10s"            # notify when a command this long finishes out of view; "off" never does
 
+[history]
+enabled = true                            # record the commands typed in zsh (workflows, "History of commands")
+# ignore = ["*--password*"]               # patterns of commands that are not recorded
+
 [remote]
 # hosts = ["build-box"]                   # other machines whose sessions this window shows too (workflows §6.1)
 ```

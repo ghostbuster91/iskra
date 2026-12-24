@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 iskra-config.workspace = true
+iskra-history.workspace = true
 iskra-nvim.workspace = true
 iskra-proto.workspace = true
 iskra-version.workspace = true

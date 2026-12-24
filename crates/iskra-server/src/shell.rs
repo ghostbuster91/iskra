@@ -282,7 +282,9 @@ mod tests {
                     precmd_functions+=(_iskra_precmd)\n\
                     preexec_functions+=(_iskra_preexec)\n";
         let sourced = format!("PS1='$ '\n{}", super::ZSH_PLUGIN);
-        for zshrc in [copy, sourced.as_str()] {
+        // As an older iskra in /etc/zshrc: ours takes its place.
+        let older = format!("{copy}typeset -g _ISKRA_ZSH_LOADED=1\n");
+        for zshrc in [copy, sourced.as_str(), &older] {
             let home = TestHome::with(&[(".zshrc", zshrc)]);
             let srv = TestServer::start_with_zsh(&home, "");
             let pane = open_shell(&srv, &[]);
@@ -290,6 +292,8 @@ mod tests {
             wait_until("the command's output to be found", || {
                 (last_output(&srv, pane)? == "hooks=1,1").then_some(())
             });
+            type_line(&srv, pane, "print -r -- ours=${+functions[_iskra_report]}");
+            srv.wait_capture_contains(pane, "ours=1");
         }
     }
 

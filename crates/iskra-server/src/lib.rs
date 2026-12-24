@@ -14,6 +14,7 @@
 mod commands;
 mod conversation;
 pub mod convert;
+mod history;
 pub mod inbox;
 pub mod kitty;
 pub mod layout;

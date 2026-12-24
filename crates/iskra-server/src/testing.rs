@@ -139,6 +139,7 @@ impl TestServer {
         let options = {
             let (shell, config, dir) = (self.shell.clone(), self.config.clone(), self.dir.clone());
             let saved_sessions = self.saved_sessions_path();
+            let history = self.history_path();
             move || ServerOptions {
                 shell_override: Some(shell.clone()),
                 config_path: config.clone(),
@@ -146,6 +147,7 @@ impl TestServer {
                 home: Some(dir.clone()),
                 stderr_log: None,
                 saved_sessions: Some(saved_sessions.clone()),
+                history: Some(history.clone()),
             }
         };
         self.shutdown = Arc::new(AtomicBool::new(false));
@@ -191,6 +193,11 @@ impl TestServer {
     pub fn saved_sessions_path(&self) -> PathBuf {
         let file = iskra_proto::daemons::saved_sessions_file_name(&self.socket);
         self.dir.join("sessions").join(file)
+    }
+
+    /// The database the server keeps the history of shell commands in.
+    pub fn history_path(&self) -> PathBuf {
+        self.dir.join("history.db")
     }
 
     /// The server's private directory. It doubles as the runtime directory and home the server

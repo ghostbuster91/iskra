@@ -668,6 +668,23 @@ impl Default for TerminalConfig {
 }
 
 /// `[projects]`: directory roots for the project session picker (`iskra projects` / `open_project`).
+/// `[history]`: the history of shell commands the daemon keeps (ADR-0038).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    /// Commands that are not recorded: patterns over the whole text, with `*` and `?`.
+    pub ignore: Vec<String>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ignore: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectsConfig {
     /// Parent directories scanned for projects (`~` and `$VAR` expanded).
@@ -904,6 +921,7 @@ pub struct Config {
     pub shader: ShaderConfig,
     pub worktree: WorktreeConfig,
     pub projects: ProjectsConfig,
+    pub history: HistoryConfig,
     pub remote: RemoteConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
     /// `[commands.*]`, sorted by name.
@@ -933,6 +951,7 @@ impl Default for Config {
             shader: ShaderConfig::default(),
             worktree: WorktreeConfig::default(),
             projects: ProjectsConfig::default(),
+            history: HistoryConfig::default(),
             remote: RemoteConfig::default(),
             layouts: BTreeMap::new(),
             commands: Vec::new(),
@@ -1031,6 +1050,7 @@ impl Config {
             renumber_tabs: self.terminal.renumber_tabs,
             graphics: self.graphics,
             stall_after: self.agents.stall_after,
+            history: self.history.clone(),
         }
     }
 
@@ -1201,6 +1221,13 @@ impl Config {
                     };
                     parse_projects_section(tbl, &mut cfg.projects, &mut warnings);
                 }
+                "history" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`history` must be a table".to_string());
+                        continue;
+                    };
+                    parse_history_section(tbl, &mut cfg.history, &mut warnings);
+                }
                 "remote" => {
                     let Some(tbl) = value.as_table() else {
                         warnings.push("`remote` must be a table".to_string());
@@ -1274,8 +1301,8 @@ impl Config {
 
 /// What the daemon takes from a config: colors for terminal color queries, the scrollback limit,
 /// the shell new panes run and whether it gets iskra's integration, whether sessions are restored,
-/// where new tabs start, whether closing a tab renumbers the rest, Kitty graphics and the agent
-/// stall timeout. A client that evaluated a
+/// where new tabs start, whether closing a tab renumbers the rest, Kitty graphics, the agent
+/// stall timeout and which commands go into the history. A client that evaluated a
 /// `config.lua` sends it as `ClientMsg::ApplyServerConfig`, so the daemon never runs Lua
 /// (ADR-0022).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1290,6 +1317,7 @@ pub struct ServerSettings {
     pub renumber_tabs: bool,
     pub graphics: GraphicsConfig,
     pub stall_after: Option<Duration>,
+    pub history: HistoryConfig,
 }
 
 impl ServerSettings {
@@ -1306,6 +1334,8 @@ impl ServerSettings {
             stall_after_ms: self
                 .stall_after
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            history_enabled: self.history.enabled,
+            history_ignore: self.history.ignore.clone(),
         }
     }
 
@@ -1331,6 +1361,10 @@ impl ServerSettings {
                 .stall_after_ms
                 .filter(|&ms| ms > 0)
                 .map(Duration::from_millis),
+            history: HistoryConfig {
+                enabled: wire.history_enabled,
+                ignore: wire.history_ignore.clone(),
+            },
         }
     }
 }
@@ -2346,6 +2380,27 @@ fn parse_worktree_section(
     }
 }
 
+fn parse_history_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut HistoryConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => match v.as_bool() {
+                Some(b) => out.enabled = b,
+                None => warnings.push("`history.enabled` must be a boolean".to_string()),
+            },
+            "ignore" => {
+                if let Some(items) = parse_string_array("history.ignore", v, warnings) {
+                    out.ignore = items;
+                }
+            }
+            other => warnings.push(format!("unknown key `history.{other}`")),
+        }
+    }
+}
+
 fn parse_projects_section(
     tbl: &BTreeMap<String, toml::Value>,
     out: &mut ProjectsConfig,
@@ -3319,6 +3374,10 @@ depth = 2
 git_only = false
 default_dir = "~/work"
 
+[history]
+enabled = false
+ignore = ["*--password*"]
+
 [keys.leader_bindings]
 O = "open_project"
 R = "set_session_cwd"
@@ -3347,12 +3406,16 @@ R = "set_session_cwd"
         assert!(!back.renumber_tabs);
         assert!(!back.shell_integration);
         assert!(!back.restore_sessions);
+        assert_eq!(back.history, cfg.history);
+        assert!(!back.history.enabled);
+        assert_eq!(back.history.ignore, ["*--password*"]);
+        assert!(Config::default().history.enabled, "on by default");
 
         let (_, bad_warnings) = Config::parse_toml(
-            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n",
+            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n[history]\nenabled = 1\nignore = \"ls\"\n",
         )
         .unwrap();
-        assert_eq!(bad_warnings.len(), 4, "{bad_warnings:?}");
+        assert_eq!(bad_warnings.len(), 6, "{bad_warnings:?}");
     }
 
     #[test]

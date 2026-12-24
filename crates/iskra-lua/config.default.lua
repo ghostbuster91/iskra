@@ -196,6 +196,12 @@ return {
     -- default_dir = "~/workspace",
   },
 
+  history = {
+    -- Record the commands typed in zsh. One typed with a space in front never is.
+    enabled = true,
+    -- ignore = { "*--password*", "export *_TOKEN=*" },
+  },
+
   -- Named commands, run from a key bound to "run:<name>" or from the command palette.
   commands = {
     -- lazygit = { run = "lazygit" },

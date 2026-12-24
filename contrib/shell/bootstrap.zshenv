@@ -44,14 +44,14 @@ fi
         add-zle-hook-widget line-init _iskra_enter_resume
       fi
       unset _iskra_resume
-      # A startup file loaded the plugin itself: its hooks are running already.
-      (( ${+_ISKRA_ZSH_LOADED} )) && return 0
+      # A startup file may have loaded the plugin itself. Ours then only replaces an older one.
+      local -i running=${+_ISKRA_ZSH_LOADED}
       [[ -r $dir/iskra.plugin.zsh ]] || return 0
       source $dir/iskra.plugin.zsh
-      # This prompt's `precmd` is already under way, without the hook the plugin just added.
-      # The plugin adds none when ISKRA_SHELL_INTEGRATION=0.
+      # The plugin adds no hooks when ISKRA_SHELL_INTEGRATION=0.
       (( ${+_ISKRA_ZSH_LOADED} )) || return 0
-      _iskra_precmd
+      # This prompt's `precmd` is already under way, without the hook the plugin just added.
+      (( running )) || _iskra_precmd
       # A zsh typed at the prompt loads the integration the same way. Only one that is sure to
       # read this file: with `-f` it would be left with our ZDOTDIR.
       (( ${+functions[zsh]} )) || function zsh {

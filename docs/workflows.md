@@ -138,6 +138,34 @@ the cursor in copy mode. They have no default key:
 "ctrl+shift+j" = "failed_command_next"
 ```
 
+### History of commands
+
+iskra records the commands you type in zsh: the text, the directory and its git repository (worktrees
+count as the repository they belong to), the session, when it started, how long it took and its exit
+code ([ADR-0038](adr/0038-command-history.md)). So far it only records; searching comes next. zsh
+keeps its own history as before.
+
+- **Not recorded:** a command typed with a space in front, one over 16 KiB, and everything in a hidden
+  session. More with patterns over the whole command, or nothing at all:
+
+  ```toml
+  [history]
+  enabled = true
+  ignore = ["*--password*", "export *_TOKEN=*"]   # `*` is any text, `?` one character
+  ```
+- It needs the integration of this version of iskra. In the panes of a daemon that was started
+  before, and in shells that were already open, nothing is recorded.
+- A command that did not come back to a prompt (`exit`, `exec`, a closed pane) has no exit code.
+- Commands typed in an `ssh` or a container are not recorded. Those in a session of `iskra remote`
+  are, on that host.
+
+The history is in `~/.local/state/iskra/history.db`, an SQLite database that only you can read. Your
+commands are in it with their arguments, as in `.zsh_history`. To see that it works:
+
+```bash
+sqlite3 ~/.local/state/iskra/history.db 'SELECT text, exit, ms FROM runs JOIN commands ON commands.id = command ORDER BY runs.id DESC LIMIT 5'
+```
+
 ### Long commands that finish while you look elsewhere
 
 A command that ran for `[notifications] command_finished_after` (10 s by default, `"off"` to turn

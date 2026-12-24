@@ -18,7 +18,7 @@ use calloop::channel as loop_channel;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
-use iskra_config::{Config, ConfigFormat, NewTabCwd, ServerSettings};
+use iskra_config::{Config, ConfigFormat, HistoryConfig, NewTabCwd, ServerSettings};
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs::{self, StderrLog};
@@ -45,6 +45,7 @@ use crate::convert::{
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
     wire_to_key_input, wire_to_mouse_input,
 };
+use crate::history::{Recorder, Report};
 use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
@@ -433,6 +434,8 @@ struct PaneSpawn<'a> {
     env: &'a [(String, String)],
     /// The conversation the pane had before the daemon was started again.
     resume: Option<WireAgentSession>,
+    /// For the first pane of a hidden session: its commands do not go into the history.
+    hidden: bool,
 }
 
 /// What a request leaves to do once its answer has been sent: the answer goes first, as it
@@ -724,6 +727,8 @@ struct ServerState {
     /// `[terminal] restore_sessions`: keep `session_store` up to date.
     restore_sessions: bool,
     session_store: Option<SessionStore>,
+    /// Keeps the history of shell commands. `None`: nowhere to keep it.
+    recorder: Option<Recorder>,
     shell_files: ShellFiles,
     new_tab_cwd: NewTabCwd,
     /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left in its session.
@@ -802,6 +807,7 @@ impl ServerState {
             home,
             stderr_log,
             saved_sessions,
+            history,
         } = options;
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
             .map(|v| !v.is_empty() && v != "0")
@@ -809,10 +815,11 @@ impl ServerState {
         let debug_osc = std::env::var("ISKRA_DEBUG_OSC")
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
+        let is_lua = |path: &PathBuf| ConfigFormat::of(path) == ConfigFormat::Lua;
         let cfg = match &config_path {
             // The daemon never runs Lua (ADR-0022): the client that evaluates it sends its
             // settings with `ApplyServerConfig`.
-            Some(path) if ConfigFormat::of(path) == ConfigFormat::Lua => {
+            Some(path) if is_lua(path) => {
                 eprintln!(
                     "iskra-server: {} is evaluated by iskra-gui and `iskra`, which send its \
                      settings here; defaults apply until then",
@@ -841,6 +848,13 @@ impl ServerState {
         let restore_sessions = cfg.terminal.restore_sessions;
         let session_store = saved_sessions.map(|file| SessionStore::new(file, socket_path.clone()));
         let shell_files = ShellFiles::beside(&socket_path);
+        // What is not to be recorded is not known yet with a `config.lua`.
+        let history_settings = (!config_path.as_ref().is_some_and(is_lua)).then_some(cfg.history);
+        let recorder = history.and_then(|database| {
+            start_recorder(&loop_handle, &socket_path, database, history_settings)
+                .inspect_err(|e| eprintln!("iskra-server: no command history: {e}"))
+                .ok()
+        });
         let new_tab_cwd = cfg.terminal.new_tab_cwd;
         let renumber_tabs = cfg.terminal.renumber_tabs;
         let graphics = graphics_options(&cfg.graphics);
@@ -858,6 +872,7 @@ impl ServerState {
             restore_sessions,
             session_store,
             shell_files,
+            recorder,
             new_tab_cwd,
             renumber_tabs,
             graphics,
@@ -4595,6 +4610,7 @@ impl ServerState {
             renumber_tabs,
             graphics,
             stall_after,
+            history,
         } = settings;
         self.config_shell = shell;
         self.shell_integration = shell_integration;
@@ -4602,6 +4618,9 @@ impl ServerState {
         self.new_tab_cwd = new_tab_cwd;
         self.renumber_tabs = renumber_tabs;
         self.set_stall_after(stall_after);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.set_settings(history);
+        }
         let graphics = graphics_options(&graphics);
         let graphics_changed = graphics != self.graphics;
         let scrollback_changed = scrollback_lines != self.scrollback_lines;
@@ -4721,6 +4740,7 @@ impl ServerState {
             command,
             env,
             resume,
+            hidden,
         } = spawn;
         if self.panes.len() >= MAX_PANES {
             return Err(io::Error::other(format!(
@@ -4769,6 +4789,15 @@ impl ServerState {
             ("ISKRA_SESSION", session_name.to_string()),
             ("ISKRA_PANE", pane_id.0.to_string()),
         ]);
+        // Set in any case: the daemon may have inherited that of another one.
+        let hidden = hidden || self.sessions.get(&session_id).is_some_and(|s| s.hidden);
+        let reports_to = self.recorder.as_ref().filter(|_| !hidden);
+        env.push((
+            "ISKRA_HISTORY",
+            reports_to
+                .map(|r| r.socket().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ));
         if let Some(tid) = tab_id {
             env.push(("ISKRA_TAB", tid.0.to_string()));
         }
@@ -4946,6 +4975,7 @@ impl ServerState {
                 cwd: spawn.cwd.as_deref(),
                 command: spawn.command.as_deref(),
                 env: &spawn.env,
+                hidden: spawn.hidden,
                 ..PaneSpawn::default()
             },
         )?;
@@ -5052,6 +5082,19 @@ impl ServerState {
                 .get(&pane)
                 .and_then(|p| p.conversation.to_save(p.last_input.is_some()))
                 .map(SavedAgent::from),
+        }
+    }
+
+    fn on_shell_report(&mut self, report: Report) {
+        let session = match &report {
+            Report::Started { pane, .. } => pane
+                .and_then(|pane| self.panes.get(&pane))
+                .and_then(|p| self.sessions.get(&p.session_id))
+                .map(|s| s.name.clone()),
+            Report::Ended { .. } => None,
+        };
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record(report, session);
         }
     }
 
@@ -8384,11 +8427,13 @@ pub struct ServerOptions {
     pub stderr_log: Option<StderrLog>,
     /// The file to save the sessions in, and to restore them from. `None`: neither.
     pub saved_sessions: Option<PathBuf>,
+    /// The database to keep the history of shell commands in. `None`: none is kept.
+    pub history: Option<PathBuf>,
 }
 
 impl ServerOptions {
     /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
-    /// override, no log to look after, and no sessions saved.
+    /// override, no log to look after, and neither sessions nor history saved.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
@@ -8397,6 +8442,7 @@ impl ServerOptions {
             home: std::env::var_os("HOME").map(PathBuf::from),
             stderr_log: None,
             saved_sessions: None,
+            history: None,
         }
     }
 }
@@ -8409,6 +8455,23 @@ pub fn run_server(
     shell_override: Option<String>,
 ) -> io::Result<()> {
     run_server_with_config(socket_path, shutdown, shell_override, None)
+}
+
+fn start_recorder(
+    loop_handle: &LoopHandle<'static, ServerState>,
+    socket: &Path,
+    database: PathBuf,
+    settings: Option<HistoryConfig>,
+) -> io::Result<Recorder> {
+    let (tx, rx) = calloop::channel::channel();
+    loop_handle
+        .insert_source(rx, |event, _, state: &mut ServerState| {
+            if let calloop::channel::Event::Msg(report) = event {
+                state.on_shell_report(report);
+            }
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Recorder::start(socket, database, settings, tx)
 }
 
 fn verify_client_peer_uid(stream: &UnixStream) -> io::Result<()> {

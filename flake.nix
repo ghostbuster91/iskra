@@ -39,6 +39,8 @@
             # Compresses Kitty image chunks for remote GUIs (ADR-0028); `zstd-sys` finds it
             # through pkg-config.
             zstd
+            # The history of shell commands (ADR-0038); `libsqlite3-sys` finds it the same way.
+            sqlite
           ];
 
           # Libraries loaded via dlopen at runtime by Wayland / wgpu / EGL stacks.
