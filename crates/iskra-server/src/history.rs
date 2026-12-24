@@ -11,13 +11,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use calloop::channel::{self, Channel, Sender};
 use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction};
+use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use iskra_config::HistoryConfig;
-use iskra_history::{Error, History, NewRun, Outcome, RunId, matches, project_of};
-use iskra_proto::PaneId;
+use iskra_history::{
+    Error, Found, History, Import, NewRun, Outcome, Query, RunId, Scope, matches, project_of,
+};
+use iskra_proto::{
+    PaneId, RequestId, WireHistoryEntry, WireHistoryImport, WireHistoryQuery, WireHistoryScope,
+    WireReply, WireRequest,
+};
 
 /// The longest command that is kept, in bytes. The plugin does not send much longer ones.
 const MAX_TEXT: usize = 16 * 1024;
@@ -28,6 +34,25 @@ const MAX_REPORT: u64 = 128 * 1024;
 /// Reports kept until a client has sent the settings of a `config.lua`, commands whose end is
 /// awaited, and ends whose start is. The oldest make room.
 const MAX_WAITING: usize = 1000;
+
+/// About how much text one answer has, however many entries were asked for.
+const MAX_ANSWER: usize = 8 * 1024 * 1024;
+
+/// How often to try to remove deleted text from the disk while another daemon is in the way.
+const ERASE_AGAIN: Duration = Duration::from_secs(1);
+
+/// What the thread tells the event loop.
+pub(crate) enum FromThread {
+    Report(Report),
+    Answer(Asker, WireReply),
+}
+
+/// Who waits for an answer: a client and its request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Asker {
+    pub(crate) client: u64,
+    pub(crate) request: RequestId,
+}
 
 /// What a shell said, with the time by its clock: a report can wait here for a while. In
 /// milliseconds since 1970.
@@ -81,7 +106,7 @@ impl Report {
     }
 }
 
-/// What the thread is to write down.
+/// What the thread is to do.
 enum Job {
     Start {
         id: String,
@@ -93,6 +118,9 @@ enum Job {
         exit: i32,
         at_ms: i64,
     },
+    Search(Asker, WireHistoryQuery),
+    Import(Asker, PathBuf, HistoryConfig),
+    Delete(Asker, String),
 }
 
 /// The event loop's side of the history.
@@ -106,12 +134,12 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     /// Listen for reports beside the daemon's `socket` and keep them in `database`. Each comes
-    /// back through `reports`.
+    /// back through `events`.
     pub(crate) fn start(
         socket: &Path,
         database: PathBuf,
         settings: Option<HistoryConfig>,
-        reports: Sender<Report>,
+        events: Sender<FromThread>,
     ) -> io::Result<Self> {
         let socket = socket.with_extension("history");
         // The daemon holds the lock of its own socket, so one that is there is a dead one's.
@@ -123,7 +151,7 @@ impl Recorder {
         let thread = std::thread::Builder::new()
             .name("iskra-history".to_string())
             .spawn(move || {
-                if let Err(e) = run_thread(listener, rx, reports, Writer::new(database)) {
+                if let Err(e) = run_thread(listener, rx, events, Writer::new(database)) {
                     eprintln!("iskra-server: no command history: {e}");
                 }
             })?;
@@ -170,6 +198,34 @@ impl Recorder {
         });
     }
 
+    /// Pass on a request about the history. Answered through `events`, or at once with an error.
+    pub(crate) fn ask(&mut self, asker: Asker, request: WireRequest) -> Result<(), String> {
+        let job = match request {
+            WireRequest::SearchHistory(query) => Job::Search(asker, query),
+            WireRequest::DeleteFromHistory { text } => Job::Delete(asker, text),
+            WireRequest::ImportHistory { path } => match &self.settings {
+                None => {
+                    return Err("the settings of config.lua are not here yet: \
+                                open a window, or run `iskra reload-config`"
+                        .to_string());
+                }
+                Some(settings) if !settings.enabled => {
+                    return Err("the history is turned off (`[history] enabled`)".to_string());
+                }
+                Some(settings) => Job::Import(asker, PathBuf::from(path), settings.clone()),
+            },
+            _ => return Err("not a request about the history".to_string()),
+        };
+        self.send(job);
+        Ok(())
+    }
+
+    fn send(&self, job: Job) {
+        if let Some((jobs, _)) = &self.thread {
+            let _ = jobs.send(job);
+        }
+    }
+
     fn submit(&mut self, job: Job) {
         let Some(settings) = &self.settings else {
             push(&mut self.waiting, job);
@@ -180,9 +236,7 @@ impl Recorder {
         {
             return;
         }
-        if let Some((jobs, _)) = &self.thread {
-            let _ = jobs.send(job);
-        }
+        self.send(job);
     }
 }
 
@@ -207,15 +261,27 @@ fn is_kept(text: &str, settings: &HistoryConfig) -> bool {
 
 struct Thread {
     writer: Writer,
-    reports: Sender<Report>,
+    events: Sender<FromThread>,
     handle: LoopHandle<'static, Thread>,
-    signal: LoopSignal,
+    /// Done a batch at a time, between other work.
+    imports: VecDeque<Importing>,
+    /// When to try again to remove deleted text from the disk.
+    erase_at: Option<Instant>,
+    /// The daemon ends.
+    ended: bool,
+}
+
+struct Importing {
+    asker: Asker,
+    file: Import,
+    settings: HistoryConfig,
+    done: WireHistoryImport,
 }
 
 fn run_thread(
     listener: UnixListener,
     jobs: Channel<Job>,
-    reports: Sender<Report>,
+    events: Sender<FromThread>,
     writer: Writer,
 ) -> io::Result<()> {
     let failed = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
@@ -234,33 +300,107 @@ fn run_thread(
         .map_err(|e| failed(&e))?;
     handle
         .insert_source(jobs, |event, _, thread: &mut Thread| match event {
-            channel::Event::Msg(job) => thread.writer.write(job),
-            channel::Event::Closed => thread.signal.stop(),
+            channel::Event::Msg(job) => thread.work(job),
+            channel::Event::Closed => thread.ended = true,
         })
         .map_err(|e| failed(&e))?;
     let mut thread = Thread {
         writer,
-        reports,
+        events,
         handle,
-        signal: event_loop.get_signal(),
+        imports: VecDeque::new(),
+        erase_at: None,
+        ended: false,
     };
-    event_loop
-        .run(None, &mut thread, |_| {})
-        .map_err(|e| failed(&e))
+    while !thread.ended {
+        let timeout = if thread.imports.is_empty() {
+            thread
+                .erase_at
+                .map(|at| at.saturating_duration_since(Instant::now()))
+        } else {
+            Some(Duration::ZERO)
+        };
+        event_loop
+            .dispatch(timeout, &mut thread)
+            .map_err(|e| failed(&e))?;
+        thread.import_batch();
+        if thread.erase_at.is_some_and(|at| at <= Instant::now()) {
+            thread.erase();
+        }
+    }
+    Ok(())
 }
 
 impl Thread {
+    fn work(&mut self, job: Job) {
+        match job {
+            Job::Search(asker, query) => {
+                let found = self.writer.search(query).map(WireReply::History);
+                self.answer(asker, found);
+            }
+            Job::Import(asker, path, settings) => match Import::open(&path, &host_name()) {
+                Ok(file) => self.imports.push_back(Importing {
+                    asker,
+                    file,
+                    settings,
+                    done: WireHistoryImport::default(),
+                }),
+                Err(e) => self.answer(asker, Err(e)),
+            },
+            Job::Delete(asker, text) => {
+                let deleted = self.writer.delete(&text).map(|runs| {
+                    if runs > 0 {
+                        self.erase();
+                    }
+                    WireReply::HistoryDeleted {
+                        runs,
+                        erased: self.erase_at.is_none(),
+                    }
+                });
+                self.answer(asker, deleted);
+            }
+            Job::Start { .. } | Job::End { .. } => self.writer.write(job),
+        }
+    }
+
+    fn answer(&self, asker: Asker, reply: Result<WireReply, Error>) {
+        let reply = reply.unwrap_or_else(|e| WireReply::Error {
+            message: e.to_string(),
+        });
+        let _ = self.events.send(FromThread::Answer(asker, reply));
+    }
+
+    fn erase(&mut self) {
+        let erased = self.writer.history().and_then(History::erase_deleted);
+        self.erase_at = (!erased.unwrap_or(false)).then(|| Instant::now() + ERASE_AGAIN);
+    }
+
+    /// Go on with the import that is under way.
+    fn import_batch(&mut self) {
+        let Some(import) = self.imports.front_mut() else {
+            return;
+        };
+        let reply = match import.next(&mut self.writer) {
+            Ok(false) => return,
+            Ok(true) => Ok(WireReply::HistoryImported(import.done)),
+            Err(e) => Err(e),
+        };
+        if let Some(import) = self.imports.pop_front() {
+            self.answer(import.asker, reply);
+        }
+    }
+
     /// Read one report. A shell writes all of it at once, so it is almost always there already.
     fn take_report(&mut self, stream: UnixStream) {
         let mut report = Incoming::default();
-        if stream.set_nonblocking(true).is_err() || report.read(&stream, &self.reports) {
+        if stream.set_nonblocking(true).is_err() || report.read(&stream, &self.events) {
             return;
         }
         let source = Generic::new(stream, Interest::READ, Mode::Level);
         let _ = self
             .handle
             .insert_source(source, move |_, stream, thread: &mut Thread| {
-                Ok(if report.read(stream, &thread.reports) {
+                Ok(if report.read(stream, &thread.events) {
                     PostAction::Remove
                 } else {
                     PostAction::Continue
@@ -276,12 +416,12 @@ struct Incoming {
 
 impl Incoming {
     /// Read what there is, and pass the report on when it is whole. False while more may come.
-    fn read(&mut self, stream: &UnixStream, reports: &Sender<Report>) -> bool {
+    fn read(&mut self, stream: &UnixStream, events: &Sender<FromThread>) -> bool {
         let room = MAX_REPORT.saturating_sub(self.bytes.len() as u64);
         match stream.take(room).read_to_end(&mut self.bytes) {
             Ok(_) if (self.bytes.len() as u64) < MAX_REPORT => {
                 if let Some(report) = Report::parse(&self.bytes) {
-                    let _ = reports.send(report);
+                    let _ = events.send(FromThread::Report(report));
                 }
                 true
             }
@@ -335,15 +475,63 @@ impl Writer {
         }
     }
 
+    fn history(&mut self) -> Result<&mut History, Error> {
+        match &mut self.history {
+            Some(history) => Ok(history),
+            none => Ok(none.insert(History::open(&self.path)?)),
+        }
+    }
+
+    fn search(&mut self, query: WireHistoryQuery) -> Result<Vec<WireHistoryEntry>, Error> {
+        // Looking for something does not start a history.
+        if self.history.is_none() && !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let query = Query {
+            words: query.words,
+            scope: match query.scope {
+                WireHistoryScope::Everything => Scope::Everything,
+                WireHistoryScope::Dir(dir) => Scope::Dir(dir),
+                WireHistoryScope::Session(session) => Scope::Session(session),
+                WireHistoryScope::ProjectOf(dir) => match project(&dir) {
+                    Some(project) => Scope::Project(project),
+                    None => Scope::Dir(dir),
+                },
+            },
+            failed: query.failed,
+            every_run: query.every_run,
+            limit: usize::try_from(query.limit).unwrap_or(usize::MAX),
+        };
+        let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
+        let found = self
+            .history()?
+            .search(&query, i64::try_from(now).unwrap_or(i64::MAX))?;
+        let mut room = MAX_ANSWER;
+        Ok(found
+            .into_iter()
+            .take_while(|f| {
+                room = room.saturating_sub(f.run.command.text.len() + 100);
+                room > 0
+            })
+            .map(entry)
+            .collect())
+    }
+
+    fn delete(&mut self, text: &str) -> Result<u32, Error> {
+        if self.history.is_none() && !self.path.exists() {
+            return Ok(0);
+        }
+        self.history()?.delete(text)
+    }
+
     fn try_write(&mut self, job: Job) -> Result<(), Error> {
-        let history = match &mut self.history {
-            Some(history) => history,
-            none => none.insert(History::open(&self.path)?),
+        self.history()?;
+        let Some(history) = &mut self.history else {
+            return Ok(());
         };
         match job {
             Job::Start { id, mut run } => {
-                run.project = project_of(Path::new(&run.dir))
-                    .and_then(|project| project.into_os_string().into_string().ok());
+                run.project = project(&run.dir);
                 let started = run.started_ms;
                 let run = history.start(&run)?;
                 match take(&mut self.early, &id) {
@@ -355,8 +543,56 @@ impl Writer {
                 Some((_, run, started)) => history.end(run, outcome(started, at_ms, exit))?,
                 None => push(&mut self.early, (id, exit, at_ms)),
             },
+            Job::Search(..) | Job::Import(..) | Job::Delete(..) => {}
         }
         Ok(())
+    }
+}
+
+impl Importing {
+    /// Take over the next batch. True when there was none left.
+    fn next(&mut self, writer: &mut Writer) -> Result<bool, Error> {
+        let Some(mut runs) = self.file.next_batch()? else {
+            self.done.unusable = self.file.unusable;
+            return Ok(true);
+        };
+        let read = runs.len();
+        for run in &mut runs {
+            let text = run.command.text.trim_end_matches('\n').len();
+            run.command.text.truncate(text);
+        }
+        runs.retain(|run| is_kept(&run.command.text, &self.settings));
+        let taken = writer.history()?.import(&runs)?;
+        self.done.ignored += (read - runs.len()) as u64;
+        self.done.added += taken.added;
+        self.done.completed += taken.completed;
+        self.done.known += taken.known;
+        Ok(false)
+    }
+}
+
+fn project(dir: &str) -> Option<String> {
+    let project = project_of(Path::new(dir))?;
+    project.into_os_string().into_string().ok()
+}
+
+fn host_name() -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    name.trim().to_string()
+}
+
+fn entry(found: Found) -> WireHistoryEntry {
+    let command = found.run.command;
+    WireHistoryEntry {
+        text: command.text,
+        dir: Some(command.dir).filter(|dir| !dir.is_empty()),
+        project: command.project,
+        session: command.session,
+        started_ms: Some(command.started_ms).filter(|&ms| ms != 0),
+        duration_ms: found.run.outcome.map(|o| o.duration_ms),
+        exit: found.run.outcome.map(|o| o.exit),
+        runs: found.runs,
+        score: found.score,
     }
 }
 
@@ -436,11 +672,17 @@ mod tests {
         if !srv.history_path().exists() {
             return Vec::new();
         }
-        let mut runs = History::open(&srv.history_path())
-            .and_then(|h| h.latest(100))
+        let query = Query {
+            words: String::new(),
+            scope: Scope::Everything,
+            failed: false,
+            every_run: true,
+            limit: 100,
+        };
+        let runs = History::open(&srv.history_path())
+            .and_then(|h| h.search(&query, 0))
             .expect("read the history");
-        runs.reverse();
-        runs
+        runs.into_iter().rev().map(|found| found.run).collect()
     }
 
     fn texts(srv: &TestServer) -> Vec<String> {
@@ -589,5 +831,96 @@ mod tests {
         drop(silent);
         srv.shut_down();
         assert_eq!(texts(&srv), ["true kept"]);
+    }
+
+    fn request(srv: &TestServer, request: WireRequest) -> WireReply {
+        let id = RequestId(1);
+        match ask(srv, &ClientMsg::Request { id, request }) {
+            ServerMsg::Reply { reply, .. } => reply,
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
+
+    fn found(srv: &TestServer, words: &str, scope: WireHistoryScope) -> Vec<String> {
+        let query = WireHistoryQuery {
+            words: words.to_string(),
+            scope,
+            failed: false,
+            every_run: false,
+            limit: 10,
+        };
+        match request(srv, WireRequest::SearchHistory(query)) {
+            WireReply::History(found) => found.into_iter().map(|e| e.text).collect(),
+            other => panic!("expected History, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_was_typed_and_imported_is_found_until_it_is_deleted() {
+        let home = home();
+        let srv = TestServer::start_with_zsh(&home, "[history]\nignore = [\"*secret*\"]\n");
+        let everything = || WireHistoryScope::Everything;
+        assert!(found(&srv, "", everything()).is_empty());
+        assert!(!srv.history_path().exists(), "a search starts no history");
+
+        let repo = home.path().join("repo/a dir");
+        let pane = open(&srv, "work", Some(&repo), false);
+        type_text(&srv, pane, "true checkout main\n");
+        wait_ended(&srv, "true checkout main");
+
+        // More than a batch, with a command typed meanwhile.
+        let old = home.path().join("old");
+        let mut lines: String = (0..3000)
+            .map(|n| format!(": {}:0;old command {n}\n", 1_600_000_000 + n))
+            .collect();
+        lines += ": 1600009999:0;a secret\n: 1600009999:0; spaced\n";
+        std::fs::write(&old, lines).expect("write");
+        let import = || WireRequest::ImportHistory {
+            path: old.display().to_string(),
+        };
+        let want = |added, known| {
+            WireReply::HistoryImported(WireHistoryImport {
+                added,
+                completed: 0,
+                known,
+                ignored: 2,
+                unusable: 0,
+            })
+        };
+        std::thread::scope(|scope| {
+            let importing = scope.spawn(|| request(&srv, import()));
+            type_text(&srv, pane, "true meanwhile\n");
+            wait_ended(&srv, "true meanwhile");
+            assert_eq!(importing.join().expect("import"), want(3000, 0));
+        });
+        assert_eq!(request(&srv, import()), want(0, 3000));
+        let missing = request(
+            &srv,
+            WireRequest::ImportHistory {
+                path: "/nonexistent".to_string(),
+            },
+        );
+        assert!(matches!(missing, WireReply::Error { .. }), "{missing:?}");
+
+        assert_eq!(found(&srv, "tcm", everything()), ["true checkout main"]);
+        assert_eq!(found(&srv, "'2999", everything()), ["old command 2999"]);
+        assert_eq!(found(&srv, "", everything()).len(), 10);
+        // From another directory of the same repository.
+        let elsewhere = home.path().join("repo").display().to_string();
+        assert_eq!(
+            found(&srv, "", WireHistoryScope::ProjectOf(elsewhere)),
+            ["true meanwhile", "true checkout main"]
+        );
+        // Outside a repository it is the directory.
+        let outside = home.path().join("bin").display().to_string();
+        assert!(found(&srv, "", WireHistoryScope::ProjectOf(outside)).is_empty());
+
+        let delete = || WireRequest::DeleteFromHistory {
+            text: "true checkout main".to_string(),
+        };
+        let deleted = |runs| WireReply::HistoryDeleted { runs, erased: true };
+        assert_eq!(request(&srv, delete()), deleted(1));
+        assert_eq!(request(&srv, delete()), deleted(0));
+        assert!(found(&srv, "tcm", everything()).is_empty());
     }
 }

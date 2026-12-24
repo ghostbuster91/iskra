@@ -4945,7 +4945,10 @@ impl AppCore {
             | WireReply::Located { .. }
             | WireReply::PaneCaps(_)
             | WireReply::PaneRpcResult(_)
-            | WireReply::AgentSession(_) => {}
+            | WireReply::AgentSession(_)
+            | WireReply::History(_)
+            | WireReply::HistoryImported(_)
+            | WireReply::HistoryDeleted { .. } => {}
         }
         self.request_redraw();
     }

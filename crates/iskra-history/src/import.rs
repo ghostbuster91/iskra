@@ -1,0 +1,197 @@
+//! Runs from the histories of other programs: a `.zsh_history`, or the database of zsh-histdb.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::{Error, NewRun, Outcome, Run, project_of};
+
+/// How many entries of the file one batch is made of.
+const BATCH: usize = 500;
+
+/// A file that is being read.
+pub struct Import {
+    source: Source,
+    /// Projects of directories, `None` for one that has none.
+    projects: HashMap<String, Option<String>>,
+    /// Entries that can't be taken over: not UTF-8, or run on another host.
+    pub unusable: u64,
+}
+
+enum Source {
+    Zsh(BufReader<File>),
+    Histdb {
+        db: Connection,
+        host: String,
+        /// The last entry that was read.
+        after: i64,
+    },
+}
+
+impl Import {
+    /// Open the file at `path`. Of a histdb only the runs of `host` are read.
+    pub fn open(path: &Path, host: &str) -> Result<Self, Error> {
+        let mut file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("not a file").into());
+        }
+        let mut magic = Vec::new();
+        file.by_ref().take(16).read_to_end(&mut magic)?;
+        let source = if magic == b"SQLite format 3\0" {
+            let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(crate::BUSY_TIMEOUT)?;
+            Source::Histdb {
+                db,
+                host: short_name(host),
+                after: i64::MIN,
+            }
+        } else {
+            file.rewind()?;
+            Source::Zsh(BufReader::new(file))
+        };
+        Ok(Self {
+            source,
+            projects: HashMap::new(),
+            unusable: 0,
+        })
+    }
+
+    /// The next runs, oldest first, or `None` at the end. A batch can be empty.
+    pub fn next_batch(&mut self) -> Result<Option<Vec<Run>>, Error> {
+        match &mut self.source {
+            Source::Zsh(file) => zsh_batch(file, &mut self.unusable),
+            Source::Histdb { db, host, after } => {
+                let mut batch = histdb_batch(db, host, after, &mut self.unusable)?;
+                for run in batch.iter_mut().flatten() {
+                    let dir = &run.command.dir;
+                    if !self.projects.contains_key(dir) {
+                        let project = project_of(Path::new(dir))
+                            .and_then(|p| p.into_os_string().into_string().ok());
+                        self.projects.insert(dir.clone(), project);
+                    }
+                    run.command.project = self.projects.get(dir).cloned().flatten();
+                }
+                Ok(batch)
+            }
+        }
+    }
+}
+
+fn zsh_batch(file: &mut impl BufRead, unusable: &mut u64) -> Result<Option<Vec<Run>>, Error> {
+    let mut batch = Vec::new();
+    for read in 0..BATCH {
+        let mut entry = Vec::new();
+        // A line break inside a command has a backslash before it.
+        while file.read_until(b'\n', &mut entry)? > 0 && entry.ends_with(b"\\\n") {
+            entry.truncate(entry.len() - 2);
+            entry.push(b'\n');
+        }
+        if entry.is_empty() {
+            return Ok((read > 0).then_some(batch));
+        }
+        if entry.ends_with(b"\n") {
+            entry.pop();
+        }
+        match String::from_utf8(unmetafy(&entry)) {
+            Ok(entry) => batch.push(zsh_run(&entry)),
+            Err(_) => *unusable += 1,
+        }
+    }
+    Ok(Some(batch))
+}
+
+/// zsh writes some bytes as `0x83` and the byte with one bit changed.
+fn unmetafy(entry: &[u8]) -> Vec<u8> {
+    let mut bytes = entry.iter();
+    std::iter::from_fn(|| match bytes.next()? {
+        0x83 => bytes.next().map(|b| b ^ 0x20),
+        b => Some(*b),
+    })
+    .collect()
+}
+
+/// A command, with `: <start>:<seconds>;` in front when `EXTENDED_HISTORY` is on. The seconds are
+/// often 0 for a command that took longer, so they are not taken over.
+fn zsh_run(entry: &str) -> Run {
+    let extended = || {
+        let (times, text) = entry.strip_prefix(": ")?.split_once(';')?;
+        let (started, took) = times.split_once(':')?;
+        took.parse::<u64>().ok()?;
+        Some((started.trim().parse::<i64>().ok()?, text))
+    };
+    let (started, text) = extended().unwrap_or((0, entry));
+    // One that ends with a backslash has a space after it, so that it is not a continued line.
+    let text = match text.strip_suffix(' ') {
+        Some(rest) if rest.ends_with('\\') => rest,
+        _ => text,
+    };
+    Run {
+        command: NewRun {
+            text: text.to_string(),
+            dir: String::new(),
+            project: None,
+            session: None,
+            started_ms: started.saturating_mul(1000),
+        },
+        outcome: None,
+    }
+}
+
+fn histdb_batch(
+    db: &Connection,
+    host: &str,
+    after: &mut i64,
+    unusable: &mut u64,
+) -> Result<Option<Vec<Run>>, Error> {
+    let mut statement = db.prepare(
+        "SELECT h.id, CAST(argv AS BLOB), CAST(dir AS BLOB), host, start_time, duration, exit_status
+         FROM history AS h
+         JOIN commands ON commands.id = h.command_id
+         JOIN places ON places.id = h.place_id
+         WHERE h.id > ?1 ORDER BY h.id LIMIT ?2",
+    )?;
+    let mut rows = statement.query(rusqlite::params![*after, BATCH as i64])?;
+    let mut batch = None;
+    while let Some(row) = rows.next()? {
+        let batch = batch.get_or_insert_with(Vec::new);
+        *after = row.get(0)?;
+        let text = String::from_utf8(row.get(1)?);
+        let dir = String::from_utf8(row.get(2)?);
+        let ran_on: Option<String> = row.get(3)?;
+        let (Ok(text), Ok(dir), true) = (
+            text,
+            dir,
+            ran_on.is_some_and(|name| short_name(&name) == host),
+        ) else {
+            *unusable += 1;
+            continue;
+        };
+        let started: Option<i64> = row.get(4)?;
+        batch.push(Run {
+            command: NewRun {
+                text,
+                dir,
+                project: None,
+                session: None,
+                started_ms: started.unwrap_or(0).saturating_mul(1000),
+            },
+            outcome: match (row.get::<_, Option<i64>>(5)?, row.get(6)?) {
+                (Some(seconds), Some(exit)) => Some(Outcome {
+                    duration_ms: seconds.max(0).saturating_mul(1000),
+                    exit,
+                }),
+                _ => None,
+            },
+        });
+    }
+    Ok(batch)
+}
+
+/// A host's name without its domain, which one shell can know and another not.
+fn short_name(host: &str) -> String {
+    let name = host.split('.').next().unwrap_or(host);
+    name.to_ascii_lowercase()
+}

@@ -21,7 +21,7 @@ pub(crate) const MAIL_USAGE: &str = "Usage:\n  \
   iskra mail read <id> [--no-mark-read] [--json]\n  \
   iskra mail dismiss <id>";
 
-fn request_rpc(socket: &Path, request: WireRequest) -> Result<WireReply, String> {
+pub(crate) fn request_rpc(socket: &Path, request: WireRequest) -> Result<WireReply, String> {
     let mut stream = connect_handshake(socket)?;
     let id = RequestId(1);
     write_frame_blocking(&mut stream, &ClientMsg::Request { id, request })

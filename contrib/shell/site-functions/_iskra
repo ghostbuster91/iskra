@@ -247,6 +247,26 @@ _iskra_projects() {
   esac
 }
 
+_iskra_history() {
+  if (( CURRENT == 3 )) && [[ $words[2] == import ]]; then
+    _files
+    return
+  fi
+  local scope='--project --dir --session'
+  _arguments \
+    "($scope)--project[only the project of the directory, worktrees included]" \
+    "($scope)--dir[only the directory and what is below it]" \
+    "($scope)--session=-[only one session]::session: " \
+    '--cwd[directory for --project and --dir]:directory:_files -/' \
+    '--failed[only runs that failed]' \
+    '--every-run[every run by itself]' \
+    '-n[how many]:number: ' \
+    '(--json)--null[end each command with NUL]' \
+    '(--null)--json[print JSON]' \
+    '1:word or subcommand:(import delete)' \
+    '*:word: '
+}
+
 _iskra_mail() {
   local curcontext=$curcontext state state_descr line
   local -A opt_args
@@ -399,7 +419,7 @@ _iskra() {
       local -a verbs=(
         attach remote connect-host disconnect-host ensure-server upload download transfer ls layout status set-status set-agent-session set-turn editor
         resume fork review handoff attention inbox ask-human mail pane open wait events input pick ui new-session
-        turns set-session-cwd projects resize-session new-tab select-tab rename-tab close-tab move-tab
+        turns set-session-cwd projects history resize-session new-tab select-tab rename-tab close-tab move-tab
         split swap equalize zoom focus resize close-pane popup close-popup send send-keys capture
         layout-apply wt skill theme do reload-config config trust untrust kill-session daemons
         stdio server
@@ -414,6 +434,7 @@ _iskra() {
         config) _iskra_config ;;
         do) _iskra_do ;;
         projects) _iskra_projects ;;
+        history) _iskra_history ;;
         mail) _iskra_mail ;;
         pane) _iskra_pane ;;
         open) _iskra_open ;;

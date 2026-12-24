@@ -142,8 +142,7 @@ the cursor in copy mode. They have no default key:
 
 iskra records the commands you type in zsh: the text, the directory and its git repository (worktrees
 count as the repository they belong to), the session, when it started, how long it took and its exit
-code ([ADR-0038](adr/0038-command-history.md)). So far it only records; searching comes next. zsh
-keeps its own history as before.
+code ([ADR-0038](adr/0038-command-history.md)). zsh keeps its own history as before.
 
 - **Not recorded:** a command typed with a space in front, one over 16 KiB, and everything in a hidden
   session. More with patterns over the whole command, or nothing at all:
@@ -159,12 +158,34 @@ keeps its own history as before.
 - Commands typed in an `ssh` or a container are not recorded. Those in a session of `iskra remote`
   are, on that host.
 
-The history is in `~/.local/state/iskra/history.db`, an SQLite database that only you can read. Your
-commands are in it with their arguments, as in `.zsh_history`. To see that it works:
+`iskra history` finds them, best match first, or the newest when you give no words:
 
 ```bash
-sqlite3 ~/.local/state/iskra/history.db 'SELECT text, exit, ms FROM runs JOIN commands ON commands.id = command ORDER BY runs.id DESC LIMIT 5'
+iskra history gco main            # every word has to match; the letters of one can have others between them
+iskra history "'main"             # a quote in front: these letters together
+iskra history --project --failed  # what failed in this repository, in any of its worktrees
+iskra history --dir --cwd ~/notes # in this directory and below it
+iskra history --session           # in this session, or --session=NAME
+iskra history --every-run -n 200  # every run by itself instead of the latest of each command
+iskra history --json test | jq -r '.[] | select(.exit == 101) | .command'
+iskra history --null | fzf --read0
 ```
+
+On a terminal each line says how long ago the command ran, how long it took and, in red, the exit code
+if it failed. Elsewhere only the commands are printed; one can have several lines, which `--null` and
+`--json` keep apart. The exit code is 1 when nothing is found.
+
+**Bring in what you have:** `iskra history import ~/.zsh_history` (texts, and times with
+`EXTENDED_HISTORY`), or the database of zsh-histdb, usually `~/.histdb/zsh-history.db`, which also has
+directories, exit codes and durations; of that only the commands of this host. `[history] ignore`
+applies, a command that is already there is not added again, and the file is only read. So importing
+both, or one twice, is fine.
+
+**Delete one:** `iskra history delete 'the whole command'` deletes every run of exactly this text, from
+the disk too. zsh's own `.zsh_history` may still have it, and importing that brings it back.
+
+The history is in `~/.local/state/iskra/history.db`, an SQLite database that only you can read. Your
+commands are in it with their arguments, as in `.zsh_history`.
 
 ### Long commands that finish while you look elsewhere
 

@@ -41,7 +41,7 @@ iskra already knows most of this. Since [ADR-0034](0034-shell-integration-loaded
 
 13. **The window draws the search**, as it does the palette. Every row shows the command, when it ran, how long it took and, when it failed, the exit code in red; directory and session are shown for the selected one. Control characters are shown escaped, here and by `iskra history` on a terminal.
 14. **It opens on the project**, or on the directory outside a repository (`[history] scope`). One key goes through project, directory, session, this host and all connected hosts; another shows only failures. The list changes in place and keeps the text typed.
-15. **Matching is fuzzy, with the palette's matcher**: `gco main` finds `git checkout main`. Every word typed has to match, in any order, and letters that are together or start a word count for more. A recent run adds to the score, so that of two similar matches the one used lately is first; with nothing typed the newest is first. A word written `'so` has to occur as it is, as in fzf. The matcher moves out of the GUI into a small crate, `iskra-fuzzy`, so that both rank alike.
+15. **Matching is fuzzy, with the palette's matcher**: `gco main` finds `git checkout main`. Every word typed has to match, in any order, and letters that are together or start a word count for more. A recent run adds to the score, so that of two similar matches the one used lately is first; with nothing typed the newest is first. A word written `'so` has to occur as it is, as in fzf. Between the letters of a word there can be ten others for each of its own: without a limit, a long command matches nearly anything. The matcher moves out of the GUI into a small crate, `iskra-fuzzy`, so that both rank alike.
 16. **The database gives the candidates, not the matches.** Opening the search, or changing its scope, reads the distinct texts of that scope once; typing searches those in memory, and only the last matches when a letter is added. A search that a newer one has overtaken is dropped. The texts are freed when the search closes.
 17. **The same text is one row**, with its latest run and a count. A key shows every run.
 18. **Nothing runs without `Enter` in a shell.** On an entry one can:
@@ -52,14 +52,14 @@ iskra already knows most of this. Since [ADR-0034](0034-shell-integration-loaded
 
     The keys can be set. For an entry of another host only the first and copying are offered.
 19. **Several hosts:** each daemon searches its own database, and the window merges the answers, whose scores are comparable, and shows the host on each row. What is typed goes to those hosts only in that scope. Nothing is copied between machines, so there is nothing to synchronise, and a host that is not connected is not searched.
-20. **`iskra history` does the same for scripts**: words, `--project`, `--failed`, `--json` and so on. With `iskra pick` or fzf that makes another interface.
+20. **`iskra history` does the same for scripts**: words, `--project`, `--failed`, `--json` and so on. With `iskra pick` or fzf that makes another interface. `iskra history delete` deletes.
 
 ### In the shell
 
 21. **The key is bound in zsh**, to a widget that opens the search with what is on the line and replaces the line with the answer. The shell is the one that knows its line. Cancelling changes nothing. At a continuation prompt, where zsh offers only the last line, and with no window attached, the widget does what the key did before.
 22. **`Ctrl+R` is bound only in iskra's panes and over zsh's defaults:** its own search in the emacs keymap, `redisplay` in vi insert mode. fzf, atuin and histdb-skim keep theirs until the user writes `bindkey '^R' iskra-history`.
 23. **This goes beyond [ADR-0034](0034-shell-integration-loaded-by-the-server.md), point 7**, by which the integration only reports and does not handle history. It still does nothing on its own: the line changes when the user has pressed a key and chosen an entry. zsh keeps its own history; arrow keys, `!!` and suggestions work as before.
-24. **`iskra history import`** takes a `.zsh_history` (texts, and times with `EXTENDED_HISTORY`) or a histdb database (directories, exit codes and durations too). The daemon reads them in batches. A run that is already there, the same text started in the same second or the one next to it, is left out, so importing twice adds nothing and neither does what both have recorded.
+24. **`iskra history import`** takes a `.zsh_history` (texts, and times with `EXTENDED_HISTORY`) or a histdb database (directories, exit codes and durations too). The daemon reads them in batches. A run that is already there, the same text started in the same second or the one next to it, is not added again, so importing twice adds nothing and neither does what both have recorded; it only gets the directory and outcome it did not have.
 
 The text of what is recorded also goes into `pane.command_finished` and into the notification for a long command, which then says what finished. What is not recorded is not named there either.
 

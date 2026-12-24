@@ -45,7 +45,7 @@ use crate::convert::{
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
     wire_to_key_input, wire_to_mouse_input,
 };
-use crate::history::{Recorder, Report};
+use crate::history::{Asker, FromThread, Recorder, Report};
 use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
@@ -1926,6 +1926,26 @@ impl ServerState {
                         params_json,
                     },
             } => self.dispatch_call_pane_method(client_id, id, pane, method, params_json),
+            ClientMsg::Request {
+                id,
+                request:
+                    request @ (WireRequest::SearchHistory(_)
+                    | WireRequest::ImportHistory { .. }
+                    | WireRequest::DeleteFromHistory { .. }),
+            } => {
+                let asker = Asker {
+                    client: client_id,
+                    request: id,
+                };
+                let asked = match &mut self.recorder {
+                    Some(recorder) => recorder.ask(asker, request),
+                    None => Err("this daemon keeps no history of commands".to_string()),
+                };
+                if let Err(message) = asked {
+                    let reply = WireReply::Error { message };
+                    self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
+                }
+            }
             ClientMsg::Request { id, request } => {
                 let (reply, after) = self.answer_request(client_id, request);
                 self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
@@ -3900,7 +3920,10 @@ impl ServerState {
             },
             WireRequest::LocatePath { .. }
             | WireRequest::OpenInEditor { .. }
-            | WireRequest::CallPaneMethod { .. } => {
+            | WireRequest::CallPaneMethod { .. }
+            | WireRequest::SearchHistory(_)
+            | WireRequest::ImportHistory { .. }
+            | WireRequest::DeleteFromHistory { .. } => {
                 error("only answered as a request of its own".to_string())
             }
         }
@@ -3985,7 +4008,10 @@ impl ServerState {
             | WireRequest::RegisterPaneMethods { .. }
             | WireRequest::UnregisterPaneMethods { .. }
             | WireRequest::CallPaneMethod { .. }
-            | WireRequest::TakeRestoredAgentSession { .. } => WireReply::Error {
+            | WireRequest::TakeRestoredAgentSession { .. }
+            | WireRequest::SearchHistory(_)
+            | WireRequest::ImportHistory { .. }
+            | WireRequest::DeleteFromHistory { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -8465,10 +8491,15 @@ fn start_recorder(
 ) -> io::Result<Recorder> {
     let (tx, rx) = calloop::channel::channel();
     loop_handle
-        .insert_source(rx, |event, _, state: &mut ServerState| {
-            if let calloop::channel::Event::Msg(report) = event {
+        .insert_source(rx, |event, _, state: &mut ServerState| match event {
+            calloop::channel::Event::Msg(FromThread::Report(report)) => {
                 state.on_shell_report(report);
             }
+            calloop::channel::Event::Msg(FromThread::Answer(asker, reply)) => {
+                let id = asker.request;
+                state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
+            }
+            calloop::channel::Event::Closed => {}
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
     Recorder::start(socket, database, settings, tx)

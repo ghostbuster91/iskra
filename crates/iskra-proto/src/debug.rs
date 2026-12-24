@@ -194,6 +194,9 @@ impl WireRequest {
             Self::UnregisterPaneMethods { .. } => "UnregisterPaneMethods",
             Self::CallPaneMethod { .. } => "CallPaneMethod",
             Self::TakeRestoredAgentSession { .. } => "TakeRestoredAgentSession",
+            Self::SearchHistory(_) => "SearchHistory",
+            Self::ImportHistory { .. } => "ImportHistory",
+            Self::DeleteFromHistory { .. } => "DeleteFromHistory",
         }
     }
 }
@@ -222,6 +225,9 @@ impl WireReply {
             Self::PaneCaps(_) => "PaneCaps",
             Self::PaneRpcResult(_) => "PaneRpcResult",
             Self::AgentSession(_) => "AgentSession",
+            Self::History(_) => "History",
+            Self::HistoryImported(_) => "HistoryImported",
+            Self::HistoryDeleted { .. } => "HistoryDeleted",
         }
     }
 
@@ -249,7 +255,10 @@ impl WireReply {
             | Self::OpenResult(_)
             | Self::PaneCaps(_)
             | Self::PaneRpcResult(_)
-            | Self::AgentSession(_) => None,
+            | Self::AgentSession(_)
+            | Self::History(_)
+            | Self::HistoryImported(_)
+            | Self::HistoryDeleted { .. } => None,
         }
     }
 }

@@ -14,7 +14,9 @@
 )]
 
 mod ignore;
+mod import;
 mod project;
+mod search;
 
 use std::fmt;
 use std::io;
@@ -27,7 +29,9 @@ use rusqlite::{
 };
 
 pub use ignore::matches;
+pub use import::Import;
 pub use project::project_of;
+pub use search::{Found, Query, Scope};
 
 /// The number of the format, in `user_version`. Raised only by a change that older builds would
 /// misread; a column added with a default is not one.
@@ -35,6 +39,9 @@ const FORMAT: i64 = 1;
 
 /// How long to wait for another daemon that is writing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The same when it can be tried again later.
+const ERASE_TIMEOUT: Duration = Duration::from_millis(100);
 
 const SCHEMA: &str = "
 CREATE TABLE commands(
@@ -49,7 +56,8 @@ CREATE TABLE places(
 -- A UNIQUE constraint would let a directory without a project in again and again.
 CREATE UNIQUE INDEX place ON places(dir, ifnull(project, ''));
 CREATE TABLE runs(
-    id INTEGER PRIMARY KEY,
+    -- Never used again after a run was deleted, which can still be running.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     command INTEGER NOT NULL REFERENCES commands(id),
     place INTEGER NOT NULL REFERENCES places(id),
     session TEXT,
@@ -98,11 +106,12 @@ impl From<rusqlite::Error> for Error {
 pub struct NewRun {
     /// As typed.
     pub text: String,
+    /// Empty when it is not known, as in an imported history.
     pub dir: String,
     /// See [`project_of`].
     pub project: Option<String>,
     pub session: Option<String>,
-    /// Milliseconds since 1970.
+    /// Milliseconds since 1970, or 0 when it is not known.
     pub started_ms: i64,
 }
 
@@ -120,8 +129,18 @@ pub struct Run {
     pub outcome: Option<Outcome>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RunId(i64);
+
+/// What became of imported runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Imported {
+    pub added: u64,
+    /// Were here without a directory.
+    pub completed: u64,
+    /// Were here already.
+    pub known: u64,
+}
 
 /// An open history.
 pub struct History(Connection);
@@ -158,61 +177,73 @@ impl History {
     /// Record that a command starts.
     pub fn start(&mut self, run: &NewRun) -> Result<RunId, Error> {
         let tx = self.write()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO commands(text) VALUES (?1)",
-            [&run.text],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO places(dir, project) VALUES (?1, ?2)",
-            params![run.dir, run.project],
-        )?;
-        tx.execute(
-            "INSERT INTO runs(command, place, session, started) VALUES (
-                (SELECT id FROM commands WHERE text = ?1),
-                (SELECT id FROM places WHERE dir = ?2 AND ifnull(project, '') = ifnull(?3, '')),
-                ?4, ?5)",
-            params![run.text, run.dir, run.project, run.session, run.started_ms],
-        )?;
-        let id = RunId(tx.last_insert_rowid());
+        let id = insert(&tx, run)?;
         tx.commit()?;
         Ok(id)
     }
 
     /// Record how it ended. Nothing happens if the run was deleted meanwhile.
-    pub fn end(&mut self, RunId(id): RunId, outcome: Outcome) -> Result<(), Error> {
+    pub fn end(&mut self, id: RunId, outcome: Outcome) -> Result<(), Error> {
         let tx = self.write()?;
-        tx.execute(
-            "UPDATE runs SET ms = ?2, exit = ?3 WHERE id = ?1",
-            params![id, outcome.duration_ms, outcome.exit],
-        )?;
+        set_outcome(&tx, id, outcome)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// The last `limit` runs, newest first.
-    pub fn latest(&self, limit: u32) -> Result<Vec<Run>, Error> {
-        let mut query = self.0.prepare(
-            "SELECT text, dir, project, session, started, ms, exit
-             FROM runs JOIN commands ON commands.id = command JOIN places ON places.id = place
-             ORDER BY runs.id DESC LIMIT ?1",
+    /// Take over runs of another history. One that is here already, the same text started in the
+    /// same second or the one next to it, is not added again, but gets the directory and the
+    /// outcome it did not have.
+    pub fn import(&mut self, runs: &[Run]) -> Result<Imported, Error> {
+        let tx = self.write()?;
+        let mut done = Imported::default();
+        for run in runs {
+            match same_run(&tx, &run.command)? {
+                None => {
+                    let id = insert(&tx, &run.command)?;
+                    if let Some(outcome) = run.outcome {
+                        set_outcome(&tx, id, outcome)?;
+                    }
+                    done.added += 1;
+                }
+                Some((id, dir)) if dir.is_empty() && !run.command.dir.is_empty() => {
+                    let place = place(&tx, &run.command)?;
+                    tx.execute("UPDATE runs SET place = ?2 WHERE id = ?1", [id.0, place])?;
+                    if let Some(outcome) = run.outcome {
+                        set_outcome(&tx, id, outcome)?;
+                    }
+                    done.completed += 1;
+                }
+                Some(_) => done.known += 1,
+            }
+        }
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// Delete every run of `text`, and say how many there were. It is gone from the disk only
+    /// once [`Self::erase_deleted`] has succeeded, too.
+    pub fn delete(&mut self, text: &str) -> Result<u32, Error> {
+        let tx = self.write()?;
+        let runs = tx.execute(
+            "DELETE FROM runs WHERE command = (SELECT id FROM commands WHERE text = ?1)",
+            [text],
         )?;
-        let runs = query.query_map([limit], |row| {
-            let ended: (Option<i64>, Option<i32>) = (row.get(5)?, row.get(6)?);
-            Ok(Run {
-                command: NewRun {
-                    text: row.get(0)?,
-                    dir: row.get(1)?,
-                    project: row.get(2)?,
-                    session: row.get(3)?,
-                    started_ms: row.get(4)?,
-                },
-                outcome: match ended {
-                    (Some(duration_ms), Some(exit)) => Some(Outcome { duration_ms, exit }),
-                    _ => None,
-                },
-            })
-        })?;
-        Ok(runs.collect::<Result<_, _>>()?)
+        tx.execute("DELETE FROM commands WHERE text = ?1", [text])?;
+        tx.commit()?;
+        Ok(u32::try_from(runs).unwrap_or(u32::MAX))
+    }
+
+    /// Empty the write-ahead log, which still has what was deleted. False when another daemon was
+    /// reading: try again later.
+    pub fn erase_deleted(&mut self) -> Result<bool, Error> {
+        self.0.busy_timeout(ERASE_TIMEOUT)?;
+        let busy = self
+            .0
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+        self.0.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(busy? == 0)
     }
 
     /// A newer daemon can change the database while this one has it open, so every write looks.
@@ -223,6 +254,62 @@ impl History {
         check_format(&tx)?;
         Ok(tx)
     }
+}
+
+fn insert(tx: &Transaction, run: &NewRun) -> Result<RunId, Error> {
+    let place = place(tx, run)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO commands(text) VALUES (?1)",
+        [&run.text],
+    )?;
+    tx.execute(
+        "INSERT INTO runs(command, place, session, started)
+         VALUES ((SELECT id FROM commands WHERE text = ?1), ?2, ?3, ?4)",
+        params![run.text, place, run.session, run.started_ms],
+    )?;
+    Ok(RunId(tx.last_insert_rowid()))
+}
+
+/// The row of where `run` ran, added if it is new.
+fn place(tx: &Transaction, run: &NewRun) -> Result<i64, Error> {
+    let place = params![run.dir, run.project];
+    tx.execute(
+        "INSERT OR IGNORE INTO places(dir, project) VALUES (?1, ?2)",
+        place,
+    )?;
+    Ok(tx.query_row(
+        "SELECT id FROM places WHERE dir = ?1 AND ifnull(project, '') = ifnull(?2, '')",
+        place,
+        |row| row.get(0),
+    )?)
+}
+
+fn set_outcome(tx: &Transaction, RunId(id): RunId, outcome: Outcome) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE runs SET ms = ?2, exit = ?3 WHERE id = ?1",
+        params![id, outcome.duration_ms, outcome.exit],
+    )?;
+    Ok(())
+}
+
+/// The run `run` is a second report of, and its directory. Any run of the text if it is not known
+/// when `run` started.
+fn same_run(tx: &Transaction, run: &NewRun) -> Result<Option<(RunId, String)>, Error> {
+    let second = run.started_ms.div_euclid(1000);
+    let (from, to) = match run.started_ms {
+        0 => (i64::MIN, i64::MAX),
+        _ => ((second - 1) * 1000, (second + 1) * 1000 + 999),
+    };
+    Ok(tx
+        .query_row(
+            "SELECT runs.id, dir FROM runs JOIN places ON places.id = place
+             WHERE command = (SELECT id FROM commands WHERE text = ?1)
+               AND started BETWEEN ?2 AND ?3
+             LIMIT 1",
+            params![run.text, from, to],
+            |row| Ok((RunId(row.get(0)?), row.get(1)?)),
+        )
+        .optional()?)
 }
 
 /// SQLite does not wait for another connection here, whatever `busy_timeout` says. It matters
@@ -300,6 +387,16 @@ mod tests {
         }
     }
 
+    fn every_run() -> Query {
+        Query {
+            words: String::new(),
+            scope: Scope::Everything,
+            failed: false,
+            every_run: true,
+            limit: 100,
+        }
+    }
+
     fn count(path: &Path, table: &str) -> i64 {
         Connection::open(path)
             .and_then(|db| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)))
@@ -325,8 +422,9 @@ mod tests {
         drop((one, other));
 
         let runs = History::open(&dir.db())
-            .and_then(|h| h.latest(10))
+            .and_then(|h| h.search(&every_run(), 0))
             .expect("read");
+        let runs: Vec<Run> = runs.into_iter().map(|found| found.run).collect();
         let of = |project, outcome| Run {
             command: run("cargo test", project),
             outcome,
@@ -406,6 +504,242 @@ mod tests {
         ] {
             assert_eq!(matches(pattern, text), want, "{pattern:?} on {text:?}");
         }
+    }
+
+    const DAY: i64 = 24 * 3600 * 1000;
+
+    /// Texts and counts of what `query` finds on day 100 of a history of runs `(text, dir,
+    /// project, session, day, exit)`.
+    fn find(query: Query) -> Vec<(String, u32)> {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        for (text, dir, project, session, day, exit) in [
+            ("git checkout main", "/a", Some("/a"), "one", 1, 0),
+            ("go run ./cmd/main.go", "/a/x", Some("/a"), "one", 2, 1),
+            ("cargo test", "/a", Some("/a"), "one", 3, 101),
+            ("cargo test", "/a-tree", Some("/a"), "two", 4, 0),
+            ("cargo test -p b", "/a/x", Some("/a"), "two", 90, 0),
+            ("sleep 9", "/ab", None, "two", 98, 130),
+            ("cargo test", "/ab", None, "two", 99, 0),
+        ] {
+            let run = NewRun {
+                text: text.to_string(),
+                dir: dir.to_string(),
+                project: project.map(str::to_string),
+                session: Some(session.to_string()),
+                started_ms: day * DAY,
+            };
+            let id = history.start(&run).expect("start");
+            let outcome = Outcome {
+                duration_ms: 5,
+                exit,
+            };
+            history.end(id, outcome).expect("end");
+        }
+        let found = history.search(&query, 100 * DAY).expect("search");
+        found
+            .into_iter()
+            .map(|f| (f.run.command.text, f.runs))
+            .collect()
+    }
+
+    #[test]
+    fn a_search_ranks_by_match_and_then_by_age_within_its_scope() {
+        let all = Query {
+            every_run: false,
+            ..every_run()
+        };
+        let in_scope = |scope| Query {
+            scope,
+            ..all.clone()
+        };
+        let words = |words: &str| Query {
+            words: words.to_string(),
+            ..all.clone()
+        };
+        let check = |query: Query, want: &[(&str, u32)]| {
+            let found = find(query.clone());
+            let found: Vec<_> = found.iter().map(|(t, n)| (t.as_str(), *n)).collect();
+            assert_eq!(found, want, "{query:?}");
+        };
+        let go = "go run ./cmd/main.go";
+        // Nothing typed: the newest first, whatever they are.
+        check(
+            all.clone(),
+            &[
+                ("cargo test", 3),
+                ("sleep 9", 1),
+                ("cargo test -p b", 1),
+                (go, 1),
+                ("git checkout main", 1),
+            ],
+        );
+        check(words("gco main"), &[("git checkout main", 1), (go, 1)]);
+        check(words("'gco"), &[]);
+        check(words("test"), &[("cargo test", 3), ("cargo test -p b", 1)]);
+        // In that project the short one is old.
+        check(
+            Query {
+                words: "test".to_string(),
+                ..in_scope(Scope::Project("/a".to_string()))
+            },
+            &[("cargo test -p b", 1), ("cargo test", 2)],
+        );
+        check(
+            in_scope(Scope::Dir("/a".to_string())),
+            &[
+                ("cargo test -p b", 1),
+                ("cargo test", 1),
+                (go, 1),
+                ("git checkout main", 1),
+            ],
+        );
+        assert_eq!(find(in_scope(Scope::Dir("/".to_string()))).len(), 5);
+        check(
+            in_scope(Scope::Session("one".to_string())),
+            &[("cargo test", 1), (go, 1), ("git checkout main", 1)],
+        );
+        check(
+            Query {
+                failed: true,
+                ..all.clone()
+            },
+            &[("cargo test", 1), (go, 1)],
+        );
+        check(
+            Query {
+                limit: 2,
+                every_run: true,
+                words: "cargo".to_string(),
+                ..all.clone()
+            },
+            &[("cargo test", 1), ("cargo test -p b", 1)],
+        );
+    }
+
+    #[test]
+    fn a_deleted_command_is_gone_from_the_disk() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        for text in ["login --password hunter2", "ls", "login --password hunter2"] {
+            history.start(&run(text, None)).expect("start");
+        }
+        let on_disk = || {
+            let files = dir.db().parent().expect("parent").read_dir().expect("list");
+            files
+                .map(|f| std::fs::read(f.expect("entry").path()).expect("read"))
+                .any(|bytes| bytes.windows(7).any(|w| w == b"hunter2"))
+        };
+        assert!(on_disk());
+
+        // Another daemon in the middle of a search holds the log.
+        let other = History::open(&dir.db()).expect("open again");
+        other
+            .0
+            .execute_batch("BEGIN; SELECT * FROM runs;")
+            .expect("read");
+        assert_eq!(
+            history.delete("login --password hunter2").expect("delete"),
+            2
+        );
+        assert!(!history.erase_deleted().expect("try"));
+        assert!(on_disk());
+        other.0.execute_batch("COMMIT").expect("done reading");
+        assert!(history.erase_deleted().expect("erase"));
+        assert!(!on_disk());
+        assert_eq!(history.search(&every_run(), 0).expect("search").len(), 1);
+        assert_eq!(history.delete("not there").expect("delete"), 0);
+    }
+
+    /// Import the file at `path`, and say what became of its runs.
+    fn import(history: &mut History, path: &Path) -> (Imported, u64) {
+        let mut import = Import::open(path, "Here.example.org").expect("open the file");
+        let mut total = Imported::default();
+        while let Some(batch) = import.next_batch().expect("read") {
+            let done = history.import(&batch).expect("import");
+            total.added += done.added;
+            total.completed += done.completed;
+            total.known += done.known;
+        }
+        (total, import.unusable)
+    }
+
+    fn counts(added: u64, completed: u64, known: u64) -> Imported {
+        Imported {
+            added,
+            completed,
+            known,
+        }
+    }
+
+    #[test]
+    fn a_zsh_history_and_a_histdb_come_in_once() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        // Recorded here, with a more precise time than theirs.
+        let mut recorded = run("make", None);
+        recorded.started_ms = 1_700_000_100_900;
+        history.start(&recorded).expect("start");
+
+        // What zsh writes for these: `ą` has a byte it escapes in `\x83`.
+        let zsh = dir.0.join("zsh_history");
+        let file = b": 1700000100:0;make\n\
+            : 1700000200:3;for i in 1; do\\\n  echo $i\\\ndone\n\
+            : 1700000300:0;echo \xc4\x83\xa5\xc5\xbc\n\
+            plain text; with a semicolon\n\
+            : not a time;\n\
+            : 1700000400:0;echo \\ \n\
+            : 1700000500:0;bad \xff\n";
+        std::fs::write(&zsh, file).expect("write");
+        assert_eq!(import(&mut history, &zsh), (counts(5, 0, 1), 1));
+        assert_eq!(import(&mut history, &zsh), (counts(0, 0, 6), 1));
+
+        let histdb = dir.0.join("histdb");
+        Connection::open(&histdb)
+            .and_then(|db| {
+                db.execute_batch(
+                    "CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, argv TEXT, UNIQUE(argv) ON CONFLICT IGNORE);
+                     CREATE TABLE places(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, dir TEXT, UNIQUE(host, dir) ON CONFLICT IGNORE);
+                     CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, session INT, command_id INT, place_id INT, exit_status INT, start_time INT, duration INT);
+                     INSERT INTO commands VALUES (1, 'make'), (2, 'echo \\'), (3, 'make -j');
+                     INSERT INTO places VALUES (1, 'here', '/src'), (2, 'there', '/src');
+                     INSERT INTO history VALUES
+                        (1, 1, 1, 1, 0, 1700000101, 7),
+                        (2, 1, 2, 1, 4, 1700000400, 2),
+                        (3, 1, 3, 1, NULL, 1700000600, NULL),
+                        (4, 1, 3, 2, 0, 1700000700, 1);",
+                )
+            })
+            .expect("make a histdb");
+        assert_eq!(import(&mut history, &histdb), (counts(1, 1, 1), 1));
+        assert_eq!(import(&mut history, &histdb), (counts(0, 0, 3), 1));
+
+        let found = history.search(&every_run(), 0).expect("search");
+        let found: Vec<_> = found
+            .iter()
+            .map(|f| {
+                let run = &f.run;
+                let exit = run.outcome.map(|o| (o.duration_ms, o.exit));
+                (
+                    run.command.text.as_str(),
+                    run.command.dir.as_str(),
+                    run.command.started_ms / 1000,
+                    exit,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("make -j", "/src", 1_700_000_600, None),
+                ("echo \\", "/src", 1_700_000_400, Some((2000, 4))),
+                ("echo ąż", "", 1_700_000_300, None),
+                ("for i in 1; do\n  echo $i\ndone", "", 1_700_000_200, None),
+                ("make", "/src/app", 1_700_000_100, None),
+                (": not a time;", "", 0, None),
+                ("plain text; with a semicolon", "", 0, None),
+            ]
+        );
     }
 
     fn git(dir: &Path, args: &[&str]) {

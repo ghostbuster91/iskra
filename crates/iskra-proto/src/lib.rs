@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 64;
+pub const PROTOCOL_VERSION: u32 = 65;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2352,6 +2352,70 @@ pub enum WireRequest {
     /// The conversation `pane` had before the daemon was started again, for `iskra resume`. It is
     /// given out once. Answered with [`WireReply::AgentSession`] or `Error`.
     TakeRestoredAgentSession { pane: PaneId },
+    /// Find commands in the history the daemon keeps (ADR-0038). Answered with
+    /// [`WireReply::History`] or `Error`.
+    SearchHistory(WireHistoryQuery),
+    /// Take over a `.zsh_history` or the database of zsh-histdb at this absolute path. Answered
+    /// with [`WireReply::HistoryImported`] or `Error`.
+    ImportHistory { path: String },
+    /// Delete every run of exactly this command. Answered with [`WireReply::HistoryDeleted`] or
+    /// `Error`.
+    DeleteFromHistory { text: String },
+}
+
+/// Which commands of the history to look at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireHistoryScope {
+    Everything,
+    /// The project this directory is in, all worktrees of its repository. The directory itself
+    /// when it is in none.
+    ProjectOf(String),
+    /// A directory and what is below it.
+    Dir(String),
+    Session(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHistoryQuery {
+    /// Words that all have to match, as in the command palette.
+    pub words: String,
+    pub scope: WireHistoryScope,
+    /// Only runs that failed.
+    pub failed: bool,
+    /// Every run by itself, not one entry for each command.
+    pub every_run: bool,
+    pub limit: u32,
+}
+
+/// A command in the history. What is `None` is not known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHistoryEntry {
+    pub text: String,
+    pub dir: Option<String>,
+    pub project: Option<String>,
+    pub session: Option<String>,
+    /// Milliseconds since 1970.
+    pub started_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub exit: Option<i32>,
+    /// How many of the runs looked at were of this command. The rest is about the latest one.
+    pub runs: u32,
+    /// Comparable with those of other daemons.
+    pub score: i32,
+}
+
+/// What became of the runs of an imported history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHistoryImport {
+    pub added: u64,
+    /// Were there, and got the directory and the outcome they did not have.
+    pub completed: u64,
+    /// Were there already.
+    pub known: u64,
+    /// Not taken, as they would not have been recorded (`[history] ignore`).
+    pub ignored: u64,
+    /// Of another host, or not UTF-8.
+    pub unusable: u64,
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -2451,6 +2515,16 @@ pub enum WireReply {
     PaneRpcResult(WirePaneRpcResult),
     /// Answer to [`WireRequest::TakeRestoredAgentSession`].
     AgentSession(Option<WireAgentSession>),
+    /// Answer to [`WireRequest::SearchHistory`], best first.
+    History(Vec<WireHistoryEntry>),
+    /// Answer to [`WireRequest::ImportHistory`].
+    HistoryImported(WireHistoryImport),
+    /// Answer to [`WireRequest::DeleteFromHistory`].
+    HistoryDeleted {
+        runs: u32,
+        /// False while another daemon keeps the deleted text on the disk. It is tried again.
+        erased: bool,
+    },
 }
 
 impl WireReply {
@@ -2478,7 +2552,10 @@ impl WireReply {
             | Self::OpenResult(_)
             | Self::PaneCaps(_)
             | Self::PaneRpcResult(_)
-            | Self::AgentSession(_) => ServerMsg::Error {
+            | Self::AgentSession(_)
+            | Self::History(_)
+            | Self::HistoryImported(_)
+            | Self::HistoryDeleted { .. } => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }

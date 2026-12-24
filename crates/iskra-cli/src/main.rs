@@ -7,6 +7,7 @@ mod direnv;
 mod editor;
 mod handoff;
 mod harness;
+mod history;
 mod inbox;
 mod json;
 mod lua_do;
@@ -679,6 +680,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]  Create a client-less session (pinned size with --size)\n  \
            iskra set-session-cwd [dir] [--session S] [--clear]  Pin or clear a session's root directory\n  \
            iskra projects <list|open|mkdir> ...     List configured git projects and open/create project sessions\n  \
+           iskra history [WORD...] [--project | --dir | --session[=S]] [--cwd D] [--failed] [--every-run] [-n N] [--null | --json]  Find shell commands iskra has recorded, best match first\n  \
+           iskra history import <file> [--json]     Take over a .zsh_history or a zsh-histdb database\n  \
+           iskra history delete <command> [--json]  Delete every run of exactly this command\n  \
            iskra resize-session <session> <COLSxROWS>  Resize a session without a window (pinned ones too)\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
@@ -2991,6 +2995,7 @@ fn main() {
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
         Some("do") => lua_do::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("open") => open::run(&socket, &args[1..]),
+        Some("history") => history::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("projects") => projects::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("set-session-cwd") => {
             const SET_CWD_USAGE: &str =

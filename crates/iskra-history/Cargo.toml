@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+iskra-fuzzy.workspace = true
 # Links the SQLite of the Nix flake, through pkg-config.
 rusqlite = { version = "0.44", default-features = false }
 

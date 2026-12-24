@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/iskra-proto",
     "crates/iskra-config",
+    "crates/iskra-fuzzy",
     "crates/iskra-history",
     "crates/iskra-lua",
     "crates/iskra-nvim",
@@ -25,6 +26,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 iskra-proto = { path = "crates/iskra-proto" }
 iskra-config = { path = "crates/iskra-config" }
+iskra-fuzzy = { path = "crates/iskra-fuzzy" }
 iskra-history = { path = "crates/iskra-history" }
 iskra-lua = { path = "crates/iskra-lua" }
 iskra-nvim = { path = "crates/iskra-nvim" }
@@ -45,7 +47,9 @@ iskra-config = ["iskra-proto", "serde_json"]
 iskra-lua = ["iskra-config", "iskra-proto", "mlua", "serde_json"]
 iskra-nvim = ["libc"]
 # SQLite for the history of shell commands (ADR-0038).
-iskra-history = ["rusqlite"]
+iskra-history = ["iskra-fuzzy", "rusqlite"]
+# The matcher the palette and the history share.
+iskra-fuzzy = []
 # Files between machines (ADR-0032). The daemon never links it.
 iskra-transfer = []
 iskra-version = []
@@ -70,6 +74,7 @@ iskra-gui = [
     "cosmic-text",
     "cursor-icon",
     "iskra-config",
+    "iskra-fuzzy",
     "iskra-lua",
     "iskra-proto",
     "iskra-transfer",

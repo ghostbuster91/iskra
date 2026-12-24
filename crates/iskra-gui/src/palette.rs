@@ -1,12 +1,13 @@
 //! Unified native GPU modal engine for the Command Palette and scriptable UI primitives
 //! (`iskra input` / `iskra pick`, modeled on `rex.ui.input` / `rex.ui.pick`).
 //!
-//! Pure state machine + fuzzy matcher + action catalog with zero I/O or Wayland dependencies.
+//! Pure state machine + action catalog with zero I/O or Wayland dependencies.
 
 use std::collections::HashSet;
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{Config, ConfigAction, KeysConfig, ThemePalette};
+use iskra_fuzzy::Pattern;
 use iskra_proto::{
     Direction, PaneId, SplitAxis, TabId, UiPromptId, WireJumpStop, WirePastOutput, WirePickOption,
     WireUiPromptKind,
@@ -288,102 +289,6 @@ impl TextField {
     }
 }
 
-/// Fuzzy subsequence score for a single lowercase token against a lowercase haystack.
-fn fuzzy_score_token(token: &[char], haystack: &[char]) -> Option<i32> {
-    let Some(first) = token.first() else {
-        return Some(0);
-    };
-    // The earliest first letter may belong to another word ("new" in "Agent: New …"), so try each.
-    (0..haystack.len())
-        .filter(|&start| haystack[start] == *first)
-        .filter_map(|start| fuzzy_score_token_from(token, haystack, start))
-        .max()
-}
-
-/// Score `token` matched greedily from `start` on.
-fn fuzzy_score_token_from(token: &[char], haystack: &[char], start: usize) -> Option<i32> {
-    let mut score = 0i32;
-    let mut t_idx = 0usize;
-    let mut prev_match: Option<usize> = None;
-    let mut first_match: Option<usize> = None;
-
-    for (h_idx, &hch) in haystack.iter().enumerate().skip(start) {
-        if hch == token[t_idx] {
-            if first_match.is_none() {
-                first_match = Some(h_idx);
-            }
-            score += 10;
-            if h_idx == 0 {
-                score += 35;
-            } else if matches!(
-                haystack[h_idx - 1],
-                ' ' | ':' | '/' | '-' | '_' | '.' | '(' | '['
-            ) {
-                score += 28;
-            }
-            if prev_match == Some(h_idx.saturating_sub(1)) {
-                score += 22;
-            }
-            prev_match = Some(h_idx);
-            t_idx += 1;
-            if t_idx == token.len() {
-                break;
-            }
-        }
-    }
-
-    if t_idx != token.len() {
-        return None;
-    }
-
-    // Bonus for compact span (contiguous substring matches beat scattered matches).
-    if let (Some(first), Some(last)) = (first_match, prev_match) {
-        let span = last - first + 1;
-        if span == token.len() {
-            score += 45;
-        }
-        score -= (first as i32).min(25);
-        score -= ((span - token.len()) as i32 * 2).min(40);
-    }
-    Some(score)
-}
-
-/// Score a multi-word fuzzy query against an option's label and optional detail text.
-///
-/// Whitespace-separated tokens all must match (AND semantics), matching either label or detail
-/// while prioritizing label hits and word boundaries.
-pub fn fuzzy_score(query: &str, label: &str, detail: Option<&str>) -> Option<i32> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Some(0);
-    }
-    let label_chars: Vec<char> = label.to_ascii_lowercase().chars().collect();
-    let combined_chars: Option<Vec<char>> = detail.map(|d| {
-        format!("{label} {d}")
-            .to_ascii_lowercase()
-            .chars()
-            .collect()
-    });
-
-    let mut total = 0i32;
-    for raw_tok in trimmed.split_whitespace() {
-        let tok: Vec<char> = raw_tok.to_ascii_lowercase().chars().collect();
-        if let Some(lbl_score) = fuzzy_score_token(&tok, &label_chars) {
-            // Prefer primary label matches over detail-only matches.
-            total += lbl_score + 20;
-        } else if let Some(ref comb) = combined_chars
-            && let Some(comb_score) = fuzzy_score_token(&tok, comb)
-        {
-            total += comb_score;
-        } else {
-            return None;
-        }
-    }
-    // Slight tie-breaker favoring shorter labels.
-    total -= (label_chars.len() as i32).min(60) / 3;
-    Some(total)
-}
-
 #[derive(Debug, Clone)]
 pub struct InputModalState {
     pub title: String,
@@ -476,8 +381,9 @@ impl PickModalState {
                 self.filtered.push((idx, 0));
             }
         } else {
+            let pattern = Pattern::new(query);
             for (idx, opt) in self.options[..self.base_option_count].iter().enumerate() {
-                if let Some(score) = fuzzy_score(query, &opt.label, opt.detail.as_deref()) {
+                if let Some(score) = pattern.score(&opt.label, opt.detail.as_deref()) {
                     self.filtered.push((idx, score));
                 }
             }
@@ -1669,29 +1575,6 @@ fn lua_action_shortcut(leader: &str, keys: &KeysConfig, index: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fuzzy_matcher_ranks_word_boundaries_and_multi_tokens() {
-        // A whole word beats letters scattered from an earlier word into the next ones.
-        let new = fuzzy_score("new worktree", "Agent: New Worktree…", None).unwrap();
-        let merge = fuzzy_score("new worktree", "Agent: Merge Worktree", None).unwrap();
-        assert!(new > merge, "new={new} merge={merge}");
-
-        let s_exact = fuzzy_score("split h", "Pane: Split Horizontal (Left / Right)", None)
-            .expect("should match split h");
-        let s_loose =
-            fuzzy_score("split h", "Some place in the hall", None).expect("should match loose");
-        assert!(s_exact > s_loose, "expected {s_exact} > {s_loose}");
-        assert!(fuzzy_score("zzz", "Pane: Split Horizontal", None).is_none());
-        assert!(
-            fuzzy_score(
-                "ctrl+shift+f",
-                "Search: Search Scrollback",
-                Some("Ctrl+Shift+F")
-            )
-            .is_some()
-        );
-    }
 
     #[test]
     fn highlighted_value_follows_selection_and_filter() {

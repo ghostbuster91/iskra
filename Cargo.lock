@@ -912,6 +912,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "iskra-fuzzy"
+version = "0.2.0"
+
+[[package]]
 name = "iskra-gui"
 version = "0.2.0"
 dependencies = [
@@ -920,6 +924,7 @@ dependencies = [
  "cosmic-text",
  "cursor-icon",
  "iskra-config",
+ "iskra-fuzzy",
  "iskra-lua",
  "iskra-proto",
  "iskra-server",
@@ -941,6 +946,7 @@ dependencies = [
 name = "iskra-history"
 version = "0.2.0"
 dependencies = [
+ "iskra-fuzzy",
  "rusqlite",
 ]
 
