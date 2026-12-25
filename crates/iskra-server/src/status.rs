@@ -20,7 +20,8 @@ struct StoredRecord {
     title: Option<String>,
     message: String,
     updated_at_ms: u64,
-    /// When the record entered `state`; kept across re-reports of the same state.
+    /// When the record entered `state`; kept across re-reports of the same state, except
+    /// `waiting`: each of its reports is a prompt of its own.
     state_since_ms: u64,
 }
 
@@ -38,7 +39,9 @@ impl ProgramStatusStore {
     /// Apply a status report or a clear command (`state == None`).
     ///
     /// - Whole-record replacement: any omitted field is dropped for the addressed record,
-    ///   except `state_since_ms`, which survives while the state stays the same.
+    ///   except `state_since_ms`, which survives while the state stays the same. A `waiting`
+    ///   report always gets a new one: two prompts can look alike, and an answer to the first
+    ///   must not reach the second.
     /// - `clear` on root (`id == None`) clears every record in the pane.
     /// - `clear` on `id == Some(prefix)` clears `prefix` and all descendants `prefix/...`.
     #[allow(clippy::too_many_arguments)]
@@ -96,15 +99,13 @@ impl ProgramStatusStore {
                 self.records.remove(&victim);
             }
         }
-        let state_since_ms = self
-            .records
-            .get(&key)
-            .filter(|prev| {
-                prev.state == state
-                    && (state != WireAgentState::Waiting
-                        || (prev.kind == kind && prev.message == message))
-            })
-            .map_or(updated_at_ms, |prev| prev.state_since_ms);
+        let state_since_ms = match self.records.get(&key) {
+            Some(prev) if state == WireAgentState::Waiting => {
+                updated_at_ms.max(prev.state_since_ms.saturating_add(1))
+            }
+            Some(prev) if prev.state == state => prev.state_since_ms,
+            _ => updated_at_ms,
+        };
         self.records.insert(
             key,
             StoredRecord {
@@ -362,6 +363,26 @@ mod tests {
             store.effective_status().expect("waiting").state_since_ms,
             500
         );
+    }
+
+    #[test]
+    fn every_waiting_report_is_a_prompt_of_its_own() {
+        let mut store = ProgramStatusStore::default();
+        let mut ask = |at| {
+            store.apply(
+                None,
+                Some(WireAgentState::Waiting),
+                Some(WireBlockedKind::Permission),
+                None,
+                Some("claude-code".to_string()),
+                None,
+                "needs approval".to_string(),
+                at,
+            );
+            store.effective_status().expect("waiting").state_since_ms
+        };
+        let (first, second, same_ms) = (ask(100), ask(200), ask(200));
+        assert!(first < second && second < same_ms);
     }
 
     #[test]
