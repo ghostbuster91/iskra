@@ -24,13 +24,8 @@ const FORMAT: u32 = 1;
 /// How often the sessions are compared with what was saved last.
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Nothing is saved for this long after a pane's program was killed, or may have been. At logout
-/// systemd ends the panes together with the daemon, and a layout without them must not replace the
-/// real one.
-const HOLD_AFTER_KILL: Duration = Duration::from_secs(5);
-
-/// The longest that panes which keep ending can put off a save.
-const MAX_HOLD: Duration = Duration::from_secs(30);
+/// More than any tab has, and few enough to put together.
+const MAX_LAYOUT: usize = 10_000;
 
 /// Whether a shell ended because the user left it (`exit`, Ctrl+D) for sure, and was not killed. zsh
 /// ends with exit code 1 on a hangup, as `exit` does after a command that failed, and a key right
@@ -81,8 +76,10 @@ pub(crate) struct SavedTab {
     pub(crate) layout: SavedNode,
 }
 
+/// Written as a list, each split followed by its first and its second part: JSON nested as deep as
+/// the splits can be is not read back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(into = "Vec<SavedPart>", try_from = "Vec<SavedPart>")]
 pub(crate) enum SavedNode {
     Pane(SavedPane),
     Split {
@@ -92,6 +89,71 @@ pub(crate) enum SavedNode {
         first: Box<SavedNode>,
         second: Box<SavedNode>,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedPart {
+    Pane(SavedPane),
+    Split { axis: SavedAxis, ratio: f32 },
+}
+
+impl From<SavedNode> for Vec<SavedPart> {
+    fn from(node: SavedNode) -> Self {
+        let mut parts = Vec::new();
+        let mut rest = vec![node];
+        while let Some(node) = rest.pop() {
+            parts.push(match node {
+                SavedNode::Pane(pane) => SavedPart::Pane(pane),
+                SavedNode::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                } => {
+                    rest.extend([*second, *first]);
+                    SavedPart::Split { axis, ratio }
+                }
+            });
+        }
+        parts
+    }
+}
+
+impl TryFrom<Vec<SavedPart>> for SavedNode {
+    type Error = &'static str;
+
+    fn try_from(parts: Vec<SavedPart>) -> Result<Self, Self::Error> {
+        const WRONG: &str = "the layout of a tab is not whole";
+        if parts.len() > MAX_LAYOUT {
+            return Err("the layout of a tab is too large");
+        }
+        // From the end, so that the two parts of a split are there when it comes.
+        let mut nodes = Vec::new();
+        for part in parts.into_iter().rev() {
+            let node = match part {
+                SavedPart::Pane(pane) => Self::Pane(pane),
+                SavedPart::Split { axis, ratio } => {
+                    let (Some(first), Some(second)) = (nodes.pop(), nodes.pop()) else {
+                        return Err(WRONG);
+                    };
+                    Self::Split {
+                        axis,
+                        ratio,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    }
+                }
+            };
+            nodes.push(node);
+        }
+        let node = nodes.pop().ok_or(WRONG)?;
+        if nodes.is_empty() {
+            Ok(node)
+        } else {
+            Err(WRONG)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -244,9 +306,6 @@ pub(crate) struct SessionStore {
     /// Files sessions were restored from, to be put aside once these are saved again.
     restored_from: Vec<PathBuf>,
     next_save: Instant,
-    held_until: Option<Instant>,
-    /// When the first pane was killed since the last save.
-    killed_since: Option<Instant>,
     /// Writes on a thread of its own: a sync to disk can take long.
     writer: Option<(mpsc::Sender<Save>, JoinHandle<()>)>,
 }
@@ -267,8 +326,6 @@ impl SessionStore {
             failed: Arc::default(),
             restored_from: Vec::new(),
             next_save: Instant::now() + SAVE_INTERVAL,
-            held_until: None,
-            killed_since: None,
             writer: None,
         }
     }
@@ -304,6 +361,14 @@ impl SessionStore {
                 Ok(saved) => saved,
                 Err(e) => {
                     eprintln!("iskra-server: sessions in {}: {e}", path.display());
+                    // The next save would write over it.
+                    if path == self.file {
+                        let aside = path.with_extension("unreadable");
+                        match std::fs::rename(&path, &aside) {
+                            Ok(()) => eprintln!("iskra-server: kept as {}", aside.display()),
+                            Err(e) => eprintln!("iskra-server: it could not be kept: {e}"),
+                        }
+                    }
                     continue;
                 }
             };
@@ -319,29 +384,18 @@ impl SessionStore {
         (shell, sessions)
     }
 
-    /// The program of a pane was killed, or may have been.
-    pub(crate) fn pane_was_killed(&mut self, now: Instant) {
-        let since = *self.killed_since.get_or_insert(now);
-        self.held_until = Some((now + HOLD_AFTER_KILL).min(since + MAX_HOLD));
-    }
-
-    /// A pane is gone: save without it in this turn of the loop, unless that has to wait.
+    /// Save in this turn of the loop.
     pub(crate) fn save_soon(&mut self) {
         self.next_save = Instant::now();
     }
 
     pub(crate) fn is_due(&self, now: Instant) -> bool {
-        now >= self.next_save && !self.is_held(now)
-    }
-
-    pub(crate) fn is_held(&self, now: Instant) -> bool {
-        self.held_until.is_some_and(|until| now < until)
+        now >= self.next_save
     }
 
     /// Save `sessions`, if they are not what the file holds already.
     pub(crate) fn save(&mut self, shell: SavedShell, sessions: Vec<SavedSession>, now: Instant) {
         self.next_save = now + SAVE_INTERVAL;
-        self.killed_since = None;
         if self.failed.swap(false, Ordering::Relaxed) {
             self.saved = None;
         }
@@ -754,43 +808,96 @@ mod tests {
         assert!(describe(&srv).is_empty());
     }
 
+    /// What is saved does not wait for the panes that ended just before.
     #[test]
-    fn panes_that_keep_ending_put_off_a_save_only_so_long() {
-        // One that ended in a hidden session does not put off anything.
+    fn a_change_right_after_a_pane_was_killed_is_saved() {
         let mut srv = TestServer::start();
         drop(srv.connect());
-        new_session(&srv, "work", None, false);
-        request(
+        let [a, b, c] = dirs(&srv);
+        let first = new_session(&srv, "work", Some(&a), false);
+        report_shell_as_agent(&srv, first, "ended");
+        let other = new_session(&srv, "other", Some(&b), false);
+        report_shell_as_agent(&srv, other, "running");
+        let killed = split(&srv, first, SplitAxis::Horizontal, 0.5, &c);
+
+        let owner = Some(shell_pid(&srv, first));
+        type_line(&srv, killed, "kill -HUP $$");
+        wait_until("the pane to end", || (panes(&srv).len() == 2).then_some(()));
+        let report = WireAgentReport::Ended { id: None };
+        let pane = first;
+        send(
             &srv,
-            WireRequest::NewSession {
-                name: "hidden".to_string(),
-                cols: 80,
-                rows: 24,
-                cwd: None,
-                command: vec!["true".to_string()],
-                env: Vec::new(),
-                pinned: false,
-                hidden: true,
+            &ClientMsg::SetAgentSession {
+                pane,
+                report,
+                owner,
             },
         );
-        wait_until("the hidden session to end", || {
-            let WireReply::Overview(sessions) = request(&srv, WireRequest::GetOverview) else {
-                panic!("expected the overview");
-            };
-            (sessions.len() == 1).then_some(())
-        });
+        new_session(&srv, "third", Some(&a), false);
         srv.shut_down();
-        assert_eq!(saved(&srv).len(), 1);
+        let sessions = saved(&srv);
+        let named = |name: &str| sessions.iter().find(|s| s.name == name).expect(name);
+        let conversations = |name| named(name).tabs[0].layout.conversations();
+        assert_eq!(conversations("other"), ["running"]);
+        assert!(conversations("work").is_empty());
+        assert_eq!(named("third").tabs.len(), 1);
+        srv.restart();
+        assert!(describe(&srv).contains(&"1:c* a c*".to_string()));
+    }
 
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut store = SessionStore::new(PathBuf::from("/x"), PathBuf::from("/x.sock"));
-        for secs in 0..30 {
-            store.pane_was_killed(at(secs));
-            assert!(store.is_held(at(secs)));
+    #[test]
+    fn layouts_of_any_depth_are_read_back_and_broken_ones_are_refused() {
+        let pane = |i: usize| {
+            SavedNode::Pane(SavedPane {
+                cwd: Some(format!("/{i}")),
+                agent: None,
+            })
+        };
+        let split = |first, second| SavedNode::Split {
+            axis: SavedAxis::TopBottom,
+            ratio: 0.3,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let left = (1..300).fold(pane(0), |tree, i| split(tree, pane(i)));
+        let right = (1..300).fold(pane(0), |tree, i| split(pane(i), tree));
+        let tree = split(left, right);
+        let json = serde_json::to_string(&tree).expect("json");
+        assert_eq!(
+            serde_json::from_str::<SavedNode>(&json).expect("read"),
+            tree
+        );
+
+        let split = r#"{"split":{"axis":"left_right","ratio":0.5}}"#;
+        let pane = r#"{"pane":{"cwd":null}}"#;
+        for parts in [
+            vec![],
+            vec![split, pane],
+            vec![pane, pane],
+            vec![pane, split, pane],
+        ] {
+            let json = format!("[{}]", parts.join(","));
+            assert!(serde_json::from_str::<SavedNode>(&json).is_err(), "{json}");
         }
-        store.pane_was_killed(at(30));
-        assert!(!store.is_held(at(30)));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let path = srv.saved_sessions_path();
+        new_session(&srv, "work", None, false);
+        srv.shut_down();
+        let mut half = std::fs::read(&path).expect("read");
+        half.truncate(half.len() / 2);
+        std::fs::write(&path, &half).expect("write");
+        srv.restart();
+        assert!(describe(&srv).is_empty());
+        new_session(&srv, "new", None, false);
+        srv.shut_down();
+        assert_eq!(saved(&srv)[0].name, "new");
+        let kept = std::fs::read(path.with_extension("unreadable")).expect("read");
+        assert_eq!(kept, half);
     }
 
     #[test]
@@ -906,6 +1013,35 @@ mod tests {
         );
     }
 
+    fn shell_pid(srv: &TestServer, pane: PaneId) -> u32 {
+        let pid_file = srv.dir().join(format!("pid-{}", pane.0));
+        let _ = std::fs::remove_file(&pid_file);
+        type_line(srv, pane, &format!("echo $$ > '{}'", pid_file.display()));
+        wait_until("the shell's pid", || {
+            std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
+        })
+    }
+
+    /// Conversation `id`, with the shell of `pane` as the agent.
+    fn report_shell_as_agent(srv: &TestServer, pane: PaneId, id: &str) {
+        let session = WireAgentSession {
+            app: "claude-code".to_string(),
+            id: id.to_string(),
+            transcript: None,
+            cwd: None,
+        };
+        let owner = Some(shell_pid(srv, pane));
+        let report = WireAgentReport::Started(session);
+        send(
+            srv,
+            &ClientMsg::SetAgentSession {
+                pane,
+                report,
+                owner,
+            },
+        );
+    }
+
     #[test]
     fn a_conversation_comes_back_once_and_only_to_a_pane_that_was_not_used() {
         let mut srv = TestServer::start();
@@ -916,25 +1052,7 @@ mod tests {
         let third = split(&srv, second, SplitAxis::Horizontal, 0.5, &c);
         // Each shell is its own agent. The first two have the same conversation open.
         for (pane, id) in [(first, "x"), (second, "x"), (third, "y")] {
-            let pid_file = srv.dir().join(format!("pid-{}", pane.0));
-            type_line(&srv, pane, &format!("echo $$ > '{}'", pid_file.display()));
-            let pid = wait_until("the shell's pid", || {
-                std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
-            });
-            let session = WireAgentSession {
-                app: "claude-code".to_string(),
-                id: id.to_string(),
-                transcript: None,
-                cwd: None,
-            };
-            send(
-                &srv,
-                &ClientMsg::SetAgentSession {
-                    pane,
-                    report: WireAgentReport::Started(session),
-                    owner: Some(pid),
-                },
-            );
+            report_shell_as_agent(&srv, pane, id);
         }
         let some = |id: &str| Some(id.to_string());
         srv.restart();
@@ -978,7 +1096,7 @@ mod tests {
         assert!(agent("abc-1", "w").session().is_err());
 
         // Written by a build that saved no conversations.
-        let old: SavedNode = serde_json::from_str(r#"{"pane":{"cwd":"/w"}}"#).expect("parse");
+        let old: SavedNode = serde_json::from_str(r#"[{"pane":{"cwd":"/w"}}]"#).expect("parse");
         assert!(matches!(
             old,
             SavedNode::Pane(SavedPane { agent: None, .. })
@@ -1008,17 +1126,22 @@ mod tests {
         let _running = UnixListener::bind(&running_socket).expect("bind");
         let running = leave(&running_socket, "running");
         let elsewhere = leave(Path::new("/nowhere/server-v1.sock"), "elsewhere");
+        // After an upgrade both daemons can have a session of the same name.
+        let mut file = read(&gone).expect("saved");
+        file.sessions.push(file.sessions[0].clone());
+        file.sessions[1].name = "mine".to_string();
+        std::fs::write(&gone, serde_json::to_vec(&file).expect("json")).expect("write");
         std::fs::write(dir.join("broken.json"), "{").expect("write");
         std::fs::write(dir.join("later.json"), "{\"format\": 99, \"x\": []}").expect("write");
 
         srv.restart();
         let names: Vec<String> = describe(&srv).into_iter().step_by(2).collect();
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names[0].starts_with("gone ") && names[1].starts_with("mine "));
+        let names: Vec<&str> = names.iter().filter_map(|n| n.split(' ').next()).collect();
+        assert_eq!(names, ["gone", "mine", "mine-2"]);
 
-        // Both are this daemon's now. What it read stays beside it, once.
+        // They are this daemon's now. What it read stays beside it, once.
         srv.shut_down();
-        assert_eq!(saved(&srv).len(), 2);
+        assert_eq!(saved(&srv).len(), 3);
         assert!(!gone.exists() && gone.with_extension("previous").exists());
         assert!(mine.with_extension("previous").exists());
         assert!(running.exists() && elsewhere.exists());

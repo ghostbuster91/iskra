@@ -57,21 +57,6 @@ fi
       (( ${+_ISKRA_ZSH_LOADED} )) || return 0
       # This prompt's `precmd` is already under way, without the hooks the plugin just added.
       _iskra_prompt
-      # A zsh typed at the prompt loads the integration the same way. Only one that is sure to
-      # read this file: with `-f` it would be left with our ZDOTDIR.
-      (( ! ${+functions[zsh]} )) || return 0
-      typeset -g _iskra_dir=$dir
-      function zsh {
-        emulate -L zsh -o no_aliases
-        if [[ -n ${@:#(-i|-l|-il|-li|--interactive|--login)} || ! -r $_iskra_dir/.zshenv ]]; then
-          command zsh "$@"
-        elif [[ ${(t)ZDOTDIR} == *export* ]]; then
-          ISKRA_ZSH_ZDOTDIR=$ZDOTDIR ZDOTDIR=$_iskra_dir command zsh "$@"
-        else
-          ZDOTDIR=$_iskra_dir command zsh "$@"
-        fi
-      }
-      return 0
     }
     typeset -ga precmd_functions
     precmd_functions+=(_iskra_first_prompt)

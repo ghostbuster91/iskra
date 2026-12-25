@@ -16,6 +16,7 @@ mod conversation;
 pub mod convert;
 mod history;
 pub mod inbox;
+mod kept;
 pub mod kitty;
 pub mod layout;
 pub mod nvim;

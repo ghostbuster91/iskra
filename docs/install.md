@@ -89,7 +89,7 @@ The integrations are shipped in `contrib/` and installed into the `iskra` Nix pa
 
 ### Shell integration (zsh)
 
-Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --last-output`, and tab names). iskra loads it into the zsh of its panes without any setup (`[terminal] shell_integration`). To have it over ssh, in containers, after `exec zsh` or in other terminals too, load it yourself:
+Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --last-output`, and tab names). iskra loads it into the zsh of its panes without any setup (`[terminal] shell_integration`). To have it over ssh, in containers, in a `zsh` you start yourself or in other terminals too, load it yourself:
 
 - **Home Manager:**
   ```nix

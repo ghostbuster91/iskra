@@ -101,10 +101,10 @@ durations, the notification for a long command (below), and tab names. (Currentl
 bash and fish scripts are not shipped yet.)
 
 iskra only loads it into shells it starts itself. Load it from your `.zshrc` as well to have it over
-ssh, in a container, after `exec zsh`, in a zsh another program starts (`nix develop -c zsh`), in
-other terminals, or when `/etc/zshenv` sets `ZDOTDIR`. Both together are fine: it loads once. A
-plain `zsh` typed at the prompt has it without that, and so do sessions on another host opened with
-`iskra remote`, whose server starts their shells.
+ssh, in a container, after `exec zsh`, in a zsh you type or another program starts
+(`nix develop -c zsh`), in other terminals, or when `/etc/zshenv` sets `ZDOTDIR`. Both together are
+fine: it loads once. Sessions on another host opened with `iskra remote` have it without that: the
+server there starts their shells.
 
 ### Time marks
 
@@ -432,7 +432,8 @@ Other programs are not started again.
 
 `[terminal] restore_sessions = false` turns it off and forgets what was saved. The files are in
 `~/.local/state/iskra/sessions/`; the one last restored from is kept as `.previous`, and renaming it
-to `.json` while no daemon runs brings that arrangement back.
+to `.json` while no daemon runs brings that arrangement back. A session whose name is taken gets a
+number: after an upgrade `main` of the old daemon can come back as `main-2`.
 
 ### Sessions left on an older daemon (`iskra daemons`)
 

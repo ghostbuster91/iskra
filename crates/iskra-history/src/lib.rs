@@ -150,6 +150,8 @@ pub struct History {
     db: Connection,
     /// Of the last search.
     candidates: Option<search::Candidates>,
+    /// Something was deleted since the database was written anew.
+    deleted: bool,
 }
 
 impl History {
@@ -170,7 +172,10 @@ impl History {
         let mut db = Connection::open(path)?;
         db.busy_timeout(BUSY_TIMEOUT)?;
         use_write_ahead_log(&db)?;
-        db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")?;
+        // `VACUUM` makes a temporary copy, which is not to be on another disk.
+        db.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
+        )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if format(&tx)? == 0 {
             tx.execute_batch(SCHEMA)?;
@@ -181,6 +186,7 @@ impl History {
         Ok(Self {
             db,
             candidates: None,
+            deleted: false,
         })
     }
 
@@ -242,20 +248,34 @@ impl History {
         )?;
         tx.execute("DELETE FROM commands WHERE text = ?1", [text])?;
         tx.commit()?;
+        self.deleted = true;
         Ok(u32::try_from(runs).unwrap_or(u32::MAX))
     }
 
-    /// Empty the write-ahead log, which still has what was deleted. False when another daemon was
-    /// reading: try again later.
+    /// Remove what was deleted from the disk. False when another daemon was in the way: try again
+    /// later.
     pub fn erase_deleted(&mut self) -> Result<bool, Error> {
         self.db.busy_timeout(ERASE_TIMEOUT)?;
-        let busy = self
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                row.get::<_, i64>(0)
-            });
+        let erased = self.try_erase_deleted();
         self.db.busy_timeout(BUSY_TIMEOUT)?;
-        Ok(busy? == 0)
+        match erased {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(false),
+            erased => Ok(erased?),
+        }
+    }
+
+    fn try_erase_deleted(&mut self) -> rusqlite::Result<bool> {
+        // `secure_delete` misses copies that SQLite left behind when it moved entries from one page
+        // to another. This writes all pages anew, a second for 100 MB.
+        if self.deleted {
+            self.db.execute_batch("VACUUM")?;
+            self.deleted = false;
+        }
+        // The write-ahead log still has the old ones.
+        let busy: i64 = self
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        Ok(busy == 0)
     }
 
     /// A newer daemon can change the database while this one has it open, so every write looks.
@@ -691,6 +711,39 @@ mod tests {
         assert!(!on_disk());
         assert_eq!(history.search(&every_run(), 0).expect("search").len(), 1);
         assert_eq!(history.delete("not there").expect("delete"), 0);
+    }
+
+    /// SQLite moves entries between pages as they are added and deleted.
+    #[test]
+    fn of_many_deleted_commands_none_is_left_in_the_database() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        let text = |i: usize| {
+            let n = i * 7919 % 1_000_003;
+            format!("zq{n:07}x{}", "ab ".repeat(n % 40))
+        };
+        let runs: Vec<Run> = (0..2000)
+            .map(|i| Run {
+                command: NewRun {
+                    started_ms: 5000 * (i as i64 + 1),
+                    ..run(&text(i), None)
+                },
+                outcome: None,
+            })
+            .collect();
+        for run in &runs {
+            history.import(std::slice::from_ref(run)).expect("import");
+        }
+        let gone: Vec<String> = (0..2000).filter(|i| i % 7 != 0).map(text).collect();
+        for text in &gone {
+            assert_eq!(history.delete(text).expect("delete"), 1);
+        }
+        assert!(history.erase_deleted().expect("erase"));
+        let on_disk = std::fs::read(dir.db()).expect("read");
+        let left: std::collections::HashSet<&[u8]> = on_disk.windows(10).collect();
+        let left = |text: &&String| left.contains(&text.as_bytes()[..10]);
+        assert_eq!(gone.iter().filter(left).count(), 0);
+        assert!(left(&&text(0)));
     }
 
     /// Import the file at `path`, and say what became of its runs.

@@ -40,11 +40,13 @@ fi
 [[ "$TERM" == (dumb|linux) ]] && return 0
 # Loaded once, but over an older copy: /etc/zshrc can have that of an installed iskra while a newer
 # daemon brings its own. Raise the number when the hooks change.
-(( ${_ISKRA_ZSH_LOADED:-0} >= 4 )) && return 0
-typeset -g _ISKRA_ZSH_LOADED=4
+(( ${_ISKRA_ZSH_LOADED:-0} >= 5 )) && return 0
+typeset -g _ISKRA_ZSH_LOADED=5
 typeset -gi _iskra_cmd_running=0
 # The id of the command that was reported as started. Empty when there is none.
 typeset -g _iskra_reported=
+# The line was typed with a space in front.
+typeset -gi _iskra_private=0
 # Both modules come with zsh. Without them there is no history, and the marks work as before.
 typeset -gi _iskra_reports=0
 [[ -n ${ISKRA_HISTORY-} ]] && zmodload -F zsh/net/socket b:zsocket 2>/dev/null &&
@@ -83,10 +85,17 @@ _iskra_prompt() {
   printf '\e]133;A\a'
 }
 
+# The line as typed. What `preexec` gets has lost the space in front with HIST_REDUCE_BLANKS.
+_iskra_addhistory() {
+  _iskra_private=0
+  [[ $1 != ' '* ]] || _iskra_private=1
+  return 0
+}
+
 _iskra_preexec() {
   _iskra_cmd_running=1
-  # `$1` is the line as typed. Nobody types one this long.
-  if (( ! _iskra_reports || ${#1} > 16384 )) || [[ -z $1 || $1 == ' '* ]]; then
+  # `$1` is the line. Nobody types one this long.
+  if (( ! _iskra_reports || _iskra_private || ${#1} > 16384 )) || [[ -z $1 || $1 == ' '* ]]; then
     printf '\e]133;C\a'
     return 0
   fi
@@ -100,7 +109,7 @@ _iskra_preexec() {
 # Not `_iskra_history`: that is a function of the completion for `iskra`.
 _iskra_history_widget() {
   emulate -L zsh
-  local REPLY answer= text= took=
+  local REPLY answer= text= took= key
   # Not at a continuation prompt, where only the last line could be replaced.
   if (( _iskra_reports )) && [[ $CONTEXT == start ]] && zsocket $ISKRA_HISTORY 2>/dev/null; then
     local fd=$REPLY
@@ -108,9 +117,16 @@ _iskra_history_widget() {
     local -a request=(search ${epochtime[1]}000 "${ISKRA_PANE-}" "$PWD" "${BUFFER//$'\0'/ }" '')
     {
       print -rnu $fd -- "${(pj:\0:)request}" 2>/dev/null
-      # The daemon answers when the user has chosen, and hangs up at once if no window can ask.
-      IFS= read -rd '' -u $fd answer && [[ $answer == take ]] &&
-        IFS= read -rd '' -u $fd text && took=1
+      # `open` says that keys go to the search from now on. The daemon answers when the user has
+      # chosen, and hangs up at once if no window can ask.
+      IFS= read -rd '' -u $fd answer
+      if [[ $answer == open ]]; then
+        # What was typed until then is still in the terminal. It was meant for the search, and an
+        # Enter among it would run the command that is chosen there.
+        while (( PENDING )) && read -k 1 key; do :; done
+        IFS= read -rd '' -u $fd answer
+      fi
+      [[ $answer == take ]] && IFS= read -rd '' -u $fd text && took=1
     } always {
       # Interrupted, too: that takes the search in the window along.
       exec {fd}>&-
@@ -158,6 +174,7 @@ _iskra_report_cwd() {
 precmd_functions=(_iskra_precmd ${precmd_functions:#(_iskra_precmd|_iskra_prompt)} _iskra_prompt)
 # Not twice either, when a .zshrc carries its own copy of these hooks.
 preexec_functions=(${preexec_functions:#_iskra_preexec} _iskra_preexec)
+zshaddhistory_functions=(${zshaddhistory_functions:#_iskra_addhistory} _iskra_addhistory)
 chpwd_functions=(${chpwd_functions:#_iskra_report_cwd} _iskra_report_cwd)
 
 autoload -Uz add-zle-hook-widget

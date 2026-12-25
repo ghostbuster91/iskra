@@ -182,6 +182,8 @@ enum Job {
     Search(Asker, WireHistoryQuery),
     Import(Asker, PathBuf, HistoryConfig),
     Delete(Asker, String),
+    /// The window shows the search of this shell.
+    SearchOpen(ShellId),
     AnswerShell(ShellId, ShellAnswer),
 }
 
@@ -234,6 +236,12 @@ impl Recorder {
     /// False when `[history]` turns it off.
     pub(crate) fn enabled(&self) -> bool {
         self.settings.as_ref().is_none_or(|s| s.enabled)
+    }
+
+    /// The window has the keyboard for the search of `shell`: what was typed before that has been
+    /// written to the pane. Only the first call counts.
+    pub(crate) fn search_is_open(&self, shell: ShellId) {
+        self.send(Job::SearchOpen(shell));
     }
 
     pub(crate) fn answer_shell(&self, shell: ShellId, answer: ShellAnswer) {
@@ -377,10 +385,16 @@ struct Thread {
     /// When to free the texts of the last search.
     forget_at: Option<Instant>,
     /// Shells that wait for an answer.
-    asking: HashMap<ShellId, UnixStream>,
+    asking: HashMap<ShellId, Asking>,
     next_shell: u64,
     /// The daemon ends.
     ended: bool,
+}
+
+struct Asking {
+    stream: UnixStream,
+    /// It was told that the search is open.
+    told: bool,
 }
 
 struct Importing {
@@ -488,8 +502,14 @@ impl Thread {
                 });
                 self.answer(asker, deleted);
             }
+            Job::SearchOpen(shell) => {
+                if let Some(asking) = self.asking.get_mut(&shell).filter(|a| !a.told) {
+                    asking.told = true;
+                    let _ = asking.stream.write_all(b"open\0");
+                }
+            }
             Job::AnswerShell(shell, answer) => {
-                if let Some(mut stream) = self.asking.remove(&shell) {
+                if let Some(Asking { mut stream, .. }) = self.asking.remove(&shell) {
                     let answer = match answer {
                         ShellAnswer::Take(text) => format!("take\0{text}\0"),
                         ShellAnswer::Cancelled => "cancelled\0".to_string(),
@@ -562,13 +582,14 @@ impl Thread {
             && let Some(search) = ShellSearch::parse(&incoming.bytes)
         {
             // Hanging up is the answer that nobody can search.
-            let (Ok(mut search), Ok(answers)) = (search, stream.try_clone()) else {
+            let (Ok(mut search), Ok(stream)) = (search, stream.try_clone()) else {
                 return true;
             };
             search.project = project(&search.dir);
             let shell = ShellId(self.next_shell);
             self.next_shell += 1;
-            self.asking.insert(shell, answers);
+            let told = false;
+            self.asking.insert(shell, Asking { stream, told });
             incoming.asked = Some(shell);
             let _ = self.events.send(FromThread::Pick(shell, search));
         }
@@ -740,7 +761,11 @@ impl Writer {
                 Some((_, run, started)) => history.end(run, outcome(started, at_ms, exit))?,
                 None => push(&mut self.early, (id, exit, at_ms)),
             },
-            Job::Search(..) | Job::Import(..) | Job::Delete(..) | Job::AnswerShell(..) => {}
+            Job::Search(..)
+            | Job::Import(..)
+            | Job::Delete(..)
+            | Job::SearchOpen(..)
+            | Job::AnswerShell(..) => {}
         }
         Ok(())
     }
@@ -917,6 +942,11 @@ mod tests {
         ])
     }
 
+    const PLUGIN: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contrib/shell/iskra.plugin.zsh"
+    );
+
     #[test]
     fn commands_are_recorded_as_typed_with_where_they_ran_and_how_they_ended() {
         let home = home();
@@ -946,7 +976,8 @@ mod tests {
         assert!((40..3000).contains(&took), "took {took} ms");
 
         // Not these. Nor what only looks like a command in the output.
-        type_text(&srv, pane, " true spaced\n");
+        type_text(&srv, pane, " setopt hist_reduce_blanks\n");
+        type_text(&srv, pane, " true  spaced\n");
         type_text(&srv, pane, "true secret\n");
         type_text(&srv, pane, "\n");
         type_text(
@@ -971,7 +1002,9 @@ mod tests {
 
     #[test]
     fn a_shell_in_a_shell_has_its_own_runs_and_a_hidden_session_none() {
-        let home = home();
+        // The inner one loads the plugin by its own .zshrc.
+        let zshrc = format!("PS1='$ '\nsource '{PLUGIN}'\n");
+        let home = TestHome::with(&[(".zshrc", &zshrc)]);
         let srv = TestServer::start_with_zsh(&home, "");
         let hidden = open(&srv, "agent", None, true);
         type_text(&srv, hidden, "true hidden; echo seen-$ISKRA_HISTORY-\n");
@@ -1135,14 +1168,15 @@ mod tests {
         let srv = TestServer::start_with_zsh(&home, "");
         let pane = open(&srv, "work", None, false);
         type_text(&srv, pane, "print re''ady\n");
-        srv.wait_capture_contains(pane, "\nready");
+        srv.wait_capture_contains(pane, "\nready\n$");
         let mut next = window(&srv);
 
         // At a continuation prompt it is zsh's own.
         type_text(&srv, pane, "print 'one\n\x12");
         srv.wait_capture_contains(pane, "bck-i-search: _");
         type_text(&srv, pane, "\x07two'\n");
-        srv.wait_capture_contains(pane, "\none\ntwo");
+        // Only then does the terminal leave Ctrl+R to zsh.
+        srv.wait_capture_contains(pane, "\none\ntwo\n$");
 
         type_text(&srv, pane, "\x12");
         let ServerMsg::UiPromptRequest { id, .. } = next() else {
@@ -1160,7 +1194,7 @@ mod tests {
         let srv = TestServer::start_with_zsh(&home, "[history]\nenabled = false\n");
         let pane = open(&srv, "work", None, false);
         type_text(&srv, pane, "print re''ady\n");
-        srv.wait_capture_contains(pane, "\nready");
+        srv.wait_capture_contains(pane, "\nready\n$");
         let _window = window(&srv);
         type_text(&srv, pane, "\x12");
         srv.wait_capture_contains(pane, "bck-i-search: _");
@@ -1298,14 +1332,10 @@ mod tests {
 
     #[test]
     fn a_zshrc_with_other_options_can_load_the_plugin_and_keeps_its_hooks() {
-        let plugin = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contrib/shell/iskra.plugin.zsh")
-            .display()
-            .to_string();
         let zshrc = format!(
             "PS1='$ '\none() {{ : }}\ntwo() {{ : }}\npreexec_functions=(one two)\n\
              alias printf=false exec=false\nsetopt ksh_arrays nounset sh_glob err_return\n\
-             bindkey -D emacs\nsource '{plugin}'\nsetopt no_err_return\nIFS=.\nREPLY=kept\n"
+             bindkey -D emacs\nsource '{PLUGIN}'\nsetopt no_err_return\nIFS=.\nREPLY=kept\n"
         );
         let home = TestHome::with(&[(".zshrc", &zshrc)]);
         let toml = "[terminal]\nshell_integration = false\n";

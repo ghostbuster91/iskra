@@ -5237,6 +5237,34 @@ fn an_enter_held_until_the_history_answers_does_not_run_the_command() {
     assert_eq!(h.screen().matches("\na-42").count(), 1, "{}", h.screen());
 }
 
+/// Keys pressed before the window has the search go to the terminal, and none of them may run what
+/// is chosen in it.
+#[test]
+fn keys_typed_before_the_history_search_opens_do_not_reach_the_shell() {
+    let home = TestHome::with(&[(".zshrc", "PS1='$ '\nbindkey -e\n")]);
+    let mut h = Harness::start_with_zsh(
+        "keys_typed_before_the_history_search_opens_do_not_reach_the_shell",
+        &home,
+        "",
+    );
+    h.run_line("echo a-$((40+2))");
+    for early in [["ctrl+r", "e", "enter"], ["ctrl+r", "enter", "x"]] {
+        h.keys_in_one_turn(&early);
+        history_rows(&mut h);
+        h.key("enter");
+        h.wait_until("the search to close", |core, _| {
+            core.modal.is_none().then_some(())
+        });
+        h.wait_screen("the command on the line", |s| {
+            s.trim_end().ends_with("\n$ echo a-$((40+2))")
+        });
+        h.key("ctrl+u");
+    }
+    h.run_line("echo last");
+    assert_eq!(h.screen().matches("\na-42").count(), 1, "{}", h.screen());
+    assert!(h.screen().contains("\nlast"), "{}", h.screen());
+}
+
 /// What `direnv` says before a prompt belongs to neither the prompt nor the last command.
 #[test]
 fn a_hook_that_prints_before_the_prompt_is_not_marked() {

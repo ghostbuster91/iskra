@@ -43,7 +43,7 @@ Checked by hand (Claude Code 2.1.354, zsh):
    - A report without an owner works as before for `iskra fork` and `iskra review`, and is not saved. **It can't replace or clear a record whose owner is alive.**
 6. **The record goes when the user ends the conversation, not when it is killed.**
    - The hook clears it for every reason but `other`, and the file is written at once. It names the conversation it clears, so a late one doesn't clear the record of the next.
-   - An owner that is gone without a word (a zombie counts as gone) keeps its record for 5 seconds from when that was noticed, the wait that killed panes get in ADR-0036. It is counted in time and not in saves, since another pane can cause two saves within milliseconds at logout. The save made when the daemon stops drops no record for a missing owner.
+   - An owner that is gone without a word (a zombie counts as gone) keeps its record for 5 seconds from when that was noticed, as long as ADR-0036 keeps killed panes. It is counted in time and not in saves, since another pane can cause two saves within milliseconds at logout. The save made when the daemon stops drops no record for a missing owner.
    - After that the record is gone from the server too, with `agent.session_changed`, so `iskra status` and `iskra fork` no longer show an agent that crashed.
 
 ### How it starts

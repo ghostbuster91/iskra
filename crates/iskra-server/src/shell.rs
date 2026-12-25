@@ -241,35 +241,23 @@ mod tests {
     }
 
     #[test]
-    fn a_zsh_typed_at_the_prompt_has_the_integration_too() {
-        const LOADED: &str = "print -r -- depth=$SHLVL loaded=${+functions[_iskra_precmd]}";
-        let home = TestHome::with(&[
-            (".zshrc", "setopt nounset\nseen=home\nPS1='$ '\n"),
-            ("cfg/.zshrc", "setopt nounset\nseen=cfg\nPS1='$ '\n"),
-        ]);
+    fn zsh_is_still_the_program_of_that_name() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
         let srv = TestServer::start_with_zsh(&home, "");
         let pane = open_shell(&srv, &[]);
-        let run = |line: &str, output: &str| {
-            type_line(&srv, pane, line);
-            wait_until("the command's output to be found", || {
-                (last_output(&srv, pane)? == output).then_some(())
-            });
+        type_line(&srv, pane, "whence -w zsh; print before=$$");
+        let screen = srv.wait_capture_contains(pane, "\nbefore=");
+        assert!(screen.contains("\nzsh: command"), "{screen}");
+        let pid = |screen: &str, name: &str| {
+            let line = screen.lines().find_map(|l| l.strip_prefix(name));
+            line.map(|l| l.trim().to_string())
         };
-        run("SHLVL=1; print start", "start");
-        type_line(&srv, pane, "zsh");
-        run(LOADED, "depth=2 loaded=1");
-        run(SHOW_ZDOTDIR, "zdotdir=[unset] left=[none]");
-        // From inside that one, with a ZDOTDIR of the user's and an option.
-        run("export ZDOTDIR=$HOME/cfg; print set", "set");
-        type_line(&srv, pane, "zsh -i");
-        run(LOADED, "depth=3 loaded=1");
-        run("print -r -- $seen ${ZDOTDIR:t}", "cfg cfg");
-        // One that reads no startup files, or runs a command, gets nothing of ours.
-        run(
-            "zsh -fc 'print -r -- ${ZDOTDIR:t} ${ISKRA_ZSH_ZDOTDIR-none}'",
-            "cfg none",
-        );
-        run("print 'print -r -- ${ZDOTDIR:t}' | zsh", "cfg");
+        type_line(&srv, pane, "exec zsh");
+        type_line(&srv, pane, "print after=$$");
+        let after = srv.wait_capture_contains(pane, "\nafter=");
+        assert_eq!(pid(&after, "after="), pid(&screen, "before="), "{after}");
+        type_line(&srv, pane, SHOW_ZDOTDIR);
+        srv.wait_capture_contains(pane, "zdotdir=[unset] left=[none]");
     }
 
     #[test]

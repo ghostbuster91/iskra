@@ -47,14 +47,14 @@ use crate::convert::{
 };
 use crate::history::{Asker, FromThread, Recorder, Report, ShellAnswer, ShellId, ShellSearch};
 use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
+use crate::kept::{KeptPanes, SessionLayout, TabLayout};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtySpawnConfig};
 use crate::restore::{
-    SavedAgent, SavedNode, SavedPane, SavedSession, SavedShell, SavedTab, SessionStore,
-    shell_was_left,
+    SavedAgent, SavedPane, SavedSession, SavedShell, SavedTab, SessionStore, shell_was_left,
 };
 use crate::rowcopy::RowShadow;
 use crate::shell::ShellFiles;
@@ -482,6 +482,27 @@ struct Session {
 }
 
 impl Session {
+    fn layout_to_save(&self) -> SessionLayout {
+        let tab = |t: &Tab| TabLayout {
+            id: t.id,
+            slot: t.slot,
+            name: t.custom_name.then(|| t.name.clone()),
+            zoomed: t.zoomed,
+            tree: t.tree.clone(),
+            active_pane: t.active_pane,
+        };
+        SessionLayout {
+            id: self.id,
+            name: self.name.clone(),
+            cwd: self.cwd.clone(),
+            size_pinned: self.size_pinned,
+            last_attached: self.last_attached,
+            viewport: self.viewport.into(),
+            active_tab: self.active_tab_idx,
+            tabs: self.tabs.iter().map(tab).collect(),
+        }
+    }
+
     fn active_tab(&self) -> &Tab {
         &self.tabs[self.active_tab_idx]
     }
@@ -746,6 +767,7 @@ struct ServerState {
     /// `[terminal] restore_sessions`: keep `session_store` up to date.
     restore_sessions: bool,
     session_store: Option<SessionStore>,
+    kept_panes: KeptPanes,
     /// Keeps the history of shell commands. `None`: nowhere to keep it.
     recorder: Option<Recorder>,
     shell_files: ShellFiles,
@@ -893,6 +915,7 @@ impl ServerState {
             shell_integration,
             restore_sessions,
             session_store,
+            kept_panes: KeptPanes::default(),
             shell_files,
             recorder,
             new_tab_cwd,
@@ -2088,6 +2111,16 @@ impl ServerState {
                     for p in self.panes.values_mut() {
                         p.reported.retain(|(_, reported)| reported != text);
                     }
+                }
+                // The window asks as soon as it shows the search of a shell.
+                let shell = self.ui_prompts.iter().find_map(|p| match p.caller {
+                    PromptCaller::Shell(shell) if p.gui_id == client_id && p.dispatched => {
+                        Some(shell)
+                    }
+                    _ => None,
+                });
+                if let (Some(shell), Some(recorder)) = (shell, &self.recorder) {
+                    recorder.search_is_open(shell);
                 }
                 let asked = match &mut self.recorder {
                     Some(recorder) => recorder.ask(asker, request),
@@ -5003,6 +5036,9 @@ impl ServerState {
             })
             .map_err(|e| io::Error::other(e.to_string()))?;
 
+        if let Some(dir) = cwd {
+            self.kept_panes.opened(pane_id, dir.to_string());
+        }
         self.panes.insert(
             pane_id,
             Pane {
@@ -5206,39 +5242,16 @@ impl ServerState {
 
     /// The sessions as [`Self::restore_sessions`] opens them again. Hidden ones belong to whoever
     /// started them, and a popup is over with its program.
-    fn sessions_to_save(&self) -> Vec<SavedSession> {
+    fn sessions_to_save(&mut self, now: Instant) -> Vec<SavedSession> {
         if !self.restore_sessions {
             return Vec::new();
         }
-        let mut sessions: Vec<&Session> = self.sessions.values().filter(|s| !s.hidden).collect();
-        sessions.sort_by_key(|s| s.id.0);
+        let open = self.sessions.values().filter(|s| !s.hidden);
+        let open = open.map(Session::layout_to_save).collect();
+        let mut kept = std::mem::take(&mut self.kept_panes);
+        let sessions = kept.describe(open, |pane| self.pane_to_save(pane), now);
+        self.kept_panes = kept;
         sessions
-            .into_iter()
-            .map(|s| SavedSession {
-                name: s.name.clone(),
-                cwd: s.cwd.clone(),
-                size_pinned: s.size_pinned,
-                last_attached: s.last_attached,
-                viewport: s.viewport.into(),
-                active_tab: s.active_tab_idx,
-                tabs: s
-                    .tabs
-                    .iter()
-                    .map(|t| SavedTab {
-                        slot: t.slot,
-                        name: t.custom_name.then(|| t.name.clone()),
-                        zoomed: t.zoomed,
-                        active_pane: t
-                            .tree
-                            .panes()
-                            .iter()
-                            .position(|&p| p == t.active_pane)
-                            .unwrap_or(0),
-                        layout: SavedNode::of(&t.tree, &|pane| self.pane_to_save(pane)),
-                    })
-                    .collect(),
-            })
-            .collect()
     }
 
     fn pane_to_save(&self, pane: PaneId) -> SavedPane {
@@ -5289,7 +5302,7 @@ impl ServerState {
     }
 
     fn save_sessions_now(&mut self, now: Instant) {
-        let sessions = self.sessions_to_save();
+        let sessions = self.sessions_to_save(now);
         let shell = SavedShell {
             program: self.config_shell.clone(),
             integration: self.shell_integration,
@@ -5299,13 +5312,9 @@ impl ServerState {
         }
     }
 
-    /// The daemon is about to end. Panes that ended just before it did so for the same reason, so
-    /// what was saved with them still in it stays.
+    /// The daemon is about to end.
     fn save_sessions_last(&mut self) {
-        let now = Instant::now();
-        if self.session_store.as_ref().is_some_and(|s| !s.is_held(now)) {
-            self.save_sessions_now(now);
-        }
+        self.save_sessions_now(Instant::now());
         if let Some(store) = &mut self.session_store {
             store.finish();
         }
@@ -5326,11 +5335,18 @@ impl ServerState {
             self.shell_integration = shell.integration;
         }
         let mut resumed = HashSet::new();
-        for saved in sessions {
+        for mut saved in sessions {
             let name = saved.name.clone();
-            // The newest of the same name was first.
-            if self.sessions.values().any(|s| s.name == name) {
-                continue;
+            // Two daemons can have had one of the same name: after an upgrade a window opens a
+            // `main` of its own while the old daemon still has the user's.
+            let taken = |name: &str| self.sessions.values().any(|s| s.name == name);
+            if taken(&name) {
+                let mut numbered = (2..).map(|n| format!("{name}-{n}"));
+                saved.name = numbered.find(|name| !taken(name)).unwrap_or_default();
+                eprintln!(
+                    "iskra-server: there were two sessions `{name}`; the older one is now `{}`",
+                    saved.name
+                );
             }
             if let Err(e) = self.restore_session(saved, &mut resumed) {
                 eprintln!("iskra-server: session `{name}` not restored: {e}");
@@ -5393,7 +5409,6 @@ impl ServerState {
         Ok(())
     }
 
-    /// A tab with a shell in each of its panes, or `None` when none could be started.
     /// The conversation to resume in one pane; `resumed` holds the agent and id of those that other
     /// panes got already.
     fn agent_to_resume(
@@ -5410,6 +5425,7 @@ impl ServerState {
             .then_some(session)
     }
 
+    /// A tab with a shell in each of its panes, or `None` when none could be started.
     fn restore_tab(
         &mut self,
         session_id: SessionId,
@@ -7983,23 +7999,36 @@ impl ServerState {
 
     /// A pane's program ended by itself, as opposed to a pane somebody closed.
     fn handle_pane_ended(&mut self, pane_id: PaneId) {
-        if let Some(store) = &mut self.session_store
+        if self.session_store.is_some()
             && let Some(pane) = self.panes.get_mut(&pane_id)
             && pane.tab_id.is_some()
-            // Hidden sessions are not saved, so nothing of them can get lost.
-            && self.sessions.get(&pane.session_id).is_some_and(|s| !s.hidden)
+            && let Some(session) = self.sessions.get(&pane.session_id)
+            // Those are not saved.
+            && !session.hidden
         {
-            let now = Instant::now();
             let left_by_user =
                 pane.started_as_shell && pane.pty.reap_soon().is_some_and(shell_was_left);
             if !left_by_user {
-                store.pane_was_killed(now);
+                let layout = session.layout_to_save();
+                let saved = self.pane_to_save(pane_id);
+                self.kept_panes
+                    .killed(layout, pane_id, saved, Instant::now());
+                self.remove_pane(pane_id);
+                return;
             }
         }
         self.handle_pane_exited(pane_id);
     }
 
+    /// Somebody closed a pane, or left the shell in it.
     fn handle_pane_exited(&mut self, pane_id: PaneId) {
+        if let Some(pane) = self.panes.get(&pane_id) {
+            self.kept_panes.closed(pane.session_id, pane_id);
+        }
+        self.remove_pane(pane_id);
+    }
+
+    fn remove_pane(&mut self, pane_id: PaneId) {
         if self.dirty_panes.remove(&pane_id) {
             self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
         }
@@ -8213,6 +8242,7 @@ impl ServerState {
         let Some(session) = self.sessions.remove(&session_id) else {
             return;
         };
+        self.kept_panes.session_closed(session_id);
         self.finish_remove_session(session);
     }
 
