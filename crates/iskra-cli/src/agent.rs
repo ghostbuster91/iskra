@@ -15,11 +15,11 @@ use iskra_config::agent_adapters::{
 };
 use iskra_proto::process::ProcessStat;
 use iskra_proto::{
-    ClientMsg, PaneId, PaneOverview, RequestId, ServerMsg, SessionOverview, SplitAxis,
-    WireAgentReport, WireAgentSession, WireReply, WireRequest, WireUiPromptKind,
-    WireUiPromptResult,
+    ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, WireAgentReport,
+    WireAgentSession, WireReply, WireRequest, WireUiPromptKind, WireUiPromptResult,
 };
 
+use crate::inbox::request_rpc;
 use crate::wt::{self, WtCreateOpts};
 use crate::{AgentLaunch, env_pane, pane_option, resolve_single_pane, rpc};
 
@@ -297,20 +297,12 @@ pub fn run_resume(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let pane = env_pane().ok_or_else(|| "run it inside an iskra pane".to_string())?;
     // First: the server hands the conversation out once, and a config with an error can be mended.
     let config = load_config()?;
-    let request = ClientMsg::Request {
-        id: RequestId(1),
-        request: WireRequest::TakeRestoredAgentSession { pane },
-    };
-    let session = match rpc(socket, request)? {
-        ServerMsg::Reply {
-            reply: WireReply::AgentSession(session),
-            ..
-        } => session.ok_or_else(|| "this pane has no conversation to resume".to_string())?,
-        ServerMsg::Reply {
-            reply: WireReply::Error { message },
-            ..
+    let request = WireRequest::TakeRestoredAgentSession { pane };
+    let session = match request_rpc(socket, request)? {
+        WireReply::AgentSession(session) => {
+            session.ok_or_else(|| "this pane has no conversation to resume".to_string())?
         }
-        | ServerMsg::Error { message } => return Err(message.into()),
+        WireReply::Error { message } => return Err(message.into()),
         other => return Err(format!("unexpected reply: {other:?}").into()),
     };
     let argv = resume_argv(&config, &session)?;
@@ -345,7 +337,7 @@ fn resume_argv(cfg: &Config, session: &WireAgentSession) -> Result<Vec<String>, 
     if session
         .transcript
         .as_ref()
-        .is_some_and(|f| !Path::new(f).exists())
+        .is_some_and(|f| !Path::new(f).is_file())
     {
         let message = "not resumed: the conversation has no message, or its transcript is gone";
         return Err(message.to_string().into());

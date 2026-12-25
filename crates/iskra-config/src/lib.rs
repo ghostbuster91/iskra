@@ -2512,11 +2512,54 @@ fn parse_history_keys(
                 "`history.keys.{k}`: {} already does something else there",
                 chord.display_label()
             )),
+            Some(Ok(chord)) if types_text(&chord) => warnings.push(format!(
+                "`history.keys.{k}`: {} types into the search; add Ctrl or Alt",
+                chord.display_label()
+            )),
             Some(Ok(chord)) => *slot = chord,
             Some(Err(e)) => warnings.push(format!("`history.keys.{k}`: {e}")),
             None => warnings.push(format!("`history.keys.{k}` must be a string")),
         }
     }
+    let all = [
+        ("scope", &out.scope),
+        ("failed", &out.failed),
+        ("every_run", &out.every_run),
+        ("split", &out.split),
+        ("output", &out.output),
+        ("copy", &out.copy),
+        ("delete", &out.delete),
+    ];
+    for (i, (name, chord)) in all.iter().enumerate() {
+        if let Some((first, _)) = all[..i].iter().find(|(_, other)| other == chord) {
+            warnings.push(format!(
+                "`history.keys.{name}`: {} is `{first}` already",
+                chord.display_label()
+            ));
+        }
+    }
+}
+
+/// Whether the key puts a character into a line of text.
+fn types_text(chord: &KeyChord) -> bool {
+    let mods = &chord.mods;
+    let names = [
+        "space",
+        "equal",
+        "minus",
+        "comma",
+        "period",
+        "slash",
+        "backslash",
+        "semicolon",
+        "quote",
+        "bracket_left",
+        "bracket_right",
+        "backquote",
+    ];
+    let key = chord.key.as_str();
+    !(mods.ctrl || mods.alt || mods.logo)
+        && (key.chars().count() == 1 || names.contains(&key) || key.starts_with("numpad_"))
 }
 
 /// The keys that end a prompt of the window or paste into it.
@@ -3553,6 +3596,34 @@ R = "set_session_cwd"
         )
         .unwrap();
         assert_eq!(bad_warnings.len(), 9, "{bad_warnings:?}");
+    }
+
+    #[test]
+    fn keys_of_the_history_search_have_to_be_free_and_type_nothing() {
+        for (keys, warns) in [
+            ("failed = \"f5\"\ncopy = \"ctrl+y\"", None),
+            ("failed = \"alt+e\"\nevery_run = \"alt+f\"", None),
+            (
+                "failed = \"alt+e\"",
+                Some("`history.keys.every_run`: Alt+e is `failed` already"),
+            ),
+            (
+                "copy = \"y\"",
+                Some("`history.keys.copy`: y types into the search"),
+            ),
+            ("copy = \"shift+space\"", Some("types into the search")),
+        ] {
+            let toml = format!("[history.keys]\n{keys}\n");
+            let (cfg, warnings) = Config::parse_toml(&toml).expect("parse");
+            assert_eq!(warnings.len(), usize::from(warns.is_some()), "{warnings:?}");
+            assert!(
+                warns.is_none_or(|w| warnings[0].contains(w)),
+                "{warnings:?}"
+            );
+            // One that types stays what it was.
+            let copy = cfg.history_search.keys.copy.display_label();
+            assert_eq!(copy == "Alt+c", !keys.contains("ctrl+y"), "{copy}");
+        }
     }
 
     #[test]

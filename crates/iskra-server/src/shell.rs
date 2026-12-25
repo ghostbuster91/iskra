@@ -323,6 +323,12 @@ mod tests {
         let pane = open_shell(&srv, &[]);
         type_line(&srv, pane, LOADED);
         srv.wait_capture_contains(pane, "loaded=0");
+        type_line(
+            &srv,
+            pane,
+            "print -r -- left=[${(k)parameters[(I)_iskra*]}]",
+        );
+        srv.wait_capture_contains(pane, "left=[]");
 
         // Another user could have put their own files in a directory anyone may write to.
         let home = TestHome::with(&files);

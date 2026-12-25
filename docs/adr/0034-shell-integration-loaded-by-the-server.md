@@ -33,7 +33,7 @@ Not chosen:
 ## Consequences
 
 - Everything built on `OSC 133` works in zsh with no setup. Time marks and session restore can rely on it.
-- Starting a zsh costs the server two `stat` calls, on the runtime directory's tmpfs.
+- Starting a zsh costs the server four small system calls, on the runtime directory's tmpfs.
 - **A shell iskra did not start has no integration:** over ssh, in a container, one another program starts, and after `exec zsh`, since `ZDOTDIR` is the user's own again by then. Sourcing the plugin in `.zshrc` covers these. A `zsh` typed at the prompt is covered by a function of that name, for calls without arguments other than `-i` and `-l`: any other might not read our `.zshenv` and keep our `ZDOTDIR`.
 - If `/etc/zshenv` sets `ZDOTDIR`, zsh never reads our `.zshenv` and the integration is missing.
 - bash, fish and the rest are unchanged. bash can follow through `--rcfile`.

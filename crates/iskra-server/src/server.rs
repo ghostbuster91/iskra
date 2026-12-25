@@ -5313,12 +5313,13 @@ impl ServerState {
 
     /// Open the sessions saved by the last daemon again (ADR-0036).
     fn restore_sessions(&mut self) {
-        if !self.restore_sessions {
-            return;
-        }
         let Some(store) = &mut self.session_store else {
             return;
         };
+        if !self.restore_sessions {
+            store.forget();
+            return;
+        }
         let (shell, sessions) = store.load();
         if let Some(shell) = shell.filter(|_| !self.config_read) {
             self.config_shell = shell.program;
@@ -5354,17 +5355,16 @@ impl ServerState {
         let mut tabs: Vec<Tab> = Vec::new();
         let mut active_tab_idx = 0;
         for (i, saved_tab) in saved.tabs.iter().enumerate() {
+            let lowest = tabs.last().map_or(1, |t: &Tab| t.slot + 1);
+            // Far below where adding to it overflows, whatever the file has.
+            let slot = saved_tab.slot.min(u32::MAX as usize).max(lowest);
             if let Some(tab) =
-                self.restore_tab(session_id, &saved.name, viewport, saved_tab, resumed)
+                self.restore_tab(session_id, &saved.name, viewport, saved_tab, slot, resumed)
             {
                 if i <= saved.active_tab {
                     active_tab_idx = tabs.len();
                 }
-                let lowest = tabs.last().map_or(1, |t: &Tab| t.slot + 1);
-                tabs.push(Tab {
-                    slot: tab.slot.max(lowest),
-                    ..tab
-                });
+                tabs.push(tab);
             }
         }
         if tabs.is_empty() {
@@ -5416,6 +5416,7 @@ impl ServerState {
         session_name: &str,
         viewport: WireViewport,
         saved: &SavedTab,
+        slot: usize,
         resumed: &mut HashSet<(String, String)>,
     ) -> Option<Tab> {
         let tab_id = TabId(self.next_tab_id);
@@ -5469,11 +5470,11 @@ impl ServerState {
         let custom_name = saved.name.clone().filter(|n| is_valid_tab_name(n));
         Some(Tab {
             id: tab_id,
-            slot: saved.slot,
+            slot,
             custom_name: custom_name.is_some(),
             name: custom_name
                 .or_else(|| tab_name_from_cwd(&self.pane_cwd(active_pane)?))
-                .unwrap_or_else(|| saved.slot.to_string()),
+                .unwrap_or_else(|| slot.to_string()),
             zoomed: saved.zoomed && tree.pane_count() > 1,
             tree,
             active_pane,

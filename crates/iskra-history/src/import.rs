@@ -188,10 +188,10 @@ fn histdb_batch(
     while let Some(row) = rows.next()? {
         let batch = batch.get_or_insert_with(Vec::new);
         *after = row.get(0)?;
-        let text = String::from_utf8(row.get(1)?);
-        let dir = String::from_utf8(row.get(2)?);
+        let text = row.get::<_, Option<Vec<u8>>>(1)?.map(String::from_utf8);
+        let dir = row.get::<_, Option<Vec<u8>>>(2)?.map(String::from_utf8);
         let ran_on: Option<String> = row.get(3)?;
-        let (Ok(text), Ok(dir), true) = (
+        let (Some(Ok(text)), Some(Ok(dir)), true) = (
             text,
             dir,
             ran_on.is_some_and(|name| short_name(&name) == short_name(host)),

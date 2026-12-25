@@ -2465,6 +2465,8 @@ pub fn visible(text: &str) -> impl Iterator<Item = char> {
 
 /// `850ms`, `12s`, `5m`, `3h`, `40d`.
 fn in_one_unit(ms: i64) -> String {
+    // Another daemon can send any number.
+    let ms = ms.max(0);
     let seconds = ms / 1000;
     match seconds {
         0 => format!("{ms}ms"),

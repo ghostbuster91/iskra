@@ -36,8 +36,8 @@ const MAX_REPORT: u64 = 128 * 1024;
 /// awaited, and ends whose start is. The oldest make room.
 const MAX_WAITING: usize = 1000;
 
-/// About how much text one answer has, however many entries were asked for.
-const MAX_ANSWER: usize = 8 * 1024 * 1024;
+/// About how large one answer gets, however many entries were asked for. It has to fit in a frame.
+const MAX_ANSWER: usize = iskra_proto::framing::MAX_FRAME_LEN / 4 * 3;
 
 /// Runs whose output can be found again. The oldest make room.
 const MAX_FINDABLE: usize = 20_000;
@@ -699,7 +699,7 @@ impl Writer {
         Ok(found
             .into_iter()
             .take_while(|f| {
-                room = room.saturating_sub(f.run.command.text.len() + 100);
+                room = room.saturating_sub(size(&f.run.command));
                 room > 0
             })
             .map(|f| {
@@ -776,6 +776,14 @@ fn project(dir: &str) -> Option<String> {
 fn host_name() -> String {
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     name.trim().to_string()
+}
+
+/// About how many bytes an entry for `run` takes in an answer.
+fn size(run: &NewRun) -> usize {
+    let project = run.project.as_ref().map_or(0, String::len);
+    let session = run.session.as_ref().map_or(0, String::len);
+    // The rest are a few numbers, and where the output is.
+    run.text.len() + run.host.len() + run.dir.len() + project + session + 100
 }
 
 fn entry(found: Found) -> WireHistoryEntry {
@@ -1297,13 +1305,14 @@ mod tests {
         let zshrc = format!(
             "PS1='$ '\none() {{ : }}\ntwo() {{ : }}\npreexec_functions=(one two)\n\
              alias printf=false exec=false\nsetopt ksh_arrays nounset sh_glob err_return\n\
-             source '{plugin}'\nsetopt no_err_return\nIFS=.\nREPLY=kept\n"
+             bindkey -D emacs\nsource '{plugin}'\nsetopt no_err_return\nIFS=.\nREPLY=kept\n"
         );
         let home = TestHome::with(&[(".zshrc", &zshrc)]);
         let toml = "[terminal]\nshell_integration = false\n";
         let srv = TestServer::start_with_zsh(&home, toml);
         let pane = open(&srv, "work", None, false);
-        srv.wait_capture_contains(pane, "$");
+        let screen = srv.wait_capture_contains(pane, "$");
+        assert!(!screen.contains("keymap"), "{screen}");
         type_text(
             &srv,
             pane,
@@ -1312,6 +1321,37 @@ mod tests {
         srv.wait_capture_contains(pane, "\none two _iskra_preexec kept");
         let text = "cd /; echo \"${preexec_functions[@]} $REPLY\"; false";
         assert_eq!(wait_ended(&srv, text).outcome.map(|o| o.exit), Some(1));
+    }
+
+    #[test]
+    fn an_answer_that_would_not_fit_in_a_frame_has_the_first_entries() {
+        let srv = TestServer::start();
+        let run = |i: usize| Run {
+            command: NewRun {
+                text: format!("run {i}"),
+                host: "here".to_string(),
+                dir: format!("/{}", "x".repeat(100_000)),
+                project: None,
+                session: None,
+                started_ms: 1,
+            },
+            outcome: None,
+        };
+        let many: Vec<Run> = (0..400).map(run).collect();
+        History::open(&srv.history_path())
+            .and_then(|mut h| h.import(&many))
+            .expect("fill the history");
+        let query = WireHistoryQuery {
+            words: String::new(),
+            scope: WireHistoryScope::Everything,
+            failed: false,
+            every_run: false,
+            limit: 1000,
+        };
+        let WireReply::History(found) = request(&srv, WireRequest::SearchHistory(query)) else {
+            panic!("expected what was found");
+        };
+        assert!((200..400).contains(&found.len()), "{}", found.len());
     }
 
     #[test]

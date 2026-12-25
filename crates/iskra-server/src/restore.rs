@@ -273,6 +273,17 @@ impl SessionStore {
         }
     }
 
+    /// Remove what [`Self::load`] would have read, so that it does not come back when restoring is
+    /// turned on again.
+    pub(crate) fn forget(&mut self) {
+        self.load();
+        for file in std::mem::take(&mut self.restored_from) {
+            if let Err(e) = remove_if_there(&file) {
+                eprintln!("iskra-server: {} not removed: {e}", file.display());
+            }
+        }
+    }
+
     /// The sessions to open again: this daemon's from its last run, and those of daemons of other
     /// versions in the same directory that no longer run. Newest first, with the shell of the
     /// newest.
@@ -1020,7 +1031,17 @@ mod tests {
         let [a, ..] = dirs(&srv);
         new_session(&srv, "work", Some(&a), false);
         srv.shut_down();
-        assert!(srv.saved_sessions_path().exists());
+        // An older daemon that is gone has left the same, and one that runs keeps its own.
+        let mut other = read(&srv.saved_sessions_path()).expect("saved");
+        let dir = srv.saved_sessions_path().with_file_name("");
+        let mut leave = |version: &str| {
+            other.socket = srv.dir().join(format!("server-{version}.sock"));
+            let path = dir.join(format!("{version}.json"));
+            std::fs::write(&path, serde_json::to_vec(&other).expect("json")).expect("write");
+            (path, other.socket.clone())
+        };
+        let ((gone, _), (running, socket)) = (leave("v1"), leave("v2"));
+        let _running = UnixListener::bind(socket).expect("bind");
 
         std::fs::write(srv.config_path(), "[terminal]\nrestore_sessions = false\n")
             .expect("write config");
@@ -1029,5 +1050,25 @@ mod tests {
         new_session(&srv, "work", Some(&a), false);
         srv.shut_down();
         assert!(!srv.saved_sessions_path().exists());
+        assert!(!gone.exists() && running.exists());
+    }
+
+    #[test]
+    fn a_tab_number_that_cannot_be_is_made_one_that_can() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let [a, ..] = dirs(&srv);
+        new_session(&srv, "work", Some(&a), false);
+        srv.shut_down();
+        let path = srv.saved_sessions_path();
+        let mut file = read(&path).expect("saved");
+        let tabs = &mut file.sessions[0].tabs;
+        tabs[0].slot = usize::MAX;
+        tabs.push(tabs[0].clone());
+        std::fs::write(&path, serde_json::to_vec(&file).expect("json")).expect("write");
+
+        srv.restart();
+        let tabs: Vec<String> = describe(&srv).split_off(1);
+        assert_eq!(tabs, ["4294967295:a* a*", "4294967296:a a*"]);
     }
 }

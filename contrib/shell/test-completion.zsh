@@ -87,4 +87,12 @@ check 'iskra daemons stop v5' 'iskra daemons stop v51 '
 check 'iskra daemons stop v3' 'iskra daemons stop v3'
 check 'iskra daemons stop --yes o' 'iskra daemons stop --yes old '
 check 'iskra daemons stop --l' 'iskra daemons stop --list-targets '
+# The two subcommands of `history` have none of the options of a search.
+: > $tmp/shop/old_history
+check 'iskra history --fa' 'iskra history --failed '
+check 'iskra history import o' 'iskra history import old_history '
+check 'iskra history import --json o' 'iskra history import --json old_history '
+check 'iskra history import --fa' 'iskra history import --fa'
+check 'iskra history delete --j' 'iskra history delete --json '
+check 'iskra history delete --fa' 'iskra history delete --fa'
 exit $failed

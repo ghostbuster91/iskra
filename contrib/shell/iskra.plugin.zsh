@@ -166,10 +166,10 @@ add-zle-hook-widget line-init _iskra_line_init
 # Where nothing is reported it is zsh's own search, so a .zshrc can bind it in any pane.
 zle -N iskra-history _iskra_history_widget
 if (( _iskra_reports )); then
-  # Only over what zsh binds by itself.
-  [[ $(bindkey -M emacs '^R') != *' history-incremental-search-backward' ]] ||
+  # Only over what zsh binds by itself. A .zshrc can have deleted either keymap.
+  [[ $(bindkey -M emacs '^R' 2>/dev/null) != *' history-incremental-search-backward' ]] ||
     bindkey -M emacs '^R' iskra-history
-  [[ $(bindkey -M viins '^R') != *' '(redisplay|history-incremental-search-backward) ]] ||
+  [[ $(bindkey -M viins '^R' 2>/dev/null) != *' '(redisplay|history-incremental-search-backward) ]] ||
     bindkey -M viins '^R' iskra-history
 fi
 

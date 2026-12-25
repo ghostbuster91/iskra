@@ -3,7 +3,7 @@
 use iskra_fuzzy::Pattern;
 use rusqlite::{Connection, ToSql, params_from_iter};
 
-use crate::{Error, History, NewRun, Outcome, Run, RunId};
+use crate::{Error, History, NewRun, Outcome, Run, RunId, check_format};
 
 /// The matcher takes long for a very long text, and what it is about comes early.
 const MATCHED_BYTES: usize = 1024;
@@ -70,6 +70,11 @@ impl History {
     pub fn search(&mut self, query: &Query, now_ms: i64) -> Result<Vec<Found>, Error> {
         // So that no other daemon deletes a run between finding it and reading it.
         let _snapshot = self.db.unchecked_transaction()?;
+        // A newer daemon can have changed the database while this one has it open.
+        if let Err(e) = check_format(&self.db) {
+            self.candidates = None;
+            return Err(e);
+        }
         let version = self.version()?;
         let candidates = match self.candidates.take() {
             Some(last) if last.version == version && last.query.same_runs(query) => last,

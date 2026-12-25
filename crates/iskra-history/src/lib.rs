@@ -519,6 +519,7 @@ mod tests {
             .expect("raise");
         let refused = |r: Result<(), Error>| matches!(r, Err(Error::NewerFormat(9)));
         assert!(refused(history.start(&run("pwd", None)).map(drop)));
+        assert!(refused(history.search(&every_run(), 0).map(drop)));
         assert!(refused(History::open(&dir.db()).map(drop)));
         assert_eq!(count(&dir.db(), "runs"), 1);
     }
@@ -767,18 +768,20 @@ mod tests {
                     "CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, argv TEXT, UNIQUE(argv) ON CONFLICT IGNORE);
                      CREATE TABLE places(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, dir TEXT, UNIQUE(host, dir) ON CONFLICT IGNORE);
                      CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, session INT, command_id INT, place_id INT, exit_status INT, start_time INT, duration INT);
-                     INSERT INTO commands VALUES (1, 'make'), (2, 'echo \\'), (3, 'make -j');
-                     INSERT INTO places VALUES (1, 'here', '/src'), (2, 'there', '/src');
+                     INSERT INTO commands VALUES (1, 'make'), (2, 'echo \\'), (3, 'make -j'), (4, NULL);
+                     INSERT INTO places VALUES (1, 'here', '/src'), (2, 'there', '/src'), (3, 'here', NULL);
                      INSERT INTO history VALUES
                         (1, 1, 1, 1, 0, 1700000101, 7),
                         (2, 1, 2, 1, 4, 1700000400, 2),
                         (3, 1, 3, 1, NULL, 1700000600, NULL),
-                        (4, 1, 3, 2, 0, 1700000700, 1);",
+                        (4, 1, 3, 2, 0, 1700000700, 1),
+                        (5, 1, 4, 1, 0, 1700000800, 1),
+                        (6, 1, 3, 3, 0, 1700000900, 1);",
                 )
             })
             .expect("make a histdb");
-        assert_eq!(import(&mut history, &histdb), (counts(1, 1, 1), 1));
-        assert_eq!(import(&mut history, &histdb), (counts(0, 0, 3), 1));
+        assert_eq!(import(&mut history, &histdb), (counts(1, 1, 1), 3));
+        assert_eq!(import(&mut history, &histdb), (counts(0, 0, 3), 3));
 
         let found = history.search(&every_run(), 0).expect("search");
         assert!(found[1..].iter().all(|f| f.run.command.host != "there"));

@@ -49,7 +49,7 @@ fi
         add-zle-hook-widget line-init _iskra_enter_resume
       fi
       [[ -z $_iskra_prefill ]] || print -rz -- "$_iskra_prefill"
-      unset _iskra_resume _iskra_prefill
+      unset _iskra_dir _iskra_resume _iskra_prefill
       # A startup file may have loaded the plugin itself. Ours then only replaces an older one.
       [[ -r $dir/iskra.plugin.zsh ]] || return 0
       source $dir/iskra.plugin.zsh
@@ -59,7 +59,9 @@ fi
       _iskra_prompt
       # A zsh typed at the prompt loads the integration the same way. Only one that is sure to
       # read this file: with `-f` it would be left with our ZDOTDIR.
-      (( ${+functions[zsh]} )) || function zsh {
+      (( ! ${+functions[zsh]} )) || return 0
+      typeset -g _iskra_dir=$dir
+      function zsh {
         emulate -L zsh -o no_aliases
         if [[ -n ${@:#(-i|-l|-il|-li|--interactive|--login)} || ! -r $_iskra_dir/.zshenv ]]; then
           command zsh "$@"

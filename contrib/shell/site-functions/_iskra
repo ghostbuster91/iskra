@@ -248,8 +248,12 @@ _iskra_projects() {
 }
 
 _iskra_history() {
-  if (( CURRENT == 3 )) && [[ $words[2] == import ]]; then
-    _files
+  if (( CURRENT > 2 )) && [[ $words[2] == (import|delete) ]]; then
+    shift words
+    (( CURRENT-- ))
+    local argument='1:command:()'
+    [[ $words[1] == delete ]] || argument='1:history file:_files'
+    _arguments '--json[print JSON]' $argument
     return
   fi
   local scope='--project --dir --session'
