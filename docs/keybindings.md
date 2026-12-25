@@ -2,7 +2,7 @@
 
 Defaults follow `tmux`: a `Ctrl+b` leader for multiplexing, plus `Ctrl+Shift` chords for the GUI-only features. Everything else passes through to the shell or editor.
 
-Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"`), and rebind or unbind anything under `[keys.direct]` and `[keys.leader_bindings]` in your config.
+Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"`), and rebind or unbind anything under `[keys.direct]` and `[keys.leader_bindings]` in your config. A single letter after the leader is the one you type: `"c"` and `"C"` (`Shift+c`) are different bindings.
 
 While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is.
 

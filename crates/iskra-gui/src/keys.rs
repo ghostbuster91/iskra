@@ -490,31 +490,29 @@ fn match_custom_leader(
     utf8: Option<&str>,
     mods: &InputMods,
 ) -> Option<ConfigAction> {
-    let key_tok = key_to_config_token(key);
-    for (spec, act) in bindings.iter().rev() {
-        if spec.contains('+') {
-            if let Ok(chord) = parse_key_chord(spec)
-                && matches_chord(&chord, key, mods)
-            {
-                return Some(*act);
-            }
-        } else if let Some(text) = utf8
-            && text == spec
-            && !mods.ctrl
-            && !mods.alt
-            && !mods.logo
-        {
-            return Some(*act);
-        } else if !mods.ctrl
-            && !mods.alt
-            && !mods.logo
-            && !mods.shift
-            && key_tok.is_some_and(|t| t.eq_ignore_ascii_case(spec))
-        {
-            return Some(*act);
+    let plain = !mods.ctrl && !mods.alt && !mods.logo;
+    let typed = bindings.iter().rev().find(|(spec, _)| {
+        if spec != "+" && spec.contains('+') {
+            parse_key_chord(spec).is_ok_and(|chord| matches_chord(&chord, key, mods))
+        } else {
+            plain && utf8 == Some(spec)
         }
-    }
-    None
+    });
+    // By position: named keys, and `c` or `1` on a layout that has something else than a letter
+    // or digit of its own there (Cyrillic, AZERTY). `C` is only ever Shift+c.
+    let types_ascii =
+        utf8.is_some_and(|t| t.chars().all(|c| c.is_ascii_alphanumeric())) && utf8 != Some("");
+    let by_position = || {
+        let tok = key_to_config_token(key).filter(|_| plain && !mods.shift)?;
+        bindings.iter().rev().find(|(spec, _)| {
+            if spec.chars().count() > 1 {
+                tok.eq_ignore_ascii_case(spec)
+            } else {
+                !types_ascii && tok == spec
+            }
+        })
+    };
+    typed.or_else(by_position).map(|(_, act)| *act)
 }
 
 fn key_to_config_token(key: Key) -> Option<&'static str> {
@@ -1504,6 +1502,31 @@ leader = "ctrl+a"
             ),
             KeyDisposition::Forward
         );
+    }
+
+    #[test]
+    fn a_letter_after_the_leader_is_the_one_typed() {
+        let bind = |spec: &str| {
+            let action = ConfigAction::NewTab;
+            vec![(spec.to_string(), action)]
+        };
+        let hit = |spec: &str, key, text: Option<&str>, mods: &InputMods| {
+            match_custom_leader(&bind(spec), key, text, mods).is_some()
+        };
+        let none = InputMods::default();
+        assert!(hit("c", Key::KeyC, Some("c"), &none));
+        assert!(hit("C", Key::KeyC, Some("C"), &shift()));
+        assert!(!hit("C", Key::KeyC, Some("c"), &none));
+        assert!(!hit("c", Key::KeyC, Some("C"), &shift()));
+        // Dvorak has `c` on the I key, and `j` on the C key.
+        assert!(hit("c", Key::KeyI, Some("c"), &none));
+        assert!(!hit("c", Key::KeyC, Some("j"), &none));
+        // By position where the layout has no such character: Russian, French.
+        assert!(hit("c", Key::KeyC, Some("с"), &none));
+        assert!(hit("1", Key::Digit1, Some("&"), &none));
+        // Named keys in any case.
+        assert!(hit("Space", Key::Space, Some(" "), &none));
+        assert!(hit("ctrl+x", Key::KeyX, None, &ctrl()));
     }
 
     #[test]
