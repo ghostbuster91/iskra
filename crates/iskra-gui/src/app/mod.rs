@@ -48,7 +48,7 @@ use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind
 use crate::focus_history::FocusHistory;
 use crate::images::ImageAssembler;
 use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxState};
-use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
+use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind, ScrollSteps};
 use crate::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, config_action_to_local,
     is_modifier_key, to_wire_key_event, translate_mods,
@@ -631,6 +631,8 @@ pub struct AppCore {
     pub debug_render: bool,
     pub start_time: Instant,
     pub modifiers: InputMods,
+    /// Parts of a scroll step not used yet, horizontal and vertical.
+    pub scroll_steps: (ScrollSteps, ScrollSteps),
     pub keys: KeyDispatcher,
     pub needs_redraw: bool,
     /// Live preview while the theme picker is open (see `sync_theme_preview`).
@@ -951,6 +953,7 @@ impl AppCore {
             debug_render: env_flag("ISKRA_DEBUG_RENDER"),
             start_time: Instant::now(),
             modifiers: InputMods::default(),
+            scroll_steps: Default::default(),
             keys: KeyDispatcher::with_config(config.keys.clone()),
             needs_redraw: true,
             theme_preview: None,
@@ -1714,6 +1717,7 @@ impl AppCore {
             }
             PointerKind::Leave => {
                 self.last_pointer_pos = None;
+                self.scroll_steps = Default::default();
                 if self.hovered_link.take().is_some() {
                     self.last_link_query = None;
                     self.request_redraw();
@@ -8016,13 +8020,8 @@ impl AppCore {
                 if self.show_overlay {
                     return;
                 }
-                let v_steps = if vertical.discrete != 0 {
-                    vertical.discrete
-                } else if vertical.absolute.abs() > 0.5 {
-                    (vertical.absolute / 15.0).round() as i32
-                } else {
-                    0
-                };
+                let v_steps = self.scroll_steps.1.add(vertical);
+                let h_steps = self.scroll_steps.0.add(horizontal);
                 if let Some(ref mut modal) = self.modal {
                     if modal.handle_scroll(v_steps) {
                         self.request_redraw();
@@ -8056,13 +8055,6 @@ impl AppCore {
                 if !self.has_live_session() {
                     return;
                 }
-                let h_steps = if horizontal.discrete != 0 {
-                    horizontal.discrete
-                } else if horizontal.absolute.abs() > 0.5 {
-                    (horizontal.absolute / 15.0).round() as i32
-                } else {
-                    0
-                };
                 if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
                     let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
                     let app_wants_mouse = !in_copy_mode

@@ -896,7 +896,25 @@ impl Harness {
         let vertical = AxisInput {
             absolute: f64::from(steps) * 15.0,
             discrete: steps,
+            ..AxisInput::default()
         };
+        self.scroll_axis(row, col, vertical);
+    }
+
+    /// One scroll event as a touchpad sends it: a few pixels, no clicks.
+    pub fn scroll_px(&mut self, row: u16, col: u16, absolute: f64) {
+        let _ = writeln!(
+            self.transcript,
+            "scroll {absolute}px at row {row} col {col}"
+        );
+        let vertical = AxisInput {
+            absolute,
+            ..AxisInput::default()
+        };
+        self.scroll_axis(row, col, vertical);
+    }
+
+    fn scroll_axis(&mut self, row: u16, col: u16, vertical: AxisInput) {
         self.pointer(
             row,
             col,

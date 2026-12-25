@@ -1592,6 +1592,28 @@ fn the_wheel_scrolls_back_and_forward() {
 }
 
 #[test]
+fn a_slow_touchpad_scrolls_too() {
+    let mut h = Harness::start("a_slow_touchpad_scrolls_too");
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    let (row, col) = h.locate_line("300");
+    let top = |screen: &str| {
+        screen
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse::<u32>().ok())
+    };
+    let top_before = top(&h.screen()).expect("a number on the first row");
+    // Each event is far less than a line, and used to be dropped.
+    for _ in 0..30 {
+        h.scroll_px(row, col, -2.0);
+    }
+    h.wait_screen("the view twelve lines further back", |screen| {
+        top(screen) == Some(top_before - 12)
+    });
+}
+
+#[test]
 fn each_window_keeps_its_own_place_in_a_panes_scrollback() {
     let mut first = Harness::start("each_window_keeps_its_own_place_in_a_panes_scrollback");
     first.type_text("seq 1 300\n");

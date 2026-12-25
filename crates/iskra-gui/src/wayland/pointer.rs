@@ -41,5 +41,7 @@ fn axis_input(scroll: AxisScroll) -> AxisInput {
     AxisInput {
         absolute: scroll.absolute,
         discrete: scroll.discrete,
+        value120: scroll.value120,
+        stop: scroll.stop,
     }
 }

@@ -59,12 +59,47 @@ pub enum PointerButton {
     Other,
 }
 
-/// Scroll on one axis: `discrete` wheel clicks when the device reports them, else a smooth
-/// `absolute` distance in logical pixels.
+/// Scroll on one axis: wheel clicks when the device reports them (`value120`, or `discrete` from
+/// an older compositor), else a smooth `absolute` distance in logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AxisInput {
     pub absolute: f64,
     pub discrete: i32,
+    /// Wheel movement in 120ths of a click, which a high-resolution wheel sends in parts.
+    pub value120: i32,
+    /// The fingers left the touchpad.
+    pub stop: bool,
+}
+
+/// Turns the scroll events of one axis into whole steps, and keeps what is left of a step for the
+/// next event: a touchpad moves by a few pixels at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScrollSteps {
+    rest: f64,
+}
+
+impl ScrollSteps {
+    /// Smooth scrolling this far, in logical pixels, is one step.
+    const STEP_PX: f64 = 15.0;
+
+    pub fn add(&mut self, axis: AxisInput) -> i32 {
+        let moved = if axis.value120 != 0 {
+            f64::from(axis.value120) / 120.0
+        } else if axis.discrete != 0 {
+            f64::from(axis.discrete)
+        } else {
+            axis.absolute / Self::STEP_PX
+        };
+        if moved * self.rest < 0.0 {
+            // Turning back starts from where the content is, not from half a step the other way.
+            self.rest = 0.0;
+        }
+        let total = self.rest + moved;
+        // Rounded so that 0.1 added ten times is a step.
+        let steps = (total + total.signum() * 1e-6).trunc();
+        self.rest = if axis.stop { 0.0 } else { total - steps };
+        steps as i32
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,6 +183,42 @@ mod tests {
 
     fn unshifted(key: Key, layout_char: Option<char>) -> u32 {
         KeyInput::new(key, layout_char, None).unshifted_codepoint
+    }
+
+    #[test]
+    fn small_scroll_events_add_up_to_steps() {
+        let px = |absolute| AxisInput {
+            absolute,
+            ..AxisInput::default()
+        };
+        let total = |events: &[AxisInput]| -> Vec<i32> {
+            let mut steps = ScrollSteps::default();
+            events.iter().map(|e| steps.add(*e)).collect()
+        };
+        assert_eq!(total(&[px(5.0); 6]), [0, 0, 1, 0, 0, 1]);
+        assert_eq!(total(&[px(-1.5); 10]).iter().sum::<i32>(), -1);
+        assert_eq!(total(&[px(40.0), px(5.0)]), [2, 1]);
+        // Turning back, or lifting the fingers, drops the part of a step.
+        assert_eq!(total(&[px(14.0), px(-14.0), px(-1.0)]), [0, 0, -1]);
+        let stop = AxisInput {
+            stop: true,
+            ..AxisInput::default()
+        };
+        assert_eq!(total(&[px(14.0), stop, px(14.0)]), [0, 0, 0]);
+        // Wheels: whole clicks, and a high-resolution one that sends quarters of them.
+        let wheel = |value120| AxisInput {
+            absolute: 10.0,
+            value120,
+            ..AxisInput::default()
+        };
+        assert_eq!(total(&[wheel(120), wheel(240)]), [1, 2]);
+        assert_eq!(total(&[wheel(30); 4]), [0, 0, 0, 1]);
+        let click = AxisInput {
+            absolute: 10.0,
+            discrete: -1,
+            ..AxisInput::default()
+        };
+        assert_eq!(total(&[click]), [-1]);
     }
 
     #[test]
