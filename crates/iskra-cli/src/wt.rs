@@ -473,9 +473,109 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
             }
             std::os::unix::fs::symlink(&src, &dst)
                 .map_err(|e| format!("failed to symlink `{rel}` into worktree: {e}"))?;
+            exclude_symlink(main_root, wt_root, &clean)?;
         }
     }
     Ok(())
+}
+
+/// Keep a `symlink_files` link out of `git add -A`. A pattern such as `node_modules/` ignores only
+/// a directory, so git reports the link in its place as untracked; committed and merged, it would
+/// replace the real directory in the main checkout. Entries the main checkout does not ignore are
+/// left alone: excluding those would hide them from its `git status` as well.
+fn exclude_symlink(main_root: &Path, wt_root: &Path, clean: &Path) -> Result<(), String> {
+    let Some(rel) = clean.to_str() else {
+        return Ok(());
+    };
+    if !is_ignored(main_root, rel) || is_ignored(wt_root, rel) {
+        return Ok(());
+    }
+    let mut line = String::from("/");
+    for ch in rel.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ' ') {
+            line.push('\\');
+        }
+        line.push(ch);
+    }
+    // Shared by every worktree of the repository; git has no such file for one worktree.
+    let file = wt_root.join(git_output(
+        wt_root,
+        &["rev-parse", "--git-path", "info/exclude"],
+    )?);
+    let failed = |e: std::io::Error| format!("failed to update {}: {e}", file.display());
+    let mut contents = match std::fs::read(&file) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(failed(e)),
+    };
+    if contents
+        .split(|b| *b == b'\n')
+        .any(|l| l == line.as_bytes())
+    {
+        return Ok(());
+    }
+    if !contents.is_empty() && !contents.ends_with(b"\n") {
+        contents.push(b'\n');
+    }
+    contents.extend_from_slice(line.as_bytes());
+    contents.push(b'\n');
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    std::fs::write(&file, contents).map_err(failed)
+}
+
+/// Whether git ignores the untracked path `rel` in the checkout `dir`.
+fn is_ignored(dir: &Path, rel: &str) -> bool {
+    Command::new("git")
+        .args(["check-ignore", "-q", "--", rel])
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
+/// Ignored files in `checkout` that merging `branch` into `target` would destroy. Git refuses to
+/// overwrite untracked files, but replaces ignored ones, whole directories included, without a word.
+fn ignored_files_lost_by_merge(
+    checkout: &Path,
+    target: &str,
+    branch: &str,
+) -> Result<Vec<String>, String> {
+    let out = git_bytes(
+        checkout,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=A",
+            "-z",
+            &format!("{target}...{branch}"),
+            "--",
+        ],
+    )?;
+    let mut lost = Vec::new();
+    for raw in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let rel = String::from_utf8_lossy(raw).into_owned();
+        // What is in the way: something at the path itself, or a file where it needs a directory.
+        let mut at = PathBuf::new();
+        let in_the_way = Path::new(&rel).components().find_map(|comp| {
+            at.push(comp);
+            let meta = checkout.join(&at).symlink_metadata().ok()?;
+            (!meta.is_dir() || at == Path::new(&rel)).then(|| at.clone())
+        });
+        let Some(path) = in_the_way.as_deref().and_then(Path::to_str) else {
+            continue;
+        };
+        if is_ignored(checkout, path)
+            && !(path == rel && same_as_commit(checkout, branch, path))
+            && !lost.iter().any(|l| l == path)
+        {
+            lost.push(path.to_string());
+        }
+    }
+    Ok(lost)
 }
 
 fn run_post_create_hooks(wt_root: &Path, cfg: &Config) -> Result<(), String> {
@@ -1324,6 +1424,18 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         ));
     }
 
+    let lost = ignored_files_lost_by_merge(&merge_dir, &target_branch, &branch)?;
+    if !lost.is_empty() {
+        let shown: Vec<&str> = lost.iter().take(10).map(String::as_str).collect();
+        return Err(format!(
+            "merging would replace files that git ignores in {}: {}{}. Remove them from `{branch}` \
+             (`git rm --cached <path>`, then commit), or move them out of the way there first.",
+            merge_dir.display(),
+            shown.join(", "),
+            if lost.len() > 10 { ", …" } else { "" }
+        ));
+    }
+
     // Uncommitted changes in the target checkout are usually the copies a fork carried over.
     // A change is superseded when it is still exactly what was carried (the fork took it over)
     // or exactly what the branch now has. Check this BEFORE rebasing so a refused merge never
@@ -2002,6 +2114,73 @@ branch refs/heads/feat/auth
         assert!(apply_file_ops(&main_root, &wt_root, &cfg).is_err());
         assert!(!outside.join("secret.txt").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repository with one commit whose `.gitignore` holds `node_modules/`, an ignored
+    /// `node_modules/data`, and a worktree of branch `feat` made with `symlink_files`.
+    fn repo_with_symlinked_dir(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("iskra-wt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_root = root.join("main");
+        std::fs::create_dir_all(main_root.join("node_modules")).unwrap();
+        std::fs::write(main_root.join("node_modules/data"), "precious").unwrap();
+        std::fs::write(main_root.join(".gitignore"), "node_modules/\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@t"],
+            &["config", "user.name", "t"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "-A"],
+            &["commit", "-qm", "init"],
+        ] {
+            git_output(&main_root, args).unwrap();
+        }
+        let wt = root.join("feat");
+        git_output(
+            &main_root,
+            &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.worktree.symlink_files = vec!["node_modules".to_string()];
+        apply_file_ops(&main_root, &wt, &cfg).unwrap();
+        assert!(wt.join("node_modules").is_symlink());
+        (root, main_root, wt)
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_not_committed_by_add_all() {
+        let (root, main_root, wt) = repo_with_symlinked_dir("symlink-exclude");
+        assert_eq!(git_output(&wt, &["status", "--porcelain"]).unwrap(), "");
+        std::fs::write(wt.join("new.txt"), "x").unwrap();
+        git_output(&wt, &["add", "-A"]).unwrap();
+        git_output(&wt, &["commit", "-qm", "feat"]).unwrap();
+        let no_socket = root.join("no-socket");
+        cmd_wt_merge(&no_socket, &main_root, &["feat".to_string()]).unwrap();
+        assert!(main_root.join("new.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(main_root.join("node_modules/data")).unwrap(),
+            "precious"
+        );
+        assert!(!wt.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_refuses_to_replace_ignored_files_in_the_target() {
+        let (root, main_root, wt) = repo_with_symlinked_dir("merge-ignored");
+        // As committed by hand, or in a worktree made before the link was excluded.
+        git_output(&wt, &["add", "-f", "node_modules"]).unwrap();
+        git_output(&wt, &["commit", "-qm", "feat"]).unwrap();
+        let no_socket = root.join("no-socket");
+        let err = cmd_wt_merge(&no_socket, &main_root, &["feat".to_string()]).unwrap_err();
+        assert!(err.contains("node_modules"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(main_root.join("node_modules/data")).unwrap(),
+            "precious"
+        );
+        assert!(wt.is_dir());
         let _ = std::fs::remove_dir_all(&root);
     }
 

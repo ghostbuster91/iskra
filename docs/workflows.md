@@ -863,6 +863,9 @@ starts at the main checkout. To keep them out of sight, for example:
 dir = "~/workspace/.worktrees/{project}__worktrees"
 ```
 
+A `symlink_files` entry that git ignores in the main checkout is also listed in the repository's
+`.git/info/exclude`, so that `git add -A` in the worktree does not commit the link.
+
 Worktrees that already exist stay where they are, and the other `iskra wt` verbs still find them,
 because they ask git.
 
@@ -958,7 +961,8 @@ if unsure), and runs `iskra wt merge --rebase`, which:
 - merges into the branch the fork came from (`git config branch.<fork>.iskra-base`, written by
   `iskra fork --wt`), else `[worktree] base_branch`; `--into` overrides;
 - merges in whichever worktree has that branch checked out (the source checkout), not always the main one;
-- refuses before touching anything if the fork has uncommitted changes or no new commits;
+- refuses before touching anything if the fork has uncommitted changes or no new commits, or if it
+  adds a path where the target checkout has files that git ignores (git would replace them silently);
 - handles the copies the fork carried: an uncommitted change in the target checkout that is still
   exactly what was carried (`refs/iskra/carried/<fork>`) or exactly what the fork now has is
   **stashed** (`iskra: superseded by <fork>`, never discarded). Any other uncommitted change there
