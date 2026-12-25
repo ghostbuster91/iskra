@@ -2987,7 +2987,12 @@ impl GpuRenderer {
                             .max(1);
                         let search_tag = if !cm.search.matches.is_empty() {
                             let cur = cm.search.current_idx.map(|i| i + 1).unwrap_or(0);
-                            format!("  /{} ({cur}/{})", cm.search.query, cm.search.matches.len())
+                            let plus = if cm.search.truncated { "+" } else { "" };
+                            format!(
+                                "  /{} ({cur}/{}{plus})",
+                                cm.search.query,
+                                cm.search.matches.len()
+                            )
                         } else {
                             String::new()
                         };

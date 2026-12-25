@@ -1771,12 +1771,16 @@ impl ServerState {
                 pane,
                 query,
                 case_sensitive,
+                around,
             } => {
                 const MAX_SEARCH_MATCHES: usize = 4096;
                 if let Some(p) = self.panes.get(&pane) {
-                    let (matches, truncated) =
-                        p.terminal
-                            .search_scrollback(&query, case_sensitive, MAX_SEARCH_MATCHES);
+                    let (matches, truncated) = p.terminal.search_scrollback(
+                        &query,
+                        case_sensitive,
+                        around,
+                        MAX_SEARCH_MATCHES,
+                    );
                     let wire_matches = matches.into_iter().map(search_match_to_wire).collect();
                     self.send_to_client(
                         client_id,
@@ -10272,6 +10276,7 @@ mod tests {
                 pane,
                 query: "needle_tok".to_string(),
                 case_sensitive: None,
+                around: (0, 0),
             },
         )
         .unwrap();

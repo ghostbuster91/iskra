@@ -45,6 +45,9 @@ pub struct SearchState {
     pub query: String,
     pub editing: bool,
     pub backward: bool,
+    /// Where the cursor was when the prompt opened. Every edit of the query searches from here,
+    /// not from the match a shorter query moved the cursor to.
+    pub origin: (u64, u16),
     pub matches: Vec<WireSearchMatch>,
     pub current_idx: Option<usize>,
     pub truncated: bool,
@@ -73,6 +76,7 @@ pub enum CopyCommand {
     },
     SearchScrollback {
         query: String,
+        around: (u64, u16),
     },
     YankLocal(String),
     YankRange {
@@ -243,6 +247,7 @@ impl CopyMode {
         let mut cm = Self::enter(pane, frame, sb);
         cm.search.editing = true;
         cm.search.backward = backward;
+        cm.search.origin = cm.cursor;
         cm.entered_for_prompt = true;
         cm
     }
@@ -291,6 +296,7 @@ impl CopyMode {
         self.pending_find = None;
         self.search.editing = true;
         self.search.backward = backward;
+        self.search.origin = self.cursor;
         self.search.query.clear();
         self.entered_for_prompt = false;
     }
@@ -453,18 +459,18 @@ impl CopyMode {
             self.search.current_idx = None;
             return CopyCommand::Redraw;
         }
-        // Pick the closest match at or before/after cursor depending on direction.
+        // Pick the closest match at or before/after the origin depending on direction.
         let idx = if self.search.backward {
             self.search
                 .matches
                 .iter()
-                .rposition(|m| (m.row, m.start_col) <= self.cursor)
+                .rposition(|m| (m.row, m.start_col) <= self.search.origin)
                 .unwrap_or(self.search.matches.len() - 1)
         } else {
             self.search
                 .matches
                 .iter()
-                .position(|m| (m.row, m.start_col) >= self.cursor)
+                .position(|m| (m.row, m.start_col) >= self.search.origin)
                 .unwrap_or(0)
         };
         self.jump_to_search_index(idx, frame, sb)
@@ -1106,6 +1112,7 @@ impl CopyMode {
                     }
                     return CopyCommand::SearchScrollback {
                         query: self.search.query.clone(),
+                        around: self.search.origin,
                     };
                 }
                 CopyCommand::Redraw
@@ -1126,6 +1133,7 @@ impl CopyMode {
                     if added {
                         return CopyCommand::SearchScrollback {
                             query: self.search.query.clone(),
+                            around: self.search.origin,
                         };
                     }
                 }

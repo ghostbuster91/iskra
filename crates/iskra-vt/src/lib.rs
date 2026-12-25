@@ -59,6 +59,55 @@ pub struct SearchMatch {
     pub end_col: u16,
 }
 
+/// Collects matches in reading order and keeps at most `max` of them, the ones nearest to a
+/// position, with room for both sides of it.
+struct MatchesAround {
+    at: (u64, u16),
+    max: usize,
+    before: std::collections::VecDeque<SearchMatch>,
+    after: Vec<SearchMatch>,
+    truncated: bool,
+}
+
+impl MatchesAround {
+    fn new(at: (u64, u16), max: usize) -> Self {
+        Self {
+            at,
+            max,
+            before: std::collections::VecDeque::new(),
+            after: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    /// Returns `false` when no later match can be kept either.
+    fn push(&mut self, m: SearchMatch) -> bool {
+        if (m.row, m.start_col) < self.at {
+            if self.before.len() == self.max {
+                self.before.pop_front();
+                self.truncated = true;
+            }
+            self.before.push_back(m);
+            return true;
+        }
+        if self.after.len() >= self.max - self.before.len().min(self.max / 2) {
+            self.truncated = true;
+            return false;
+        }
+        self.after.push(m);
+        true
+    }
+
+    fn finish(mut self) -> (Vec<SearchMatch>, bool) {
+        let excess = (self.before.len() + self.after.len()).saturating_sub(self.max);
+        self.truncated |= excess > 0;
+        self.before.drain(..excess);
+        let mut matches = Vec::from(self.before);
+        matches.append(&mut self.after);
+        (matches, self.truncated)
+    }
+}
+
 /// Range selection geometry for `Terminal::extract_screen_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractMode {
@@ -2807,6 +2856,7 @@ impl Terminal {
         &self,
         query: &str,
         case_sensitive: Option<bool>,
+        around: (u64, u16),
         max_matches: usize,
     ) -> (Vec<SearchMatch>, bool) {
         if query.is_empty() || max_matches == 0 {
@@ -2826,8 +2876,7 @@ impl Terminal {
             return (Vec::new(), false);
         };
 
-        let mut matches = Vec::new();
-        let mut truncated = false;
+        let mut found = MatchesAround::new(around, max_matches);
 
         for (row_idx, raw_line) in formatted.split('\n').enumerate() {
             if raw_line.is_empty() {
@@ -2853,17 +2902,15 @@ impl Terminal {
                             .all(|(a, b)| a.to_ascii_lowercase() == *b)
                     };
                     if matched {
-                        if matches.len() >= max_matches {
-                            truncated = true;
-                            return (matches, truncated);
-                        }
                         let start_col = pos as u16;
                         let end_col = (pos + ndl.len() - 1) as u16;
-                        matches.push(SearchMatch {
+                        if !found.push(SearchMatch {
                             row,
                             start_col,
                             end_col,
-                        });
+                        }) {
+                            return found.finish();
+                        }
                         pos += ndl.len().max(1);
                     } else {
                         pos += 1;
@@ -2920,23 +2967,21 @@ impl Terminal {
                     };
                     let b0 = start_byte + rel;
                     let b1 = b0 + needle.len();
-                    if matches.len() >= max_matches {
-                        truncated = true;
-                        return (matches, truncated);
-                    }
                     let start_col = byte_to_col[b0];
                     let end_col = byte_to_end_col[b1.saturating_sub(1)];
-                    matches.push(SearchMatch {
+                    if !found.push(SearchMatch {
                         row,
                         start_col,
                         end_col,
-                    });
+                    }) {
+                        return found.finish();
+                    }
                     start_byte = b1.max(b0 + 1);
                 }
             }
         }
 
-        (matches, truncated)
+        found.finish()
     }
 
     /// Extract plain UTF-8 text from an arbitrary absolute screen-coordinate range
@@ -4474,7 +4519,7 @@ mod tests {
         assert!(term.viewport_active());
 
         // Smart-case lowercase query matches both `Beta` and `beta`.
-        let (matches, truncated) = term.search_scrollback("beta", None, 100);
+        let (matches, truncated) = term.search_scrollback("beta", None, (0, 0), 100);
         assert!(!truncated);
         assert_eq!(matches.len(), 10);
         assert_eq!(matches[0].row, 0);
@@ -4482,16 +4527,26 @@ mod tests {
         assert_eq!(matches[0].end_col, 17);
 
         // Smart-case uppercase query is case-sensitive.
-        let (upper_miss, _) = term.search_scrollback("BETA", None, 100);
+        let (upper_miss, _) = term.search_scrollback("BETA", None, (0, 0), 100);
         assert!(upper_miss.is_empty());
-        let (upper_hit, _) = term.search_scrollback("Beta", None, 100);
+        let (upper_hit, _) = term.search_scrollback("Beta", None, (0, 0), 100);
         assert_eq!(upper_hit.len(), 10);
 
         // Non-ASCII + wide CJK column calculation.
-        let (cjk_matches, _) = term.search_scrollback("中x", None, 100);
+        let (cjk_matches, _) = term.search_scrollback("中x", None, (0, 0), 100);
         assert_eq!(cjk_matches.len(), 10);
         assert_eq!(cjk_matches[0].start_col, 19);
         assert_eq!(cjk_matches[0].end_col, 21);
+
+        // More matches than asked for: the ones around the position, not the first.
+        let rows = |around, max| {
+            let (found, cut) = term.search_scrollback("beta", None, around, max);
+            assert!(cut);
+            found.iter().map(|m| m.row).collect::<Vec<_>>()
+        };
+        assert_eq!(rows((9, 31), 4), [6, 7, 8, 9]);
+        assert_eq!(rows((5, 14), 4), [3, 4, 5, 6]);
+        assert_eq!(rows((0, 0), 4), [0, 1, 2, 3]);
 
         // Scroll to top & scroll_to_row.
         term.scroll_top();

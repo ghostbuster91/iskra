@@ -5194,11 +5194,12 @@ impl AppCore {
                     source: WireBlockSource::Any,
                 });
             }
-            CopyCommand::SearchScrollback { query } => {
+            CopyCommand::SearchScrollback { query, around } => {
                 self.send(&ClientMsg::SearchScrollback {
                     pane,
                     query,
                     case_sensitive: None,
+                    around,
                 });
                 self.request_redraw();
             }

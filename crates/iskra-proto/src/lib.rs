@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 58;
+pub const PROTOCOL_VERSION: u32 = 71;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1672,6 +1672,9 @@ pub enum ClientMsg {
         pane: PaneId,
         query: String,
         case_sensitive: Option<bool>,
+        /// Absolute `(row, col)` the search starts from. When there are more matches than one
+        /// answer holds, the ones around it are sent.
+        around: (u64, u16),
     },
     /// Extract plain text from an arbitrary absolute screen-coordinate range (for cross-scrollback copy).
     ExtractRange {
