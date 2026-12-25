@@ -208,7 +208,7 @@ impl Pty {
     /// directory, and `/proc/<pid>/cwd` says so. A client that asks about a pane it has just
     /// created would be told the daemon's directory. One non-blocking `read`, and nothing once
     /// the child has been seen past `exec`.
-    fn starting_cwd(&self) -> Option<String> {
+    pub fn starting_cwd(&self) -> Option<String> {
         let starting = self.starting.take()?;
         let mut byte = 0u8;
         let n = unsafe { libc::read(starting.exec_pipe.as_raw_fd(), (&raw mut byte).cast(), 1) };

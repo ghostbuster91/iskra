@@ -6331,7 +6331,11 @@ impl ServerState {
             location: location.to_string(),
             runtime_dir: self.runtime_dir.clone(),
             home: self.home.clone(),
-            source_osc7_cwd: found.source_osc7_cwd,
+            // The worker reads `/proc`, which is the daemon's directory until the child has run
+            // its program.
+            source_osc7_cwd: found
+                .source_osc7_cwd
+                .or_else(|| self.panes.get(&pane)?.pty.starting_cwd()),
             source_fg_pgid: found.source_fg_pgid,
             source_child_pid: found.source_child_pid,
             candidates,
