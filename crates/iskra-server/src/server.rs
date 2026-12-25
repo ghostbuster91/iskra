@@ -4652,13 +4652,13 @@ impl ServerState {
     }
 
     fn clear_all_session_theme_overrides(&mut self) {
-        let mut cleared = Vec::new();
-        for session in self.sessions.values_mut() {
-            if session.theme_override.take().is_some() {
-                cleared.push(session.id);
-            }
-        }
-        for sid in cleared {
+        let overridden: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|s| s.theme_override.is_some())
+            .map(|s| s.id)
+            .collect();
+        for sid in overridden {
             self.apply_theme_to_session(sid, None);
         }
     }
@@ -10232,7 +10232,7 @@ mod tests {
                 &mut ctl,
                 &ClientMsg::SetTheme {
                     session: Some("a".to_string()),
-                    theme: Some(nord_wire),
+                    theme: Some(nord_wire.clone()),
                 }
             ),
             ServerMsg::Ok
@@ -10307,6 +10307,18 @@ mod tests {
             ServerMsg::Ok
         );
         wait_bg(&mut gui_a, kanagawa.background);
+
+        // So does clearing every override at once, for the panes that are open already.
+        for (session, theme, background) in [
+            (Some("a".to_string()), Some(nord_wire), nord.background),
+            (None, None, kanagawa.background),
+        ] {
+            assert_eq!(
+                rpc(&mut ctl, &ClientMsg::SetTheme { session, theme }),
+                ServerMsg::Ok
+            );
+            wait_bg(&mut gui_a, background);
+        }
     }
 
     #[test]
