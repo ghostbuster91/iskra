@@ -634,6 +634,11 @@ struct ClientConn {
     /// so concurrent readers (`iskra turns`, GUI Output History) don't clobber each other.
     listed_outputs: HashMap<PaneId, ListedOutputs>,
     in_flight_frame: Option<(u64, Instant)>,
+    /// Since when `writer` has held bytes the client does not read.
+    blocked_since: Option<Instant>,
+    /// Panes whose frames this client was left out of while it did not read, so that the pane's
+    /// other viewers go on. It is sent a full frame of each once it has caught up.
+    missed: Vec<PaneId>,
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
     images: ClientImages,
@@ -649,7 +654,21 @@ impl ClientConn {
     fn views(&self, pane: PaneId, session: SessionId, shown: bool) -> bool {
         (shown && self.attached_session == Some(session)) || self.watched.contains(&pane)
     }
+
+    /// Whether `pane`'s other viewers should go on without this client: it has not read what it
+    /// was sent for a while, or still lacks frames from when it did not.
+    fn lags(&self, pane: PaneId, now: Instant) -> bool {
+        self.missed.contains(&pane)
+            || (!self.writer.is_empty()
+                && self
+                    .blocked_since
+                    .is_some_and(|since| now.duration_since(since) >= FRAME_WATCHDOG))
+    }
 }
+
+/// How long a viewer may leave a frame unacknowledged, or unread, before the pane's next frame
+/// stops waiting for it.
+const FRAME_WATCHDOG: Duration = Duration::from_millis(50);
 
 /// What became of typing a mailbox message into its pane.
 enum MailToPty {
@@ -899,6 +918,8 @@ impl ServerState {
                 scrolled: HashMap::new(),
                 listed_outputs: HashMap::new(),
                 in_flight_frame: None,
+                blocked_since: None,
+                missed: Vec::new(),
                 next_frame_seq: 1,
                 images: ClientImages::default(),
                 frame_interval: None,
@@ -4281,10 +4302,9 @@ impl ServerState {
         self.collect_pane_viewers(pane_id, &mut others);
         others.retain(|cid| {
             *cid != client_id
-                && self
-                    .clients
-                    .get(cid)
-                    .is_some_and(|c| !c.scrolled.contains_key(&pane_id))
+                && self.clients.get(cid).is_some_and(|c| {
+                    !c.scrolled.contains_key(&pane_id) && !c.missed.contains(&pane_id)
+                })
         });
         if others.is_empty() {
             // Nobody to send a frame: only the shared rows change, and the client's frame
@@ -7138,20 +7158,76 @@ impl ServerState {
     }
 
     /// The clients that are sent `pane_id`'s frames (see [`ClientConn::views`]), appended to `out`.
-    fn collect_pane_viewers(&self, pane_id: PaneId, out: &mut Vec<ClientId>) {
+    /// While some of them keep up, the ones that do not are left out and noted in
+    /// [`ClientConn::missed`].
+    fn collect_pane_viewers(&mut self, pane_id: PaneId, out: &mut Vec<ClientId>) {
         let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
             return;
         };
         let shown = self.is_pane_visible(sid, pane_id);
-        out.extend(
-            self.clients
-                .iter()
-                .filter_map(|(&cid, c)| c.views(pane_id, sid, shown).then_some(cid)),
-        );
+        let now = Instant::now();
+        let (mut lagging, mut keeping_up) = (false, false);
+        for (&cid, c) in &self.clients {
+            if c.views(pane_id, sid, shown) {
+                out.push(cid);
+                let lags = c.lags(pane_id, now);
+                lagging |= lags;
+                keeping_up |= !lags;
+            }
+        }
+        if lagging && keeping_up {
+            let clients = &mut self.clients;
+            out.retain(|cid| {
+                let Some(c) = clients.get_mut(cid) else {
+                    return false;
+                };
+                let lags = c.lags(pane_id, now);
+                if lags && !c.missed.contains(&pane_id) {
+                    c.missed.push(pane_id);
+                }
+                !lags
+            });
+        }
+    }
+
+    /// `targets` are about to be sent a full frame of `pane_id`. Returns whether one of them
+    /// needed it because it had missed frames.
+    fn forget_missed(&mut self, pane_id: PaneId, targets: &[ClientId]) -> bool {
+        let mut had_missed = false;
+        for cid in targets {
+            if let Some(c) = self.clients.get_mut(cid) {
+                let before = c.missed.len();
+                c.missed.retain(|p| *p != pane_id);
+                had_missed |= c.missed.len() != before;
+            }
+        }
+        had_missed
+    }
+
+    /// Note which clients do not read what they are sent, and send those that caught up a full
+    /// frame of every pane they missed frames of.
+    fn update_lagging_clients(&mut self, now: Instant) {
+        let mut caught_up: Vec<PaneId> = Vec::new();
+        for c in self.clients.values_mut() {
+            if !c.writer.is_empty() {
+                c.blocked_since.get_or_insert(now);
+                continue;
+            }
+            c.blocked_since = None;
+            for pane in c.missed.drain(..) {
+                if !caught_up.contains(&pane) {
+                    caught_up.push(pane);
+                }
+            }
+        }
+        for pane in caught_up {
+            self.send_full_frame_to_viewers(pane);
+        }
     }
 
     /// Pacing for `pane_id`'s next unprompted frame; `None` when no client views the pane.
     /// When followers exist, scrolled viewers don't stall them (they don't share `pane.row_shadow`).
+    /// Neither does a viewer that lags behind ([`ClientConn::lags`]) while another keeps up.
     fn pane_viewer_pacing(
         &self,
         pane_id: PaneId,
@@ -7161,15 +7237,15 @@ impl ServerState {
         let shown = self.is_pane_visible(sid, pane_id);
         let mut followers: Option<ViewerPacing> = None;
         let mut any: Option<ViewerPacing> = None;
+        let mut lagging: Option<ViewerPacing> = None;
         for c in self.clients.values() {
             if !c.views(pane_id, sid, shown) {
                 continue;
             }
             let interval = c.frame_interval.unwrap_or(BURST_FRAME_MIN_INTERVAL);
             let busy = !c.writer.is_empty()
-                || c.in_flight_frame.is_some_and(|(_, sent_at)| {
-                    now.duration_since(sent_at) < Duration::from_millis(50)
-                });
+                || c.in_flight_frame
+                    .is_some_and(|(_, sent_at)| now.duration_since(sent_at) < FRAME_WATCHDOG);
             let merge = |prev: Option<ViewerPacing>| match prev {
                 Some(p) => ViewerPacing {
                     interval: p.interval.min(interval),
@@ -7177,12 +7253,16 @@ impl ServerState {
                 },
                 None => ViewerPacing { interval, busy },
             };
+            if c.lags(pane_id, now) {
+                lagging = Some(merge(lagging));
+                continue;
+            }
             any = Some(merge(any));
             if !c.scrolled.contains_key(&pane_id) {
                 followers = Some(merge(followers));
             }
         }
-        followers.or(any)
+        followers.or(any).or(lagging)
     }
 
     /// Build a forced full frame for `pane_id` and send it to every client that views the pane.
@@ -7196,6 +7276,7 @@ impl ServerState {
         let mut targets = std::mem::take(&mut self.targets_scratch);
         targets.clear();
         self.collect_pane_viewers(pane_id, &mut targets);
+        self.forget_missed(pane_id, &targets);
         if self.scrolled_views > 0 {
             self.send_view_frames(pane_id, &mut targets, ViewRefresh::Forced);
         }
@@ -7293,6 +7374,9 @@ impl ServerState {
         // Viewers that scrolled are sent their own views; the rest follow the pane and share
         // one frame of its active area (ADR-0027).
         let mut mode = mode;
+        if self.forget_missed(pane_id, &targets) {
+            mode = FrameSnapshotMode::ForcedFull;
+        }
         let mut view_sent = false;
         if self.scrolled_views > 0 {
             let refresh = if mode == FrameSnapshotMode::ForcedFull {
@@ -7861,10 +7945,12 @@ impl ServerState {
                 if c.views(*pid, pane.session_id, shown)
                     && let Some((_, sent_at)) = c.in_flight_frame
                 {
-                    let watchdog_rem = Duration::from_millis(50)
-                        .saturating_sub(now.duration_since(sent_at))
-                        .max(Duration::from_millis(1));
-                    timeout = timeout.min(watchdog_rem);
+                    let watchdog_rem = FRAME_WATCHDOG.saturating_sub(now.duration_since(sent_at));
+                    // Past it, a client that still has not read the frame is waited for through
+                    // its socket.
+                    if !watchdog_rem.is_zero() || c.writer.is_empty() {
+                        timeout = timeout.min(watchdog_rem.max(Duration::from_millis(1)));
+                    }
                 }
             }
             if pane.immediate_flush_requested {
@@ -8226,6 +8312,7 @@ pub fn run_server_with_options(
         let now = Instant::now();
         state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();
+        state.update_lagging_clients(now);
         state.broadcast_dirty_panes(now);
     }
 
@@ -14034,6 +14121,81 @@ mod tests {
         let reply = mail(&mut ctl, None, None, Some(question.id), "SECOND_REPLY");
         assert_eq!(reply.delivery, WireMailDelivery::Delivered);
         srv.wait_capture_contains(asker, "SECOND_REPLY");
+    }
+
+    #[test]
+    fn a_viewer_that_stops_reading_does_not_hold_up_the_others() {
+        let srv = TestServer::start();
+        let attach = || {
+            let mut gui = srv.connect();
+            write_frame_blocking(
+                &mut gui,
+                &ClientMsg::Attach {
+                    session: Some("shared".to_string()),
+                    viewport: WireViewport::for_grid(200, 50, 8, 16),
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                    Some(ServerMsg::Attached { pane, .. }) => return (gui, pane),
+                    Some(_) => {}
+                    None => panic!("server closed the connection"),
+                }
+            }
+        };
+        // Reads and acknowledges frames until one shows `needle`.
+        fn read_until(gui: &mut UnixStream, needle: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "timed out waiting for {needle}");
+                if let Some(ServerMsg::FrameUpdate(u)) = read_frame_blocking(gui).unwrap() {
+                    write_frame_blocking(gui, &ClientMsg::FrameAck { seq: u.seq }).unwrap();
+                    if crate::testing::frame_text(&u).contains(needle) {
+                        return;
+                    }
+                }
+            }
+        }
+        let (mut stuck, pane) = attach();
+        let (mut live, same) = attach();
+        assert_eq!(pane, same);
+
+        // An image far larger than a socket buffer, which only one of the two reads.
+        let image = srv.dir().join("big.rgba");
+        std::fs::write(&image, vec![90u8; 2000 * 1500 * 4]).unwrap();
+        let path = iskra_vt::osc7501::encode_b64(image.to_str().unwrap().as_bytes());
+        let show = format!(
+            "printf '\\033_Ga=T,q=2,i=9,f=32,s=2000,v=1500,c=4,r=2,t=f;{path}\\033\\\\'; \
+             echo SHOWN_$((40+1))\n"
+        );
+        let mut ctl = srv.connect();
+        let mut send = |text: &str| {
+            write_frame_blocking(
+                &mut ctl,
+                &ClientMsg::SendText {
+                    pane,
+                    text: text.to_string(),
+                    refuse_if_waiting: false,
+                    bracketed: false,
+                    require_bracketed: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap(),
+                Some(ServerMsg::Ok)
+            );
+        };
+        send(&show);
+        read_until(&mut live, "SHOWN_41");
+        let t0 = Instant::now();
+        send("echo STILL_$((40+2))\n");
+        read_until(&mut live, "STILL_42");
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+
+        // Once it reads again, it ends up with what is on the screen.
+        read_until(&mut stuck, "STILL_42");
     }
 
     #[test]
