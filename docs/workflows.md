@@ -41,10 +41,13 @@ session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wr
   "hooks": {
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] }],
     "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] }],
+    "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] }],
     "Notification": [
       { "matcher": "permission_prompt",  "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs approval\" permission" }] },
       { "matcher": "elicitation_dialog", "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs input\" question" }] }
     ],
+    "StopFailure":      [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh error" }] }],
+    "Interrupt":        [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh idle" }] }],
     "Stop":             [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh done" }] }]
   }
 }
@@ -52,6 +55,11 @@ session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wr
 
 - The `Notification` matchers matter. Claude Code also sends `idle_prompt` (idle, waiting for your next
   prompt) and auth notifications. An unfiltered hook would turn a `done` agent into `waiting`.
+- `PostToolUse` and `Stop` cover only what goes well. A tool that fails, a turn an API error ends and
+  a turn you interrupt have events of their own; without them the pane stays `waiting` or `working`.
+  A Claude Code too old to know one ignores it with a warning.
+- Claude Code has no event for *approving* a prompt, so a pane shows `waiting` until the approved tool
+  ends. For a long command that is as long as the command runs.
 - `AGENT_APP` sets `app=`, which picks the **Approve** key (`[notifications.approve_keys]`). The
   `permission` kind is what shows the **Approve** button.
 
@@ -992,7 +1000,7 @@ dropped when there is no prompt. Placeholders are substituted per argument, neve
 ### 4.6. Claude Code plugin & hooks
 
 `contrib/claude-plugin/` is a Claude Code plugin bundling all iskra hooks and skills:
-- **Status hooks** (§1, `agent-status.sh`): `UserPromptSubmit`, `PostToolUse`, `Notification` (`permission_prompt` / `elicitation_dialog`), `Stop`
+- **Status hooks** (§1, `agent-status.sh`): `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, `Notification` (`permission_prompt` / `elicitation_dialog`), `Stop`, `StopFailure`, `Interrupt`
 - **Turn hook** (§3.8, `agent-turn.sh`): `UserPromptSubmit` + `Stop` (`iskra set-turn --from-claude-hook`)
 - **Session hook** (§4.5, `agent-session.sh`): `SessionStart` + `SessionEnd` (`iskra set-agent-session --from-claude-hook`)
 - **Neovim follow hook** (§5, `agent-follow.sh`): `PostToolUse` on `Edit|MultiEdit|Write` (`iskra editor reveal --from-claude-hook`)
@@ -1054,10 +1062,13 @@ claude --plugin-dir /path/to/iskra/contrib/claude-plugin
       { "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] },
       { "matcher": "Edit|MultiEdit|Write", "hooks": [{ "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-follow.sh" }] }
     ],
+    "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh working" }] }],
     "Notification": [
       { "matcher": "permission_prompt",  "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs approval\" permission" }] },
       { "matcher": "elicitation_dialog", "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh waiting \"needs input\" question" }] }
     ],
+    "StopFailure": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh error" }] }],
+    "Interrupt": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh idle" }] }],
     "Stop": [{
       "hooks": [
         { "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh done" },

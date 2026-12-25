@@ -43,6 +43,13 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" working" }
+        ]
+      }
+    ],
     "Notification": [
       {
         "matcher": "permission_prompt",
@@ -54,6 +61,20 @@
         "matcher": "elicitation_dialog",
         "hooks": [
           { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" waiting \"needs input\" question" }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" error" }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" idle" }
         ]
       }
     ],
