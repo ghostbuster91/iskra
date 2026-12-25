@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use iskra_proto::remote::{self, RemoteTarget};
-use iskra_transfer::{Clash, PackError, pack, sources, stage, unpack};
+use iskra_transfer::{AskedFor, Clash, PackError, pack, sources, stage, unpack};
 use serde_json::json;
 
 use crate::fail;
@@ -227,7 +227,8 @@ fn download(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
             said
         });
         // Takes the pipe, so a remote still sending after an error here is stopped.
-        let unpacked = unpack(stdout, &dest, opts.force);
+        let asked_for = AskedFor::new(&opts.paths);
+        let unpacked = unpack(stdout, &dest, opts.force, Some(&asked_for));
         // When `unpack` hit EOF the remote already closed stdout; let ssh exit with its real
         // status and stderr instead of killing it.
         let cut_off = matches!(&unpacked, Err(e) if e == "the transfer was cut off");
@@ -348,7 +349,8 @@ fn receive(args: &[String]) -> Result<(), String> {
     } else {
         destination(to)?
     };
-    let paths = unpack(std::io::stdin().lock(), &dir, force).and_then(|names| joined(&dir, &names));
+    let paths =
+        unpack(std::io::stdin().lock(), &dir, force, None).and_then(|names| joined(&dir, &names));
     match paths {
         Ok(paths) => {
             println!("{}", json!({ "iskra_received": paths }));
@@ -509,6 +511,19 @@ mod tests {
             "v1\n"
         );
 
+        // The remote sends a file nobody asked it for.
+        let other = Opts {
+            paths: vec!["notes.txt".to_string()],
+            ..make_opts(true)
+        };
+        std::fs::write(dest.join("report.txt"), "mine\n").unwrap();
+        let err = download(&other, &target).unwrap_err();
+        assert_eq!(err, "refused report.txt: it was not asked for");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("report.txt")).unwrap(),
+            "mine\n"
+        );
+
         // 4. Old remote iskra preceded by an ssh warning reports "too old".
         write_script(
             &ssh,
@@ -552,7 +567,10 @@ mod tests {
         let verify = dir.join("verify");
         std::fs::create_dir_all(&verify).unwrap();
         let bytes = std::fs::read(&captured).unwrap();
-        assert_eq!(unpack(&bytes[..], &verify, false).unwrap(), ["report.txt"]);
+        assert_eq!(
+            unpack(&bytes[..], &verify, false, None).unwrap(),
+            ["report.txt"]
+        );
         assert_eq!(
             std::fs::read_to_string(verify.join("report.txt")).unwrap(),
             "v1\n"

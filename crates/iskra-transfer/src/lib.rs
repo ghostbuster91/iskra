@@ -308,7 +308,16 @@ impl<W: Write> Packer<'_, W> {
 /// there. A name `dest` already has is refused; with `overwrite` a file replaces a file, but
 /// nothing ever replaces a directory. On an error `dest` is as it was, unless moving the
 /// finished files into place is what failed.
-pub fn unpack(input: impl Read, dest: &Path, overwrite: bool) -> Result<Vec<String>, String> {
+///
+/// `asked_for` is what this side asked the sender for. The sender may be a host that is not to be
+/// trusted, so anything else at the top of the stream is refused.
+pub fn unpack(
+    input: impl Read,
+    dest: &Path,
+    overwrite: bool,
+    asked_for: Option<&AskedFor>,
+) -> Result<Vec<String>, String> {
+    let mut unnamed = asked_for.map_or(0, |a| a.unnamed);
     let mut input = BufReader::with_capacity(CHUNK, input);
     find_magic(&mut input)?;
     let partial = Partial::create(dest)?;
@@ -329,6 +338,16 @@ pub fn unpack(input: impl Read, dest: &Path, overwrite: bool) -> Result<Vec<Stri
             let name = rel
                 .to_str()
                 .ok_or_else(|| format!("{}: the name is not UTF-8", rel.display()))?;
+            if tag == b'L' {
+                // `pack` sends what was named itself, never a link to it.
+                return Err(format!("refused {name}: a link in place of a file"));
+            }
+            if asked_for.is_some_and(|a| !a.names.contains(name)) {
+                if tag != b'D' || name.starts_with('.') || unnamed == 0 {
+                    return Err(format!("refused {name}: it was not asked for"));
+                }
+                unnamed -= 1;
+            }
             check_free(dest, name, tag == b'D', overwrite)?;
             names.push(name.to_string());
         }
@@ -375,6 +394,31 @@ pub fn unpack(input: impl Read, dest: &Path, overwrite: bool) -> Result<Vec<Stri
         fs::rename(&from, dest.join(name)).map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(names)
+}
+
+/// The names the sender of a download may use at the top of its stream.
+#[derive(Debug, Default)]
+pub struct AskedFor {
+    names: HashSet<String>,
+    /// How many of the paths have a name only the sender knows (`.`, `..`, `~`). Each is one
+    /// directory, and not a hidden one: `.git` or `.ssh` must be asked for by name.
+    unnamed: usize,
+}
+
+impl AskedFor {
+    /// What `paths`, as given to the sender, are called when they arrive (see [`sources`]).
+    pub fn new(paths: &[String]) -> Self {
+        let mut asked = Self::default();
+        for path in paths {
+            match Path::new(path).file_name().and_then(OsStr::to_str) {
+                Some(name) if Path::new(path) != Path::new("~") => {
+                    asked.names.insert(name.to_string());
+                }
+                _ => asked.unnamed += 1,
+            }
+        }
+        asked
+    }
 }
 
 /// The directory a transfer is built in, inside its destination so that moving is a rename.
@@ -568,7 +612,7 @@ mod tests {
         .unwrap();
         assert_eq!(skipped, [src.join("tree/sock")]);
         assert_eq!(
-            unpack(&stream[..], &dest, false).unwrap(),
+            unpack(&stream[..], &dest, false, None).unwrap(),
             ["tree", "top-link", "zero"]
         );
 
@@ -590,6 +634,39 @@ mod tests {
     }
 
     #[test]
+    fn a_download_takes_only_what_was_asked_for() {
+        let dir = Dir::new();
+        let dest = dir.sub("dest");
+        let file = [&0o644u32.to_be_bytes()[..], &0u32.to_be_bytes()].concat();
+        let mode = 0o755u32.to_be_bytes();
+        let get = |asked: &[&str], tag: u8, name: &str| {
+            let asked: Vec<String> = asked.iter().map(|s| s.to_string()).collect();
+            let rest = if tag == b'D' { &mode[..] } else { &file };
+            let stream = entry(tag, name.as_bytes(), rest);
+            let got = unpack(&stream[..], &dest, true, Some(&AskedFor::new(&asked)));
+            for name in listing(&dest) {
+                let path = dest.join(name);
+                let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
+            }
+            got.is_ok()
+        };
+        assert!(get(&["logs/a.txt"], b'F', "a.txt"));
+        assert!(get(&["b", "/srv/tree/"], b'D', "tree"));
+        assert!(get(&["~/x"], b'F', "x"));
+        assert!(get(&[".bashrc"], b'F', ".bashrc"));
+        assert!(!get(&["logs/a.txt"], b'F', ".bashrc"));
+        assert!(!get(&["logs/a.txt"], b'D', ".git"));
+        assert!(!get(&["logs/a.txt"], b'D', "logs"));
+        // The sender names these, within limits.
+        for unnamed in ["~", "~/", ".", "..", "a/.."] {
+            assert!(get(&[unnamed], b'D', "home"), "{unnamed}");
+            assert!(!get(&[unnamed], b'F', "home"), "{unnamed}");
+            assert!(!get(&[unnamed], b'D', ".git"), "{unnamed}");
+        }
+        assert!(!get(&["~"], b'D', "~x/y"));
+    }
+
+    #[test]
     fn a_transfer_that_is_cut_off_leaves_nothing() {
         let dir = Dir::new();
         let (src, dest) = (dir.sub("src"), dir.sub("dest"));
@@ -599,7 +676,7 @@ mod tests {
         result.unwrap();
         for len in 0..stream.len() {
             assert_eq!(
-                unpack(&stream[..len], &dest, false),
+                unpack(&stream[..len], &dest, false, None),
                 Err("the transfer was cut off".to_string()),
                 "{len} of {} bytes",
                 stream.len()
@@ -617,20 +694,20 @@ mod tests {
         let (stream, result) = packed(&[src.join("a")], Some(2 * 1024 * 1024));
         assert!(matches!(result, Err(PackError::Source(_))));
         assert_eq!(
-            unpack(&stream[..], &dest, false),
+            unpack(&stream[..], &dest, false, None),
             Err("more than 2 MiB".to_string())
         );
 
         let (stream, result) = packed(&[src.join("a")], Some(10));
         assert!(matches!(result, Err(PackError::Source(_))));
         assert_eq!(
-            unpack(&stream[..], &dest, false),
+            unpack(&stream[..], &dest, false, None),
             Err("more than 10 bytes".to_string())
         );
 
         let (stream, result) = packed(&[src.join("missing")], None);
         assert!(matches!(result, Err(PackError::Source(_))));
-        let err = unpack(&stream[..], &dest, false).unwrap_err();
+        let err = unpack(&stream[..], &dest, false, None).unwrap_err();
         assert!(err.contains("missing: No such file"), "{err}");
         assert!(listing(&dest).is_empty());
 
@@ -643,7 +720,7 @@ mod tests {
         let result = pack(&[huge], None, &mut out, &mut |_| {});
         assert!(matches!(result, Err(PackError::Source(_))));
         assert_eq!(
-            unpack(&out[..], &dest, false),
+            unpack(&out[..], &dest, false, None),
             Err("a path is too long to send".to_string())
         );
         assert!(listing(&dest).is_empty());
@@ -656,17 +733,17 @@ mod tests {
         fs::write(src.join("a"), "new").unwrap();
         fs::write(dest.join("a"), "old").unwrap();
         let (stream, _) = packed(&[src.join("a")], None);
-        let err = unpack(&stream[..], &dest, false).unwrap_err();
+        let err = unpack(&stream[..], &dest, false, None).unwrap_err();
         assert!(err.ends_with("/a already exists"), "{err}");
         assert_eq!(fs::read(dest.join("a")).unwrap(), b"old");
-        unpack(&stream[..], &dest, true).unwrap();
+        unpack(&stream[..], &dest, true, None).unwrap();
         assert_eq!(fs::read(dest.join("a")).unwrap(), b"new");
 
         fs::create_dir(src.join("d")).unwrap();
         fs::create_dir(dest.join("d")).unwrap();
         fs::write(dest.join("d/kept"), "").unwrap();
         let (stream, _) = packed(&[src.join("d")], None);
-        assert!(unpack(&stream[..], &dest, true).is_err());
+        assert!(unpack(&stream[..], &dest, true, None).is_err());
         assert_eq!(listing(&dest), ["a", "d"]);
         assert!(dest.join("d/kept").exists());
 
@@ -699,7 +776,7 @@ mod tests {
             pos: 0,
             collide: Some(race_dest.join("b")),
         };
-        let err = unpack(reader, &race_dest, false).unwrap_err();
+        let err = unpack(reader, &race_dest, false, None).unwrap_err();
         assert!(err.ends_with("/b already exists"), "{err}");
         assert_eq!(listing(&race_dest), ["b"]);
         assert_eq!(fs::read(race_dest.join("b")).unwrap(), b"appeared");
@@ -721,8 +798,13 @@ mod tests {
             "a/",
             "a\0b",
         ] {
-            let err = unpack(&entry(b'F', path.as_bytes(), &empty_file)[..], &dest, true)
-                .expect_err(path);
+            let err = unpack(
+                &entry(b'F', path.as_bytes(), &empty_file)[..],
+                &dest,
+                true,
+                None,
+            )
+            .expect_err(path);
             assert!(err.starts_with("refused the path"), "{path:?}: {err}");
         }
 
@@ -735,7 +817,7 @@ mod tests {
         );
         let file = entry(b'F', b"out/x", &empty_file);
         let stream = [&link[..link.len() - 1], &file[MAGIC.len()..]].concat();
-        assert!(unpack(&stream[..], &dest, true).is_err());
+        assert!(unpack(&stream[..], &dest, true, None).is_err());
         assert!(!dir.0.join("x").exists());
         assert!(listing(&dest).is_empty());
 
@@ -752,7 +834,7 @@ mod tests {
             &nested_file[MAGIC.len()..],
         ]
         .concat();
-        assert!(unpack(&stream[..], &dest, true).is_err());
+        assert!(unpack(&stream[..], &dest, true, None).is_err());
         assert!(!dir.0.join("x").exists());
         assert!(listing(&dest).is_empty());
     }
