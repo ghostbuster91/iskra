@@ -337,6 +337,14 @@ pub(crate) fn resolve_single_pane(
     Ok(panes[0])
 }
 
+/// `text` followed by the Return key (CR). A line feed at its end is not one: a raw-mode program
+/// takes that for `Ctrl+J`.
+fn with_return(mut text: String) -> String {
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    text.push('\r');
+    text
+}
+
 /// Translate tmux-style key names (`Enter`, `Tab`, `Esc`, `C-c`, `Up`, etc.) into terminal bytes.
 pub(crate) fn encode_named_key(token: &str) -> Vec<u8> {
     match token {
@@ -2685,8 +2693,8 @@ fn main() {
                     }
                 }
             };
-            if append_enter && !bracketed && !payload.ends_with('\r') && !payload.ends_with('\n') {
-                payload.push('\r');
+            if append_enter && !bracketed {
+                payload = with_return(payload);
             }
             let send_once = |text: String, bracketed: bool, require_bracketed: bool| match rpc(
                 &socket,
@@ -3328,6 +3336,15 @@ fn resolve_project_config_arg(arg: Option<&str>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_is_one_return_whatever_the_text_ends_in() {
+        assert_eq!(with_return("run it".to_string()), "run it\r");
+        // A file written by an editor or a heredoc.
+        assert_eq!(with_return("a\nb\n".to_string()), "a\nb\r");
+        assert_eq!(with_return("a\r\n".to_string()), "a\r");
+        assert_eq!(with_return(String::new()), "\r");
+    }
 
     #[test]
     fn encodes_named_keys_and_ctrl_chords() {
