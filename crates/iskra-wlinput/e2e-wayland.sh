@@ -193,6 +193,22 @@ check "typed text reaches the shell with real key codes" until_true on_screen HE
 K 'type:echo Ctrl-M_$((40+3))' key:ctrl+m
 check "Ctrl+M is Enter to a program that knows no more" until_true on_screen Ctrl-M_43
 
+log "prompt over the Inbox"
+# The left borders of the two cards: bright when a card is on top, dark under another's backdrop.
+bright() { local c; c=$(px "$1" "$2"); [ "${c%% *}" -gt 100 ] 2>/dev/null; }
+dark() { ! bright "$@"; }
+prompt_edge="300 $((H * 3 / 10 + 10))"
+inbox_edge="168 $((H / 2))"
+K key:ctrl+b key:i
+check "the Inbox opens" until_true bright $inbox_edge
+"$BIN/iskra" input --title e2e > /dev/null 2>&1 &
+check "a prompt is drawn over the open Inbox" until_true bright $prompt_edge
+shot 00b-prompt-over-inbox
+K key:escape
+check "the Inbox is on top again once it is answered" until_true bright $inbox_edge
+K key:escape
+until_true dark $inbox_edge
+
 log "title"
 K "type:printf '\\033]2;e2e-title\\007'" key:enter
 check "OSC 2 becomes the compositor's window title" until_true title_is e2e-title
