@@ -27,6 +27,7 @@ Constraints:
    - `Terminal::set_kitty_graphics(&KittyGraphicsOptions)` sets the storage limit and the allowed transmission media. The `[graphics]` config section provides these values, and they hot-reload.
    - A process-global PNG decoder uses the pure-Rust `png` crate and normalizes to RGBA8. It is installed once.
    - `kitty_generation()`, `kitty_placements()` and `kitty_image()` expose storage. Borrowed pixels are tied to `&Terminal`, so the borrow checker enforces the library rule that "handles are invalid after the next mutation".
+   - *Amended 2026-12-25:* the library no longer opens files by itself. It opened what a command named (`t=f`, `t=t`, `t=s`) on the daemon's only thread, and a FIFO there blocked every session. `iskra-vt/src/image_files.rs` holds such a command back until it is complete, checks through an `O_PATH` descriptor that it names a regular file, and has the library load that descriptor.
 2. **Change detection is driven by generations, and pixels are read when a frame is built.**
    - `PaneKitty::refresh` (`iskra-server/src/kitty.rs`) recomputes placements only when one of these holds:
      - the storage generation changed (any transmit, place or delete, including switching between the main and alternate screens);

@@ -255,42 +255,16 @@ impl Terminal {
     pub fn set_kitty_graphics(&mut self, opts: &KittyGraphicsOptions) {
         install_png_decoder();
         let limit: u64 = opts.storage_limit_bytes;
-        let enabled = limit > 0;
-        let allow_file = enabled && opts.allow_file;
-        let allow_shm = enabled && opts.allow_shared_mem;
-        let temp_dir = std::env::temp_dir();
-        let temp_dir = temp_dir.to_string_lossy();
-        let temp_str = ffi::GhosttyString {
-            ptr: temp_dir.as_ptr(),
-            len: temp_dir.len(),
-        };
         unsafe {
             ffi::ghostty_terminal_set(
                 self.raw,
                 ffi::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
                 (&limit as *const u64).cast(),
             );
-            ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
-                (&allow_file as *const bool).cast(),
-            );
-            ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
-                (&allow_shm as *const bool).cast(),
-            );
-            let temp_ptr: *const c_void = if enabled && opts.allow_temp_file {
-                (&temp_str as *const ffi::GhosttyString).cast()
-            } else {
-                ptr::null()
-            };
-            ffi::ghostty_terminal_set(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
-                temp_ptr,
-            );
         }
+        // Files are loaded one by one, once `image_files` has looked at them.
+        self.forbid_image_files();
+        self.image_files.set_options(*opts);
     }
 
     /// Current Kitty image storage limit in bytes (`0` = disabled).

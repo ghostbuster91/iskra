@@ -15,6 +15,7 @@
 )]
 
 mod ffi;
+mod image_files;
 pub mod kitty_graphics;
 mod kitty_placeholder;
 pub mod osc133;
@@ -1582,6 +1583,8 @@ pub struct Terminal {
     /// across FFI calls) so `libghostty-vt` callbacks do not violate Rust's `noalias` rules.
     callbacks: NonNull<UnsafeCell<CallbackState>>,
     osc7501: osc7501::Osc7501Scanner,
+    /// Checks the files that Kitty graphics commands name before the library opens them.
+    image_files: image_files::ImageFiles,
     /// `true` if `CSI ? 2026 l` (synchronized output end) was seen since the last
     /// [`Terminal::take_saw_dec2026_end`] call.
     saw_dec2026_end: bool,
@@ -1807,6 +1810,7 @@ impl Terminal {
             osc7501: osc7501::Osc7501Scanner::default(),
             saw_dec2026_end: false,
             in_band_resize: false,
+            image_files: image_files::ImageFiles::new(),
             cached_colors: ffi::GhosttyRenderStateColors::default(),
             turn_marks: Vec::new(),
             marks: HashMap::new(),
@@ -1966,9 +1970,7 @@ impl Terminal {
             }
         }
         if self.turn_marks.is_empty() {
-            unsafe {
-                ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
-            }
+            self.feed_vt(bytes);
             return;
         }
         // `OSC 7502` begin and end mark the cursor row as it is right after each sequence, so feed
@@ -1981,9 +1983,7 @@ impl Terminal {
             }
             let upto = at.offset.min(bytes.len());
             if upto > done {
-                unsafe {
-                    ffi::ghostty_terminal_vt_write(self.raw, bytes[done..].as_ptr(), upto - done);
-                }
+                self.feed_vt(&bytes[done..upto]);
                 done = upto;
             }
             // Per `agent-turn-protocol.md`, do not record marks while the alternate screen is active.
@@ -2007,13 +2007,7 @@ impl Terminal {
             }
         }
         if done < bytes.len() {
-            unsafe {
-                ffi::ghostty_terminal_vt_write(
-                    self.raw,
-                    bytes[done..].as_ptr(),
-                    bytes.len() - done,
-                );
-            }
+            self.feed_vt(&bytes[done..]);
         }
         self.turn_marks = marks;
         self.turn_marks.clear();
