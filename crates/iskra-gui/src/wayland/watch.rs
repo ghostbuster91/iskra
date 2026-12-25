@@ -1,7 +1,8 @@
 //! Lightweight Linux `inotify` config-file watcher integrated directly into `calloop`.
 //!
-//! Watches each config file's parent directory for `IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE`
-//! so atomic editor saves (`vim`/`nvim` write-temp-and-rename) trigger hot reload reliably. A
+//! Watches each config file's parent directory for `IN_CLOSE_WRITE | IN_MOVED_TO`, so atomic editor
+//! saves (`vim`/`nvim` write-temp-and-rename) trigger hot reload reliably. `IN_CREATE` counts only
+//! for a directory or a link: a new file is still empty, and its `IN_CLOSE_WRITE` follows. A
 //! `config.lua` brings the modules it requires, so the set of files can change on every reload
 //! ([`ConfigWatcher::watch`]).
 
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub struct ConfigWatcher {
     fd: OwnedFd,
     /// Watched directory and the file name in it, one entry per file.
-    watches: Vec<(libc::c_int, Vec<u8>)>,
+    watches: Vec<(libc::c_int, PathBuf)>,
 }
 
 impl ConfigWatcher {
@@ -68,7 +69,7 @@ impl ConfigWatcher {
     }
 
     /// The watches for one file. Watching a directory twice gives back the same descriptor.
-    fn add_file(&self, file: &Path, watches: &mut Vec<(libc::c_int, Vec<u8>)>) -> io::Result<()> {
+    fn add_file(&self, file: &Path, watches: &mut Vec<(libc::c_int, PathBuf)>) -> io::Result<()> {
         let mut target = file;
         let (parent, watch_name, missing_ancestor) = loop {
             let Some(name) = target.file_name() else {
@@ -107,17 +108,16 @@ impl ConfigWatcher {
             }
         };
         let push_unique =
-            |watches: &mut Vec<(libc::c_int, Vec<u8>)>, wd: libc::c_int, name: &OsStr| {
-                let bytes = name.as_bytes();
+            |watches: &mut Vec<(libc::c_int, PathBuf)>, wd: libc::c_int, path: PathBuf| {
                 if !watches.iter().any(|(existing_wd, existing)| {
-                    *existing_wd == wd && existing.as_slice() == bytes
+                    *existing_wd == wd && existing.file_name() == path.file_name()
                 }) {
-                    watches.push((wd, bytes.to_vec()));
+                    watches.push((wd, path));
                 }
             };
 
         let wd = add_watch(parent)?;
-        push_unique(watches, wd, watch_name);
+        push_unique(watches, wd, parent.join(watch_name));
 
         // Follow symlinks (e.g. Nix/dotfiles) so editing the target file also triggers hot reload.
         if !missing_ancestor
@@ -128,10 +128,10 @@ impl ConfigWatcher {
             let parent_canon = std::fs::canonicalize(parent).ok();
             if parent_canon.as_deref() != Some(canon_parent) {
                 if let Ok(target_wd) = add_watch(canon_parent) {
-                    push_unique(watches, target_wd, canon_name);
+                    push_unique(watches, target_wd, canon.clone());
                 }
             } else if canon_name.as_bytes() != watch_name.as_bytes() {
-                push_unique(watches, wd, canon_name);
+                push_unique(watches, wd, canon.clone());
             }
         }
         Ok(())
@@ -166,12 +166,14 @@ impl ConfigWatcher {
                 } else if name_len > 0 {
                     let name_slice = &buf[name_start..next_offset];
                     if let Ok(cstr) = CStr::from_bytes_until_nul(name_slice) {
-                        let ev_name = OsStr::from_bytes(cstr.to_bytes()).as_bytes();
-                        if self
-                            .watches
-                            .iter()
-                            .any(|(wd, target)| *wd == ev.wd && ev_name == target.as_slice())
-                        {
+                        let ev_name = OsStr::from_bytes(cstr.to_bytes());
+                        if self.watches.iter().any(|(wd, target)| {
+                            *wd == ev.wd
+                                && target.file_name() == Some(ev_name)
+                                && (ev.mask & libc::IN_CREATE == 0
+                                    || std::fs::symlink_metadata(target)
+                                        .is_ok_and(|m| !m.is_file()))
+                        }) {
                             matched = true;
                         }
                     }
@@ -218,6 +220,23 @@ mod tests {
         std::fs::write(&cfg_path, "[font]\nsize = 13.0\n").unwrap();
         assert!(watcher.drain_matches());
         assert!(!watcher.drain_matches());
+
+        // Moved away and written anew, as nvim saves by default: not before the file is whole.
+        std::fs::rename(&cfg_path, dir.join("config.toml~")).unwrap();
+        let mut file = std::fs::File::create(&cfg_path).unwrap();
+        assert!(!watcher.drain_matches(), "the new file is empty");
+        std::io::Write::write_all(&mut file, b"[font]\nsize = 15.0\n").unwrap();
+        assert!(!watcher.drain_matches());
+        drop(file);
+        assert!(watcher.drain_matches());
+
+        // A link to a file that is there already
+        std::fs::remove_file(&cfg_path).unwrap();
+        let _ = watcher.drain_matches();
+        std::os::unix::fs::symlink(dir.join("config.toml~"), &cfg_path).unwrap();
+        assert!(watcher.drain_matches());
+        std::fs::remove_file(&cfg_path).unwrap();
+        let _ = watcher.drain_matches();
 
         // Atomic write + rename (nvim/vim style)
         let tmp = dir.join(".config.toml.tmp");
