@@ -611,7 +611,8 @@ fn find_tab_for_handle(
         .ok()
         .filter(|s| !s.is_empty());
 
-    // 1. Prefer an exact CWD match under `wt_path` over a tab-name collision in another repo/session.
+    // 1. With a worktree path, only a tab working in it: another repository can have a worktree
+    //    of the same name, and callers close or select what is found here.
     if let Some(p) = wt_path {
         let mut fallback = None;
         for s in overview {
@@ -640,9 +641,19 @@ fn find_tab_for_handle(
         if fallback.is_some() {
             return fallback;
         }
+        // A tab that says where none of its panes are may still be it.
+        return overview
+            .iter()
+            .flat_map(|s| s.tabs.iter().map(move |t| (s, t)))
+            .filter(|(_, t)| t.name == handle && t.panes.iter().all(|pane| pane.cwd.is_none()))
+            .min_by_key(|(s, _)| cur_session.as_deref() != Some(s.name.as_str()))
+            .map(|(s, t)| {
+                let agent = t.agent.as_ref().map(|a| a.display_state().to_string());
+                (s.name.clone(), t.id, agent)
+            });
     }
 
-    // 2. Fallback to matching tab name, preferring the current session when known.
+    // 2. No worktree of that name: match the tab name, preferring the current session when known.
     let mut name_fallback = None;
     for s in overview {
         let is_cur = cur_session.as_deref() == Some(s.name.as_str());
@@ -2076,6 +2087,14 @@ branch refs/heads/feat/auth
             Some(Path::new("/w/repo__worktrees/feat")),
         );
         assert_eq!(found.map(|(_, tid, _)| tid), Some(TabId(2)));
+
+        // A tab of the same name in another repository is not this worktree's, and callers would
+        // close it.
+        let find = |handle, path| {
+            find_tab_for_handle(&overview, handle, Some(Path::new(path))).map(|(_, tid, _)| tid)
+        };
+        assert_eq!(find("other", "/w/elsewhere__worktrees/other"), None);
+        assert_eq!(find("inside", "/w/elsewhere__worktrees/inside"), None);
     }
 
     #[test]
