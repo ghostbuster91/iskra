@@ -4128,7 +4128,8 @@ fn inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail() {
         Harness::start("inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail");
     let main_pane = h.core().focused_pane.expect("focused pane");
 
-    // Open a background worker tab running `cat` so we can verify exact PTY bytes written.
+    // Open a background worker tab running `cat`, with bracketed paste on as an agent has it, so
+    // we can verify exact PTY bytes written.
     let worker_pane = match h.cli_request(&ClientMsg::NewTab {
         session: None,
         name: Some("worker".to_string()),
@@ -4136,7 +4137,7 @@ fn inbox_modal_approves_waiting_agent_answers_question_and_replies_to_mail() {
         command: Some(vec![
             "sh".into(),
             "-c".into(),
-            "echo PERMISSION_PROMPT_READY; cat".into(),
+            "printf '\\033[?2004h'; echo PERMISSION_PROMPT_READY; cat".into(),
         ]),
         focus: false,
     }) {

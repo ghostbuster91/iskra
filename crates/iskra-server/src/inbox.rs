@@ -343,6 +343,11 @@ impl InboxStore {
         Ok(None)
     }
 
+    /// Whether some client waits for a reply to `reply_to`, and so gets it without the PTY.
+    pub fn has_reply_waiter(&self, reply_to: MailId) -> bool {
+        self.mail_waiters.iter().any(|w| w.mail_id == reply_to)
+    }
+
     /// Remove and return every client waiting for a reply to `reply_to`.
     pub fn take_reply_waiters(&mut self, reply_to: MailId) -> Vec<u64> {
         let mut ready = Vec::new();
@@ -373,6 +378,18 @@ impl InboxStore {
         let msg = self.mail.iter_mut().find(|m| m.id == id)?;
         if matches!(msg.delivery, WireMailDelivery::Pending) {
             msg.delivery = WireMailDelivery::Delivered;
+            self.pending_delivery_count = self.pending_delivery_count.saturating_sub(1);
+        }
+        Some(msg.clone())
+    }
+
+    /// Give up on typing `id` into its pane; it stays in the mailbox.
+    pub fn mark_failed(&mut self, id: MailId, reason: &str) -> Option<WireMailMessage> {
+        let msg = self.mail.iter_mut().find(|m| m.id == id)?;
+        if matches!(msg.delivery, WireMailDelivery::Pending) {
+            msg.delivery = WireMailDelivery::Failed {
+                reason: reason.to_string(),
+            };
             self.pending_delivery_count = self.pending_delivery_count.saturating_sub(1);
         }
         Some(msg.clone())

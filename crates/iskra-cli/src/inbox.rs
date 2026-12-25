@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{
-    ClientMsg, MailId, PaneId, RequestId, ServerMsg, WireHumanAnswer, WireMailKind, WirePickOption,
-    WireReply, WireRequest,
+    ClientMsg, MailId, PaneId, RequestId, ServerMsg, WireHumanAnswer, WireMailDelivery,
+    WireMailKind, WirePickOption, WireReply, WireRequest,
 };
 
 use crate::{
@@ -413,7 +413,19 @@ fn run_mail_send(socket: &Path, args: &[String]) {
     if as_json {
         println!("{}", json::mail_message(&sent));
     } else {
-        println!("id={}\tdelivery={}", sent.id.0, sent.delivery.as_str());
+        println!(
+            "id={}\tdelivery={}",
+            sent.id.0,
+            delivery_text(&sent.delivery)
+        );
+    }
+}
+
+/// `failed` alone does not say what to do about it.
+fn delivery_text(delivery: &WireMailDelivery) -> String {
+    match delivery {
+        WireMailDelivery::Failed { reason } => format!("{} ({reason})", delivery.as_str()),
+        _ => delivery.as_str().to_string(),
     }
 }
 
@@ -510,6 +522,12 @@ fn run_mail_ask(socket: &Path, args: &[String]) {
         Err(e) => fail(e),
     };
 
+    if let WireMailDelivery::Failed { reason } = &sent.delivery {
+        eprintln!(
+            "question {} was not typed into the pane ({reason}); waiting for a reply from its mailbox",
+            sent.id.0
+        );
+    }
     match rpc_with_timeout(socket, ClientMsg::WaitMailReply { id: sent.id }, timeout) {
         Ok(ServerMsg::MailReply {
             reply: Some(reply), ..
@@ -635,7 +653,7 @@ fn run_mail_reply(socket: &Path, args: &[String]) {
             "id={}\treply_to={}\tdelivery={}",
             sent.id.0,
             reply_to.0,
-            sent.delivery.as_str()
+            delivery_text(&sent.delivery)
         );
     }
 }
@@ -782,7 +800,7 @@ fn run_mail_read(socket: &Path, args: &[String]) {
     if let Some(reply_to) = msg.reply_to {
         println!("Reply-To: #{}", reply_to.0);
     }
-    println!("Delivery: {}", msg.delivery.as_str());
+    println!("Delivery: {}", delivery_text(&msg.delivery));
     if let Some(ref subj) = msg.subject {
         println!("Subject:  {subj}");
     }

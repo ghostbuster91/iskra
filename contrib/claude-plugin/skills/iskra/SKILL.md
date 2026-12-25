@@ -141,7 +141,10 @@ git branch --format='%(refname:short)' | iskra pick --title "Base branch" --time
 ## Mail other agents
 
 The server-side mailbox stores messages and safely pastes them into the target pane when it is not
-`waiting` (queueing delivery automatically while the target waits on a user prompt):
+`waiting` (queueing delivery automatically while the target waits on a user prompt). A message is
+only typed where an agent reads it: a shell, or a program without bracketed paste, gets
+`delivery=failed (no_agent)` or `failed (bracketed_paste_disabled)` and the message stays in the
+mailbox. A reply that `mail ask` is waiting for is returned there and not typed as well:
 
 ```bash
 iskra mail send 42 "Schema changed; re-run cargo test" --subject "Schema"

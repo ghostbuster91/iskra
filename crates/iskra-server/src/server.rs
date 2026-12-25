@@ -650,6 +650,15 @@ impl ClientConn {
     }
 }
 
+/// What became of typing a mailbox message into its pane.
+enum MailToPty {
+    Written,
+    /// Not now: the agent waits at a prompt, or the pane's input buffer is full.
+    Later,
+    /// Not at all, and why (see [`WireMailDelivery::Failed`]).
+    Refused(&'static str),
+}
+
 /// Pacing inputs for a pane's unprompted frames, taken over the clients that view it.
 struct ViewerPacing {
     /// Burst interval of the fastest display among the viewers. A viewer without a display
@@ -6576,14 +6585,6 @@ impl ServerState {
             }
         };
 
-        let target_is_waiting = to_pane.is_some_and(|pid| {
-            self.panes.get(&pid).is_some_and(|p| {
-                p.status_store
-                    .effective_status()
-                    .is_some_and(|st| st.state == WireAgentState::Waiting)
-            })
-        });
-
         let initial_delivery = match (to_pane, deliver_to_pty) {
             (Some(_), true) => WireMailDelivery::Pending,
             _ => WireMailDelivery::MailboxOnly,
@@ -6606,12 +6607,25 @@ impl ServerState {
             created_at_ms,
         })?;
 
-        if let (Some(pid), true) = (to_pane, deliver_to_pty)
-            && !target_is_waiting
-            && self.deliver_mail_to_pty(pid, &msg)
-            && let Some(updated) = self.inbox.mark_delivered(msg.id)
-        {
-            msg = updated;
+        if let (Some(pid), true) = (to_pane, deliver_to_pty) {
+            // `iskra mail ask` prints the reply itself; typed as well, it would reach the asker
+            // twice, or the shell that runs the command.
+            let handed_over = msg.kind == WireMailKind::Reply
+                && msg
+                    .reply_to
+                    .is_some_and(|orig| self.inbox.has_reply_waiter(orig));
+            let updated = if handed_over {
+                self.inbox.mark_delivered(msg.id)
+            } else {
+                match self.deliver_mail_to_pty(pid, &msg) {
+                    MailToPty::Written => self.inbox.mark_delivered(msg.id),
+                    MailToPty::Refused(reason) => self.inbox.mark_failed(msg.id, reason),
+                    MailToPty::Later => None,
+                }
+            };
+            if let Some(updated) = updated {
+                msg = updated;
+            }
         }
 
         let event_sid =
@@ -6645,26 +6659,31 @@ impl ServerState {
         Ok(msg)
     }
 
-    /// Safely write one mailbox message to `pane`'s PTY as a bracketed paste + Enter.
-    /// Caller must ensure the pane is not `Waiting`.
-    fn deliver_mail_to_pty(&mut self, pane: PaneId, msg: &WireMailMessage) -> bool {
+    /// Write one mailbox message to `pane`'s PTY as a bracketed paste + Enter, if an agent is there
+    /// to read it. Anywhere else, a shell above all, the text would run as commands.
+    fn deliver_mail_to_pty(&mut self, pane: PaneId, msg: &WireMailMessage) -> MailToPty {
         let Some(p) = self.panes.get_mut(&pane) else {
-            return false;
+            return MailToPty::Refused("pane_exited");
         };
-        if p.status_store
-            .effective_status()
-            .is_some_and(|st| st.state == WireAgentState::Waiting)
-        {
-            return false;
+        if p.status_store.effective_state() == Some(WireAgentState::Waiting) {
+            return MailToPty::Later;
+        }
+        // An agent's records can outlive it, so also look at what has the terminal now.
+        let agent_here = p.status_store.has_app() || p.agent_session.is_some();
+        if !agent_here || p.shell_reads_keys() {
+            return MailToPty::Refused("no_agent");
+        }
+        if !p.terminal.bracketed_paste_enabled() {
+            return MailToPty::Refused("bracketed_paste_disabled");
         }
         let payload = format_mail_pty_payload(msg);
         let mut encoded = p.terminal.encode_paste(&payload);
         encoded.push(b'\r');
         if !p.pty.queue_write(&encoded) {
-            return false;
+            return MailToPty::Later;
         }
         p.immediate_flush_requested = true;
-        true
+        MailToPty::Written
     }
 
     fn flush_pending_mail_for_pane(&mut self, pane_id: PaneId) {
@@ -6685,14 +6704,24 @@ impl ServerState {
         }
         let sid = self.panes.get(&pane_id).map(|p| p.session_id);
         for msg in pending {
-            if self.deliver_mail_to_pty(pane_id, &msg) {
-                self.inbox.mark_delivered(msg.id);
-                self.emit_inbox_event(sid, || WireEventKind::MailDelivered {
-                    id: msg.id,
-                    to_pane: pane_id,
-                });
-            } else {
-                break;
+            match self.deliver_mail_to_pty(pane_id, &msg) {
+                MailToPty::Written => {
+                    self.inbox.mark_delivered(msg.id);
+                    self.emit_inbox_event(sid, || WireEventKind::MailDelivered {
+                        id: msg.id,
+                        to_pane: pane_id,
+                    });
+                }
+                MailToPty::Refused(reason) => {
+                    if let Some(m) = self.inbox.mark_failed(msg.id, reason) {
+                        self.emit_inbox_event(sid, || WireEventKind::MailUpdated {
+                            id: m.id,
+                            read: m.read,
+                            dismissed: m.dismissed,
+                        });
+                    }
+                }
+                MailToPty::Later => break,
             }
         }
     }
@@ -13586,14 +13615,19 @@ mod tests {
             }
         };
 
-        // Start a second pane running `cat` so we can observe safely delivered PTY pastes.
+        // Start a second pane running `cat` as the agent, which asks for bracketed paste as real
+        // ones do, so we can observe safely delivered PTY pastes.
         let ServerMsg::PaneCreated { pane: pane2, .. } = rpc(
             &mut ctl,
             &ClientMsg::NewTab {
                 session: Some("work".to_string()),
                 name: Some("worker".to_string()),
                 cwd: None,
-                command: Some(vec!["sh".into(), "-c".into(), "echo READY; cat".into()]),
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf '\\033[?2004h'; echo READY; cat".into(),
+                ]),
                 focus: false,
             },
         ) else {
@@ -13772,6 +13806,150 @@ mod tests {
         let reply = reply.expect("reply message");
         assert!(reply.from_human);
         assert_eq!(reply.body, "VERIFIED_ANSWER");
+    }
+
+    #[test]
+    fn mail_is_typed_only_where_an_agent_reads_it() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {
+            write_frame_blocking(stream, msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(stream)
+                .unwrap()
+                .unwrap()
+        }
+        let new_session = |ctl: &mut UnixStream, name: &str, command: Vec<String>| match rpc(
+            ctl,
+            &ClientMsg::NewSession {
+                name: name.to_string(),
+                cols: 100,
+                rows: 24,
+                cwd: None,
+                command,
+                pinned: false,
+                hidden: false,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        let mail = |ctl: &mut UnixStream, from, to, reply_to: Option<MailId>, body: &str| {
+            let reply = rpc(
+                ctl,
+                &ClientMsg::Request {
+                    id: iskra_proto::RequestId(1),
+                    request: WireRequest::SendMail {
+                        from_pane: from,
+                        from_app: None,
+                        to_pane: to,
+                        kind: if reply_to.is_some() {
+                            WireMailKind::Reply
+                        } else {
+                            WireMailKind::Question
+                        },
+                        subject: None,
+                        body: body.to_string(),
+                        reply_to,
+                        deliver_to_pty: true,
+                    },
+                },
+            );
+            match reply {
+                ServerMsg::Reply {
+                    reply: WireReply::MailSent(sent),
+                    ..
+                } => sent,
+                other => panic!("expected MailSent, got {other:?}"),
+            }
+        };
+        let status = |ctl: &mut UnixStream, pane, state| {
+            let reply = rpc(
+                ctl,
+                &ClientMsg::SetAgentStatus {
+                    pane,
+                    id: None,
+                    state,
+                    kind: None,
+                    progress: None,
+                    app: state.is_some().then(|| "codex".to_string()),
+                    title: None,
+                    message: String::new(),
+                },
+            );
+            assert_eq!(reply, ServerMsg::Ok);
+        };
+        let failed = |reason: &str| WireMailDelivery::Failed {
+            reason: reason.to_string(),
+        };
+        // Whatever was typed into a shell before this line ran as commands.
+        let not_typed = |ctl: &mut UnixStream, pane, needle: &str, done: &str| {
+            let text = format!("echo {done}\n");
+            let reply = rpc(
+                ctl,
+                &ClientMsg::SendText {
+                    pane,
+                    text,
+                    refuse_if_waiting: false,
+                    bracketed: false,
+                    require_bracketed: false,
+                },
+            );
+            assert_eq!(reply, ServerMsg::Ok);
+            let text = srv.wait_capture_contains(pane, &format!("{done}\n"));
+            assert!(!text.contains(needle), "{text}");
+        };
+
+        // A shell never had an agent, or the agent's records outlived it.
+        let shell = new_session(&mut ctl, "shell", Vec::new());
+        not_typed(&mut ctl, shell, "TYPED", "PROMPT_OK");
+        let sent = mail(&mut ctl, None, Some(shell), None, "echo TYPED_1");
+        assert_eq!(sent.delivery, failed("no_agent"));
+        status(&mut ctl, shell, Some(WireAgentState::Done));
+        let sent = mail(&mut ctl, None, Some(shell), None, "echo TYPED_2");
+        assert_eq!(sent.delivery, failed("no_agent"));
+        // Queued behind a prompt, then the agent went away.
+        status(&mut ctl, shell, Some(WireAgentState::Waiting));
+        let sent = mail(&mut ctl, None, Some(shell), None, "echo TYPED_3");
+        assert_eq!(sent.delivery, WireMailDelivery::Pending);
+        status(&mut ctl, shell, None);
+        not_typed(&mut ctl, shell, "TYPED", "SHELL_OK");
+
+        // Without bracketed paste every line of the body would be submitted on its own.
+        let script = |s: &str| vec!["sh".to_string(), "-c".to_string(), s.to_string()];
+        let plain = new_session(&mut ctl, "plain", script("echo READY; cat"));
+        srv.wait_capture_contains(plain, "READY");
+        status(&mut ctl, plain, Some(WireAgentState::Done));
+        let sent = mail(&mut ctl, None, Some(plain), None, "hello");
+        assert_eq!(sent.delivery, failed("bracketed_paste_disabled"));
+
+        // The asker waits for the reply on its own connection: it is not typed into its pane too.
+        let asker = new_session(
+            &mut ctl,
+            "asker",
+            script("printf '\\033[?2004h'; echo READY; cat"),
+        );
+        srv.wait_capture_contains(asker, "READY");
+        status(&mut ctl, asker, Some(WireAgentState::Working));
+        let question = mail(&mut ctl, Some(asker), Some(plain), None, "passed?");
+        let mut waiter = srv.connect();
+        write_frame_blocking(&mut waiter, &ClientMsg::WaitMailReply { id: question.id }).unwrap();
+        // Handled in order on one loop, so the waiter is registered once this is answered.
+        write_frame_blocking(&mut waiter, &ClientMsg::ListSessions).unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap(),
+            Some(ServerMsg::Sessions(_))
+        ));
+        let reply = mail(&mut ctl, None, None, Some(question.id), "REPLY_BODY");
+        assert_eq!(reply.delivery, WireMailDelivery::Delivered);
+        match read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap() {
+            Some(ServerMsg::MailReply { reply: Some(r), .. }) => assert_eq!(r.body, "REPLY_BODY"),
+            other => panic!("expected MailReply, got {other:?}"),
+        }
+        not_typed(&mut ctl, asker, "REPLY_BODY", "ASKER_OK");
+        // With nobody waiting for it any more, the next one is.
+        let reply = mail(&mut ctl, None, None, Some(question.id), "SECOND_REPLY");
+        assert_eq!(reply.delivery, WireMailDelivery::Delivered);
+        srv.wait_capture_contains(asker, "SECOND_REPLY");
     }
 
     #[test]
