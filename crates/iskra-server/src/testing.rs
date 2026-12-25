@@ -18,7 +18,8 @@ use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireFrameUpdat
 use crate::server::{ServerOptions, run_server_with_options};
 
 /// How long [`TestServer::connect`] and [`wait_until`] wait before failing the test.
-pub const WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Long: with many tests at once a zsh that sets up its completion needs seconds to start.
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
 static NEXT_HOME: AtomicU64 = AtomicU64::new(0);

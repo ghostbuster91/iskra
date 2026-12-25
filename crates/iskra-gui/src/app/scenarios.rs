@@ -5265,6 +5265,164 @@ fn keys_typed_before_the_history_search_opens_do_not_reach_the_shell() {
     assert!(h.screen().contains("\nlast"), "{}", h.screen());
 }
 
+#[test]
+fn a_split_from_the_history_opens_where_the_command_ran_whatever_the_name() {
+    let home = TestHome::with(&[
+        (".zshrc", "PS1='$ '\nbindkey -e\n"),
+        ("app/x", ""),
+        ("app:8080/x", ""),
+        ("only:7/x", ""),
+    ]);
+    let mut h = Harness::start_with_zsh(
+        "a_split_from_the_history_opens_where_the_command_ran_whatever_the_name",
+        &home,
+        "",
+    );
+    let dir = home.path().display().to_string();
+    for name in ["app:8080", "only:7"] {
+        h.run_line(&format!("cd {dir}/{name}"));
+        h.run_line(&format!("echo ran in {name}"));
+        h.run_line(&format!("cd {dir}"));
+    }
+    for (count, name) in [(2, "app:8080"), (3, "only:7")] {
+        h.type_text(&format!("echo {name}"));
+        h.key("ctrl+r");
+        wait_history(&mut h, &[&format!("echo ran in {name}")]);
+        h.key("alt+s");
+        let split = h.wait_until("the split", |core, _| {
+            let panes = &core.layout.as_ref()?.panes;
+            (panes.len() == count).then_some(core.focused_pane?)
+        });
+        h.wait_pane(split, "the command on its line", |s| {
+            s.trim_end().ends_with(&format!("$ echo ran in {name}"))
+        });
+        h.key("ctrl+u");
+        h.type_text("echo now in ${PWD##*/}.\n");
+        h.wait_pane(split, "the directory", |s| {
+            s.contains(&format!("\nnow in {name}."))
+        });
+        // The search opens on the directory.
+        h.wait_prompt();
+        h.type_text("cd ..\n");
+        h.wait_prompt();
+    }
+}
+
+/// The shell that asked for the search is not on screen any more.
+#[test]
+fn a_history_search_closes_when_the_window_shows_another_session() {
+    let home = TestHome::with(&[(".zshrc", "PS1='$ '\nbindkey -e\n")]);
+    let mut h = Harness::start_with_zsh(
+        "a_history_search_closes_when_the_window_shows_another_session",
+        &home,
+        "",
+    );
+    h.run_line("echo one");
+    let first = h.core().focused_pane.expect("a pane");
+    let session = h.core().session_name.clone();
+    let new = ClientMsg::NewSession {
+        name: "second".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: None,
+        command: Vec::new(),
+        pinned: false,
+        hidden: false,
+    };
+    let second = match h.cli_request(&new) {
+        ServerMsg::PaneCreated { pane, .. } => pane,
+        other => panic!("expected PaneCreated, got {other:?}"),
+    };
+    h.type_text("echo t");
+    h.key("ctrl+r");
+    history_rows(&mut h);
+    h.core_mut().focus_pane_in("second", second);
+    h.wait_until("the other session without the search", |core, _| {
+        (core.session_name == "second" && core.modal.is_none()).then_some(())
+    });
+    // The shell does not wait for an answer any more, and has its line.
+    h.core_mut().focus_pane_in(&session, first);
+    h.wait_until("the first session", |core, _| {
+        (core.focused_pane == Some(first) && core.session_name == session).then_some(())
+    });
+    h.type_text("wo\n");
+    h.wait_line("two");
+}
+
+/// The terminal does not know a row for a prompt any more once a resize has wrapped it anew.
+#[test]
+fn a_failed_command_keeps_its_bar_when_the_window_changes_its_width() {
+    let zshrc = "PS1='$ '\nbindkey -e\nf() { print $1; return 3 }\n\
+                 full() { print -n '\\e[?1049hfull screen\\n'; read; print -n '\\e[?1049l' }\n";
+    let home = TestHome::with(&[(".zshrc", zshrc)]);
+    let mut h = Harness::start_with_zsh(
+        "a_failed_command_keeps_its_bar_when_the_window_changes_its_width",
+        &home,
+        "",
+    );
+    let width = |h: &mut Harness, width: u32| {
+        let cols = |core: &super::AppCore| Some(core.frames.get(&core.focused_pane?)?.cols);
+        let before = cols(h.core());
+        let info = h.core().window_info;
+        h.core_mut().on_configure(Some(width), Some(700), info);
+        h.core_mut().after_configure();
+        h.wait_until("the new width", |core, _| {
+            (cols(core) != before).then_some(())
+        });
+    };
+    let bars = |h: &mut Harness, when: &str, want: usize| {
+        h.wait_until(when, |core, _| {
+            let marks = failure_marks(core);
+            let all = marks.iter().all(|m| m[0].starts_with("$ f "));
+            (all && marks.len() == want).then_some(())
+        });
+    };
+    width(&mut h, 500);
+    // The next prompt is drawn with the new width for sure.
+    h.run_line("print narrow");
+    // The first scrolls away and comes back.
+    h.run_line(&format!("f first {}", "x".repeat(80)));
+    h.run_line("seq 60");
+    h.run_line(&format!("f second {}", "y".repeat(80)));
+    bars(&mut h, "a bar", 1);
+    width(&mut h, 1300);
+    bars(&mut h, "the bar in the wide window", 1);
+    h.run_line("print next");
+    bars(&mut h, "the bar after another command", 1);
+    width(&mut h, 480);
+    h.run_line("print again");
+    bars(&mut h, "the bar in the narrow window", 1);
+    // Under a full-screen program, too, which has a screen of its own.
+    h.run_line(&format!("f third {}", "z".repeat(80)));
+    bars(&mut h, "two bars", 2);
+    h.type_text("full\n");
+    h.wait_line("full screen");
+    width(&mut h, 1300);
+    h.type_in_program("\n");
+    h.wait_prompt();
+    h.run_line("print more");
+    bars(&mut h, "two bars after the program", 2);
+    h.edit_config("[keys.direct]\n\"ctrl+shift+k\" = \"failed_command_prev\"\n");
+    for _ in 0..3 {
+        h.key("ctrl+shift+k");
+    }
+    h.wait_until("the first one at the top", |core, _| {
+        let marks = failure_marks(core);
+        marks
+            .first()?
+            .first()?
+            .starts_with("$ f first")
+            .then_some(())
+    });
+    h.key("ctrl+shift+j");
+
+    // What is wiped still loses it.
+    h.type_text("q");
+    h.key("backspace");
+    h.key("ctrl+l");
+    bars(&mut h, "no bar on a wiped screen", 0);
+}
+
 /// What `direnv` says before a prompt belongs to neither the prompt nor the last command.
 #[test]
 fn a_hook_that_prints_before_the_prompt_is_not_marked() {
@@ -5479,12 +5637,18 @@ fn failed_commands_are_marked_and_can_be_jumped_to() {
     h.wait_until("a bar beside the prompt and the command", |core, _| {
         (failure_marks(core) == [first.clone()]).then_some(())
     });
-    // Neither one that worked nor one the user stopped.
+    // Neither one that worked nor one the user stopped, or suspended.
     h.wait_prompt();
     // The program says so itself, so it has the terminal, and gets the Ctrl+C, by then.
     h.type_text("sh -c 'echo fine; exec sleep 30'\n");
     h.wait_line("fine");
     h.key("ctrl+c");
+    h.wait_prompt();
+    h.type_text("sh -c 'echo held; exec sleep 30'\n");
+    h.wait_line("held");
+    h.key("ctrl+z");
+    h.wait_prompt();
+    h.type_text("kill %1; wait\n");
     h.wait_prompt();
     h.type_text("(print two; exit 1)\n");
     h.wait_line("two");

@@ -20,8 +20,8 @@ mod search;
 
 use std::fmt;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::{
@@ -31,7 +31,7 @@ use rusqlite::{
 pub use ignore::matches;
 pub use import::Import;
 pub use project::project_of;
-pub use search::{Found, Query, Scope};
+pub use search::{Found, Query, Results, Scope};
 
 /// The number of the format, in `user_version`. Raised only by a change that older builds would
 /// misread; a column added with a default is not one.
@@ -148,6 +148,9 @@ pub struct Imported {
 /// An open history.
 pub struct History {
     db: Connection,
+    /// The file, by device and inode.
+    path: PathBuf,
+    file: (u64, u64),
     /// Of the last search.
     candidates: Option<search::Candidates>,
     /// Something was deleted since the database was written anew.
@@ -185,9 +188,17 @@ impl History {
         tx.commit()?;
         Ok(Self {
             db,
+            path: path.to_path_buf(),
+            file: file_at(path)?,
             candidates: None,
             deleted: false,
         })
+    }
+
+    /// Whether somebody has removed the file, or put another in its place. What is written then is
+    /// lost.
+    pub fn is_removed(&self) -> bool {
+        file_at(&self.path).ok() != Some(self.file)
     }
 
     /// Record that a command starts.
@@ -208,7 +219,7 @@ impl History {
 
     /// Take over runs of another history. One that is here already, the same text started in the
     /// same second or the one next to it, is not added again, but gets the directory and the
-    /// outcome it did not have.
+    /// outcome it did not have. Those without a time are in the order they came in last.
     pub fn import(&mut self, runs: &[Run]) -> Result<Imported, Error> {
         let tx = self.write()?;
         let mut done = Imported::default();
@@ -221,15 +232,30 @@ impl History {
                     }
                     done.added += 1;
                 }
-                Some((id, dir)) if dir.is_empty() && !run.command.dir.is_empty() => {
-                    let place = place(&tx, &run.command)?;
-                    tx.execute("UPDATE runs SET place = ?2 WHERE id = ?1", [id.0, place])?;
-                    if let Some(outcome) = run.outcome {
-                        set_outcome(&tx, id, outcome)?;
+                Some(same) => {
+                    let new_dir = same.dir.is_empty() && !run.command.dir.is_empty();
+                    if new_dir {
+                        let place = place(&tx, &run.command)?;
+                        tx.execute(
+                            "UPDATE runs SET place = ?2 WHERE id = ?1",
+                            [same.id.0, place],
+                        )?;
                     }
-                    done.completed += 1;
+                    let outcome = run
+                        .outcome
+                        .filter(|_| new_dir || (!same.ended && same.dir == run.command.dir));
+                    if let Some(outcome) = outcome {
+                        set_outcome(&tx, same.id, outcome)?;
+                    }
+                    if new_dir || outcome.is_some() {
+                        done.completed += 1;
+                    } else {
+                        done.known += 1;
+                        if run.command.started_ms == 0 && same.started_ms == 0 {
+                            move_to_end(&tx, same.id)?;
+                        }
+                    }
                 }
-                Some(_) => done.known += 1,
             }
         }
         tx.commit()?;
@@ -288,6 +314,11 @@ impl History {
     }
 }
 
+fn file_at(path: &Path) -> io::Result<(u64, u64)> {
+    let file = std::fs::metadata(path)?;
+    Ok((file.dev(), file.ino()))
+}
+
 fn insert(tx: &Transaction, run: &NewRun) -> Result<RunId, Error> {
     let place = place(tx, run)?;
     tx.execute(
@@ -325,9 +356,27 @@ fn set_outcome(tx: &Transaction, RunId(id): RunId, outcome: Outcome) -> Result<(
     Ok(())
 }
 
-/// The run `run` is a second report of, and its directory. Any run of the text if it is not known
-/// when `run` started.
-fn same_run(tx: &Transaction, run: &NewRun) -> Result<Option<(RunId, String)>, Error> {
+/// Runs that started at the same time are in the order of their ids.
+fn move_to_end(tx: &Transaction, RunId(id): RunId) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO runs(command, place, session, started, ms, exit)
+         SELECT command, place, session, started, ms, exit FROM runs WHERE id = ?1",
+        [id],
+    )?;
+    tx.execute("DELETE FROM runs WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// A run that is here already.
+struct Same {
+    id: RunId,
+    dir: String,
+    started_ms: i64,
+    ended: bool,
+}
+
+/// The run `run` is a second report of. Any run of the text if it is not known when `run` started.
+fn same_run(tx: &Transaction, run: &NewRun) -> Result<Option<Same>, Error> {
     let second = run.started_ms.div_euclid(1000);
     let (from, to) = match run.started_ms {
         0 => (i64::MIN, i64::MAX),
@@ -341,12 +390,19 @@ fn same_run(tx: &Transaction, run: &NewRun) -> Result<Option<(RunId, String)>, E
     };
     Ok(tx
         .query_row(
-            "SELECT runs.id, dir FROM runs JOIN places ON places.id = place
+            "SELECT runs.id, dir, started, exit IS NOT NULL FROM runs JOIN places ON places.id = place
              WHERE command = (SELECT id FROM commands WHERE text = ?1)
                AND started BETWEEN ?2 AND ?3
              LIMIT 1",
             params![run.text, from, to],
-            |row| Ok((RunId(row.get(0)?), row.get(1)?)),
+            |row| {
+                Ok(Same {
+                    id: RunId(row.get(0)?),
+                    dir: row.get(1)?,
+                    started_ms: row.get(2)?,
+                    ended: row.get(3)?,
+                })
+            },
         )
         .optional()?)
 }
@@ -434,6 +490,7 @@ mod tests {
             failed: false,
             every_run: true,
             limit: 100,
+            room: usize::MAX,
         }
     }
 
@@ -464,7 +521,7 @@ mod tests {
         let runs = History::open(&dir.db())
             .and_then(|mut h| h.search(&every_run(), 0))
             .expect("read");
-        let runs: Vec<Run> = runs.into_iter().map(|found| found.run).collect();
+        let runs: Vec<Run> = runs.found.into_iter().map(|found| found.run).collect();
         let of = |project, outcome| Run {
             command: run("cargo test", project),
             outcome,
@@ -485,15 +542,21 @@ mod tests {
         there.host = "there".to_string();
         let mut history = History::open(&dir.db()).expect("open");
         history.start(&there).expect("start");
-        let found = history.search(&every_run(), 0).expect("search");
+        let found = history.search(&every_run(), 0).expect("search").found;
         assert_eq!(found[0].run.command, there);
         // What another daemon does shows in the next search, though the texts are kept.
-        assert_eq!(history.search(&every_run(), 0).expect("search"), found);
+        assert_eq!(
+            history.search(&every_run(), 0).expect("search").found,
+            found
+        );
         let mut other = History::open(&dir.db()).expect("open again");
         other.delete("cargo test").expect("delete");
-        assert_eq!(history.search(&every_run(), 0).expect("search"), []);
+        assert_eq!(history.search(&every_run(), 0).expect("search").found, []);
         other.start(&there).expect("start");
-        assert_eq!(history.search(&every_run(), 0).expect("search").len(), 1);
+        assert_eq!(
+            history.search(&every_run(), 0).expect("search").found.len(),
+            1
+        );
         assert_eq!(count(&dir.db(), "places"), 3);
     }
 
@@ -594,7 +657,7 @@ mod tests {
             };
             history.end(id, outcome).expect("end");
         }
-        let found = history.search(&query, 100 * DAY).expect("search");
+        let found = history.search(&query, 100 * DAY).expect("search").found;
         found
             .into_iter()
             .map(|f| (f.run.command.text, f.runs))
@@ -709,7 +772,10 @@ mod tests {
         other.db.execute_batch("COMMIT").expect("done reading");
         assert!(history.erase_deleted().expect("erase"));
         assert!(!on_disk());
-        assert_eq!(history.search(&every_run(), 0).expect("search").len(), 1);
+        assert_eq!(
+            history.search(&every_run(), 0).expect("search").found.len(),
+            1
+        );
         assert_eq!(history.delete("not there").expect("delete"), 0);
     }
 
@@ -808,11 +874,14 @@ mod tests {
             : 1700000300:0;echo \xc4\x83\xa5\xc5\xbc\n\
             plain text; with a semicolon\n\
             : not a time;\n\
+            \\: a colon first\n\
+            : not a time;\n\
             : 1700000400:0;echo \\ \n\
+            : 1700000401:0;echo \\  \n\
             : 1700000500:0;bad \xff\n";
         std::fs::write(&zsh, file).expect("write");
-        assert_eq!(import(&mut history, &zsh), (counts(5, 0, 1), 1));
-        assert_eq!(import(&mut history, &zsh), (counts(0, 0, 6), 1));
+        assert_eq!(import(&mut history, &zsh), (counts(7, 0, 2), 1));
+        assert_eq!(import(&mut history, &zsh), (counts(0, 0, 9), 1));
 
         let histdb = dir.0.join("histdb");
         Connection::open(&histdb)
@@ -821,22 +890,24 @@ mod tests {
                     "CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, argv TEXT, UNIQUE(argv) ON CONFLICT IGNORE);
                      CREATE TABLE places(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, dir TEXT, UNIQUE(host, dir) ON CONFLICT IGNORE);
                      CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, session INT, command_id INT, place_id INT, exit_status INT, start_time INT, duration INT);
-                     INSERT INTO commands VALUES (1, 'make'), (2, 'echo \\'), (3, 'make -j'), (4, NULL);
-                     INSERT INTO places VALUES (1, 'here', '/src'), (2, 'there', '/src'), (3, 'here', NULL);
+                     INSERT INTO commands VALUES (1, 'make'), (2, 'echo \\'), (3, 'make -j'), (4, NULL), (5, 'odd');
+                     INSERT INTO places VALUES (1, 'here', '/src'), (2, 'there', '/src'), (3, 'here', NULL), (4, x'ff', '/src');
                      INSERT INTO history VALUES
                         (1, 1, 1, 1, 0, 1700000101, 7),
                         (2, 1, 2, 1, 4, 1700000400, 2),
                         (3, 1, 3, 1, NULL, 1700000600, NULL),
                         (4, 1, 3, 2, 0, 1700000700, 1),
                         (5, 1, 4, 1, 0, 1700000800, 1),
-                        (6, 1, 3, 3, 0, 1700000900, 1);",
+                        (6, 1, 3, 3, 0, 1700000900, 1),
+                        (7, 1, 5, 1, 0, 'soon', 1.5),
+                        (8, 1, 3, 4, 0, 1700001000, 1);",
                 )
             })
             .expect("make a histdb");
-        assert_eq!(import(&mut history, &histdb), (counts(1, 1, 1), 3));
-        assert_eq!(import(&mut history, &histdb), (counts(0, 0, 3), 3));
+        assert_eq!(import(&mut history, &histdb), (counts(2, 1, 1), 4));
+        assert_eq!(import(&mut history, &histdb), (counts(0, 0, 4), 4));
 
-        let found = history.search(&every_run(), 0).expect("search");
+        let found = history.search(&every_run(), 0).expect("search").found;
         assert!(found[1..].iter().all(|f| f.run.command.host != "there"));
         let found: Vec<_> = found
             .iter()
@@ -855,14 +926,91 @@ mod tests {
             found,
             [
                 ("make -j", "/src", 1_700_000_600, None),
+                ("echo \\ ", "", 1_700_000_401, None),
                 ("echo \\", "/src", 1_700_000_400, Some((2000, 4))),
                 ("echo ąż", "", 1_700_000_300, None),
                 ("for i in 1; do\n  echo $i\ndone", "", 1_700_000_200, None),
                 ("make", "/src/app", 1_700_000_100, None),
+                ("odd", "/src", 0, None),
                 (": not a time;", "", 0, None),
+                (": a colon first", "", 0, None),
                 ("plain text; with a semicolon", "", 0, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_run_without_an_outcome_gets_that_of_an_import_from_the_same_directory() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        let imported = |dir: &str| Run {
+            command: NewRun {
+                dir: dir.to_string(),
+                ..run("make", None)
+            },
+            outcome: Some(Outcome {
+                duration_ms: 1000,
+                exit: 2,
+            }),
+        };
+        history.start(&run("make", None)).expect("start");
+        let mut import = |run| history.import(&[run]).expect("import");
+        assert_eq!(import(imported("/elsewhere")), counts(0, 0, 1));
+        assert_eq!(import(imported(&run("make", None).dir)), counts(0, 1, 0));
+        assert_eq!(import(imported(&run("make", None).dir)), counts(0, 0, 1));
+        let found = history.search(&every_run(), 0).expect("search").found;
+        assert_eq!(found[0].run.outcome.map(|o| o.exit), Some(2));
+    }
+
+    #[test]
+    fn a_command_the_user_stopped_or_suspended_has_not_failed() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        for (text, exit) in [("ok", 0), ("bad", 1), ("ctrl+c", 130), ("ctrl+z", 148)] {
+            let id = history.start(&run(text, None)).expect("start");
+            let duration_ms = 1;
+            history.end(id, Outcome { duration_ms, exit }).expect("end");
+        }
+        let query = Query {
+            failed: true,
+            ..every_run()
+        };
+        let found = history.search(&query, 0).expect("search").found;
+        let texts: Vec<&str> = found.iter().map(|f| f.run.command.text.as_str()).collect();
+        assert_eq!(texts, ["bad"]);
+    }
+
+    #[test]
+    fn a_search_stops_where_there_is_no_room_for_more() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        for text in ["one", "two", "three"] {
+            history.start(&run(text, None)).expect("start");
+        }
+        let mut found = |room, limit| {
+            let query = Query {
+                room,
+                limit,
+                ..every_run()
+            };
+            let results = history.search(&query, 0).expect("search");
+            (results.found.len(), results.cut)
+        };
+        assert_eq!(found(300, 100), (2, true));
+        assert_eq!(found(300, 2), (2, false));
+        assert_eq!(found(3000, 100), (3, false));
+    }
+
+    #[test]
+    fn a_file_that_was_removed_or_replaced_is_noticed() {
+        let dir = Dir::new();
+        let history = History::open(&dir.db()).expect("open");
+        assert!(!history.is_removed());
+        std::fs::remove_file(dir.db()).expect("remove");
+        assert!(history.is_removed());
+        let next = History::open(&dir.db()).expect("open the next");
+        assert!(history.is_removed());
+        assert!(!next.is_removed());
     }
 
     fn git(dir: &Path, args: &[&str]) {

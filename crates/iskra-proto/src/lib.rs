@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 69;
+pub const PROTOCOL_VERSION: u32 = 70;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1372,12 +1372,13 @@ pub enum WireCommandOutcome {
 
 fn is_failure(exit_code: i32) -> bool {
     const INTERRUPTED: i32 = 128 + 2;
-    exit_code != 0 && exit_code != INTERRUPTED
+    const SUSPENDED: i32 = 128 + 20;
+    ![0, INTERRUPTED, SUSPENDED].contains(&exit_code)
 }
 
 impl WireCommandOutcome {
     /// Whether the command failed: it ended with an exit code other than 0, and not because the
-    /// user pressed Ctrl+C.
+    /// user pressed Ctrl+C or Ctrl+Z.
     pub fn failed(self) -> bool {
         matches!(self, Self::Finished { exit_code: Some(code), .. } if is_failure(code))
     }
@@ -2599,7 +2600,11 @@ pub enum WireReply {
     /// Answer to [`WireRequest::TakeRestoredAgentSession`].
     AgentSession(Option<WireAgentSession>),
     /// Answer to [`WireRequest::SearchHistory`], best first.
-    History(Vec<WireHistoryEntry>),
+    History {
+        found: Vec<WireHistoryEntry>,
+        /// More were asked for and found, which do not fit in one answer.
+        cut: bool,
+    },
     /// Answer to [`WireRequest::ImportHistory`].
     HistoryImported(WireHistoryImport),
     /// Answer to [`WireRequest::DeleteFromHistory`].
@@ -2636,7 +2641,7 @@ impl WireReply {
             | Self::PaneCaps(_)
             | Self::PaneRpcResult(_)
             | Self::AgentSession(_)
-            | Self::History(_)
+            | Self::History { .. }
             | Self::HistoryImported(_)
             | Self::HistoryDeleted { .. } => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),

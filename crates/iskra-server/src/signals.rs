@@ -17,11 +17,14 @@ extern "C" fn stop(_signal: libc::c_int) {
 /// Set `shutdown` when the process is told to end: `SIGTERM` (`iskra daemons stop`, systemd at
 /// logout or reboot), `SIGINT` (Ctrl+C in a terminal) or `SIGHUP`. The server's loop looks at it
 /// at least every 50 ms. Programs in panes start with the default handlers, as `exec` restores
-/// them.
+/// them. One that was ignored when the daemon started stays so: `nohup` is to outlive the terminal.
 pub(crate) fn stop_on_signal(shutdown: Arc<AtomicBool>) -> io::Result<()> {
     // A second call keeps the first flag; the process has one server.
     let _ = STOP.set(shutdown);
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        if signal != libc::SIGTERM && is_ignored(signal) {
+            continue;
+        }
         // SAFETY: `stop` is async-signal-safe, and a zeroed `sigaction` with a handler and an
         // empty mask is valid.
         let rc = unsafe {
@@ -36,6 +39,15 @@ pub(crate) fn stop_on_signal(shutdown: Arc<AtomicBool>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: a zeroed `sigaction` is valid to be written to, and no handler is set.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 #[cfg(test)]
@@ -54,7 +66,12 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create dir");
         let socket = dir.join("server.sock");
         let shutdown = Arc::new(AtomicBool::new(false));
+        // SAFETY: as `nohup` does.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
         stop_on_signal(shutdown.clone()).expect("install handlers");
+        // SAFETY: would end the process if it were neither handled nor ignored.
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        assert!(!shutdown.load(Ordering::SeqCst));
         let server = std::thread::spawn({
             let socket = socket.clone();
             move || run_server_with_options(&socket, shutdown, ServerOptions::default())

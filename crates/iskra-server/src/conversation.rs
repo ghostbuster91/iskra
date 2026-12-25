@@ -17,25 +17,25 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
-    /// Process `pid` as the agent of the pane whose first process is `first`. Refused unless it
-    /// has the same terminal, which an agent started by another agent has not, and is the user's.
-    pub(crate) fn in_pane(pid: u32, first: u32) -> Result<Self, String> {
+    /// Process `pid` as the agent of the pane whose first process is `first`. Refused unless it is
+    /// the user's and has a terminal, which an agent started by another agent has not. `None` if
+    /// that is another one, as in tmux: the pane cannot tell how long the agent is there.
+    pub(crate) fn in_pane(pid: u32, first: u32) -> Result<Option<Self>, String> {
         let gone = || format!("process {pid} not found");
         let agent = ProcessStat::of(pid).ok_or_else(gone)?;
-        let has_terminal = agent.terminal != 0
-            && ProcessStat::of(first).is_some_and(|f| f.terminal == agent.terminal);
-        if !has_terminal {
-            return Err(format!("process {pid} does not have the pane's terminal"));
+        if agent.terminal == 0 {
+            return Err(format!("process {pid} has no terminal"));
         }
         // SAFETY: `geteuid` has no preconditions and never fails.
         let user = unsafe { libc::geteuid() };
         if effective_user(pid).ok_or_else(gone)? != user {
             return Err(format!("process {pid} runs as another user"));
         }
-        Ok(Self {
+        let in_pane = ProcessStat::of(first).is_some_and(|f| f.terminal == agent.terminal);
+        Ok(in_pane.then_some(Self {
             pid,
             started: agent.started,
-        })
+        }))
     }
 
     fn is_alive(self) -> bool {

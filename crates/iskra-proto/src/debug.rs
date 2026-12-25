@@ -226,7 +226,7 @@ impl WireReply {
             Self::PaneCaps(_) => "PaneCaps",
             Self::PaneRpcResult(_) => "PaneRpcResult",
             Self::AgentSession(_) => "AgentSession",
-            Self::History(_) => "History",
+            Self::History { .. } => "History",
             Self::HistoryImported(_) => "HistoryImported",
             Self::HistoryDeleted { .. } => "HistoryDeleted",
         }
@@ -257,7 +257,7 @@ impl WireReply {
             | Self::PaneCaps(_)
             | Self::PaneRpcResult(_)
             | Self::AgentSession(_)
-            | Self::History(_)
+            | Self::History { .. }
             | Self::HistoryImported(_)
             | Self::HistoryDeleted { .. } => None,
         }

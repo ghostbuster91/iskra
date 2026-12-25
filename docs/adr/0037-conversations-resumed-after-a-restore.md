@@ -39,7 +39,7 @@ Checked by hand (Claude Code 2.1.354, zsh):
 
 5. **A record is saved only with an owner:** the agent's process.
    - The CLI finds it for a Claude hook, as the parent of the leader of the hook's own session. For other agents there is `--owner PID`. A hook whose session has a terminal gives no owner: it shares the pane's session, whose leader is the shell.
-   - The server checks that the process belongs to the user and has the pane's terminal, and remembers when it started, so a reused pid doesn't match. An agent suspended with Ctrl+Z still has the terminal. A report with an owner that fails this is refused.
+   - The server checks that the process belongs to the user and has the pane's terminal, and remembers when it started, so a reused pid doesn't match. An agent suspended with Ctrl+Z still has the terminal. A report with an owner that has no terminal or is another user's is refused. One with another terminal, such as an agent in tmux, `script` or Neovim's terminal, counts as a report without an owner: the pane can't tell when that terminal goes away.
    - A report without an owner works as before for `iskra fork` and `iskra review`, and is not saved. **It can't replace or clear a record whose owner is alive.**
 6. **The record goes when the user ends the conversation, not when it is killed.**
    - The hook clears it for every reason but `other`, and the file is written at once. It names the conversation it clears, so a late one doesn't clear the record of the next.

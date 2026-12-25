@@ -35,6 +35,16 @@ pub struct Query {
     /// Every run by itself, not one row for each text.
     pub every_run: bool,
     pub limit: usize,
+    /// About how many bytes the runs found may have in all.
+    pub room: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Results {
+    /// Best first.
+    pub found: Vec<Found>,
+    /// There are more within [`Query::limit`], and no room for them.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,9 +75,9 @@ struct Candidate {
 }
 
 impl History {
-    /// The runs that match best at `now_ms`, best first. With no words the newest first. Keeps the
+    /// The runs that match best at `now_ms`. With no words the newest first. Keeps the
     /// texts it looked at in memory until [`Self::forget`].
-    pub fn search(&mut self, query: &Query, now_ms: i64) -> Result<Vec<Found>, Error> {
+    pub fn search(&mut self, query: &Query, now_ms: i64) -> Result<Results, Error> {
         // So that no other daemon deletes a run between finding it and reading it.
         let _snapshot = self.db.unchecked_transaction()?;
         // A newer daemon can have changed the database while this one has it open.
@@ -99,18 +109,27 @@ impl History {
             std::cmp::Reverse((score, c.started_ms, c.id))
         });
         found.truncate(query.limit);
-        found
-            .into_iter()
-            .map(|(score, c)| {
-                let runs = c.runs;
-                Ok(Found {
-                    id: c.id,
-                    run: run(&self.db, c)?,
-                    runs,
-                    score,
-                })
-            })
-            .collect()
+        let mut results = Results {
+            found: Vec::new(),
+            cut: false,
+        };
+        let mut room = query.room;
+        for (score, c) in found {
+            let run = run(&self.db, c)?;
+            room = room.saturating_sub(size(&run.command));
+            if room == 0 {
+                results.cut = true;
+                break;
+            }
+            let (id, runs) = (c.id, c.runs);
+            results.found.push(Found {
+                id,
+                run,
+                runs,
+                score,
+            });
+        }
+        Ok(results)
     }
 
     /// Free the texts that [`Self::search`] keeps.
@@ -153,7 +172,8 @@ impl History {
             }
         }
         if query.failed {
-            conditions.push("exit NOT IN (0, 130)");
+            // As `WireHistoryEntry::failed` has it: not one stopped with Ctrl+C or Ctrl+Z.
+            conditions.push("exit NOT IN (0, 130, 148)");
         }
         let conditions = match conditions.as_slice() {
             [] => String::new(),
@@ -190,6 +210,14 @@ impl Query {
             && self.failed == other.failed
             && self.every_run == other.every_run
     }
+}
+
+/// About how many bytes it takes to pass on what is known of `run`.
+fn size(run: &NewRun) -> usize {
+    let project = run.project.as_ref().map_or(0, String::len);
+    let session = run.session.as_ref().map_or(0, String::len);
+    // The rest are a few numbers.
+    run.text.len() + run.host.len() + run.dir.len() + project + session + 100
 }
 
 fn run(db: &Connection, candidate: &Candidate) -> Result<Run, Error> {

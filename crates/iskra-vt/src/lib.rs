@@ -731,6 +731,12 @@ pub struct Frame {
     pub generation: u64,
 }
 
+/// How many cells the terminal gives `c`: 0, 1 or 2.
+pub fn cell_width(c: char) -> usize {
+    // SAFETY: a pure function, defined for every number.
+    usize::from(unsafe { ffi::ghostty_unicode_codepoint_width(c.into()) })
+}
+
 /// Fast non-cryptographic 64-bit visual hash and decoration bitmask for a single terminal row
 /// in one pass (covering glyph text, foreground color, bold/italic/faint/invisible flags, width,
 /// and `ROW_DECOR_BG` / `ROW_DECOR_LINE`).

@@ -58,7 +58,15 @@ pub(crate) fn run(socket: &Path, args: &[String]) -> Result<(), String> {
         }
         Command::Search(query, output) => {
             match request_rpc(socket, WireRequest::SearchHistory(query))? {
-                WireReply::History(found) => print_found(&found, output),
+                WireReply::History { found, cut } => {
+                    if cut {
+                        let shown = found.len();
+                        eprintln!(
+                            "iskra: only the first {shown}, the rest do not fit in one answer"
+                        );
+                    }
+                    print_found(&found, output)
+                }
                 other => Err(refusal(other)),
             }
         }
@@ -314,7 +322,7 @@ fn imported_text(done: &WireHistoryImport) -> String {
     for (n, what) in [
         (
             done.completed,
-            "already there, now with directory and outcome",
+            "already there, now with directory or outcome",
         ),
         (done.ignored, "left out as [history] says"),
         (done.unusable, "of another host or not UTF-8"),

@@ -48,12 +48,21 @@ const FORGET_AFTER: Duration = Duration::from_secs(10);
 /// How often to try to remove deleted text from the disk while another daemon is in the way.
 const ERASE_AGAIN: Duration = Duration::from_secs(1);
 
+/// What a search found.
+#[derive(Debug, Default)]
+pub(crate) struct Answer {
+    /// Best first, with what their shells called them.
+    pub(crate) found: Vec<(WireHistoryEntry, Option<String>)>,
+    /// There were more, which do not fit in one message.
+    pub(crate) cut: bool,
+}
+
 /// What the thread tells the event loop.
 pub(crate) enum FromThread {
     Report(Report),
     Answer(Asker, WireReply),
     /// What a search found, each with the id its shell gave the run.
-    Found(Asker, Vec<(WireHistoryEntry, Option<String>)>),
+    Found(Asker, Answer),
     /// A shell asks for a command to put on its line, and waits.
     Pick(ShellId, ShellSearch),
     /// It waits no longer.
@@ -471,8 +480,8 @@ impl Thread {
         match job {
             Job::Search(asker, query) => {
                 match self.writer.search(query) {
-                    Ok(found) => {
-                        let _ = self.events.send(FromThread::Found(asker, found));
+                    Ok(answer) => {
+                        let _ = self.events.send(FromThread::Found(asker, answer));
                     }
                     Err(e) => self.answer(asker, Err(e)),
                 }
@@ -675,7 +684,18 @@ impl Writer {
         }
     }
 
+    /// Start anew when somebody has removed the file. The runs the old one had numbers for are not
+    /// in the next.
+    fn drop_removed(&mut self) {
+        if self.history.as_ref().is_some_and(History::is_removed) {
+            self.history = None;
+            self.ids.clear();
+            self.running.clear();
+        }
+    }
+
     fn history(&mut self) -> Result<&mut History, Error> {
+        self.drop_removed();
         match &mut self.history {
             Some(history) => Ok(history),
             none => Ok(none.insert(History::open(&self.path)?)),
@@ -688,14 +708,11 @@ impl Writer {
         }
     }
 
-    /// The runs found, with what their shells called them.
-    fn search(
-        &mut self,
-        query: WireHistoryQuery,
-    ) -> Result<Vec<(WireHistoryEntry, Option<String>)>, Error> {
+    fn search(&mut self, query: WireHistoryQuery) -> Result<Answer, Error> {
         // Looking for something does not start a history.
+        self.drop_removed();
         if self.history.is_none() && !self.path.exists() {
-            return Ok(Vec::new());
+            return Ok(Answer::default());
         }
         let query = Query {
             words: query.words,
@@ -711,26 +728,24 @@ impl Writer {
             failed: query.failed,
             every_run: query.every_run,
             limit: usize::try_from(query.limit).unwrap_or(usize::MAX),
+            room: MAX_ANSWER,
         };
         let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
-        let found = self
+        let results = self
             .history()?
             .search(&query, i64::try_from(now).unwrap_or(i64::MAX))?;
-        let mut room = MAX_ANSWER;
-        Ok(found
-            .into_iter()
-            .take_while(|f| {
-                room = room.saturating_sub(size(&f.run.command));
-                room > 0
-            })
-            .map(|f| {
-                let id = self.ids.get(&f.id).cloned();
-                (entry(f), id)
-            })
-            .collect())
+        let found = results.found.into_iter().map(|f| {
+            let id = self.ids.get(&f.id).cloned();
+            (entry(f), id)
+        });
+        Ok(Answer {
+            found: found.collect(),
+            cut: results.cut,
+        })
     }
 
     fn delete(&mut self, text: &str) -> Result<u32, Error> {
+        self.drop_removed();
         if self.history.is_none() && !self.path.exists() {
             return Ok(0);
         }
@@ -801,14 +816,6 @@ fn project(dir: &str) -> Option<String> {
 fn host_name() -> String {
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     name.trim().to_string()
-}
-
-/// About how many bytes an entry for `run` takes in an answer.
-fn size(run: &NewRun) -> usize {
-    let project = run.project.as_ref().map_or(0, String::len);
-    let session = run.session.as_ref().map_or(0, String::len);
-    // The rest are a few numbers, and where the output is.
-    run.text.len() + run.host.len() + run.dir.len() + project + session + 100
 }
 
 fn entry(found: Found) -> WireHistoryEntry {
@@ -910,11 +917,16 @@ mod tests {
             failed: false,
             every_run: true,
             limit: 100,
+            room: usize::MAX,
         };
-        let runs = History::open(&srv.history_path())
-            .and_then(|mut h| h.search(&query, 0))
-            .expect("read the history");
-        runs.into_iter().rev().map(|found| found.run).collect()
+        // With the disk busy, the server can hold the database for longer than SQLite waits.
+        let runs = wait_until("the history to be read", || {
+            History::open(&srv.history_path())
+                .and_then(|mut h| h.search(&query, 0))
+                .map_err(|e| eprintln!("the history cannot be read: {e}"))
+                .ok()
+        });
+        runs.found.into_iter().rev().map(|f| f.run).collect()
     }
 
     fn texts(srv: &TestServer) -> Vec<String> {
@@ -1378,9 +1390,11 @@ mod tests {
             every_run: false,
             limit: 1000,
         };
-        let WireReply::History(found) = request(&srv, WireRequest::SearchHistory(query)) else {
+        let WireReply::History { found, cut } = request(&srv, WireRequest::SearchHistory(query))
+        else {
             panic!("expected what was found");
         };
+        assert!(cut);
         assert!((200..400).contains(&found.len()), "{}", found.len());
     }
 
@@ -1516,9 +1530,27 @@ mod tests {
             limit: 10,
         };
         match request(srv, WireRequest::SearchHistory(query)) {
-            WireReply::History(found) => found.into_iter().map(|e| e.text).collect(),
+            WireReply::History { found, .. } => found.into_iter().map(|e| e.text).collect(),
             other => panic!("expected History, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_history_whose_file_is_removed_starts_anew() {
+        let home = home();
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open(&srv, "work", None, false);
+        type_text(&srv, pane, "true before\n");
+        wait_ended(&srv, "true before");
+        let recorded = |words: &str| found(&srv, words, WireHistoryScope::Everything);
+        assert_eq!(recorded("true"), ["true before"]);
+        std::fs::remove_file(srv.history_path()).expect("remove");
+        assert!(recorded("true").is_empty());
+        assert!(!srv.history_path().exists());
+        type_text(&srv, pane, "true after\n");
+        wait_ended(&srv, "true after");
+        assert_eq!(texts(&srv), ["true after"]);
+        assert_eq!(recorded("true"), ["true after"]);
     }
 
     #[test]

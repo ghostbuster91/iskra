@@ -3478,6 +3478,12 @@ impl AppCore {
                 self.session_name = session_name.clone();
                 self.session_cwd = session_cwd.clone();
                 self.focused_pane = Some(pane);
+                // The shell that asked for it is not on screen any more.
+                if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search)
+                    && search.asker.session != session_name
+                {
+                    self.close_history_search();
+                }
                 self.pending_focus_moves.clear();
                 // Text asked for in the old session is no longer wanted; pastes, Inbox and Lua actions
                 // still finish.
@@ -5003,7 +5009,7 @@ impl AppCore {
             | WireReply::PaneCaps(_)
             | WireReply::PaneRpcResult(_)
             | WireReply::AgentSession(_)
-            | WireReply::History(_)
+            | WireReply::History { .. }
             | WireReply::HistoryImported(_)
             | WireReply::HistoryDeleted { .. } => {}
         }
@@ -6046,7 +6052,7 @@ impl AppCore {
             return;
         };
         let found = match reply {
-            WireReply::History(found) => Ok(found),
+            WireReply::History { found, .. } => Ok(found),
             WireReply::Error { message } => Err(message),
             _ => Err("not an answer to a search".to_string()),
         };
@@ -6073,7 +6079,8 @@ impl AppCore {
             HistoryCommand::Split { pane, dir, text } => {
                 let request = WireRequest::LocatePath {
                     pane,
-                    location: dir,
+                    // Without the slash, what follows a colon could be a line.
+                    location: format!("{}/", dir.trim_end_matches('/')),
                 };
                 let pending = PendingRequest::HistorySplit { server, pane, text };
                 self.request_on(server, request, pending);
@@ -6358,7 +6365,8 @@ impl AppCore {
         if is_modifier_key(key) {
             return;
         }
-        // Held a little too long, a key must not confirm its own delete or run through the scopes.
+        // Held a little too long, a key must not confirm its own delete, run through the scopes or
+        // take a row that is about to change.
         if action == WireKeyAction::Repeat
             && let Some(search) = self.modal.as_mut().and_then(UiModal::history_search)
             && search.is_command(key, &self.modifiers)

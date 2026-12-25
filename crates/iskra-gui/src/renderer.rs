@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use iskra_config::{ChromeColors, ClickModifier, Config, HistoryScope, ThemePalette};
+use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
     WireImageLayer, WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
@@ -24,7 +24,7 @@ use wgpu::util::DeviceExt;
 use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
-use crate::history_search::HistorySearch;
+use crate::history_search::{HistorySearch, cells_of, cut_chars_to_cells, cut_to_cells};
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::inbox::{InboxHitbox, InboxInputMode, InboxItem, InboxState, mail_badge};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, TextField, UiModal};
@@ -2034,7 +2034,7 @@ impl GpuRenderer {
         if field.value.is_empty() {
             if let Some(ph) = placeholder {
                 text.shape_label(
-                    &Self::truncate_chars(ph, query_cols),
+                    &cut_to_cells(ph, query_cols),
                     (query_x, y + 1.0),
                     false,
                     colors.overlay_muted_fg,
@@ -2050,10 +2050,22 @@ impl GpuRenderer {
             ));
         } else {
             let chars: Vec<char> = field.value.chars().collect();
-            let win_start = field.cursor.saturating_sub(query_cols.saturating_sub(1));
-            let visible: String = chars.iter().skip(win_start).take(query_cols).collect();
-            let cursor_col = field.cursor.saturating_sub(win_start).min(query_cols);
-            let before: String = chars.iter().skip(win_start).take(cursor_col).collect();
+            let cursor = field.cursor.min(chars.len());
+            // As much as fits before the cursor, and then behind it.
+            let fits = |cells: usize| {
+                let mut taken = 0;
+                move |c: &&char| {
+                    taken += iskra_vt::cell_width(**c);
+                    taken <= cells
+                }
+            };
+            let before = chars[..cursor].iter().rev();
+            let before = before
+                .take_while(fits(query_cols.saturating_sub(1)))
+                .count();
+            let shown = &chars[cursor - before..];
+            let before: String = shown[..before].iter().collect();
+            let visible: String = shown.iter().take_while(fits(query_cols)).collect();
             let cursor_x = query_x + text.measure_label(&before, false);
             text.shape_label(
                 &visible,
@@ -2148,7 +2160,7 @@ impl GpuRenderer {
         let fits = |cols: &usize| {
             let names: usize = scopes
                 .iter()
-                .map(|(label, _)| label.chars().count().min(*cols) + 3)
+                .map(|(label, _)| cells_of(label).min(*cols) + 3)
                 .sum();
             names <= max_cols + 3
         };
@@ -2159,7 +2171,7 @@ impl GpuRenderer {
             } else {
                 colors.overlay_muted_fg
             };
-            let label = Self::truncate_chars(&label, cols);
+            let label = cut_to_cells(&label, cols);
             text.shape_label(&label, (x, y), searched, color, glyphs);
             x += text.measure_label(&label, searched) + m.width * 3.0;
         }
@@ -2233,27 +2245,16 @@ impl GpuRenderer {
                     text.shape_label(&cell, (x, y + 2.0), false, color, glyphs);
                 }
             }
-            let mut cols = command_cols;
-            let mut notes = Vec::new();
-            if entry.runs > 1 {
-                notes.push(format!("×{}", entry.runs));
-            }
-            if search.scope == HistoryScope::AllHosts {
-                notes.push(Self::truncate_chars(&row.host, 16));
-            }
-            if !notes.is_empty() {
-                let note = notes.join("  ");
+            let note = search.note(row);
+            if !note.is_empty() {
                 let x = right - text.measure_label(&note, false);
                 text.shape_label(&note, (x, y + 2.0), false, colors.overlay_muted_fg, glyphs);
-                cols = cols.saturating_sub(note.chars().count() + 2);
             }
             text.shape_label(
                 // It can be long, and this is for every frame.
-                &Self::truncate_chars(
-                    &iskra_proto::visible(&entry.text)
-                        .take(cols + 1)
-                        .collect::<String>(),
-                    cols,
+                &cut_chars_to_cells(
+                    iskra_proto::visible(&entry.text),
+                    search.command_cells(row, command_cols),
                 ),
                 (command_x, y + 2.0),
                 selected,
@@ -2277,7 +2278,7 @@ impl GpuRenderer {
             (entry_keys, colors.overlay_muted_fg),
             (list_keys, colors.overlay_muted_fg),
         ] {
-            let line = Self::truncate_chars(&line, max_cols);
+            let line = cut_to_cells(&line, max_cols);
             text.shape_label(&line, (left, y), false, color, glyphs);
             y += m.height + 4.0;
         }
@@ -2464,21 +2465,21 @@ impl GpuRenderer {
         });
         if !cache_hit {
             let max_chars = (avail_w / m.width).floor() as usize;
-            let mut label = Self::truncate_chars(tb.title, max_chars);
+            let mut label = cut_to_cells(tb.title, max_chars);
             let mut label_w = text.measure_label(&label, tb.focused);
             if label_w > avail_w {
                 let mut lo = 1usize;
                 let mut hi = label.chars().count();
                 while lo < hi {
                     let mid = (lo + hi).div_ceil(2);
-                    let cand = Self::truncate_chars(tb.title, mid);
+                    let cand = cut_to_cells(tb.title, mid);
                     if text.measure_label(&cand, tb.focused) <= avail_w {
                         lo = mid;
                     } else {
                         hi = mid - 1;
                     }
                 }
-                label = Self::truncate_chars(tb.title, lo);
+                label = cut_to_cells(tb.title, lo);
                 label_w = text.measure_label(&label, tb.focused);
             }
             let x = ((d.width - label_w) * 0.5)
@@ -2530,22 +2531,6 @@ impl GpuRenderer {
         self.instances.push(Instance::solid(x, y, t, h, color));
         self.instances
             .push(Instance::solid(x + w - t, y, t, h, color));
-    }
-
-    fn truncate_chars(s: &str, max_chars: usize) -> String {
-        if max_chars == 0 {
-            return String::new();
-        }
-        let count = s.chars().count();
-        if count <= max_chars {
-            s.to_string()
-        } else if max_chars == 1 {
-            "…".to_string()
-        } else {
-            let mut out: String = s.chars().take(max_chars - 1).collect();
-            out.push('…');
-            out
-        }
     }
 
     /// Render the entire multi-pane scene: optional collapsible GPU sidebar, tiled panes + borders,
@@ -2896,7 +2881,7 @@ impl GpuRenderer {
                         header.push_str(&format!(" ✓{done}"));
                     }
                     text.shape_label(
-                        &Self::truncate_chars(&header, max_cols),
+                        &cut_to_cells(&header, max_cols),
                         (10.0, y),
                         true,
                         colors.sidebar_header_fg,
@@ -2918,7 +2903,7 @@ impl GpuRenderer {
                             format!("/{}", chrome.sidebar.filter)
                         };
                         text.shape_label(
-                            &Self::truncate_chars(&fline, max_cols),
+                            &cut_to_cells(&fline, max_cols),
                             (10.0, y),
                             false,
                             colors.leader_bg,
@@ -2975,7 +2960,7 @@ impl GpuRenderer {
                                 }
                                 let label = format!("⇄ {host} · {status}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&label, max_cols),
+                                    &cut_to_cells(&label, max_cols),
                                     (8.0, y + 2.0),
                                     false,
                                     colors.tab_inactive_fg,
@@ -2986,7 +2971,7 @@ impl GpuRenderer {
                             SidebarRow::NewSession { label, name, .. } => {
                                 let line = format!("+ {name} on {label}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (8.0, y + 2.0),
                                     false,
                                     colors.tab_inactive_fg,
@@ -3020,7 +3005,7 @@ impl GpuRenderer {
                                 let name = SidebarRow::session_label(host.as_deref(), name);
                                 let label = format!("▾ {name} ({tab_count})");
                                 text.shape_label(
-                                    &Self::truncate_chars(&label, max_cols),
+                                    &cut_to_cells(&label, max_cols),
                                     (8.0, y + 2.0),
                                     true,
                                     if *active {
@@ -3095,7 +3080,7 @@ impl GpuRenderer {
                                     format!("{tab_index}:{name}{elapsed}{suffix}")
                                 };
                                 text.shape_label(
-                                    &Self::truncate_chars(&label, max_cols.saturating_sub(2)),
+                                    &cut_to_cells(&label, max_cols.saturating_sub(2)),
                                     (14.0 + m.width * 1.8, y + 2.0),
                                     *is_current,
                                     if *is_current {
@@ -3141,7 +3126,7 @@ impl GpuRenderer {
                         };
                         let mut ly = preview_y + 5.0;
                         text.shape_label(
-                            &Self::truncate_chars(header, max_cols),
+                            &cut_to_cells(header, max_cols),
                             (12.0, ly),
                             true,
                             colors.status_waiting,
@@ -3150,7 +3135,7 @@ impl GpuRenderer {
                         for line in lines {
                             ly += m.height;
                             text.shape_label(
-                                &Self::truncate_chars(line, max_cols.saturating_sub(1)),
+                                &cut_to_cells(line, max_cols.saturating_sub(1)),
                                 (12.0, ly),
                                 false,
                                 colors.tab_active_fg,
@@ -3166,7 +3151,7 @@ impl GpuRenderer {
                         "b:toggle · B:focus · w:switch"
                     };
                     text.shape_label(
-                        &Self::truncate_chars(hint, max_cols),
+                        &cut_to_cells(hint, max_cols),
                         (8.0, (bar_y - m.height - 4.0).max(padding)),
                         false,
                         colors.status_fg,
@@ -3815,7 +3800,7 @@ impl GpuRenderer {
                     colors.tab_bar_bg,
                 ));
                 text.shape_label(
-                    &Self::truncate_chars(&filter_prompt, max_cols),
+                    &cut_to_cells(&filter_prompt, max_cols),
                     (card_x + 20.0, y + 1.0),
                     false,
                     colors.overlay_body_fg,
@@ -3825,7 +3810,7 @@ impl GpuRenderer {
 
                 if rows.is_empty() {
                     text.shape_label(
-                        &Self::truncate_chars("No matching workspaces", max_cols),
+                        &cut_to_cells("No matching workspaces", max_cols),
                         (card_x + 18.0, y + 2.0),
                         false,
                         colors.leader_bg,
@@ -3847,7 +3832,7 @@ impl GpuRenderer {
                             SidebarRow::Host { host, status, .. } => {
                                 let line = format!("⇄ {host} · {status}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (card_x + 18.0, y + 3.0),
                                     false,
                                     colors.overlay_muted_fg,
@@ -3857,7 +3842,7 @@ impl GpuRenderer {
                             SidebarRow::NewSession { label, name, .. } => {
                                 let line = format!("+ new session `{name}` on {label}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (card_x + 18.0, y + 3.0),
                                     selected,
                                     colors.leader_bg,
@@ -3878,7 +3863,7 @@ impl GpuRenderer {
                                     "▾ {name}{tag}  [{tab_count} tab(s) · {attached_clients} client(s)]"
                                 );
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (card_x + 18.0, y + 3.0),
                                     true,
                                     colors.sidebar_header_fg,
@@ -3918,7 +3903,7 @@ impl GpuRenderer {
                                 };
                                 let line = format!("{tab_index}:{name}{detail}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols.saturating_sub(3)),
+                                    &cut_to_cells(&line, max_cols.saturating_sub(3)),
                                     (card_x + 28.0 + m.width * 2.0, y + 3.0),
                                     *is_current || selected,
                                     if *is_current || selected {
@@ -3935,7 +3920,7 @@ impl GpuRenderer {
                 }
 
                 text.shape_label(
-                    &Self::truncate_chars(
+                    &cut_to_cells(
                         "Type to filter · ↑/↓ select · Enter switch/create · Esc close",
                         max_cols,
                     ),
@@ -3992,7 +3977,7 @@ impl GpuRenderer {
                         let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
                         let mut y = card_y + 12.0;
                         text.shape_label(
-                            &Self::truncate_chars(&st.title, max_cols),
+                            &cut_to_cells(&st.title, max_cols),
                             (card_x + 16.0, y),
                             true,
                             colors.overlay_title_fg,
@@ -4026,7 +4011,7 @@ impl GpuRenderer {
                         if st.field.value.is_empty() {
                             if let Some(ref ph) = st.placeholder {
                                 text.shape_label(
-                                    &Self::truncate_chars(ph, input_cols),
+                                    &cut_to_cells(ph, input_cols),
                                     (text_x, text_y),
                                     false,
                                     colors.overlay_muted_fg,
@@ -4069,7 +4054,7 @@ impl GpuRenderer {
                         }
 
                         text.shape_label(
-                            &Self::truncate_chars(&st.footer(), max_cols),
+                            &cut_to_cells(&st.footer(), max_cols),
                             (card_x + 16.0, card_y + card_h - m.height - 8.0),
                             false,
                             if st.refused {
@@ -4146,7 +4131,7 @@ impl GpuRenderer {
                         let title_max_cols =
                             ((card_w - 40.0 - badge_w) / m.width).floor().max(6.0) as usize;
                         text.shape_label(
-                            &Self::truncate_chars(&st.title, title_max_cols),
+                            &cut_to_cells(&st.title, title_max_cols),
                             (card_x + 16.0, y),
                             true,
                             colors.overlay_title_fg,
@@ -4188,7 +4173,7 @@ impl GpuRenderer {
                                     colors.overlay_muted_fg
                                 };
                             text.shape_label(
-                                &Self::truncate_chars(&empty_msg, max_cols),
+                                &cut_to_cells(&empty_msg, max_cols),
                                 (card_x + 18.0, y + 2.0),
                                 false,
                                 empty_color,
@@ -4261,8 +4246,7 @@ impl GpuRenderer {
                                     && !detail.is_empty()
                                 {
                                     let max_detail_cols = (max_cols / 3).max(8);
-                                    let detail_trunc =
-                                        Self::truncate_chars(detail, max_detail_cols);
+                                    let detail_trunc = cut_to_cells(detail, max_detail_cols);
                                     let detail_w = text.measure_label(&detail_trunc, false);
                                     if detail_w + m.width * 10.0 < (row_x + row_w - label_x) {
                                         let dx = row_x + row_w - 8.0 - detail_w;
@@ -4282,7 +4266,7 @@ impl GpuRenderer {
                                 let label_cols =
                                     (avail_label_w / m.width).floor().max(4.0) as usize;
                                 text.shape_label(
-                                    &Self::truncate_chars(&opt.label, label_cols),
+                                    &cut_to_cells(&opt.label, label_cols),
                                     (label_x, y + 3.0),
                                     selected,
                                     if selected {
@@ -4302,7 +4286,7 @@ impl GpuRenderer {
                             "Type to filter · ↑/↓ select · Enter confirm · Esc cancel"
                         };
                         text.shape_label(
-                            &Self::truncate_chars(footer, max_cols),
+                            &cut_to_cells(footer, max_cols),
                             (card_x + 16.0, card_y + card_h - m.height - 8.0),
                             false,
                             colors.overlay_muted_fg,
@@ -4418,7 +4402,7 @@ impl GpuRenderer {
                         "Nothing waiting for you across any session."
                     };
                     text.shape_label(
-                        &Self::truncate_chars(msg, max_cols),
+                        &cut_to_cells(msg, max_cols),
                         (card_x + 18.0, y + 6.0),
                         false,
                         colors.overlay_muted_fg,
@@ -4578,7 +4562,7 @@ impl GpuRenderer {
                             None => title_line,
                         };
                         text.shape_label(
-                            &Self::truncate_chars(&title_line, avail_cols),
+                            &cut_to_cells(&title_line, avail_cols),
                             (tag_x + tag_w, y + 3.0),
                             selected,
                             if selected {
@@ -4630,7 +4614,7 @@ impl GpuRenderer {
                                 it.status.display_state()
                             );
                             text.shape_label(
-                                &Self::truncate_chars(&header, detail_cols),
+                                &cut_to_cells(&header, detail_cols),
                                 (box_x + 10.0, dy),
                                 true,
                                 Self::agent_color(Some(&it.status), colors),
@@ -4647,7 +4631,7 @@ impl GpuRenderer {
                                             break;
                                         }
                                         text.shape_label(
-                                            &Self::truncate_chars(line, detail_cols),
+                                            &cut_to_cells(line, detail_cols),
                                             (box_x + 10.0, dy),
                                             false,
                                             colors.overlay_body_fg,
@@ -4666,7 +4650,7 @@ impl GpuRenderer {
                                 }
                             } else if !it.status.message.is_empty() {
                                 text.shape_label(
-                                    &Self::truncate_chars(&it.status.message, detail_cols),
+                                    &cut_to_cells(&it.status.message, detail_cols),
                                     (box_x + 10.0, dy),
                                     false,
                                     colors.overlay_body_fg,
@@ -4677,7 +4661,7 @@ impl GpuRenderer {
                         InboxItem::Question(q) => {
                             let title = q.title.as_deref().unwrap_or("Question");
                             text.shape_label(
-                                &Self::truncate_chars(title, detail_cols),
+                                &cut_to_cells(title, detail_cols),
                                 (box_x + 10.0, dy),
                                 true,
                                 colors.leader_bg,
@@ -4689,7 +4673,7 @@ impl GpuRenderer {
                                     break;
                                 }
                                 text.shape_label(
-                                    &Self::truncate_chars(line, detail_cols),
+                                    &cut_to_cells(line, detail_cols),
                                     (box_x + 10.0, dy),
                                     false,
                                     colors.overlay_body_fg,
@@ -4749,7 +4733,7 @@ impl GpuRenderer {
                             };
                             let header = format!("From: {}{verified}{delivery}", mail.from_label);
                             text.shape_label(
-                                &Self::truncate_chars(&header, detail_cols),
+                                &cut_to_cells(&header, detail_cols),
                                 (box_x + 10.0, dy),
                                 true,
                                 colors.active_border,
@@ -4760,7 +4744,7 @@ impl GpuRenderer {
                                 && dy <= dy_limit
                             {
                                 text.shape_label(
-                                    &Self::truncate_chars(&format!("Subject: {subj}"), detail_cols),
+                                    &cut_to_cells(&format!("Subject: {subj}"), detail_cols),
                                     (box_x + 10.0, dy),
                                     true,
                                     colors.overlay_body_fg,
@@ -4773,7 +4757,7 @@ impl GpuRenderer {
                                     break;
                                 }
                                 text.shape_label(
-                                    &Self::truncate_chars(line, detail_cols),
+                                    &cut_to_cells(line, detail_cols),
                                     (box_x + 10.0, dy),
                                     false,
                                     colors.overlay_body_fg,
@@ -4799,7 +4783,7 @@ impl GpuRenderer {
                     ));
                     let prompt_str = format!("> {}_", field.value);
                     text.shape_label(
-                        &Self::truncate_chars(&prompt_str, detail_cols),
+                        &cut_to_cells(&prompt_str, detail_cols),
                         (box_x + 10.0, input_y + 1.0),
                         false,
                         colors.overlay_body_fg,
@@ -4817,7 +4801,7 @@ impl GpuRenderer {
                     InboxInputMode::Browse => colors.overlay_muted_fg,
                 };
                 text.shape_label(
-                    &Self::truncate_chars(&footer, max_cols),
+                    &cut_to_cells(&footer, max_cols),
                     (card_x + 16.0, card_y + card_h - m.height - 8.0),
                     matches!(inbox.mode, InboxInputMode::ReplyWaiting { .. }),
                     footer_color,
@@ -5325,7 +5309,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y,
-            text: GpuRenderer::truncate_chars(&content.title, max_cols),
+            text: cut_to_cells(&content.title, max_cols),
             bold: true,
             tone: HelpTextTone::Title,
         });
@@ -5336,7 +5320,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y,
-            text: GpuRenderer::truncate_chars(&content.info_line, max_cols),
+            text: cut_to_cells(&content.info_line, max_cols),
             bold: false,
             tone: HelpTextTone::Body,
         });
@@ -5347,7 +5331,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y,
-            text: GpuRenderer::truncate_chars(&content.config_line, max_cols),
+            text: cut_to_cells(&content.config_line, max_cols),
             bold: false,
             tone: HelpTextTone::Muted,
         });
@@ -5375,14 +5359,14 @@ fn compute_help_overlay_layout(
             items.push(HelpOverlayItem::Text {
                 x: inner_x,
                 y,
-                text: GpuRenderer::truncate_chars(k, key_cols),
+                text: cut_to_cells(k, key_cols),
                 bold: true,
                 tone: HelpTextTone::Title,
             });
             items.push(HelpOverlayItem::Text {
                 x: desc_x,
                 y,
-                text: GpuRenderer::truncate_chars(d, desc_cols),
+                text: cut_to_cells(d, desc_cols),
                 bold: false,
                 tone: HelpTextTone::Body,
             });
@@ -5393,7 +5377,7 @@ fn compute_help_overlay_layout(
             items.push(HelpOverlayItem::Text {
                 x: inner_x,
                 y,
-                text: GpuRenderer::truncate_chars(k, key_cols),
+                text: cut_to_cells(k, key_cols),
                 bold: true,
                 tone: HelpTextTone::Title,
             });
@@ -5401,7 +5385,7 @@ fn compute_help_overlay_layout(
                 items.push(HelpOverlayItem::Text {
                     x: inner_x + (key_cols + gap) as f32 * cell_w,
                     y,
-                    text: GpuRenderer::truncate_chars(d, desc_cols),
+                    text: cut_to_cells(d, desc_cols),
                     bold: false,
                     tone: HelpTextTone::Body,
                 });
@@ -5411,7 +5395,7 @@ fn compute_help_overlay_layout(
             items.push(HelpOverlayItem::Text {
                 x: inner_x,
                 y,
-                text: GpuRenderer::truncate_chars(&combined, max_cols),
+                text: cut_to_cells(&combined, max_cols),
                 bold: false,
                 tone: HelpTextTone::Body,
             });
@@ -5430,7 +5414,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y: footer_y,
-            text: GpuRenderer::truncate_chars(content.footer, max_cols),
+            text: cut_to_cells(content.footer, max_cols),
             bold: false,
             tone: HelpTextTone::Muted,
         });

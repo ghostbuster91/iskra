@@ -52,6 +52,10 @@ ext = ["csv", "tsv"]
 run = ["vd", "{path}"]
 in = "split_horizontal"
 
+[window]
+time_marks = false                        # a window starts with the times of commands shown (workflows, "Time marks")
+failure_marks = true                      # a red bar beside commands that failed
+
 [flash]
 scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
 

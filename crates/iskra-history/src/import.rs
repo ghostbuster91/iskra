@@ -151,10 +151,17 @@ fn zsh_run(entry: &str, host: &str) -> Run {
         took.parse::<u64>().ok()?;
         Some((started.trim().parse::<i64>().ok()?, text))
     };
-    let (started, text) = extended().unwrap_or((0, entry));
-    // One that ends with a backslash has a space after it, so that it is not a continued line.
+    // Without the times, a command that starts with a colon has a backslash before it.
+    let plain = || {
+        entry
+            .strip_prefix('\\')
+            .filter(|rest| rest.starts_with(':'))
+    };
+    let (started, text) = extended().unwrap_or_else(|| (0, plain().unwrap_or(entry)));
+    // One that ends with a backslash and any number of spaces has a space more, so that it is not a
+    // continued line.
     let text = match text.strip_suffix(' ') {
-        Some(rest) if rest.ends_with('\\') => rest,
+        Some(rest) if rest.trim_end_matches(' ').ends_with('\\') => rest,
         _ => text,
     };
     Run {
@@ -190,7 +197,9 @@ fn histdb_batch(
         *after = row.get(0)?;
         let text = row.get::<_, Option<Vec<u8>>>(1)?.map(String::from_utf8);
         let dir = row.get::<_, Option<Vec<u8>>>(2)?.map(String::from_utf8);
-        let ran_on: Option<String> = row.get(3)?;
+        // SQLite puts anything in any column. What makes no sense is not known.
+        let number = |column| row.get::<_, Option<i64>>(column).ok().flatten();
+        let ran_on = row.get::<_, Option<String>>(3).ok().flatten();
         let (Some(Ok(text)), Some(Ok(dir)), true) = (
             text,
             dir,
@@ -199,7 +208,6 @@ fn histdb_batch(
             *unusable += 1;
             continue;
         };
-        let started: Option<i64> = row.get(4)?;
         batch.push(Run {
             command: NewRun {
                 text,
@@ -207,9 +215,9 @@ fn histdb_batch(
                 dir,
                 project: None,
                 session: None,
-                started_ms: started.unwrap_or(0).saturating_mul(1000),
+                started_ms: number(4).unwrap_or(0).saturating_mul(1000),
             },
-            outcome: match (row.get::<_, Option<i64>>(5)?, row.get(6)?) {
+            outcome: match (number(5), number(6).and_then(|exit| exit.try_into().ok())) {
                 (Some(seconds), Some(exit)) => Some(Outcome {
                     duration_ms: seconds.max(0).saturating_mul(1000),
                     exit,

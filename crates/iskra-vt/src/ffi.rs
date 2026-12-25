@@ -615,6 +615,7 @@ pub type GhosttyTerminalDeviceAttributesFn = extern "C" fn(
 ) -> bool;
 
 unsafe extern "C" {
+    pub fn ghostty_unicode_codepoint_width(cp: u32) -> u8;
     pub fn ghostty_terminal_new(
         allocator: *const GhosttyAllocator,
         terminal: *mut GhosttyTerminal,

@@ -5922,8 +5922,10 @@ impl ServerState {
             let pw = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
             let ph = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
             pane.pty.resize(cols, rows, pw, ph);
+            pane.commands.check_prompt(&mut pane.terminal);
             pane.terminal
                 .resize(cols, rows, cell_width_px, cell_height_px);
+            pane.commands.resized(&mut pane.terminal);
             // An app in mode 2048 (Neovim) takes its size from the in-band report the resize
             // just produced and ignores SIGWINCH. It may never write again until it has the
             // report, so the report cannot wait for the next read of the PTY.
@@ -6674,7 +6676,8 @@ impl ServerState {
             .ok_or_else(|| format!("pane {} not found", pane_id.0))?;
         let owner = owner
             .map(|pid| Owner::in_pane(pid, p.pty.child_pid().unsigned_abs()))
-            .transpose()?;
+            .transpose()?
+            .flatten();
         if p.conversation.report(report, owner)? {
             // One the user ended must not come back, however soon the daemon stops.
             if ended && let Some(store) = &mut self.session_store {
@@ -8719,9 +8722,12 @@ fn start_recorder(
                 let id = asker.request;
                 state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
             }
-            calloop::channel::Event::Msg(FromThread::Found(asker, found)) => {
+            calloop::channel::Event::Msg(FromThread::Found(asker, answer)) => {
                 let id = asker.request;
-                let reply = WireReply::History(state.with_outputs(found));
+                let reply = WireReply::History {
+                    found: state.with_outputs(answer.found),
+                    cut: answer.cut,
+                };
                 state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
             }
             calloop::channel::Event::Msg(FromThread::Pick(shell, search)) => {
@@ -11166,15 +11172,26 @@ mod tests {
             other => panic!("expected Event, got {other:?}"),
         }
 
-        // A process without the pane's terminal, as an agent run by another agent is.
+        // A process without a terminal, as an agent run by another agent is.
+        let mut nested = std::process::Command::new("sleep");
+        nested.arg("60");
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut nested, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut nested = nested.spawn().expect("sleep");
         assert!(matches!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
                 report: WireAgentReport::Ended { id: None },
-                owner: Some(std::process::id()),
+                owner: Some(nested.id()),
             }),
             Some(ServerMsg::Error { message }) if message.contains("terminal")
         ));
+        nested.kill().and_then(|()| nested.wait()).expect("end it");
 
         // Re-reporting the same record is a no-op; clearing emits `session: None`.
         assert_eq!(

@@ -989,13 +989,16 @@ mod tests {
         tabs.flat_map(|t| t.panes.iter().map(|p| p.id)).collect()
     }
 
-    fn send(srv: &TestServer, msg: &ClientMsg) {
+    fn ask(srv: &TestServer, msg: &ClientMsg) -> ServerMsg {
         let mut ctl = srv.connect();
         write_frame_blocking(&mut ctl, msg).expect("send");
-        assert_eq!(
-            read_frame_blocking(&mut ctl).expect("read"),
-            Some(ServerMsg::Ok)
-        );
+        read_frame_blocking(&mut ctl)
+            .expect("read")
+            .expect("an answer")
+    }
+
+    fn send(srv: &TestServer, msg: &ClientMsg) {
+        assert_eq!(ask(srv, msg), ServerMsg::Ok);
     }
 
     fn type_line(srv: &TestServer, pane: PaneId, line: &str) {
@@ -1024,22 +1027,59 @@ mod tests {
 
     /// Conversation `id`, with the shell of `pane` as the agent.
     fn report_shell_as_agent(srv: &TestServer, pane: PaneId, id: &str) {
+        assert_eq!(report_agent(srv, pane, id, pane), ServerMsg::Ok);
+    }
+
+    /// Conversation `id` in `pane`, with the shell of the pane `agent` as the agent.
+    fn report_agent(srv: &TestServer, pane: PaneId, id: &str, agent: PaneId) -> ServerMsg {
         let session = WireAgentSession {
             app: "claude-code".to_string(),
             id: id.to_string(),
             transcript: None,
             cwd: None,
         };
-        let owner = Some(shell_pid(srv, pane));
+        let owner = Some(shell_pid(srv, agent));
         let report = WireAgentReport::Started(session);
-        send(
-            srv,
-            &ClientMsg::SetAgentSession {
-                pane,
-                report,
-                owner,
-            },
-        );
+        let msg = ClientMsg::SetAgentSession {
+            pane,
+            report,
+            owner,
+        };
+        ask(srv, &msg)
+    }
+
+    /// As in tmux, whose panes have terminals of their own.
+    #[test]
+    fn the_conversation_of_an_agent_in_another_terminal_is_shown_and_not_saved() {
+        let mut srv = TestServer::start();
+        drop(srv.connect());
+        let [a, b, _] = dirs(&srv);
+        let pane = new_session(&srv, "work", Some(&a), false);
+        let tmux = new_session(&srv, "other", Some(&b), false);
+        let shown = || {
+            let ServerMsg::OverviewUpdate(sessions) = ask(&srv, &ClientMsg::GetOverview) else {
+                panic!("expected the overview");
+            };
+            let panes = sessions
+                .into_iter()
+                .flat_map(|s| s.tabs)
+                .flat_map(|t| t.panes);
+            let mut agents = panes
+                .filter(|p| p.id == pane)
+                .filter_map(|p| p.agent_session);
+            agents.next().map(|s| s.id)
+        };
+        assert_eq!(report_agent(&srv, pane, "inside", tmux), ServerMsg::Ok);
+        assert_eq!(shown().as_deref(), Some("inside"));
+        report_shell_as_agent(&srv, pane, "own");
+        let refused = report_agent(&srv, pane, "inside", tmux);
+        assert!(matches!(refused, ServerMsg::Error { .. }), "{refused:?}");
+        assert_eq!(shown().as_deref(), Some("own"));
+        assert_eq!(report_agent(&srv, tmux, "unsaved", pane), ServerMsg::Ok);
+        srv.shut_down();
+        let saved = saved(&srv);
+        let conversations = saved.iter().flat_map(|s| s.tabs[0].layout.conversations());
+        assert_eq!(conversations.collect::<Vec<_>>(), ["own"]);
     }
 
     #[test]

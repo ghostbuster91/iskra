@@ -8,7 +8,7 @@ use iskra_fuzzy::Pattern;
 use iskra_proto::{
     PaneId, WireHistoryEntry, WireHistoryQuery, WireHistoryScope, WireRunOutput, visible,
 };
-use iskra_vt::Key;
+use iskra_vt::{Key, cell_width};
 
 use crate::input::InputMods;
 use crate::keys::matches_chord;
@@ -265,6 +265,7 @@ impl HistorySearch {
             return None;
         }
         self.take_first = false;
+        self.notice = None;
         self.rows.first().map(|row| row.entry.text.clone())
     }
 
@@ -377,6 +378,9 @@ impl HistorySearch {
 
     /// Whether the key does something else than typing or moving.
     pub fn is_command(&self, key: Key, mods: &InputMods) -> bool {
+        if matches!(key, Key::Enter | Key::NumpadEnter) {
+            return true;
+        }
         let keys = &self.keys;
         let commands = [
             &keys.scope,
@@ -432,8 +436,18 @@ impl HistorySearch {
         match key {
             Key::Enter | Key::NumpadEnter => {
                 if !self.moved && !self.is_current() {
-                    // What is shown first is not what will be.
+                    // What is shown first may not be what will be. Another host can take long, or
+                    // never answer, and the user can tell whether the row is the right one.
+                    let silent = self.other_hosts_awaited().join(", ");
+                    if self.take_first && !silent.is_empty() && !self.rows.is_empty() {
+                        return self.take_row(self.selected);
+                    }
                     self.take_first = true;
+                    if !silent.is_empty() {
+                        self.notice = Some(format!(
+                            "Waiting for {silent}. Enter again takes what is listed"
+                        ));
+                    }
                     return HistoryKey::Changed;
                 }
                 self.take_row(self.selected)
@@ -453,6 +467,21 @@ impl HistorySearch {
                 HistoryKey::Changed
             }
         }
+    }
+
+    /// The other hosts whose answer is missing, when that of the shell's own is here.
+    fn other_hosts_awaited(&self) -> Vec<&str> {
+        let missing = |p: &&Part| p.answered != Some(self.question);
+        if self
+            .parts
+            .iter()
+            .filter(missing)
+            .any(|p| p.server == self.home)
+        {
+            return Vec::new();
+        }
+        let missing = self.parts.iter().filter(missing);
+        missing.map(|p| p.host.as_str()).collect()
     }
 
     fn after_move(&mut self, delta: isize) -> HistoryKey {
@@ -531,6 +560,22 @@ impl HistorySearch {
         format!("{failed}{every_run}{shown}{more}")
     }
 
+    /// What a row says after its command: how many runs it stands for, and its host.
+    pub fn note(&self, row: &HistoryRow) -> String {
+        let runs = (row.entry.runs > 1).then(|| format!("×{}", row.entry.runs));
+        let host = (self.scope == HistoryScope::AllHosts).then(|| cut_to_cells(&row.host, 16));
+        let notes: Vec<String> = runs.into_iter().chain(host).collect();
+        notes.join("  ")
+    }
+
+    /// Of a row with room for `cells`, how many its command can take.
+    pub fn command_cells(&self, row: &HistoryRow, cells: usize) -> usize {
+        match self.note(row) {
+            note if note.is_empty() => cells,
+            note => cells.saturating_sub(cells_of(&note) + 2),
+        }
+    }
+
     /// Where the selected entry ran, and what else is known about it.
     pub fn detail(&self) -> String {
         let Some(row) = self.selected_row() else {
@@ -538,7 +583,8 @@ impl HistorySearch {
         };
         let entry = &row.entry;
         let mut parts = Vec::new();
-        parts.extend(entry.dir.as_ref().map(|dir| format!("in {dir}")));
+        let dir = entry.dir.as_ref();
+        parts.extend(dir.map(|dir| format!("in {}", visible(dir).collect::<String>())));
         parts.extend(entry.session.as_ref().map(|name| format!("session {name}")));
         if entry.runs > 1 {
             parts.push(format!("{} runs", entry.runs));
@@ -549,22 +595,39 @@ impl HistorySearch {
         parts.join(" · ")
     }
 
-    /// The whole text of the selected entry in lines of `cols`, at most `max` of them; nothing when
-    /// its row, with room for `row_cols`, shows all of it.
-    pub fn preview(&self, row_cols: usize, cols: usize, max: usize) -> Vec<String> {
+    /// The whole text of the selected entry in lines of `cells`, at most `max` of them; nothing
+    /// when its row, with room for `row_cells`, shows all of it.
+    pub fn preview(&self, row_cells: usize, cells: usize, max: usize) -> Vec<String> {
         let Some(row) = self.selected_row() else {
             return Vec::new();
         };
         let text = &row.entry.text;
-        if !text.contains('\n') && text.chars().count() <= row_cols {
+        let room = self.command_cells(row, row_cells);
+        let mut taken = 0;
+        let fits = visible(text).all(|c| {
+            taken += cell_width(c);
+            taken <= room
+        });
+        if !text.contains('\n') && fits {
             return Vec::new();
         }
         let mut lines = text.lines().flat_map(|line| {
-            let mut chars = visible(line).peekable();
-            let mut lines: Vec<String> = Vec::new();
             // An empty line is one, too.
-            while lines.is_empty() || (chars.peek().is_some() && lines.len() <= max) {
-                lines.push(chars.by_ref().take(cols.max(1)).collect());
+            let mut lines = vec![String::new()];
+            let mut taken = 0;
+            for c in visible(line) {
+                let width = cell_width(c);
+                if taken + width > cells.max(2) {
+                    if lines.len() > max {
+                        break;
+                    }
+                    lines.push(String::new());
+                    taken = 0;
+                }
+                taken += width;
+                if let Some(last) = lines.last_mut() {
+                    last.push(c);
+                }
             }
             lines
         });
@@ -618,6 +681,39 @@ impl HistorySearch {
             "Searching…"
         }
     }
+}
+
+/// How many cells `text` takes.
+pub fn cells_of(text: &str) -> usize {
+    text.chars().map(cell_width).sum()
+}
+
+/// `text`, or its start and an ellipsis if it does not fit in `cells`.
+pub fn cut_to_cells(text: &str, cells: usize) -> String {
+    cut_chars_to_cells(text.chars(), cells)
+}
+
+/// The same for a text that is made as it is read, and no further than it takes.
+pub fn cut_chars_to_cells(text: impl Iterator<Item = char>, cells: usize) -> String {
+    let mut cut = String::new();
+    let mut taken = 0;
+    // Of `cut`, with room for the ellipsis left.
+    let mut end = 0;
+    for c in text {
+        taken += cell_width(c);
+        if taken > cells {
+            cut.truncate(end);
+            if cells > 0 {
+                cut.push('…');
+            }
+            break;
+        }
+        cut.push(c);
+        if taken < cells {
+            end = cut.len();
+        }
+    }
+    cut
 }
 
 /// The last name of a path.
@@ -847,6 +943,32 @@ mod tests {
     }
 
     #[test]
+    fn a_second_enter_does_not_wait_for_another_host() {
+        let other = ServerId(7);
+        let up = [(HOME, "here".to_string()), (other, "there".to_string())];
+        let mut s = search("l", true);
+        s.scope = HistoryScope::AllHosts;
+        s.to_ask(&up);
+        // Not before the shell's own host has answered: that is fast, or nothing works.
+        assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
+        assert_eq!(s.notice, None);
+        assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
+        answer(&mut s, HOME, Ok(vec![entry("ls", 1, 9)]));
+        assert_eq!(s.awaited(), None);
+
+        press(&mut s, Key::KeyS, Some("s"));
+        s.to_ask(&up);
+        answer(&mut s, HOME, Ok(vec![entry("ls", 1, 9)]));
+        assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
+        let notice = s.notice.as_deref();
+        let want = "Waiting for there. Enter again takes what is listed";
+        assert_eq!(notice, Some(want));
+        assert!(s.is_command(Key::Enter, &InputMods::default()), "no repeat");
+        let taken = press(&mut s, Key::Enter, None);
+        assert_eq!(taken, HistoryKey::Take("ls".to_string()));
+    }
+
+    #[test]
     fn a_host_that_is_lost_takes_its_rows_and_is_not_waited_for() {
         let other = ServerId(7);
         let up = [(HOME, "here".to_string()), (other, "there".to_string())];
@@ -877,5 +999,38 @@ mod tests {
         );
         assert_eq!(s.preview(80, 80, 5), ["echo a", "", "echo \\u{1b}b"]);
         assert_eq!(s.preview(80, 4, 3), ["echo", " a", "…"]);
+
+        // One that is cut in its row, which a count and letters two cells wide make sooner.
+        let mut preview = |text: &str, runs: u32, row_cells: usize, cells: usize| {
+            s.ask_anew(false);
+            s.to_ask(&up);
+            let entry = WireHistoryEntry {
+                runs,
+                ..entry(text, 1, 1)
+            };
+            answer(&mut s, HOME, Ok(vec![entry]));
+            s.preview(row_cells, cells, 5)
+        };
+        assert!(preview("echo", 1, 4, 80).is_empty());
+        assert_eq!(preview("echo", 12, 8, 80), ["echo"]);
+        assert!(preview("echo", 12, 9, 80).is_empty());
+        assert_eq!(preview("漢字漢字", 1, 7, 5), ["漢字", "漢字"]);
+        assert!(preview("漢字漢字", 1, 8, 5).is_empty());
+        assert_eq!(preview("\u{1b}", 1, 5, 80), ["\\u{1b}"]);
+    }
+
+    #[test]
+    fn a_text_is_cut_by_the_cells_it_takes() {
+        for (text, cells, want) in [
+            ("abc", 3, "abc"),
+            ("abcd", 3, "ab…"),
+            ("漢字", 4, "漢字"),
+            ("漢字", 3, "漢…"),
+            ("漢字", 2, "…"),
+            ("e\u{301}e\u{301}", 2, "e\u{301}e\u{301}"),
+            ("ab", 0, ""),
+        ] {
+            assert_eq!(cut_to_cells(text, cells), want, "{text} in {cells}");
+        }
     }
 }

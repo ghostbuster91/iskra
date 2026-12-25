@@ -49,7 +49,8 @@ enum Prompt {
     /// The shell announced it, `lead` rows above the command's row, and that row is no longer
     /// where a prompt starts.
     Announced { lead: u64 },
-    /// It was drawn again after the screen was wiped, and the command's row says something else.
+    /// It was not, or a resize has wrapped it elsewhere: the terminal does not know it for a prompt.
+    /// The command's row says something else.
     Redrawn { text: String },
 }
 
@@ -59,6 +60,8 @@ pub(crate) struct PaneCommands {
     prompt: Option<MarkId>,
     /// Oldest first, and so from top to bottom.
     list: VecDeque<Command>,
+    /// The terminal was resized, and which rows that has wrapped anew was not looked at yet.
+    resized: bool,
     /// Changes with `list`, for a view of the scrollback, which is not rebuilt for every output.
     version: u64,
     /// What the clients that follow the pane were sent.
@@ -72,6 +75,7 @@ impl PaneCommands {
         // screen's running command alone.
         let Some(mark) = mark else { return };
         self.end_running(WireCommandOutcome::Unknown);
+        self.check_wrapped(term);
         if let Some(old) = self.prompt.replace(mark) {
             term.release_mark(old);
         }
@@ -185,9 +189,40 @@ impl PaneCommands {
         }
     }
 
+    /// The terminal was resized, with [`Self::check_prompt`] called before.
+    pub(crate) fn resized(&mut self, term: &mut Terminal) {
+        self.resized = true;
+        self.check_wrapped(term);
+    }
+
+    /// The rows a resize has wrapped anew are no longer flagged as prompts, which must not look as
+    /// if they were wiped. Under a full-screen program this waits until the marks can be read.
+    fn check_wrapped(&mut self, term: &mut Terminal) {
+        if !self.resized || term.is_alternate_screen() {
+            return;
+        }
+        self.resized = false;
+        if let Some(prompt) = self.prompt
+            && term.mark_starts_prompt(prompt) == Some(false)
+        {
+            self.prompt = None;
+            term.release_mark(prompt);
+        }
+        for command in &mut self.list {
+            if let Prompt::Announced { lead } = command.prompt
+                && let Some(row) = term.mark_row(command.row)
+                && !starts_prompt(term, row.saturating_sub(lead))
+            {
+                let text = row_text(term, row);
+                command.prompt = Prompt::Redrawn { text };
+            }
+        }
+    }
+
     /// The part of [`Self::check_prompt`] that holds when a command starts too. Its output can be
     /// in the terminal already, and have moved the prompt off the live screen.
     fn check_prompt_row(&mut self, term: &mut Terminal) {
+        self.check_wrapped(term);
         if let Some(prompt) = self.prompt
             && term.mark_starts_prompt(prompt) == Some(false)
         {

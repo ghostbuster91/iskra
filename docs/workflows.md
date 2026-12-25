@@ -126,7 +126,7 @@ prompt (`right_format = "$time"` in starship) says nothing new.
 
 A command that failed has a red bar beside it, in the padding left of its prompt and what you typed.
 It stays with the command, in the scrollback too, and is not copied. One that ended with exit code
-130, as most do when you press Ctrl+C, has none. `[window] failure_marks = false` turns the bars off.
+130 or 148, as most do when you press Ctrl+C or Ctrl+Z, has none. `[window] failure_marks = false` turns the bars off.
 They need a `padding` of 3 px, and of 4 px to be clear of the border of a split.
 
 The palette's `Prompt: Jump to Previous / Next Failed Command` scrolls from one to the next, or moves
@@ -152,6 +152,8 @@ code ([ADR-0038](adr/0038-command-history.md)). zsh keeps its own history as bef
   enabled = true
   ignore = ["*--password*", "export *_TOKEN=*"]   # `*` is any text, `?` one character
   ```
+- What you have set up for zsh's own history does not apply here: a `zshaddhistory` hook of yours,
+  `HISTORY_IGNORE`, or an alias that starts with a space. Put those patterns into `ignore`.
 - It needs the integration of this version of iskra. In the panes of a daemon that was started
   before, and in shells that were already open, nothing is recorded.
 - A command that did not come back to a prompt (`exit`, `exec`, a closed pane) has no exit code.
@@ -174,7 +176,9 @@ leaves the line as it was. Nothing runs before you press `Enter` in the shell.
 | `Alt+C` | Copy it |
 | `Alt+D`, twice | Delete every run of it |
 
-An entry of another host can be put on the prompt and copied. The keys and the first scope can be set:
+An entry of another host can be put on the prompt and copied. When such a host does not answer,
+`Enter` a second time takes what is listed. The search closes when the window goes to another
+session. The keys and the first scope can be set:
 
 ```toml
 [history]
@@ -209,19 +213,22 @@ iskra history --null | fzf --read0
 
 On a terminal each line says how long ago the command ran, how long it took and, in red, the exit code
 if it failed. Elsewhere only the commands are printed; one can have several lines, which `--null` and
-`--json` keep apart. The exit code is 1 when nothing is found.
+`--json` keep apart. The exit code is 1 when nothing is found. One answer holds about 24 MB; when there
+is more, a line on stderr says so.
 
 **Bring in what you have:** `iskra history import ~/.zsh_history` (texts, and times with
 `EXTENDED_HISTORY`), or the database of zsh-histdb, usually `~/.histdb/zsh-history.db`, which also has
 directories, exit codes and durations; of that only the commands of this host. `[history] ignore`
-applies, a command that is already there is not added again, and the file is only read. So importing
+applies, a command that is already there is not added again but gets the directory and exit code it
+did not have, and the file is only read. So importing
 both, or one twice, is fine.
 
 **Delete one:** `iskra history delete 'the whole command'` deletes every run of exactly this text, from
 the disk too. That line itself is not recorded, here. zsh's own `.zsh_history` may still have it, and importing that brings it back.
 
 The history is in `~/.local/state/iskra/history.db`, an SQLite database that only you can read. Your
-commands are in it with their arguments, as in `.zsh_history`.
+commands are in it with their arguments, as in `.zsh_history`. To delete all of it, remove the file and
+the two beside it: `rm ~/.local/state/iskra/history.db*`. A new one is made with the next command.
 
 ### Long commands that finish while you look elsewhere
 

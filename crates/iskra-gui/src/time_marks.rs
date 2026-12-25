@@ -13,8 +13,7 @@ use crate::app::duration_label;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeMark {
     pub row: u16,
-    /// Where the label starts; it ends at the pane's last column.
-    pub col: u16,
+    /// It ends at the pane's last column.
     pub text: String,
     /// Drawn as an error: see [`WireCommandOutcome::failed`].
     pub failed: bool,
@@ -82,10 +81,9 @@ pub fn time_marks(
             let full = format!("{clock}{outcome}");
             [full, clock].into_iter().find_map(|text| {
                 let width = u16::try_from(text.chars().count()).ok()?;
-                let col = cols.checked_sub(width)?;
-                (col >= used + GAP).then_some(TimeMark {
+                let room = cols.checked_sub(used + GAP)?;
+                (width <= room).then_some(TimeMark {
                     row: time.row,
-                    col,
                     text,
                     failed: time.outcome.failed(),
                 })
@@ -234,9 +232,6 @@ mod tests {
             marks.iter().map(|m| m.failed).collect::<Vec<_>>(),
             [false, true, false, false]
         );
-        for mark in &marks {
-            assert_eq!(usize::from(mark.col) + mark.text.chars().count(), 40);
-        }
     }
 
     #[test]
@@ -262,8 +257,8 @@ mod tests {
         let times = [0, 1, 2, 3, 4].map(|row| finished(row, 0));
         let marks: Vec<_> = time_marks(&times, &frame, 20, NOW)
             .into_iter()
-            .map(|m| (m.row, m.col))
+            .map(|m| (m.row, m.text.chars().count()))
             .collect();
-        assert_eq!(marks, [(0, 5), (1, 12), (2, 12)]);
+        assert_eq!(marks, [(0, 15), (1, 8), (2, 8)]);
     }
 }
