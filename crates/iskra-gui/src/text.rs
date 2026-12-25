@@ -1,6 +1,7 @@
 //! Font discovery, HarfBuzz/rustybuzz ligature shaping, content-addressed row caching,
 //! O(1) ASCII non-ligature fast path, and RGBA8 glyph atlas.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
@@ -767,8 +768,12 @@ impl TextEngine {
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
             .style(if italic { Style::Italic } else { Style::Normal });
 
-        self.scratch_buffer
-            .set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        self.scratch_buffer.set_text(
+            &mut self.font_system,
+            &one_paragraph(text),
+            &attrs,
+            Shaping::Advanced,
+        );
         self.scratch_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -856,8 +861,12 @@ impl TextEngine {
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
             .style(Style::Normal);
 
-        self.scratch_buffer
-            .set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        self.scratch_buffer.set_text(
+            &mut self.font_system,
+            &one_paragraph(text),
+            &attrs,
+            Shaping::Advanced,
+        );
         self.scratch_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -899,8 +908,12 @@ impl TextEngine {
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
             .style(Style::Normal);
 
-        self.scratch_buffer
-            .set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        self.scratch_buffer.set_text(
+            &mut self.font_system,
+            &one_paragraph(text),
+            &attrs,
+            Shaping::Advanced,
+        );
         self.scratch_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -1262,6 +1275,23 @@ fn snapped_cluster_x(
     origin_x + cell_col as f32 * cell_w + rel_x
 }
 
+/// `text` with the characters that end a paragraph replaced by blanks of the same length, so byte
+/// offsets stay as they are. `cosmic-text` panics on a line that holds paragraphs of both
+/// directions, and what is shaped here (cells, titles, messages) comes from any program.
+fn one_paragraph(text: &str) -> Cow<'_, str> {
+    let blank = |c: char| match c {
+        '\n' | '\r' | '\u{1c}'..='\u{1e}' => Some(' '),
+        '\u{85}' => Some('\u{a0}'),
+        '\u{2029}' => Some('\u{2003}'),
+        _ => None,
+    };
+    if text.chars().any(|c| blank(c).is_some()) {
+        text.chars().map(|c| blank(c).unwrap_or(c)).collect()
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,6 +1301,25 @@ mod tests {
         let mut c = Cell::blank(fg, Rgb::default(), false);
         c.text = iskra_vt::CellText::from_char(ch);
         c
+    }
+
+    #[test]
+    fn text_with_a_paragraph_separator_and_both_directions_is_shaped() {
+        let mut text = TextEngine::new(14.0, 1.0);
+        let fg = Rgb::new(255, 255, 255);
+        for separator in ['\u{2029}', '\u{85}', '\u{1c}', '\n', '\r'] {
+            let label = format!("a{separator}אב");
+            text.measure_label(&label, false);
+            let mut out = Vec::new();
+            text.shape_label(&label, (0.0, 0.0), false, [1.0; 4], &mut out);
+
+            // One cell can hold it as a combining character, or the row as cells of their own.
+            let mut cells: Vec<Cell> = ['a', separator, 'א'].map(|c| make_cell(c, fg)).into();
+            text.shape_row_cached(0, 0, &cells, 0.0, 0.0, &mut Vec::new());
+            cells.truncate(1);
+            cells[0].text = iskra_vt::CellText::from_str_slice(&label);
+            text.shape_row_cached(0, 0, &cells, 0.0, 0.0, &mut Vec::new());
+        }
     }
 
     #[test]
