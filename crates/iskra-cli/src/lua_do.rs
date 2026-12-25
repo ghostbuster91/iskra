@@ -128,6 +128,7 @@ impl ScriptHost for SocketScriptHost {
                 states: wait.states,
                 stalled: wait.stalled,
                 any: wait.any,
+                newer_than_ms: None,
             },
         )
         .map_err(|e| e.to_string())?;

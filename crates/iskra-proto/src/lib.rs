@@ -1850,6 +1850,9 @@ pub enum ClientMsg {
         /// Also match a `working` pane once it is stalled (`WireAgentStatus::quiet_since_ms`).
         stalled: bool,
         any: bool,
+        /// Match one of `states` only if it was reported after this time (`updated_at_ms`), so
+        /// that the state a pane is in already does not count.
+        newer_than_ms: Option<u64>,
     },
     CloseTab {
         session: Option<String>,

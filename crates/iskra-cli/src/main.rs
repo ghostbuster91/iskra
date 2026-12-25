@@ -1839,6 +1839,7 @@ fn main() {
                     states,
                     stalled,
                     any,
+                    newer_than_ms: None,
                 },
                 timeout_secs.map(Duration::from_secs),
             ) {
@@ -2666,6 +2667,12 @@ fn main() {
             let overview = get_overview_or_fail(&socket);
             let pane = resolve_single_pane(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
+            let last_report_ms = overview
+                .iter()
+                .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes).chain(&s.floating))
+                .find(|p| p.id == pane)
+                .and_then(|p| p.agent.as_ref())
+                .map_or(0, |st| st.updated_at_ms);
             let bracketed = from_last_output.is_some() || explicit_bracketed;
             let mut payload = match from_last_output.as_deref() {
                 Some(src) => last_output_payload(&socket, &overview, src, pane, from_last_turn),
@@ -2724,6 +2731,8 @@ fn main() {
                         states: until_states,
                         stalled: until_stalled,
                         any: false,
+                        // The state it was in before the text was sent is not the answer to it.
+                        newer_than_ms: Some(last_report_ms),
                     },
                     timeout_secs.map(Duration::from_secs),
                 ) {

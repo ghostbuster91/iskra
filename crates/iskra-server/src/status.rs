@@ -57,6 +57,9 @@ impl ProgramStatusStore {
         updated_at_ms: u64,
     ) {
         let key = id.unwrap_or_default();
+        // Two reports in one millisecond are still one after the other: `wait` asks for what is
+        // newer than the report it has seen.
+        let updated_at_ms = updated_at_ms.max(self.last_report_ms.saturating_add(1));
         self.last_report_ms = updated_at_ms;
         self.quiet_since_ms = None;
         let Some(state) = state else {

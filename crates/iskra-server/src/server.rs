@@ -590,6 +590,7 @@ struct StatusWaiter {
     states: Vec<WireAgentState>,
     stalled: bool,
     any: bool,
+    newer_than_ms: Option<u64>,
 }
 
 struct PendingUiPrompt {
@@ -2605,6 +2606,7 @@ impl ServerState {
                 states,
                 stalled,
                 any,
+                newer_than_ms,
             } => {
                 if states.is_empty() && stalled && self.stall_after.is_none() {
                     self.send_to_client(
@@ -2628,6 +2630,7 @@ impl ServerState {
                         states,
                         stalled,
                         any,
+                        newer_than_ms,
                     });
                     self.resolve_waiters();
                 }
@@ -6096,7 +6099,10 @@ impl ServerState {
                         let status = pane.status_store.effective_status().unwrap_or_else(|| {
                             WireAgentStatus::simple(WireAgentState::Idle, "", 0)
                         });
-                        if waiter.states.contains(&status.state)
+                        let new_enough = waiter
+                            .newer_than_ms
+                            .is_none_or(|ms| status.updated_at_ms > ms);
+                        if (new_enough && waiter.states.contains(&status.state))
                             || (waiter.stalled && status.is_stalled())
                         {
                             matched.push((pid, status));
@@ -10217,6 +10223,75 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_can_ignore_the_state_the_agent_is_in_already() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        fn rpc(stream: &mut UnixStream, msg: &ClientMsg) -> ServerMsg {
+            write_frame_blocking(stream, msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(stream)
+                .unwrap()
+                .unwrap()
+        }
+        let ServerMsg::PaneCreated { pane, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "agent".to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            },
+        ) else {
+            panic!("expected PaneCreated");
+        };
+        let report = |ctl: &mut UnixStream, state, message: &str| {
+            let reply = rpc(
+                ctl,
+                &ClientMsg::SetAgentStatus {
+                    pane,
+                    id: None,
+                    state: Some(state),
+                    kind: None,
+                    progress: None,
+                    app: Some("codex".to_string()),
+                    title: None,
+                    message: message.to_string(),
+                },
+            );
+            assert_eq!(reply, ServerMsg::Ok);
+        };
+        let wait = |newer_than_ms| ClientMsg::WaitForStatus {
+            targets: vec![pane],
+            states: vec![WireAgentState::Done],
+            stalled: false,
+            any: false,
+            newer_than_ms,
+        };
+        report(&mut ctl, WireAgentState::Done, "first");
+        let mut waiter = srv.connect();
+        let ServerMsg::WaitResult { matched, .. } = rpc(&mut waiter, &wait(None)) else {
+            panic!("expected WaitResult");
+        };
+        let seen = matched[0].1.updated_at_ms;
+
+        write_frame_blocking(&mut waiter, &wait(Some(seen))).unwrap();
+        // Handled in order on one loop: the wait is registered once this is answered.
+        write_frame_blocking(&mut waiter, &ClientMsg::ListSessions).unwrap();
+        let next = read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap();
+        assert!(matches!(next, Some(ServerMsg::Sessions(_))), "{next:?}");
+        report(&mut ctl, WireAgentState::Working, "");
+        report(&mut ctl, WireAgentState::Done, "second");
+        match read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap() {
+            Some(ServerMsg::WaitResult { matched, .. }) => {
+                assert_eq!(matched[0].1.message, "second");
+            }
+            other => panic!("expected WaitResult, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn scrollback_search_scroll_to_row_and_extract_range_roundtrip() {
         let srv = TestServer::start();
         let mut gui = srv.connect();
@@ -10640,6 +10715,7 @@ mod tests {
                 states: vec![WireAgentState::Done],
                 stalled: false,
                 any: false,
+                newer_than_ms: None,
             },
         )
         .unwrap();
@@ -12094,6 +12170,7 @@ mod tests {
             states: Vec::new(),
             stalled: true,
             any: false,
+            newer_than_ms: None,
         };
         write_frame_blocking(&mut waiter, &wait).unwrap();
 
@@ -12309,6 +12386,7 @@ mod tests {
             states: Vec::new(),
             stalled: true,
             any: false,
+            newer_than_ms: None,
         };
         // With stall detection off, a stall-only wait could never finish.
         assert!(matches!(
@@ -12433,6 +12511,7 @@ mod tests {
                     states: Vec::new(),
                     stalled: true,
                     any: false,
+                    newer_than_ms: None,
                 },
             ) {
                 ServerMsg::WaitResult { matched, .. } => {
