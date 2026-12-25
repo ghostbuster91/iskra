@@ -3115,6 +3115,32 @@ impl Terminal {
     /// Zero-allocation variant of [`Self::encode_key`] writing into a caller-supplied buffer.
     /// Falls back to `out.resize(...)` only if the encoded sequence exceeds `out.capacity()`.
     pub fn encode_key_into(&mut self, input: &KeyInput<'_>, out: &mut Vec<u8>) {
+        self.encode_key_by_library(input, out);
+        // `libghostty-vt` tells Ctrl+I from Tab, Ctrl+M from Enter and Ctrl+[ from Escape for
+        // programs that did not ask it to, and sends nothing for them without text. Those
+        // programs know only the control characters.
+        if input.mods.contains(Mods::CTRL)
+            && let Some((character, control)) = ambiguous_control(input)
+            && self.kitty_keyboard_flags() == 0
+        {
+            let alt = input.mods.contains(Mods::ALT);
+            let modifiers = if alt { 7 } else { 5 };
+            // It gives the character as typed, so Caps Lock shows in it.
+            let is_fixterms = |out: &[u8]| {
+                [character, character.to_ascii_uppercase()]
+                    .iter()
+                    .any(|&c| out == format!("\x1b[{};{modifiers}u", c as u32).as_bytes())
+            };
+            let silent = input.action != KeyAction::Release && !input.composing;
+            if is_fixterms(out) || (out.is_empty() && silent) {
+                out.clear();
+                out.extend(alt.then_some(0x1b));
+                out.push(control);
+            }
+        }
+    }
+
+    fn encode_key_by_library(&mut self, input: &KeyInput<'_>, out: &mut Vec<u8>) {
         out.clear();
         self.populate_key_event(input);
         unsafe {
@@ -4031,9 +4057,89 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// The character Ctrl is held with, and the control character it makes, for the ones another key
+/// sends too (and `@`, which only Ctrl+Space does otherwise).
+fn ambiguous_control(input: &KeyInput<'_>) -> Option<(char, u8)> {
+    if input.mods.contains(Mods::SUPER) {
+        return None;
+    }
+    let shift = input.mods.contains(Mods::SHIFT);
+    let character = match input.utf8 {
+        Some(text) => {
+            let mut chars = text.chars();
+            let c = chars.next().filter(|_| chars.next().is_none())?;
+            // Shift+letter stays apart, Caps Lock does not count.
+            if shift { c } else { c.to_ascii_lowercase() }
+        }
+        None if shift => return None,
+        // A layout without Latin letters.
+        None => match input.key {
+            Key::KeyI => 'i',
+            Key::KeyM => 'm',
+            Key::BracketLeft => '[',
+            _ => return None,
+        },
+    };
+    let control = match character {
+        '@' => 0x00,
+        'i' => 0x09,
+        'm' => 0x0d,
+        '[' => 0x1b,
+        _ => return None,
+    };
+    Some((character, control))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_sends_the_control_character_of_the_layouts_key() {
+        let encode = |setup: &[u8], key, mods: Mods, text: Option<&str>, unshifted: char| {
+            let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
+            term.vt_write(setup);
+            term.encode_key(&KeyInput {
+                action: KeyAction::Press,
+                key,
+                mods: mods.union(Mods::CTRL),
+                consumed_mods: Mods::default(),
+                composing: false,
+                utf8: text,
+                unshifted_codepoint: unshifted as u32,
+            })
+        };
+        let none = Mods::default();
+        for (key, mods, text, unshifted, want) in [
+            (Key::KeyC, none, Some("c"), 'c', &b"\x03"[..]),
+            // `c` on Dvorak, `z` on a German layout, `с` on a Russian one.
+            (Key::KeyI, none, Some("c"), 'c', b"\x03"),
+            (Key::KeyY, none, Some("z"), 'z', b"\x1a"),
+            (Key::KeyC, none, None, 'с', b"\x03"),
+            (Key::KeyI, none, None, 'ш', b"\x09"),
+            (Key::KeyI, none, Some("i"), 'i', b"\x09"),
+            (Key::KeyM, none, Some("m"), 'm', b"\x0d"),
+            (Key::BracketLeft, none, Some("["), '[', b"\x1b"),
+            (Key::BracketLeft, Mods::ALT, Some("["), '[', b"\x1b\x1b"),
+            (Key::BracketRight, none, Some("]"), ']', b"\x1d"),
+            (Key::Backslash, none, Some("\\"), '\\', b"\x1c"),
+            (Key::Space, none, Some(" "), ' ', b"\x00"),
+            (Key::Digit2, Mods::SHIFT, Some("@"), '2', b"\x00"),
+            (Key::Digit6, Mods::SHIFT, Some("^"), '6', b"\x1e"),
+            (Key::Minus, Mods::SHIFT, Some("_"), '-', b"\x1f"),
+            (Key::Slash, Mods::SHIFT, Some("?"), '/', b"\x7f"),
+            (Key::KeyI, Mods::CAPS_LOCK, Some("I"), 'i', b"\x09"),
+            // Told apart from Ctrl+I, as before.
+            (Key::KeyI, Mods::SHIFT, Some("I"), 'i', b"\x1b[105;6u"),
+        ] {
+            let got = encode(b"", key, mods, text, unshifted);
+            assert_eq!(got, want, "{key:?} {text:?}");
+        }
+        // A program that asked for more gets more: Kitty keyboard flags, modifyOtherKeys.
+        let i = |setup| encode(setup, Key::KeyI, none, Some("i"), 'i');
+        assert_eq!(i(b"\x1b[>1u"), b"\x1b[105;5u");
+        assert_eq!(i(b"\x1b[>4;2m"), b"\x1b[27;5;105~");
+    }
 
     #[test]
     fn a_row_a_line_soft_wrapped_onto_is_marked_as_its_continuation() {

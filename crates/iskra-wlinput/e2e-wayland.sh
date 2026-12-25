@@ -190,6 +190,9 @@ log "keyboard"
 K 'type:echo Hello-Smoke_42 | tr a-z A-Z' key:enter
 check "typed text reaches the shell with real key codes" until_true on_screen HELLO-SMOKE_42
 
+K 'type:echo Ctrl-M_$((40+3))' key:ctrl+m
+check "Ctrl+M is Enter to a program that knows no more" until_true on_screen Ctrl-M_43
+
 log "title"
 K "type:printf '\\033]2;e2e-title\\007'" key:enter
 check "OSC 2 becomes the compositor's window title" until_true title_is e2e-title

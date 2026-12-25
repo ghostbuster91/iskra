@@ -24,7 +24,7 @@ use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{PaneId, WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
 
 mod wayland;
-use wayland::keys::{evdev_to_ghostty_key, input_mods, key_input};
+use wayland::keys::{input_mods, key_input, physical_key};
 use wayland::notifier::DesktopNotifier;
 use wayland::pointer::pointer_input;
 use wayland::watch::ConfigWatcher;
@@ -131,12 +131,13 @@ impl App {
                 "[iskra:keys] +{}ms {action:?}{tag} raw={} key={:?} keysym={:#x}",
                 self.core.start_time.elapsed().as_millis(),
                 event.raw_code,
-                evdev_to_ghostty_key(event.raw_code),
+                physical_key(event.raw_code, event.keysym),
                 event.keysym.raw(),
             );
         }
-        self.core
-            .handle_key_tagged(key_input(event, self.core.modifiers.shift), action, tag);
+        let pressed = action != WireKeyAction::Release;
+        let input = key_input(event, self.core.modifiers, pressed);
+        self.core.handle_key_tagged(input, action, tag);
     }
 
     /// Before a draw while a custom shader is loaded: ask the compositor to say when it wants

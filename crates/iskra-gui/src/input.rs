@@ -18,10 +18,16 @@ pub struct InputMods {
 /// One key press, repeat or release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInput {
-    /// Physical key, independent of the keyboard layout.
+    /// Physical key, independent of the keyboard layout. A key the layout gives another function
+    /// (Escape on Caps Lock) is the key it acts as.
     pub key: Key,
     /// Text the key produced in the current layout with the current modifiers, if any.
     pub utf8: Option<String>,
+    /// ASCII character the key stands for in the current layout with the current Shift state,
+    /// whatever Ctrl makes of it: the `c` of `Ctrl+C`, the `_` of `Ctrl+_`.
+    pub ctrl_char: Option<char>,
+    /// The key is part of a dead key or Compose sequence, so it types nothing by itself.
+    pub composing: bool,
     /// Codepoint the key produces without Shift, for the Kitty keyboard protocol (0 = unknown).
     pub unshifted_codepoint: u32,
 }
@@ -37,6 +43,8 @@ impl KeyInput {
         Self {
             key,
             utf8,
+            ctrl_char: None,
+            composing: false,
             unshifted_codepoint,
         }
     }

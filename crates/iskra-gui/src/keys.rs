@@ -990,7 +990,8 @@ pub fn to_wire_key_event(
     let ghostty_mods = translate_mods(mods);
 
     let utf8 = if mods.ctrl {
-        None
+        // Which control character the key means depends on the layout, so say what it types.
+        event.ctrl_char.map(String::from)
     } else {
         event
             .utf8
@@ -1009,7 +1010,7 @@ pub fn to_wire_key_event(
         key: key as i32,
         mods: ghostty_mods.0,
         consumed_mods: consumed_mods.0,
-        composing: false,
+        composing: event.composing,
         utf8,
         unshifted_codepoint: event.unshifted_codepoint,
     }
