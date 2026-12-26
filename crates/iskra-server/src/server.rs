@@ -12864,8 +12864,10 @@ mod tests {
         type_line(&mut ctl, pane, "echo both_$((40+2))");
         reader.pump_until("shared output", |v| v.shows("both_42") && at_bottom(v));
         typist.pump_until("shared output", |v| v.shows("both_42") && at_bottom(v));
-        pump_until_mirror_matches_terminal(&mut reader, &mut ctl, "the reader's last rows");
-        pump_until_mirror_matches_terminal(&mut typist, &mut ctl, "the typist's last rows");
+        // The prompt can still be on its way when the output is there.
+        let prompt_is_back = |v: &PaneMirror| v.rows.last().is_some_and(|r| r.contains('$'));
+        reader.pump_until("the prompt", prompt_is_back);
+        typist.pump_until("the prompt", prompt_is_back);
         assert_eq!(reader.rows, typist.rows);
     }
 

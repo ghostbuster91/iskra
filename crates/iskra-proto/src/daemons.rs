@@ -296,6 +296,14 @@ mod tests {
         drop(UnixListener::bind(dir.join(socket_file_name(12))).unwrap());
         std::fs::write(dir.join("unrelated.txt"), "").unwrap();
 
+        // A child process another test forks just now holds the listener until it runs its program.
+        let dead = dir.join(socket_file_name(12));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&dead).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the listener stays");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
         let probes = probe_dir(&dir, Duration::from_secs(5));
         server.join().unwrap();
 

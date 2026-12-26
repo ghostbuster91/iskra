@@ -1538,6 +1538,11 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@t")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            // `git commit` starts maintenance in the background, which prunes worktrees while the
+            // script adds one.
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_0", "false")
             .output()
             .unwrap();
         assert!(

@@ -85,12 +85,18 @@ impl TestServer {
                 run_server_with_options(&socket, shutdown, options).expect("run_server");
             }
         });
-        Self {
+        let server = Self {
             dir,
             socket,
             shutdown,
             thread: Some(thread),
-        }
+        };
+        // CLI code under test connects once and does not wait for a server to come up.
+        wait_until("server socket to accept connections", || {
+            server.assert_running();
+            UnixStream::connect(&server.socket).ok()
+        });
+        server
     }
 
     /// The server's private directory. It doubles as the runtime directory and home the server
