@@ -5729,6 +5729,8 @@ impl ServerState {
                     }
                 }
                 TerminalEvent::CommandFinished { exit_code } => {
+                    // The shell is back: the program that reported itself busy or asking is not.
+                    self.drop_statuses(pane_id, ProgramStatusStore::command_ended);
                     // A shell marks the end of a command it never marked the start of (an
                     // empty line, a shell without `OSC 133;C`): that one has no duration.
                     let duration_ms = self
@@ -5773,6 +5775,7 @@ impl ServerState {
                 }
                 TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
                 TerminalEvent::TerminalReset => {
+                    self.drop_statuses(pane_id, ProgramStatusStore::clear);
                     let mut released = Vec::new();
                     if let Some(p) = self.panes.get_mut(&pane_id)
                         && let Some(turns) = p.turns.as_mut()
@@ -5819,6 +5822,28 @@ impl ServerState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// Forget status records of `pane_id` that no program took back itself. `forget` says whether
+    /// it changed anything.
+    fn drop_statuses(&mut self, pane_id: PaneId, forget: fn(&mut ProgramStatusStore) -> bool) {
+        let Some((sid, tab_id, effective)) = self.panes.get_mut(&pane_id).and_then(|p| {
+            forget(&mut p.status_store)
+                .then(|| (p.session_id, p.tab_id, p.status_store.effective_status()))
+        }) else {
+            return;
+        };
+        self.emit_session_event(sid, || WireEventKind::ProgramStatusChanged {
+            tab: tab_id,
+            pane: pane_id,
+            record_id: None,
+            cleared: true,
+            status: None,
+            effective: effective.map(Box::new),
+        });
+        self.broadcast_layout_and_frames(sid, false);
+        self.resolve_waiters();
+        self.flush_pending_mail_for_pane(pane_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14118,6 +14143,93 @@ mod tests {
                 if message.contains("MAX_FRAME_LEN")
         ));
         assert_eq!(read_frame_blocking(&mut wire).unwrap(), Some(ServerMsg::Ok));
+    }
+
+    #[test]
+    fn a_flood_of_reports_sends_one_layout_and_a_prompt_ends_the_status() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let pane = match rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "flood".to_string(),
+                cols: 40,
+                rows: 6,
+                cwd: None,
+                command: vec!["sh".into(), "-c".into(), "stty -echo; echo UP; cat".into()],
+                pinned: true,
+                hidden: false,
+            },
+        ) {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        srv.wait_capture_contains(pane, "UP");
+        let mut gui = srv.connect();
+        write_frame_blocking(
+            &mut gui,
+            &ClientMsg::Attach {
+                session: Some("flood".to_string()),
+                viewport: WireViewport::for_grid(40, 6, 10, 20),
+            },
+        )
+        .unwrap();
+        let state_of = |ctl: &mut UnixStream| match rpc(ctl, &ClientMsg::GetOverview) {
+            ServerMsg::OverviewUpdate(list) => list
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .flat_map(|t| &t.panes)
+                .find(|p| p.id == pane)
+                .and_then(|p| p.agent.as_ref().map(|a| (a.state, a.app.clone()))),
+            other => panic!("expected OverviewUpdate, got {}", other.name()),
+        };
+        let mut layouts_until = |needle: &str| {
+            let mut layouts = 0;
+            loop {
+                match read_frame_blocking::<_, ServerMsg>(&mut gui)
+                    .unwrap()
+                    .unwrap()
+                {
+                    ServerMsg::LayoutUpdate(_) => layouts += 1,
+                    ServerMsg::FrameUpdate(u) => {
+                        let seen = frame_text(&u).contains(needle);
+                        write_frame_blocking(&mut gui, &ClientMsg::FrameAck { seq: u.seq })
+                            .unwrap();
+                        if seen {
+                            return layouts;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        layouts_until("UP");
+        type_line(&mut ctl, pane, "ready");
+        layouts_until("ready");
+
+        // `cat` writes the line back in one go.
+        let report = "\x1b]7501;state=working:app=claude-code\x07";
+        type_line(&mut ctl, pane, &format!("{}FLOODED", report.repeat(90)));
+        let layouts = layouts_until("FLOODED");
+        assert!((1..=5).contains(&layouts), "{layouts} layouts");
+        assert_eq!(
+            state_of(&mut ctl),
+            Some((WireAgentState::Working, Some("claude-code".to_string())))
+        );
+
+        // The shell is back at its prompt: the program is gone, whatever it said last.
+        type_line(&mut ctl, pane, "\x1b]133;D;0\x07PROMPT");
+        layouts_until("PROMPT");
+        assert_eq!(state_of(&mut ctl), None);
+        type_line(
+            &mut ctl,
+            pane,
+            "\x1b]7501;state=done:app=claude-code\x07FINISHED",
+        );
+        layouts_until("FINISHED");
+        type_line(&mut ctl, pane, "\x1bcCLEAN");
+        layouts_until("CLEAN");
+        assert_eq!(state_of(&mut ctl), None);
     }
 
     #[test]

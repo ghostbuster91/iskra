@@ -141,6 +141,30 @@ impl ProgramStatusStore {
         None
     }
 
+    /// The command that reported here has ended: it neither works nor asks any more, and is not
+    /// there to be talked to. What it finished with stays. Returns whether anything changed.
+    pub fn command_ended(&mut self) -> bool {
+        let before = self.records.len();
+        self.records
+            .retain(|_, r| !matches!(r.state, WireAgentState::Working | WireAgentState::Waiting));
+        let mut changed = self.records.len() != before;
+        for record in self.records.values_mut() {
+            changed |= record.app.take().is_some();
+        }
+        if changed {
+            self.quiet_since_ms = None;
+        }
+        changed
+    }
+
+    /// Forget every record. Returns whether there was one.
+    pub fn clear(&mut self) -> bool {
+        let had = !self.records.is_empty();
+        self.records.clear();
+        self.quiet_since_ms = None;
+        had
+    }
+
     /// Whether [`Self::mark_stalled`] fired since the latest report.
     pub fn is_stalled(&self) -> bool {
         self.quiet_since_ms.is_some()
@@ -366,6 +390,32 @@ mod tests {
             store.effective_status().expect("waiting").state_since_ms,
             500
         );
+    }
+
+    #[test]
+    fn the_end_of_a_command_leaves_only_what_it_finished_with() {
+        let mut store = ProgramStatusStore::default();
+        let mut report = |id: &str, state| {
+            store.apply(
+                Some(id.to_string()),
+                Some(state),
+                None,
+                None,
+                Some("claude-code".to_string()),
+                None,
+                String::new(),
+                1,
+            );
+        };
+        report("a", WireAgentState::Working);
+        report("b", WireAgentState::Waiting);
+        report("c", WireAgentState::Done);
+        assert!(store.command_ended());
+        assert_eq!(store.effective_state(), Some(WireAgentState::Done));
+        assert_eq!(store.all_statuses().len(), 1);
+        assert!(!store.has_app(), "nobody is there to be talked to");
+        assert!(!store.command_ended());
+        assert!(store.clear() && !store.clear());
     }
 
     #[test]

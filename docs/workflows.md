@@ -55,6 +55,9 @@ session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wr
 
 - The `Notification` matchers matter. Claude Code also sends `idle_prompt` (idle, waiting for your next
   prompt) and auth notifications. An unfiltered hook would turn a `done` agent into `waiting`.
+- An agent that is killed or crashes reports nothing. With OSC 133 shell integration, the end of its
+  command drops what it left as `working` or `waiting`, and `done` and `error` stay. `reset` drops
+  everything the pane reported.
 - `PostToolUse` and `Stop` cover only what goes well. A tool that fails, a turn an API error ends and
   a turn you interrupt have events of their own; without them the pane stays `waiting` or `working`.
   A Claude Code too old to know one ignores it with a warning.
