@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -867,7 +867,7 @@ impl ServerState {
     }
 
     fn accept_client(&mut self, stream: UnixStream) -> io::Result<()> {
-        verify_client_peer_uid(&stream)?;
+        iskra_proto::peer::check_client(&stream)?;
         stream.set_nonblocking(true)?;
         tune_unix_socket_buffers(stream.as_raw_fd());
         let client_id = self.next_client_id;
@@ -8126,75 +8126,6 @@ pub fn run_server(
     run_server_with_config(socket_path, shutdown, shell_override, None)
 }
 
-fn verify_client_peer_uid(stream: &UnixStream) -> io::Result<()> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let euid = unsafe { libc::geteuid() };
-    if cred.uid != euid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "client peer uid {} does not match server uid {euid}",
-                cred.uid
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_private_socket_parent(parent: &Path) -> io::Result<()> {
-    if parent.as_os_str().is_empty() || parent == Path::new("/tmp") {
-        return Ok(());
-    }
-    match std::fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("socket parent {} is not a real directory", parent.display()),
-                ));
-            }
-            let euid = unsafe { libc::geteuid() };
-            if meta.uid() != euid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "socket parent {} is owned by uid {}, expected {euid}",
-                        parent.display(),
-                        meta.uid()
-                    ),
-                ));
-            }
-            // Tighten permissions if inside `/tmp` (fallback socket directory).
-            if parent.starts_with("/tmp") && (meta.mode() & 0o077) != 0 {
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent),
-        Err(e) => Err(e),
-    }
-}
-
 /// Bind `socket_path` and run the daemon with an optional `config_path` for initial theme,
 /// scrollback limit, shell, and `ClientMsg::ReloadConfig`.
 pub fn run_server_with_config(
@@ -8222,7 +8153,7 @@ pub fn run_server_with_options(
     options: ServerOptions,
 ) -> io::Result<()> {
     if let Some(parent) = socket_path.parent() {
-        ensure_private_socket_parent(parent)?;
+        iskra_proto::peer::private_dir(parent)?;
     }
 
     // Serialize daemon startup for `socket_path` via an exclusive non-blocking `flock` so two

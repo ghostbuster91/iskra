@@ -35,6 +35,7 @@ use iskra_config::{
     default_config_toml, format_hex_rgb, shadowed_config_warning, split_shell_words,
 };
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
+use iskra_proto::peer::connect_own;
 use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind,
@@ -75,8 +76,8 @@ fn parse_wait_states(spec: &str, flag: &str) -> (Vec<WireAgentState>, bool) {
 }
 
 pub(crate) fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
+    let mut stream =
+        connect_own(socket).map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
     write_frame_blocking(
         &mut stream,
         &ClientMsg::Hello {

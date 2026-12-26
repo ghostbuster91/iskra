@@ -9,6 +9,7 @@ use std::time::Duration;
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::logs;
+use iskra_proto::peer::connect_own;
 use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
 use iskra_proto::spawn::SpawnServer;
 use iskra_proto::{
@@ -32,14 +33,15 @@ impl ServerClient {
     /// process if none is currently listening.
     pub fn connect_or_spawn(socket_path: &Path) -> io::Result<Self> {
         let debug_ipc = IpcDebug::from_env();
-        let (stream, spawned) = match UnixStream::connect(socket_path) {
+        let (stream, spawned) = match connect_own(socket_path) {
             Ok(s) => (s, false),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
             Err(_) => {
                 let bin = find_sibling_binary("iskra-server");
                 let s = SpawnServer::new(&bin, socket_path)
                     .inherit_stderr(logs::stderr_kept())
                     .timeout(Duration::from_secs(3))
-                    .spawn_and_wait(|| UnixStream::connect(socket_path))
+                    .spawn_and_wait(|| connect_own(socket_path))
                     .map_err(|e| e.into_io_error())?;
                 (s, true)
             }
@@ -49,7 +51,7 @@ impl ServerClient {
 
     /// Connect to an `iskra-server` that is already listening at `socket_path`.
     pub fn connect(socket_path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket_path)?;
+        let stream = connect_own(socket_path)?;
         Self::from_stream(stream, socket_path, false, IpcDebug::from_env())
     }
 

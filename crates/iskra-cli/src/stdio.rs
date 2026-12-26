@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iskra_proto::peer::connect_own;
 use iskra_proto::spawn::SpawnServer;
 
 use crate::find_sibling_binary;
@@ -47,14 +48,16 @@ pub(crate) fn run_stdio(default_socket: &Path, args: &[String]) -> Result<(), St
 }
 
 fn connect_or_spawn_server(socket_path: &Path, auto_spawn: bool) -> Result<UnixStream, String> {
-    match UnixStream::connect(socket_path) {
+    match connect_own(socket_path) {
         Ok(s) => Ok(s),
-        Err(e) if !auto_spawn => Err(format!("cannot connect to {}: {e}", socket_path.display())),
+        Err(e) if !auto_spawn || e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(format!("cannot connect to {}: {e}", socket_path.display()))
+        }
         Err(_) => {
             let bin = find_sibling_binary("iskra-server");
             let stream = SpawnServer::new(&bin, socket_path)
                 .timeout(Duration::from_secs(3))
-                .spawn_and_wait(|| UnixStream::connect(socket_path))
+                .spawn_and_wait(|| connect_own(socket_path))
                 .map_err(|e| e.to_string())?;
             crate::send_lua_server_config(socket_path);
             Ok(stream)

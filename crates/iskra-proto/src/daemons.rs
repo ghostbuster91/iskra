@@ -171,29 +171,11 @@ fn ask(
     }
 }
 
-/// The pid of the process listening on the other end, from `SO_PEERCRED`.
+/// The pid of the process listening on the other end, if it is one of this user's.
 fn peer_pid(stream: &UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes and `len` holds `cred`'s size, as
-    // `getsockopt(SO_PEERCRED)` requires; the fd is open for the life of `stream`.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
-    (rc == 0 && cred.pid > 0 && cred.uid == euid).then(|| cred.pid.unsigned_abs())
+    crate::peer::check_client(stream).ok()?;
+    let pid = crate::peer::credentials(stream).ok()?.pid;
+    (pid > 0).then(|| pid.unsigned_abs())
 }
 
 /// Daemons other than the one at `current` that still hold sessions, worth telling the user about.

@@ -19,6 +19,7 @@ pub mod debug;
 pub mod framing;
 pub mod logs;
 pub mod pane_caps;
+pub mod peer;
 pub mod remote;
 pub mod rows_blob;
 pub mod spawn;

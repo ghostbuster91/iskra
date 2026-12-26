@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use iskra_proto::peer::private_dir;
 use iskra_proto::remote::{
     self, ENV_REMOTE, ENV_REMOTE_BIN, ENV_REMOTE_CONTROL, ENV_SSH, EnsuredServer, RemoteTarget,
 };
@@ -404,11 +405,11 @@ pub(crate) fn target_for(
     remote_bin: String,
 ) -> Result<(RemoteTarget, PathBuf), String> {
     let dir = remote::remote_dir();
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Whoever owns the directory can answer for the host.
+    dir.parent()
+        .map_or(Ok(()), private_dir)
+        .and_then(|()| private_dir(&dir))
+        .map_err(|e| format!("cannot use {}: {e}", dir.display()))?;
     let (local, control) = remote::remote_paths(&dir, host);
     let target = RemoteTarget {
         host: host.to_string(),
