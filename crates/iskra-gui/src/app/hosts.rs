@@ -19,6 +19,7 @@ use super::{
 };
 use crate::agent_cli::CliRunner;
 use crate::client::ServerClient;
+use crate::inbox::InboxInputMode;
 use crate::palette::ModalOrigin;
 use crate::platform::PlatformEffect;
 use crate::servers::{LinkState, ServerId, TunnelError, TunnelReady, retry_delay};
@@ -1247,11 +1248,22 @@ impl AppCore {
         let badge_changed = badge != self.inbox_badge_count;
         self.inbox_badge_count = badge;
         if let Some(inbox) = self.inbox.as_mut() {
-            inbox.apply_snapshots(
+            let answering = matches!(
+                inbox.mode,
+                InboxInputMode::AnswerText { .. } | InboxInputMode::ReplyMail { .. }
+            );
+            let still_there = inbox.apply_snapshots(
                 self.servers
                     .iter()
                     .filter_map(|s| Some((s.id, s.prefix(), s.inbox.as_ref()?))),
             );
+            if answering && !still_there {
+                self.show_toast(
+                    "Answer not sent",
+                    "what you were answering is gone",
+                    Duration::from_millis(2600),
+                );
+            }
             self.refresh_reply_preview(false);
             self.request_redraw();
         } else if badge_changed {

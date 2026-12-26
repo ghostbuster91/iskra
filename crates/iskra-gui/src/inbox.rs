@@ -4,6 +4,8 @@
 //!
 //! Pure state machine with zero I/O or Wayland dependencies.
 
+use std::time::{Duration, Instant};
+
 use iskra_config::{ApprovalKey, Config};
 use iskra_proto::{
     AttentionItem, MailId, PaneId, QuestionId, WireAgentState, WireBlockedKind, WireHumanQuestion,
@@ -20,6 +22,9 @@ use crate::sidebar::preview_lines;
 pub const INBOX_PREVIEW_LINES: usize = 8;
 
 const MAX_REPLY_CHARS: usize = 4096;
+
+/// No key for this long means the user has stopped typing.
+const INPUT_SETTLE: Duration = Duration::from_millis(1000);
 
 /// Stable identity of one row in the Inbox, used to keep selection anchored across refreshes,
 /// within its server.
@@ -224,6 +229,9 @@ pub struct InboxState {
     pub preview: Option<((ServerId, PaneId), Vec<String>)>,
     /// True before the first `WireInboxSnapshot` arrives from a server.
     pub loading: bool,
+    /// Text input ended by itself: keys that act on an item are ignored until this time, and
+    /// each one typed moves it.
+    settle_until: Option<Instant>,
 }
 
 impl Default for InboxState {
@@ -240,6 +248,7 @@ impl InboxState {
             selected_option: 0,
             mode: InboxInputMode::Browse,
             preview: None,
+            settle_until: None,
             loading: true,
         }
     }
@@ -280,11 +289,11 @@ impl InboxState {
 
     /// Replace the items with the merge of each server's latest snapshot (its id, its host when
     /// it is not the window's own, and what it answered), keeping the selection and cancelling
-    /// any input mode whose target vanished or changed state.
+    /// any input mode whose target vanished or changed state. Returns `false` if it did that.
     pub fn apply_snapshots<'a>(
         &mut self,
         parts: impl IntoIterator<Item = (ServerId, Option<&'a str>, &'a WireInboxSnapshot)>,
-    ) {
+    ) -> bool {
         let prev_key = self.selected_entry().map(InboxEntry::key);
         let mut items = Vec::new();
         for (server, host, snap) in parts {
@@ -362,8 +371,28 @@ impl InboxState {
             }),
         };
         if !still_there {
-            self.mode = InboxInputMode::Browse;
+            self.input_ended();
         }
+        still_there
+    }
+
+    /// What was being answered is gone, maybe in the middle of a word. The rest of it must not
+    /// approve or dismiss whatever is selected now.
+    pub fn input_ended(&mut self) {
+        self.mode = InboxInputMode::Browse;
+        self.settle_until = Some(Instant::now() + INPUT_SETTLE);
+    }
+
+    /// Whether holding this key down goes on doing what it does: moving and typing, but not
+    /// approving or dismissing one item after another.
+    pub fn repeats(&self, key: Key, utf8: Option<&str>, mods: &InputMods) -> bool {
+        !matches!(self.mode, InboxInputMode::Browse)
+            || matches!(
+                key,
+                Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight | Key::Tab
+            )
+            || (mods.ctrl && matches!(key, Key::KeyN | Key::KeyP))
+            || (!mods.ctrl && !mods.alt && !mods.logo && matches!(utf8, Some("j" | "k")))
     }
 
     /// `raw_text` was captured from `pane` of `server`: show it if that pane is highlighted.
@@ -441,6 +470,17 @@ impl InboxState {
         }
 
         // 3. Browse mode.
+        if let Some(until) = self.settle_until {
+            let now = Instant::now();
+            if now < until && !matches!(key, Key::Escape | Key::ArrowDown | Key::ArrowUp) {
+                self.settle_until = Some(now + INPUT_SETTLE);
+                return InboxCommand::None;
+            }
+            self.settle_until = None;
+            if now < until && key == Key::Escape {
+                return InboxCommand::Redraw;
+            }
+        }
         if key == Key::Escape {
             return InboxCommand::Close;
         }
@@ -983,5 +1023,57 @@ mod tests {
         );
         inbox.apply_snapshots([(remote, Some("box"), &remote_snap)]);
         assert_eq!(inbox.mode, InboxInputMode::Browse);
+    }
+
+    /// The question goes away in the middle of the answer: the rest of the typing must not
+    /// approve the agent that is selected instead.
+    #[test]
+    fn typing_goes_nowhere_when_what_it_answered_is_gone() {
+        let question = WireHumanQuestion {
+            id: QuestionId(3),
+            pane: Some(PaneId(4)),
+            session: None,
+            session_name: None,
+            tab_name: None,
+            app: None,
+            title: None,
+            question: "Name?".to_string(),
+            options: vec![],
+            allow_custom: true,
+            created_at_ms: 500,
+        };
+        let mut snap = WireInboxSnapshot {
+            attention: vec![sample_waiting(2, "claude-code", 100)],
+            questions: vec![question],
+            mail: vec![],
+        };
+        let mut inbox = InboxState::new();
+        assert!(inbox.apply_snapshots([(ServerId::HOME, None, &snap)]));
+        let (cfg, mods) = (Config::default(), InputMods::default());
+        inbox.select_index(1);
+        inbox.handle_key(Key::Enter, None, &mods, &cfg);
+        assert!(matches!(inbox.mode, InboxInputMode::AnswerText { .. }));
+        inbox.handle_key(Key::KeyB, Some("b"), &mods, &cfg);
+
+        snap.questions.clear();
+        assert!(!inbox.apply_snapshots([(ServerId::HOME, None, &snap)]));
+        for (key, text) in [(Key::KeyA, "a"), (Key::KeyN, "n"), (Key::KeyQ, "q")] {
+            assert_eq!(
+                inbox.handle_key(key, Some(text), &mods, &cfg),
+                InboxCommand::None
+            );
+        }
+        // After a pause the keys act on the selected item again.
+        inbox.settle_until = Some(Instant::now());
+        assert!(matches!(
+            inbox.handle_key(Key::KeyA, Some("a"), &mods, &cfg),
+            InboxCommand::ApproveWaiting { .. }
+        ));
+
+        // Holding a key moves through the list, and does not approve all of it.
+        assert!(inbox.repeats(Key::KeyJ, Some("j"), &mods));
+        for (key, text) in [(Key::KeyA, "a"), (Key::KeyD, "d"), (Key::Enter, "\r")] {
+            assert!(!inbox.repeats(key, Some(text), &mods));
+        }
     }
 }

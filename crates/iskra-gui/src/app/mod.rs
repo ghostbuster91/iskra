@@ -4539,6 +4539,14 @@ impl AppCore {
         if is_modifier_key(event.key) {
             return;
         }
+        if action == WireKeyAction::Repeat
+            && self
+                .inbox
+                .as_ref()
+                .is_some_and(|i| !i.repeats(event.key, event.utf8.as_deref(), &self.modifiers))
+        {
+            return;
+        }
         let Some(cmd) = self.inbox.as_mut().map(|inbox| {
             inbox.handle_key(
                 event.key,
@@ -4874,7 +4882,7 @@ impl AppCore {
                         crate::inbox::InboxInputMode::ReplyWaiting { .. }
                     )
                 {
-                    inbox.mode = crate::inbox::InboxInputMode::Browse;
+                    inbox.input_ended();
                 }
                 self.show_toast(
                     "Reply not sent",
@@ -4890,7 +4898,7 @@ impl AppCore {
                         crate::inbox::InboxInputMode::ReplyWaiting { .. }
                     )
                 {
-                    inbox.mode = crate::inbox::InboxInputMode::Browse;
+                    inbox.input_ended();
                 }
                 self.show_toast(
                     "Reply not sent",
