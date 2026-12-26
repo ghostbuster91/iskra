@@ -65,6 +65,7 @@ Keys other than the letters `a` to `z` and digits go by these names, in `leader`
 | `V` | Review Changes in a Separate Agent Split |
 | `X` | Hand Off Agent Session to Another Agent |
 | `M` | Merge / Finish Current Worktree (`iskra wt finish`) |
+| `t` | Show / Hide [Time Marks](workflows.md#time-marks): when each command ran |
 | `b` / `B` | Toggle / Focus Sidebar |
 | `:` | Command Palette |
 | `[` | Vi Copy Mode |
@@ -80,3 +81,9 @@ Keys other than the letters `a` to `z` and digits go by these names, in `leader`
 default key; bind them under `[keys.leader_bindings]` or `[keys.direct]` to use them often, or run
 `iskra connect-host <host>` / `iskra disconnect-host <host>` in a shell. See
 [workflows §6.1](workflows.md#61-several-hosts-in-one-window).
+
+## History Search
+
+`Ctrl+R` in zsh is a key of the shell, not of iskra: it opens the
+[search of your commands](workflows.md#history-of-commands). The keys inside it are set under
+`[history.keys]`.

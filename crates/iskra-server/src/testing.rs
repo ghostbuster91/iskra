@@ -19,9 +19,39 @@ use iskra_proto::{ClientMsg, PROTOCOL_VERSION, PaneId, ServerMsg, WireFrameUpdat
 use crate::server::{ServerOptions, run_server_with_options};
 
 /// How long [`TestServer::connect`] and [`wait_until`] wait before failing the test.
-pub const WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Long: with many tests at once a zsh that sets up its completion needs seconds to start.
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
+static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
+
+/// A home directory for the shells of a test, removed when dropped.
+pub struct TestHome(PathBuf);
+
+impl TestHome {
+    /// A home holding `files`: paths below it, and their contents.
+    pub fn with(files: &[(&str, &str)]) -> Self {
+        let n = NEXT_HOME.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("iskra-home-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, contents) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("below home")).expect("create home");
+            std::fs::write(&path, contents).expect("write startup file");
+        }
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// A running `iskra-server` with `/bin/sh` panes and the default configuration.
 ///
@@ -32,6 +62,8 @@ static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
 pub struct TestServer {
     dir: PathBuf,
     socket: PathBuf,
+    shell: String,
+    config: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -39,22 +71,47 @@ pub struct TestServer {
 impl TestServer {
     /// Start a server with the default configuration.
     pub fn start() -> Self {
-        Self::spawn(None)
+        Self::spawn(None, "/bin/sh")
+    }
+
+    /// Start a server whose panes run the real zsh with `toml` as the server's config file and
+    /// `home` as the shell's `$HOME`, so that it reads no startup file (and writes no history) of
+    /// whoever runs the test. Of the system's files only `/etc/zshenv` is read.
+    pub fn start_with_zsh(home: &TestHome, toml: &str) -> Self {
+        Self::spawn_with_zsh(home, ("config.toml", toml))
+    }
+
+    /// [`Self::start_with_zsh`] with an empty `config.lua`, as [`Self::start_with_lua_config`].
+    pub fn start_with_zsh_and_lua_config(home: &TestHome) -> Self {
+        Self::spawn_with_zsh(home, ("config.lua", "return {}"))
+    }
+
+    fn spawn_with_zsh(home: &TestHome, config: (&str, &str)) -> Self {
+        let shell = home.path().join("bin/zsh");
+        std::fs::create_dir_all(home.path().join("bin")).expect("create bin");
+        write_script(
+            &shell,
+            &format!(
+                "#!/bin/sh\nHOME='{}' exec zsh -o no_global_rcs \"$@\"\n",
+                home.path().display()
+            ),
+        );
+        Self::spawn(Some(config), shell.to_str().expect("UTF-8 temp dir"))
     }
 
     /// Start a server whose config file ([`Self::config_path`]) holds `toml`.
     pub fn start_with_config(toml: &str) -> Self {
-        Self::spawn(Some(("config.toml", toml)))
+        Self::spawn(Some(("config.toml", toml)), "/bin/sh")
     }
 
     /// Start a server told to use a `config.lua` holding `lua`, as a daemon iskra-gui starts
     /// for a Lua user is. It never evaluates it: it starts with the defaults, and a client sends
     /// the settings (ADR-0022).
     pub fn start_with_lua_config(lua: &str) -> Self {
-        Self::spawn(Some(("config.lua", lua)))
+        Self::spawn(Some(("config.lua", lua)), "/bin/sh")
     }
 
-    fn spawn(config: Option<(&str, &str)>) -> Self {
+    fn spawn(config: Option<(&str, &str)>, shell: &str) -> Self {
         let n = NEXT_SERVER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("iskra-test-{}-{n}", std::process::id()));
         // Left over from an earlier process that had the same pid.
@@ -71,33 +128,86 @@ impl TestServer {
             path
         });
 
-        let options = ServerOptions {
-            shell_override: Some("/bin/sh".to_string()),
-            config_path,
-            runtime_dir: Some(dir.clone()),
-            home: Some(dir.clone()),
-            stderr_log: None,
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let thread = std::thread::spawn({
-            let socket = socket.clone();
-            let shutdown = shutdown.clone();
-            move || {
-                run_server_with_options(&socket, shutdown, options).expect("run_server");
-            }
-        });
-        let server = Self {
+        let mut server = Self {
             dir,
             socket,
-            shutdown,
-            thread: Some(thread),
+            shell: shell.to_string(),
+            config: config_path,
+            shutdown: Arc::default(),
+            thread: None,
         };
+        server.launch();
+        server
+    }
+
+    fn launch(&mut self) {
+        let options = {
+            let (shell, config, dir) = (self.shell.clone(), self.config.clone(), self.dir.clone());
+            let saved_sessions = self.saved_sessions_path();
+            let history = self.history_path();
+            move || ServerOptions {
+                shell_override: Some(shell.clone()),
+                config_path: config.clone(),
+                runtime_dir: Some(dir.clone()),
+                home: Some(dir.clone()),
+                stderr_log: None,
+                saved_sessions: Some(saved_sessions.clone()),
+                history: Some(history.clone()),
+            }
+        };
+        self.shutdown = Arc::new(AtomicBool::new(false));
+        self.thread = Some(std::thread::spawn({
+            let socket = self.socket.clone();
+            let shutdown = self.shutdown.clone();
+            move || {
+                let deadline = Instant::now() + WAIT_TIMEOUT;
+                loop {
+                    match run_server_with_options(&socket, shutdown.clone(), options()) {
+                        // After a restart: a pane that another test's server is starting in this
+                        // process has a copy of the last server's lock until its `exec`.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AddrInUse
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        ended => return ended.expect("run_server"),
+                    }
+                }
+            }
+        }));
         // CLI code under test connects once and does not wait for a server to come up.
         wait_until("server socket to accept connections", || {
-            server.assert_running();
-            UnixStream::connect(&server.socket).ok()
+            self.assert_running();
+            UnixStream::connect(&self.socket).ok()
         });
-        server
+    }
+
+    /// Stop the server as `SIGTERM` does and wait for it to end, with its directory kept.
+    pub fn shut_down(&mut self) {
+        self.stop();
+        if let Some(Err(panic)) = self.thread.take().map(JoinHandle::join) {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Stop the server and start another in the same directory, as after a reboot.
+    pub fn restart(&mut self) {
+        if self.thread.is_some() {
+            self.shut_down();
+        }
+        self.launch();
+    }
+
+    /// Where the server saves its sessions.
+    pub fn saved_sessions_path(&self) -> PathBuf {
+        let file = iskra_proto::daemons::saved_sessions_file_name(&self.socket);
+        self.dir.join("sessions").join(file)
+    }
+
+    /// The database the server keeps the history of shell commands in.
+    pub fn history_path(&self) -> PathBuf {
+        self.dir.join("history.db")
     }
 
     /// The server's private directory. It doubles as the runtime directory and home the server

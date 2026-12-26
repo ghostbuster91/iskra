@@ -482,6 +482,16 @@ impl AppCore {
             self.modal = None;
             self.request_redraw();
         }
+        // What the shown server asked for: its answer has nowhere to go.
+        if server == self.servers.shown
+            && matches!(
+                self.modal.as_ref().map(|m| &m.origin),
+                Some(ModalOrigin::Remote(_))
+            )
+        {
+            self.modal = None;
+            self.request_redraw();
+        }
         if self.preview_captured.is_some_and(|((s, _), _)| s == server) {
             self.preview_captured = None;
         }
@@ -534,10 +544,16 @@ impl AppCore {
             | PendingRequest::Close(s, _)
             | PendingRequest::SwitchSession(s)
             | PendingRequest::SpawnCommand(s)
-            | PendingRequest::SetSessionCwd(s) => *s != server,
+            | PendingRequest::SetSessionCwd(s)
+            | PendingRequest::SearchHistory(s, _)
+            | PendingRequest::DeleteFromHistory(s, _)
+            | PendingRequest::HistorySplit { server: s, .. } => *s != server,
             PendingRequest::Open(id, _) => self.open_flows.contains_key(id),
             _ => true,
         });
+        // A search does not wait for it.
+        self.ask_history();
+        self.request_redraw();
     }
 
     /// `iskra remote <host> --detach --batch` finished for `server`: connect to its forward, or
@@ -1139,6 +1155,7 @@ impl AppCore {
         self.pane_scrollbars.clear();
         self.pane_mouse_tracking.clear();
         self.pane_placements.clear();
+        self.pane_command_times.clear();
         self.images.clear();
         self.reply_notes.clear();
         self.notes_sending.clear();

@@ -50,7 +50,8 @@ in
       description = ''
         Source the zsh integration (OSC 133 prompt marks and OSC 7 cwd) in interactive shells.
         It powers prompt jumps, `iskra capture --last-output`, command-finished events and tab
-        names. Other terminals that speak OSC 133 / OSC 7 benefit too.
+        names. iskra already loads it into the zsh of its own panes; this covers every other one:
+        a login over ssh, `exec zsh`, and other terminals that speak OSC 133 / OSC 7.
       '';
     };
 

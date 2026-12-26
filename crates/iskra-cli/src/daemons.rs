@@ -379,6 +379,16 @@ fn stop_targets(
     targets
 }
 
+/// Remove what a daemon that was to be stopped has left.
+fn forget(socket: &Path) {
+    // One from before v60 ends on SIGTERM without unlinking its socket.
+    let _ = std::fs::remove_file(socket);
+    // Its sessions were to end, so the next daemon must not bring them back.
+    if let Some(saved) = iskra_proto::daemons::saved_sessions_path(socket) {
+        let _ = std::fs::remove_file(saved);
+    }
+}
+
 fn stop(target: &str, yes: bool, current: &Path) {
     let probes = all(current);
     let doomed = resolve_stop(target, &probes, current, is_iskra_server)
@@ -422,7 +432,7 @@ fn stop(target: &str, yes: bool, current: &Path) {
         // and its pid been recycled by an unrelated process.
         match probe(&p.socket, p.version, PROBE_TIMEOUT) {
             DaemonState::Dead => {
-                let _ = std::fs::remove_file(&p.socket);
+                forget(&p.socket);
                 println!("iskra-server v{} (pid {pid}) already exited", p.version);
                 continue;
             }
@@ -458,8 +468,7 @@ fn stop(target: &str, yes: bool, current: &Path) {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // SIGTERM ends the daemon without unlinking its socket.
-        let _ = std::fs::remove_file(&p.socket);
+        forget(&p.socket);
         if already_gone {
             println!("iskra-server v{} (pid {pid}) already exited", p.version);
         } else {

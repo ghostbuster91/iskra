@@ -36,6 +36,17 @@ impl SplitNode {
         Self::Leaf(pane)
     }
 
+    /// Two subtrees side by side, `first` taking `ratio` of the space.
+    pub fn split_of(axis: SplitAxis, ratio: f32, first: Self, second: Self) -> Self {
+        let ratio = if ratio.is_finite() { ratio } else { 0.5 };
+        Self::Split {
+            axis,
+            ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
     pub fn contains(&self, pane: PaneId) -> bool {
         match self {
             Self::Leaf(id) => *id == pane,

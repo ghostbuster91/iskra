@@ -21,6 +21,7 @@ pub mod framing;
 pub mod logs;
 pub mod pane_caps;
 pub mod peer;
+pub mod process;
 pub mod remote;
 pub mod rows_blob;
 pub mod spawn;
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 73;
+pub const PROTOCOL_VERSION: u32 = 74;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,6 +197,16 @@ pub struct WireAgentSession {
     pub transcript: Option<String>,
     /// Working directory the agent reported for the session.
     pub cwd: Option<String>,
+}
+
+/// A step in the life of the conversation in a pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireAgentReport {
+    /// It runs now, in place of the one before.
+    Started(WireAgentSession),
+    /// The user ended the one with this id, or whichever there is. Nothing happens when the pane
+    /// already runs another.
+    Ended { id: Option<String> },
 }
 
 impl WireAgentSession {
@@ -811,12 +822,19 @@ pub struct WireServerConfig {
     pub scrollback_lines: u64,
     /// The shell new panes run; `None` is the user's login shell.
     pub shell: Option<String>,
+    /// `[terminal] shell_integration`: load iskra's integration into the shells of new panes.
+    pub shell_integration: bool,
+    /// `[terminal] restore_sessions`: save the sessions, and open them again at the next start.
+    pub restore_sessions: bool,
     pub new_tab_cwd: WireNewTabCwd,
     /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left to `1..=N`.
     pub renumber_tabs: bool,
     pub graphics: WireGraphicsConfig,
     /// `[agents] stall_after`; `None` turns stall detection off.
     pub stall_after_ms: Option<u64>,
+    /// `[history]`: whether commands are recorded, and the patterns of those that are not.
+    pub history_enabled: bool,
+    pub history_ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1324,6 +1342,58 @@ pub struct WireFrameUpdate {
     /// Always `Some` when `full` is `true`. Every referenced image is delivered via
     /// `ServerMsg::ImageData` before the update that first references it.
     pub placements: Option<Vec<WirePlacement>>,
+    /// When the shell commands visible in this pane's viewport ran, newest first, as far as the
+    /// shell marks them (`OSC 133`). `None` and `Some(vec![])` as for `placements`.
+    pub command_times: Option<Vec<WireCommandTime>>,
+}
+
+/// When a shell command ran, for the row its prompt starts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCommandTime {
+    /// Viewport row.
+    pub row: u16,
+    /// Rows from there to the end of what was typed, as they were when the command started.
+    pub rows: u16,
+    /// Rows of it above the viewport: `row` is then the viewport's first. Such a command is only
+    /// sent when it failed, for its mark.
+    pub above: u16,
+    /// Unix time in milliseconds, on the server's clock.
+    pub started_ms: u64,
+    pub outcome: WireCommandOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireCommandOutcome {
+    Running,
+    Finished {
+        duration_ms: u64,
+        exit_code: Option<i32>,
+    },
+    /// The shell came back to a prompt without saying how the command ended.
+    Unknown,
+}
+
+fn is_failure(exit_code: i32) -> bool {
+    const INTERRUPTED: i32 = 128 + 2;
+    const SUSPENDED: i32 = 128 + 20;
+    ![0, INTERRUPTED, SUSPENDED].contains(&exit_code)
+}
+
+impl WireCommandOutcome {
+    /// Whether the command failed: it ended with an exit code other than 0, and not because the
+    /// user pressed Ctrl+C or Ctrl+Z.
+    pub fn failed(self) -> bool {
+        matches!(self, Self::Finished { exit_code: Some(code), .. } if is_failure(code))
+    }
+}
+
+/// What a jump through a pane's history stops at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireJumpStop {
+    /// OSC 133 prompts and agent turn starts.
+    Prompt,
+    /// Commands that failed ([`WireCommandOutcome::failed`]).
+    FailedCommand,
 }
 
 /// Maximum pixel payload bytes carried by a single `ServerMsg::ImageData` chunk.
@@ -1592,6 +1662,18 @@ pub enum WireUiPromptKind {
         allow_custom: bool,
         multi: bool,
     },
+    /// Search of the command history (ADR-0038), asked for by the shell of `pane`. The value
+    /// submitted is the command to put on its line.
+    History {
+        pane: PaneId,
+        /// The one `pane` is in.
+        session: String,
+        /// The shell's directory, and the project it is in.
+        dir: String,
+        project: Option<String>,
+        /// What is on the line.
+        words: String,
+    },
 }
 
 /// Outcome of a native GPU UI prompt returned from GUI -> Server -> CLI caller.
@@ -1668,6 +1750,12 @@ pub enum ClientMsg {
         pane: PaneId,
         row: u64,
     },
+    /// Scroll to the prompt of a command by its [`WireRunOutput::run`]. The view stays where it is
+    /// if that row is gone.
+    ScrollToRun {
+        pane: PaneId,
+        run: String,
+    },
     /// Search the pane's full scrollback + active screen for `query`.
     /// `case_sensitive: None` selects smart-case.
     SearchScrollback {
@@ -1687,10 +1775,10 @@ pub enum ClientMsg {
         end_col: u16,
         mode: WireSelectionMode,
     },
-    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) OSC 133 semantic prompt or
-    /// agent turn start.
-    JumpPrompt {
+    /// Jump viewport to previous (`delta < 0`) or next (`delta > 0`) `stop`.
+    JumpTo {
         pane: PaneId,
+        stop: WireJumpStop,
         delta: isize,
     },
     /// Locate (and optionally extract) an OSC 133 command's output range or an agent turn.
@@ -1954,11 +2042,15 @@ pub enum ClientMsg {
     DisplayRefresh {
         millihertz: u32,
     },
-    /// Set, replace or clear (`session: None`) the agent conversation a pane runs
-    /// (`iskra set-agent-session`). Replies `Ok`, or `Error` for an unknown pane or invalid record.
+    /// Report the agent conversation a pane runs (`iskra set-agent-session`). Replies `Ok`, or
+    /// `Error` for an unknown pane, an invalid record, or an agent that is not the pane's.
     SetAgentSession {
         pane: PaneId,
-        session: Option<WireAgentSession>,
+        report: WireAgentReport,
+        /// The agent's process. It must have the pane's terminal. Without one the report is
+        /// refused while an agent that named itself runs, and is not kept for a restart
+        /// (ADR-0037).
+        owner: Option<u32>,
     },
     /// Report an agent turn step for a pane (`iskra set-turn`). Replies `Ok`, or `Error` for an
     /// unknown pane or invalid `app`.
@@ -2111,11 +2203,11 @@ pub enum WireRequest {
     /// [`WireReply::ExtractedText`], or `Error` when the pane was listed again since, a command's
     /// output has left scrollback or the pane was resized, or a reply is no longer kept.
     ExtractCommandOutput { pane: PaneId, list: u64, index: u32 },
-    /// The row of the `delta`-th OSC 133 prompt or agent turn start above (`delta < 0`) or below
-    /// `from_row`, or the furthest one there is. Nothing scrolls. Answered with
-    /// [`WireReply::PromptRow`].
-    FindPrompt {
+    /// The row of the `delta`-th `stop` above (`delta < 0`) or below `from_row`, or the furthest
+    /// one there is. Nothing scrolls. Answered with [`WireReply::StopRow`].
+    FindStop {
         pane: PaneId,
+        stop: WireJumpStop,
         from_row: u64,
         delta: isize,
     },
@@ -2293,6 +2385,137 @@ pub enum WireRequest {
         method: String,
         params_json: String,
     },
+    /// The conversation `pane` had before the daemon was started again, for `iskra resume`. It is
+    /// given out once. Answered with [`WireReply::AgentSession`] or `Error`.
+    TakeRestoredAgentSession { pane: PaneId },
+    /// Find commands in the history the daemon keeps (ADR-0038). Answered with
+    /// [`WireReply::History`] or `Error`.
+    SearchHistory(WireHistoryQuery),
+    /// Take over a `.zsh_history` or the database of zsh-histdb at this absolute path. Answered
+    /// with [`WireReply::HistoryImported`] or `Error`.
+    ImportHistory { path: String },
+    /// Delete every run of exactly this command. Answered with [`WireReply::HistoryDeleted`] or
+    /// `Error`.
+    DeleteFromHistory { text: String },
+}
+
+/// Which commands of the history to look at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireHistoryScope {
+    Everything,
+    /// The project this directory is in, all worktrees of its repository. The directory itself
+    /// when it is in none.
+    ProjectOf(String),
+    /// A directory and what is below it.
+    Dir(String),
+    Session(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHistoryQuery {
+    /// Words that all have to match, as in the command palette.
+    pub words: String,
+    pub scope: WireHistoryScope,
+    /// Only runs that failed.
+    pub failed: bool,
+    /// Every run by itself, not one entry for each command.
+    pub every_run: bool,
+    pub limit: u32,
+}
+
+/// A command in the history. What is `None` is not known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHistoryEntry {
+    pub text: String,
+    /// The name of the machine it ran on.
+    pub host: String,
+    pub dir: Option<String>,
+    pub project: Option<String>,
+    pub session: Option<String>,
+    /// Milliseconds since 1970.
+    pub started_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub exit: Option<i32>,
+    /// How many of the runs looked at were of this command. The rest is about the latest one.
+    pub runs: u32,
+    /// Comparable with those of other daemons.
+    pub score: i32,
+    /// Where the output of that run still is.
+    pub output: Option<WireRunOutput>,
+}
+
+impl WireHistoryEntry {
+    /// The command on one line, with nothing in it a terminal would act on.
+    pub fn one_line(&self) -> String {
+        visible(&self.text).collect()
+    }
+
+    /// Whether the run failed, as [`WireCommandOutcome::failed`] says.
+    pub fn failed(&self) -> bool {
+        self.exit.is_some_and(is_failure)
+    }
+
+    /// How long ago the run started, as `3h`, or `now`.
+    pub fn age(&self, now_ms: i64) -> Option<String> {
+        let ago = now_ms.saturating_sub(self.started_ms?);
+        Some(if ago < 1000 {
+            "now".to_string()
+        } else {
+            in_one_unit(ago)
+        })
+    }
+
+    /// How long it took, as `850ms`.
+    pub fn took(&self) -> Option<String> {
+        self.duration_ms.map(in_one_unit)
+    }
+}
+
+/// `text` with its control characters escaped.
+pub fn visible(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(|c| {
+        let escaped = c.is_control().then(|| c.escape_default());
+        let plain = (!c.is_control()).then_some(c);
+        escaped.into_iter().flatten().chain(plain)
+    })
+}
+
+/// `850ms`, `12s`, `5m`, `3h`, `40d`.
+fn in_one_unit(ms: i64) -> String {
+    // Another daemon can send any number.
+    let ms = ms.max(0);
+    let seconds = ms / 1000;
+    match seconds {
+        0 => format!("{ms}ms"),
+        1..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+/// The output of a run of a command, in the scrollback of a pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRunOutput {
+    /// The session the pane is in now.
+    pub session: String,
+    pub pane: PaneId,
+    /// The run, for [`ClientMsg::ScrollToRun`].
+    pub run: String,
+}
+
+/// What became of the runs of an imported history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHistoryImport {
+    pub added: u64,
+    /// Were there, and got the directory and the outcome they did not have.
+    pub completed: u64,
+    /// Were there already.
+    pub known: u64,
+    /// Not taken, as they would not have been recorded (`[history] ignore`).
+    pub ignored: u64,
+    /// Of another host, or not UTF-8.
+    pub unusable: u64,
 }
 
 /// A note the user took on a pane's text, kept by the server with the pane.
@@ -2351,8 +2574,8 @@ pub enum WireReply {
         list: u64,
         outputs: Vec<WirePastOutput>,
     },
-    /// Absolute screen row, `None` when there is no prompt that way.
-    PromptRow {
+    /// Absolute screen row, `None` when there is no such stop that way.
+    StopRow {
         pane: PaneId,
         row: Option<u64>,
     },
@@ -2390,6 +2613,22 @@ pub enum WireReply {
     PaneCaps(WirePaneCaps),
     /// Answer to [`WireRequest::CallPaneMethod`].
     PaneRpcResult(WirePaneRpcResult),
+    /// Answer to [`WireRequest::TakeRestoredAgentSession`].
+    AgentSession(Option<WireAgentSession>),
+    /// Answer to [`WireRequest::SearchHistory`], best first.
+    History {
+        found: Vec<WireHistoryEntry>,
+        /// More were asked for and found, which do not fit in one answer.
+        cut: bool,
+    },
+    /// Answer to [`WireRequest::ImportHistory`].
+    HistoryImported(WireHistoryImport),
+    /// Answer to [`WireRequest::DeleteFromHistory`].
+    HistoryDeleted {
+        runs: u32,
+        /// False while another daemon keeps the deleted text on the disk. It is tried again.
+        erased: bool,
+    },
 }
 
 impl WireReply {
@@ -2407,7 +2646,7 @@ impl WireReply {
             Self::Overview(overview) => ServerMsg::OverviewUpdate(overview),
             // Only a wrapped request asks for these.
             Self::CommandOutputs { .. }
-            | Self::PromptRow { .. }
+            | Self::StopRow { .. }
             | Self::Inbox(_)
             | Self::MailSent(_)
             | Self::MailList(_)
@@ -2416,7 +2655,11 @@ impl WireReply {
             | Self::Located { .. }
             | Self::OpenResult(_)
             | Self::PaneCaps(_)
-            | Self::PaneRpcResult(_) => ServerMsg::Error {
+            | Self::PaneRpcResult(_)
+            | Self::AgentSession(_)
+            | Self::History { .. }
+            | Self::HistoryImported(_)
+            | Self::HistoryDeleted { .. } => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }
@@ -2608,6 +2851,9 @@ pub enum ServerMsg {
         tab: Option<TabId>,
         exit_code: Option<i32>,
         duration_ms: u64,
+        /// What was typed, if the history records it (ADR-0038). Also missing when the command
+        /// was so quick that the shell's report of it was not here before its end.
+        command: Option<String>,
     },
     /// A `ClientMsg::RequestHost` for this window to carry out and answer with
     /// `ClientMsg::HostRequestDone`.
@@ -2899,6 +3145,16 @@ mod tests {
             dirty_row_count: 0,
             rows_blob: Vec::new(),
             placements: Some(vec![placement]),
+            command_times: Some(vec![WireCommandTime {
+                row: 3,
+                rows: 2,
+                above: 0,
+                started_ms: 1_798_052_357_754,
+                outcome: WireCommandOutcome::Finished {
+                    duration_ms: 2300,
+                    exit_code: Some(-1),
+                },
+            }]),
         });
         let mut wire = Vec::new();
         encode_frame(&msg, &mut wire).unwrap();
@@ -3198,7 +3454,8 @@ mod tests {
     fn roundtrips_agent_session_wire_messages() {
         let msg = ClientMsg::SetAgentSession {
             pane: PaneId(7),
-            session: Some(session("claude-code", "abc")),
+            report: WireAgentReport::Started(session("claude-code", "abc")),
+            owner: Some(42),
         };
         let mut wire = Vec::new();
         encode_frame(&msg, &mut wire).unwrap();

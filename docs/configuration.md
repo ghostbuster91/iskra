@@ -31,6 +31,8 @@ leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 # "ctrl+shift+p" = "command_palette"      # "none" unbinds a default
 
 [terminal]
+shell_integration = true                  # load iskra's integration into the zsh of new panes (workflows §1.5)
+restore_sessions = true                   # open your sessions again after a reboot (workflows, "After a reboot")
 renumber_tabs = true                      # closing a tab renumbers the ones left; false keeps their numbers
 confirm_close = "running"                 # ask before closing a pane or tab: "running" (a program runs in it), "always", "never"
 
@@ -50,12 +52,30 @@ ext = ["csv", "tsv"]
 run = ["vd", "{path}"]
 in = "split_horizontal"
 
+[window]
+time_marks = false                        # a window starts with the times of commands shown (workflows, "Time marks")
+failure_marks = true                      # a red bar beside commands that failed
+
 [flash]
 scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
 
 [notifications]
 agents = true                             # notify when an agent needs you
 command_finished_after = "10s"            # notify when a command this long finishes out of view; "off" never does
+
+[history]
+enabled = true                            # record the commands typed in zsh (workflows, "History of commands")
+# ignore = ["*--password*"]               # patterns of commands that are not recorded
+scope = "project"                         # where Ctrl+R in zsh searches first: "project", "directory", "session", "host", "all_hosts"
+
+[history.keys]                            # in that search
+scope = "ctrl+r"                          # next scope
+failed = "alt+f"                          # only what failed
+every_run = "alt+e"                       # every run, or one row for the same text
+split = "alt+s"                           # a split where it ran, with the command on its prompt
+output = "alt+o"                          # go to its output
+copy = "alt+c"
+delete = "alt+d"                          # pressed twice
 
 [remote]
 # hosts = ["build-box"]                   # other machines whose sessions this window shows too (workflows §6.1)

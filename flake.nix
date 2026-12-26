@@ -39,6 +39,8 @@
             # Compresses Kitty image chunks for remote GUIs (ADR-0028); `zstd-sys` finds it
             # through pkg-config.
             zstd
+            # The history of shell commands (ADR-0038); `libsqlite3-sys` finds it the same way.
+            sqlite
           ];
 
           # Libraries loaded via dlopen at runtime by Wayland / wgpu / EGL stacks.
@@ -102,10 +104,12 @@
 
             # `iskra-cli` tests build throwaway git repos and worktrees (fork / review), and carry
             # direnv permissions between them. A GUI scenario runs `contrib/nvim` scripts in Neovim.
+            # The shell integration is tested in a real zsh.
             nativeCheckInputs = [
               pkgs.git
               pkgs.direnv
               pkgs.neovim-unwrapped
+              pkgs.zsh
             ];
 
             # The GUI's headless scenarios and text-shaping tests need a font, and the sandbox
@@ -295,6 +299,7 @@
                 pkgs.gnugrep
                 pkgs.gnused
                 pkgs.openssh
+                pkgs.zsh
               ]
             }:$PATH
             export ISKRA_BIN_DIR=${pkg}/bin
@@ -573,6 +578,7 @@
               pkgs.git
               pkgs.direnv
               pkgs.neovim-unwrapped
+              pkgs.zsh
               pkgs.vtebench
               pkgs.notcurses
               # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.

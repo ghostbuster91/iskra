@@ -151,6 +151,8 @@ impl Pty {
 
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::signal(libc::SIGTSTP, libc::SIG_DFL);
                 libc::signal(libc::SIGTTIN, libc::SIG_DFL);
@@ -420,6 +422,20 @@ impl Pty {
         } else {
             None
         }
+    }
+
+    /// The exit status of a child that has closed its terminal. It becomes available moments
+    /// after that, so this waits for it, up to 20 ms: a program can also close its terminal and
+    /// go on.
+    pub fn reap_soon(&mut self) -> Option<PtyExitStatus> {
+        const TRIES: u32 = 200;
+        for _ in 0..TRIES {
+            if let Some(status) = self.try_reap() {
+                return Some(status);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        None
     }
 
     pub fn child_exited(&mut self) -> bool {

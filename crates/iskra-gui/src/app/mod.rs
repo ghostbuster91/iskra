@@ -24,11 +24,11 @@ use iskra_lua::{
 };
 use iskra_proto::{
     AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
-    ServerMsg, SessionOverview, TabId, TabOverview, WireAgentState, WireAgentStatus,
-    WireBlockSource, WireBlockedKind, WireEvent, WireEventKind, WireHostOp, WireImageEncoding,
-    WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent,
-    WireNote, WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest,
-    WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview, WireAgentState, WireAgentStatus,
+    WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind, WireHostOp,
+    WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction,
+    WireMouseButton, WireMouseEvent, WireNote, WirePassthrough, WirePlacement, WireProgressState,
+    WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -46,6 +46,7 @@ use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
 use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
 use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
 use crate::focus_history::FocusHistory;
+use crate::history_search::{HistoryCommand, Question, SearchFrom};
 use crate::images::ImageAssembler;
 use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxState};
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind, ScrollSteps};
@@ -57,7 +58,8 @@ use crate::links;
 use crate::notes;
 use crate::notify::{Notification, NotifierEvent, Urgency};
 use crate::palette::{
-    CloseTarget, ModalBounds, ModalHitbox, ModalOrigin, ModalOutcome, PaletteAction, UiModal,
+    CloseTarget, ModalBounds, ModalHitbox, ModalKind, ModalOrigin, ModalOutcome, PaletteAction,
+    UiModal,
 };
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
@@ -77,6 +79,7 @@ use crate::sidebar::{
 };
 use crate::text::TextEngine;
 use crate::theme_layers::{ThemeLayers, ThemePreview};
+use crate::time_marks::{FailureMark, TimeMark, failure_marks, time_marks};
 use crate::titlebar::{
     DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
     ResizeEdge, TitlebarButton,
@@ -118,6 +121,10 @@ pub enum ExtractFor {
     PasteBack(PaneId),
 }
 
+/// What a notification shows of the command that finished. A toast has room for this, the tab and
+/// the time.
+const MAX_COMMAND_CHARS: usize = 36;
+
 /// What a `ClientMsg::Request` in flight is for; its `ServerMsg::Reply` finishes it (ADR-0018).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingRequest {
@@ -127,11 +134,14 @@ pub enum PendingRequest {
     ListOutputs { pane: PaneId },
     /// The output of the command picked from that list.
     CopyOutput { pane: PaneId },
-    /// Where copy mode's cursor goes on `pane`: `delta` prompts away from row `from`.
-    PromptJump {
+    /// Where copy mode's cursor goes on `pane`: `delta` stops away from row `from`, and from there
+    /// on by the jumps in `then`.
+    Jump {
         pane: PaneId,
+        stop: WireJumpStop,
         from: u64,
         delta: isize,
+        then: VecDeque<(WireJumpStop, isize)>,
     },
     /// A note typed for `pane`.
     AddNote { pane: PaneId },
@@ -158,6 +168,16 @@ pub enum PendingRequest {
     SpawnCommand(ServerId),
     /// Pinning the session's root directory to the focused pane's cwd (`LocalAction::SetSessionCwd`).
     SetSessionCwd(ServerId),
+    /// Commands of this server's history, for the search that is open.
+    SearchHistory(ServerId, Question),
+    /// A command deleted from it there.
+    DeleteFromHistory(ServerId, String),
+    /// Whether the directory is still there that a split is to be opened in, from the search.
+    HistorySplit {
+        server: ServerId,
+        pane: PaneId,
+        text: String,
+    },
     /// A step of the open with this id (ADR-0031, `open.rs`).
     Open(u64, open::OpenStep),
 }
@@ -475,6 +495,8 @@ pub struct AppCore {
     /// Prompts of `iskra input`/`pick` that came while the user was typing. They open once the
     /// line is entered or the user pauses, so that the rest of it does not answer them.
     held_prompts: VecDeque<UiModal>,
+    /// The key last pressed in the open modal, unless it closed it: its repeats are for the modal.
+    modal_key: Option<Key>,
     /// When the user last typed a character of a line that is not entered yet.
     typed_at: Option<Instant>,
     /// Sliding 1-second window `(start, count)` bounding Lua event handler bursts.
@@ -525,6 +547,10 @@ pub struct AppCore {
     pub pane_mouse_tracking: HashMap<PaneId, bool>,
     /// Kitty graphics placements per visible pane (replaced whenever the server sends `Some`).
     pub pane_placements: HashMap<PaneId, Vec<WirePlacement>>,
+    /// When the commands visible in each pane ran (replaced whenever the server sends `Some`).
+    pub pane_command_times: HashMap<PaneId, Vec<WireCommandTime>>,
+    /// Whether this window shows them (`[window] time_marks`, `toggle_time_marks`).
+    pub show_time_marks: bool,
     /// Reassembles `ImageData` chunks; drained into GPU textures at draw time.
     pub images: ImageAssembler,
     pub fallback_frame: Frame,
@@ -868,6 +894,7 @@ impl AppCore {
             lua_prompt_queue: VecDeque::new(),
             modal_aside: None,
             held_prompts: VecDeque::new(),
+            modal_key: None,
             typed_at: None,
             lua_event_burst: (Instant::now(), 0),
             lua_event_busy_toast_at: None,
@@ -896,6 +923,8 @@ impl AppCore {
             pane_scrollbars: HashMap::new(),
             pane_mouse_tracking: HashMap::new(),
             pane_placements: HashMap::new(),
+            pane_command_times: HashMap::new(),
+            show_time_marks: config.window.time_marks,
             images: ImageAssembler::default(),
             fallback_frame,
             tab_hitboxes: Vec::new(),
@@ -1323,6 +1352,11 @@ impl AppCore {
                         self.titlebar_hover = None;
                         self.titlebar_pressed = None;
                     }
+                }
+
+                // Any other edit leaves the marks as the user toggled them.
+                if new_cfg.window.time_marks != self.config.window.time_marks {
+                    self.show_time_marks = new_cfg.window.time_marks;
                 }
 
                 self.config = new_cfg;
@@ -1985,6 +2019,37 @@ impl AppCore {
         }
     }
 
+    /// Show or hide when each command ran. The server sends that either way, so commands that ran
+    /// while it was hidden are labelled too.
+    fn toggle_time_marks(&mut self) {
+        self.show_time_marks = !self.show_time_marks;
+        let body = if self.show_time_marks { "On" } else { "Off" };
+        self.show_toast("Time marks", body, Duration::from_millis(1200));
+        self.request_redraw();
+    }
+
+    /// The time marks drawn on `pane` now.
+    pub fn time_marks(&self, pane: PaneId) -> Vec<TimeMark> {
+        let times = self.pane_command_times.get(&pane);
+        match (self.show_time_marks, times, self.frames.get(&pane)) {
+            (true, Some(times), Some(frame)) => time_marks(times, frame, frame.cols, unix_now_ms()),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The bars drawn beside failed commands on `pane` now.
+    pub fn failure_marks(&self, pane: PaneId) -> Vec<FailureMark> {
+        let times = self.pane_command_times.get(&pane);
+        match (
+            self.config.window.failure_marks,
+            times,
+            self.frames.get(&pane),
+        ) {
+            (true, Some(times), Some(frame)) => failure_marks(times, frame),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn toggle_sidebar(&mut self) {
         self.sidebar.open = !self.sidebar.open;
         if !self.sidebar.open {
@@ -2274,7 +2339,8 @@ impl AppCore {
                     | PendingRequest::CopyOutput { pane: p }
                     | PendingRequest::AddNote { pane: p }
                     | PendingRequest::DropNotes { pane: p }
-                    | PendingRequest::PromptJump { pane: p, .. } => *p != pane,
+                    | PendingRequest::Jump { pane: p, .. }
+                    | PendingRequest::HistorySplit { pane: p, .. } => *p != pane,
                     // The action hears of it from the daemon.
                     PendingRequest::AgentSend { .. }
                     | PendingRequest::Lua(_)
@@ -2284,6 +2350,8 @@ impl AppCore {
                     | PendingRequest::SwitchSession(_)
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
+                    | PendingRequest::SearchHistory(..)
+                    | PendingRequest::DeleteFromHistory(..)
                     | PendingRequest::Open(..) => true,
                 });
                 if self.pending_note.as_ref().is_some_and(|(p, _)| *p == pane) {
@@ -2994,6 +3062,13 @@ impl AppCore {
             config: &self.config,
             pane_scrollbars: &self.pane_scrollbars,
             pane_placements: &self.pane_placements,
+            command_times: &self.pane_command_times,
+            show_time_marks: self.show_time_marks,
+            local_now_ms: if self.show_time_marks {
+                unix_now_ms()
+            } else {
+                0
+            },
             rename_prompt: self.rename_tab.as_ref().map(|(_, s)| s.as_str()),
             pane_pick: self.pane_pick.as_ref(),
             attention_tabs: &self.attention_tabs,
@@ -3250,6 +3325,7 @@ impl AppCore {
         tab: Option<TabId>,
         exit_code: Option<i32>,
         ran: Duration,
+        command: Option<&str>,
     ) {
         let Some(min) = self.config.notifications.command_finished_after else {
             return;
@@ -3283,12 +3359,16 @@ impl AppCore {
         let tab_part = tab
             .and_then(|t| self.tab_label(from, t))
             .map(|label| format!("tab {label}"));
-        let body = match (host_prefix, tab_part) {
-            (Some(host), Some(tab)) => format!("{host} · {tab} · {took}"),
-            (Some(host), None) => format!("{host} · {took}"),
-            (None, Some(tab)) => format!("{tab} · {took}"),
-            (None, None) => took,
-        };
+        let command = command.map(|text| {
+            let mut chars = iskra_proto::visible(text);
+            let mut shown: String = chars.by_ref().take(MAX_COMMAND_CHARS).collect();
+            if chars.next().is_some() {
+                shown.push('…');
+            }
+            shown
+        });
+        let parts = [command, host_prefix, tab_part, Some(took)];
+        let body = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
         if !self.focused {
             self.effects.push(PlatformEffect::Notify(Notification {
                 summary: title.clone(),
@@ -3331,11 +3411,26 @@ impl AppCore {
             | ServerMsg::PaneRpcCancel { .. }
             | ServerMsg::PaneRpcEnded { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
-                let prompt = UiModal::from_wire(id, prompt);
-                if self.typing_until().is_some() {
+                let prompt = UiModal::from_wire(id, prompt, &self.search_from());
+                // A search of the history is what the user just pressed a key for: what is typed
+                // next is for it.
+                let asked_for = matches!(prompt.kind, ModalKind::History(_));
+                if self.typing_until().is_some() && !asked_for {
                     self.held_prompts.push_back(prompt);
                 } else {
                     self.open_prompt(prompt);
+                }
+                if asked_for {
+                    // What a search before this one asked for is not for this one.
+                    self.pending_requests.retain(|_, r| {
+                        !matches!(
+                            r,
+                            PendingRequest::SearchHistory(..)
+                                | PendingRequest::DeleteFromHistory(..)
+                                | PendingRequest::HistorySplit { .. }
+                        )
+                    });
+                    self.ask_history();
                 }
             }
             ServerMsg::UiPromptCancel { id } => {
@@ -3437,6 +3532,12 @@ impl AppCore {
                 self.session_cwd = session_cwd.clone();
                 self.refresh_theme();
                 self.focused_pane = Some(pane);
+                // The shell that asked for it is not on screen any more.
+                if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search)
+                    && search.asker.session != session_name
+                {
+                    self.close_history_search();
+                }
                 self.pending_focus_moves.clear();
                 // Text asked for in the old session is no longer wanted; pastes, Inbox and Lua actions
                 // still finish.
@@ -3449,6 +3550,8 @@ impl AppCore {
                             | PendingRequest::InboxAction(..)
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
+                            | PendingRequest::SearchHistory(..)
+                            | PendingRequest::DeleteFromHistory(..)
                             | PendingRequest::Open(..)
                     )
                 });
@@ -3468,6 +3571,7 @@ impl AppCore {
                 self.last_title.clear();
                 self.images.clear();
                 self.pane_placements.clear();
+                self.pane_command_times.clear();
                 self.set_window_title(initial_window_title(&self.session_name, self.shown_host()));
                 self.sync_sidebar_overview();
                 self.sync_overview_subscription();
@@ -3531,6 +3635,8 @@ impl AppCore {
                 self.pane_mouse_tracking
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_placements
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_command_times
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_progress
                     .retain(|pid, _| visible_ids.contains(&pid.0));
@@ -3639,12 +3745,14 @@ impl AppCore {
                 tab,
                 exit_code,
                 duration_ms,
+                command,
             } => self.on_command_finished(
                 from,
                 pane,
                 tab,
                 exit_code,
                 Duration::from_millis(duration_ms),
+                command.as_deref(),
             ),
             ServerMsg::HyperlinkUri {
                 pane,
@@ -3836,6 +3944,9 @@ impl AppCore {
                         self.pane_placements.insert(pane_id, p);
                     }
                     None => {}
+                }
+                if let Some(times) = upd.command_times.take() {
+                    self.pane_command_times.insert(pane_id, times);
                 }
                 if upd.seq != 0 {
                     self.pending_frame_ack = Some(upd.seq);
@@ -4351,9 +4462,17 @@ impl AppCore {
                 notes,
             } => self.finish_agent_paste(server, &target, notes, reply),
             PendingRequest::Lua(task) => self.resume_lua(task, Resume::Reply(reply)),
-            PendingRequest::PromptJump { pane, delta, .. } => {
-                if let WireReply::PromptRow { row, .. } = reply {
-                    self.finish_prompt_jump(pane, delta, row);
+            PendingRequest::Jump {
+                pane,
+                delta,
+                mut then,
+                ..
+            } => {
+                if let WireReply::StopRow { row, .. } = reply {
+                    self.finish_jump(pane, delta, row);
+                    if let Some((stop, delta)) = then.pop_front() {
+                        self.start_jump(pane, stop, delta, then);
+                    }
                 }
             }
             PendingRequest::AddNote { pane } => self.finish_add_note(pane, reply),
@@ -4407,6 +4526,25 @@ impl AppCore {
                 _ => {}
             },
             PendingRequest::Open(id, step) => self.open_reply(id, step, reply),
+            PendingRequest::SearchHistory(server, question) => {
+                self.history_found(server, question, reply);
+            }
+            PendingRequest::DeleteFromHistory(_, text) => {
+                if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
+                    match reply {
+                        WireReply::HistoryDeleted { runs, erased } => {
+                            search.deleted(&text, runs, erased);
+                        }
+                        WireReply::Error { message } => search.notice = Some(message),
+                        _ => {}
+                    }
+                }
+                self.ask_history();
+                self.request_redraw();
+            }
+            PendingRequest::HistorySplit { server, pane, text } => {
+                self.history_split(server, pane, text, reply);
+            }
         }
     }
 
@@ -4801,45 +4939,78 @@ impl AppCore {
         }
     }
 
-    /// Ask the server where the prompt `delta` away from copy mode's cursor is. A jump still
-    /// waiting for its answer is replaced by one that covers both, so quick presses add up.
-    fn start_prompt_jump(&mut self, pane: PaneId, delta: isize) {
-        let Some(cursor_row) = self
-            .copy_mode
-            .as_ref()
-            .filter(|cm| cm.pane == pane)
-            .map(|cm| cm.cursor.0)
-        else {
-            return;
-        };
-        let waiting = self.pending_requests.iter().find_map(|(id, r)| match r {
-            PendingRequest::PromptJump {
-                pane: p,
-                from,
-                delta,
-            } if *p == pane => Some((*id, *from, *delta)),
-            _ => None,
-        });
-        let (from, delta) = match waiting {
-            Some((id, from, before)) => {
+    /// Move copy mode's cursor by `delta` stops. While the answer for an earlier jump is awaited,
+    /// one of the same kind is added to it and another kind follows it, so quick presses add up.
+    fn jump(&mut self, pane: PaneId, stop: WireJumpStop, delta: isize) {
+        let waiting = self
+            .pending_requests
+            .iter_mut()
+            .find_map(|(id, r)| match r {
+                PendingRequest::Jump {
+                    pane: p,
+                    stop,
+                    from,
+                    delta,
+                    then,
+                } if *p == pane => Some((*id, *stop, *from, delta, then)),
+                _ => None,
+            });
+        match waiting {
+            None => self.start_jump(pane, stop, delta, VecDeque::new()),
+            Some((id, first, from, before, then)) if then.is_empty() && first == stop => {
+                let delta = before.saturating_add(delta);
                 self.pending_requests.remove(&id);
-                (from, before.saturating_add(delta))
+                self.find_stop(pane, stop, from, delta, VecDeque::new());
             }
-            None => (cursor_row, delta),
-        };
+            Some((.., then)) => match then.back_mut() {
+                Some((last, before)) if *last == stop => *before = before.saturating_add(delta),
+                _ => then.push_back((stop, delta)),
+            },
+        }
+    }
+
+    /// Jump from where copy mode's cursor is now, and on by the jumps in `then`.
+    fn start_jump(
+        &mut self,
+        pane: PaneId,
+        stop: WireJumpStop,
+        delta: isize,
+        then: VecDeque<(WireJumpStop, isize)>,
+    ) {
+        let copy_mode = self.copy_mode.as_ref().filter(|cm| cm.pane == pane);
+        if let Some(from) = copy_mode.map(|cm| cm.cursor.0) {
+            self.find_stop(pane, stop, from, delta, then);
+        }
+    }
+
+    fn find_stop(
+        &mut self,
+        pane: PaneId,
+        stop: WireJumpStop,
+        from: u64,
+        delta: isize,
+        then: VecDeque<(WireJumpStop, isize)>,
+    ) {
         self.request(
-            WireRequest::FindPrompt {
+            WireRequest::FindStop {
                 pane,
+                stop,
                 from_row: from,
                 delta,
             },
-            PendingRequest::PromptJump { pane, from, delta },
+            PendingRequest::Jump {
+                pane,
+                stop,
+                from,
+                delta,
+                then,
+            },
         );
     }
 
-    /// Move copy mode's cursor to the prompt the server found. With none below, it goes to the
+    /// Move copy mode's cursor to the row the server found. With none below, it goes to the
     /// last row; with none above, it stays.
-    fn finish_prompt_jump(&mut self, pane: PaneId, delta: isize, row: Option<u64>) {
+    fn finish_jump(&mut self, pane: PaneId, delta: isize, row: Option<u64>) {
         let Some(frame) = self.frames.get(&pane).cloned() else {
             return;
         };
@@ -4908,7 +5079,7 @@ impl AppCore {
             }
             WireReply::ExtractedText { .. }
             | WireReply::CommandOutputs { .. }
-            | WireReply::PromptRow { .. }
+            | WireReply::StopRow { .. }
             | WireReply::OpenResult(_)
             | WireReply::PaneCreated { .. }
             | WireReply::CapturedText { .. }
@@ -4920,7 +5091,11 @@ impl AppCore {
             | WireReply::CloseBlocked { .. }
             | WireReply::Located { .. }
             | WireReply::PaneCaps(_)
-            | WireReply::PaneRpcResult(_) => {}
+            | WireReply::PaneRpcResult(_)
+            | WireReply::AgentSession(_)
+            | WireReply::History { .. }
+            | WireReply::HistoryImported(_)
+            | WireReply::HistoryDeleted { .. } => {}
         }
         self.request_redraw();
     }
@@ -5258,7 +5433,7 @@ impl AppCore {
             CopyCommand::ScrollToRow(row) => {
                 self.send(&ClientMsg::ScrollToRow { pane, row });
             }
-            CopyCommand::JumpPrompt(delta) => self.start_prompt_jump(pane, delta),
+            CopyCommand::JumpTo(stop, delta) => self.jump(pane, stop, delta),
             CopyCommand::YankCommandOutput { at_row } => {
                 self.send(&ClientMsg::QueryCommandOutput {
                     pane,
@@ -5913,10 +6088,151 @@ impl AppCore {
         });
     }
 
+    fn search_from(&self) -> SearchFrom<'_> {
+        SearchFrom {
+            config: &self.config.history_search,
+            home: self.servers.shown,
+            several: self.servers.up().len() > 1,
+        }
+    }
+
+    /// Ask the servers for what an open history search wants to know and has not asked.
+    pub(super) fn ask_history(&mut self) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let origin = modal.origin.clone();
+        let Some(search) = modal.history_search() else {
+            return;
+        };
+        let up: Vec<(ServerId, String)> = self
+            .servers
+            .iter()
+            .filter(|s| s.is_up())
+            .map(|s| (s.id, s.label().to_string()))
+            .collect();
+        let servers = search.to_ask(&up);
+        if let Some(text) = search.awaited() {
+            self.complete_modal_outcome(ModalOutcome::Submitted {
+                origin,
+                values: vec![text],
+                indices: Vec::new(),
+            });
+            return;
+        }
+        let (query, question) = (search.query(), search.question);
+        for server in servers {
+            self.request_on(
+                server,
+                WireRequest::SearchHistory(query.clone()),
+                PendingRequest::SearchHistory(server, question),
+            );
+        }
+    }
+
+    fn history_found(&mut self, server: ServerId, question: Question, reply: WireReply) {
+        let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
+            return;
+        };
+        let found = match reply {
+            WireReply::History { found, .. } => Ok(found),
+            WireReply::Error { message } => Err(message),
+            _ => Err("not an answer to a search".to_string()),
+        };
+        search.answered(server, question, found);
+        self.ask_history();
+        self.request_redraw();
+    }
+
+    fn run_history_command(&mut self, command: HistoryCommand) {
+        let server = self.servers.shown;
+        match command {
+            HistoryCommand::Copy(text) => {
+                self.close_history_search();
+                self.finish_yank(text, false);
+            }
+            HistoryCommand::Delete(text) => {
+                let request = WireRequest::DeleteFromHistory { text: text.clone() };
+                self.request_on(
+                    server,
+                    request,
+                    PendingRequest::DeleteFromHistory(server, text),
+                );
+            }
+            HistoryCommand::Split { pane, dir, text } => {
+                let request = WireRequest::LocatePath {
+                    pane,
+                    // Without the slash, what follows a colon could be a line.
+                    location: format!("{}/", dir.trim_end_matches('/')),
+                };
+                let pending = PendingRequest::HistorySplit { server, pane, text };
+                self.request_on(server, request, pending);
+            }
+            HistoryCommand::GoToOutput(output) => {
+                let in_popup = self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.panes.iter().any(|p| p.floating && p.pane == output.pane));
+                if !in_popup && self.popup_covers(server, &output.session) {
+                    if let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) {
+                        search.notice = Some("Its output is under the popup".to_string());
+                    }
+                } else {
+                    self.close_history_search();
+                    self.focus_pane_on(server, &output.session, output.pane);
+                    self.send(&ClientMsg::ScrollToRun {
+                        pane: output.pane,
+                        run: output.run,
+                    });
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Open a split of `pane` with `text` on its prompt, in the directory that `reply` has found.
+    fn history_split(&mut self, server: ServerId, pane: PaneId, text: String, reply: WireReply) {
+        let Some(search) = self.modal.as_mut().and_then(UiModal::history_search) else {
+            return;
+        };
+        let WireReply::Located {
+            path, is_dir: true, ..
+        } = reply
+        else {
+            search.notice = Some("The directory it ran in is gone".to_string());
+            self.request_redraw();
+            return;
+        };
+        self.close_history_search();
+        let request = WireRequest::SplitPane {
+            session: None,
+            pane: Some(pane),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: Some(path),
+            command: None,
+            // zsh's integration puts it on the first prompt.
+            env: vec![("ISKRA_PREFILL".to_string(), text)],
+            focus: true,
+        };
+        self.request_on(server, request, PendingRequest::SpawnCommand(server));
+    }
+
+    /// Close the search and leave the shell's line as it is.
+    fn close_history_search(&mut self) {
+        if let Some(modal) = self.modal.take() {
+            self.modal_dropped(modal.origin, "closed");
+        }
+    }
+
     pub fn complete_modal_outcome(&mut self, outcome: ModalOutcome) {
         match outcome {
             ModalOutcome::None => {}
-            ModalOutcome::Redraw => self.request_redraw(),
+            ModalOutcome::Redraw => {
+                self.ask_history();
+                self.request_redraw();
+            }
+            ModalOutcome::History(command) => self.run_history_command(command),
             ModalOutcome::RequestPaste => self.paste_into_modal(),
             ModalOutcome::Cancelled { origin, reason } => {
                 self.modal = None;
@@ -6127,6 +6443,14 @@ impl AppCore {
         if is_modifier_key(key) {
             return;
         }
+        // Held a little too long, a key must not confirm its own delete, run through the scopes or
+        // take a row that is about to change.
+        if action == WireKeyAction::Repeat
+            && let Some(search) = self.modal.as_mut().and_then(UiModal::history_search)
+            && search.is_command(key, &self.modifiers)
+        {
+            return;
+        }
         let Some(outcome) = self
             .modal
             .as_mut()
@@ -6134,12 +6458,14 @@ impl AppCore {
         else {
             return;
         };
-        if matches!(
+        let closes = matches!(
             outcome,
             ModalOutcome::Submitted { .. } | ModalOutcome::Cancelled { .. }
-        ) {
-            self.keys.swallow_release(event.key);
-        }
+        );
+        self.modal_key = (!closes).then_some(key);
+        // Neither its repeat nor its release is for the program, if the modal closes before them. It
+        // can do so later, when the answer an Enter was waiting for is here.
+        self.keys.swallow_release(event.key);
         self.complete_modal_outcome(outcome);
     }
 
@@ -6257,12 +6583,16 @@ impl AppCore {
             let ends = matches!(event.key, Key::Enter | Key::NumpadEnter | Key::Escape);
             self.typed_at = (types && text && !ends).then(Instant::now);
         }
+        if action == WireKeyAction::Press && !is_modifier_key(event.key) {
+            self.modal_key = None;
+        }
         if let Some(owner) = self.keyboard_owner() {
+            let own = self.modal_key == Some(event.key);
             match action {
                 // A release that never came, as when the window lost the focus.
                 WireKeyAction::Press => self.keys.clear_swallowed_release(event.key),
                 // The key that opened it is still held.
-                WireKeyAction::Repeat if self.keys.is_taken(event.key) => return,
+                WireKeyAction::Repeat if self.keys.is_taken(event.key) && !own => return,
                 WireKeyAction::Repeat | WireKeyAction::Release => {}
             }
             match owner {
@@ -6409,7 +6739,7 @@ impl AppCore {
                     | LocalAction::ScrollDown(_)
                     | LocalAction::ScrollTop
                     | LocalAction::ScrollBottom
-                    | LocalAction::JumpPrompt(_)
+                    | LocalAction::JumpTo(..)
                     | LocalAction::AgentCli(_)
                     | LocalAction::SendLastOutputToAgent
                     | LocalAction::SendReplyNotes
@@ -6514,12 +6844,12 @@ impl AppCore {
                     }
                 }
             }
-            LocalAction::JumpPrompt(delta) => {
+            LocalAction::JumpTo(stop, delta) => {
                 if let Some(pane) = self.focused_pane {
                     if self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane) {
-                        self.start_prompt_jump(pane, delta);
+                        self.jump(pane, stop, delta);
                     } else {
-                        self.send(&ClientMsg::JumpPrompt { pane, delta });
+                        self.send(&ClientMsg::JumpTo { pane, stop, delta });
                     }
                 }
             }
@@ -6787,6 +7117,9 @@ impl AppCore {
                         }
                     }
                 }
+            }
+            LocalAction::ToggleTimeMarks if action == WireKeyAction::Press => {
+                self.toggle_time_marks();
             }
             LocalAction::ToggleSidebar if action == WireKeyAction::Press => {
                 self.toggle_sidebar();
@@ -7130,7 +7463,7 @@ impl AppCore {
             }
             Step::Waiting(HostRequest::Prompt(prompt)) => {
                 self.lua_prompts.push(task);
-                let prompt = UiModal::prompt(ModalOrigin::Lua(task), prompt);
+                let prompt = UiModal::prompt(ModalOrigin::Lua(task), prompt, &self.search_from());
                 if self.modal.is_some() {
                     // Two runs that ask until they get an answer would replace each other forever.
                     self.lua_prompt_queue.push_back((task, prompt));
@@ -7584,6 +7917,7 @@ impl AppCore {
             PasteTarget::Modal => {
                 let taken = self.modal.as_mut().is_some_and(|m| m.paste_text(&text));
                 if taken {
+                    self.ask_history();
                     self.request_redraw();
                 }
                 taken

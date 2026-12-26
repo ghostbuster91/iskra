@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iskra_proto::{
-    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireNewTabCwd, WireRgb,
+    Direction, SplitAxis, WireAgentState, WireGraphicsConfig, WireJumpStop, WireNewTabCwd, WireRgb,
     WireServerConfig, WireTheme,
 };
 pub use theme::{
@@ -561,6 +561,11 @@ pub struct WindowConfig {
     /// Show the window title bar. Drawn by iskra itself when the compositor doesn't
     /// provide server-side decorations (GNOME); `false` also asks KDE & co. to drop theirs.
     pub titlebar: bool,
+    /// Show when each shell command ran at the right edge of its pane, from the start. The
+    /// `toggle_time_marks` action switches it in a window (ADR-0035).
+    pub time_marks: bool,
+    /// Draw a bar in the padding beside each shell command that failed (ADR-0035).
+    pub failure_marks: bool,
 }
 
 impl Default for WindowConfig {
@@ -570,6 +575,8 @@ impl Default for WindowConfig {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             titlebar: true,
+            time_marks: false,
+            failure_marks: true,
         }
     }
 }
@@ -638,6 +645,11 @@ impl NewTabCwd {
 pub struct TerminalConfig {
     pub scrollback_lines: usize,
     pub shell: Option<String>,
+    /// Load iskra's shell integration (prompt marks, working directory) into the shells the daemon
+    /// starts, where it knows how to: zsh (ADR-0034).
+    pub shell_integration: bool,
+    /// The daemon saves its sessions, and opens them again when it starts (ADR-0036).
+    pub restore_sessions: bool,
     pub new_tab_cwd: NewTabCwd,
     /// Closing a tab renumbers the ones left to `1..=N`, so their numbers have no gaps. `false`
     /// leaves every tab the number it had.
@@ -650,9 +662,86 @@ impl Default for TerminalConfig {
         Self {
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             shell: None,
+            shell_integration: true,
+            restore_sessions: true,
             new_tab_cwd: NewTabCwd::Session,
             renumber_tabs: true,
             confirm_close: ConfirmClose::Running,
+        }
+    }
+}
+
+/// `[history]`: which shell commands the daemon records (ADR-0038).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    /// Commands that are not recorded: patterns over the whole text, with `*` and `?`.
+    pub ignore: Vec<String>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ignore: Vec::new(),
+        }
+    }
+}
+
+/// Which commands a search of the history looks at, from the fewest to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryScope {
+    /// The repository, or the directory outside of one.
+    Project,
+    Directory,
+    Session,
+    /// The machine the shell runs on.
+    Host,
+    /// Every host the window is connected to.
+    AllHosts,
+}
+
+/// `[history] scope` and `[history.keys]`: how the window searches the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySearchConfig {
+    /// The one a search starts with.
+    pub scope: HistoryScope,
+    pub keys: HistoryKeys,
+}
+
+/// The keys of a search. The others are those of every prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryKeys {
+    pub scope: KeyChord,
+    pub failed: KeyChord,
+    pub every_run: KeyChord,
+    pub split: KeyChord,
+    pub output: KeyChord,
+    pub copy: KeyChord,
+    pub delete: KeyChord,
+}
+
+impl Default for HistorySearchConfig {
+    fn default() -> Self {
+        let chord = |ctrl: bool, key: &'static str| KeyChord {
+            mods: ModSpec {
+                ctrl,
+                alt: !ctrl,
+                ..ModSpec::default()
+            },
+            key,
+        };
+        Self {
+            scope: HistoryScope::Project,
+            keys: HistoryKeys {
+                scope: chord(true, "r"),
+                failed: chord(false, "f"),
+                every_run: chord(false, "e"),
+                split: chord(false, "s"),
+                output: chord(false, "o"),
+                copy: chord(false, "c"),
+                delete: chord(false, "d"),
+            },
         }
     }
 }
@@ -703,7 +792,8 @@ pub enum ConfigAction {
     ScrollDown(isize),
     ScrollTop,
     ScrollBottom,
-    JumpPrompt(isize),
+    /// To the previous (negative) or next prompt or failed command.
+    JumpTo(WireJumpStop, isize),
     YankLastOutput,
     SelectLastOutput,
     /// List the focused pane's past commands, to copy the output of one.
@@ -731,6 +821,8 @@ pub enum ConfigAction {
     StartFlash,
     StartSearch,
     StartHints,
+    /// Show or hide when each shell command ran (ADR-0035).
+    ToggleTimeMarks,
     ToggleSidebar,
     CloseSidebar,
     FocusSidebar,
@@ -838,6 +930,8 @@ pub struct Config {
     pub shader: ShaderConfig,
     pub worktree: WorktreeConfig,
     pub projects: ProjectsConfig,
+    pub history: HistoryConfig,
+    pub history_search: HistorySearchConfig,
     pub remote: RemoteConfig,
     pub layouts: BTreeMap<String, LayoutSpec>,
     /// `[commands.*]`, sorted by name.
@@ -867,6 +961,8 @@ impl Default for Config {
             shader: ShaderConfig::default(),
             worktree: WorktreeConfig::default(),
             projects: ProjectsConfig::default(),
+            history: HistoryConfig::default(),
+            history_search: HistorySearchConfig::default(),
             remote: RemoteConfig::default(),
             layouts: BTreeMap::new(),
             commands: Vec::new(),
@@ -954,10 +1050,13 @@ impl Config {
             theme: Some(self.wire_theme()),
             scrollback_lines: self.terminal.scrollback_lines,
             shell: self.terminal.shell.clone(),
+            shell_integration: self.terminal.shell_integration,
+            restore_sessions: self.terminal.restore_sessions,
             new_tab_cwd: self.terminal.new_tab_cwd,
             renumber_tabs: self.terminal.renumber_tabs,
             graphics: self.graphics,
             stall_after: self.agents.stall_after,
+            history: self.history.clone(),
         }
     }
 
@@ -1128,6 +1227,18 @@ impl Config {
                     };
                     parse_projects_section(tbl, &mut cfg.projects, &mut warnings);
                 }
+                "history" => {
+                    let Some(tbl) = value.as_table() else {
+                        warnings.push("`history` must be a table".to_string());
+                        continue;
+                    };
+                    parse_history_section(
+                        tbl,
+                        &mut cfg.history,
+                        &mut cfg.history_search,
+                        &mut warnings,
+                    );
+                }
                 "remote" => {
                     let Some(tbl) = value.as_table() else {
                         warnings.push("`remote` must be a table".to_string());
@@ -1200,8 +1311,9 @@ impl Config {
 }
 
 /// What the daemon takes from a config: colors for terminal color queries, the scrollback limit,
-/// the shell new panes run, where new tabs start, whether closing a tab renumbers the rest, Kitty
-/// graphics and the agent stall timeout. A client that evaluated a
+/// the shell new panes run and whether it gets iskra's integration, whether sessions are restored,
+/// where new tabs start, whether closing a tab renumbers the rest, Kitty graphics, the agent
+/// stall timeout and which commands go into the history. A client that evaluated a
 /// `config.lua` sends it as `ClientMsg::ApplyServerConfig`, so the daemon never runs Lua
 /// (ADR-0022).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1210,10 +1322,13 @@ pub struct ServerSettings {
     pub theme: Option<WireTheme>,
     pub scrollback_lines: usize,
     pub shell: Option<String>,
+    pub shell_integration: bool,
+    pub restore_sessions: bool,
     pub new_tab_cwd: NewTabCwd,
     pub renumber_tabs: bool,
     pub graphics: GraphicsConfig,
     pub stall_after: Option<Duration>,
+    pub history: HistoryConfig,
 }
 
 impl ServerSettings {
@@ -1222,12 +1337,16 @@ impl ServerSettings {
             theme: self.theme.clone(),
             scrollback_lines: self.scrollback_lines as u64,
             shell: self.shell.clone(),
+            shell_integration: self.shell_integration,
+            restore_sessions: self.restore_sessions,
             new_tab_cwd: self.new_tab_cwd.to_wire(),
             renumber_tabs: self.renumber_tabs,
             graphics: self.graphics.to_wire(),
             stall_after_ms: self
                 .stall_after
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            history_enabled: self.history.enabled,
+            history_ignore: self.history.ignore.clone(),
         }
     }
 
@@ -1244,6 +1363,8 @@ impl ServerSettings {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            shell_integration: wire.shell_integration,
+            restore_sessions: wire.restore_sessions,
             new_tab_cwd: NewTabCwd::from_wire(wire.new_tab_cwd),
             renumber_tabs: wire.renumber_tabs,
             graphics: GraphicsConfig::from_wire(&wire.graphics),
@@ -1251,6 +1372,10 @@ impl ServerSettings {
                 .stall_after_ms
                 .filter(|&ms| ms > 0)
                 .map(Duration::from_millis),
+            history: HistoryConfig {
+                enabled: wire.history_enabled,
+                ignore: wire.history_ignore.clone(),
+            },
         }
     }
 }
@@ -1392,8 +1517,10 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "scroll_down" => Ok(ConfigAction::ScrollDown(DEFAULT_SCROLL_LINES)),
         "scroll_top" | "scroll_to_top" => Ok(ConfigAction::ScrollTop),
         "scroll_bottom" | "scroll_to_bottom" => Ok(ConfigAction::ScrollBottom),
-        "prompt_prev" | "jump_prompt_prev" => Ok(ConfigAction::JumpPrompt(-1)),
-        "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpPrompt(1)),
+        "prompt_prev" | "jump_prompt_prev" => Ok(ConfigAction::JumpTo(WireJumpStop::Prompt, -1)),
+        "prompt_next" | "jump_prompt_next" => Ok(ConfigAction::JumpTo(WireJumpStop::Prompt, 1)),
+        "failed_command_prev" => Ok(ConfigAction::JumpTo(WireJumpStop::FailedCommand, -1)),
+        "failed_command_next" => Ok(ConfigAction::JumpTo(WireJumpStop::FailedCommand, 1)),
         "yank_last_output" | "copy_last_output" => Ok(ConfigAction::YankLastOutput),
         "select_last_output" => Ok(ConfigAction::SelectLastOutput),
         "output_history" | "command_outputs" => Ok(ConfigAction::OutputHistory),
@@ -1423,6 +1550,7 @@ pub fn parse_action(spec: &str) -> Result<ConfigAction, String> {
         "flash_jump" | "flash" | "start_flash" => Ok(ConfigAction::StartFlash),
         "search_scrollback" | "search" | "start_search" => Ok(ConfigAction::StartSearch),
         "hints" | "start_hints" | "regex_hints" => Ok(ConfigAction::StartHints),
+        "toggle_time_marks" => Ok(ConfigAction::ToggleTimeMarks),
         "toggle_sidebar" => Ok(ConfigAction::ToggleSidebar),
         "close_sidebar" => Ok(ConfigAction::CloseSidebar),
         "focus_sidebar" => Ok(ConfigAction::FocusSidebar),
@@ -1514,6 +1642,14 @@ fn parse_window_section(
                 Some(b) => out.titlebar = b,
                 None => warnings.push("`window.titlebar` must be a boolean".to_string()),
             },
+            "time_marks" => match v.as_bool() {
+                Some(b) => out.time_marks = b,
+                None => warnings.push("`window.time_marks` must be a boolean".to_string()),
+            },
+            "failure_marks" => match v.as_bool() {
+                Some(b) => out.failure_marks = b,
+                None => warnings.push("`window.failure_marks` must be a boolean".to_string()),
+            },
             other => warnings.push(format!("unknown key `window.{other}`")),
         }
     }
@@ -1545,6 +1681,14 @@ fn parse_terminal_section(
                     };
                 }
                 None => warnings.push("`terminal.shell` must be a string".to_string()),
+            },
+            "shell_integration" => match v.as_bool() {
+                Some(b) => out.shell_integration = b,
+                None => warnings.push("`terminal.shell_integration` must be a boolean".to_string()),
+            },
+            "restore_sessions" => match v.as_bool() {
+                Some(b) => out.restore_sessions = b,
+                None => warnings.push("`terminal.restore_sessions` must be a boolean".to_string()),
             },
             "new_tab_cwd" => match v.as_str().and_then(NewTabCwd::parse) {
                 Some(mode) => out.new_tab_cwd = mode,
@@ -2160,6 +2304,135 @@ fn parse_worktree_section(
             }
             other => warnings.push(format!("unknown key `worktree.{other}`")),
         }
+    }
+}
+
+fn parse_history_section(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut HistoryConfig,
+    search: &mut HistorySearchConfig,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        match k.as_str() {
+            "enabled" => match v.as_bool() {
+                Some(b) => out.enabled = b,
+                None => warnings.push("`history.enabled` must be a boolean".to_string()),
+            },
+            "ignore" => {
+                if let Some(items) = parse_string_array("history.ignore", v, warnings) {
+                    out.ignore = items;
+                }
+            }
+            "scope" => {
+                search.scope = match v.as_str() {
+                    Some("project") => HistoryScope::Project,
+                    Some("directory") => HistoryScope::Directory,
+                    Some("session") => HistoryScope::Session,
+                    Some("host") => HistoryScope::Host,
+                    Some("all_hosts") => HistoryScope::AllHosts,
+                    _ => {
+                        warnings.push(
+                            "`history.scope` must be \"project\", \"directory\", \"session\", \"host\" or \"all_hosts\""
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                }
+            }
+            "keys" => match v.as_table() {
+                Some(tbl) => parse_history_keys(tbl, &mut search.keys, warnings),
+                None => warnings.push("`history.keys` must be a table".to_string()),
+            },
+            other => warnings.push(format!("unknown key `history.{other}`")),
+        }
+    }
+}
+
+fn parse_history_keys(
+    tbl: &BTreeMap<String, toml::Value>,
+    out: &mut HistoryKeys,
+    warnings: &mut Vec<String>,
+) {
+    for (k, v) in tbl {
+        let slot = match k.as_str() {
+            "scope" => &mut out.scope,
+            "failed" => &mut out.failed,
+            "every_run" => &mut out.every_run,
+            "split" => &mut out.split,
+            "output" => &mut out.output,
+            "copy" => &mut out.copy,
+            "delete" => &mut out.delete,
+            other => {
+                warnings.push(format!("unknown key `history.keys.{other}`"));
+                continue;
+            }
+        };
+        match v.as_str().map(parse_key_chord) {
+            // Every prompt has them.
+            Some(Ok(chord)) if is_prompt_key(&chord) => warnings.push(format!(
+                "`history.keys.{k}`: {} already does something else there",
+                chord.display_label()
+            )),
+            Some(Ok(chord)) if types_text(&chord) => warnings.push(format!(
+                "`history.keys.{k}`: {} types into the search; add Ctrl or Alt",
+                chord.display_label()
+            )),
+            Some(Ok(chord)) => *slot = chord,
+            Some(Err(e)) => warnings.push(format!("`history.keys.{k}`: {e}")),
+            None => warnings.push(format!("`history.keys.{k}` must be a string")),
+        }
+    }
+    let all = [
+        ("scope", &out.scope),
+        ("failed", &out.failed),
+        ("every_run", &out.every_run),
+        ("split", &out.split),
+        ("output", &out.output),
+        ("copy", &out.copy),
+        ("delete", &out.delete),
+    ];
+    for (i, (name, chord)) in all.iter().enumerate() {
+        if let Some((first, _)) = all[..i].iter().find(|(_, other)| other == chord) {
+            warnings.push(format!(
+                "`history.keys.{name}`: {} is `{first}` already",
+                chord.display_label()
+            ));
+        }
+    }
+}
+
+/// Whether the key puts a character into a line of text.
+fn types_text(chord: &KeyChord) -> bool {
+    let mods = &chord.mods;
+    let names = [
+        "space",
+        "equal",
+        "minus",
+        "comma",
+        "period",
+        "slash",
+        "backslash",
+        "semicolon",
+        "quote",
+        "bracket_left",
+        "bracket_right",
+        "backquote",
+        "intl_backslash",
+    ];
+    let key = chord.key;
+    !(mods.ctrl || mods.alt || mods.logo)
+        && (key.chars().count() == 1 || names.contains(&key) || key.starts_with("numpad_"))
+}
+
+/// The keys that end a prompt of the window or paste into it.
+fn is_prompt_key(chord: &KeyChord) -> bool {
+    let mods = &chord.mods;
+    match chord.key {
+        "escape" => true,
+        "enter" => *mods == ModSpec::default(),
+        "c" | "g" | "v" => mods.ctrl && !mods.alt && !mods.logo,
+        _ => false,
     }
 }
 
@@ -3115,12 +3388,22 @@ runs = "htop"
 [terminal]
 new_tab_cwd = "home"
 renumber_tabs = false
+shell_integration = false
+restore_sessions = false
 
 [projects]
 dirs = ["~/workspace", "~/work"]
 depth = 2
 git_only = false
 default_dir = "~/work"
+
+[history]
+enabled = false
+ignore = ["*--password*"]
+scope = "session"
+
+[history.keys]
+failed = "ctrl+x"
 
 [keys.leader_bindings]
 O = "open_project"
@@ -3131,6 +3414,11 @@ R = "set_session_cwd"
         assert_eq!(cfg.terminal.new_tab_cwd, NewTabCwd::Home);
         assert!(!cfg.terminal.renumber_tabs);
         assert!(Config::default().terminal.renumber_tabs, "on by default");
+        assert!(!cfg.terminal.shell_integration);
+        assert!(
+            Config::default().terminal.shell_integration,
+            "on by default"
+        );
         assert_eq!(cfg.projects.dirs, vec!["~/workspace", "~/work"]);
         assert_eq!(cfg.projects.depth, 2);
         assert!(!cfg.projects.git_only);
@@ -3138,17 +3426,55 @@ R = "set_session_cwd"
         assert_eq!(cfg.keys.leader_bindings[0].1, ConfigAction::OpenProject);
         assert_eq!(cfg.keys.leader_bindings[1].1, ConfigAction::SetSessionCwd);
 
-        // Wire round-trip via ServerSettings preserves both.
+        // Wire round-trip via ServerSettings preserves them.
         let wire = cfg.server_settings().to_wire();
         let back = ServerSettings::from_wire(&wire);
         assert_eq!(back.new_tab_cwd, NewTabCwd::Home);
         assert!(!back.renumber_tabs);
+        assert!(!back.shell_integration);
+        assert!(!back.restore_sessions);
+        assert_eq!(back.history, cfg.history);
+        assert!(!back.history.enabled);
+        assert_eq!(cfg.history_search.scope, HistoryScope::Session);
+        let keys = &cfg.history_search.keys;
+        assert_eq!(keys.failed.display_label(), "Ctrl+x");
+        assert_eq!(keys.scope.display_label(), "Ctrl+r");
+        assert_eq!(back.history.ignore, ["*--password*"]);
+        assert!(Config::default().history.enabled, "on by default");
 
         let (_, bad_warnings) = Config::parse_toml(
-            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\n[projects]\ndepth = 9\n",
+            "[terminal]\nnew_tab_cwd = \"nowhere\"\nrenumber_tabs = 1\nshell_integration = \"auto\"\n[projects]\ndepth = 9\n[history]\nenabled = 1\nignore = \"ls\"\nscope = 1\n[history.keys]\nfailed = \"hyper+x\"\ncopy = \"ctrl+c\"\n",
         )
         .unwrap();
-        assert_eq!(bad_warnings.len(), 3, "{bad_warnings:?}");
+        assert_eq!(bad_warnings.len(), 9, "{bad_warnings:?}");
+    }
+
+    #[test]
+    fn keys_of_the_history_search_have_to_be_free_and_type_nothing() {
+        for (keys, warns) in [
+            ("failed = \"f5\"\ncopy = \"ctrl+y\"", None),
+            ("failed = \"alt+e\"\nevery_run = \"alt+f\"", None),
+            (
+                "failed = \"alt+e\"",
+                Some("`history.keys.every_run`: Alt+e is `failed` already"),
+            ),
+            (
+                "copy = \"y\"",
+                Some("`history.keys.copy`: y types into the search"),
+            ),
+            ("copy = \"shift+space\"", Some("types into the search")),
+        ] {
+            let toml = format!("[history.keys]\n{keys}\n");
+            let (cfg, warnings) = Config::parse_toml(&toml).expect("parse");
+            assert_eq!(warnings.len(), usize::from(warns.is_some()), "{warnings:?}");
+            assert!(
+                warns.is_none_or(|w| warnings[0].contains(w)),
+                "{warnings:?}"
+            );
+            // One that types stays what it was.
+            let copy = cfg.history_search.keys.copy.display_label();
+            assert_eq!(copy == "Alt+c", !keys.contains("ctrl+y"), "{copy}");
+        }
     }
 
     #[test]

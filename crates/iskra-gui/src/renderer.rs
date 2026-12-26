@@ -14,8 +14,8 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
-    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireImageLayer,
-    WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
+    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
+    WireImageLayer, WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
 };
 use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
 use raw_window_handle::{
@@ -26,9 +26,10 @@ use wgpu::util::DeviceExt;
 use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
+use crate::history_search::{HistorySearch, cells_of, cut_chars_to_cells, cut_to_cells};
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
 use crate::inbox::{InboxHitbox, InboxInputMode, InboxItem, InboxState, mail_badge};
-use crate::palette::{ModalBounds, ModalHitbox, ModalKind, UiModal};
+use crate::palette::{ModalBounds, ModalHitbox, ModalKind, TextField, UiModal};
 use crate::pane_geom::{Area, PaneGeom};
 use crate::pane_pick::PanePick;
 use crate::selection::{Selection, SelectionMode};
@@ -37,6 +38,7 @@ use crate::sidebar::{
     format_elapsed,
 };
 use crate::text::{ATLAS_SIZE, AtlasEntry, PositionedGlyph, TextEngine};
+use crate::time_marks::{failure_bar, failure_marks, time_marks};
 use crate::titlebar::{Decorations, TitlebarButton};
 
 const KIND_SOLID: u32 = 0;
@@ -184,6 +186,11 @@ pub struct SceneChrome<'a> {
     pub pane_scrollbars: &'a HashMap<PaneId, WireScrollbar>,
     /// Kitty graphics placements per visible pane (viewport-relative).
     pub pane_placements: &'a HashMap<PaneId, Vec<WirePlacement>>,
+    /// When the commands in each visible pane ran and how they ended.
+    pub command_times: &'a HashMap<PaneId, Vec<WireCommandTime>>,
+    pub show_time_marks: bool,
+    /// Wall-clock now (Unix ms), set while time marks are on.
+    pub local_now_ms: u64,
     pub rename_prompt: Option<&'a str>,
     /// Active "swap with…" picker: labels drawn over the active tab's panes.
     pub pane_pick: Option<&'a PanePick>,
@@ -1982,6 +1989,342 @@ impl GpuRenderer {
         }
     }
 
+    /// Which commands on screen failed, in the padding left of `p`, and when each ran, at its right
+    /// edge (ADR-0035).
+    fn emit_command_marks(
+        instances: &mut Vec<Instance>,
+        text: &mut TextEngine,
+        chrome: &SceneChrome<'_>,
+        p: &PanePlacement,
+        frame: &Frame,
+        origin: (f32, f32),
+        pad_x: f32,
+    ) {
+        let Some(times) = chrome.command_times.get(&p.pane) else {
+            return;
+        };
+        let cell = text.metrics();
+        if chrome.config.window.failure_marks
+            && let Some((left, width)) = failure_bar(pad_x, cell.width)
+        {
+            for mark in failure_marks(times, frame) {
+                let end = mark.row.saturating_add(mark.rows).min(p.rows);
+                let rows = f32::from(end.saturating_sub(mark.row));
+                instances.push(Instance::solid(
+                    origin.0 - left,
+                    origin.1 + f32::from(mark.row) * cell.height,
+                    width,
+                    rows * cell.height,
+                    chrome.chrome_colors.status_error,
+                ));
+            }
+        }
+        if !chrome.show_time_marks {
+            return;
+        }
+        let mut glyphs = Vec::new();
+        for mark in time_marks(times, frame, p.cols, chrome.local_now_ms) {
+            if mark.row >= p.rows {
+                continue;
+            }
+            let color = if mark.failed {
+                chrome.chrome_colors.status_error
+            } else {
+                chrome.chrome_colors.overlay_muted_fg
+            };
+            // A label's font advance is not exactly a cell, so it is placed by its right edge.
+            let end = origin.0 + f32::from(p.cols.min(frame.cols)) * cell.width;
+            let pos = (
+                end - text.measure_label(&mark.text, false),
+                origin.1 + f32::from(mark.row) * cell.height,
+            );
+            text.shape_label(&mark.text, pos, false, color, &mut glyphs);
+        }
+        instances.extend(glyphs.iter().map(Instance::glyph));
+    }
+
+    /// The box a prompt filters its list with, `(x, y, width)` being its text line.
+    fn emit_filter_box(
+        instances: &mut Vec<Instance>,
+        text: &mut TextEngine,
+        colors: &ChromeColors,
+        (box_x, y, box_w): (f32, f32, f32),
+        (field, placeholder): (&TextField, Option<&str>),
+        glyphs: &mut Vec<PositionedGlyph>,
+    ) {
+        let m = text.metrics();
+        let box_h = m.height + 6.0;
+        instances.push(Instance::solid(
+            box_x,
+            y - 2.0,
+            box_w,
+            box_h,
+            colors.tab_bar_bg,
+        ));
+        let prompt_prefix = "> ";
+        let prefix_w = text.measure_label(prompt_prefix, true);
+        text.shape_label(
+            prompt_prefix,
+            (box_x + 8.0, y + 1.0),
+            true,
+            colors.active_border,
+            glyphs,
+        );
+        let query_x = box_x + 8.0 + prefix_w;
+        let query_cols = ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
+        if field.value.is_empty() {
+            if let Some(ph) = placeholder {
+                text.shape_label(
+                    &cut_to_cells(ph, query_cols),
+                    (query_x, y + 1.0),
+                    false,
+                    colors.overlay_muted_fg,
+                    glyphs,
+                );
+            }
+            instances.push(Instance::solid(
+                query_x,
+                y + 1.0,
+                2.0,
+                m.height,
+                colors.active_border,
+            ));
+        } else {
+            let chars: Vec<char> = field.value.chars().collect();
+            let cursor = field.cursor.min(chars.len());
+            // As much as fits before the cursor, and then behind it.
+            let fits = |cells: usize| {
+                let mut taken = 0;
+                move |c: &&char| {
+                    taken += iskra_vt::cell_width(**c);
+                    taken <= cells
+                }
+            };
+            let before = chars[..cursor].iter().rev();
+            let before = before
+                .take_while(fits(query_cols.saturating_sub(1)))
+                .count();
+            let shown = &chars[cursor - before..];
+            let before: String = shown[..before].iter().collect();
+            let visible: String = shown.iter().take_while(fits(query_cols)).collect();
+            let cursor_x = query_x + text.measure_label(&before, false);
+            text.shape_label(
+                &visible,
+                (query_x, y + 1.0),
+                false,
+                colors.overlay_body_fg,
+                glyphs,
+            );
+            instances.push(Instance::solid(
+                cursor_x.min(box_x + box_w - 6.0),
+                y + 1.0,
+                2.0,
+                m.height,
+                colors.active_border,
+            ));
+        }
+    }
+
+    /// The search of the command history. The card grows downwards for the whole text of the
+    /// selected entry, so the list stays where it is.
+    fn emit_history_search(
+        instances: &mut Vec<Instance>,
+        hitboxes: &mut SceneHitboxes,
+        text: &mut TextEngine,
+        colors: &ChromeColors,
+        (vw, vh): (f32, f32),
+        search: &HistorySearch,
+        glyphs: &mut Vec<PositionedGlyph>,
+    ) {
+        const MAX_ROWS: f32 = 14.0;
+        const MAX_PREVIEW: usize = 5;
+        let m = text.metrics();
+        let row_h = (m.height + 4.0).round();
+        let card_w = (vw * 0.75).clamp(400.0, 1100.0).min((vw - 24.0).max(240.0));
+        let card_x = ((vw - card_w) * 0.5).round();
+        let (left, right) = (card_x + 16.0, card_x + card_w - 16.0);
+        let max_cols = ((right - left) / m.width).floor().max(10.0) as usize;
+
+        // Age, duration and exit code, then the command.
+        let columns = [5.0, 6.0, 4.0].map(|cols: f32| cols * m.width);
+        let command_x = left + columns.iter().sum::<f32>() + m.width * 2.0;
+        let command_cols = ((right - command_x) / m.width).floor().max(4.0) as usize;
+        let preview = search.preview(command_cols, max_cols, MAX_PREVIEW);
+
+        let head_h = 12.0 + (m.height + 6.0) * 2.0 + m.height + 12.0;
+        let foot_h = 8.0 + (m.height + 4.0) * 3.0 + 6.0;
+        let room = (vh - 32.0 - head_h - foot_h - row_h * MAX_PREVIEW as f32) / row_h;
+        let visible = room.floor().clamp(3.0, MAX_ROWS) as usize;
+        let list_h = visible as f32 * row_h;
+        let card_h = head_h + list_h + foot_h + preview.len() as f32 * m.height;
+        let full_h = head_h + list_h + foot_h + MAX_PREVIEW as f32 * m.height;
+        let card_y = ((vh - full_h) * 0.3).round().max(8.0);
+        hitboxes.modal_bounds = ModalBounds {
+            card_x0: card_x,
+            card_y0: card_y,
+            card_x1: card_x + card_w,
+            card_y1: card_y + card_h,
+            active: true,
+        };
+        instances.push(Instance::rounded(
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            colors.overlay_bg,
+        ));
+        Self::emit_border(
+            instances,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            1.5,
+            colors.active_border,
+        );
+
+        let mut y = card_y + 12.0;
+        text.shape_label("History", (left, y), true, colors.overlay_title_fg, glyphs);
+        let counts = search.counts();
+        let counts_x = right - text.measure_label(&counts, false);
+        text.shape_label(
+            &counts,
+            (counts_x, y),
+            false,
+            colors.overlay_muted_fg,
+            glyphs,
+        );
+        y += m.height + 6.0;
+        let mut x = left;
+        let scopes = search.scope_labels();
+        // Long names are cut as far as it takes to fit all of them.
+        let fits = |cols: &usize| {
+            let names: usize = scopes
+                .iter()
+                .map(|(label, _)| cells_of(label).min(*cols) + 3)
+                .sum();
+            names <= max_cols + 3
+        };
+        let cols = (6..=30).rev().find(fits).unwrap_or(6);
+        for (label, searched) in scopes {
+            let color = if searched {
+                colors.active_border
+            } else {
+                colors.overlay_muted_fg
+            };
+            let label = cut_to_cells(&label, cols);
+            text.shape_label(&label, (x, y), searched, color, glyphs);
+            x += text.measure_label(&label, searched) + m.width * 3.0;
+        }
+        y += m.height + 6.0;
+        Self::emit_filter_box(
+            instances,
+            text,
+            colors,
+            (card_x + 14.0, y, card_w - 28.0),
+            (&search.field, Some("Type to search…")),
+            glyphs,
+        );
+
+        let list_y = card_y + head_h;
+        if search.rows.is_empty() {
+            text.shape_label(
+                search.empty_message(),
+                (left, list_y + 2.0),
+                false,
+                colors.overlay_muted_fg,
+                glyphs,
+            );
+        }
+        let now_ms = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let first = (search.selected + 1).saturating_sub(visible);
+        for (index, row) in search.rows.iter().enumerate().skip(first).take(visible) {
+            let y = list_y + (index - first) as f32 * row_h;
+            let selected = index == search.selected;
+            hitboxes.modal_rows.push(ModalHitbox {
+                filtered_pos: index,
+                x0: card_x + 10.0,
+                x1: card_x + card_w - 10.0,
+                y0: y,
+                y1: y + row_h,
+            });
+            if selected {
+                instances.push(Instance::solid(
+                    card_x + 10.0,
+                    y,
+                    card_w - 20.0,
+                    row_h,
+                    colors.sidebar_item_selected_bg,
+                ));
+                instances.push(Instance::solid(
+                    card_x + 10.0,
+                    y + 2.0,
+                    2.5,
+                    row_h - 4.0,
+                    colors.active_border,
+                ));
+            }
+            let entry = &row.entry;
+            let exit = entry.exit.filter(|&code| code != 0);
+            let exit_color = if entry.failed() {
+                colors.status_error
+            } else {
+                colors.overlay_muted_fg
+            };
+            let cells = [
+                (entry.age(now_ms), colors.overlay_muted_fg),
+                (entry.took(), colors.overlay_muted_fg),
+                (exit.map(|code| code.to_string()), exit_color),
+            ];
+            let mut end = left;
+            for ((cell, color), width) in cells.into_iter().zip(columns) {
+                end += width;
+                if let Some(cell) = cell {
+                    let x = end - text.measure_label(&cell, false);
+                    text.shape_label(&cell, (x, y + 2.0), false, color, glyphs);
+                }
+            }
+            let note = search.note(row);
+            if !note.is_empty() {
+                let x = right - text.measure_label(&note, false);
+                text.shape_label(&note, (x, y + 2.0), false, colors.overlay_muted_fg, glyphs);
+            }
+            text.shape_label(
+                // It can be long, and this is for every frame.
+                &cut_chars_to_cells(
+                    iskra_proto::visible(&entry.text),
+                    search.command_cells(row, command_cols),
+                ),
+                (command_x, y + 2.0),
+                selected,
+                colors.overlay_body_fg,
+                glyphs,
+            );
+        }
+
+        let mut y = list_y + list_h + 8.0;
+        for line in &preview {
+            text.shape_label(line, (left, y), false, colors.overlay_body_fg, glyphs);
+            y += m.height;
+        }
+        let [entry_keys, list_keys] = search.hints();
+        let about = match &search.notice {
+            Some(notice) => (notice.clone(), colors.leader_bg),
+            None => (search.detail(), colors.overlay_body_fg),
+        };
+        for (line, color) in [
+            about,
+            (entry_keys, colors.overlay_muted_fg),
+            (list_keys, colors.overlay_muted_fg),
+        ] {
+            let line = cut_to_cells(&line, max_cols);
+            text.shape_label(&line, (left, y), false, color, glyphs);
+            y += m.height + 4.0;
+        }
+    }
+
     fn emit_border(
         instances: &mut Vec<Instance>,
         x: f32,
@@ -2163,21 +2506,21 @@ impl GpuRenderer {
         });
         if !cache_hit {
             let max_chars = (avail_w / m.width).floor() as usize;
-            let mut label = Self::truncate_chars(tb.title, max_chars);
+            let mut label = cut_to_cells(tb.title, max_chars);
             let mut label_w = text.measure_label(&label, tb.focused);
             if label_w > avail_w {
                 let mut lo = 1usize;
                 let mut hi = label.chars().count();
                 while lo < hi {
                     let mid = (lo + hi).div_ceil(2);
-                    let cand = Self::truncate_chars(tb.title, mid);
+                    let cand = cut_to_cells(tb.title, mid);
                     if text.measure_label(&cand, tb.focused) <= avail_w {
                         lo = mid;
                     } else {
                         hi = mid - 1;
                     }
                 }
-                label = Self::truncate_chars(tb.title, lo);
+                label = cut_to_cells(tb.title, lo);
                 label_w = text.measure_label(&label, tb.focused);
             }
             let x = ((d.width - label_w) * 0.5)
@@ -2229,22 +2572,6 @@ impl GpuRenderer {
         self.instances.push(Instance::solid(x, y, t, h, color));
         self.instances
             .push(Instance::solid(x + w - t, y, t, h, color));
-    }
-
-    fn truncate_chars(s: &str, max_chars: usize) -> String {
-        if max_chars == 0 {
-            return String::new();
-        }
-        let count = s.chars().count();
-        if count <= max_chars {
-            s.to_string()
-        } else if max_chars == 1 {
-            "…".to_string()
-        } else {
-            let mut out: String = s.chars().take(max_chars - 1).collect();
-            out.push('…');
-            out
-        }
     }
 
     /// Render the entire multi-pane scene: optional collapsible GPU sidebar, tiled panes + borders,
@@ -2428,6 +2755,19 @@ impl GpuRenderer {
                         }
                     }
 
+                    // Outside the pane's cache: it is drawn from more than the pane's frame.
+                    if let Some(frame) = frames.get(&p.pane) {
+                        Self::emit_command_marks(
+                            &mut self.instances,
+                            text,
+                            chrome,
+                            p,
+                            frame,
+                            (ox, oy),
+                            geom.pad_x(),
+                        );
+                    }
+
                     // Subtle dim veil on inactive tiled panes when split.
                     if multi_tiled && !p.focused && colors.inactive_dim[3] > 0.001 {
                         self.instances.push(Instance::solid(
@@ -2582,7 +2922,7 @@ impl GpuRenderer {
                         header.push_str(&format!(" ✓{done}"));
                     }
                     text.shape_label(
-                        &Self::truncate_chars(&header, max_cols),
+                        &cut_to_cells(&header, max_cols),
                         (10.0, y),
                         true,
                         colors.sidebar_header_fg,
@@ -2604,7 +2944,7 @@ impl GpuRenderer {
                             format!("/{}", chrome.sidebar.filter)
                         };
                         text.shape_label(
-                            &Self::truncate_chars(&fline, max_cols),
+                            &cut_to_cells(&fline, max_cols),
                             (10.0, y),
                             false,
                             colors.leader_bg,
@@ -2661,7 +3001,7 @@ impl GpuRenderer {
                                 }
                                 let label = format!("⇄ {host} · {status}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&label, max_cols),
+                                    &cut_to_cells(&label, max_cols),
                                     (8.0, y + 2.0),
                                     false,
                                     colors.tab_inactive_fg,
@@ -2672,7 +3012,7 @@ impl GpuRenderer {
                             SidebarRow::NewSession { label, name, .. } => {
                                 let line = format!("+ {name} on {label}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (8.0, y + 2.0),
                                     false,
                                     colors.tab_inactive_fg,
@@ -2706,7 +3046,7 @@ impl GpuRenderer {
                                 let name = SidebarRow::session_label(host.as_deref(), name);
                                 let label = format!("▾ {name} ({tab_count})");
                                 text.shape_label(
-                                    &Self::truncate_chars(&label, max_cols),
+                                    &cut_to_cells(&label, max_cols),
                                     (8.0, y + 2.0),
                                     true,
                                     if *active {
@@ -2781,7 +3121,7 @@ impl GpuRenderer {
                                     format!("{tab_index}:{name}{elapsed}{suffix}")
                                 };
                                 text.shape_label(
-                                    &Self::truncate_chars(&label, max_cols.saturating_sub(2)),
+                                    &cut_to_cells(&label, max_cols.saturating_sub(2)),
                                     (14.0 + m.width * 1.8, y + 2.0),
                                     *is_current,
                                     if *is_current {
@@ -2827,7 +3167,7 @@ impl GpuRenderer {
                         };
                         let mut ly = preview_y + 5.0;
                         text.shape_label(
-                            &Self::truncate_chars(header, max_cols),
+                            &cut_to_cells(header, max_cols),
                             (12.0, ly),
                             true,
                             colors.status_waiting,
@@ -2836,7 +3176,7 @@ impl GpuRenderer {
                         for line in lines {
                             ly += m.height;
                             text.shape_label(
-                                &Self::truncate_chars(line, max_cols.saturating_sub(1)),
+                                &cut_to_cells(line, max_cols.saturating_sub(1)),
                                 (12.0, ly),
                                 false,
                                 colors.tab_active_fg,
@@ -2852,7 +3192,7 @@ impl GpuRenderer {
                         "b:toggle · B:focus · w:switch"
                     };
                     text.shape_label(
-                        &Self::truncate_chars(hint, max_cols),
+                        &cut_to_cells(hint, max_cols),
                         (8.0, (bar_y - m.height - 4.0).max(padding)),
                         false,
                         colors.status_fg,
@@ -3301,6 +3641,16 @@ impl GpuRenderer {
                                 marks: &mut self.image_marks,
                             },
                         );
+                        Self::emit_command_marks(
+                            &mut self.instances,
+                            text,
+                            chrome,
+                            pop,
+                            frame,
+                            (ox, oy),
+                            // The popup's card ends there.
+                            geom.pad_x().min(frame_pad),
+                        );
                     }
                     if matches!(
                         chrome.custom_shader,
@@ -3496,7 +3846,7 @@ impl GpuRenderer {
                     colors.tab_bar_bg,
                 ));
                 text.shape_label(
-                    &Self::truncate_chars(&filter_prompt, max_cols),
+                    &cut_to_cells(&filter_prompt, max_cols),
                     (card_x + 20.0, y + 1.0),
                     false,
                     colors.overlay_body_fg,
@@ -3506,7 +3856,7 @@ impl GpuRenderer {
 
                 if rows.is_empty() {
                     text.shape_label(
-                        &Self::truncate_chars("No matching workspaces", max_cols),
+                        &cut_to_cells("No matching workspaces", max_cols),
                         (card_x + 18.0, y + 2.0),
                         false,
                         colors.leader_bg,
@@ -3528,7 +3878,7 @@ impl GpuRenderer {
                             SidebarRow::Host { host, status, .. } => {
                                 let line = format!("⇄ {host} · {status}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (card_x + 18.0, y + 3.0),
                                     false,
                                     colors.overlay_muted_fg,
@@ -3538,7 +3888,7 @@ impl GpuRenderer {
                             SidebarRow::NewSession { label, name, .. } => {
                                 let line = format!("+ new session `{name}` on {label}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (card_x + 18.0, y + 3.0),
                                     selected,
                                     colors.leader_bg,
@@ -3559,7 +3909,7 @@ impl GpuRenderer {
                                     "▾ {name}{tag}  [{tab_count} tab(s) · {attached_clients} client(s)]"
                                 );
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols),
+                                    &cut_to_cells(&line, max_cols),
                                     (card_x + 18.0, y + 3.0),
                                     true,
                                     colors.sidebar_header_fg,
@@ -3599,7 +3949,7 @@ impl GpuRenderer {
                                 };
                                 let line = format!("{tab_index}:{name}{detail}");
                                 text.shape_label(
-                                    &Self::truncate_chars(&line, max_cols.saturating_sub(3)),
+                                    &cut_to_cells(&line, max_cols.saturating_sub(3)),
                                     (card_x + 28.0 + m.width * 2.0, y + 3.0),
                                     *is_current || selected,
                                     if *is_current || selected {
@@ -3616,7 +3966,7 @@ impl GpuRenderer {
                 }
 
                 text.shape_label(
-                    &Self::truncate_chars(
+                    &cut_to_cells(
                         "Type to filter · ↑/↓ select · Enter switch/create · Esc close",
                         max_cols,
                     ),
@@ -3724,7 +4074,7 @@ impl GpuRenderer {
                         "Nothing waiting for you across any session."
                     };
                     text.shape_label(
-                        &Self::truncate_chars(msg, max_cols),
+                        &cut_to_cells(msg, max_cols),
                         (card_x + 18.0, y + 6.0),
                         false,
                         colors.overlay_muted_fg,
@@ -3884,7 +4234,7 @@ impl GpuRenderer {
                             None => title_line,
                         };
                         text.shape_label(
-                            &Self::truncate_chars(&title_line, avail_cols),
+                            &cut_to_cells(&title_line, avail_cols),
                             (tag_x + tag_w, y + 3.0),
                             selected,
                             if selected {
@@ -3936,7 +4286,7 @@ impl GpuRenderer {
                                 it.status.display_state()
                             );
                             text.shape_label(
-                                &Self::truncate_chars(&header, detail_cols),
+                                &cut_to_cells(&header, detail_cols),
                                 (box_x + 10.0, dy),
                                 true,
                                 Self::agent_color(Some(&it.status), colors),
@@ -3953,7 +4303,7 @@ impl GpuRenderer {
                                             break;
                                         }
                                         text.shape_label(
-                                            &Self::truncate_chars(line, detail_cols),
+                                            &cut_to_cells(line, detail_cols),
                                             (box_x + 10.0, dy),
                                             false,
                                             colors.overlay_body_fg,
@@ -3972,7 +4322,7 @@ impl GpuRenderer {
                                 }
                             } else if !it.status.message.is_empty() {
                                 text.shape_label(
-                                    &Self::truncate_chars(&it.status.message, detail_cols),
+                                    &cut_to_cells(&it.status.message, detail_cols),
                                     (box_x + 10.0, dy),
                                     false,
                                     colors.overlay_body_fg,
@@ -3983,7 +4333,7 @@ impl GpuRenderer {
                         InboxItem::Question(q) => {
                             let title = q.title.as_deref().unwrap_or("Question");
                             text.shape_label(
-                                &Self::truncate_chars(title, detail_cols),
+                                &cut_to_cells(title, detail_cols),
                                 (box_x + 10.0, dy),
                                 true,
                                 colors.leader_bg,
@@ -3995,7 +4345,7 @@ impl GpuRenderer {
                                     break;
                                 }
                                 text.shape_label(
-                                    &Self::truncate_chars(line, detail_cols),
+                                    &cut_to_cells(line, detail_cols),
                                     (box_x + 10.0, dy),
                                     false,
                                     colors.overlay_body_fg,
@@ -4055,7 +4405,7 @@ impl GpuRenderer {
                             };
                             let header = format!("From: {}{verified}{delivery}", mail.from_label);
                             text.shape_label(
-                                &Self::truncate_chars(&header, detail_cols),
+                                &cut_to_cells(&header, detail_cols),
                                 (box_x + 10.0, dy),
                                 true,
                                 colors.active_border,
@@ -4066,7 +4416,7 @@ impl GpuRenderer {
                                 && dy <= dy_limit
                             {
                                 text.shape_label(
-                                    &Self::truncate_chars(&format!("Subject: {subj}"), detail_cols),
+                                    &cut_to_cells(&format!("Subject: {subj}"), detail_cols),
                                     (box_x + 10.0, dy),
                                     true,
                                     colors.overlay_body_fg,
@@ -4079,7 +4429,7 @@ impl GpuRenderer {
                                     break;
                                 }
                                 text.shape_label(
-                                    &Self::truncate_chars(line, detail_cols),
+                                    &cut_to_cells(line, detail_cols),
                                     (box_x + 10.0, dy),
                                     false,
                                     colors.overlay_body_fg,
@@ -4105,7 +4455,7 @@ impl GpuRenderer {
                     ));
                     let prompt_str = format!("> {}_", field.value);
                     text.shape_label(
-                        &Self::truncate_chars(&prompt_str, detail_cols),
+                        &cut_to_cells(&prompt_str, detail_cols),
                         (box_x + 10.0, input_y + 1.0),
                         false,
                         colors.overlay_body_fg,
@@ -4123,7 +4473,7 @@ impl GpuRenderer {
                     InboxInputMode::Browse => colors.overlay_muted_fg,
                 };
                 text.shape_label(
-                    &Self::truncate_chars(&footer, max_cols),
+                    &cut_to_cells(&footer, max_cols),
                     (card_x + 16.0, card_y + card_h - m.height - 8.0),
                     matches!(inbox.mode, InboxInputMode::ReplyWaiting { .. }),
                     footer_color,
@@ -4187,7 +4537,7 @@ impl GpuRenderer {
                         let max_cols = ((card_w - 36.0) / m.width).floor().max(10.0) as usize;
                         let mut y = card_y + 12.0;
                         text.shape_label(
-                            &Self::truncate_chars(&st.title, max_cols),
+                            &cut_to_cells(&st.title, max_cols),
                             (card_x + 16.0, y),
                             true,
                             colors.overlay_title_fg,
@@ -4221,7 +4571,7 @@ impl GpuRenderer {
                         if st.field.value.is_empty() {
                             if let Some(ref ph) = st.placeholder {
                                 text.shape_label(
-                                    &Self::truncate_chars(ph, input_cols),
+                                    &cut_to_cells(ph, input_cols),
                                     (text_x, text_y),
                                     false,
                                     colors.overlay_muted_fg,
@@ -4264,7 +4614,7 @@ impl GpuRenderer {
                         }
 
                         text.shape_label(
-                            &Self::truncate_chars(&st.footer(), max_cols),
+                            &cut_to_cells(&st.footer(), max_cols),
                             (card_x + 16.0, card_y + card_h - m.height - 8.0),
                             false,
                             if st.refused {
@@ -4275,6 +4625,15 @@ impl GpuRenderer {
                             &mut modal_glyphs,
                         );
                     }
+                    ModalKind::History(search) => Self::emit_history_search(
+                        &mut self.instances,
+                        &mut hitboxes,
+                        text,
+                        colors,
+                        (vw, vh),
+                        search,
+                        &mut modal_glyphs,
+                    ),
                     ModalKind::Pick(st) => {
                         let row_h = (m.height + 6.0).round();
                         let chrome_overhead = m.height * 3.8 + 26.0;
@@ -4332,7 +4691,7 @@ impl GpuRenderer {
                         let title_max_cols =
                             ((card_w - 40.0 - badge_w) / m.width).floor().max(6.0) as usize;
                         text.shape_label(
-                            &Self::truncate_chars(&st.title, title_max_cols),
+                            &cut_to_cells(&st.title, title_max_cols),
                             (card_x + 16.0, y),
                             true,
                             colors.overlay_title_fg,
@@ -4347,72 +4706,14 @@ impl GpuRenderer {
                         );
                         y += m.height + 8.0;
 
-                        // Filter input box.
-                        let box_x = card_x + 14.0;
-                        let box_w = (card_w - 28.0).max(0.0);
-                        let box_h = m.height + 6.0;
-                        self.instances.push(Instance::solid(
-                            box_x,
-                            y - 2.0,
-                            box_w,
-                            box_h,
-                            colors.tab_bar_bg,
-                        ));
-                        let prompt_prefix = "> ";
-                        let prefix_w = text.measure_label(prompt_prefix, true);
-                        text.shape_label(
-                            prompt_prefix,
-                            (box_x + 8.0, y + 1.0),
-                            true,
-                            colors.active_border,
+                        Self::emit_filter_box(
+                            &mut self.instances,
+                            text,
+                            colors,
+                            (card_x + 14.0, y, (card_w - 28.0).max(0.0)),
+                            (&st.field, st.placeholder.as_deref()),
                             &mut modal_glyphs,
                         );
-                        let query_x = box_x + 8.0 + prefix_w;
-                        let query_cols =
-                            ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
-                        if st.field.value.is_empty() {
-                            if let Some(ref ph) = st.placeholder {
-                                text.shape_label(
-                                    &Self::truncate_chars(ph, query_cols),
-                                    (query_x, y + 1.0),
-                                    false,
-                                    colors.overlay_muted_fg,
-                                    &mut modal_glyphs,
-                                );
-                            }
-                            self.instances.push(Instance::solid(
-                                query_x,
-                                y + 1.0,
-                                2.0,
-                                m.height,
-                                colors.active_border,
-                            ));
-                        } else {
-                            let chars: Vec<char> = st.field.value.chars().collect();
-                            let win_start =
-                                st.field.cursor.saturating_sub(query_cols.saturating_sub(1));
-                            let visible: String =
-                                chars.iter().skip(win_start).take(query_cols).collect();
-                            let cursor_col =
-                                st.field.cursor.saturating_sub(win_start).min(query_cols);
-                            let before: String =
-                                chars.iter().skip(win_start).take(cursor_col).collect();
-                            let cursor_x = query_x + text.measure_label(&before, false);
-                            text.shape_label(
-                                &visible,
-                                (query_x, y + 1.0),
-                                false,
-                                colors.overlay_body_fg,
-                                &mut modal_glyphs,
-                            );
-                            self.instances.push(Instance::solid(
-                                cursor_x.min(box_x + box_w - 6.0),
-                                y + 1.0,
-                                2.0,
-                                m.height,
-                                colors.active_border,
-                            ));
-                        }
                         y += m.height + 12.0;
 
                         let list_bottom = card_y + card_h - m.height - 12.0;
@@ -4432,7 +4733,7 @@ impl GpuRenderer {
                                     colors.overlay_muted_fg
                                 };
                             text.shape_label(
-                                &Self::truncate_chars(&empty_msg, max_cols),
+                                &cut_to_cells(&empty_msg, max_cols),
                                 (card_x + 18.0, y + 2.0),
                                 false,
                                 empty_color,
@@ -4505,8 +4806,7 @@ impl GpuRenderer {
                                     && !detail.is_empty()
                                 {
                                     let max_detail_cols = (max_cols / 3).max(8);
-                                    let detail_trunc =
-                                        Self::truncate_chars(detail, max_detail_cols);
+                                    let detail_trunc = cut_to_cells(detail, max_detail_cols);
                                     let detail_w = text.measure_label(&detail_trunc, false);
                                     if detail_w + m.width * 10.0 < (row_x + row_w - label_x) {
                                         let dx = row_x + row_w - 8.0 - detail_w;
@@ -4526,7 +4826,7 @@ impl GpuRenderer {
                                 let label_cols =
                                     (avail_label_w / m.width).floor().max(4.0) as usize;
                                 text.shape_label(
-                                    &Self::truncate_chars(&opt.label, label_cols),
+                                    &cut_to_cells(&opt.label, label_cols),
                                     (label_x, y + 3.0),
                                     selected,
                                     if selected {
@@ -4546,7 +4846,7 @@ impl GpuRenderer {
                             "Type to filter · ↑/↓ select · Enter confirm · Esc cancel"
                         };
                         text.shape_label(
-                            &Self::truncate_chars(footer, max_cols),
+                            &cut_to_cells(footer, max_cols),
                             (card_x + 16.0, card_y + card_h - m.height - 8.0),
                             false,
                             colors.overlay_muted_fg,
@@ -5056,7 +5356,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y,
-            text: GpuRenderer::truncate_chars(&content.title, max_cols),
+            text: cut_to_cells(&content.title, max_cols),
             bold: true,
             tone: HelpTextTone::Title,
         });
@@ -5067,7 +5367,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y,
-            text: GpuRenderer::truncate_chars(&content.info_line, max_cols),
+            text: cut_to_cells(&content.info_line, max_cols),
             bold: false,
             tone: HelpTextTone::Body,
         });
@@ -5078,7 +5378,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y,
-            text: GpuRenderer::truncate_chars(&content.config_line, max_cols),
+            text: cut_to_cells(&content.config_line, max_cols),
             bold: false,
             tone: HelpTextTone::Muted,
         });
@@ -5106,14 +5406,14 @@ fn compute_help_overlay_layout(
             items.push(HelpOverlayItem::Text {
                 x: inner_x,
                 y,
-                text: GpuRenderer::truncate_chars(k, key_cols),
+                text: cut_to_cells(k, key_cols),
                 bold: true,
                 tone: HelpTextTone::Title,
             });
             items.push(HelpOverlayItem::Text {
                 x: desc_x,
                 y,
-                text: GpuRenderer::truncate_chars(d, desc_cols),
+                text: cut_to_cells(d, desc_cols),
                 bold: false,
                 tone: HelpTextTone::Body,
             });
@@ -5124,7 +5424,7 @@ fn compute_help_overlay_layout(
             items.push(HelpOverlayItem::Text {
                 x: inner_x,
                 y,
-                text: GpuRenderer::truncate_chars(k, key_cols),
+                text: cut_to_cells(k, key_cols),
                 bold: true,
                 tone: HelpTextTone::Title,
             });
@@ -5132,7 +5432,7 @@ fn compute_help_overlay_layout(
                 items.push(HelpOverlayItem::Text {
                     x: inner_x + (key_cols + gap) as f32 * cell_w,
                     y,
-                    text: GpuRenderer::truncate_chars(d, desc_cols),
+                    text: cut_to_cells(d, desc_cols),
                     bold: false,
                     tone: HelpTextTone::Body,
                 });
@@ -5142,7 +5442,7 @@ fn compute_help_overlay_layout(
             items.push(HelpOverlayItem::Text {
                 x: inner_x,
                 y,
-                text: GpuRenderer::truncate_chars(&combined, max_cols),
+                text: cut_to_cells(&combined, max_cols),
                 bold: false,
                 tone: HelpTextTone::Body,
             });
@@ -5161,7 +5461,7 @@ fn compute_help_overlay_layout(
         items.push(HelpOverlayItem::Text {
             x: inner_x,
             y: footer_y,
-            text: GpuRenderer::truncate_chars(content.footer, max_cols),
+            text: cut_to_cells(content.footer, max_cols),
             bold: false,
             tone: HelpTextTone::Muted,
         });

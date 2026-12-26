@@ -491,11 +491,14 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
         "shader",
         "worktree",
         "projects",
+        "history",
         "layouts",
         "commands",
     ] {
         cfg.set(section, lua.create_table()?)?;
     }
+    let history: mlua::Table = cfg.get("history")?;
+    history.set("keys", lua.create_table()?)?;
     let theme = lua.create_table()?;
     theme.set("chrome", lua.create_table()?)?;
     cfg.set("theme", theme)?;

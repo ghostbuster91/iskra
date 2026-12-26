@@ -1,4 +1,5 @@
-//! Agent adapters (Slice 8A): how to fork, prompt or review with a given coding agent's own CLI.
+//! Agent adapters (Slice 8A): how to fork, prompt, review or resume with a given coding agent's own
+//! CLI.
 //!
 //! iskra never hard-codes agent behavior in the daemon (ADR-0011). The CLI looks up the adapter
 //! for a pane's agent `app` (the OSC 7501 / `iskra set-agent-session` vocabulary) and runs the
@@ -29,6 +30,9 @@ pub struct AgentAdapter {
     pub prompt: Option<Vec<String>>,
     /// Start a fresh, read-only (as far as the agent can enforce it) review session.
     pub review: Option<Vec<String>>,
+    /// Go on with session `{id}`, after a restart of the daemon (ADR-0037). Empty: the user does
+    /// not want that.
+    pub resume: Option<Vec<String>>,
 }
 
 /// `[agents.adapters.<app>]` as written: every field optional, merged over the built-in.
@@ -38,6 +42,7 @@ pub struct AgentAdapterOverride {
     pub fork: Option<Vec<String>>,
     pub prompt: Option<Vec<String>>,
     pub review: Option<Vec<String>>,
+    pub resume: Option<Vec<String>>,
 }
 
 fn argv(parts: &[&str]) -> Option<Vec<String>> {
@@ -64,6 +69,7 @@ pub fn builtin_adapters() -> Vec<(&'static str, AgentAdapter)> {
                 fork: argv(&["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]),
                 prompt: argv(&["claude", "{prompt}"]),
                 review: argv(&["claude", "--permission-mode", "plan", "{prompt}"]),
+                resume: argv(&["claude", "--resume", "{id}"]),
             },
         ),
         (
@@ -73,6 +79,7 @@ pub fn builtin_adapters() -> Vec<(&'static str, AgentAdapter)> {
                 fork: argv(&["codex", "fork", "{id}", "{prompt?}"]),
                 prompt: argv(&["codex", "{prompt}"]),
                 review: argv(&["codex", "--sandbox", "read-only", "{prompt}"]),
+                resume: None,
             },
         ),
     ]
@@ -109,6 +116,9 @@ pub fn resolve_adapter(
         }
         if ov.review.is_some() {
             adapter.review = ov.review.clone();
+        }
+        if ov.resume.is_some() {
+            adapter.resume = ov.resume.clone();
         }
     }
     Some(adapter)
@@ -225,8 +235,7 @@ fn replace_placeholders_once(
 
 fn parse_argv_value(v: &toml::Value) -> Option<Vec<String>> {
     let arr = v.as_array()?;
-    let out: Option<Vec<String>> = arr.iter().map(|x| x.as_str().map(str::to_string)).collect();
-    out.filter(|a| !a.is_empty())
+    arr.iter().map(|x| x.as_str().map(str::to_string)).collect()
 }
 
 pub(crate) fn parse_adapters_table(
@@ -247,13 +256,21 @@ pub(crate) fn parse_adapters_table(
                     Some(s) if !s.trim().is_empty() => ov.bin = Some(s.to_string()),
                     _ => warnings.push(format!("`{key}` must be a non-empty string")),
                 },
-                "fork" | "prompt" | "review" => match parse_argv_value(fv) {
-                    Some(a) => match k.as_str() {
-                        "fork" => ov.fork = Some(a),
-                        "prompt" => ov.prompt = Some(a),
-                        _ => ov.review = Some(a),
-                    },
-                    None => warnings.push(format!("`{key}` must be a non-empty array of strings")),
+                "fork" | "prompt" | "review" => {
+                    match parse_argv_value(fv).filter(|a| !a.is_empty()) {
+                        Some(a) => match k.as_str() {
+                            "fork" => ov.fork = Some(a),
+                            "prompt" => ov.prompt = Some(a),
+                            _ => ov.review = Some(a),
+                        },
+                        None => {
+                            warnings.push(format!("`{key}` must be a non-empty array of strings"))
+                        }
+                    }
+                }
+                "resume" => match parse_argv_value(fv) {
+                    Some(a) => ov.resume = Some(a),
+                    None => warnings.push(format!("`{key}` must be an array of strings")),
                 },
                 _ => warnings.push(format!("unknown key `{key}`")),
             }
@@ -314,6 +331,23 @@ mod tests {
             expand_argv(&s(&["tool", "{id}"]), Some("x{prompt}"), None).unwrap(),
             s(&["tool", "x{prompt}"])
         );
+    }
+
+    #[test]
+    fn resume_can_be_changed_and_turned_off() {
+        let resume = |toml: &str| {
+            let cfg = crate::Config::parse_toml(toml).unwrap().0;
+            resolve_adapter("claude-code", &cfg.agents.adapters)
+                .unwrap()
+                .resume
+        };
+        assert_eq!(resume(""), Some(s(&["claude", "--resume", "{id}"])));
+        assert_eq!(
+            resume("[agents.adapters.claude-code]\nresume = []\n"),
+            Some(Vec::new())
+        );
+        let mine = "[agents.adapters.claude]\nresume = [\"claude\", \"-r\", \"{id}\"]\n";
+        assert_eq!(resume(mine), Some(s(&["claude", "-r", "{id}"])));
     }
 
     #[test]

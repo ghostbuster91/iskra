@@ -38,7 +38,7 @@ For `tmux`, Zellij, Ghostty, WezTerm, kitty, foot and Alacritty, see the table i
 | **Extending it** | Lua or TOML config, external scripts | Lua, non-terminal block SDK/plugins | Luau plugins (host + window), Surface Protocol SDKs | Web extensions with permissions, marketplace | Some Rex plugins, Lua | Plugins, hooks, tape scripts |
 | **Remote machines** | ssh | ssh, Tailscale | QUIC (with relay), ssh setup, Tailscale | ssh; TLS after pairing | No built-in transport | ssh; experimental QUIC; web client |
 | **Programs survive a daemon upgrade** | The old daemon keeps running beside the new one | Restarted, some resume | ✅ live upgrade (macOS, Linux) | The old server stays until its terminals end | ❌ | ✅ live upgrade (experimental) |
-| **After a reboot** | Nothing is restored; `[layouts.*]` rebuilds a workspace | Sessions, tabs and panes; some programs resume | Directories, screens, scrollback; agents and `OSC 7577` resume | Tabs, screen and history; some programs resume | Nothing is restored | Layout, directories, history; agents can resume |
+| **After a reboot** | Sessions, tabs, splits and directories; Claude Code resumes | Sessions, tabs and panes; some programs resume | Directories, screens, scrollback; agents and `OSC 7577` resume | Tabs, screen and history; some programs resume | Nothing is restored | Layout, directories, history; agents can resume |
 | **Written in** | Rust | Not documented | Rust | Rust | Rust, TypeScript | Go |
 | **Licence** | Apache-2.0 | No source or licence found in its docs | MIT | Apache-2.0 | Calls itself open source, but has no licence file | MIT |
 
@@ -60,7 +60,7 @@ For `tmux`, Zellij, Ghostty, WezTerm, kitty, foot and Alacritty, see the table i
 | **Extending it** | Lua or TOML config, external scripts | Runtime packages in the source tree | Built-in integrations | Plugins: packs, processes, web views |
 | **Remote machines** | ssh | LAN, ssh, encrypted relay | ssh; phone over Tailscale | ssh, WSL, Kubernetes, encrypted relay |
 | **Programs survive a daemon upgrade** | The old daemon keeps running beside the new one | ✅ live takeover | ✅ live handover | Restarted, agents resume |
-| **After a reboot** | Nothing is restored; `[layouts.*]` rebuilds a workspace | Stopped sessions stay listed; agents can resume | Screen and directory; agents resume | Sessions and directories; agents resume |
+| **After a reboot** | Sessions, tabs, splits and directories; Claude Code resumes | Stopped sessions stay listed; agents can resume | Screen and directory; agents resume | Sessions and directories; agents resume |
 | **Written in** | Rust | Rust, Swift | Odin, Swift | Go |
 | **Licence** | Apache-2.0 | MIT; the relay backend is closed | AGPL-3.0 | MIT |
 
@@ -72,7 +72,6 @@ These are left out on purpose:
 
 - **Other platforms.** One native Wayland client, no toolkit, no phone or web app.
 - **Non-terminal blocks and a UI toolkit.** Panes stay PTY-backed terminals ([docs/primitives.md](primitives.md#what-stays-out)). No built-in file manager, code editor, web view, data/media viewer, retained-DOM surface protocol, or block SDK. Projects like Rex and Tern are heading toward full network-transparent workspaces; `iskra` stays a focused terminal and multiplexer for keyboard, Neovim and coding-agent workflows.
-- **Restoring programs after a reboot.** `[layouts.*]`, `iskra wt` and each agent's own `--resume` flag cover it when you want it.
 - **An agent workspace.** No chat view, diff viewer or scheduler. An agent is a program in a pane, and your editor stays your editor.
 - **Plugins and a marketplace.** The CLI, the event stream and a Lua config are the extension points. No user code runs in the daemon.
 - **Servers for several users, accounts and network listeners.** The daemon belongs to one user, and remote attach goes through OpenSSH ([ADR-0014](adr/0014-remote-attach-over-ssh.md)).
@@ -86,7 +85,7 @@ If you need one of these, another project here is a better choice. Two more limi
 Rex is a persistent server with native clients, built on `libghostty`, with a `--json` CLI and `OSC 7501`, which its authors created. `iskra` follows it in many places. Rex is now expanding beyond terminals into runtime-registered, multi-paradigm non-terminal blocks (starting with PTY-less terminal-grid blocks and moving to graphical UI blocks, file-type openers, cross-host drag and drop and structured block RPC). `iskra` deliberately leaves out four things:
 
 1. **Non-terminal blocks and a graphical UI paradigm.** In `iskra`, panes stay PTY-backed terminals; richer interoperability goes through the CLI/IPC control plane rather than a block SDK.
-2. **Restarting programs after a reboot (`OSC 7577`).** Running commands again automatically needs signed payloads and trust rules.
+2. **Restarting any program after a reboot (`OSC 7577`).** Rex runs again what a program reports, if its trust rules allow it. `iskra` resumes agent conversations only, with a command from the user's config ([ADR-0037](adr/0037-conversations-resumed-after-a-restore.md)).
 3. **Shared and login servers.** Rex can serve several users, with PAM logins. `iskra-server` is one process owned by one user, with no root, PAM or HTTP code.
 4. **User code in the server.** Rex's server runs the block plugins that its Lua config declares. In `iskra`, Lua runs only in the GUI and CLI, in bounded steps ([ADR-0022](adr/0022-client-side-lua-config.md), [ADR-0023](adr/0023-lua-actions-as-coroutines-in-the-gui.md), [ADR-0024](adr/0024-lua-event-handlers-session-themes-and-do.md)).
 

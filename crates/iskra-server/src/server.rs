@@ -3,7 +3,7 @@
 //! Domain model: `Session → Vec<Tab> → SplitNode` + optional `FloatingPane` popup layer.
 //! All PTYs and `libghostty-vt` terminals live strictly here with zero mutexes and zero dual parsing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -18,7 +18,7 @@ use calloop::channel as loop_channel;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
-use iskra_config::{Config, ConfigFormat, NewTabCwd, ServerSettings};
+use iskra_config::{Config, ConfigFormat, HistoryConfig, NewTabCwd, ServerSettings};
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::log_line;
@@ -27,29 +27,38 @@ use iskra_proto::{
     AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot, MailId,
     PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PaneRpcId, PxRect, RequestId, ServerMsg,
     SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
-    WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind,
-    WireEditorCandidate, WireEvent, WireEventKind, WireHostOp, WireInboxSnapshot, WireKeyAction,
-    WireKeyEvent, WireMailDelivery, WireMailKind, WireMailMessage, WireNote, WireOpenOutcome,
-    WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireSessionCwd, WireTurnMeta,
-    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
+    WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
+    WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHistoryEntry, WireHostOp,
+    WireInboxSnapshot, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind,
+    WireMailMessage, WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply,
+    WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
+    WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
     TurnMessage,
 };
 
+use crate::commands::{PaneCommands, SentTimes};
+use crate::conversation::{Conversation, Owner};
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
     progress_state_to_wire, search_match_to_wire, wire_selection_mode_to_extract, wire_theme_to_vt,
     wire_to_key_input, wire_to_mouse_input,
 };
+use crate::history::{Asker, FromThread, Recorder, Report, ShellAnswer, ShellId, ShellSearch};
 use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
+use crate::kept::{KeptPanes, SessionLayout, TabLayout};
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
 use crate::pty::{Pty, PtyExitStatus, PtySpawnConfig};
+use crate::restore::{
+    SavedAgent, SavedPane, SavedSession, SavedShell, SavedTab, SessionStore, shell_was_left,
+};
 use crate::rowcopy::RowShadow;
+use crate::shell::ShellFiles;
 use crate::status::ProgramStatusStore;
 use crate::turns::{DoneTurn, PaneTurns, TurnAt};
 use crate::view::{Hold, ScrolledView, ViewPlace};
@@ -169,8 +178,8 @@ enum ScrollTo {
     Top,
     Bottom,
     Row(u64),
-    /// This many prompts or agent turns up (negative) or down.
-    Stop(isize),
+    /// This many stops up (negative) or down.
+    Stop(WireJumpStop, isize),
 }
 
 /// Pacing interval for unprompted frames on a display refreshing at `millihertz`.
@@ -215,7 +224,7 @@ struct Pane {
     cwd_dirty: bool,
     status_store: ProgramStatusStore,
     /// Agent conversation reported by the agent's hooks (`SetAgentSession`); opaque here.
-    agent_session: Option<Box<WireAgentSession>>,
+    conversation: Conversation,
     /// Agent turns (`OSC 7502` / `iskra set-turn`), created on the first turn message.
     turns: Option<Box<PaneTurns>>,
     /// Notes the user took on this pane's text, oldest first; every window shows the same ones.
@@ -241,20 +250,31 @@ struct Pane {
     /// Monotonic time of the latest status report: the stall deadline is measured from it, so a
     /// wall-clock step neither delays nor hastens a stall.
     last_status_report: Option<Instant>,
-    /// When the shell marked the start of the command now running (`OSC 133;C`).
-    command_started: Option<Instant>,
+    /// When the shell marked the start of the command now running (`OSC 133;C`), and what it
+    /// calls this run.
+    command_started: Option<(Instant, Option<String>)>,
+    /// The last commands its shell reported for the history, by run: at most [`MAX_REPORTED`].
+    reported: VecDeque<(String, String)>,
+    /// When a client last typed into it.
+    last_input: Option<Instant>,
+    /// When the shell's commands ran, and on which rows.
+    commands: PaneCommands,
     perf: PanePerf,
+}
+
+/// What changed on a pane's live screen, for the clients that follow it.
+struct LiveChange {
+    dirty: DirtyFrame,
+    placements: Option<Vec<iskra_proto::WirePlacement>>,
+    command_times: Option<Vec<iskra_proto::WireCommandTime>>,
 }
 
 impl Pane {
     /// Snapshot what changed on the live screen since its last snapshot (every row with
     /// `forced_full`), planned against the shared `RowShadow`: the rows to send every follower,
-    /// and the placements if those changed. `None` when nothing did. The caller commits the
+    /// and the placements and command times if those changed. `None` when nothing did. The caller commits the
     /// frame with `row_shadow.commit_owned` once it is encoded.
-    fn snapshot_live(
-        &mut self,
-        forced_full: bool,
-    ) -> Option<(DirtyFrame, Option<Vec<iskra_proto::WirePlacement>>)> {
+    fn snapshot_live(&mut self, forced_full: bool) -> Option<LiveChange> {
         // After a scrolled view borrowed the viewport every row is snapshotted, and `RowShadow`
         // finds the ones that changed.
         let snapshot_full = forced_full || std::mem::take(&mut self.live_stale);
@@ -262,15 +282,38 @@ impl Pane {
         let placements = self
             .kitty
             .refresh(&mut self.terminal, dirty.is_some(), forced_full);
+        self.commands.check_prompt(&mut self.terminal);
+        let visible = self.commands.visible(&self.terminal);
+        let command_times = self.commands.sent.update(visible, forced_full);
         let mut dirty = match dirty {
             Some(dirty) => dirty,
-            // Placement-only change (e.g. image retransmitted under an existing placement):
-            // ship a row-less header update instead of a full snapshot.
-            None if placements.is_some() => self.terminal.snapshot_header(),
+            // Only placements (e.g. image retransmitted under an existing placement) or command
+            // times changed: ship a row-less header update instead of a full snapshot.
+            None if placements.is_some() || command_times.is_some() => {
+                self.terminal.snapshot_header()
+            }
             None => return None,
         };
         self.row_shadow.plan(&mut dirty, forced_full);
-        Some((dirty, placements))
+        Some(LiveChange {
+            dirty,
+            placements,
+            command_times,
+        })
+    }
+
+    /// What a client holds of the pane when its own scrolled view begins: a viewer was sent the
+    /// shared frames until then, anyone else nothing.
+    fn held_by_client(&self, viewing: bool) -> (RowShadow, PaneKitty, SentTimes) {
+        if viewing {
+            (
+                self.row_shadow.fork(),
+                self.kitty.fork(),
+                self.commands.sent.clone(),
+            )
+        } else {
+            Default::default()
+        }
     }
 
     /// Rows where agent turns start, sorted: stops for prompt jumps besides OSC 133 prompts.
@@ -279,6 +322,15 @@ impl Pane {
             .as_deref()
             .map(|t| t.anchor_rows(|m| self.terminal.mark_row(m)))
             .unwrap_or_default()
+    }
+
+    /// The row of the `delta`-th `stop` above (`delta < 0`) or below the absolute screen row
+    /// `from`, or the furthest one there is.
+    fn stop_from(&self, stop: WireJumpStop, from: u64, delta: isize) -> Option<u64> {
+        match stop {
+            WireJumpStop::Prompt => self.terminal.anchor_from(from, delta, &self.turn_rows()),
+            WireJumpStop::FailedCommand => self.commands.failed_from(&self.terminal, from, delta),
+        }
     }
 
     /// Whether a line typed into the pane lands on an interactive shell's prompt: the pane was
@@ -298,7 +350,8 @@ impl Pane {
     /// Whether an agent runs in the pane and gets what is typed there. Its records can outlive it,
     /// so what has the terminal now counts as well.
     fn agent_reads_keys(&self) -> bool {
-        (self.status_store.has_app() || self.agent_session.is_some()) && !self.shell_reads_keys()
+        (self.status_store.has_app() || self.conversation.current().is_some())
+            && !self.shell_reads_keys()
     }
 
     /// The program closing the pane would end, or `None` for a shell waiting at its prompt and
@@ -385,12 +438,16 @@ struct SessionSpawn {
 
 /// What a new pane runs and where. Missing parts are the defaults: the directory of the pane it
 /// is opened from (or the daemon's), the configured shell, no added environment.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PaneSpawn<'a> {
     cwd: Option<&'a str>,
     command: Option<&'a [String]>,
     /// Checked with `check_pane_env`; iskra's own `ISKRA_*` variables are set after it.
     env: &'a [(String, String)],
+    /// The conversation the pane had before the daemon was started again.
+    resume: Option<WireAgentSession>,
+    /// For the first pane of a hidden session: its commands do not go into the history.
+    hidden: bool,
 }
 
 /// What a request leaves to do once its answer has been sent: the answer goes first, as it
@@ -433,6 +490,27 @@ struct Session {
 }
 
 impl Session {
+    fn layout_to_save(&self) -> SessionLayout {
+        let tab = |t: &Tab| TabLayout {
+            id: t.id,
+            slot: t.slot,
+            name: t.custom_name.then(|| t.name.clone()),
+            zoomed: t.zoomed,
+            tree: t.tree.clone(),
+            active_pane: t.active_pane,
+        };
+        SessionLayout {
+            id: self.id,
+            name: self.name.clone(),
+            cwd: self.cwd.clone(),
+            size_pinned: self.size_pinned,
+            last_attached: self.last_attached,
+            viewport: self.viewport.into(),
+            active_tab: self.active_tab_idx,
+            tabs: self.tabs.iter().map(tab).collect(),
+        }
+    }
+
     fn active_tab(&self) -> &Tab {
         &self.tabs[self.active_tab_idx]
     }
@@ -604,9 +682,21 @@ struct StatusWaiter {
     newer_than_ms: Option<u64>,
 }
 
+/// Commands remembered per pane until they end, to name them in a notification. One that is worth
+/// a notification is the last for as long as it runs.
+const MAX_REPORTED: usize = 8;
+
+/// Who is told the answer to a prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptCaller {
+    Client(ClientId),
+    /// One that searches the history (ADR-0038).
+    Shell(ShellId),
+}
+
 struct PendingUiPrompt {
     id: UiPromptId,
-    caller_id: ClientId,
+    caller: PromptCaller,
     gui_id: ClientId,
     prompt: WireUiPromptKind,
     dispatched: bool,
@@ -728,6 +818,9 @@ struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
+    /// Whether the settings are those of the config. If not, it is a `config.lua` or has an error,
+    /// and they are defaults until a client sends or reloads them.
+    config_read: bool,
     /// Where Neovim sockets are scanned for (see [`ServerOptions::runtime_dir`]).
     runtime_dir: Option<PathBuf>,
     /// Home directory for `~` in editor locations (see [`ServerOptions::home`]).
@@ -735,6 +828,15 @@ struct ServerState {
     theme: Theme,
     scrollback_lines: usize,
     config_shell: Option<String>,
+    /// `[terminal] shell_integration`: new panes' shells load iskra's integration.
+    shell_integration: bool,
+    /// `[terminal] restore_sessions`: keep `session_store` up to date.
+    restore_sessions: bool,
+    session_store: Option<SessionStore>,
+    kept_panes: KeptPanes,
+    /// Keeps the history of shell commands. `None`: nowhere to keep it.
+    recorder: Option<Recorder>,
+    shell_files: ShellFiles,
     new_tab_cwd: NewTabCwd,
     /// `[terminal] renumber_tabs`: closing a tab renumbers the ones left in its session.
     renumber_tabs: bool,
@@ -782,6 +884,7 @@ struct ServerState {
     reap_pids: Vec<libc::pid_t>,
     start_time: Instant,
     last_reap_check: Instant,
+    last_agent_check: Instant,
     last_cwd_check: Instant,
     /// See [`ServerOptions::stderr_log`].
     stderr_log: Option<StderrLog>,
@@ -814,6 +917,8 @@ impl ServerState {
             runtime_dir,
             home,
             stderr_log,
+            saved_sessions,
+            history,
         } = options;
         let debug_render = std::env::var("ISKRA_DEBUG_RENDER")
             .map(|v| !v.is_empty() && v != "0")
@@ -821,34 +926,48 @@ impl ServerState {
         let debug_osc = std::env::var("ISKRA_DEBUG_OSC")
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
-        let cfg = match &config_path {
+        let is_lua = |path: &PathBuf| ConfigFormat::of(path) == ConfigFormat::Lua;
+        let read = match &config_path {
             // The daemon never runs Lua (ADR-0022): the client that evaluates it sends its
             // settings with `ApplyServerConfig`.
-            Some(path) if ConfigFormat::of(path) == ConfigFormat::Lua => {
+            Some(path) if is_lua(path) => {
                 log_line!(
                     "iskra-server: {} is evaluated by iskra-gui and `iskra`, which send its \
                      settings here; defaults apply until then",
                     path.display()
                 );
-                Config::default()
+                None
             }
             Some(path) => match Config::load_from_path(path) {
                 Ok((c, warnings)) => {
                     for w in warnings {
                         log_line!("iskra-server config warning ({}): {w}", path.display());
                     }
-                    c
+                    Some(c)
                 }
                 Err(err) => {
                     log_line!("iskra-server config error ({}): {err}", path.display());
-                    Config::default()
+                    None
                 }
             },
-            None => Config::default(),
+            None => Some(Config::default()),
         };
+        let config_read = read.is_some();
+        let cfg = read.unwrap_or_default();
         let theme = wire_theme_to_vt(&cfg.wire_theme());
         let scrollback_lines = cfg.terminal.scrollback_lines;
         let config_shell = cfg.terminal.shell;
+        let shell_integration = cfg.terminal.shell_integration;
+        let restore_sessions = cfg.terminal.restore_sessions;
+        let session_store = saved_sessions.map(|file| SessionStore::new(file, socket_path.clone()));
+        let shell_files = ShellFiles::beside(&socket_path);
+        // Otherwise what is not to be recorded is not known yet.
+        let history_settings = config_read.then_some(cfg.history);
+        let recorder = history.and_then(|database| {
+            start_recorder(&loop_handle, &socket_path, database, history_settings)
+                .inspect_err(|e| log_line!("iskra-server: no command history: {e}"))
+                .ok()
+        });
         let new_tab_cwd = cfg.terminal.new_tab_cwd;
         let renumber_tabs = cfg.terminal.renumber_tabs;
         let graphics = graphics_options(&cfg.graphics);
@@ -857,11 +976,18 @@ impl ServerState {
             loop_handle,
             socket_path,
             config_path,
+            config_read,
             runtime_dir,
             home,
             theme,
             scrollback_lines,
             config_shell,
+            shell_integration,
+            restore_sessions,
+            session_store,
+            kept_panes: KeptPanes::default(),
+            shell_files,
+            recorder,
             new_tab_cwd,
             renumber_tabs,
             graphics,
@@ -902,6 +1028,7 @@ impl ServerState {
             reap_pids: Vec::new(),
             start_time: Instant::now(),
             last_reap_check: Instant::now(),
+            last_agent_check: Instant::now(),
             last_cwd_check: Instant::now(),
             stderr_log,
             last_log_check: Instant::now(),
@@ -1306,15 +1433,16 @@ impl ServerState {
         if self.ui_prompts.is_empty() {
             return;
         }
-        let mut notify_callers: Vec<(ClientId, UiPromptId)> = Vec::new();
+        let caller = PromptCaller::Client(client_id);
+        let mut notify_callers: Vec<(PromptCaller, UiPromptId)> = Vec::new();
         let mut cancel_guis: Vec<(ClientId, UiPromptId)> = Vec::new();
         let mut remaining = Vec::with_capacity(self.ui_prompts.len());
         for p in self.ui_prompts.drain(..) {
             if p.gui_id == client_id {
-                if p.caller_id != client_id {
-                    notify_callers.push((p.caller_id, p.id));
+                if p.caller != caller {
+                    notify_callers.push((p.caller, p.id));
                 }
-            } else if !detached_only && p.caller_id == client_id {
+            } else if !detached_only && p.caller == caller {
                 if p.dispatched {
                     cancel_guis.push((p.gui_id, p.id));
                 }
@@ -1324,21 +1452,135 @@ impl ServerState {
         }
         self.ui_prompts = remaining;
 
-        for (caller_id, id) in notify_callers {
-            self.send_to_client(
-                caller_id,
-                &ServerMsg::UiPromptResponse {
-                    id,
-                    result: WireUiPromptResult::Cancelled {
-                        reason: "client_disconnected".to_string(),
-                    },
-                },
-            );
+        for (caller, id) in notify_callers {
+            let result = WireUiPromptResult::Cancelled {
+                reason: "client_disconnected".to_string(),
+            };
+            self.answer_ui_prompt(caller, id, result);
         }
         for (gui_id, id) in cancel_guis {
             self.send_to_client(gui_id, &ServerMsg::UiPromptCancel { id });
             self.dispatch_next_ui_prompt_for_gui(gui_id);
         }
+    }
+
+    fn answer_ui_prompt(
+        &mut self,
+        caller: PromptCaller,
+        id: UiPromptId,
+        result: WireUiPromptResult,
+    ) {
+        match caller {
+            PromptCaller::Client(client) => {
+                self.send_to_client(client, &ServerMsg::UiPromptResponse { id, result });
+            }
+            PromptCaller::Shell(shell) => {
+                let picked = match result {
+                    WireUiPromptResult::Submitted { values, .. } => values.into_iter().next(),
+                    WireUiPromptResult::Cancelled { .. } => None,
+                };
+                let answer = picked.map_or(ShellAnswer::Cancelled, ShellAnswer::Take);
+                if let Some(recorder) = &self.recorder {
+                    recorder.answer_shell(shell, answer);
+                }
+            }
+        }
+    }
+
+    fn queue_ui_prompt(
+        &mut self,
+        caller: PromptCaller,
+        gui_id: ClientId,
+        prompt: WireUiPromptKind,
+    ) {
+        let id = UiPromptId(self.next_ui_prompt_id);
+        self.next_ui_prompt_id = self.next_ui_prompt_id.wrapping_add(1).max(1);
+        self.ui_prompts.push(PendingUiPrompt {
+            id,
+            caller,
+            gui_id,
+            prompt,
+            dispatched: false,
+        });
+        self.dispatch_next_ui_prompt_for_gui(gui_id);
+    }
+
+    /// The shell of a pane asks for a command of the history: show the search in the window
+    /// someone sits at.
+    fn on_shell_search(&mut self, shell: ShellId, search: ShellSearch) {
+        let Some(recorder) = self.recorder.as_ref() else {
+            return;
+        };
+        let session = self
+            .panes
+            .get(&search.pane)
+            .and_then(|p| self.sessions.get(&p.session_id))
+            .map(|s| s.name.clone());
+        let window = session
+            .as_deref()
+            .filter(|_| recorder.enabled())
+            .and_then(|name| self.pick_ui_prompt_gui(Some(name)));
+        let (Some(session), Some(window)) = (session, window) else {
+            recorder.answer_shell(shell, ShellAnswer::Nobody);
+            return;
+        };
+        let prompt = WireUiPromptKind::History {
+            pane: search.pane,
+            session,
+            dir: search.dir,
+            project: search.project,
+            words: search.line,
+        };
+        self.queue_ui_prompt(PromptCaller::Shell(shell), window, prompt);
+    }
+
+    /// The shell waits no longer: the search was interrupted, or its pane closed.
+    fn on_shell_search_dropped(&mut self, shell: ShellId) {
+        let caller = PromptCaller::Shell(shell);
+        if let Some(pos) = self.ui_prompts.iter().position(|p| p.caller == caller) {
+            let prompt = self.ui_prompts.remove(pos);
+            if prompt.dispatched {
+                let id = prompt.id;
+                self.send_to_client(prompt.gui_id, &ServerMsg::UiPromptCancel { id });
+                self.dispatch_next_ui_prompt_for_gui(prompt.gui_id);
+            }
+        }
+    }
+
+    /// Say of each entry where the output of its run still is.
+    fn with_outputs(
+        &self,
+        found: Vec<(WireHistoryEntry, Option<String>)>,
+    ) -> Vec<WireHistoryEntry> {
+        let mut outputs: HashMap<&str, Option<WireRunOutput>> = found
+            .iter()
+            .filter_map(|(_, run)| Some((run.as_deref()?, None)))
+            .collect();
+        if !outputs.is_empty() {
+            for (&pane, p) in &self.panes {
+                for (run, row) in p.commands.runs(&p.terminal) {
+                    if let Some(output) = outputs.get_mut(run)
+                        && row().is_some()
+                        && let Some(session) = self.sessions.get(&p.session_id)
+                    {
+                        *output = Some(WireRunOutput {
+                            session: session.name.clone(),
+                            pane,
+                            run: run.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        let outputs: Vec<Option<WireRunOutput>> = found
+            .iter()
+            .map(|(_, run)| outputs.get(run.as_deref()?).cloned().flatten())
+            .collect();
+        found
+            .into_iter()
+            .zip(outputs)
+            .map(|((entry, _), output)| WireHistoryEntry { output, ..entry })
+            .collect()
     }
 
     /// Pass a host request to the most recently used window that takes them, attached here or
@@ -1828,6 +2070,7 @@ impl ServerState {
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
+                        p.last_input = Some(Instant::now());
                         p.immediate_flush_requested = true;
                     }
                 }
@@ -1840,6 +2083,15 @@ impl ServerState {
             }
             ClientMsg::ScrollBottom { pane } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
+            }
+            ClientMsg::ScrollToRun { pane, run } => {
+                let row = self.panes.get(&pane).and_then(|p| {
+                    let mut runs = p.commands.runs(&p.terminal);
+                    runs.find_map(|(id, row)| (id == run).then(row))?
+                });
+                if let Some(row) = row {
+                    self.scroll_client_view(client_id, pane, ScrollTo::Row(row));
+                }
             }
             ClientMsg::ScrollToRow { pane, row } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Row(row));
@@ -1939,16 +2191,52 @@ impl ServerState {
                         params_json,
                     },
             } => self.dispatch_call_pane_method(client_id, id, pane, method, params_json),
+            ClientMsg::Request {
+                id,
+                request:
+                    request @ (WireRequest::SearchHistory(_)
+                    | WireRequest::ImportHistory { .. }
+                    | WireRequest::DeleteFromHistory { .. }),
+            } => {
+                let asker = Asker {
+                    client: client_id,
+                    request: id,
+                };
+                if let WireRequest::DeleteFromHistory { text } = &request {
+                    // One that still runs is not named when it ends.
+                    for p in self.panes.values_mut() {
+                        p.reported.retain(|(_, reported)| reported != text);
+                    }
+                }
+                // The window asks as soon as it shows the search of a shell.
+                let shell = self.ui_prompts.iter().find_map(|p| match p.caller {
+                    PromptCaller::Shell(shell) if p.gui_id == client_id && p.dispatched => {
+                        Some(shell)
+                    }
+                    _ => None,
+                });
+                if let (Some(shell), Some(recorder)) = (shell, &self.recorder) {
+                    recorder.search_is_open(shell);
+                }
+                let asked = match &mut self.recorder {
+                    Some(recorder) => recorder.ask(asker, request),
+                    None => Err("this daemon keeps no history of commands".to_string()),
+                };
+                if let Err(message) = asked {
+                    let reply = WireReply::Error { message };
+                    self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
+                }
+            }
             ClientMsg::Request { id, request } => {
                 let (reply, after) = self.answer_request(client_id, request);
                 self.send_to_client(client_id, &ServerMsg::Reply { id, reply });
                 self.finish_request(after);
             }
-            ClientMsg::JumpPrompt { pane, delta } => {
-                let moved = self.scroll_client_view(client_id, pane, ScrollTo::Stop(delta));
+            ClientMsg::JumpTo { pane, stop, delta } => {
+                let moved = self.scroll_client_view(client_id, pane, ScrollTo::Stop(stop, delta));
                 if self.debug_osc {
                     log_line!(
-                        "[iskra:osc] pane={} jump_prompt delta={delta} moved={moved}",
+                        "[iskra:osc] pane={} jump_to {stop:?} delta={delta} moved={moved}",
                         pane.0
                     );
                 }
@@ -2664,23 +2952,16 @@ impl ServerState {
                     }
                 }
             }
-            ClientMsg::SetAgentSession { pane, session } => {
-                let checked = match session.as_ref().map(WireAgentSession::validate) {
-                    Some(Err(e)) => Err(e),
-                    _ if !self.panes.contains_key(&pane) => {
-                        Err(format!("pane {} not found", pane.0))
-                    }
-                    _ => Ok(()),
+            ClientMsg::SetAgentSession {
+                pane,
+                report,
+                owner,
+            } => {
+                let reply = match self.report_agent_session(pane, report, owner) {
+                    Ok(()) => ServerMsg::Ok,
+                    Err(message) => ServerMsg::Error { message },
                 };
-                match checked {
-                    Ok(()) => {
-                        self.set_pane_agent_session(pane, session);
-                        self.send_to_client(client_id, &ServerMsg::Ok);
-                    }
-                    Err(message) => {
-                        self.send_to_client(client_id, &ServerMsg::Error { message });
-                    }
-                }
+                self.send_to_client(client_id, &reply);
             }
             ClientMsg::WaitForStatus {
                 targets,
@@ -3010,6 +3291,7 @@ impl ServerState {
                 }
                 let bytes = p.terminal.encode_key(&wire_to_key_input(&event));
                 if !bytes.is_empty() {
+                    p.last_input = Some(Instant::now());
                     if !p.pty.queue_write(&bytes) {
                         self.send_to_client(
                             client_id,
@@ -3072,16 +3354,7 @@ impl ServerState {
                     );
                     return true;
                 };
-                let id = UiPromptId(self.next_ui_prompt_id);
-                self.next_ui_prompt_id = self.next_ui_prompt_id.wrapping_add(1).max(1);
-                self.ui_prompts.push(PendingUiPrompt {
-                    id,
-                    caller_id: client_id,
-                    gui_id,
-                    prompt,
-                    dispatched: false,
-                });
-                self.dispatch_next_ui_prompt_for_gui(gui_id);
+                self.queue_ui_prompt(PromptCaller::Client(client_id), gui_id, prompt);
             }
             ClientMsg::RespondUiPrompt { id, result } => {
                 if let Some(pos) = self
@@ -3090,10 +3363,7 @@ impl ServerState {
                     .position(|p| p.id == id && p.gui_id == client_id)
                 {
                     let pending = self.ui_prompts.remove(pos);
-                    self.send_to_client(
-                        pending.caller_id,
-                        &ServerMsg::UiPromptResponse { id, result },
-                    );
+                    self.answer_ui_prompt(pending.caller, id, result);
                     self.dispatch_next_ui_prompt_for_gui(client_id);
                 }
             }
@@ -3400,6 +3670,7 @@ impl ServerState {
                         cwd: cwd.as_deref(),
                         command: command.as_deref(),
                         env: &env,
+                        ..PaneSpawn::default()
                     },
                     focus,
                 );
@@ -3534,6 +3805,7 @@ impl ServerState {
                         cwd: cwd.as_deref(),
                         command: command.as_deref(),
                         env: &env,
+                        ..PaneSpawn::default()
                     },
                     focus,
                 );
@@ -3602,6 +3874,7 @@ impl ServerState {
                         cwd: cwd.as_deref(),
                         command: command.as_deref(),
                         env: &env,
+                        ..PaneSpawn::default()
                     },
                 );
                 match opened {
@@ -3833,7 +4106,7 @@ impl ServerState {
             | WireRequest::SendText { .. }
             | WireRequest::ListCommandOutputs { .. }
             | WireRequest::ExtractCommandOutput { .. }
-            | WireRequest::FindPrompt { .. }
+            | WireRequest::FindStop { .. }
             | WireRequest::AddNote { .. }
             | WireRequest::DropNotes { .. }) => (
                 self.answer_pane_request(client_id, pane_request),
@@ -3933,9 +4206,19 @@ impl ServerState {
                     Err(message) => error(message),
                 }
             }
+            WireRequest::TakeRestoredAgentSession { pane } => match self.panes.get_mut(&pane) {
+                Some(p) => (
+                    WireReply::AgentSession(p.conversation.take_restored()),
+                    AfterReply::Nothing,
+                ),
+                None => error(format!("pane {} not found", pane.0)),
+            },
             WireRequest::LocatePath { .. }
             | WireRequest::OpenInEditor { .. }
-            | WireRequest::CallPaneMethod { .. } => {
+            | WireRequest::CallPaneMethod { .. }
+            | WireRequest::SearchHistory(_)
+            | WireRequest::ImportHistory { .. }
+            | WireRequest::DeleteFromHistory { .. } => {
                 error("only answered as a request of its own".to_string())
             }
         }
@@ -4019,7 +4302,11 @@ impl ServerState {
             | WireRequest::GetPaneCaps { .. }
             | WireRequest::RegisterPaneMethods { .. }
             | WireRequest::UnregisterPaneMethods { .. }
-            | WireRequest::CallPaneMethod { .. } => WireReply::Error {
+            | WireRequest::CallPaneMethod { .. }
+            | WireRequest::TakeRestoredAgentSession { .. }
+            | WireRequest::SearchHistory(_)
+            | WireRequest::ImportHistory { .. }
+            | WireRequest::DeleteFromHistory { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -4075,6 +4362,7 @@ impl ServerState {
                         reason: "bracketed_paste_disabled".to_string(),
                     };
                 }
+                p.last_input = Some(Instant::now());
                 let queued = if bracketed || require_bracketed {
                     // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
                     let encoded = p.terminal.encode_paste(&text);
@@ -4090,14 +4378,15 @@ impl ServerState {
                 p.immediate_flush_requested = true;
                 WireReply::Ok
             }
-            WireRequest::FindPrompt {
+            WireRequest::FindStop {
                 pane,
+                stop,
                 from_row,
                 delta,
             } => match self.panes.get(&pane) {
-                Some(p) => WireReply::PromptRow {
+                Some(p) => WireReply::StopRow {
                     pane,
-                    row: p.terminal.anchor_from(from_row, delta, &p.turn_rows()),
+                    row: p.stop_from(stop, from_row, delta),
                 },
                 None => not_found(pane),
             },
@@ -4198,6 +4487,7 @@ impl ServerState {
         }
         if let Some(p) = self.panes.get_mut(&pane) {
             p.pty.queue_write(&self.key_encode_scratch);
+            p.last_input = Some(Instant::now());
             p.immediate_flush_requested = true;
             if self.debug_render {
                 p.perf.key_inputs += 1;
@@ -4236,12 +4526,10 @@ impl ServerState {
             ScrollTo::Top => 0,
             ScrollTo::Bottom => bottom,
             ScrollTo::Row(row) => row,
-            ScrollTo::Stop(delta) => {
-                let stops = pane.turn_rows();
-                pane.terminal
-                    .jump_target(from, delta, &stops)
-                    .unwrap_or(from)
-            }
+            ScrollTo::Stop(stop, delta) => pane
+                .terminal
+                .jump_target_among(from, delta, |row| pane.stop_from(stop, row, delta))
+                .unwrap_or(from),
         }
         .min(bottom);
         let hold = view.as_ref().map_or(Hold::Free, |v| v.hold);
@@ -4279,12 +4567,8 @@ impl ServerState {
             None => {
                 // A viewer was sent the pane's shared frames until now, so it holds the rows
                 // and placements those describe. Anyone else holds nothing.
-                let (shadow, kitty) = if viewing {
-                    (pane.row_shadow.fork(), pane.kitty.fork())
-                } else {
-                    (RowShadow::default(), PaneKitty::default())
-                };
-                let view = ScrolledView::new(&mut pane.terminal, target, shadow, kitty);
+                let (shadow, kitty, times) = pane.held_by_client(viewing);
+                let view = ScrolledView::new(&mut pane.terminal, target, shadow, kitty, times);
                 client.scrolled.insert(pane_id, view);
                 self.scrolled_views += 1;
                 true
@@ -4346,12 +4630,8 @@ impl ServerState {
         }
         // A viewer was sent the pane's shared frames until now, so it holds the rows and
         // placements those describe. Anyone else holds nothing.
-        let (shadow, kitty) = if viewing {
-            (pane.row_shadow.fork(), pane.kitty.fork())
-        } else {
-            (RowShadow::default(), PaneKitty::default())
-        };
-        let mut view = ScrolledView::new(&mut pane.terminal, bottom, shadow, kitty);
+        let (shadow, kitty, times) = pane.held_by_client(viewing);
+        let mut view = ScrolledView::new(&mut pane.terminal, bottom, shadow, kitty, times);
         view.hold = Hold::FromBottom;
         client.scrolled.insert(pane_id, view);
         self.scrolled_views += 1;
@@ -4401,9 +4681,9 @@ impl ServerState {
             // Nobody to send a frame: only the shared rows change, and the client's frame
             // below carries what did.
             if let Some(pane) = self.panes.get_mut(&pane_id)
-                && let Some((dirty, _)) = pane.snapshot_live(!pane.row_shadow.is_complete())
+                && let Some(change) = pane.snapshot_live(!pane.row_shadow.is_complete())
             {
-                pane.row_shadow.commit_owned(dirty);
+                pane.row_shadow.commit_owned(change.dirty);
                 self.note_pane_frame_sent(pane_id);
             }
         } else if let Some(update) = self.build_frame_update(pane_id, FrameSnapshotMode::Dirty) {
@@ -4415,7 +4695,7 @@ impl ServerState {
             let header = pane.terminal.snapshot_header();
             let mut rows = pane.row_shadow.published(header)?;
             view.shadow.plan(&mut rows, false);
-            Some(dirty_frame_to_wire(
+            let mut wire = dirty_frame_to_wire(
                 pane_id,
                 &rows,
                 pane.terminal.scrollbar(),
@@ -4423,7 +4703,9 @@ impl ServerState {
                 pane.terminal.mouse_tracking_enabled(),
                 (!pane.title.is_empty()).then(|| pane.title.clone()),
                 Some(pane.kitty.placements().to_vec()),
-            ))
+            );
+            wire.command_times = Some(pane.commands.sent.times().to_vec());
+            Some(wire)
         });
         match update {
             Some(update) => {
@@ -4503,6 +4785,7 @@ impl ServerState {
                 shows_live_rows
                     || refresh != ViewRefresh::PaneChanged
                     || view.kitty.generation_changed(&pane.terminal)
+                    || view.times.outdated(&pane.commands)
             }
         };
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
@@ -4512,11 +4795,14 @@ impl ServerState {
             let forced = refresh == ViewRefresh::Forced;
             let top = view.top(&pane.terminal);
             let kitty = &mut view.kitty;
-            let (dirty, scrollbar, placements) = pane.terminal.with_viewport_at(top, |term| {
-                let dirty = term.snapshot_dirty(true);
-                let placements = kitty.refresh(term, true, forced);
-                (dirty, term.scrollbar(), placements)
-            });
+            let commands = &pane.commands;
+            let (dirty, scrollbar, placements, visible) =
+                pane.terminal.with_viewport_at(top, |term| {
+                    let dirty = term.snapshot_dirty(true);
+                    let placements = kitty.refresh(term, true, forced);
+                    (dirty, term.scrollbar(), placements, commands.visible(term))
+                });
+            let command_times = view.times.update(visible, forced);
             pane.live_stale = true;
             let Some(mut dirty) = dirty else {
                 return ViewOutcome::UpToDate;
@@ -4527,13 +4813,14 @@ impl ServerState {
                 && dirty.dirty_rows.is_empty()
                 && dirty.row_copies.is_empty()
                 && placements.is_none()
+                && command_times.is_none()
                 && view.header_matches(&dirty, scrollbar, kitty_flags, mouse_tracking, &pane.title)
             {
                 view.shadow.commit_owned(dirty);
                 return ViewOutcome::UpToDate;
             }
             view.sent_rows(&dirty, scrollbar, kitty_flags, mouse_tracking, &pane.title);
-            let wire = dirty_frame_to_wire(
+            let mut wire = dirty_frame_to_wire(
                 pane_id,
                 &dirty,
                 scrollbar,
@@ -4542,6 +4829,7 @@ impl ServerState {
                 title,
                 placements,
             );
+            wire.command_times = command_times;
             view.shadow.commit_owned(dirty);
             wire
         } else {
@@ -4643,15 +4931,23 @@ impl ServerState {
             theme,
             scrollback_lines,
             shell,
+            shell_integration,
+            restore_sessions,
             new_tab_cwd,
             renumber_tabs,
             graphics,
             stall_after,
+            history,
         } = settings;
         self.config_shell = shell;
+        self.shell_integration = shell_integration;
+        self.restore_sessions = restore_sessions;
         self.new_tab_cwd = new_tab_cwd;
         self.renumber_tabs = renumber_tabs;
         self.set_stall_after(stall_after);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.set_settings(history);
+        }
         let graphics = graphics_options(&graphics);
         let graphics_changed = graphics != self.graphics;
         let scrollback_changed = scrollback_lines != self.scrollback_lines;
@@ -4766,7 +5062,13 @@ impl ServerState {
         cell_height_px: u32,
         spawn: PaneSpawn<'_>,
     ) -> io::Result<PaneId> {
-        let PaneSpawn { cwd, command, env } = spawn;
+        let PaneSpawn {
+            cwd,
+            command,
+            env,
+            resume,
+            hidden,
+        } = spawn;
         if self.panes.len() >= MAX_PANES {
             return Err(io::Error::other(format!(
                 "pane limit ({MAX_PANES}) reached"
@@ -4814,8 +5116,28 @@ impl ServerState {
             ("ISKRA_SESSION", session_name.to_string()),
             ("ISKRA_PANE", pane_id.0.to_string()),
         ]);
+        // Set in any case: the daemon may have inherited that of another one.
+        let hidden = hidden || self.sessions.get(&session_id).is_some_and(|s| s.hidden);
+        let reports_to = self.recorder.as_ref().filter(|_| !hidden);
+        env.push((
+            "ISKRA_HISTORY",
+            reports_to
+                .map(|r| r.socket().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ));
         if let Some(tid) = tab_id {
             env.push(("ISKRA_TAB", tid.0.to_string()));
+        }
+        let started_as_shell = command.is_none_or(<[String]>::is_empty);
+        if started_as_shell && self.shell_integration {
+            let login_shell = std::env::var("SHELL").ok();
+            if let Some(shell) = prog_owned.as_deref().or(login_shell.as_deref()) {
+                let added = self.shell_files.env_for(shell, &env);
+                if resume.is_some() && !added.is_empty() {
+                    env.push(("ISKRA_RESUME", "1".to_string()));
+                }
+                env.extend(added);
+            }
         }
 
         let pty = Pty::spawn(&PtySpawnConfig {
@@ -4836,12 +5158,15 @@ impl ServerState {
                 if state.handle_pty_readable(pane_id) {
                     Ok(PostAction::Continue)
                 } else {
-                    state.handle_pane_exited(pane_id);
+                    state.handle_pane_ended(pane_id);
                     Ok(PostAction::Remove)
                 }
             })
             .map_err(|e| io::Error::other(e.to_string()))?;
 
+        if let Some(dir) = cwd {
+            self.kept_panes.opened(pane_id, dir.to_string());
+        }
         self.panes.insert(
             pane_id,
             Pane {
@@ -4849,7 +5174,7 @@ impl ServerState {
                 session_id,
                 tab_id,
                 pty,
-                started_as_shell: command.is_none_or(<[String]>::is_empty),
+                started_as_shell,
                 terminal,
                 cols,
                 rows,
@@ -4859,7 +5184,7 @@ impl ServerState {
                 pwd: None,
                 cwd_dirty: false,
                 status_store: ProgramStatusStore::default(),
-                agent_session: None,
+                conversation: Conversation::restored(resume),
                 turns: None,
                 notes: Vec::new(),
                 live_stale: false,
@@ -4874,6 +5199,9 @@ impl ServerState {
                 stall_timer: None,
                 last_status_report: None,
                 command_started: None,
+                reported: VecDeque::new(),
+                last_input: None,
+                commands: PaneCommands::default(),
                 perf: PanePerf::default(),
             },
         );
@@ -4978,6 +5306,8 @@ impl ServerState {
                 cwd: spawn.cwd.as_deref(),
                 command: spawn.command.as_deref(),
                 env: &spawn.env,
+                hidden: spawn.hidden,
+                ..PaneSpawn::default()
             },
         )?;
 
@@ -5036,6 +5366,263 @@ impl ServerState {
             cwd: initial_cwd,
         });
         Ok(session_id)
+    }
+
+    /// The sessions as [`Self::restore_sessions`] opens them again. Hidden ones belong to whoever
+    /// started them, and a popup is over with its program.
+    fn sessions_to_save(&mut self, now: Instant) -> Vec<SavedSession> {
+        if !self.restore_sessions {
+            return Vec::new();
+        }
+        let open = self.sessions.values().filter(|s| !s.hidden);
+        let open = open.map(Session::layout_to_save).collect();
+        let mut kept = std::mem::take(&mut self.kept_panes);
+        let sessions = kept.describe(open, |pane| self.pane_to_save(pane), now);
+        self.kept_panes = kept;
+        sessions
+    }
+
+    fn pane_to_save(&self, pane: PaneId) -> SavedPane {
+        SavedPane {
+            cwd: self.pane_cwd(pane),
+            agent: self
+                .panes
+                .get(&pane)
+                .and_then(|p| p.conversation.to_save(p.last_input.is_some()))
+                .map(SavedAgent::from),
+        }
+    }
+
+    fn on_shell_report(&mut self, report: Report) {
+        let session = match &report {
+            Report::Started { pane, .. } => pane
+                .and_then(|pane| self.panes.get(&pane))
+                .and_then(|p| self.sessions.get(&p.session_id)),
+            Report::Ended { .. } => None,
+        };
+        if session.is_some_and(|s| s.hidden) {
+            return;
+        }
+        let session = session.map(|s| s.name.clone());
+        if let Report::Started {
+            pane: Some(pane),
+            id,
+            text,
+            ..
+        } = &report
+            && self.recorder.as_ref().is_some_and(|r| r.may_keep(text))
+            && let Some(p) = self.panes.get_mut(pane)
+        {
+            if p.reported.len() == MAX_REPORTED {
+                p.reported.pop_front();
+            }
+            p.reported.push_back((id.clone(), text.clone()));
+        }
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record(report, session);
+        }
+    }
+
+    fn save_sessions(&mut self, now: Instant) {
+        if self.session_store.as_ref().is_some_and(|s| s.is_due(now)) {
+            self.save_sessions_now(now);
+        }
+    }
+
+    fn save_sessions_now(&mut self, now: Instant) {
+        let sessions = self.sessions_to_save(now);
+        let shell = SavedShell {
+            program: self.config_shell.clone(),
+            integration: self.shell_integration,
+        };
+        if let Some(store) = &mut self.session_store {
+            store.save(shell, sessions, now);
+        }
+    }
+
+    /// The daemon is about to end.
+    fn save_sessions_last(&mut self) {
+        self.save_sessions_now(Instant::now());
+        if let Some(store) = &mut self.session_store {
+            store.finish();
+        }
+    }
+
+    /// Open the sessions saved by the last daemon again (ADR-0036).
+    fn restore_sessions(&mut self) {
+        let Some(store) = &mut self.session_store else {
+            return;
+        };
+        if !self.restore_sessions {
+            store.forget();
+            return;
+        }
+        let (shell, sessions) = store.load();
+        if let Some(shell) = shell.filter(|_| !self.config_read) {
+            self.config_shell = shell.program;
+            self.shell_integration = shell.integration;
+        }
+        let mut resumed = HashSet::new();
+        for mut saved in sessions {
+            let name = saved.name.clone();
+            // Two daemons can have had one of the same name: after an upgrade a window opens a
+            // `main` of its own while the old daemon still has the user's.
+            let taken = |name: &str| self.sessions.values().any(|s| s.name == name);
+            if taken(&name) {
+                let mut numbered = (2..).map(|n| format!("{name}-{n}"));
+                saved.name = numbered.find(|name| !taken(name)).unwrap_or_default();
+                log_line!(
+                    "iskra-server: there were two sessions `{name}`; the older one is now `{}`",
+                    saved.name
+                );
+            }
+            if let Err(e) = self.restore_session(saved, &mut resumed) {
+                log_line!("iskra-server: session `{name}` not restored: {e}");
+            }
+        }
+    }
+
+    fn restore_session(
+        &mut self,
+        saved: SavedSession,
+        resumed: &mut HashSet<(String, String)>,
+    ) -> io::Result<()> {
+        validate_session_name(&saved.name).map_err(io::Error::other)?;
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::other(format!(
+                "session limit ({MAX_SESSIONS}) reached"
+            )));
+        }
+        let viewport = WireViewport::from(saved.viewport);
+        let session_id = SessionId(self.next_session_id);
+        self.next_session_id += 1;
+        let mut tabs: Vec<Tab> = Vec::new();
+        let mut active_tab_idx = 0;
+        for (i, saved_tab) in saved.tabs.iter().enumerate() {
+            let lowest = tabs.last().map_or(1, |t: &Tab| t.slot + 1);
+            // Far below where adding to it overflows, whatever the file has.
+            let slot = saved_tab.slot.min(u32::MAX as usize).max(lowest);
+            if let Some(tab) =
+                self.restore_tab(session_id, &saved.name, viewport, saved_tab, slot, resumed)
+            {
+                if i <= saved.active_tab {
+                    active_tab_idx = tabs.len();
+                }
+                tabs.push(tab);
+            }
+        }
+        if tabs.is_empty() {
+            return Err(io::Error::other("none of its panes could be opened"));
+        }
+        self.next_attach_seq = self
+            .next_attach_seq
+            .max(saved.last_attached.saturating_add(1));
+        self.sessions.insert(
+            session_id,
+            Session {
+                id: session_id,
+                name: saved.name,
+                cwd: sanitize_session_cwd(saved.cwd).unwrap_or_default(),
+                tabs,
+                active_tab_idx,
+                floating: None,
+                viewport,
+                window_focused: true,
+                size_pinned: saved.size_pinned,
+                hidden: false,
+                last_attached: saved.last_attached,
+                theme_override: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// The conversation to resume in one pane; `resumed` holds the agent and id of those that other
+    /// panes got already.
+    fn agent_to_resume(
+        &self,
+        saved: &SavedAgent,
+        resumed: &mut HashSet<(String, String)>,
+    ) -> Option<WireAgentSession> {
+        let session = saved
+            .session()
+            .inspect_err(|e| log_line!("iskra-server: a conversation is not resumed: {e}"))
+            .ok()?;
+        resumed
+            .insert((session.app.clone(), session.id.clone()))
+            .then_some(session)
+    }
+
+    /// A tab with a shell in each of its panes, or `None` when none could be started.
+    fn restore_tab(
+        &mut self,
+        session_id: SessionId,
+        session_name: &str,
+        viewport: WireViewport,
+        saved: &SavedTab,
+        slot: usize,
+        resumed: &mut HashSet<(String, String)>,
+    ) -> Option<Tab> {
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        // Where each pane goes, numbered in the order they are opened in.
+        let mut count = 0;
+        let numbered = saved.layout.build(&mut |_| {
+            count += 1;
+            Some(PaneId(count - 1))
+        })?;
+        let bounds = viewport.bounds();
+        let mut areas: HashMap<PaneId, PxRect> =
+            numbered.compute_rects(bounds).into_iter().collect();
+        if saved.zoomed {
+            areas.insert(PaneId(saved.active_pane as u64), bounds);
+        }
+        let (cell_width_px, cell_height_px) = viewport.cell_px();
+
+        let mut opened: Vec<Option<PaneId>> = Vec::new();
+        let tree = saved.layout.build(&mut |saved_pane| {
+            let area = areas.get(&PaneId(opened.len() as u64)).copied();
+            let (cols, rows) = viewport.grid(area.unwrap_or(bounds));
+            let pane = self
+                .spawn_pane(
+                    session_id,
+                    session_name,
+                    Some(tab_id),
+                    cols,
+                    rows,
+                    cell_width_px,
+                    cell_height_px,
+                    PaneSpawn {
+                        cwd: saved_pane.cwd.as_deref(),
+                        resume: saved_pane
+                            .agent
+                            .as_ref()
+                            .and_then(|agent| self.agent_to_resume(agent, resumed)),
+                        ..PaneSpawn::default()
+                    },
+                )
+                .inspect_err(|e| log_line!("iskra-server: a pane was not restored: {e}"))
+                .ok();
+            opened.push(pane);
+            pane
+        })?;
+        let active_pane = opened
+            .get(saved.active_pane)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| tree.first_pane());
+        let custom_name = saved.name.clone().filter(|n| is_valid_tab_name(n));
+        Some(Tab {
+            id: tab_id,
+            slot,
+            custom_name: custom_name.is_some(),
+            name: custom_name
+                .or_else(|| tab_name_from_cwd(&self.pane_cwd(active_pane)?))
+                .unwrap_or_else(|| slot.to_string()),
+            zoomed: saved.zoomed && tree.pane_count() > 1,
+            tree,
+            active_pane,
+        })
     }
 
     fn add_tab(
@@ -5463,8 +6050,10 @@ impl ServerState {
             let pw = (cols as u32 * cell_width_px).min(u16::MAX as u32) as u16;
             let ph = (rows as u32 * cell_height_px).min(u16::MAX as u32) as u16;
             pane.pty.resize(cols, rows, pw, ph);
+            pane.commands.check_prompt(&mut pane.terminal);
             pane.terminal
                 .resize(cols, rows, cell_width_px, cell_height_px);
+            pane.commands.resized(&mut pane.terminal);
             // An app in mode 2048 (Neovim) takes its size from the in-band report the resize
             // just produced and ignores SIGWINCH. It may never write again until it has the
             // report, so the report cannot wait for the next read of the PTY.
@@ -5762,9 +6351,22 @@ impl ServerState {
                         &ServerMsg::Bell { pane: pane_id },
                     );
                 }
-                TerminalEvent::CommandStarted => {
+                TerminalEvent::PromptStarted { mark } => {
                     if let Some(p) = self.panes.get_mut(&pane_id) {
-                        p.command_started = Some(Instant::now());
+                        // Another shell took over (`exec bash`, `ssh`): the end it marks next is
+                        // not that of the command which started it. Not a program on the
+                        // alternate screen, which gets no mark.
+                        if mark.is_some() {
+                            p.command_started = None;
+                        }
+                        p.commands.prompt_started(&mut p.terminal, mark);
+                    }
+                }
+                TerminalEvent::CommandStarted { mark, run } => {
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.command_started = Some((Instant::now(), run.clone()));
+                        p.commands
+                            .started(&mut p.terminal, mark, run, Self::unix_now_ms());
                     }
                 }
                 TerminalEvent::CommandFinished { exit_code } => {
@@ -5772,10 +6374,12 @@ impl ServerState {
                     self.drop_statuses(pane_id, ProgramStatusStore::command_ended);
                     // A shell marks the end of a command it never marked the start of (an
                     // empty line, a shell without `OSC 133;C`): that one has no duration.
-                    let duration_ms = self
+                    let (started, run) = self
                         .panes
                         .get_mut(&pane_id)
                         .and_then(|p| p.command_started.take())
+                        .unzip();
+                    let duration_ms = started
                         .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
                     if self.debug_osc {
                         log_line!(
@@ -5790,11 +6394,27 @@ impl ServerState {
                         duration_ms,
                     });
                     if let Some(duration_ms) = duration_ms {
+                        let mut command = None;
+                        if let Some(p) = self.panes.get_mut(&pane_id) {
+                            p.commands.finished(exit_code, duration_ms);
+                            let run = run.flatten();
+                            let at = p
+                                .reported
+                                .iter()
+                                .position(|(id, _)| Some(id) == run.as_ref());
+                            command = at
+                                .and_then(|at| p.reported.remove(at))
+                                .map(|(_, text)| text)
+                                .filter(|text| {
+                                    self.recorder.as_ref().is_some_and(|r| r.keeps(text))
+                                });
+                        }
                         let msg = ServerMsg::CommandFinished {
                             pane: pane_id,
                             tab: tab_id,
                             exit_code,
                             duration_ms,
+                            command,
                         };
                         let attached: Vec<ClientId> = self
                             .clients
@@ -5807,7 +6427,9 @@ impl ServerState {
                             for cid in attached {
                                 self.send_to_client(cid, &msg);
                             }
-                        } else if let Some(cid) = self.most_recent_client(None) {
+                        } else if !self.sessions.get(&session_id).is_some_and(|s| s.hidden)
+                            && let Some(cid) = self.most_recent_client(None)
+                        {
                             self.send_to_client(cid, &msg);
                         }
                     }
@@ -5815,6 +6437,9 @@ impl ServerState {
                 TerminalEvent::AgentTurn(msg) => self.on_agent_turn(pane_id, msg),
                 TerminalEvent::TerminalReset => {
                     self.drop_statuses(pane_id, ProgramStatusStore::clear);
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.commands.clear(&mut p.terminal);
+                    }
                     let mut released = Vec::new();
                     if let Some(p) = self.panes.get_mut(&pane_id)
                         && let Some(turns) = p.turns.as_mut()
@@ -6204,18 +6829,57 @@ impl ServerState {
         }
     }
 
-    fn set_pane_agent_session(&mut self, pane_id: PaneId, session: Option<WireAgentSession>) {
-        let Some(p) = self.panes.get_mut(&pane_id) else {
-            return;
-        };
-        let session = session.map(Box::new);
-        if p.agent_session == session {
+    fn report_agent_session(
+        &mut self,
+        pane_id: PaneId,
+        report: WireAgentReport,
+        owner: Option<u32>,
+    ) -> Result<(), String> {
+        if let WireAgentReport::Started(session) = &report {
+            session.validate()?;
+        }
+        let ended = matches!(report, WireAgentReport::Ended { .. });
+        let p = self
+            .panes
+            .get_mut(&pane_id)
+            .ok_or_else(|| format!("pane {} not found", pane_id.0))?;
+        let owner = owner
+            .map(|pid| Owner::in_pane(pid, p.pty.child_pid().unsigned_abs()))
+            .transpose()?
+            .flatten();
+        if p.conversation.report(report, owner)? {
+            // One the user ended must not come back, however soon the daemon stops.
+            if ended && let Some(store) = &mut self.session_store {
+                store.save_soon();
+            }
+            self.agent_session_changed(pane_id);
+        }
+        Ok(())
+    }
+
+    /// Forget the conversations of agents that ended without saying so.
+    fn expire_agent_sessions(&mut self, now: Instant) {
+        if now.duration_since(self.last_agent_check) < Duration::from_secs(1) {
             return;
         }
-        p.agent_session = session;
+        self.last_agent_check = now;
+        let expired: Vec<PaneId> = self
+            .panes
+            .iter_mut()
+            .filter_map(|(&id, p)| p.conversation.expire(now).then_some(id))
+            .collect();
+        for pane in expired {
+            self.agent_session_changed(pane);
+        }
+    }
+
+    fn agent_session_changed(&mut self, pane_id: PaneId) {
+        let Some(p) = self.panes.get(&pane_id) else {
+            return;
+        };
         let (sid, tab_id) = (p.session_id, p.tab_id);
         let snapshot = if self.event_subscriber_count > 0 {
-            p.agent_session.clone()
+            p.conversation.current().cloned().map(Box::new)
         } else {
             None
         };
@@ -6632,7 +7296,7 @@ impl ServerState {
             .status_store
             .effective_status()
             .and_then(|st| st.app)
-            .or_else(|| p.agent_session.as_ref().map(|a| a.app.clone()));
+            .or_else(|| p.conversation.current().map(|a| a.app.clone()));
         Some((s.id, s.name.clone(), tab_name, app))
     }
 
@@ -7031,7 +7695,7 @@ impl ServerState {
                 floating,
                 agent: p.status_store.effective_status(),
                 statuses: p.status_store.all_statuses(),
-                agent_session: p.agent_session.as_deref().cloned(),
+                agent_session: p.conversation.current().cloned(),
                 state_keys: self.pane_caps.state_keys(pid),
                 rpc_methods: self.pane_caps.method_names(pid),
             },
@@ -7186,7 +7850,11 @@ impl ServerState {
         mode: FrameSnapshotMode,
     ) -> Option<iskra_proto::WireFrameUpdate> {
         let pane = self.panes.get_mut(&pane_id)?;
-        let (dirty, placements) = pane.snapshot_live(mode == FrameSnapshotMode::ForcedFull)?;
+        let LiveChange {
+            dirty,
+            placements,
+            command_times,
+        } = pane.snapshot_live(mode == FrameSnapshotMode::ForcedFull)?;
         let scrollbar = pane.terminal.scrollbar();
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
         let mouse_tracking = pane.terminal.mouse_tracking_enabled();
@@ -7195,7 +7863,7 @@ impl ServerState {
         } else {
             Some(pane.title.clone())
         };
-        let wire = dirty_frame_to_wire(
+        let mut wire = dirty_frame_to_wire(
             pane.id,
             &dirty,
             scrollbar,
@@ -7204,6 +7872,7 @@ impl ServerState {
             title,
             placements,
         );
+        wire.command_times = command_times;
         pane.row_shadow.commit_owned(dirty);
         Some(wire)
     }
@@ -7621,11 +8290,45 @@ impl ServerState {
         self.targets_scratch = targets;
     }
 
+    /// A pane's program ended by itself, as opposed to a pane somebody closed.
+    fn handle_pane_ended(&mut self, pane_id: PaneId) {
+        if self.session_store.is_some()
+            && let Some(pane) = self.panes.get_mut(&pane_id)
+            && pane.tab_id.is_some()
+            && let Some(session) = self.sessions.get(&pane.session_id)
+            // Those are not saved.
+            && !session.hidden
+        {
+            let left_by_user =
+                pane.started_as_shell && pane.pty.reap_soon().is_some_and(shell_was_left);
+            if !left_by_user {
+                let layout = session.layout_to_save();
+                let saved = self.pane_to_save(pane_id);
+                self.kept_panes
+                    .killed(layout, pane_id, saved, Instant::now());
+                self.remove_pane(pane_id);
+                return;
+            }
+        }
+        self.handle_pane_exited(pane_id);
+    }
+
+    /// Somebody closed a pane, or left the shell in it.
+    fn handle_pane_exited(&mut self, pane_id: PaneId) {
+        if let Some(pane) = self.panes.get(&pane_id) {
+            self.kept_panes.closed(pane.session_id, pane_id);
+        }
+        self.remove_pane(pane_id);
+    }
+
     /// Take a pane out of the daemon and tell everyone who still counted on it. Every way a pane
     /// goes away runs this; its place in the layout and the events are the caller's.
     fn teardown_pane(&mut self, pane_id: PaneId) -> Option<(Pane, Option<PtyExitStatus>)> {
         self.dirty_panes.remove(&pane_id);
         let mut pane = self.panes.remove(&pane_id)?;
+        if let Some(store) = &mut self.session_store {
+            store.save_soon();
+        }
         self.drop_views_of_pane(pane_id);
         for client in self.clients.values_mut() {
             client.listed_outputs.remove(&pane_id);
@@ -7677,7 +8380,7 @@ impl ServerState {
         Some((pane, exit_status))
     }
 
-    fn handle_pane_exited(&mut self, pane_id: PaneId) {
+    fn remove_pane(&mut self, pane_id: PaneId) {
         if self.dirty_panes.remove(&pane_id) {
             self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
         }
@@ -7840,6 +8543,7 @@ impl ServerState {
         let Some(session) = self.sessions.remove(&session_id) else {
             return;
         };
+        self.kept_panes.session_closed(session_id);
         self.finish_remove_session(session);
     }
 
@@ -7973,7 +8677,7 @@ impl ServerState {
             if self.panes.contains_key(&pid) {
                 let _ = self.handle_pty_readable(pid);
             }
-            self.handle_pane_exited(pid);
+            self.handle_pane_ended(pid);
         }
         if !cwd_check_panes.is_empty() {
             let mut changed_sessions = HashSet::new();
@@ -8241,11 +8945,15 @@ pub struct ServerOptions {
     /// The log file this process's `stderr` is, when its starter gave it one (ADR-0021). The
     /// daemon keeps it bounded while it runs. `None`: `stderr` is left alone.
     pub stderr_log: Option<StderrLog>,
+    /// The file to save the sessions in, and to restore them from. `None`: neither.
+    pub saved_sessions: Option<PathBuf>,
+    /// The database to keep the history of shell commands in. `None`: none is kept.
+    pub history: Option<PathBuf>,
 }
 
 impl ServerOptions {
     /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
-    /// override, and no log to look after.
+    /// override, no log to look after, and neither sessions nor history saved.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
@@ -8253,6 +8961,8 @@ impl ServerOptions {
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             home: std::env::var_os("HOME").map(PathBuf::from),
             stderr_log: None,
+            saved_sessions: None,
+            history: None,
         }
     }
 }
@@ -8265,6 +8975,42 @@ pub fn run_server(
     shell_override: Option<String>,
 ) -> io::Result<()> {
     run_server_with_config(socket_path, shutdown, shell_override, None)
+}
+
+fn start_recorder(
+    loop_handle: &LoopHandle<'static, ServerState>,
+    socket: &Path,
+    database: PathBuf,
+    settings: Option<HistoryConfig>,
+) -> io::Result<Recorder> {
+    let (tx, rx) = calloop::channel::channel();
+    loop_handle
+        .insert_source(rx, |event, _, state: &mut ServerState| match event {
+            calloop::channel::Event::Msg(FromThread::Report(report)) => {
+                state.on_shell_report(report);
+            }
+            calloop::channel::Event::Msg(FromThread::Answer(asker, reply)) => {
+                let id = asker.request;
+                state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
+            }
+            calloop::channel::Event::Msg(FromThread::Found(asker, answer)) => {
+                let id = asker.request;
+                let reply = WireReply::History {
+                    found: state.with_outputs(answer.found),
+                    cut: answer.cut,
+                };
+                state.send_to_client(asker.client, &ServerMsg::Reply { id, reply });
+            }
+            calloop::channel::Event::Msg(FromThread::Pick(shell, search)) => {
+                state.on_shell_search(shell, search);
+            }
+            calloop::channel::Event::Msg(FromThread::PickDropped(shell)) => {
+                state.on_shell_search_dropped(shell);
+            }
+            calloop::channel::Event::Closed => {}
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Recorder::start(socket, database, settings, tx)
 }
 
 /// Bind `socket_path` and run the daemon with an optional `config_path` for initial theme,
@@ -8375,12 +9121,21 @@ pub fn run_server_with_options(
         .map_err(|e| io::Error::other(e.to_string()))?;
 
     let mut state = ServerState::new(loop_handle, socket_path.to_path_buf(), options);
+    // Before the first client is answered: it finds the session it attaches to.
+    state.restore_sessions();
 
     while !shutdown.load(Ordering::Relaxed) {
         let timeout = state.next_dispatch_timeout(Instant::now());
-        event_loop
-            .dispatch(timeout, &mut state)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        if let Err(e) = event_loop.dispatch(timeout, &mut state) {
+            // The signal that set `shutdown` can also interrupt the wait.
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            return Err(io::Error::other(e.to_string()));
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         let now = Instant::now();
         state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();
@@ -8388,7 +9143,10 @@ pub fn run_server_with_options(
         state.broadcast_dirty_panes(now);
         state.send_pending_images();
         state.drop_unwritable_clients();
+        state.expire_agent_sessions(now);
+        state.save_sessions(now);
     }
+    state.save_sessions_last();
 
     Ok(())
 }
@@ -10664,14 +11422,16 @@ mod tests {
         assert!(matches!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: Some(bad)
+                report: WireAgentReport::Started(bad),
+                owner: None,
             }),
             Some(ServerMsg::Error { .. })
         ));
         assert!(matches!(
             rpc(ClientMsg::SetAgentSession {
                 pane: PaneId(9999),
-                session: Some(record.clone())
+                report: WireAgentReport::Started(record.clone()),
+                owner: None,
             }),
             Some(ServerMsg::Error { .. })
         ));
@@ -10679,7 +11439,8 @@ mod tests {
         assert_eq!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: Some(record.clone())
+                report: WireAgentReport::Started(record.clone()),
+                owner: None,
             }),
             Some(ServerMsg::Ok)
         );
@@ -10706,18 +11467,41 @@ mod tests {
             other => panic!("expected Event, got {other:?}"),
         }
 
+        // A process without a terminal, as an agent run by another agent is.
+        let mut nested = std::process::Command::new("sleep");
+        nested.arg("60");
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut nested, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut nested = nested.spawn().expect("sleep");
+        assert!(matches!(
+            rpc(ClientMsg::SetAgentSession {
+                pane,
+                report: WireAgentReport::Ended { id: None },
+                owner: Some(nested.id()),
+            }),
+            Some(ServerMsg::Error { message }) if message.contains("terminal")
+        ));
+        nested.kill().and_then(|()| nested.wait()).expect("end it");
+
         // Re-reporting the same record is a no-op; clearing emits `session: None`.
         assert_eq!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: Some(record.clone())
+                report: WireAgentReport::Started(record.clone()),
+                owner: None,
             }),
             Some(ServerMsg::Ok)
         );
         assert_eq!(
             rpc(ClientMsg::SetAgentSession {
                 pane,
-                session: None
+                report: WireAgentReport::Ended { id: None },
+                owner: None,
             }),
             Some(ServerMsg::Ok)
         );

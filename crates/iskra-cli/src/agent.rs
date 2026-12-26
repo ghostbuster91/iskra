@@ -12,15 +12,17 @@ use iskra_config::Config;
 use iskra_config::agent_adapters::{
     AgentAdapter, canonical_app, expand_argv, known_apps, resolve_adapter,
 };
+use iskra_proto::process::ProcessStat;
 use iskra_proto::{
-    ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, WireAgentSession,
-    WireUiPromptKind, WireUiPromptResult,
+    ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, WireAgentReport,
+    WireAgentSession, WireReply, WireRequest, WireUiPromptKind, WireUiPromptResult,
 };
 
 use crate::git::{
     apply_patch, current_branch, git_bytes, git_dir, git_output, git_output_with_index,
     merge_target, toplevel, uncommitted_patch,
 };
+use crate::inbox::request_rpc;
 use crate::wt::{self, WtCreateOpts};
 use crate::{AgentLaunch, env_pane, pane_option, resolve_single_pane, rpc};
 
@@ -131,8 +133,11 @@ fn ask_branch(
 /// What a Claude Code hook payload asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum HookAction {
-    Set(WireAgentSession),
-    Clear,
+    Report(WireAgentReport),
+    /// The agent is being ended, by a signal say. The user did not end the conversation.
+    Killed {
+        id: Option<String>,
+    },
     Ignore,
 }
 
@@ -145,24 +150,42 @@ fn claude_hook_action(input: &str, app: &str) -> Result<HookAction, String> {
             let id = str_field("session_id")
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "hook input has no `session_id`".to_string())?;
-            Ok(HookAction::Set(WireAgentSession {
-                app: app.to_string(),
-                id: id.to_string(),
-                transcript: str_field("transcript_path")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                cwd: str_field("cwd")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            }))
+            Ok(HookAction::Report(WireAgentReport::Started(
+                WireAgentSession {
+                    app: app.to_string(),
+                    id: id.to_string(),
+                    transcript: str_field("transcript_path")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    cwd: str_field("cwd")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                },
+            )))
         }
-        Some("SessionEnd") => Ok(HookAction::Clear),
+        Some("SessionEnd") => {
+            let id = str_field("session_id")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match str_field("reason") {
+                None | Some("other") => Ok(HookAction::Killed { id }),
+                Some(_) => Ok(HookAction::Report(WireAgentReport::Ended { id })),
+            }
+        }
         _ => Ok(HookAction::Ignore),
     }
 }
 
 pub fn set_agent_session_usage() -> &'static str {
-    "usage: iskra set-agent-session [--pane ID] (--app A --id ID [--transcript PATH] [--cwd DIR] | --from-claude-hook [--app A] | --clear)"
+    "usage: iskra set-agent-session [--pane ID] (--app A --id ID [--transcript PATH] [--cwd DIR] | --from-claude-hook [--app A] | --clear) [--owner PID]"
+}
+
+/// The agent that started this process as a hook. Agents give a hook a session of its own, so it
+/// is the parent of that session's leader, however many shells are in between. `None` for a hook
+/// that shares the pane's terminal: the leader is the pane's shell then.
+fn hook_owner(hook: u32) -> Option<u32> {
+    let hook = ProcessStat::of(hook).filter(|p| p.terminal == 0)?;
+    Some(ProcessStat::of(hook.session)?.parent)
 }
 
 /// `iskra set-agent-session`. With `--from-claude-hook` it is a hook: it reads the hook JSON
@@ -175,12 +198,17 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
     let mut cwd: Option<String> = None;
     let mut from_hook = false;
     let mut clear = false;
+    let mut owner: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--pane" | "-p" => {
                 let raw = take_value(args, &mut i)?;
                 pane = Some(pane_option(socket, &raw)?);
+            }
+            "--owner" => {
+                let raw = take_value(args, &mut i)?;
+                owner = Some(raw.parse().map_err(|_| format!("invalid pid `{raw}`"))?);
             }
             "--app" | "-a" => app = Some(take_value(args, &mut i)?),
             "--id" => id = Some(take_value(args, &mut i)?),
@@ -211,12 +239,21 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
             return Ok(());
         }
         let app = app.unwrap_or_else(|| "claude-code".to_string());
-        let session = match claude_hook_action(&input, &app) {
-            Ok(HookAction::Set(s)) => Some(s),
-            Ok(HookAction::Clear) => None,
-            Ok(HookAction::Ignore) | Err(_) => return Ok(()),
+        let owner = owner.or_else(|| hook_owner(std::process::id()));
+        let report = match claude_hook_action(&input, &app) {
+            Ok(HookAction::Report(report)) => report,
+            // The server sees by itself that the agent is gone, when it knows its process.
+            Ok(HookAction::Killed { id }) if owner.is_none() => WireAgentReport::Ended { id },
+            Ok(HookAction::Killed { .. } | HookAction::Ignore) | Err(_) => return Ok(()),
         };
-        let _ = rpc(socket, ClientMsg::SetAgentSession { pane, session });
+        let _ = rpc(
+            socket,
+            ClientMsg::SetAgentSession {
+                pane,
+                report,
+                owner,
+            },
+        );
         return Ok(());
     }
 
@@ -224,24 +261,91 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
         "no pane specified (pass --pane ID or run inside an iskra pane with $ISKRA_PANE)"
             .to_string()
     })?;
-    let session = if clear {
-        None
+    let report = if clear {
+        WireAgentReport::Ended { id: None }
     } else {
         let (Some(app), Some(id)) = (app, id) else {
             return Err(set_agent_session_usage().to_string().into());
         };
-        Some(WireAgentSession {
+        WireAgentReport::Started(WireAgentSession {
             app,
             id,
             transcript,
             cwd,
         })
     };
-    match rpc(socket, ClientMsg::SetAgentSession { pane, session })? {
+    let msg = ClientMsg::SetAgentSession {
+        pane,
+        report,
+        owner,
+    };
+    match rpc(socket, msg)? {
         ServerMsg::Ok => Ok(()),
         ServerMsg::Error { message } => Err(message.into()),
         other => Err(format!("unexpected reply: {other:?}").into()),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// iskra resume
+// ---------------------------------------------------------------------------------------------
+
+/// `iskra resume`: go on with the conversation this pane had before the daemon was started again
+/// (ADR-0037). zsh enters it by itself at the first prompt. Becomes the agent, so it only returns
+/// when there is nothing to run.
+pub fn run_resume(socket: &Path, args: &[String]) -> Result<(), CliError> {
+    if let Some(arg) = args.first() {
+        return Err(format!("unknown argument `{arg}`\nusage: iskra resume").into());
+    }
+    let pane = env_pane().ok_or_else(|| "run it inside an iskra pane".to_string())?;
+    // First: the server hands the conversation out once, and a config with an error can be mended.
+    let config = load_config()?;
+    let request = WireRequest::TakeRestoredAgentSession { pane };
+    let session = match request_rpc(socket, request)? {
+        WireReply::AgentSession(session) => {
+            session.ok_or_else(|| "this pane has no conversation to resume".to_string())?
+        }
+        WireReply::Error { message } => return Err(message.into()),
+        other => return Err(format!("unexpected reply: {other:?}").into()),
+    };
+    let argv = resume_argv(&config, &session)?;
+    let Some((program, args)) = argv.split_first() else {
+        return Ok(());
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    if let Some(dir) = &session.cwd {
+        command.current_dir(dir).env("PWD", dir);
+    }
+    let error = std::os::unix::process::CommandExt::exec(&mut command);
+    Err(format!("not resumed: {program}: {error}").into())
+}
+
+/// The user's command for going on with `session`; empty when they want none.
+fn resume_argv(cfg: &Config, session: &WireAgentSession) -> Result<Vec<String>, CliError> {
+    let adapter = adapter_for(cfg, &session.app)?;
+    let template = adapter.resume.ok_or_else(|| {
+        no_session(format!(
+            "not resumed: agent `{0}` has no resume command; set `[agents.adapters.{0}] resume`",
+            session.app
+        ))
+    })?;
+    if template.is_empty() {
+        return Ok(template);
+    }
+    if let Some(dir) = session.cwd.as_ref().filter(|d| !Path::new(d).is_dir()) {
+        return Err(format!("not resumed: {dir} is gone").into());
+    }
+    // An agent writes it with the first message: without one there is nothing to go on with.
+    if session
+        .transcript
+        .as_ref()
+        .is_some_and(|f| !Path::new(f).is_file())
+    {
+        let message = "not resumed: the conversation has no message, or its transcript is gone";
+        return Err(message.to_string().into());
+    }
+    Ok(expand_argv(&template, Some(&session.id), None)?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1412,15 +1516,33 @@ mod tests {
         let start = r#"{"session_id":"abc-1","transcript_path":"/t/abc-1.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"clear"}"#;
         assert_eq!(
             claude_hook_action(start, "claude-code").unwrap(),
-            HookAction::Set(WireAgentSession {
+            HookAction::Report(WireAgentReport::Started(WireAgentSession {
                 app: "claude-code".into(),
                 id: "abc-1".into(),
                 transcript: Some("/t/abc-1.jsonl".into()),
                 cwd: Some("/w".into()),
-            })
+            }))
         );
         let end = r#"{"session_id":"abc-1","hook_event_name":"SessionEnd","reason":"clear"}"#;
-        assert_eq!(claude_hook_action(end, "x").unwrap(), HookAction::Clear);
+        assert_eq!(
+            claude_hook_action(end, "x").unwrap(),
+            HookAction::Report(WireAgentReport::Ended {
+                id: Some("abc-1".into())
+            })
+        );
+        let end_empty_id = r#"{"session_id":"","hook_event_name":"SessionEnd","reason":"clear"}"#;
+        assert_eq!(
+            claude_hook_action(end_empty_id, "x").unwrap(),
+            HookAction::Report(WireAgentReport::Ended { id: None })
+        );
+        // What Claude reports at logout.
+        let killed = r#"{"session_id":"abc-1","hook_event_name":"SessionEnd","reason":"other"}"#;
+        assert_eq!(
+            claude_hook_action(killed, "x").unwrap(),
+            HookAction::Killed {
+                id: Some("abc-1".into())
+            }
+        );
         let other = r#"{"session_id":"abc-1","hook_event_name":"Stop"}"#;
         assert_eq!(claude_hook_action(other, "x").unwrap(), HookAction::Ignore);
         let no_id = r#"{"hook_event_name":"SessionStart","transcript_path":""}"#;
@@ -1428,6 +1550,63 @@ mod tests {
         let empty_id = r#"{"hook_event_name":"SessionStart","session_id":""}"#;
         assert!(claude_hook_action(empty_id, "x").is_err());
         assert!(claude_hook_action("not json", "x").is_err());
+    }
+
+    #[test]
+    fn a_hook_belongs_to_the_process_that_started_its_session() {
+        use std::os::unix::process::CommandExt;
+        let me = std::process::id();
+        let mut hook = std::process::Command::new("sh");
+        // As `"command": "true && sh -c '...'; true"` in a hook's settings.
+        hook.args(["-c", "true && sh -c 'echo $$; read x; true'; true"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            hook.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut hook = hook.spawn().unwrap();
+        let mut line = String::new();
+        let out = hook.stdout.take().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line).unwrap();
+        let inner: u32 = line.trim().parse().unwrap();
+        assert_ne!(inner, hook.id());
+        assert_eq!(hook_owner(inner), Some(me));
+        assert_eq!(hook_owner(hook.id()), Some(me));
+        drop(hook.stdin.take());
+        hook.wait().unwrap();
+    }
+
+    #[test]
+    fn resuming_runs_the_users_command_with_nothing_else_from_the_record() {
+        let session = |app: &str, cwd: Option<&str>, transcript: Option<&str>| WireAgentSession {
+            app: app.into(),
+            id: "abc-1".into(),
+            transcript: transcript.map(str::to_string),
+            cwd: cwd.map(str::to_string),
+        };
+        let builtin = Config::default();
+        let run = |cfg: &Config, s: &WireAgentSession| resume_argv(cfg, s).map_err(|e| e.message);
+        assert_eq!(
+            run(&builtin, &session("claude-code", Some("/"), None)).unwrap(),
+            ["claude", "--resume", "abc-1"]
+        );
+        let err = run(&builtin, &session("claude-code", Some("/no/such"), None)).unwrap_err();
+        assert!(err.contains("/no/such is gone"), "{err}");
+        let err = run(&builtin, &session("claude-code", None, Some("/no/t.jsonl"))).unwrap_err();
+        assert!(err.contains("the conversation has no message"), "{err}");
+        for app in ["codex", "somebody-else"] {
+            assert!(run(&builtin, &session(app, None, None)).is_err());
+        }
+
+        let off = "[agents.adapters.claude-code]\nresume = []\n";
+        let off = Config::parse_toml(off).unwrap().0;
+        // Also when it could not be resumed: a user who turned it off is told nothing.
+        let gone = session("claude-code", Some("/no/such"), None);
+        assert!(run(&off, &gone).unwrap().is_empty());
     }
 
     #[test]

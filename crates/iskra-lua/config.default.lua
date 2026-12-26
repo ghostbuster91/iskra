@@ -46,12 +46,20 @@ return {
     height = 680,
     -- Window title bar (drawn by iskra on compositors without server-side decorations).
     titlebar = true,
+    -- Show when each shell command ran at the right edge of its pane (Ctrl+b t switches it).
+    time_marks = false,
+    -- Draw a red bar in the padding beside each shell command that failed.
+    failure_marks = true,
   },
 
   terminal = {
     -- Rows of scrollback per pane; 0 keeps none.
     scrollback_lines = 100000,
     -- shell = "/run/current-system/sw/bin/zsh",
+    -- Load iskra's shell integration into the zsh that new panes start.
+    shell_integration = true,
+    -- Open your sessions again when the daemon starts, after a reboot or an upgrade.
+    restore_sessions = true,
     -- "session" (use session root dir when set, else focused pane), "pane", or "home".
     new_tab_cwd = "session",
     -- Closing a tab renumbers the ones left (1, 2, 3 without 2 become 1, 2); false keeps 1, 3.
@@ -186,6 +194,23 @@ return {
     depth = 1,
     git_only = true,
     -- default_dir = "~/workspace",
+  },
+
+  history = {
+    -- Record the commands typed in zsh. One typed with a space in front never is.
+    enabled = true,
+    -- ignore = { "*--password*", "export *_TOKEN=*" },
+    -- Where Ctrl+R in zsh searches first, and the keys in that search.
+    scope = "project",
+    keys = {
+      scope = "ctrl+r",
+      failed = "alt+f",
+      every_run = "alt+e",
+      split = "alt+s",
+      output = "alt+o",
+      copy = "alt+c",
+      delete = "alt+d",
+    },
   },
 
   -- Named commands, run from a key bound to "run:<name>" or from the command palette.

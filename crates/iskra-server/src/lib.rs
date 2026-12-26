@@ -12,16 +12,22 @@
     clippy::print_stderr
 )]
 
+mod commands;
+mod conversation;
 pub mod convert;
+mod history;
 pub mod inbox;
+mod kept;
 pub mod kitty;
 pub mod layout;
 pub mod nvim;
 pub mod outputs;
 pub mod pane_caps;
 pub mod pty;
+mod restore;
 pub mod rowcopy;
 pub mod server;
+mod shell;
 pub mod status;
 // A test fixture for other crates' tests; failing loudly is its job.
 #[cfg(any(test, feature = "testing"))]

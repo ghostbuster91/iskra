@@ -615,6 +615,7 @@ pub type GhosttyTerminalDeviceAttributesFn = extern "C" fn(
 ) -> bool;
 
 unsafe extern "C" {
+    pub fn ghostty_unicode_codepoint_width(cp: u32) -> u8;
     pub fn ghostty_terminal_new(
         allocator: *const GhosttyAllocator,
         terminal: *mut GhosttyTerminal,
@@ -654,6 +655,10 @@ unsafe extern "C" {
         tracked: GhosttyTrackedGridRef,
         tag: c_int,
         out_point: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_snapshot(
+        tracked: GhosttyTrackedGridRef,
+        out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
     pub fn ghostty_terminal_grid_ref(
         terminal: GhosttyTerminal,

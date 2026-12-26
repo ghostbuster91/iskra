@@ -17,7 +17,7 @@ use iskra_config::Config;
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireKeyAction};
-use iskra_server::testing::{TestServer, WAIT_TIMEOUT};
+use iskra_server::testing::{TestHome, TestServer, WAIT_TIMEOUT};
 use iskra_vt::Key;
 
 use super::{AppCore, AppInit};
@@ -81,7 +81,14 @@ impl Harness {
         Self::start_with_server(name, TestServer::start_with_config(toml))
     }
 
-    fn start_with_server(name: &str, server: TestServer) -> Self {
+    /// [`Self::start_with_server_config`] with the real zsh in the panes, whose startup files are
+    /// those in `home`. Its prompt must end in `$ `, as the harness expects.
+    pub fn start_with_zsh(name: &str, home: &TestHome, toml: &str) -> Self {
+        Self::start_with_server(name, TestServer::start_with_zsh(home, toml))
+    }
+
+    /// Attach to a server the scenario has started, and restarted, itself.
+    pub fn start_with_server(name: &str, server: TestServer) -> Self {
         // Returns once the socket accepts connections.
         drop(server.connect());
         Self::attach(name, Rc::new(server), None, None)
@@ -638,6 +645,29 @@ impl Harness {
         self.pump();
     }
 
+    /// Press `chords` and then `chord` before the loop turns once, hold that until `done`, and let
+    /// it repeat then.
+    pub fn hold_key_until(
+        &mut self,
+        chords: &[&str],
+        chord: &str,
+        done: impl Fn(&AppCore) -> bool,
+    ) {
+        let _ = writeln!(self.transcript, "keys {chords:?}, hold {chord}");
+        for chord in chords {
+            let (mods, key, utf8) = parse_chord(chord);
+            self.press(mods, key, utf8);
+        }
+        let (mods, key, utf8) = parse_chord(chord);
+        self.press_as(mods, key, utf8, &[WireKeyAction::Press]);
+        self.wait_until("a held key to do its work", |core, _| {
+            done(core).then_some(())
+        });
+        let ending = [WireKeyAction::Repeat, WireKeyAction::Release];
+        self.press_as(mods, key, utf8, &ending);
+        self.pump();
+    }
+
     /// Press `chords` one after another before the loop turns once: a user faster than any
     /// server's answer.
     pub fn keys_in_one_turn(&mut self, chords: &[&str]) {
@@ -679,6 +709,22 @@ impl Harness {
     pub fn type_text(&mut self, text: &str) {
         self.wait_for_shell();
         self.type_in_program(text);
+    }
+
+    /// Type a line that a shell runs, and wait until it is back at a new prompt and reads keys
+    /// again. Until then the terminal has some of them for itself, such as Ctrl+R.
+    pub fn run_line(&mut self, line: &str) {
+        self.type_text(line);
+        let last = line.lines().last().unwrap_or(line);
+        let end: String = last.chars().skip(last.chars().count().max(8) - 8).collect();
+        self.wait_until("the line to be echoed", |core, _| {
+            screen_of(core)
+                .trim_end()
+                .ends_with(end.trim())
+                .then_some(())
+        });
+        self.type_in_program("\n");
+        self.wait_prompt();
     }
 
     /// [`Self::type_text`] into a program that is not a shell (an editor, a TUI): typed at once,

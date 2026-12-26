@@ -27,6 +27,7 @@
 ---@field shader? iskra.ShaderConfig
 ---@field worktree? iskra.WorktreeConfig
 ---@field projects? iskra.ProjectsConfig
+---@field history? iskra.HistoryConfig
 ---@field layouts? table<string, iskra.Layout> Layouts for `iskra layout-apply <name>`.
 ---@field commands? table<string, iskra.Command> Commands a key bound to `"run:<name>"` runs.
 
@@ -40,10 +41,14 @@
 ---@field width? integer At least 240.
 ---@field height? integer At least 160.
 ---@field titlebar? boolean
+---@field time_marks? boolean Show when each shell command ran, from the start. Default false.
+---@field failure_marks? boolean Mark shell commands that failed with a bar in the padding. Default true.
 
 ---@class iskra.TerminalConfig
 ---@field scrollback_lines? integer Rows kept per pane; 0 keeps none.
 ---@field shell? string Unset: the login shell.
+---@field shell_integration? boolean Load iskra's integration into the zsh of new panes. Default true.
+---@field restore_sessions? boolean Open the sessions again when the daemon starts. Default true.
 ---@field new_tab_cwd? "session"|"pane"|"home" Where new tabs start when no explicit `cwd` is given.
 ---@field renumber_tabs? boolean Closing a tab renumbers the ones left to 1..N. Default true.
 
@@ -161,6 +166,7 @@
 ---@field fork? string[]
 ---@field prompt? string[]
 ---@field review? string[]
+---@field resume? string[] After a reboot. `{}` turns it off.
 
 ---@class iskra.GraphicsConfig
 ---@field enabled? boolean
@@ -191,6 +197,21 @@
 ---@field depth? integer Max subdirectory depth under each root, 1 to 4 (default 1).
 ---@field git_only? boolean Only list `.git/` repositories (skips linked worktrees and empty dirs; default true).
 ---@field default_dir? string Where new projects created from the picker go (defaults to `dirs[1]`).
+
+---@class iskra.HistoryConfig
+---@field enabled? boolean Record the commands typed in zsh. Default true.
+---@field ignore? string[] Commands not to record: `*` is any text, `?` one character, over the whole command.
+---@field scope? "project"|"directory"|"session"|"host"|"all_hosts" What a search (`Ctrl+R`) looks at first. Default "project".
+---@field keys? iskra.HistoryKeys
+
+---@class iskra.HistoryKeys Keys of the search.
+---@field scope? string The next scope. Default "ctrl+r".
+---@field failed? string Only what failed. Default "alt+f".
+---@field every_run? string Every run, or one row for each command. Default "alt+e".
+---@field split? string Open a split in the directory it ran in. Default "alt+s".
+---@field output? string Go to its output. Default "alt+o".
+---@field copy? string Default "alt+c".
+---@field delete? string Default "alt+d".
 
 ---@class iskra.Layout
 ---@field panes iskra.LayoutPane[]

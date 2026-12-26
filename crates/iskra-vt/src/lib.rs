@@ -737,8 +737,19 @@ pub enum TerminalEvent {
         body: String,
     },
     ProgressReport(ProgressReport),
-    /// Shell integration mark that a command starts running (`OSC 133;C[;...] ST/BEL`).
-    CommandStarted,
+    /// Shell integration mark that a prompt starts (`OSC 133;A[;...] ST/BEL`). `mark` tracks the
+    /// row it starts on, on the primary screen; the consumer releases it, as with `AgentTurn`.
+    PromptStarted {
+        mark: Option<MarkId>,
+    },
+    /// Shell integration mark that a command starts running (`OSC 133;C[;...] ST/BEL`). `mark`
+    /// tracks the cursor's row at that point, usually the one below the command line; the
+    /// consumer releases it. `run` is what iskra's shell integration calls this run of a command
+    /// (`iskra=<id>`).
+    CommandStarted {
+        mark: Option<MarkId>,
+        run: Option<String>,
+    },
     /// Shell integration command-finished mark (`OSC 133;D[;<exit_code>] ST/BEL`).
     CommandFinished {
         exit_code: Option<i32>,
@@ -769,6 +780,12 @@ pub struct Frame {
     pub row_decor_flags: Vec<u8>,
     /// Monotonic counter bumped whenever the frame changes (enables per-pane instance caching).
     pub generation: u64,
+}
+
+/// How many cells the terminal gives `c`: 0, 1 or 2.
+pub fn cell_width(c: char) -> usize {
+    // SAFETY: a pure function, defined for every number.
+    usize::from(unsafe { ffi::ghostty_unicode_codepoint_width(c.into()) })
 }
 
 /// Fast non-cryptographic 64-bit visual hash and decoration bitmask for a single terminal row
@@ -1561,9 +1578,10 @@ extern "C" fn on_device_attributes(
     true
 }
 
-/// Maximum live tracked row marks per terminal (32 turns × 2 marks + headroom).
-/// Bounds `libghostty-vt` tracked grid-ref bookkeeping against hostile `OSC 7502` floods.
-pub const MAX_TRACKED_MARKS: usize = 128;
+/// Maximum live tracked row marks per terminal (500 commands, 32 turns × 2 marks, headroom).
+/// Bounds `libghostty-vt` tracked grid-ref bookkeeping against hostile `OSC 133` and `OSC 7502`
+/// floods.
+pub const MAX_TRACKED_MARKS: usize = 640;
 
 /// Safe wrapper over `GhosttyTerminal` + `GhosttyRenderState` + `GhosttyKeyEncoder`.
 ///
@@ -1993,29 +2011,44 @@ impl Terminal {
             self.feed_vt(bytes);
             return;
         }
-        // `OSC 7502` begin and end mark the cursor row as it is right after each sequence, so feed
+        // These sequences mark the cursor row as it is right after each of them, so feed
         // the VT up to each mark point, pin the cursor row, then continue with the rest of the chunk.
         let marks = std::mem::take(&mut self.turn_marks);
         let mut done = 0usize;
+        let mut not_ours = Vec::new();
         for at in &marks {
-            if self.marks.len() >= MAX_TRACKED_MARKS {
-                break;
-            }
             let upto = at.offset.min(bytes.len());
             if upto > done {
                 self.feed_vt(&bytes[done..upto]);
                 done = upto;
             }
+            let alternate = self.is_alternate_screen();
+            match self.callbacks_mut().events.get(at.event_index) {
+                // A shell inside a full-screen program (tmux) says nothing about the command that
+                // runs in the pane, which is that program.
+                Some(
+                    TerminalEvent::PromptStarted { .. }
+                    | TerminalEvent::CommandStarted { .. }
+                    | TerminalEvent::CommandFinished { .. },
+                ) if alternate => {
+                    not_ours.push(at.event_index);
+                    continue;
+                }
+                Some(TerminalEvent::CommandFinished { .. }) => continue,
+                _ => {}
+            }
             // Per `agent-turn-protocol.md`, do not record marks while the alternate screen is active.
-            let mark = if self.active_screen() == ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY {
-                self.mark_cursor_row()
-            } else {
+            let mark = if alternate || self.marks.len() >= MAX_TRACKED_MARKS {
                 None
+            } else {
+                self.mark_cursor_row()
             };
             let matched_slot = match self.callbacks_mut().events.get_mut(at.event_index) {
                 Some(
                     TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })
-                    | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. }),
+                    | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. })
+                    | TerminalEvent::PromptStarted { mark: slot }
+                    | TerminalEvent::CommandStarted { mark: slot, .. },
                 ) => {
                     *slot = mark;
                     true
@@ -2028,6 +2061,9 @@ impl Terminal {
         }
         if done < bytes.len() {
             self.feed_vt(&bytes[done..]);
+        }
+        for index in not_ours.into_iter().rev() {
+            self.callbacks_mut().events.remove(index);
         }
         self.turn_marks = marks;
         self.turn_marks.clear();
@@ -2119,6 +2155,34 @@ impl Terminal {
             ffi::ghostty_tracked_grid_ref_point(mark.raw, ffi::GHOSTTY_POINT_TAG_SCREEN, &mut out)
         };
         (res == ffi::GHOSTTY_SUCCESS).then_some(u64::from(out.y))
+    }
+
+    /// Row of a mark counted from the top of the viewport: past its height when the mark is below
+    /// it, `None` when it is above it or [`Self::mark_row`] has none. Cheaper than that one for a
+    /// row in or near the viewport, which it is counted from.
+    pub fn mark_viewport_row(&self, id: MarkId) -> Option<u32> {
+        let mark = self.marks.get(&id)?;
+        if mark.screen != self.active_screen() {
+            return None;
+        }
+        let mut out = ffi::GhosttyPointCoordinate::default();
+        let res = unsafe {
+            ffi::ghostty_tracked_grid_ref_point(mark.raw, ffi::GHOSTTY_POINT_TAG_VIEWPORT, &mut out)
+        };
+        (res == ffi::GHOSTTY_SUCCESS).then_some(out.y)
+    }
+
+    /// Whether a mark's row is one where a prompt starts (`OSC 133;A`). A row that was wiped is
+    /// not, also with the prompt drawn there again. `None` where [`Self::mark_row`] has none.
+    pub fn mark_starts_prompt(&self, id: MarkId) -> Option<bool> {
+        let mark = self.marks.get(&id)?;
+        if mark.screen != self.active_screen() {
+            return None;
+        }
+        let mut gref = ffi::GhosttyGridRef::default();
+        let res = unsafe { ffi::ghostty_tracked_grid_ref_snapshot(mark.raw, &mut gref) };
+        (res == ffi::GHOSTTY_SUCCESS)
+            .then(|| Self::semantic_prompt(&gref) == ffi::GHOSTTY_ROW_SEMANTIC_PROMPT)
     }
 
     /// Stop tracking a mark. Unknown ids are ignored.
@@ -2232,6 +2296,16 @@ impl Terminal {
     /// down otherwise, and on to the bottom past the last stop. `None` when it would not move.
     /// Nothing scrolls.
     pub fn jump_target(&self, from: u64, delta: isize, extra: &[u64]) -> Option<u64> {
+        self.jump_target_among(from, delta, |cur| self.anchor_from(cur, delta, extra))
+    }
+
+    /// Like [`Self::jump_target`], with `find` giving the stop `delta` away from a row.
+    pub fn jump_target_among(
+        &self,
+        from: u64,
+        delta: isize,
+        find: impl FnOnce(u64) -> Option<u64>,
+    ) -> Option<u64> {
         if delta == 0 {
             return None;
         }
@@ -2242,7 +2316,7 @@ impl Terminal {
         let max_offset = sb.total.saturating_sub(sb.len);
         let cur = from.min(max_offset);
 
-        let target = self.anchor_from(cur, delta, extra);
+        let target = find(cur);
         let target = if delta < 0 {
             target
         } else {
@@ -2311,11 +2385,15 @@ impl Terminal {
     }
 
     fn row_semantic_prompt(&self, row: u64) -> c_int {
-        let Some(gref) = self.row_grid_ref(row) else {
-            return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
-        };
+        self.row_grid_ref(row)
+            .map_or(ffi::GHOSTTY_ROW_SEMANTIC_NONE, |gref| {
+                Self::semantic_prompt(&gref)
+            })
+    }
+
+    fn semantic_prompt(gref: &ffi::GhosttyGridRef) -> c_int {
         let mut raw_row: ffi::GhosttyRow = 0;
-        if unsafe { ffi::ghostty_grid_ref_row(&gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
+        if unsafe { ffi::ghostty_grid_ref_row(gref, &mut raw_row) } != ffi::GHOSTTY_SUCCESS {
             return ffi::GHOSTTY_ROW_SEMANTIC_NONE;
         }
         let mut sem: c_int = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
@@ -5082,7 +5160,7 @@ mod tests {
 
         // Even without OSC 7501, OSC 7502 marks are created and capped at MAX_TRACKED_MARKS.
         let mut flood = Vec::new();
-        for i in 0..300 {
+        for i in 0..MAX_TRACKED_MARKS + 100 {
             flood.extend_from_slice(format!("\x1b]7502;t=begin:id={i}\x07").as_bytes());
         }
         term.vt_write(&flood);

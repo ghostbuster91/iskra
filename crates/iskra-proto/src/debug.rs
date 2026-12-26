@@ -68,9 +68,10 @@ impl ClientMsg {
             Self::ScrollTop { .. } => "ScrollTop",
             Self::ScrollBottom { .. } => "ScrollBottom",
             Self::ScrollToRow { .. } => "ScrollToRow",
+            Self::ScrollToRun { .. } => "ScrollToRun",
             Self::SearchScrollback { .. } => "SearchScrollback",
             Self::ExtractRange { .. } => "ExtractRange",
-            Self::JumpPrompt { .. } => "JumpPrompt",
+            Self::JumpTo { .. } => "JumpTo",
             Self::QueryCommandOutput { .. } => "QueryCommandOutput",
             Self::QueryHyperlink { .. } => "QueryHyperlink",
             Self::FrameAck { .. } => "FrameAck",
@@ -163,7 +164,7 @@ impl WireRequest {
             Self::SendText { .. } => "SendText",
             Self::ListCommandOutputs { .. } => "ListCommandOutputs",
             Self::ExtractCommandOutput { .. } => "ExtractCommandOutput",
-            Self::FindPrompt { .. } => "FindPrompt",
+            Self::FindStop { .. } => "FindStop",
             Self::AddNote { .. } => "AddNote",
             Self::DropNotes { .. } => "DropNotes",
             Self::NewSession { .. } => "NewSession",
@@ -194,6 +195,10 @@ impl WireRequest {
             Self::RegisterPaneMethods { .. } => "RegisterPaneMethods",
             Self::UnregisterPaneMethods { .. } => "UnregisterPaneMethods",
             Self::CallPaneMethod { .. } => "CallPaneMethod",
+            Self::TakeRestoredAgentSession { .. } => "TakeRestoredAgentSession",
+            Self::SearchHistory(_) => "SearchHistory",
+            Self::ImportHistory { .. } => "ImportHistory",
+            Self::DeleteFromHistory { .. } => "DeleteFromHistory",
         }
     }
 }
@@ -208,7 +213,7 @@ impl WireReply {
             Self::SendRefused { .. } => "SendRefused",
             Self::ExtractedText { .. } => "ExtractedText",
             Self::CommandOutputs { .. } => "CommandOutputs",
-            Self::PromptRow { .. } => "PromptRow",
+            Self::StopRow { .. } => "StopRow",
             Self::PaneCreated { .. } => "PaneCreated",
             Self::CapturedText { .. } => "CapturedText",
             Self::Overview(_) => "Overview",
@@ -221,6 +226,10 @@ impl WireReply {
             Self::OpenResult(_) => "OpenResult",
             Self::PaneCaps(_) => "PaneCaps",
             Self::PaneRpcResult(_) => "PaneRpcResult",
+            Self::AgentSession(_) => "AgentSession",
+            Self::History { .. } => "History",
+            Self::HistoryImported(_) => "HistoryImported",
+            Self::HistoryDeleted { .. } => "HistoryDeleted",
         }
     }
 
@@ -236,7 +245,7 @@ impl WireReply {
             Self::Ok
             | Self::ExtractedText { .. }
             | Self::CommandOutputs { .. }
-            | Self::PromptRow { .. }
+            | Self::StopRow { .. }
             | Self::CapturedText { .. }
             | Self::Overview(_)
             | Self::Inbox(_)
@@ -247,7 +256,11 @@ impl WireReply {
             | Self::Located { .. }
             | Self::OpenResult(_)
             | Self::PaneCaps(_)
-            | Self::PaneRpcResult(_) => None,
+            | Self::PaneRpcResult(_)
+            | Self::AgentSession(_)
+            | Self::History { .. }
+            | Self::HistoryImported(_)
+            | Self::HistoryDeleted { .. } => None,
         }
     }
 }

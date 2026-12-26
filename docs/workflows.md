@@ -101,20 +101,163 @@ wall-clock step doesn't move it. There is no global tick and nothing on the PTY 
 
 ## 1.5. Shell Integration (zsh)
 
+A pane that starts zsh loads iskra's integration by itself, after your own startup files and prompt
+theme, and without changing them ([ADR-0034](adr/0034-shell-integration-loaded-by-the-server.md)).
+`[terminal] shell_integration = false` turns that off for new panes.
+
 [contrib/shell/iskra.plugin.zsh](../contrib/shell/iskra.plugin.zsh) emits OSC 133 prompt marks
 (`A` prompt, `B` input, `C` output, `D;<exit>` finished) and OSC 7 (cwd). They drive prompt jumps,
 "send last command output", `iskra capture --last-output`, `pane.command_finished` exit codes and
 durations, the notification for a long command (below), and tab names. (Currently zsh is provided;
 bash and fish scripts are not shipped yet.)
 
+iskra only loads it into shells it starts itself. Load it from your `.zshrc` as well to have it over
+ssh, in a container, after `exec zsh`, in a zsh you type or another program starts
+(`nix develop -c zsh`), in other terminals, or when `/etc/zshenv` sets `ZDOTDIR`. Both together are
+fine: it loads once. Sessions on another host opened with `iskra remote` have it without that: the
+server there starts their shells.
+
+### Time marks
+
+`Ctrl+b t` shows when each command ran, how long it took and how it failed, at the right edge of its
+pane ([ADR-0035](adr/0035-time-marks.md)):
+
+```text
+~/work/iskra                                         19:59:16 · 2.3s · exit 3
+$ cargo test
+```
+
+It works for commands that already ran, since iskra keeps the times either way, and also in the
+scrollback. The label is not part of the text: it never covers any, and it is not copied. A command
+still running says `running`, and one from another day has its date. `[window] time_marks = true`
+shows them from the start, `toggle_time_marks` binds another key. With them on, a clock in the
+prompt (`right_format = "$time"` in starship) says nothing new.
+
+### Failed commands
+
+A command that failed has a red bar beside it, in the padding left of its prompt and what you typed.
+It stays with the command, in the scrollback too, and is not copied. One that ended with exit code
+130 or 148, as most do when you press Ctrl+C or Ctrl+Z, has none. `[window] failure_marks = false` turns the bars off.
+They need a `padding` of 3 px, and of 4 px to be clear of the border of a split.
+
+The palette's `Prompt: Jump to Previous / Next Failed Command` scrolls from one to the next, or moves
+the cursor in copy mode. They have no default key:
+
+```toml
+[keys.direct]
+"ctrl+shift+k" = "failed_command_prev"
+"ctrl+shift+j" = "failed_command_next"
+```
+
+### History of commands
+
+iskra records the commands you type in zsh: the text, the directory and its git repository (worktrees
+count as the repository they belong to), the session, when it started, how long it took and its exit
+code ([ADR-0038](adr/0038-command-history.md)). zsh keeps its own history as before.
+
+- **Not recorded:** a command typed with a space in front, one over 16 KiB, and everything in a hidden
+  session. More with patterns over the whole command, or nothing at all:
+
+  ```toml
+  [history]
+  enabled = true
+  ignore = ["*--password*", "export *_TOKEN=*"]   # `*` is any text, `?` one character
+  ```
+- What you have set up for zsh's own history does not apply here: a `zshaddhistory` hook of yours,
+  `HISTORY_IGNORE`, or an alias that starts with a space. Put those patterns into `ignore`.
+- It needs the integration of this version of iskra. In the panes of a daemon that was started
+  before, and in shells that were already open, nothing is recorded.
+- A command that did not come back to a prompt (`exit`, `exec`, a closed pane) has no exit code.
+- Commands typed in an `ssh` or a container are not recorded. Those in a session of `iskra remote`
+  are, on that host.
+
+**Search with `Ctrl+R`.** The window opens a search with what is on your line, over the commands of this
+project, or of this directory outside a repository. Every word has to match, in any order, and its
+letters can have others between them: `gco main` finds `git checkout main`, `'main` only these letters
+together. `Enter` puts the selected command on your prompt, where you can still change it; `Escape`
+leaves the line as it was. Nothing runs before you press `Enter` in the shell.
+
+| Key | In the search |
+| --- | --- |
+| `Ctrl+R` | Next scope: project, directory, session, this host, all connected hosts |
+| `Alt+F` | Only commands that failed |
+| `Alt+E` | Every run instead of one row for the same text |
+| `Alt+S` | Open a split in the directory it ran in, with the command on its prompt |
+| `Alt+O` | Go to its output, while its pane is open and still has it |
+| `Alt+C` | Copy it |
+| `Alt+D`, twice | Delete every run of it |
+
+An entry of another host can be put on the prompt and copied. When such a host does not answer,
+`Enter` a second time takes what is listed. The search closes when the window goes to another
+session. The keys and the first scope can be set:
+
+```toml
+[history]
+scope = "session"     # "project" (default), "directory", "session", "host" or "all_hosts"
+
+[history.keys]
+failed = "ctrl+x"     # also: scope, every_run, split, output, copy, delete
+```
+
+`Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. To bind the search
+over them, or to another key, put this at the end of `.zshrc`. The widget is there only in iskra:
+
+```zsh
+[[ -z ${ISKRA_PANE-} ]] || bindkey '^R' iskra-history
+```
+
+`bindkey '^R' .history-incremental-search-backward` keeps zsh's own. zsh's own search also opens when
+no window shows the pane's session, at a continuation prompt, and with `enabled = false`.
+
+**`iskra history`** finds them in a shell, best match first, or the newest when you give no words:
+
+```bash
+iskra history gco main            # every word has to match; the letters of one can have others between them
+iskra history "'main"             # a quote in front: these letters together
+iskra history --project --failed  # what failed in this repository, in any of its worktrees
+iskra history --dir --cwd ~/notes # in this directory and below it
+iskra history --session           # in this session, or --session=NAME
+iskra history --every-run -n 200  # every run by itself instead of the latest of each command
+iskra history --json test | jq -r '.[] | select(.exit == 101) | .command'
+iskra history --null | fzf --read0
+```
+
+On a terminal each line says how long ago the command ran, how long it took and, in red, the exit code
+if it failed. Elsewhere only the commands are printed; one can have several lines, which `--null` and
+`--json` keep apart. The exit code is 1 when nothing is found. One answer holds about 24 MB; when there
+is more, a line on stderr says so.
+
+**Bring in what you have:** `iskra history import ~/.zsh_history` (texts, and times with
+`EXTENDED_HISTORY`), or the database of zsh-histdb, usually `~/.histdb/zsh-history.db`, which also has
+directories, exit codes and durations; of that only the commands of this host. `[history] ignore`
+applies, a command that is already there is not added again but gets the directory and exit code it
+did not have, and the file is only read. So importing
+both, or one twice, is fine.
+
+**Delete one:** `iskra history delete 'the whole command'` deletes every run of exactly this text, from
+the disk too. That line itself is not recorded, here. zsh's own `.zsh_history` may still have it, and importing that brings it back.
+
+The history is in `~/.local/state/iskra/history.db`, an SQLite database that only you can read. Your
+commands are in it with their arguments, as in `.zsh_history`. To delete all of it, remove the file and
+the two beside it: `rm ~/.local/state/iskra/history.db*`. A new one is made with the next command.
+
 ### Long commands that finish while you look elsewhere
 
 A command that ran for `[notifications] command_finished_after` (10 s by default, `"off"` to turn
 it off) and finishes in a pane you are not looking at is reported: a toast and a mark on its tab
 when it ran in another tab, and a desktop notification when the window is unfocused. It says
-whether the command failed, with its exit code, where it ran and for how long. The time is
-measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
-reports nothing. The same duration is the `duration_ms` of `pane.command_finished`.
+which command it was, whether it failed, with its exit code, where it ran and for how long. The time
+is measured by the daemon between the shell's `C` and `D` marks, so a shell without the integration
+reports nothing.
+
+A command that the [history](#history-of-commands) does not record is not named: one with a space in
+front, one that `[history] ignore` matches, or any with `enabled = false`. An `ssh` into a shell that
+marks its own prompts is not reported when you leave it.
+
+The same duration is the `duration_ms` of `pane.command_finished`, which has no name: for scripts,
+`iskra history --failed --json` has the commands with where they ran and how they ended.
+
+### Loading it yourself
 
 **Home Manager:**
 
@@ -149,7 +292,8 @@ source /path/to/iskra/contrib/shell/iskra.plugin.zsh
 ```
 
 Its `precmd` hook runs first, so it reads the real exit status even when a prompt theme (starship,
-p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading to turn it off.
+p10k, …) also hooks `precmd`. Set `ISKRA_SHELL_INTEGRATION=0` before loading to turn it off,
+also for the shells iskra loads it into.
 
 ### Tab completion
 
@@ -278,6 +422,36 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
 - `--while-pid PID` serves until that process ends, then clears the state keys named with `--state`.
   A program's plugin starts the bridge in the background and has nothing to clean up:
   [contrib/yazi](../contrib/yazi/iskra.yazi/main.lua) does.
+
+### After a reboot
+
+The daemon opens your sessions again when it starts: tabs, splits, names and sizes as they were, and
+a shell in each pane's directory ([ADR-0036](adr/0036-sessions-restored-at-start.md)). It saves them
+every few seconds and when it stops, so a crash costs little, and a new version of iskra picks up what
+the old one left once that one has ended.
+
+**Claude Code comes back in its conversation**
+([ADR-0037](adr/0037-conversations-resumed-after-a-restore.md)). Where it was running, zsh enters
+`iskra resume` at its first prompt, and that runs `claude --resume <id>`. It needs the
+[plugin](#46-claude-code-plugin--hooks), which reports the conversation. Good to know:
+
+- Claude starts without the flags it had before. It brings back plan mode and the like by itself, but
+  not `--dangerously-skip-permissions`. To have a flag every time, put it in the command:
+
+  ```toml
+  [agents.adapters.claude-code]
+  resume = ["claude", "--model", "opus", "--resume", "{id}"]   # [] turns it off
+  ```
+- In bash and other shells, type `iskra resume` in the pane. The same goes for a pane where you typed
+  something before zsh was ready.
+- It is tried once. A conversation you had ended, or that had no message yet, does not come back.
+
+Other programs are not started again.
+
+`[terminal] restore_sessions = false` turns it off and forgets what was saved. The files are in
+`~/.local/state/iskra/sessions/`; the one last restored from is kept as `.previous`, and renaming it
+to `.json` while no daemon runs brings that arrangement back. A session whose name is taken gets a
+number: after an upgrade `main` of the old daemon can come back as `main-2`.
 
 ### Sessions left on an older daemon (`iskra daemons`)
 
@@ -927,7 +1101,10 @@ on both events.
 The hook reads Claude Code's hook JSON from stdin, prints nothing and always exits 0, also outside
 iskra. `iskra status --json` then shows `agent_session: {app, id, transcript, cwd}` on that pane; `/clear`
 replaces it and quitting clears it. Other agents can report themselves with
-`iskra set-agent-session --app A --id ID [--transcript P] [--cwd D]`.
+`iskra set-agent-session --app A --id ID [--transcript P] [--cwd D] [--owner PID]`. With the pid of the
+agent the conversation also comes back [after a reboot](#after-a-reboot), and only that agent can
+change the record while it runs. It has to run in the pane's terminal, so an agent started by another
+agent doesn't count.
 
 ```bash
 # Fork the conversation into a split next to it (or --down / --tab / --popup)
@@ -1011,6 +1188,7 @@ prompt = ["pi", "{prompt}"]
 
 `{id}` is the session id and `{prompt}` the first prompt. An element that is exactly `{prompt?}` is
 dropped when there is no prompt. Placeholders are substituted per argument, never through a shell.
+`resume` goes on with a conversation [after a reboot](#after-a-reboot).
 
 ### 4.6. Claude Code plugin & hooks
 

@@ -9,6 +9,7 @@ mod editor;
 mod git;
 mod handoff;
 mod harness;
+mod history;
 mod inbox;
 mod json;
 mod lua_do;
@@ -665,7 +666,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
-           iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear)  Report the agent conversation a pane runs\n  \
+           iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear) [--owner PID]  Report the agent conversation a pane runs; PID is the agent, which makes it come back after a reboot\n  \
+           iskra resume                            Go on with the agent conversation this pane had before a reboot (zsh runs it by itself)\n  \
            iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
            iskra open <target>... [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say
   \
@@ -690,6 +692,9 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]  Create a client-less session (pinned size with --size)\n  \
            iskra set-session-cwd [dir] [--session S] [--clear]  Pin or clear a session's root directory\n  \
            iskra projects <list|open|mkdir> ...     List configured git projects and open/create project sessions\n  \
+           iskra history [WORD...] [--project | --dir | --session[=S]] [--cwd D] [--failed] [--every-run] [-n N] [--null | --json]  Find shell commands iskra has recorded, best match first\n  \
+           iskra history import <file> [--json]     Take over a .zsh_history or a zsh-histdb database\n  \
+           iskra history delete <command> [--json]  Delete every run of exactly this command\n  \
            iskra resize-session <session> <COLSxROWS>  Resize a session without a window (pinned ones too)\n  \
            iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
@@ -2745,6 +2750,11 @@ fn main() {
                 fail_code(e.code, e.message);
             }
         }
+        Some("resume") => {
+            if let Err(e) = agent::run_resume(&socket, &args[1..]) {
+                fail_code(e.code, e.message);
+            }
+        }
         Some("fork") => {
             if let Err(e) = agent::run_fork(&socket, &args[1..]) {
                 fail_code(e.code, e.message);
@@ -2768,6 +2778,7 @@ fn main() {
         Some("skill") => skill::run(&args[1..]).unwrap_or_else(|e| fail(e)),
         Some("do") => lua_do::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("open") => open::run(&socket, &args[1..]),
+        Some("history") => history::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("projects") => projects::run(&socket, &args[1..]).unwrap_or_else(|e| fail(e)),
         Some("set-session-cwd") => {
             let mut session = env_session();

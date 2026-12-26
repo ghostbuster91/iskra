@@ -81,7 +81,7 @@ nix develop          # or: direnv allow
 cargo build --release --workspace
 ```
 
-The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs. Nix is the primary supported build environment; building without Nix requires Rust (edition 2024), `pkg-config`, `libghostty-vt`, and development libraries for Wayland, `xkbcommon`, Vulkan, Fontconfig, FreeType, and HarfBuzz.
+The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs. Nix is the primary supported build environment; building without Nix requires Rust (edition 2024), `pkg-config`, `libghostty-vt`, and development libraries for SQLite, zstd, Wayland, `xkbcommon`, Vulkan, Fontconfig, FreeType, and HarfBuzz.
 
 ## Integrations
 
@@ -89,7 +89,7 @@ The integrations are shipped in `contrib/` and installed into the `iskra` Nix pa
 
 ### Shell integration (zsh)
 
-Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --last-output`, and tab names).
+Emits OSC 133 prompt marks and OSC 7 cwd (for prompt jumps, `iskra capture --last-output`, and tab names). iskra loads it into the zsh of its panes without any setup (`[terminal] shell_integration`). To have it over ssh, in containers, in a `zsh` you start yourself or in other terminals too, load it yourself:
 
 - **Home Manager:**
   ```nix

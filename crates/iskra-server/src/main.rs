@@ -10,11 +10,15 @@
     clippy::print_stderr
 )]
 
+mod signals;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use iskra_config::default_config_path;
+use iskra_proto::daemons::{history_path, saved_sessions_path};
+use iskra_proto::log_line;
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{PROTOCOL_VERSION, default_socket_path};
 use iskra_server::server::{ServerOptions, run_server_with_options};
@@ -46,7 +50,7 @@ fn main() {
                 return;
             }
             other => {
-                iskra_proto::log_line!("iskra-server: unknown argument `{other}`");
+                log_line!("iskra-server: unknown argument `{other}`");
                 std::process::exit(1);
             }
         }
@@ -55,14 +59,19 @@ fn main() {
     let path = socket_path.unwrap_or_else(default_socket_path);
     let cfg_path = config_path.unwrap_or_else(default_config_path);
     let shutdown = Arc::new(AtomicBool::new(false));
+    if let Err(e) = signals::stop_on_signal(shutdown.clone()) {
+        log_line!("iskra-server: cannot handle SIGTERM, it will end the daemon at once: {e}");
+    }
     let options = ServerOptions {
         config_path: Some(cfg_path),
         // Ours to look after only if `stderr` is the log a starter opened for this socket.
         stderr_log: logs::server_log_path(&path).and_then(StderrLog::at),
+        saved_sessions: saved_sessions_path(&path),
+        history: history_path(&path),
         ..ServerOptions::from_env()
     };
     if let Err(e) = run_server_with_options(&path, shutdown, options) {
-        iskra_proto::log_line!("iskra-server error: {e}");
+        log_line!("iskra-server error: {e}");
         std::process::exit(1);
     }
 }

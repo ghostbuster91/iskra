@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use iskra_config::{ConfigAction, DEFAULT_SCROLL_LINES, KeyChord, KeysConfig, LeaderKey, ModSpec};
-use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
+use iskra_proto::{Direction, SplitAxis, WireJumpStop, WireKeyAction, WireKeyEvent};
 
 use crate::agent_cli::AgentCliKind;
 use crate::input::{InputMods, KeyInput};
@@ -20,7 +20,7 @@ pub enum LocalAction {
     ScrollDown(isize),
     ScrollTop,
     ScrollBottom,
-    JumpPrompt(isize),
+    JumpTo(WireJumpStop, isize),
     YankLastOutput,
     SelectLastOutput,
     /// List the focused pane's past commands; Enter copies the output of one.
@@ -51,6 +51,7 @@ pub enum LocalAction {
     StartFlash,
     StartSearch,
     StartHints,
+    ToggleTimeMarks,
     ToggleSidebar,
     CloseSidebar,
     FocusSidebar,
@@ -116,7 +117,7 @@ impl LocalAction {
             | Self::ScrollDown(_)
             | Self::ScrollTop
             | Self::ScrollBottom
-            | Self::JumpPrompt(_)
+            | Self::JumpTo(..)
             | Self::YankLastOutput
             | Self::SelectLastOutput
             | Self::EnterCopyMode
@@ -148,6 +149,7 @@ impl LocalAction {
             | Self::FontDecrease
             | Self::FontReset
             | Self::ReloadConfig
+            | Self::ToggleTimeMarks
             | Self::ToggleSidebar
             | Self::CloseSidebar
             | Self::FocusSidebar
@@ -183,7 +185,7 @@ pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::ScrollDown(d) => Some(LocalAction::ScrollDown(d)),
         ConfigAction::ScrollTop => Some(LocalAction::ScrollTop),
         ConfigAction::ScrollBottom => Some(LocalAction::ScrollBottom),
-        ConfigAction::JumpPrompt(d) => Some(LocalAction::JumpPrompt(d)),
+        ConfigAction::JumpTo(stop, d) => Some(LocalAction::JumpTo(stop, d)),
         ConfigAction::YankLastOutput => Some(LocalAction::YankLastOutput),
         ConfigAction::SelectLastOutput => Some(LocalAction::SelectLastOutput),
         ConfigAction::OutputHistory => Some(LocalAction::OutputHistory),
@@ -213,6 +215,7 @@ pub fn config_action_to_local(act: ConfigAction) -> Option<LocalAction> {
         ConfigAction::StartFlash => Some(LocalAction::StartFlash),
         ConfigAction::StartSearch => Some(LocalAction::StartSearch),
         ConfigAction::StartHints => Some(LocalAction::StartHints),
+        ConfigAction::ToggleTimeMarks => Some(LocalAction::ToggleTimeMarks),
         ConfigAction::ToggleSidebar => Some(LocalAction::ToggleSidebar),
         ConfigAction::CloseSidebar => Some(LocalAction::CloseSidebar),
         ConfigAction::FocusSidebar => Some(LocalAction::FocusSidebar),
@@ -481,7 +484,7 @@ fn mods_match(spec: ModSpec, mods: &InputMods) -> bool {
         && spec.logo == mods.logo
 }
 
-fn matches_chord(chord: &KeyChord, key: Key, mods: &InputMods) -> bool {
+pub(crate) fn matches_chord(chord: &KeyChord, key: Key, mods: &InputMods) -> bool {
     mods_match(chord.mods, mods) && config_key_name(key) == Some(chord.key)
 }
 
@@ -680,6 +683,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
             "=" | "E" => return Some(LocalAction::Equalize),
             "/" => return Some(LocalAction::StartSearch),
             "u" => return Some(LocalAction::StartHints),
+            "t" => return Some(LocalAction::ToggleTimeMarks),
             "b" => return Some(LocalAction::ToggleSidebar),
             "B" => return Some(LocalAction::FocusSidebar),
             "a" => return Some(LocalAction::NextAttention),
@@ -789,6 +793,7 @@ fn match_leader_action(key: Key, utf8: Option<&str>, mods: &InputMods) -> Option
         (Key::Equal, false) | (Key::KeyE, true) => Some(LocalAction::Equalize),
         (Key::Slash, false) => Some(LocalAction::StartSearch),
         (Key::KeyU, false) => Some(LocalAction::StartHints),
+        (Key::KeyT, false) => Some(LocalAction::ToggleTimeMarks),
         (Key::KeyB, false) => Some(LocalAction::ToggleSidebar),
         (Key::KeyB, true) => Some(LocalAction::FocusSidebar),
         (Key::KeyA, false) => Some(LocalAction::NextAttention),
@@ -962,8 +967,8 @@ fn check_direct_action(key: Key, mods: &InputMods) -> Option<LocalAction> {
             Key::KeyA => return Some(LocalAction::NextAttention),
             Key::KeyS => return Some(LocalAction::SessionSwitcher),
             Key::KeyP => return Some(LocalAction::CommandPalette),
-            Key::ArrowUp => return Some(LocalAction::JumpPrompt(-1)),
-            Key::ArrowDown => return Some(LocalAction::JumpPrompt(1)),
+            Key::ArrowUp => return Some(LocalAction::JumpTo(WireJumpStop::Prompt, -1)),
+            Key::ArrowDown => return Some(LocalAction::JumpTo(WireJumpStop::Prompt, 1)),
             _ => {}
         }
     }
@@ -1388,7 +1393,7 @@ mod tests {
                 &ctrl_shift,
                 WireKeyAction::Press
             ),
-            KeyDisposition::Action(LocalAction::JumpPrompt(-1))
+            KeyDisposition::Action(LocalAction::JumpTo(WireJumpStop::Prompt, -1))
         );
         assert_eq!(
             disp.process(
@@ -1396,7 +1401,7 @@ mod tests {
                 &ctrl_shift,
                 WireKeyAction::Press
             ),
-            KeyDisposition::Action(LocalAction::JumpPrompt(1))
+            KeyDisposition::Action(LocalAction::JumpTo(WireJumpStop::Prompt, 1))
         );
     }
 

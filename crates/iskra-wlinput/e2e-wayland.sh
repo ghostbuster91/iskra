@@ -6,8 +6,9 @@
 # labels drawn on the pane next door, the custom shader pass on a real GPU (ADR-0019), live config
 # reload, detach on close, the log files of a window started with nobody reading its stderr and of
 # the daemon it starts (ADR-0021), attaching through `iskra remote` over a real loopback sshd
-# (ADR-0014), and a window that shows another host's session beside its own, added by its config or
-# by `iskra connect-host` (ADR-0029).
+# (ADR-0014), a window that shows another host's session beside its own, added by its config or
+# by `iskra connect-host` (ADR-0029), and the search of the command history that Ctrl+R opens in
+# zsh (ADR-0038).
 #
 #   nix run .#e2e-wayland                          # packaged binaries and tools
 #   ISKRA_BIN_DIR=target/debug crates/iskra-wlinput/e2e-wayland.sh   # needs sway, grim, wl-clipboard
@@ -28,7 +29,7 @@ WLINPUT="${ISKRA_WLINPUT:-$BIN/iskra-wlinput}"
 for b in "$BIN/iskra-gui" "$BIN/iskra-server" "$BIN/iskra" "$WLINPUT"; do
   [ -x "$b" ] || { echo "missing $b (cargo build --workspace?)" >&2; exit 2; }
 done
-for t in sway swaymsg grim wl-copy wl-paste ssh sshd ssh-keygen; do
+for t in sway swaymsg grim wl-copy wl-paste ssh sshd ssh-keygen zsh; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
 rm -rf "$OUT"
@@ -38,7 +39,7 @@ OUT="$(cd "$OUT" && pwd)"
 # Unix socket paths are capped at 108 bytes, so the runtime dir stays short.
 RUN="$(mktemp -d /tmp/iskra-e2e-XXXXXX)"
 SWAYSOCK=
-SWAY_PID= SERVER_PID= GUI_PID= REMOTE_PID= MULTI_PID= LOGS_GUI_PID= LOGS_SERVER_PID=
+SWAY_PID= SERVER_PID= GUI_PID= REMOTE_PID= MULTI_PID= LOGS_GUI_PID= LOGS_SERVER_PID= HIST_GUI_PID= HIST_SERVER_PID=
 cleanup() {
   [ -n "$GUI_PID" ] && kill "$GUI_PID" 2>/dev/null || true
   [ -n "$MULTI_PID" ] && kill "$MULTI_PID" 2>/dev/null || true
@@ -54,6 +55,8 @@ cleanup() {
       kill "${p#/proc/}" 2>/dev/null || true
     fi
   done
+  [ -n "$HIST_GUI_PID" ] && kill "$HIST_GUI_PID" 2>/dev/null || true
+  [ -n "$HIST_SERVER_PID" ] && kill "$HIST_SERVER_PID" 2>/dev/null || true
   [ -n "$LOGS_GUI_PID" ] && kill -9 "$LOGS_GUI_PID" 2>/dev/null || true
   [ -n "$LOGS_SERVER_PID" ] && kill -9 "$LOGS_SERVER_PID" 2>/dev/null || true
   [ -n "$REMOTE_PID" ] && kill "$REMOTE_PID" 2>/dev/null || true
@@ -453,6 +456,54 @@ check "a window whose daemon died exits non-zero" test "$logs_status" -ne 0
 check "and its log says where the daemon's log is" grep -qF "Its log: $LOGS/logs-e2e.log" "$LOGS/gui.log"
 cp "$LOGS/gui.log" "$OUT/launcher-gui.log" 2>/dev/null
 cp "$LOGS/logs-e2e.log" "$OUT/launcher-server.log" 2>/dev/null
+
+log "history"
+# Only a daemon on the default socket keeps a history, so this window starts one there: in $RUN,
+# as XDG_RUNTIME_DIR and XDG_STATE_HOME are. Its shell is zsh at home in $RUN, without the system's
+# startup files.
+mkdir -p "$RUN/home/app/.git" "$RUN/zsh"
+echo 'ref: refs/heads/main' > "$RUN/home/app/.git/HEAD"
+echo "PS1='\$ '" > "$RUN/home/.zshrc"
+printf '#!/bin/sh\nHOME=%s exec %s -o no_global_rcs "$@"\n' "$RUN/home" "$(command -v zsh)" > "$RUN/zsh/zsh"
+chmod +x "$RUN/zsh/zsh"
+now=$(date +%s)
+{
+  printf ': %s:0;%s\n' $((now - 3000000)) 'cargo test --workspace' $((now - 260000)) 'git checkout main' \
+    $((now - 90000)) 'nix flake check' $((now - 9000)) 'docker compose up -d postgres redis'
+  printf ': %s:0;for f in crates/*/Cargo.toml; do\\\n  grep -q rusqlite $f && echo $f\\\ndone\n' $((now - 700))
+} > "$RUN/old-history"
+hist() { env -u ISKRA_SOCKET "$BIN/iskra" "$@"; }
+hist_on_screen() { hist capture 1 2>&1 | grep -qF -- "$1"; }
+hist_not_on_screen() { ! hist_on_screen "$1"; }
+hist_imports() { hist history import "$RUN/old-history" > "$OUT/history-import.log" 2>&1; }
+(cd "$RUN/home/app" && exec env -u ISKRA_SOCKET -u ZDOTDIR SHELL="$RUN/zsh/zsh" \
+  "$BIN/iskra-gui" --session hist --config "$ISKRA_CONFIG") > "$OUT/history-gui.log" 2>&1 &
+HIST_GUI_PID=$!
+check "a window with zsh opens" until_true window_focused
+check "zsh is at its prompt" until_true hist_on_screen '$'
+HIST_SERVER_PID=$(sed -n 's/^--- iskra-server started .* pid \([0-9]*\) .*/\1/p' "$LOGS"/server-v*.log | tail -n 1)
+check "an old history is taken over" hist_imports
+K 'type:(sleep 1.2; exit 3)' key:enter sleep:1500 'type:echo found-$((6*7))' key:enter
+check "a command runs" until_true hist_on_screen found-42
+K type:clear key:enter sleep:300 key:ctrl+r sleep:600
+shot 11-history-project
+K key:ctrl+r key:ctrl+r key:ctrl+r 'type:for grep' sleep:600
+# Typed into the search, not into the shell.
+check "Ctrl+R opens the search" hist_not_on_screen 'for grep'
+shot 12-history-several-lines
+K key:ctrl+u sleep:300 key:alt+f sleep:600
+shot 13-history-failed
+check "it shows what is typed" differs 11-history-project 12-history-several-lines
+check "and what failed" differs 12-history-several-lines 13-history-failed
+K key:alt+f 'type:eco fou' key:enter
+check "Enter puts the command on the prompt" until_true hist_on_screen 'echo found-$((6*7))'
+check "and does not run it" hist_not_on_screen found-42
+K key:enter
+check "a second Enter does" until_true hist_on_screen found-42
+swaymsg kill > /dev/null
+wait "$HIST_GUI_PID" 2>/dev/null
+[ -n "$HIST_SERVER_PID" ] && kill "$HIST_SERVER_PID"
+HIST_GUI_PID= HIST_SERVER_PID=
 
 log "remote"
 # A loopback sshd with throwaway keys stands in for the remote host; its iskra is this server.

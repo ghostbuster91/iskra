@@ -16,12 +16,24 @@ height = 680
 # Window title bar (drawn by iskra on compositors without server-side decorations,
 # e.g. GNOME). `false` hides it, and asks KDE & co. to drop theirs too.
 titlebar = true
+# Show when each shell command ran, how long it took and how it failed, at the right edge of its
+# pane. `toggle_time_marks` (Ctrl+b t) switches it in a window. Needs the shell integration.
+time_marks = false
+# Draw a red bar in the padding beside each shell command that failed (not one ended with Ctrl+C).
+# Needs the shell integration, and some `padding`.
+failure_marks = true
 
 [terminal]
 # Rows of scrollback per pane; 0 keeps none. The daemon only uses memory for rows that were
 # printed: a pane that filled all 100000 takes about 70 MB at 80 columns, 170 MB at 200.
 scrollback_lines = 100000
 # shell = "/run/current-system/sw/bin/zsh"
+# Load iskra's shell integration into the zsh that new panes start: prompt jumps, the output of
+# the last command, exit codes and durations. Your startup files and prompt stay as they are.
+shell_integration = true
+# Open your sessions again when the daemon starts, after a reboot or an upgrade: their tabs and
+# splits, each with a shell in the directory it was in. `false` also forgets what was saved.
+restore_sessions = true
 # Where new tabs start when no explicit directory is given:
 #   "session"  the session's root directory when set, otherwise the focused pane's directory
 #   "pane"     always the focused pane's directory
@@ -90,6 +102,7 @@ leader = "ctrl+b"
 # "s" = "flash_jump"
 # "/" = "search_scrollback"
 # "u" = "hints"
+# "t" = "toggle_time_marks"
 # "b" = "toggle_sidebar"
 # "B" = "focus_sidebar"
 # "q" = "close_sidebar"                  # not bound by default; does nothing when it is closed
@@ -214,12 +227,14 @@ handoff_max_bytes = 8192
 # `status.stalled` event, `iskra wait --stalled`. "90s", "10m", "1h", or "off".
 stall_after = "10m"
 
-# Per-agent CLI argv templates for `iskra fork`, `iskra review`, and `iskra handoff`.
+# Per-agent CLI argv templates for `iskra fork`, `iskra review`, and `iskra handoff`, and to go on
+# with a conversation after a reboot (`resume`; `[]` turns it off).
 # Placeholders (`{id}`, `{prompt}`, `{prompt?}`) are expanded per element without a shell.
 # [agents.adapters.claude-code]
 # fork = ["claude", "--resume", "{id}", "--fork-session", "{prompt?}"]
 # prompt = ["claude", "{prompt}"]
 # review = ["claude", "--permission-mode", "plan", "{prompt}"]
+# resume = ["claude", "--resume", "{id}"]
 
 # One-key approve/deny keys for the Inbox modal (`Ctrl+b i`) and desktop notifications.
 # Values accept a single character, "enter", "esc", or "none"; `"*"` sets a fallback.
@@ -279,6 +294,27 @@ depth = 1
 git_only = true
 # Where new projects created from the picker are made (defaults to `dirs[0]`).
 # default_dir = "~/workspace"
+
+[history]
+# The daemon records the commands you type in zsh with where they ran, how long they took and how
+# they ended, in ~/.local/state/iskra/history.db. It needs `[terminal] shell_integration`. A
+# command typed with a space in front is never recorded.
+enabled = true
+# Commands that are not recorded either: `*` stands for any text, `?` for one character, and the
+# pattern has to match the whole command.
+# ignore = ["*--password*", "export *_TOKEN=*"]
+# Where Ctrl+R in zsh searches first: "project", "directory", "session", "host" or "all_hosts".
+scope = "project"
+
+[history.keys]
+# In that search, for the selected command and the list. `delete` takes two presses.
+scope = "ctrl+r"
+failed = "alt+f"
+every_run = "alt+e"
+split = "alt+s"
+output = "alt+o"
+copy = "alt+c"
+delete = "alt+d"
 
 [remote]
 # Other machines whose sessions this window shows too, beside its own (ADR-0029): their agents
