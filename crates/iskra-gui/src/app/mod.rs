@@ -1088,6 +1088,27 @@ impl AppCore {
         }
     }
 
+    /// The GPU was reset, and what `renderer` held is gone. Get everything ready for a new one,
+    /// which the host makes when the driver is back.
+    pub fn on_renderer_lost(&mut self) {
+        self.renderer = None;
+        self.text.clear_atlas();
+        // Only the server still has the pixels.
+        self.send(&ClientMsg::ResendImages);
+        if self.custom_shader.take().is_some() {
+            // It may be what hung the GPU, and would do so again.
+            self.shader_frame_pending = false;
+            self.shader_frame_due = None;
+            self.show_toast(
+                "Shader off",
+                "the GPU was reset while it ran; reload the config to use it again",
+                Duration::from_secs(6),
+            );
+        }
+        self.custom_shader_dirty = false;
+        self.request_redraw();
+    }
+
     /// Tell the server the new grid size and draw.
     pub fn after_configure(&mut self) {
         self.send_resize();

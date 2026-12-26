@@ -276,6 +276,14 @@ impl ClientImages {
         self.partial.clear();
     }
 
+    /// Forget every delivery; returns the panes the client had images of.
+    pub fn forget_all(&mut self) -> Vec<PaneId> {
+        let mut panes: Vec<PaneId> = self.sent.keys().copied().collect();
+        panes.extend(self.partial.keys().map(|(pane, _)| pane));
+        self.clear();
+        panes
+    }
+
     /// Send this client's image pixels with `encoding` from now on. Without a zstd context
     /// (out of memory) they go raw.
     pub fn set_encoding(&mut self, encoding: WireImageEncoding) {

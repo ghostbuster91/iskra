@@ -3122,6 +3122,15 @@ impl ServerState {
                     client.images.set_encoding(encoding);
                 }
             }
+            ClientMsg::ResendImages => {
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    for pane in client.images.forget_all() {
+                        if !client.images_pending.contains(&pane) {
+                            client.images_pending.push(pane);
+                        }
+                    }
+                }
+            }
             ClientMsg::WatchPane { pane, enabled } => {
                 if enabled && !self.panes.contains_key(&pane) {
                     self.send_to_client(

@@ -120,7 +120,12 @@ struct App {
     activation: Option<ActivationState>,
     /// Whether a `wl_surface.frame` callback is already in flight on `self.window`.
     frame_callback_pending: bool,
+    /// When a renderer may be made in place of one that was lost. `None` before the first.
+    next_renderer: Option<Instant>,
 }
+
+/// How often to try to get a renderer after a GPU reset.
+const RENDERER_RETRY: Duration = Duration::from_secs(1);
 
 /// The Wayland side of `App`: carries out what the GUI logic queued in `effects`.
 impl App {
@@ -150,6 +155,46 @@ impl App {
             surface.frame(&self.qh, surface.clone());
             self.frame_callback_pending = true;
         }
+    }
+
+    fn make_renderer(&mut self) -> Result<(), String> {
+        self.next_renderer = Some(Instant::now() + RENDERER_RETRY);
+        let (pw, ph) = self.core.physical_size();
+        let display_ptr = self.conn.backend().display_ptr().cast();
+        let surface_ptr = self.window.wl_surface().id().as_ptr().cast();
+        let gpu = unsafe { GpuRenderer::new(display_ptr, surface_ptr, pw, ph) }?;
+        if self.core.debug_render {
+            eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
+        }
+        self.core.renderer = Some(gpu);
+        Ok(())
+    }
+
+    /// After a GPU reset: let go of the renderer, then make a new one as soon as the driver is
+    /// back. The window shows its last frame meanwhile.
+    fn recover_renderer(&mut self) {
+        if self
+            .core
+            .renderer
+            .as_ref()
+            .is_some_and(GpuRenderer::is_lost)
+        {
+            eprintln!("iskra-gui: the GPU was reset, starting to draw again");
+            self.core.on_renderer_lost();
+        }
+        if self.renderer_due().is_some_and(|wait| wait.is_zero()) {
+            match self.make_renderer() {
+                Ok(()) => self.core.request_redraw(),
+                Err(err) => eprintln!("iskra-gui: {err}"),
+            }
+        }
+    }
+
+    /// How long until a renderer is to be made in place of one that was lost.
+    fn renderer_due(&self) -> Option<Duration> {
+        let next = self.next_renderer?;
+        let missing = self.core.renderer.is_none();
+        missing.then(|| next.saturating_duration_since(Instant::now()))
     }
 
     /// Carry out queued effects, including any that doing so queues in turn.
@@ -675,7 +720,7 @@ impl WindowHandler for App {
 
     fn configure(
         &mut self,
-        conn: &Connection,
+        _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _window: &Window,
         configure: WindowConfigure,
@@ -686,15 +731,10 @@ impl WindowHandler for App {
             configure.new_size.1.map(|h| h.get()),
             window_info(&configure),
         );
-        if self.core.renderer.is_none() {
-            let (pw, ph) = self.core.physical_size();
-            let display_ptr = conn.backend().display_ptr().cast();
-            let surface_ptr = self.window.wl_surface().id().as_ptr().cast();
-            let gpu = unsafe { GpuRenderer::new(display_ptr, surface_ptr, pw, ph) };
-            if self.core.debug_render {
-                eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
-            }
-            self.core.renderer = Some(gpu);
+        if self.next_renderer.is_none()
+            && let Err(err) = self.make_renderer()
+        {
+            panic!("{err}");
         }
         self.request_frame_callback();
         self.core.after_configure();
@@ -1487,11 +1527,15 @@ fn main() -> std::process::ExitCode {
         server_sources: HashMap::new(),
         activation,
         frame_callback_pending: false,
+        next_renderer: None,
     };
     app.watch_server(ServerId::HOME);
     let mut last_log_check = Instant::now();
     while !app.core.exit {
-        let timeout = app.core.next_idle_timeout();
+        let timeout = match (app.core.next_idle_timeout(), app.renderer_due()) {
+            (Some(idle), Some(renderer)) => Some(idle.min(renderer)),
+            (idle, renderer) => idle.or(renderer),
+        };
         event_loop
             .dispatch(timeout, &mut app)
             .expect("calloop dispatch");
@@ -1509,6 +1553,7 @@ fn main() -> std::process::ExitCode {
         if app.core.exit {
             break;
         }
+        app.recover_renderer();
         if app.core.will_draw() {
             app.request_frame_callback();
         }

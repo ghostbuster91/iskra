@@ -7,6 +7,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -428,6 +430,8 @@ struct CustomPass {
 }
 
 pub struct GpuRenderer {
+    /// The driver gave up on `device` (a GPU reset). It does nothing any more.
+    lost: Arc<AtomicBool>,
     surface: wgpu::Surface<'static>,
     /// What the surface's textures can be used for besides drawing into them.
     surface_usages: wgpu::TextureUsages,
@@ -492,12 +496,15 @@ fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
 impl GpuRenderer {
     /// # Safety
     /// `display_ptr` and `surface_ptr` must remain valid until `GpuRenderer` is dropped.
+    ///
+    /// # Errors
+    /// No driver can draw to the window. After a GPU reset that can be so for a while.
     pub unsafe fn new(
         display_ptr: *mut std::ffi::c_void,
         surface_ptr: *mut std::ffi::c_void,
         width: u32,
         height: u32,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(display_ptr).expect("non-null wl_display"),
         ));
@@ -550,7 +557,7 @@ impl GpuRenderer {
                     .and_then(|gl| gl.opened)
                     .filter(|gl| software.is_none() || !is_software(gl))
                     .or(software)
-                    .unwrap_or_else(|| panic!("no GPU driver can draw to the window ({found})"));
+                    .ok_or_else(|| format!("no GPU driver can draw to the window ({found})"))?;
                 if is_software(&opened) {
                     eprintln!("iskra-gui: no hardware GPU driver, rendering on the CPU ({found})");
                 }
@@ -562,7 +569,21 @@ impl GpuRenderer {
             label: Some("iskra-device"),
             ..Default::default()
         }))
-        .expect("create wgpu device");
+        .map_err(|e| format!("cannot create a GPU device: {e}"))?;
+        let lost = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let lost = Arc::clone(&lost);
+            move |_, _| lost.store(true, Ordering::Relaxed)
+        });
+        device.on_uncaptured_error({
+            let lost = Arc::clone(&lost);
+            // Whatever is done with a lost device is an error. Any other error is a bug here.
+            Box::new(move |err| {
+                if !lost.load(Ordering::Relaxed) {
+                    panic!("wgpu error: {err}");
+                }
+            })
+        });
 
         let adapter_info = adapter.get_info();
         let caps = surface.get_capabilities(&adapter);
@@ -571,7 +592,8 @@ impl GpuRenderer {
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or("the GPU device cannot draw to the window")?;
 
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
@@ -590,7 +612,7 @@ impl GpuRenderer {
             width: width.max(1),
             height: height.max(1),
             present_mode,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode: caps.alpha_modes.first().copied().unwrap_or_default(),
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -757,7 +779,8 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        Self {
+        Ok(Self {
+            lost,
             surface,
             surface_usages: caps.usages,
             custom: None,
@@ -781,7 +804,13 @@ impl GpuRenderer {
             instances: Vec::with_capacity(instance_cap),
             backend_summary,
             last_timings: RenderTimings::default(),
-        }
+        })
+    }
+
+    /// Whether the GPU was reset under this renderer. It presents nothing from then on: drop it,
+    /// tell [`crate::app::AppCore::on_renderer_lost`] and make a new one.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     pub fn backend_summary(&self) -> &str {
@@ -1117,7 +1146,19 @@ impl GpuRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         let t_submitted = Instant::now();
-        output.present();
+        // `wgpu` panics when it presents or discards a frame of a lost device, whatever error
+        // handler there is.
+        if self.is_lost() {
+            catch_quietly(|| drop(output));
+            return false;
+        }
+        let present = std::panic::AssertUnwindSafe(|| output.present());
+        if let Err(panic) = std::panic::catch_unwind(present) {
+            if self.is_lost() {
+                return false;
+            }
+            std::panic::resume_unwind(panic);
+        }
         let t_presented = Instant::now();
         self.last_timings = RenderTimings {
             scene_ms: t_scene_done.duration_since(t_start).as_secs_f64() * 1000.0,

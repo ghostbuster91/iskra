@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 72;
+pub const PROTOCOL_VERSION: u32 = 73;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2063,6 +2063,9 @@ pub enum ClientMsg {
         id: PaneRpcId,
         result: WirePaneRpcResult,
     },
+    /// This client no longer has the Kitty images it was sent (a GPU reset took its textures):
+    /// send them again. No reply.
+    ResendImages,
 }
 
 /// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.

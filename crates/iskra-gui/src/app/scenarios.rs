@@ -5070,6 +5070,37 @@ fn a_unicode_placeholder_shows_its_slice_of_the_image() {
 }
 
 #[test]
+fn a_gpu_reset_brings_the_images_back_and_turns_the_shader_off() {
+    let mut h = Harness::start("a_gpu_reset_brings_the_images_back_and_turns_the_shader_off");
+    let pane = h.core().focused_pane.expect("a pane");
+    let seq = escape_file(
+        "reset",
+        "\x1b_Ga=T,f=32,s=2,v=2,i=7,q=2;/wAA/wD/AP8AAP//////gA==\x1b\\\nshown\n",
+    );
+    h.type_text(&format!("cat {}\n", seq.display()));
+    let image = h.wait_until("the image", |core, _| queued_upload(core, pane, 7));
+    let shader = h.server_dir().join("plain.glsl");
+    std::fs::write(
+        &shader,
+        "void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel0, p / iResolution.xy); }\n",
+    )
+    .expect("write the shader");
+    let config = format!("[shader]\npath = \"{}\"\n", shader.display());
+    h.edit_config(&config);
+    assert!(h.core().custom_shader.is_some());
+
+    // The renderer has uploaded the image, and then its textures are gone.
+    h.core_mut().images.take_ops();
+    h.core_mut().on_renderer_lost();
+    let again = h.wait_until("the image again", |core, _| queued_upload(core, pane, 7));
+    assert_eq!(again, image);
+    assert!(h.core().custom_shader.is_none());
+    wait_toast_body(&mut h, "Shader off");
+    h.edit_config(&config);
+    assert!(h.core().custom_shader.is_some());
+}
+
+#[test]
 fn a_gui_attached_through_iskra_remote_gets_images_compressed() {
     let mut h = Harness::start_remote(
         "a_gui_attached_through_iskra_remote_gets_images_compressed",

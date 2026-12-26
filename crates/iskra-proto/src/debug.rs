@@ -128,6 +128,7 @@ impl ClientMsg {
             Self::TakeHostRequests => "TakeHostRequests",
             Self::RequestHost { .. } => "RequestHost",
             Self::HostRequestDone { .. } => "HostRequestDone",
+            Self::ResendImages => "ResendImages",
             Self::RespondPaneRpc { .. } => "RespondPaneRpc",
         }
     }
