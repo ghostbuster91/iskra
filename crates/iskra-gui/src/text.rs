@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 use cosmic_text::{
-    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
-    Weight, Wrap,
+    Attrs, Buffer, CacheKey, CacheKeyFlags, Family, FontSystem, Metrics, Shaping, Stretch, Style,
+    SwashCache, SwashContent, Weight, Wrap,
 };
 use iskra_vt::{Cell, CellWidth, hash_row_cells};
 
@@ -193,7 +193,7 @@ pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     scratch_buffer: Buffer,
-    family_name: String,
+    faces: FontFaces,
     line_height_mult: f32,
     metrics: CellMetrics,
     atlas_pixels: Vec<u8>,
@@ -238,12 +238,15 @@ impl TextEngine {
     ) -> Self {
         let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
-        let family_name = pick_font_family(&font_system, family_override);
+        let faces = FontFaces::of(
+            &font_system,
+            pick_font_family(&font_system, family_override),
+        );
         let line_height_mult = line_height_mult.clamp(0.9, 2.5);
         let font_px = (font_size_pt * (96.0 / 72.0) * scale_factor)
             .round()
             .max(8.0);
-        let metrics = measure_cell(&mut font_system, &family_name, font_px, line_height_mult);
+        let metrics = measure_cell(&mut font_system, &faces, font_px, line_height_mult);
         let mut scratch_buffer = Buffer::new(
             &mut font_system,
             Metrics::new(metrics.font_size, metrics.height),
@@ -255,7 +258,7 @@ impl TextEngine {
             font_system,
             swash_cache,
             scratch_buffer,
-            family_name,
+            faces,
             line_height_mult,
             metrics,
             atlas_pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
@@ -291,7 +294,7 @@ impl TextEngine {
     }
 
     pub fn family_name(&self) -> &str {
-        &self.family_name
+        &self.faces.family
     }
 
     pub fn atlas_generation(&self) -> u64 {
@@ -303,7 +306,7 @@ impl TextEngine {
     }
 
     pub fn set_scale(&mut self, font_size_pt: f32, scale_factor: f32) {
-        let family = self.family_name.clone();
+        let family = self.faces.family.clone();
         self.reconfigure(
             Some(&family),
             font_size_pt,
@@ -326,17 +329,17 @@ impl TextEngine {
         let font_px = (font_size_pt * (96.0 / 72.0) * scale_factor)
             .round()
             .max(8.0);
-        if new_family == self.family_name
+        if new_family == self.faces.family
             && (font_px - self.metrics.font_size).abs() < 0.25
             && (new_lh_mult - self.line_height_mult).abs() < 0.005
         {
             return false;
         }
-        self.family_name = new_family;
+        self.faces = FontFaces::of(&self.font_system, new_family);
         self.line_height_mult = new_lh_mult;
         self.metrics = measure_cell(
             &mut self.font_system,
-            &self.family_name,
+            &self.faces,
             font_px,
             self.line_height_mult,
         );
@@ -640,10 +643,7 @@ impl TextEngine {
 
         let buf = [byte];
         let s = std::str::from_utf8(&buf).ok()?;
-        let attrs = Attrs::new()
-            .family(Family::Name(&self.family_name))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
+        let attrs = self.faces.attrs(bold, italic);
 
         self.scratch_buffer
             .set_text(&mut self.font_system, s, &attrs, Shaping::Advanced);
@@ -688,10 +688,7 @@ impl TextEngine {
 
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
-        let attrs = Attrs::new()
-            .family(Family::Name(&self.family_name))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
+        let attrs = self.faces.attrs(bold, italic);
 
         self.scratch_buffer
             .set_text(&mut self.font_system, s, &attrs, Shaping::Advanced);
@@ -763,10 +760,7 @@ impl TextEngine {
         }
 
         self.stats.harfbuzz_runs += 1;
-        let attrs = Attrs::new()
-            .family(Family::Name(&self.family_name))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
+        let attrs = self.faces.attrs(bold, italic);
 
         self.scratch_buffer.set_text(
             &mut self.font_system,
@@ -856,10 +850,7 @@ impl TextEngine {
         if let Some(cached) = self.label_cache[bold_idx].get(text) {
             return cached.advance_w;
         }
-        let attrs = Attrs::new()
-            .family(Family::Name(&self.family_name))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(Style::Normal);
+        let attrs = self.faces.attrs(bold, false);
 
         self.scratch_buffer.set_text(
             &mut self.font_system,
@@ -903,10 +894,7 @@ impl TextEngine {
             return cached.advance_w;
         }
 
-        let attrs = Attrs::new()
-            .family(Family::Name(&self.family_name))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(Style::Normal);
+        let attrs = self.faces.attrs(bold, false);
 
         self.scratch_buffer.set_text(
             &mut self.font_system,
@@ -1205,7 +1193,7 @@ fn pick_font_family(font_system: &FontSystem, override_name: Option<&str>) -> St
             }
         }
         if wanted.eq_ignore_ascii_case("monospace") {
-            return "monospace".to_string();
+            return monospace_family(font_system);
         }
     }
 
@@ -1224,12 +1212,112 @@ fn pick_font_family(font_system: &FontSystem, override_name: Option<&str>) -> St
             return name.to_string();
         }
     }
-    "monospace".to_string()
+    monospace_family(font_system)
+}
+
+/// An installed fixed-width family. `cosmic-text` takes the word `monospace` for the name of a font,
+/// does not find it, and falls back to a proportional one.
+fn monospace_family(font_system: &FontSystem) -> String {
+    let db = font_system.db();
+    let default = db.family_name(&Family::Monospace);
+    if db
+        .faces()
+        .any(|f| f.families.iter().any(|(fam, _)| fam == default))
+    {
+        return default.to_string();
+    }
+    db.faces()
+        .filter(|f| f.monospaced && !f.post_script_name.contains("Emoji"))
+        .filter_map(|f| {
+            let regular = f.style == Style::Normal && f.weight == Weight::NORMAL;
+            Some((!regular, f.families.first()?.0.clone()))
+        })
+        .min()
+        .map_or_else(|| "monospace".to_string(), |(_, family)| family)
+}
+
+/// The font family of the grid, and which of its faces stands for each style. Asked for a face the
+/// family does not have, `cosmic-text` takes another family, usually a proportional one, and panics
+/// if no font has it.
+#[derive(Debug, Clone, PartialEq)]
+struct FontFaces {
+    family: String,
+    /// Indexed by bold, then italic.
+    styles: [[FontFace; 2]; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FontFace {
+    weight: Weight,
+    style: Style,
+    /// Upright glyphs, slanted when they are drawn.
+    slant: bool,
+}
+
+impl FontFaces {
+    fn of(font_system: &FontSystem, family: String) -> Self {
+        let installed: Vec<(Style, Weight)> = font_system
+            .db()
+            .faces()
+            .filter(|f| f.stretch == Stretch::Normal)
+            .filter(|f| f.families.iter().any(|(fam, _)| *fam == family))
+            .map(|f| (f.style, f.weight))
+            .collect();
+        let face = |bold, italic| Self::nearest(&installed, bold, italic);
+        Self {
+            styles: [
+                [face(false, false), face(false, true)],
+                [face(true, false), face(true, true)],
+            ],
+            family,
+        }
+    }
+
+    fn nearest(installed: &[(Style, Weight)], bold: bool, italic: bool) -> FontFace {
+        let wanted = if bold { Weight::BOLD } else { Weight::NORMAL };
+        let styles: &[Style] = if italic {
+            &[Style::Italic, Style::Oblique, Style::Normal]
+        } else {
+            &[Style::Normal, Style::Oblique, Style::Italic]
+        };
+        styles
+            .iter()
+            .find_map(|&style| {
+                let weights = installed.iter().filter(|(s, _)| *s == style);
+                let weight = weights
+                    .map(|(_, w)| *w)
+                    .min_by_key(|w| w.0.abs_diff(wanted.0))?;
+                Some(FontFace {
+                    weight,
+                    style,
+                    slant: italic && style == Style::Normal,
+                })
+            })
+            .unwrap_or(FontFace {
+                weight: Weight::NORMAL,
+                style: Style::Normal,
+                slant: italic,
+            })
+    }
+
+    fn attrs(&self, bold: bool, italic: bool) -> Attrs<'_> {
+        let face = self.styles[usize::from(bold)][usize::from(italic)];
+        let flags = if face.slant {
+            CacheKeyFlags::FAKE_ITALIC
+        } else {
+            CacheKeyFlags::empty()
+        };
+        Attrs::new()
+            .family(Family::Name(&self.family))
+            .weight(face.weight)
+            .style(face.style)
+            .cache_key_flags(flags)
+    }
 }
 
 fn measure_cell(
     font_system: &mut FontSystem,
-    family_name: &str,
+    faces: &FontFaces,
     font_px: f32,
     line_height_mult: f32,
 ) -> CellMetrics {
@@ -1237,7 +1325,7 @@ fn measure_cell(
     let mut buffer = Buffer::new(font_system, Metrics::new(font_px, line_height));
     buffer.set_wrap(font_system, Wrap::None);
     buffer.set_size(font_system, None, None);
-    let attrs = Attrs::new().family(Family::Name(family_name));
+    let attrs = faces.attrs(false, false);
     buffer.set_text(font_system, "M", &attrs, Shaping::Advanced);
     buffer.shape_until_scroll(font_system, false);
 
@@ -1301,6 +1389,44 @@ mod tests {
         let mut c = Cell::blank(fg, Rgb::default(), false);
         c.text = iskra_vt::CellText::from_char(ch);
         c
+    }
+
+    #[test]
+    fn a_face_the_family_lacks_is_made_from_one_it_has() {
+        let (upright, italic) = (Style::Normal, Style::Italic);
+        let (regular, bold) = (Weight::NORMAL, Weight::BOLD);
+        // Like Fira Code: no italics.
+        let upright_only = [
+            (upright, regular),
+            (upright, bold),
+            (upright, Weight::LIGHT),
+        ];
+        let face = FontFaces::nearest(&upright_only, true, true);
+        assert_eq!((face.style, face.weight, face.slant), (upright, bold, true));
+        // Only one weight.
+        let one = [(upright, Weight::MEDIUM), (italic, Weight::MEDIUM)];
+        let face = FontFaces::nearest(&one, true, true);
+        assert_eq!(
+            (face.style, face.weight, face.slant),
+            (italic, Weight::MEDIUM, false)
+        );
+
+        // Whatever is installed, what the grid asks for is in its own family.
+        let text = TextEngine::new(14.0, 1.0);
+        let family = text.family_name().to_string();
+        let db = text.font_system.db();
+        assert!(
+            db.faces()
+                .any(|f| f.families.iter().any(|(name, _)| *name == family))
+        );
+        for (bold, italic) in [(false, false), (false, true), (true, false), (true, true)] {
+            let face = text.faces.styles[usize::from(bold)][usize::from(italic)];
+            assert!(db.faces().any(|f| {
+                f.families.iter().any(|(name, _)| *name == family)
+                    && (f.style, f.weight) == (face.style, face.weight)
+            }));
+        }
+        assert_ne!(monospace_family(&text.font_system), "monospace");
     }
 
     #[test]
