@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireViewport};
 
+use crate::args::Args;
 use crate::{connect_handshake, fail, fail_code};
 
 /// Default size of a client-less session when `--size` isn't given.
@@ -37,57 +38,26 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
     let mut hidden = false;
     let mut as_json = false;
     let mut command: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--size" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("missing value after --size"));
-                size = Some(parse_size(raw).unwrap_or_else(|e| fail(e)));
-            }
-            "--cwd" => {
-                i += 1;
-                cwd = Some(
-                    args.get(i)
-                        .cloned()
-                        .unwrap_or_else(|| fail("missing value after --cwd")),
-                );
-            }
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--size" => size = Some(parse_size(&args.value(arg)).unwrap_or_else(|e| fail(e))),
+            "--cwd" => cwd = Some(args.dir(arg)),
             "--hidden" => hidden = true,
             "--json" => as_json = true,
-            "--" => {
-                command = args[i + 1..].to_vec();
-                break;
-            }
+            "--" => command = args.rest(),
             other if !other.starts_with('-') && name.is_none() => name = Some(other.to_string()),
-            other => fail(format!("unknown flag `{other}` for `iskra new-session`")),
+            other => args.reject(other),
         }
-        i += 1;
     }
     let name = name.unwrap_or_else(|| {
         fail("usage: iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]")
     });
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
-    let cwd = match cwd {
-        Some(raw) => {
-            let expanded = iskra_config::agents::expand_path(&raw, &|k| std::env::var(k).ok())
-                .unwrap_or_else(|e| fail(e));
-            let path = std::path::PathBuf::from(expanded);
-            let abs = if path.is_absolute() {
-                path
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|e| fail(format!("cannot resolve --cwd: {e}")))
-                    .join(path)
-            };
-            Some(abs.to_string_lossy().into_owned())
-        }
-        None => std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned()),
-    };
+    let cwd = cwd.or_else(|| {
+        let dir = std::env::current_dir().ok()?;
+        Some(dir.to_string_lossy().into_owned())
+    });
     match crate::rpc(
         socket,
         ClientMsg::NewSession {

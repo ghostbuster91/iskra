@@ -3383,6 +3383,9 @@ impl ServerState {
                         "invalid tab name (max 256 bytes, no control characters)".to_string(),
                     );
                 }
+                if let Err(message) = check_pane_cwd(cwd.as_deref()) {
+                    return error(message);
+                }
                 if let Err(message) = check_pane_env(&env) {
                     return error(message);
                 }
@@ -3453,7 +3456,13 @@ impl ServerState {
                 if_idle,
             } => {
                 let target = if let Some(tid) = tab {
-                    self.sessions.values().find_map(|s| {
+                    // Ids are the daemon's, not a session's: one of another session is a mistake.
+                    let named = |s: &&Session| {
+                        session
+                            .as_deref()
+                            .is_none_or(|name| s.name == name || s.id.0.to_string() == name)
+                    };
+                    self.sessions.values().filter(named).find_map(|s| {
                         s.tabs.iter().find(|t| t.id == tid).map(|t| {
                             let extra_floating = (s.tabs.len() == 1)
                                 .then(|| s.floating.as_ref().map(|f| f.pane_id))
@@ -3501,6 +3510,9 @@ impl ServerState {
             } => {
                 if !ratio.is_finite() {
                     return error("invalid split ratio: must be finite".to_string());
+                }
+                if let Err(message) = check_pane_cwd(cwd.as_deref()) {
+                    return error(message);
                 }
                 if let Err(message) = check_pane_env(&env) {
                     return error(message);
@@ -3573,6 +3585,9 @@ impl ServerState {
                 command,
                 env,
             } => {
+                if let Err(message) = check_pane_cwd(cwd.as_deref()) {
+                    return error(message);
+                }
                 if let Err(message) = check_pane_env(&env) {
                     return error(message);
                 }
@@ -8102,6 +8117,13 @@ fn validate_session_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("session name cannot be empty".to_string());
     }
+    // Most likely a flag meant for the command that names the session.
+    if name.starts_with('-') {
+        return Err(format!(
+            "session name `{}` cannot start with `-`",
+            iskra_proto::truncate_for_error(name, 64)
+        ));
+    }
     if name.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
             "session name `{}` cannot be purely numeric",
@@ -8109,6 +8131,18 @@ fn validate_session_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Refuse a pane directory relative to nothing the client knows: the daemon has a working
+/// directory of its own.
+fn check_pane_cwd(cwd: Option<&str>) -> Result<(), String> {
+    match cwd {
+        Some(dir) if !Path::new(dir).is_absolute() => Err(format!(
+            "cwd must be an absolute path: `{}`",
+            iskra_proto::truncate_for_error(dir, 64)
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Validate an optional session root working directory.

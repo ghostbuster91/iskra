@@ -14,7 +14,7 @@ use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, S
 
 use serde_json::{Value, json};
 
-use crate::{AgentLaunch, pane_option, rpc, spawn_layout_tab};
+use crate::{AgentLaunch, env_session, pane_option, rpc, spawn_layout_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -607,9 +607,7 @@ fn find_tab_for_handle(
     handle: &str,
     wt_path: Option<&Path>,
 ) -> Option<(String, TabId, Option<String>)> {
-    let cur_session = std::env::var("ISKRA_SESSION")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let cur_session = env_session();
 
     // 1. With a worktree path, only a tab working in it: another repository can have a worktree
     //    of the same name, and callers close or select what is found here.
@@ -1059,11 +1057,7 @@ pub(crate) fn open_worktree_tab(
             .ok_or_else(|| format!("unknown layout `{name}` in config"))?,
         None => default_worktree_layout(),
     };
-    let session_target = session.map(str::to_string).or_else(|| {
-        std::env::var("ISKRA_SESSION")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
+    let session_target = session.map(str::to_string).or_else(env_session);
     spawn_layout_tab(
         socket,
         session_target.as_deref(),
@@ -1214,11 +1208,7 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
         None => default_worktree_layout(),
     };
     let agent = agent_override.unwrap_or_else(|| cfg.worktree.default_agent.clone());
-    let session_target = session_override.or_else(|| {
-        std::env::var("ISKRA_SESSION")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
+    let session_target = session_override.or_else(env_session);
     let (tab, pane) = spawn_layout_tab(
         socket,
         session_target.as_deref(),

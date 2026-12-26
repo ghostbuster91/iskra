@@ -6895,14 +6895,29 @@ fn run_cli(
     session: Option<&str>,
     args: &[&str],
 ) -> (Option<i32>, String) {
+    let env: Vec<(&str, String)> = session
+        .map(|s| ("ISKRA_SESSION", s.to_string()))
+        .into_iter()
+        .collect();
+    run_cli_in(server, server.dir(), &env, args)
+}
+
+/// [`run_cli`] in `dir`, with the variables `env` a pane would have.
+fn run_cli_in(
+    server: &iskra_server::testing::TestServer,
+    dir: &std::path::Path,
+    env: &[(&str, String)],
+    args: &[&str],
+) -> (Option<i32>, String) {
     let mut cmd = std::process::Command::new(workspace_cli());
-    cmd.args(args).env("ISKRA_SOCKET", server.socket());
+    cmd.args(args)
+        .current_dir(dir)
+        .env("ISKRA_SOCKET", server.socket())
+        .env("ISKRA_CONFIG", server.config_path());
     for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
         cmd.env_remove(var);
     }
-    if let Some(session) = session {
-        cmd.env("ISKRA_SESSION", session);
-    }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let out = cmd.output().expect("run the iskra CLI");
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -7927,4 +7942,187 @@ return {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tabs of `session` as `(id, name)`, in slot order.
+fn cli_tabs(server: &iskra_server::testing::TestServer, session: &str) -> Vec<(u64, String)> {
+    let (code, out) = run_cli(server, None, &["layout", session, "--json"]);
+    assert_eq!(code, Some(0), "{out}");
+    let layout: serde_json::Value = serde_json::from_str(&out).expect("layout JSON");
+    let tabs = layout["tabs"].as_array().expect("tabs");
+    tabs.iter()
+        .map(|t| {
+            let name = t["name"].as_str().expect("tab name");
+            (t["id"].as_u64().expect("tab id"), name.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn tab_commands_act_on_the_tab_they_name_or_run_in() {
+    let server = iskra_server::testing::TestServer::start();
+    let ok = |env: &[(&str, String)], args: &[&str]| {
+        let (code, out) = run_cli_in(&server, server.dir(), env, args);
+        assert_eq!(code, Some(0), "iskra {args:?}: {out}");
+        out
+    };
+    // Tab ids count over all sessions, so `work`'s are not its slots.
+    for (session, tabs) in [("other", ["o2", "o3"]), ("work", ["w2", "w3"])] {
+        ok(&[], &["new-session", session, "--", "cat"]);
+        for name in tabs {
+            ok(
+                &[],
+                &["new-tab", "-s", session, "--name", name, "--", "cat"],
+            );
+        }
+    }
+    let others = cli_tabs(&server, "other");
+    let work = cli_tabs(&server, "work");
+    assert_eq!((others.len(), work.len()), (3, 3));
+    assert_eq!(
+        others[2].0, 3,
+        "slot 3 of `work` is the id of a tab in `other`"
+    );
+
+    // A number is the slot in the tab bar, of the session that was named.
+    ok(&[], &["close-tab", "3", "-s", "work"]);
+    assert_eq!(cli_tabs(&server, "work"), work[..2]);
+    assert_eq!(cli_tabs(&server, "other"), others);
+    let (code, out) = run_cli(&server, None, &["close-tab", "7", "-s", "work"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("has no tab 7"), "{out}");
+
+    // An id goes after `--tab`, and has to be of that session.
+    let foreign = others[1].0.to_string();
+    let (code, out) = run_cli(
+        &server,
+        None,
+        &["close-tab", "--tab", &foreign, "-s", "work"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert_eq!(cli_tabs(&server, "other"), others);
+    ok(&[], &["close-tab", "--tab", &foreign, "-s", "other"]);
+    assert_eq!(cli_tabs(&server, "other").len(), 2);
+
+    // In a pane, a command that names no tab means the pane's own, whatever is on screen.
+    let first = work[0].0;
+    ok(&[], &["select-tab", "2", "-s", "work"]);
+    let pane_env = [
+        ("ISKRA_SESSION", "work".to_string()),
+        ("ISKRA_TAB", first.to_string()),
+    ];
+    ok(&pane_env, &["rename-tab", "build"]);
+    let build = (first, "build".to_string());
+    assert_eq!(cli_tabs(&server, "work"), [build.clone(), work[1].clone()]);
+    ok(&pane_env, &["move-tab", "2"]);
+    assert_eq!(cli_tabs(&server, "work"), [work[1].clone(), build]);
+    ok(&pane_env, &["equalize"]);
+    ok(&pane_env, &["close-tab"]);
+    assert_eq!(cli_tabs(&server, "work"), [work[1].clone()]);
+}
+
+#[test]
+fn a_relative_cwd_is_relative_to_where_the_command_runs() {
+    let server = iskra_server::testing::TestServer::start_with_config(
+        "[layouts.one]\npanes = [{ command = \"sh -c 'pwd; cat'\" }]\n",
+    );
+    let dir = std::fs::canonicalize(server.dir()).expect("server dir");
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).expect("sub dir");
+    let sub = sub.to_string_lossy().into_owned();
+    let env = [("ISKRA_SESSION", "work".to_string())];
+
+    let show = ["--", "sh", "-c", "pwd; cat"];
+    for (command, program) in [
+        (&["new-session", "work"][..], &show[..]),
+        (&["new-tab"], &show),
+        (&["split"], &show),
+        (&["popup"], &show),
+        (&["layout-apply", "one"], &[]),
+    ] {
+        let args = [command, &["--cwd", "sub"], program].concat();
+        let (code, out) = run_cli_in(&server, &dir, &env, &args);
+        assert_eq!(code, Some(0), "iskra {args:?}: {out}");
+        // `split` and `popup` print the pane's id, the others `... pane=ID ...`.
+        let pane = out
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("pane=").unwrap_or(w).parse().ok())
+            .expect("a pane id");
+        server.wait_capture_contains(PaneId(pane), &sub);
+    }
+
+    // The daemon would resolve it against its own directory, so it does not take one.
+    let mut stream = server.connect();
+    let split = ClientMsg::SplitPane {
+        session: Some("work".to_string()),
+        pane: None,
+        axis: iskra_proto::SplitAxis::Horizontal,
+        ratio: 0.5,
+        cwd: Some("sub".to_string()),
+        command: None,
+        focus: true,
+    };
+    iskra_proto::framing::write_frame_blocking(&mut stream, &split).expect("send");
+    let reply: Option<ServerMsg> =
+        iskra_proto::framing::read_frame_blocking(&mut stream).expect("reply");
+    assert!(
+        matches!(&reply, Some(ServerMsg::Error { message }) if message.contains("absolute")),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn a_command_does_nothing_when_it_does_not_know_an_argument() {
+    let server = iskra_server::testing::TestServer::start();
+    let run = |args: &[&str]| run_cli(&server, Some("work"), args);
+    assert_eq!(run(&["new-session", "work", "--", "cat"]).0, Some(0));
+    assert_eq!(run(&["split", "--", "cat"]).0, Some(0));
+    assert_eq!(run(&["popup", "--", "cat"]).0, Some(0));
+    let (_, before) = run(&["layout", "--json"]);
+
+    let (code, out) = run(&["close-popup", "--help"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("iskra close-popup"), "{out}");
+
+    for args in [
+        &["close-popup", "--now"][..],
+        &["rename-tab", "my", "tab"],
+        &["rename-tab", "--name", "x"],
+        &["zoom", "on"],
+        &["equalize", "--all"],
+        &["focus", "left", "--session", "work"],
+        &["swap", "left", "right"],
+        &["resize", "left", "0.1", "0.2"],
+        &["kill-session", "work", "--force"],
+        &["attach", "--session", "work"],
+        &["ls", "--jsn"],
+        &["layout", "work", "other"],
+        &["status", "--jsn"],
+        &["attention", "all"],
+    ] {
+        let (code, out) = run(args);
+        assert_eq!(code, Some(1), "iskra {args:?}: {out}");
+        assert!(out.contains("unknown argument"), "iskra {args:?}: {out}");
+    }
+    let (_, after) = run(&["layout", "--json"]);
+    assert_eq!(after, before);
+
+    // What `iskra attach --help` used to create.
+    let attach = ClientMsg::NewSession {
+        name: "--help".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: None,
+        command: Vec::new(),
+        pinned: false,
+        hidden: false,
+    };
+    let mut stream = server.connect();
+    iskra_proto::framing::write_frame_blocking(&mut stream, &attach).expect("send");
+    let reply: Option<ServerMsg> =
+        iskra_proto::framing::read_frame_blocking(&mut stream).expect("reply");
+    assert!(
+        matches!(&reply, Some(ServerMsg::Error { message }) if message.contains("cannot start")),
+        "{reply:?}"
+    );
 }

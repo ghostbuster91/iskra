@@ -1279,11 +1279,12 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
             Answer::Nothing,
         ))
     })?;
-    add("close_tab", |shared, args| {
+    add("close_tab", |_, args| {
         let tab = self_tab(&mut args.into_iter())?;
         Ok(server(
             WireRequest::CloseTab {
-                session: shared.default_session.clone(),
+                // The tab may be another session's.
+                session: None,
                 tab: Some(tab),
                 if_idle: false,
             },

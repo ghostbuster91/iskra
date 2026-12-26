@@ -582,6 +582,11 @@ command), iskra asks first and names it; `Esc` keeps it. `[terminal] confirm_clo
 what is running, from the pane's foreground process; a shell's background jobs do not count. The
 `iskra` CLI (`close-pane`, `close-tab`) and Lua actions close without asking.
 
+`iskra close-tab 3` closes the tab in slot 3, the number in the tab bar, as `select-tab 3` shows it;
+`--tab ID` takes the id `new-tab` prints. Without either, `close-tab`, `rename-tab`, `move-tab` and
+`equalize` act on the tab they run in, even when another one is on screen; outside a pane, on the
+active tab.
+
 ### Flash jump and hints across panes
 
 Flash jump (`Ctrl+Shift+Space`, `Ctrl+b s`) and hints (`Ctrl+Shift+H`, `Ctrl+b u`) label every pane

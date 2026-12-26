@@ -9,9 +9,8 @@ use iskra_proto::{
     WireMailKind, WirePickOption, WireReply, WireRequest,
 };
 
-use crate::{
-    connect_handshake, env_pane, fail, fail_code, json, resolve_single_pane, rpc, rpc_with_timeout,
-};
+use crate::target::{live_pane_or_fail, pane_or_fail};
+use crate::{connect_handshake, env_pane, fail, fail_code, json, rpc_with_timeout};
 
 pub(crate) const MAIL_USAGE: &str = "Usage:\n  \
   iskra mail send <target|human> <message> [--subject S] [--from PANE] [--app A] [--no-deliver] [--json]\n  \
@@ -46,34 +45,6 @@ fn format_age(now_ms: u64, since_ms: u64) -> String {
         60..=3599 => format!("{}m", secs / 60),
         3600..=86_399 => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
         _ => format!("{}d", secs / 86_400),
-    }
-}
-
-fn parse_pane_arg(socket: &Path, raw: &str) -> PaneId {
-    let stripped = raw.strip_prefix('%').unwrap_or(raw);
-    if let Ok(id) = stripped.parse::<u64>() {
-        return PaneId(id);
-    }
-    match rpc(socket, ClientMsg::GetOverview) {
-        Ok(ServerMsg::OverviewUpdate(overview)) => match resolve_single_pane(&overview, raw) {
-            Ok(pid) => pid,
-            Err((code, msg)) => fail_code(code, msg),
-        },
-        Ok(ServerMsg::Error { message }) => fail(message),
-        Ok(other) => fail(format!("unexpected response: {other:?}")),
-        Err(e) => fail(e),
-    }
-}
-
-fn resolve_target(socket: &Path, raw: &str) -> PaneId {
-    match rpc(socket, ClientMsg::GetOverview) {
-        Ok(ServerMsg::OverviewUpdate(overview)) => match resolve_single_pane(&overview, raw) {
-            Ok(pid) => pid,
-            Err((code, msg)) => fail_code(code, msg),
-        },
-        Ok(ServerMsg::Error { message }) => fail(message),
-        Ok(other) => fail(format!("unexpected response: {other:?}")),
-        Err(e) => fail(e),
     }
 }
 
@@ -227,7 +198,7 @@ pub(crate) fn run_ask_human(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--pane requires a pane ID"));
-                pane = Some(parse_pane_arg(socket, raw));
+                pane = Some(pane_or_fail(socket, raw));
             }
             "--option" | "-o" => {
                 i += 1;
@@ -355,7 +326,7 @@ fn run_mail_send(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--from requires a pane ID"));
-                from_pane = Some(parse_pane_arg(socket, raw));
+                from_pane = Some(pane_or_fail(socket, raw));
             }
             "--app" => {
                 i += 1;
@@ -388,7 +359,7 @@ fn run_mail_send(socket: &Path, args: &[String]) {
     let to_pane = if matches!(target.as_str(), "human" | "inbox") {
         None
     } else {
-        Some(resolve_target(socket, &target))
+        Some(live_pane_or_fail(socket, &target))
     };
 
     let sent = match request_rpc(
@@ -459,7 +430,7 @@ fn run_mail_ask(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--from requires a pane ID"));
-                from_pane = Some(parse_pane_arg(socket, raw));
+                from_pane = Some(pane_or_fail(socket, raw));
             }
             "--app" => {
                 i += 1;
@@ -501,7 +472,7 @@ fn run_mail_ask(socket: &Path, args: &[String]) {
 
     let target = target.unwrap_or_else(|| fail("usage: iskra mail ask <target> <question>"));
     let body = body.unwrap_or_else(|| fail("usage: iskra mail ask <target> <question>"));
-    let to_pane = Some(resolve_target(socket, &target));
+    let to_pane = Some(live_pane_or_fail(socket, &target));
 
     let sent = match request_rpc(
         socket,
@@ -583,7 +554,7 @@ fn run_mail_reply(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--from requires a pane ID"));
-                from_pane = Some(parse_pane_arg(socket, raw));
+                from_pane = Some(pane_or_fail(socket, raw));
             }
             "--app" => {
                 i += 1;
@@ -623,7 +594,7 @@ fn run_mail_reply(socket: &Path, args: &[String]) {
         if matches!(t, "human" | "inbox") {
             None
         } else {
-            Some(resolve_target(socket, t))
+            Some(live_pane_or_fail(socket, t))
         }
     });
 
@@ -676,7 +647,7 @@ fn run_mail_list(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--pane requires a target"));
-                pane = Some(resolve_target(socket, raw));
+                pane = Some(live_pane_or_fail(socket, raw));
             }
             "--unread" => unread_only = true,
             "--all" => include_dismissed = true,

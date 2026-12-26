@@ -29,6 +29,7 @@ Slice 1 established a 1-session = 1-pane daemon. To replace `tmux` and support `
    - Every focus transition (split, tab switch, directional move, popup open/close, pane exit, or outer window focus change) emits `FocusLost` (`\x1b[O`) to the previously focused pane and `FocusGained` (`\x1b[I`) to the newly focused pane when DEC mode 1004 is enabled.
 5. **PTY Environment Injection:**
    - Every spawned PTY receives `ISKRA_SOCKET`, `ISKRA_SESSION`, `ISKRA_PANE`, and (for tiled panes) `ISKRA_TAB`. `iskra` CLI commands default to these variables when invoked inside a pane.
+   - *Amended 2026-12-26: `close-tab`, `rename-tab`, `move-tab` and `equalize` did not; they took the active tab. A bare number given to `close-tab` was a tab id and is now a slot; `--tab` takes an id, and the server refuses one from another session than the one named. The server also refuses a relative `cwd` for a new pane, since the CLI makes it absolute.*
 6. **Floating Popup Layer:**
    - `OpenPopup` spawns a regular server-managed PTY pane sized to `(width_pct%, height_pct%)` centered over the viewport. While open, it owns focus; when its process exits or `ClosePopup` is sent, focus automatically returns to the active tab's underlying pane.
 

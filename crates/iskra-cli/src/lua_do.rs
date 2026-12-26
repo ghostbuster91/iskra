@@ -16,7 +16,7 @@ use iskra_proto::{
     WireUiPromptResult,
 };
 
-use crate::connect_handshake;
+use crate::{connect_handshake, env_pane, env_session, env_tab};
 
 const DO_USAGE: &str = "usage: iskra do (<script.lua> | -e <code>) [-- <args...>]";
 const MAX_EVENT_SUBS: usize = 16;
@@ -228,15 +228,9 @@ impl ScriptHost for SocketScriptHost {
 
 fn env_from_process() -> ScriptEnv {
     ScriptEnv {
-        session: std::env::var("ISKRA_SESSION")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        tab: std::env::var("ISKRA_TAB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok()),
-        pane: std::env::var("ISKRA_PANE")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok()),
+        session: env_session(),
+        tab: env_tab().map(|t| t.0),
+        pane: env_pane().map(|p| p.0),
     }
 }
 

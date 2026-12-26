@@ -41,7 +41,14 @@ fn main() {
             "--config" => {
                 config_path = args.next().map(PathBuf::from);
             }
-            _ => {}
+            "-h" | "--help" => {
+                println!("Usage: iskra-server [--socket PATH] [--config PATH] [--version]");
+                return;
+            }
+            other => {
+                iskra_proto::log_line!("iskra-server: unknown argument `{other}`");
+                std::process::exit(1);
+            }
         }
     }
 

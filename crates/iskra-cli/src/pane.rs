@@ -21,7 +21,8 @@ use iskra_proto::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{connect_handshake, env_pane, fail, fail_code, resolve_single_pane, rpc};
+use crate::target::{live_pane_or_fail, pane_or_fail};
+use crate::{connect_handshake, env_pane, fail, fail_code, rpc};
 
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -61,26 +62,6 @@ fn request_rpc(
             Err((124, "timeout".to_string()))
         }
         Err(e) => Err((1, e.to_string())),
-    }
-}
-
-fn parse_pane_arg(socket: &Path, raw: &str) -> PaneId {
-    let stripped = raw.strip_prefix('%').unwrap_or(raw);
-    if let Ok(id) = stripped.parse::<u64>() {
-        return PaneId(id);
-    }
-    resolve_target(socket, raw)
-}
-
-fn resolve_target(socket: &Path, raw: &str) -> PaneId {
-    match rpc(socket, ClientMsg::GetOverview) {
-        Ok(ServerMsg::OverviewUpdate(overview)) => match resolve_single_pane(&overview, raw) {
-            Ok(pid) => pid,
-            Err((code, msg)) => fail_code(code, msg),
-        },
-        Ok(ServerMsg::Error { message }) => fail(message),
-        Ok(other) => fail(format!("unexpected response: {other:?}")),
-        Err(e) => fail(e),
     }
 }
 
@@ -159,7 +140,7 @@ fn run_state(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--pane requires a pane target"));
-                explicit_pane = Some(parse_pane_arg(socket, raw));
+                explicit_pane = Some(pane_or_fail(socket, raw));
             }
             "--key" | "-k" => {
                 i += 1;
@@ -186,7 +167,7 @@ fn run_state(socket: &Path, args: &[String]) {
     let pane = if let Some(p) = explicit_pane {
         p
     } else if let Some(t) = target {
-        resolve_target(socket, &t)
+        live_pane_or_fail(socket, &t)
     } else {
         default_or_fail_pane(None, "state")
     };
@@ -281,7 +262,7 @@ fn run_set_state(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--pane requires a pane target"));
-                pane = Some(parse_pane_arg(socket, raw));
+                pane = Some(pane_or_fail(socket, raw));
             }
             "--replace" => replace = true,
             "--stdin" => read_stdin = true,
@@ -402,7 +383,7 @@ fn run_clear_state(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--pane requires a pane target"));
-                pane = Some(parse_pane_arg(socket, raw));
+                pane = Some(pane_or_fail(socket, raw));
             }
             other if other.starts_with('-') => {
                 fail(format!(
@@ -532,7 +513,7 @@ fn run_caps(socket: &Path, args: &[String]) {
     }
 
     let pane = if let Some(t) = target {
-        resolve_target(socket, &t)
+        live_pane_or_fail(socket, &t)
     } else {
         default_or_fail_pane(None, "caps")
     };
@@ -670,7 +651,7 @@ fn run_call(socket: &Path, args: &[String]) {
         .unwrap_or_else(|e| fail(format!("invalid params JSON: {e}")))
         .to_string();
 
-    let pane = resolve_target(socket, &target);
+    let pane = live_pane_or_fail(socket, &target);
     match request_rpc(
         socket,
         WireRequest::CallPaneMethod {
@@ -1068,7 +1049,7 @@ fn run_serve(socket: &Path, args: &[String]) {
                 let raw = args
                     .get(i)
                     .unwrap_or_else(|| fail("--pane requires a pane target"));
-                pane = Some(parse_pane_arg(socket, raw));
+                pane = Some(pane_or_fail(socket, raw));
             }
             "--method" | "-m" => {
                 i += 1;
