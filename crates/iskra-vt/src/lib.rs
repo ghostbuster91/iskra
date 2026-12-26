@@ -1915,7 +1915,26 @@ impl Terminal {
             return;
         }
         self.parse(bytes);
+        self.keep_size();
         self.report_size_if_in_band_resize_was_set();
+    }
+
+    /// `CSI ? 3 h` with mode 40 set makes the library's grid 132 columns wide. The pane is as wide as
+    /// its rectangle, and everything that reads cells goes by that.
+    fn keep_size(&mut self) {
+        let mut now: u16 = 0;
+        let res = unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_COLS,
+                (&raw mut now).cast(),
+            )
+        };
+        let cb = self.callbacks_mut();
+        let (cols, rows, cell_w, cell_h) = (cb.cols, cb.rows, cb.cell_width_px, cb.cell_height_px);
+        if res == ffi::GHOSTTY_SUCCESS && now != cols {
+            self.resize(cols, rows, cell_w, cell_h);
+        }
     }
 
     fn format_in_band_size_report(rows: u32, cols: u32, cell_h: u32, cell_w: u32) -> Vec<u8> {
@@ -4093,6 +4112,20 @@ fn ambiguous_control(input: &KeyInput<'_>) -> Option<(char, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_cannot_change_the_width_of_the_pane() {
+        let mut term = Terminal::new(100, 4, 10, 20).unwrap();
+        for width_change in ["\x1b[?40h\x1b[?3h", "\x1b[?3l"] {
+            term.vt_write(width_change.as_bytes());
+            let line = "0123456789".repeat(11);
+            term.vt_write(format!("\x1b[H{line}\r\nnext").as_bytes());
+            let row = |y| term.extract_screen_range(y, 0, y, 99, ExtractMode::Block);
+            assert_eq!(row(0), line[..100]);
+            assert_eq!(row(1).trim_end(), "0123456789");
+            assert_eq!(row(2).trim_end(), "next");
+        }
+    }
 
     #[test]
     fn ctrl_sends_the_control_character_of_the_layouts_key() {
