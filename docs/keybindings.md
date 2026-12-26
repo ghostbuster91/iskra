@@ -8,6 +8,8 @@ While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,
 
 Direct and leader bindings also work inside Vi Copy Mode (switching panes or tabs exits Copy Mode while keeping the old pane's scroll position; pressing the leader twice sends it to Copy Mode, e.g. `Ctrl+b Ctrl+b` for vi page-up).
 
+Keys other than the letters `a` to `z` and digits go by these names, in `leader`, `direct` and after the leader: `equal`, `minus`, `space`, `enter`, `tab`, `escape`, `backspace`, `delete`, `insert`, `left`, `right`, `up`, `down`, `page_up`, `page_down`, `home`, `end`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`, `bracket_left`, `bracket_right`, `backquote`, `intl_backslash`, `print_screen`, `pause`, `menu`, `f1` to `f12`, `numpad_0` to `numpad_9`, `numpad_add`, `numpad_subtract`, `numpad_multiply`, `numpad_divide` and `numpad_decimal`. After the leader any single character works too, as typed (`"%"`). A binding with a name iskra does not know is left out, and the reload says so.
+
 ## Direct
 
 | Shortcut | Action |

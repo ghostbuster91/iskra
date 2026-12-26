@@ -16,12 +16,15 @@ pub mod agent_adapters;
 pub mod agents;
 #[cfg(test)]
 mod architecture;
+pub mod chords;
 pub mod open;
 pub mod project_trust;
 pub mod theme;
 pub mod theme_file;
 pub mod toml;
 pub mod value;
+
+pub use chords::{KeyChord, LeaderKey, ModSpec, parse_key_chord};
 
 pub use agents::{AgentsConfig, ApprovalKey, ApprovalKeys};
 pub use value::{Table, Value};
@@ -687,59 +690,6 @@ pub struct RemoteConfig {
     pub hosts: Vec<String>,
 }
 
-/// Modifier flags for a configured key combination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ModSpec {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub logo: bool,
-}
-
-/// Logical key trigger in `config.toml` (e.g. `ctrl+b`, `ctrl+shift+r`, `alt+left`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct KeyChord {
-    pub mods: ModSpec,
-    /// Normalized lowercase key token (e.g. `"b"`, `"equal"`, `"left"`, `"f1"`, `"space"`).
-    pub key: String,
-}
-
-impl KeyChord {
-    pub fn display_label(&self) -> String {
-        let mut parts = Vec::new();
-        if self.mods.ctrl {
-            parts.push("Ctrl");
-        }
-        if self.mods.alt {
-            parts.push("Alt");
-        }
-        if self.mods.shift {
-            parts.push("Shift");
-        }
-        if self.mods.logo {
-            parts.push("Super");
-        }
-        let key_str = match self.key.as_str() {
-            "equal" => "=",
-            "minus" => "-",
-            "space" => "Space",
-            "enter" => "Enter",
-            "tab" => "Tab",
-            "escape" => "Esc",
-            "left" => "Left",
-            "right" => "Right",
-            "up" => "Up",
-            "down" => "Down",
-            other => other,
-        };
-        if parts.is_empty() {
-            key_str.to_string()
-        } else {
-            format!("{}+{key_str}", parts.join("+"))
-        }
-    }
-}
-
 /// Action name parsed from `[keys.direct]` or `[keys.leader_bindings]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigAction {
@@ -841,8 +791,8 @@ pub struct KeysConfig {
     pub leader: Option<KeyChord>,
     /// User overrides for direct (non-leader) bindings.
     pub direct: Vec<(KeyChord, ConfigAction)>,
-    /// User overrides for post-leader bindings (either character/key name or modifier+key).
-    pub leader_bindings: Vec<(String, ConfigAction)>,
+    /// User overrides for post-leader bindings.
+    pub leader_bindings: Vec<(LeaderKey, ConfigAction)>,
     /// Programs (foreground process names, e.g. `nvim`) that get the direct pane focus/resize
     /// keys (`Alt+Arrows`, `Ctrl+Arrows`) instead of iskra, like tmux's `is_vim` (ADR-0020).
     pub passthrough: Vec<String>,
@@ -858,7 +808,7 @@ impl Default for KeysConfig {
                     shift: false,
                     logo: false,
                 },
-                key: "b".to_string(),
+                key: "b",
             }),
             direct: Vec::new(),
             leader_bindings: Vec::new(),
@@ -1384,94 +1334,6 @@ pub fn default_config_path() -> PathBuf {
     try_default_config_path().unwrap_or_else(|| PathBuf::from("/dev/null/iskra/config.toml"))
 }
 
-/// Parse a chord string such as `"ctrl+b"`, `"ctrl+shift+r"`, `"alt+left"`, `"ctrl+="`.
-pub fn parse_key_chord(spec: &str) -> Result<KeyChord, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("empty key binding".to_string());
-    }
-
-    // Handle trailing `+` keys (`+`, `ctrl++`, `numpad+`, `ctrl+numpad+`).
-    let lower_trimmed = trimmed.to_ascii_lowercase();
-    let (prefix_part, forced_key) = if trimmed == "+" {
-        ("", Some("equal"))
-    } else if let Some(prefix) = trimmed.strip_suffix("++") {
-        (prefix, Some("equal"))
-    } else if lower_trimmed == "numpad+" {
-        ("", Some("numpad_add"))
-    } else if lower_trimmed.ends_with("+numpad+") {
-        (
-            &trimmed[..trimmed.len() - "+numpad+".len()],
-            Some("numpad_add"),
-        )
-    } else {
-        (trimmed, None)
-    };
-
-    let mut mods = ModSpec::default();
-    let mut key: Option<String> = None;
-
-    if !prefix_part.is_empty() {
-        let parts: Vec<&str> = prefix_part.split('+').collect();
-        let last_idx = parts.len() - 1;
-        for (idx, raw_part) in parts.iter().enumerate() {
-            let token = raw_part.trim().to_ascii_lowercase();
-            if token.is_empty() {
-                return Err(format!("invalid key binding `{spec}`"));
-            }
-            if forced_key.is_none() && idx == last_idx {
-                key = Some(normalize_key_token(&token));
-            } else {
-                match token.as_str() {
-                    "ctrl" | "control" | "c" => mods.ctrl = true,
-                    "alt" | "meta" | "m" => mods.alt = true,
-                    "shift" | "s" => mods.shift = true,
-                    "super" | "logo" | "win" | "cmd" => mods.logo = true,
-                    _ => return Err(format!("unknown modifier `{raw_part}` in `{spec}`")),
-                }
-            }
-        }
-    }
-
-    if let Some(k) = forced_key {
-        key = Some(k.to_string());
-    }
-
-    let key = key.ok_or_else(|| format!("missing key in `{spec}`"))?;
-    Ok(KeyChord { mods, key })
-}
-
-pub fn normalize_key_token(tok: &str) -> String {
-    match tok {
-        "=" | "plus" | "+" | "equals" => "equal".to_string(),
-        "-" | "underscore" => "minus".to_string(),
-        " " | "spc" => "space".to_string(),
-        "return" | "cr" => "enter".to_string(),
-        "esc" => "escape".to_string(),
-        "bs" => "backspace".to_string(),
-        "del" => "delete".to_string(),
-        "arrow_left" | "arrowleft" => "left".to_string(),
-        "arrow_right" | "arrowright" => "right".to_string(),
-        "arrow_up" | "arrowup" => "up".to_string(),
-        "arrow_down" | "arrowdown" => "down".to_string(),
-        "pageup" | "pgup" => "page_up".to_string(),
-        "pagedown" | "pgdn" => "page_down".to_string(),
-        "," => "comma".to_string(),
-        "." => "period".to_string(),
-        "/" => "slash".to_string(),
-        "\\" => "backslash".to_string(),
-        ";" => "semicolon".to_string(),
-        "'" => "quote".to_string(),
-        "[" => "bracket_left".to_string(),
-        "]" => "bracket_right".to_string(),
-        "`" => "backquote".to_string(),
-        "kp_add" | "numpad+" => "numpad_add".to_string(),
-        "kp_subtract" | "numpad-" => "numpad_subtract".to_string(),
-        "kp_0" | "numpad0" => "numpad_0".to_string(),
-        other => other.to_string(),
-    }
-}
-
 /// Lines a bare `scroll_up` / `scroll_down` moves.
 pub const DEFAULT_SCROLL_LINES: isize = 10;
 
@@ -1941,9 +1803,13 @@ fn parse_keys_section(
                             ));
                             continue;
                         };
-                        match parse_binding_action(act_str, commands, lua_actions) {
-                            Ok(act) => out.leader_bindings.push((bind_str.clone(), act)),
-                            Err(e) => {
+                        match (
+                            LeaderKey::parse(bind_str),
+                            parse_binding_action(act_str, commands, lua_actions),
+                        ) {
+                            (Ok(key), Ok(act)) => out.leader_bindings.push((key, act)),
+                            (Err(e), _) => warnings.push(format!("`keys.leader_bindings`: {e}")),
+                            (_, Err(e)) => {
                                 warnings
                                     .push(format!("`keys.leader_bindings.\"{bind_str}\"`: {e}"));
                             }
@@ -2955,22 +2821,6 @@ leader = "ctrl+a"
     }
 
     #[test]
-    fn key_chord_handles_modifiers_and_plus() {
-        let c = parse_key_chord("ctrl+shift+r").unwrap();
-        assert!(c.mods.ctrl && c.mods.shift && !c.mods.alt);
-        assert_eq!(c.key, "r");
-
-        let plus = parse_key_chord("ctrl++").unwrap();
-        assert!(plus.mods.ctrl && !plus.mods.shift);
-        assert_eq!(plus.key, "equal");
-
-        let kp = parse_key_chord("ctrl+numpad+").unwrap();
-        assert!(kp.mods.ctrl && !kp.mods.shift);
-        assert_eq!(kp.key, "numpad_add");
-        assert_eq!(parse_key_chord("numpad+").unwrap().key, "numpad_add");
-    }
-
-    #[test]
     fn parses_sidebar_worktree_and_layouts_sections() {
         let toml = r##"
 [sidebar]
@@ -3093,7 +2943,11 @@ in = "split_vertical"
         assert_eq!(lazygit.target, CommandTarget::Popup);
 
         let bound = |key: &str| {
-            let (_, action) = cfg.keys.leader_bindings.iter().find(|(k, _)| k == key)?;
+            let (_, action) = cfg
+                .keys
+                .leader_bindings
+                .iter()
+                .find(|(k, _)| k.display_label() == key)?;
             Some(run(*action))
         };
         let monitor = bound("m").expect("m is bound");
@@ -3131,7 +2985,7 @@ x = "lua:missing"
         assert_eq!(cfg.keys.direct[0].1, ConfigAction::LuaAction(1));
         assert_eq!(
             cfg.keys.leader_bindings,
-            vec![("W".to_string(), ConfigAction::LuaAction(1))]
+            vec![(LeaderKey::Typed('W'), ConfigAction::LuaAction(1))]
         );
         assert_eq!(
             warnings,
@@ -3318,7 +3172,7 @@ D = "disconnect_host"
             cfg.keys
                 .leader_bindings
                 .iter()
-                .find(|(k, _)| k == key)
+                .find(|(k, _)| k.display_label() == key)
                 .map(|(_, a)| *a)
         };
         assert_eq!(bound("H"), Some(ConfigAction::ConnectHost));

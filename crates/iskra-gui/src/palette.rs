@@ -1647,7 +1647,7 @@ fn lua_action_shortcut(leader: &str, keys: &KeysConfig, index: usize) -> Option<
         return Some(chord.display_label());
     }
     let (key, _) = keys.leader_bindings.iter().find(|(_, a)| *a == bound)?;
-    (leader != "disabled").then(|| format!("{leader} {key}"))
+    (leader != "disabled").then(|| format!("{leader} {}", key.display_label()))
 }
 
 #[cfg(test)]
@@ -1866,10 +1866,10 @@ mod tests {
             ],
             ..Config::default()
         };
-        config
-            .keys
-            .leader_bindings
-            .push(("W".to_string(), ConfigAction::LuaAction(0)));
+        config.keys.leader_bindings.push((
+            iskra_config::LeaderKey::Typed('W'),
+            ConfigAction::LuaAction(0),
+        ));
         let pal = UiModal::command_palette("Ctrl+b", &config);
         let (ModalOrigin::CommandPalette(actions), ModalKind::Pick(pick)) =
             (&pal.origin, &pal.kind)

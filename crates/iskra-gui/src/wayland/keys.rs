@@ -224,7 +224,11 @@ pub fn evdev_to_ghostty_key(raw_code: u32) -> Key {
 
 #[cfg(test)]
 mod tests {
+    use iskra_config::chords::KEY_NAMES;
+    use iskra_gui::keys::config_key_name;
+
     use super::*;
+
     fn event(raw_code: u32, keysym: Keysym, utf8: Option<&str>) -> KeyEvent {
         KeyEvent {
             time: 0,
@@ -265,6 +269,18 @@ mod tests {
         );
         assert_eq!((k.key, k.unshifted_codepoint), (Key::Slash, '/' as u32));
         assert_eq!(evdev_to_ghostty_key(9999), Key::Unidentified);
+    }
+
+    /// A name the config takes and no key has is a binding that never fires.
+    #[test]
+    fn every_key_name_of_the_config_is_a_key_on_the_keyboard() {
+        let names = |it: &mut dyn Iterator<Item = &'static str>| {
+            it.collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            names(&mut (0..256).filter_map(|raw| config_key_name(evdev_to_ghostty_key(raw)))),
+            names(&mut KEY_NAMES.iter().map(|(name, _)| *name)),
+        );
     }
 
     fn shift() -> InputMods {

@@ -1104,6 +1104,7 @@ fn parse_chord(chord: &str) -> (InputMods, Key, Option<char>) {
         "escape" | "esc" => Some(Key::Escape),
         "backspace" => Some(Key::Backspace),
         "delete" => Some(Key::Delete),
+        "insert" => Some(Key::Insert),
         "up" => Some(Key::ArrowUp),
         "down" => Some(Key::ArrowDown),
         "left" => Some(Key::ArrowLeft),

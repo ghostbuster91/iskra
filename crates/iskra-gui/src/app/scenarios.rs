@@ -4066,6 +4066,27 @@ return {
 }
 
 #[test]
+fn a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported() {
+    let mut h =
+        Harness::start("a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported");
+    h.wait_prompt();
+    h.edit_config(
+        "[keys.direct]\n\"shift+insert\" = \"command_palette\"\n\
+         [keys.leader_bindings]\n\"pageup\" = \"toggle_sidebar\"\n\"ctlr+x\" = \"new_tab\"\n",
+    );
+    let toast = h.core().toast.as_ref().expect("the reload toast");
+    assert_eq!(toast.title, "Config reloaded");
+    assert!(toast.body.ends_with("(1 warning)"), "{}", toast.body);
+
+    h.key("shift+insert");
+    h.wait_until("the palette", |core, _| core.modal.as_ref().map(|_| ()));
+    h.key("escape");
+    h.key("ctrl+b");
+    h.key("page_up");
+    h.wait_until("the sidebar", |core, _| core.sidebar.open.then_some(()));
+}
+
+#[test]
 fn a_session_theme_colors_the_window_only_while_it_shows_that_session() {
     let config = r#"
 local iskra = require("iskra")

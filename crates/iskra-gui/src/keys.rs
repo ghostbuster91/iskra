@@ -3,9 +3,7 @@
 
 use std::collections::HashSet;
 
-use iskra_config::{
-    ConfigAction, DEFAULT_SCROLL_LINES, KeyChord, KeysConfig, ModSpec, parse_key_chord,
-};
+use iskra_config::{ConfigAction, DEFAULT_SCROLL_LINES, KeyChord, KeysConfig, LeaderKey, ModSpec};
 use iskra_proto::{Direction, SplitAxis, WireKeyAction, WireKeyEvent};
 
 use crate::agent_cli::AgentCliKind;
@@ -408,10 +406,6 @@ impl KeyDispatcher {
             self.leader_active = false;
             self.swallow_releases.insert(key);
 
-            if key == Key::Escape {
-                return KeyDisposition::Consumed { redraw: true };
-            }
-
             // User-configured post-leader overrides take precedence.
             if let Some(cfg_act) = match_custom_leader(
                 &self.config.leader_bindings,
@@ -423,6 +417,10 @@ impl KeyDispatcher {
                     Some(local) => KeyDisposition::Action(local),
                     None => KeyDisposition::Consumed { redraw: true },
                 };
+            }
+
+            if key == Key::Escape {
+                return KeyDisposition::Consumed { redraw: true };
             }
 
             if let Some(local) = match_leader_action(key, event.utf8.as_deref(), mods) {
@@ -469,7 +467,7 @@ fn mods_match(spec: ModSpec, mods: &InputMods) -> bool {
 }
 
 fn matches_chord(chord: &KeyChord, key: Key, mods: &InputMods) -> bool {
-    mods_match(chord.mods, mods) && key_to_config_token(key) == Some(chord.key.as_str())
+    mods_match(chord.mods, mods) && config_key_name(key) == Some(chord.key)
 }
 
 fn match_custom_direct(
@@ -485,37 +483,33 @@ fn match_custom_direct(
 }
 
 fn match_custom_leader(
-    bindings: &[(String, ConfigAction)],
+    bindings: &[(LeaderKey, ConfigAction)],
     key: Key,
     utf8: Option<&str>,
     mods: &InputMods,
 ) -> Option<ConfigAction> {
     let plain = !mods.ctrl && !mods.alt && !mods.logo;
-    let typed = bindings.iter().rev().find(|(spec, _)| {
-        if spec != "+" && spec.contains('+') {
-            parse_key_chord(spec).is_ok_and(|chord| matches_chord(&chord, key, mods))
-        } else {
-            plain && utf8 == Some(spec)
-        }
+    let is_text = |ch: char, text: &str| text.chars().eq([ch]);
+    let typed = bindings.iter().rev().find(|(bound, _)| match bound {
+        LeaderKey::Typed(ch) => plain && utf8.is_some_and(|text| is_text(*ch, text)),
+        LeaderKey::Chord(chord) => matches_chord(chord, key, mods),
     });
-    // By position: named keys, and `c` or `1` on a layout that has something else than a letter
-    // or digit of its own there (Cyrillic, AZERTY). `C` is only ever Shift+c.
+    // By position: `c` or `1` on a layout that has something else than a letter or digit of its
+    // own there (Cyrillic, AZERTY). `C` is only ever Shift+c.
     let types_ascii =
         utf8.is_some_and(|t| t.chars().all(|c| c.is_ascii_alphanumeric())) && utf8 != Some("");
     let by_position = || {
-        let tok = key_to_config_token(key).filter(|_| plain && !mods.shift)?;
-        bindings.iter().rev().find(|(spec, _)| {
-            if spec.chars().count() > 1 {
-                tok.eq_ignore_ascii_case(spec)
-            } else {
-                !types_ascii && tok == spec
-            }
-        })
+        let name = config_key_name(key).filter(|_| plain && !mods.shift && !types_ascii)?;
+        bindings
+            .iter()
+            .rev()
+            .find(|(bound, _)| matches!(bound, LeaderKey::Typed(ch) if is_text(*ch, name)))
     };
     typed.or_else(by_position).map(|(_, act)| *act)
 }
 
-fn key_to_config_token(key: Key) -> Option<&'static str> {
+/// The key's name in `iskra_config::chords::KEY_NAMES`; `None` for keys no binding can name.
+pub fn config_key_name(key: Key) -> Option<&'static str> {
     Some(match key {
         Key::KeyA => "a",
         Key::KeyB => "b",
@@ -561,6 +555,7 @@ fn key_to_config_token(key: Key) -> Option<&'static str> {
         Key::Escape => "escape",
         Key::Backspace => "backspace",
         Key::Delete => "delete",
+        Key::Insert => "insert",
         Key::ArrowLeft => "left",
         Key::ArrowRight => "right",
         Key::ArrowUp => "up",
@@ -578,6 +573,10 @@ fn key_to_config_token(key: Key) -> Option<&'static str> {
         Key::BracketLeft => "bracket_left",
         Key::BracketRight => "bracket_right",
         Key::Backquote => "backquote",
+        Key::IntlBackslash => "intl_backslash",
+        Key::PrintScreen => "print_screen",
+        Key::Pause => "pause",
+        Key::ContextMenu => "menu",
         Key::F1 => "f1",
         Key::F2 => "f2",
         Key::F3 => "f3",
@@ -592,7 +591,19 @@ fn key_to_config_token(key: Key) -> Option<&'static str> {
         Key::F12 => "f12",
         Key::NumpadAdd => "numpad_add",
         Key::NumpadSubtract => "numpad_subtract",
+        Key::NumpadMultiply => "numpad_multiply",
+        Key::NumpadDivide => "numpad_divide",
+        Key::NumpadDecimal => "numpad_decimal",
         Key::Numpad0 => "numpad_0",
+        Key::Numpad1 => "numpad_1",
+        Key::Numpad2 => "numpad_2",
+        Key::Numpad3 => "numpad_3",
+        Key::Numpad4 => "numpad_4",
+        Key::Numpad5 => "numpad_5",
+        Key::Numpad6 => "numpad_6",
+        Key::Numpad7 => "numpad_7",
+        Key::Numpad8 => "numpad_8",
+        Key::Numpad9 => "numpad_9",
         _ => return None,
     })
 }
@@ -1508,7 +1519,7 @@ leader = "ctrl+a"
     fn a_letter_after_the_leader_is_the_one_typed() {
         let bind = |spec: &str| {
             let action = ConfigAction::NewTab;
-            vec![(spec.to_string(), action)]
+            vec![(LeaderKey::parse(spec).expect("a leader key"), action)]
         };
         let hit = |spec: &str, key, text: Option<&str>, mods: &InputMods| {
             match_custom_leader(&bind(spec), key, text, mods).is_some()
@@ -1527,6 +1538,8 @@ leader = "ctrl+a"
         // Named keys in any case.
         assert!(hit("Space", Key::Space, Some(" "), &none));
         assert!(hit("ctrl+x", Key::KeyX, None, &ctrl()));
+        assert!(hit("pageup", Key::PageUp, None, &none));
+        assert!(hit("esc", Key::Escape, None, &none));
     }
 
     #[test]
