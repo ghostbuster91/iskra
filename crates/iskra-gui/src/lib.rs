@@ -31,6 +31,7 @@ pub mod servers;
 pub mod sidebar;
 pub mod staging;
 pub mod text;
+pub mod theme_layers;
 pub mod titlebar;
 pub mod toasts;
 

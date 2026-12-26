@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use iskra_proto::remote::{self, RemoteTarget};
-use iskra_proto::{AttentionItem, SessionOverview, WireInboxSnapshot};
+use iskra_proto::{AttentionItem, SessionId, SessionOverview, WireInboxSnapshot};
 
 use crate::agent_cli::CliRunner;
 use crate::client::ServerClient;
@@ -78,6 +78,8 @@ pub struct Server {
     pub from_config: bool,
     /// The session this window last showed on this server.
     pub last_session: Option<String>,
+    /// Its id, once the server said it.
+    pub last_session_id: Option<SessionId>,
     /// Its sessions, from its last `OverviewUpdate`.
     pub overview: Vec<SessionOverview>,
     /// Its part of the Inbox, from its last answer to `QueryInbox`.
@@ -93,6 +95,18 @@ pub struct Server {
 }
 
 impl Server {
+    /// The window shows this session of it now.
+    pub fn showed(&mut self, id: SessionId, name: &str) {
+        self.last_session = Some(name.to_string());
+        self.last_session_id = Some(id);
+    }
+
+    /// The session it showed last is gone.
+    pub fn forget_last_session(&mut self) {
+        self.last_session = None;
+        self.last_session_id = None;
+    }
+
     fn new(id: ServerId, host: Option<String>) -> Self {
         Self {
             id,
@@ -106,6 +120,7 @@ impl Server {
             configured: false,
             from_config: false,
             last_session: None,
+            last_session_id: None,
             overview: Vec::new(),
             inbox: None,
             inbox_pending: false,
@@ -163,6 +178,11 @@ pub struct Servers {
 }
 
 impl Servers {
+    /// The id of the session on screen, once its server said it.
+    pub fn shown_session(&self) -> Option<SessionId> {
+        self.get(self.shown)?.last_session_id
+    }
+
     /// A window with only its home server, connected through `client`.
     pub fn new(
         client: ServerClient,

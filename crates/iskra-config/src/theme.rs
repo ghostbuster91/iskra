@@ -1,6 +1,6 @@
 //! Built-in terminal color themes, hex color parsing, and derived GPU chrome palettes.
 
-use iskra_proto::WireRgb;
+use iskra_proto::{WireRgb, WireTheme};
 
 /// Terminal color theme (foreground, background, cursor, and 16 ANSI colors).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +171,16 @@ fn contrast_fg(bg: WireRgb, dark: WireRgb, light: WireRgb) -> WireRgb {
 }
 
 impl ThemePalette {
+    /// The colors a daemon gives its panes.
+    pub fn to_wire(&self) -> WireTheme {
+        WireTheme {
+            foreground: self.foreground,
+            background: self.background,
+            cursor: self.cursor,
+            ansi_16: self.ansi_16,
+        }
+    }
+
     pub fn is_light(&self) -> bool {
         luma(self.background) > 0.5
     }

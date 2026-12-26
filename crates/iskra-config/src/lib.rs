@@ -995,12 +995,7 @@ impl Config {
     }
 
     pub fn wire_theme(&self) -> WireTheme {
-        WireTheme {
-            foreground: self.theme.foreground,
-            background: self.theme.background,
-            cursor: self.theme.cursor,
-            ansi_16: self.theme.ansi_16,
-        }
+        self.theme.to_wire()
     }
 
     /// What the daemon takes from this config (see [`ServerSettings`]).

@@ -76,6 +76,7 @@ use crate::sidebar::{
     tab_agent_pane,
 };
 use crate::text::TextEngine;
+use crate::theme_layers::{ThemeLayers, ThemePreview};
 use crate::titlebar::{
     DOUBLE_CLICK_MAX_DIST_LOGICAL, DOUBLE_CLICK_MS, DecorationHit, Decorations, ResizableEdges,
     ResizeEdge, TitlebarButton,
@@ -182,17 +183,10 @@ pub struct AttentionCollect {
 /// How long `Ctrl+b a` waits for a slow server's attention queue before using its last one.
 pub const ATTENTION_WAIT: Duration = Duration::from_millis(400);
 
-/// What Lua actions changed about this window's look (`iskra.window.*`), over the config's.
-/// A config reload clears it.
+/// What Lua actions changed about this window's look (`iskra.window.*`), over the config's; its
+/// theme is in [`ThemeLayers`]. A config reload clears it.
 #[derive(Debug, Default)]
 pub struct WindowOverride {
-    /// The theme the config gave, while an action shows another.
-    pub theme_base: Option<ThemePalette>,
-    /// Servers whose global theme this window changed since `theme_base` was captured.
-    pub theme_global_servers: HashSet<ServerId>,
-    /// The server and session name if the active theme override was applied with
-    /// `scope = "session"`; `None` when no per-session override is held.
-    pub theme_session: Option<(ServerId, String)>,
     /// Laid over the config's `[theme.chrome]`.
     pub chrome: ChromeOverrides,
     /// The shader file in place of the config's (`Some(None)`: none).
@@ -325,12 +319,6 @@ pub struct AgentNotice {
 /// on the server's own clock (the event's time against the state's), so a machine whose clock is
 /// off does not lose its notifications (ADR-0029, point 16).
 pub const AGENT_NOTIFY_MAX_AGE_MS: u64 = 10_000;
-
-/// Theme in effect before the theme picker opened, and the theme currently previewed.
-pub struct ThemePreview {
-    pub original: ThemePalette,
-    pub shown: String,
-}
 
 /// An OSC 8 hyperlink that was picked, waiting for `ServerMsg::HyperlinkUri` to say what it links.
 pub struct PendingHyperlink {
@@ -614,9 +602,8 @@ pub struct AppCore {
     pub theme_cache: HashMap<String, ThemePalette>,
     /// Lowercase names of external themes currently being loaded off-thread.
     pub theme_loading: HashSet<String>,
-    /// Theme name committed by the user while its external file was still loading, alongside
-    /// the original theme to roll back to if loading fails.
-    pub theme_commit_pending: Option<(String, ThemePalette)>,
+    /// The theme the user picked while its file was still loading.
+    pub theme_commit_pending: Option<String>,
     /// Avoids spamming `RequestResync` when multiple partial frames arrive for an absent pane.
     pub resync_requested: bool,
     /// Last effective `(state, state_since_ms)` per pane of each server seen on the event stream.
@@ -647,8 +634,8 @@ pub struct AppCore {
     pub scroll_steps: (ScrollSteps, ScrollSteps),
     pub keys: KeyDispatcher,
     pub needs_redraw: bool,
-    /// Live preview while the theme picker is open (see `sync_theme_preview`).
-    pub theme_preview: Option<ThemePreview>,
+    /// What is shown in place of the config's theme, see [`AppCore::theme`].
+    pub themes: ThemeLayers,
     pub pending_frame_ack: Option<u64>,
     pub last_ipc_ms: f64,
     pub last_ipc_msgs: usize,
@@ -691,20 +678,23 @@ pub struct AppInit {
     pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
 }
 
-/// The message that hands the server a config's daemon settings, with its colors when `theme`
-/// (ADR-0022). A server on another host (`iskra remote`) reads the config there: it gets the
-/// colors only, and nothing when they did not change.
-fn server_config_msg(config: &Config, theme: bool, remote: bool) -> Option<ClientMsg> {
+/// The message that hands the server a config's daemon settings (ADR-0022), with the colors of
+/// `theme`, or without any when they did not change. A server on another host (`iskra remote`)
+/// reads the config there: it gets the colors only.
+fn server_config_msg(
+    config: &Config,
+    theme: Option<&ThemePalette>,
+    remote: bool,
+) -> Option<ClientMsg> {
+    let theme = theme.map(ThemePalette::to_wire);
     if remote {
-        return theme.then(|| ClientMsg::SetTheme {
+        return theme.map(|theme| ClientMsg::SetTheme {
             session: None,
-            theme: Some(config.wire_theme()),
+            theme: Some(theme),
         });
     }
     let mut settings = config.server_settings();
-    if !theme {
-        settings.theme = None;
-    }
+    settings.theme = theme;
     Some(ClientMsg::ApplyServerConfig {
         config: settings.to_wire(),
         announce: false,
@@ -807,7 +797,8 @@ impl AppCore {
         }
         // Before `Attach`, so a session's first pane already runs the config's shell.
         if send_server_config
-            && let Some(msg) = server_config_msg(&config, true, remote_host.is_some())
+            && let Some(msg) =
+                server_config_msg(&config, Some(&config.theme), remote_host.is_some())
         {
             let _ = client.send(&msg);
         }
@@ -972,7 +963,7 @@ impl AppCore {
             scroll_steps: Default::default(),
             keys: KeyDispatcher::with_config(config.keys.clone()),
             needs_redraw: true,
-            theme_preview: None,
+            themes: ThemeLayers::default(),
             pending_frame_ack: None,
             last_ipc_ms: 0.0,
             last_ipc_msgs: 0,
@@ -1291,6 +1282,9 @@ impl AppCore {
                 runtime,
             }) => {
                 self.watch_config_files(files);
+                // A server has the config's theme or the one an action put in its place, so with
+                // the latter there is none to compare the new one with.
+                let theme_changed = new_cfg.theme != self.config.theme || self.themes.has_global();
                 self.replace_lua(runtime);
                 for w in &warnings {
                     eprintln!(
@@ -1306,11 +1300,6 @@ impl AppCore {
                     (new_cfg.window.padding - self.config.window.padding).abs() >= 0.01;
                 let sidebar_width_changed =
                     new_cfg.sidebar.width_cols != self.config.sidebar.width_cols;
-                let base_theme = self
-                    .theme_preview
-                    .as_ref()
-                    .map_or(&self.config.theme, |p| &p.original);
-                let theme_changed = new_cfg.theme != *base_theme;
                 let titlebar_changed = new_cfg.window.titlebar != self.config.window.titlebar;
                 let click_modifiers_changed = new_cfg.mouse != self.config.mouse;
                 if titlebar_changed {
@@ -1333,30 +1322,13 @@ impl AppCore {
                 self.theme_cache.clear();
                 self.theme_loading.clear();
                 self.theme_commit_pending = None;
-                if let Some(preview) = self.theme_preview.as_mut() {
-                    preview.original = self.config.theme.clone();
-                    preview.shown = self.config.theme.name.clone();
-                }
                 self.spawn_theme_catalog_refresh();
                 // Any other edit keeps the width set with the resize keys.
                 if sidebar_width_changed {
                     self.sidebar.width_cols = self.config.sidebar.width_cols;
                 }
-                self.refresh_chrome_colors();
+                self.refresh_theme();
                 self.keys.set_config(self.config.keys.clone());
-
-                let fg = Rgb::new(
-                    self.config.theme.foreground.r,
-                    self.config.theme.foreground.g,
-                    self.config.theme.foreground.b,
-                );
-                let bg = Rgb::new(
-                    self.config.theme.background.r,
-                    self.config.theme.background.g,
-                    self.config.theme.background.b,
-                );
-                self.fallback_frame.default_fg = fg;
-                self.fallback_frame.default_bg = bg;
 
                 let eff_pt = self.effective_font_size_pt();
                 let font_changed = self.text.reconfigure(
@@ -1382,8 +1354,9 @@ impl AppCore {
                         .filter(|srv| srv.configured)
                         .map(|srv| (srv.id, srv.host.is_some()))
                         .collect();
+                    let theme = theme_changed.then(|| self.config.theme.clone());
                     for (id, remote) in configured {
-                        if let Some(msg) = server_config_msg(&self.config, theme_changed, remote) {
+                        if let Some(msg) = server_config_msg(&self.config, theme.as_ref(), remote) {
                             self.send_to(id, &msg);
                         }
                     }
@@ -1398,7 +1371,7 @@ impl AppCore {
                     "Config reloaded",
                     format!(
                         "{} · {:.1}pt {}{warn_note}",
-                        self.config.theme.name,
+                        self.theme().name,
                         eff_pt,
                         self.text.family_name()
                     ),
@@ -1568,7 +1541,7 @@ impl AppCore {
                     style,
                 }
             });
-        let theme = &self.config.theme;
+        let theme = self.theme();
         let selection = self.chrome_colors.selection_bg;
         Some(ShaderScene {
             target,
@@ -2977,11 +2950,11 @@ impl AppCore {
         } else {
             0
         };
-        let theme_remap = self
-            .theme_preview
-            .as_ref()
-            .filter(|p| p.original != self.config.theme)
-            .map(|p| ThemeRemap::new(&p.original, &self.config.theme));
+        // Borrowed field by field: the renderer takes others of `self` while `chrome` lives.
+        let (server, session) = (self.servers.shown, self.servers.shown_session());
+        let theme = self.themes.shown(&self.config.theme, server, session);
+        let committed = self.themes.committed(&self.config.theme, server, session);
+        let theme_remap = (committed != theme).then(|| ThemeRemap::new(committed, theme));
         let chrome = SceneChrome {
             padding: pad,
             window_focused: self.focused,
@@ -2989,7 +2962,7 @@ impl AppCore {
             leader_active: self.keys.is_leader_active(),
             kitty_flags: self.kitty_flags,
             session_name: &self.session_name,
-            theme_name: &self.config.theme.name,
+            theme_name: &theme.name,
             font_info: &font_info,
             leader_label: &leader_label,
             chrome_colors: &self.chrome_colors,
@@ -3446,10 +3419,11 @@ impl AppCore {
                     return;
                 }
                 if let Some(s) = self.servers.get_mut(from) {
-                    s.last_session = Some(session_name.clone());
+                    s.showed(session, &session_name);
                 }
                 self.session_name = session_name.clone();
                 self.session_cwd = session_cwd.clone();
+                self.refresh_theme();
                 self.focused_pane = Some(pane);
                 self.pending_focus_moves.clear();
                 // Text asked for in the old session is no longer wanted; pastes, Inbox and Lua actions
@@ -3501,8 +3475,11 @@ impl AppCore {
             ServerMsg::LayoutUpdate(layout) => {
                 self.session_name = layout.session_name.clone();
                 self.session_cwd = layout.session_cwd.clone();
-                if let Some(s) = self.servers.get_mut(from) {
-                    s.last_session = Some(layout.session_name.clone());
+                if let Some(s) = self.servers.get_mut(from)
+                    && s.last_session_id != Some(layout.session)
+                {
+                    s.showed(layout.session, &layout.session_name);
+                    self.refresh_theme();
                 }
                 if let Some(lua) = self.lua.as_ref() {
                     lua.set_window_session(Some((layout.session.0, layout.session_name.clone())));
@@ -3911,7 +3888,7 @@ impl AppCore {
                         .get(shown)
                         .map_or_else(String::new, |s| s.label().to_string());
                     if let Some(s) = self.servers.get_mut(shown) {
-                        s.last_session = None;
+                        s.forget_last_session();
                     }
                     self.session_name.clear();
                     self.session_cwd = None;
@@ -5751,44 +5728,20 @@ impl AppCore {
                 match result {
                     Ok(palette) => {
                         self.theme_cache.insert(key, palette.clone());
-                        if self
-                            .theme_commit_pending
-                            .as_ref()
-                            .is_some_and(|(pending, _)| pending.eq_ignore_ascii_case(&name))
-                        {
+                        if self.is_theme_pick_pending(&name) {
                             self.theme_commit_pending = None;
-                            if let Some(preview) = self.theme_preview.as_mut() {
-                                // A new picker opened while the commit was loading: update its
-                                // rollback base so cancelling returns to the committed theme.
-                                preview.original = palette.clone();
-                                self.send_global_theme_to_configured(iskra_proto::WireTheme {
-                                    foreground: palette.foreground,
-                                    background: palette.background,
-                                    cursor: palette.cursor,
-                                    ansi_16: palette.ansi_16,
-                                });
-                            } else {
-                                self.commit_theme(palette);
-                            }
-                        } else if self
-                            .theme_preview
-                            .as_ref()
-                            .is_some_and(|p| p.shown.eq_ignore_ascii_case(&name))
+                            self.commit_theme(palette);
+                        } else if let Some(preview) = self.themes.preview.as_mut()
+                            && preview.name.eq_ignore_ascii_case(&name)
                         {
-                            self.apply_local_theme(palette);
+                            preview.palette = Some(palette);
+                            self.refresh_theme();
                             self.request_redraw();
                         }
                     }
                     Err(e) => {
-                        if self
-                            .theme_commit_pending
-                            .as_ref()
-                            .is_some_and(|(pending, _)| pending.eq_ignore_ascii_case(&name))
-                            && let Some((_, rollback)) = self.theme_commit_pending.take()
-                        {
-                            if self.theme_preview.is_none() {
-                                self.apply_local_theme(rollback);
-                            }
+                        if self.is_theme_pick_pending(&name) {
+                            self.theme_commit_pending = None;
                             self.show_toast("Theme", e, Duration::from_millis(4000));
                         }
                     }
@@ -5797,26 +5750,28 @@ impl AppCore {
         }
     }
 
-    pub fn apply_live_theme(&mut self, name: &str) {
-        self.apply_live_theme_with_rollback(name, self.config.theme.clone());
+    fn is_theme_pick_pending(&self, name: &str) -> bool {
+        self.theme_commit_pending
+            .as_ref()
+            .is_some_and(|pending| pending.eq_ignore_ascii_case(name))
     }
 
-    fn apply_live_theme_with_rollback(&mut self, name: &str, rollback: ThemePalette) {
+    pub fn apply_live_theme(&mut self, name: &str) {
         if let Some(palette) = self.resolve_cached_theme(name) {
             self.theme_commit_pending = None;
             self.commit_theme(palette);
         } else {
-            self.theme_commit_pending = Some((name.to_string(), rollback));
+            self.theme_commit_pending = Some(name.to_string());
             self.request_theme_load(name);
         }
     }
 
-    /// Preview the highlighted theme locally while the theme picker is open, and restore the
-    /// original theme once the picker closes without a pick (Esc, or replaced by another modal).
-    /// Runs before each redraw without touching disk or broadcasting `SetTheme` to the daemon;
-    /// external theme files load asynchronously and are cached in `theme_cache`.
+    /// Preview the highlighted theme locally while the theme picker is open, and drop the preview
+    /// once the picker closes (Esc, or replaced by another modal). Runs before each redraw without
+    /// touching disk or broadcasting `SetTheme` to the daemon; external theme files load
+    /// asynchronously and are cached in `theme_cache`.
     pub fn sync_theme_preview(&mut self) {
-        let Some(preview) = self.theme_preview.as_mut() else {
+        let Some(preview) = self.themes.preview.as_mut() else {
             return;
         };
         let picker = self
@@ -5824,41 +5779,70 @@ impl AppCore {
             .as_ref()
             .filter(|m| m.origin == ModalOrigin::SwitchTheme);
         let Some(picker) = picker else {
-            let original = self.theme_preview.take().map(|p| p.original);
-            if let Some(original) = original {
-                self.apply_local_theme(original);
-            }
+            self.themes.preview = None;
+            self.refresh_theme();
             return;
         };
         // No match for the filter: keep showing whatever is previewed.
         let Some(name) = picker.highlighted_value() else {
             return;
         };
-        if name.eq_ignore_ascii_case(&preview.shown) {
+        if name.eq_ignore_ascii_case(&preview.name) {
             return;
         }
-        preview.shown = name.to_string();
-        let name = preview.shown.clone();
-        if let Some(palette) = self.resolve_cached_theme(&name) {
-            self.apply_local_theme(palette);
-        } else {
-            self.request_theme_load(&name);
+        let name = name.to_string();
+        preview.name.clone_from(&name);
+        match self.resolve_cached_theme(&name) {
+            Some(palette) => {
+                if let Some(preview) = self.themes.preview.as_mut() {
+                    preview.palette = Some(palette);
+                }
+                self.refresh_theme();
+            }
+            None => self.request_theme_load(&name),
         }
     }
 
-    /// Update this window's local chrome/preview theme without sending `ClientMsg::SetTheme`.
-    pub fn apply_local_theme(&mut self, palette: ThemePalette) {
-        self.config.theme = palette;
-        self.refresh_chrome_colors();
-        self.fallback_frame.default_fg = Rgb::new(
-            self.config.theme.foreground.r,
-            self.config.theme.foreground.g,
-            self.config.theme.foreground.b,
-        );
-        self.fallback_frame.default_bg = Rgb::new(
-            self.config.theme.background.r,
-            self.config.theme.background.g,
-            self.config.theme.background.b,
+    /// The theme on screen.
+    pub fn theme(&self) -> &ThemePalette {
+        let session = self.servers.shown_session();
+        self.themes
+            .shown(&self.config.theme, self.servers.shown, session)
+    }
+
+    /// Color the chrome and empty panes as [`Self::theme`] says, with the config's `[theme.chrome]`
+    /// and then what Lua actions set laid over it. For after anything any of them depends on
+    /// changed: the config, a theme layer, the shown server or session.
+    pub fn refresh_theme(&mut self) {
+        let overrides = self
+            .config
+            .chrome_overrides
+            .layered_with(&self.window_override.chrome);
+        let theme = self.theme();
+        let rgb = |c: iskra_proto::WireRgb| Rgb::new(c.r, c.g, c.b);
+        let (fg, bg) = (rgb(theme.foreground), rgb(theme.background));
+        self.chrome_colors = theme.derive_chrome(&overrides);
+        self.fallback_frame.default_fg = fg;
+        self.fallback_frame.default_bg = bg;
+    }
+
+    /// Take away the themes Lua actions set, here and in the sessions that had one of their own.
+    /// Returns the servers whose other panes still have a global one.
+    fn clear_lua_themes(&mut self) -> Vec<ServerId> {
+        let cleared = self.themes.clear_lua();
+        for (server, session) in cleared.sessions {
+            self.clear_session_theme(server, session);
+        }
+        cleared.global_servers
+    }
+
+    fn clear_session_theme(&mut self, server: ServerId, session: String) {
+        self.send_to(
+            server,
+            &ClientMsg::SetTheme {
+                session: Some(session),
+                theme: None,
+            },
         );
     }
 
@@ -5884,28 +5868,14 @@ impl AppCore {
     /// Commit `palette` as the active theme locally and on the daemon (once).
     pub fn commit_theme(&mut self, palette: ThemePalette) {
         // A theme picked by hand is the one `iskra.window.reset_theme` returns to from now on.
-        self.window_override.theme_base = None;
-        self.window_override.theme_global_servers.clear();
-        if let Some((server, prev)) = self.window_override.theme_session.take()
-            && (server != self.servers.shown || prev != self.session_name)
-        {
-            self.send_to(
-                server,
-                &ClientMsg::SetTheme {
-                    session: Some(prev),
-                    theme: None,
-                },
-            );
-        }
-        // Clear any per-session override on the attached session so the global pick reaches its
-        // panes too (no-op on the server when no override exists).
+        self.clear_lua_themes();
+        // Whoever gave the attached session a theme of its own, the global pick has to reach its
+        // panes too (no-op on the server when it has none).
         if !self.session_name.is_empty() {
-            self.send(&ClientMsg::SetTheme {
-                session: Some(self.session_name.clone()),
-                theme: None,
-            });
+            self.clear_session_theme(self.servers.shown, self.session_name.clone());
         }
-        self.apply_local_theme(palette);
+        self.config.theme = palette;
+        self.refresh_theme();
         // Every server with this window's config gets the window's theme.
         let theme = self.config.wire_theme();
         self.send_global_theme_to_configured(theme);
@@ -5984,14 +5954,13 @@ impl AppCore {
                                     self.dispatch_local_action(local, WireKeyAction::Press);
                                 }
                                 PaletteAction::SwitchThemePrompt => {
-                                    self.theme_preview = Some(ThemePreview {
-                                        original: self.config.theme.clone(),
-                                        shown: self.config.theme.name.clone(),
+                                    let name = self.theme().name.clone();
+                                    self.modal =
+                                        Some(UiModal::theme_picker(&name, &self.theme_catalog));
+                                    self.themes.preview = Some(ThemePreview {
+                                        name,
+                                        palette: None,
                                     });
-                                    self.modal = Some(UiModal::theme_picker(
-                                        &self.config.theme.name,
-                                        &self.theme_catalog,
-                                    ));
                                 }
                                 PaletteAction::NewSessionPrompt => {
                                     self.modal = Some(UiModal::new_session_input());
@@ -6098,14 +6067,10 @@ impl AppCore {
                         self.drop_notes(pane, ids);
                     }
                     ModalOrigin::SwitchTheme => {
-                        // Keep the original palette as rollback in case an uncached external theme
-                        // fails to load asynchronously.
-                        let rollback = self
-                            .theme_preview
-                            .take()
-                            .map_or_else(|| self.config.theme.clone(), |p| p.original);
+                        self.themes.preview = None;
+                        self.refresh_theme();
                         if let Some(name) = values.first() {
-                            self.apply_live_theme_with_rollback(name, rollback);
+                            self.apply_live_theme(name);
                         }
                     }
                     ModalOrigin::NewSession => {
@@ -7288,19 +7253,8 @@ impl AppCore {
         ) {
             self.modal = None;
         }
-        // If a Lua action set a per-session theme override, clear it on reload so the config's
-        // palette comes back on that session's panes, on whichever server it is.
-        if self.window_override.theme_base.is_some()
-            && let Some((server, session)) = self.window_override.theme_session.clone()
-        {
-            self.send_to(
-                server,
-                &ClientMsg::SetTheme {
-                    session: Some(session),
-                    theme: None,
-                },
-            );
-        }
+        // The global theme is the reload's to send, along with the config's.
+        self.clear_lua_themes();
         // The reload brings the config's theme, chrome and shader back.
         self.window_override = WindowOverride::default();
         self.sync_lua_event_subscriptions();
@@ -7410,119 +7364,57 @@ impl AppCore {
                 duration,
             } => self.show_toast(title, body, duration),
             WindowCommand::SetTheme { palette, scope } => {
-                if self.window_override.theme_base.is_none() {
-                    let base = self
-                        .theme_preview
-                        .as_ref()
-                        .map_or(&self.config.theme, |p| &p.original)
-                        .clone();
-                    self.window_override.theme_base = Some(base);
-                }
-                if let Some(preview) = self.theme_preview.as_mut() {
-                    preview.original = palette.clone();
-                    preview.shown = palette.name.clone();
-                }
-                self.apply_local_theme(palette);
-                let session = match scope {
-                    ThemeScope::Global => {
-                        // Clear any earlier per-session override set by this window so the
-                        // global theme actually applies to its panes.
-                        if let Some((server, prev)) = self.window_override.theme_session.take() {
-                            self.send_to(
-                                server,
-                                &ClientMsg::SetTheme {
-                                    session: Some(prev),
-                                    theme: None,
-                                },
-                            );
-                        }
-                        self.window_override
-                            .theme_global_servers
-                            .insert(task_server);
-                        None
-                    }
-                    ThemeScope::Session => {
-                        let target_session = if task_server == self.servers.shown {
-                            (!self.session_name.is_empty()).then(|| self.session_name.clone())
-                        } else {
-                            self.servers
-                                .get(task_server)
-                                .and_then(|s| s.last_session.clone())
-                        };
-                        if let Some((prev_srv, prev_sess)) =
-                            self.window_override.theme_session.take()
-                            && (prev_srv != task_server
-                                || target_session.as_deref() != Some(prev_sess.as_str()))
+                // The session the run sees: the last one the window showed on its server.
+                let session = self
+                    .servers
+                    .get(task_server)
+                    .and_then(|s| Some((s.last_session_id?, s.last_session.clone()?)));
+                let theme = Some(palette.to_wire());
+                match (scope, session) {
+                    (ThemeScope::Global, session) => {
+                        // It has to reach the panes of a session this window gave its own theme.
+                        if let Some((id, _)) = session
+                            && let Some(name) = self.themes.clear_session(task_server, id)
                         {
-                            self.send_to(
-                                prev_srv,
-                                &ClientMsg::SetTheme {
-                                    session: Some(prev_sess),
-                                    theme: None,
-                                },
-                            );
+                            self.clear_session_theme(task_server, name);
                         }
-                        if let Some(sess) = target_session {
-                            self.window_override.theme_session = Some((task_server, sess.clone()));
-                            Some(sess)
-                        } else {
-                            None
-                        }
+                        self.themes.set_global(task_server, palette);
+                        let session = None;
+                        self.send_to(task_server, &ClientMsg::SetTheme { session, theme });
                     }
-                };
-                if scope == ThemeScope::Global || session.is_some() {
-                    self.send_to(
-                        task_server,
-                        &ClientMsg::SetTheme {
-                            session,
-                            theme: Some(self.config.wire_theme()),
-                        },
-                    );
+                    (ThemeScope::Session, Some((id, name))) => {
+                        self.themes
+                            .set_session(task_server, id, name.clone(), palette);
+                        let session = Some(name);
+                        self.send_to(task_server, &ClientMsg::SetTheme { session, theme });
+                    }
+                    (ThemeScope::Session, None) => {}
                 }
+                self.refresh_theme();
                 self.request_redraw();
             }
             WindowCommand::ResetTheme => {
-                if let Some(base) = self.window_override.theme_base.take() {
-                    let prev_session = self.window_override.theme_session.take();
-                    let global_servers =
-                        std::mem::take(&mut self.window_override.theme_global_servers);
-                    if let Some(preview) = self.theme_preview.as_mut() {
-                        preview.original = base.clone();
-                        preview.shown = base.name.clone();
-                    }
-                    self.apply_local_theme(base);
-                    if let Some((server, s)) = prev_session {
-                        self.send_to(
-                            server,
-                            &ClientMsg::SetTheme {
-                                session: Some(s),
-                                theme: None,
-                            },
-                        );
-                    }
-                    if !global_servers.is_empty() {
-                        let wire = self.config.wire_theme();
-                        for server in global_servers {
-                            self.send_to(
-                                server,
-                                &ClientMsg::SetTheme {
-                                    session: None,
-                                    theme: Some(wire.clone()),
-                                },
-                            );
-                        }
-                    }
-                    self.request_redraw();
+                let theme = self.config.wire_theme();
+                for server in self.clear_lua_themes() {
+                    self.send_to(
+                        server,
+                        &ClientMsg::SetTheme {
+                            session: None,
+                            theme: Some(theme.clone()),
+                        },
+                    );
                 }
+                self.refresh_theme();
+                self.request_redraw();
             }
             WindowCommand::SetChrome(chrome) => {
                 self.window_override.chrome = self.window_override.chrome.layered_with(&chrome);
-                self.refresh_chrome_colors();
+                self.refresh_theme();
                 self.request_redraw();
             }
             WindowCommand::ResetChrome => {
                 self.window_override.chrome = ChromeOverrides::default();
-                self.refresh_chrome_colors();
+                self.refresh_theme();
                 self.request_redraw();
             }
             WindowCommand::SetShader(path) => {
@@ -7547,16 +7439,6 @@ impl AppCore {
                 }
             }
         }
-    }
-
-    /// The chrome colors: the theme's, with the config's `[theme.chrome]` and then what Lua
-    /// actions set laid over them.
-    pub fn refresh_chrome_colors(&mut self) {
-        let overrides = self
-            .config
-            .chrome_overrides
-            .layered_with(&self.window_override.chrome);
-        self.chrome_colors = self.config.theme.derive_chrome(&overrides);
     }
 
     pub fn paste_into_modal(&mut self) {

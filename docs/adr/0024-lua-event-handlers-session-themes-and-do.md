@@ -52,7 +52,9 @@ event loop (ADR-0023).
      sessions without an override; `None` clears all session overrides.
    - `iskra.window.set_theme(t, { scope = "session" | "global" })` exposes this in the GUI
      (default `"global"` for backwards compatibility; `"session"` overrides only the attached
-     session and clears it on `reset_theme()` or config reload). `iskra.set_theme(t, { session })`
+     session and clears it on `reset_theme()` or config reload). A window keeps one override per
+     session it set one for, and shows a session's in its chrome only while it shows that session
+     (`theme_layers.rs`; amended 2026-12-26). `iskra.set_theme(t, { session })`
      and `iskra theme <name|reset> [--session S]` expose it from actions, scripts, and the CLI.
 
 3. **`iskra do` shares `iskra-lua`'s exact `iskra` module over a synchronous `ScriptHost`.**

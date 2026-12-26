@@ -478,12 +478,13 @@ function iskra.window.toast(title, body, opts) end
 
 ---Show a theme: a name, or colors as in `theme = { ... }` (`name` is the one to start from).
 ---By default (`scope = "global"`), terminal colors update globally across sessions without an
----override; pass `{ scope = "session" }` to override only this window's session.
+---override; pass `{ scope = "session" }` to override only this window's session. The tab bar,
+---borders and sidebar have that theme too while the window shows the session.
 ---@param theme string|iskra.ThemeConfig
 ---@param opts? { scope?: "global"|"session" }
 function iskra.window.set_theme(theme, opts) end
 
----Back to the config's theme (clears a session override if one was set with `scope = "session"`).
+---Back to the config's theme, also in every session this window gave a theme of its own.
 function iskra.window.reset_theme() end
 
 ---The id of the session this window is attached to, or `nil` before attach.

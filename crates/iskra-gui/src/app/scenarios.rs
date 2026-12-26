@@ -2012,7 +2012,7 @@ fn the_theme_picker_previews_locally_and_commits_to_the_server() {
     h.wait_until("the first frame", |core, _| {
         core.frames.get(&pane).map(|_| ())
     });
-    let original = h.core().config.theme.clone();
+    let original = h.core().theme().clone();
     let server_bg = |h: &Harness| h.core().frames[&pane].default_bg;
     let bg_before = server_bg(&h);
     let light = iskra_config::ThemePalette::by_name("gruvbox-light").expect("built-in theme");
@@ -2022,7 +2022,7 @@ fn the_theme_picker_previews_locally_and_commits_to_the_server() {
     let open_picker = |h: &mut Harness| {
         run_from_palette(h, "switch theme", "Theme: Switch Theme");
         h.wait_until("the theme picker", |core, _| {
-            core.theme_preview.as_ref().map(|_| ())
+            core.themes.preview.as_ref().map(|_| ())
         });
         h.type_text("gruvbox-light");
     };
@@ -2030,7 +2030,7 @@ fn the_theme_picker_previews_locally_and_commits_to_the_server() {
     // Moving through the picker repaints this window only.
     open_picker(&mut h);
     h.wait_until("gruvbox-light previewed", |core, _| {
-        (core.config.theme.name == "gruvbox-light").then_some(())
+        (core.theme().name == "gruvbox-light").then_some(())
     });
     assert_eq!(
         server_bg(&h),
@@ -2041,7 +2041,7 @@ fn the_theme_picker_previews_locally_and_commits_to_the_server() {
     // Esc puts the original back.
     h.key("escape");
     h.wait_until("the original theme restored", |core, _| {
-        (core.config.theme == original && core.theme_preview.is_none()).then_some(())
+        (*core.theme() == original && core.themes.preview.is_none()).then_some(())
     });
 
     // Enter commits: the server repaints the pane with the new default colours.
@@ -2050,7 +2050,7 @@ fn the_theme_picker_previews_locally_and_commits_to_the_server() {
     h.wait_until("the server's frames in gruvbox-light", |core, _| {
         (core.frames[&pane].default_bg == light_bg).then_some(())
     });
-    assert_eq!(h.core().config.theme.name, "gruvbox-light");
+    assert_eq!(h.core().theme().name, "gruvbox-light");
     assert!(h.core().modal.is_none());
 }
 
@@ -3392,7 +3392,7 @@ fn a_lua_config_and_the_modules_it_requires_hot_reload() {
         .parent()
         .expect("config directory")
         .to_path_buf();
-    assert_eq!(h.core().config.theme.name, "nord");
+    assert_eq!(h.core().theme().name, "nord");
     assert_eq!(
         h.watched_config_files(),
         [dir.join("config.lua"), dir.join("lua/theme_local.lua")]
@@ -3405,7 +3405,7 @@ fn a_lua_config_and_the_modules_it_requires_hot_reload() {
     // Editing a required module reloads the config.
     assert!(h.write_config_file("lua/theme_local.lua", "return { name = 'rose-pine' }\n"));
     h.wait_until("the module's new theme", |core, _| {
-        (core.config.theme.name == "rose-pine").then_some(())
+        (core.theme().name == "rose-pine").then_some(())
     });
     assert_eq!(
         h.core().toast.as_ref().map(|t| t.title.as_str()),
@@ -3432,12 +3432,12 @@ fn a_lua_config_and_the_modules_it_requires_hot_reload() {
         (toast.title == "Config error").then(|| toast.body.clone())
     });
     assert!(toast.starts_with("lua/theme_local.lua:"), "{toast}");
-    assert_eq!(h.core().config.theme.name, "rose-pine");
+    assert_eq!(h.core().theme().name, "rose-pine");
     assert!(h.write_config_file(
         "lua/theme_local.lua",
         "return { name = 'kanagawa-dragon' }\n"
     ));
-    assert_eq!(h.core().config.theme.name, "kanagawa-dragon");
+    assert_eq!(h.core().theme().name, "kanagawa-dragon");
 
     // So does a module that is required before it exists, once it is created.
     let with_flash =
@@ -3739,7 +3739,7 @@ return { keys = { leader_bindings = { a = "lua:alert", z = "lua:calm" } } }
             }),
             ..Default::default()
         };
-        core.config.theme.derive_chrome(&red).active_border
+        core.theme().derive_chrome(&red).active_border
     };
 
     h.key("ctrl+b");
@@ -3748,7 +3748,7 @@ return { keys = { leader_bindings = { a = "lua:alert", z = "lua:calm" } } }
         (core.chrome_colors.active_border == alert_border(core)).then_some(())
     });
     assert_ne!(h.core().chrome_colors.active_border, config_border);
-    assert_eq!(h.core().config.theme.name, "nord");
+    assert_eq!(h.core().theme().name, "nord");
     // The theme reaches the daemon too: the pane's own colors change.
     h.wait_until("the pane in nord", |core, _| {
         (core.frames.get(&pane)?.default_bg == bg("nord")).then_some(())
@@ -3757,7 +3757,7 @@ return { keys = { leader_bindings = { a = "lua:alert", z = "lua:calm" } } }
     h.key("ctrl+b");
     h.key("z");
     h.wait_until("the config's colors back", |core, _| {
-        (core.chrome_colors.active_border == config_border && core.config.theme.name == "kanagawa")
+        (core.chrome_colors.active_border == config_border && core.theme().name == "kanagawa")
             .then_some(())
     });
     h.wait_until("the pane in kanagawa", |core, _| {
@@ -3772,7 +3772,7 @@ return { keys = { leader_bindings = { a = "lua:alert", z = "lua:calm" } } }
     });
     assert!(h.write_config_file("config.lua", config));
     assert_eq!(h.core().chrome_colors.active_border, config_border);
-    assert_eq!(h.core().config.theme.name, "kanagawa");
+    assert_eq!(h.core().theme().name, "kanagawa");
 }
 
 #[test]
@@ -3850,7 +3850,7 @@ return { keys = { leader_bindings = { x = "lua:reload-then-tint", p = "lua:promp
         (core.toast.as_ref()?.title == "Config reloaded").then_some(())
     });
     assert_eq!(h.core().chrome_colors.active_border, config_border);
-    assert_eq!(h.core().config.theme.name, "kanagawa");
+    assert_eq!(h.core().theme().name, "kanagawa");
 
     // A Lua prompt that is replaced answers nil. The one its action asks next waits for the
     // prompt that took its place.
@@ -3931,7 +3931,7 @@ return {}
             }),
             ..Default::default()
         };
-        h.core().config.theme.derive_chrome(&amber).active_border
+        h.core().theme().derive_chrome(&amber).active_border
     };
 
     h.wait_prompt();
@@ -4063,6 +4063,128 @@ return {
     h.wait_until("reset restores kanagawa", |core, _| {
         (core.frames.get(&pane)?.default_bg == bg("kanagawa")).then_some(())
     });
+}
+
+#[test]
+fn a_session_theme_colors_the_window_only_while_it_shows_that_session() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.on("session.attached", function(ev)
+  if ev.session_name:match("^prod") then
+    iskra.window.set_theme("nord", { scope = "session" })
+  end
+end)
+iskra.action("reset", function() iskra.window.reset_theme() end)
+iskra.action("tint", function() iskra.window.set_theme("nord", { scope = "session" }) end)
+for _, name in ipairs({ "prod-a", "prod-b", "dev" }) do
+  iskra.action(name, function() iskra.switch_session(name, { create = true }) end)
+end
+return {
+  theme = { name = "kanagawa" },
+  keys = { leader_bindings = {
+    a = "lua:prod-a", b = "lua:prod-b", d = "lua:dev", r = "lua:reset", t = "lua:tint",
+  } },
+}
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "a_session_theme_colors_the_window_only_while_it_shows_that_session",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let bg = |name: &str| {
+        let c = iskra_config::ThemePalette::by_name(name)
+            .expect("built-in theme")
+            .background;
+        iskra_vt::Rgb::new(c.r, c.g, c.b)
+    };
+    let kanagawa_chrome = h.core().chrome_colors;
+    // The chrome and the panes show the same theme.
+    let goes_to = |h: &mut Harness, key: &str, session: &str, theme: &str| {
+        h.key("ctrl+b");
+        h.key(key);
+        h.wait_until(&format!("{session} in {theme}"), |core, _| {
+            let pane = core.focused_pane?;
+            (core.session_name == session
+                && core.theme().name == theme
+                && core.fallback_frame.default_bg == bg(theme)
+                && (core.chrome_colors == kanagawa_chrome) == (theme == "kanagawa")
+                && core.frames.get(&pane)?.default_bg == bg(theme))
+            .then_some(())
+        });
+    };
+    goes_to(&mut h, "a", "prod-a", "nord");
+    let prod_a = h.core().focused_pane.expect("prod-a's pane");
+    // The colors that pane has now, whatever this window shows.
+    let prod_a_bg = |h: &Harness| {
+        let mut conn = h.cli_send(&ClientMsg::WatchPane {
+            pane: prod_a,
+            enabled: true,
+        });
+        loop {
+            if let ServerMsg::FrameUpdate(frame) = Harness::cli_reply(&mut conn) {
+                assert_eq!(frame.pane, prod_a);
+                let c = frame.default_bg;
+                break iskra_vt::Rgb::new(c.r, c.g, c.b);
+            }
+        }
+    };
+    goes_to(&mut h, "d", "dev", "kanagawa");
+    // A theme for a second session leaves the first one's, which another window may show.
+    goes_to(&mut h, "b", "prod-b", "nord");
+    assert_eq!(prod_a_bg(&h), bg("nord"));
+
+    // Resetting reaches every session that had one.
+    goes_to(&mut h, "d", "dev", "kanagawa");
+    h.key("ctrl+b");
+    h.key("r");
+    // The window asks on its own connection, which the server may read after this one.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while prod_a_bg(&h) != bg("kanagawa") {
+        assert!(Instant::now() < deadline, "prod-a still has its theme");
+    }
+
+    // A session made anew under the name of one that had a theme starts without it.
+    h.key("ctrl+b");
+    h.key("t");
+    h.wait_until("dev in nord", |core, _| {
+        (core.frames.get(&core.focused_pane?)?.default_bg == bg("nord")).then_some(())
+    });
+    goes_to(&mut h, "a", "prod-a", "nord");
+    h.cli_request(&ClientMsg::KillSession {
+        target: "dev".to_string(),
+    });
+    goes_to(&mut h, "d", "dev", "kanagawa");
+}
+
+#[test]
+fn saving_the_theme_an_action_tried_in_one_session_gives_it_to_the_panes() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("try", function() iskra.window.set_theme("nord", { scope = "session" }) end)
+return { theme = { name = "kanagawa" }, keys = { leader_bindings = { t = "lua:try" } } }
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "saving_the_theme_an_action_tried_in_one_session_gives_it_to_the_panes",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let pane = h.core().focused_pane.expect("attached");
+    let nord = iskra_config::ThemePalette::by_name("nord").expect("built-in theme");
+    let nord_bg = iskra_vt::Rgb::new(nord.background.r, nord.background.g, nord.background.b);
+    h.key("ctrl+b");
+    h.key("t");
+    h.wait_until("the session in nord", |core, _| {
+        (core.frames.get(&pane)?.default_bg == nord_bg).then_some(())
+    });
+
+    assert!(h.write_config_file("config.lua", &config.replace("kanagawa", "nord")));
+    assert_eq!(h.core().theme().name, "nord");
+    // What the server has once it handled everything the reload sent, not a frame from before.
+    h.type_text("echo after-reload\n");
+    h.wait_line("after-reload");
+    assert_eq!(h.core().frames[&pane].default_bg, nord_bg);
 }
 
 #[test]
@@ -6874,7 +6996,7 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { z = "lua:s
     h.wait_until("window switched to HOME:fromlua", |core, _| {
         (core.servers.shown == ServerId::HOME && core.session_name == "fromlua").then_some(())
     });
-    assert!(h.core().window_override.theme_global_servers.is_empty());
+    assert_eq!(h.core().theme().name, h.core().config.theme.name);
 
     let mut box_ctl = remote.connect();
     iskra_proto::framing::write_frame_blocking(&mut box_ctl, &ClientMsg::ListSessions)

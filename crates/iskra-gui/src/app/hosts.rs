@@ -435,6 +435,7 @@ impl AppCore {
         }
         drop(gone);
         self.forget_server_state(server);
+        self.themes.forget_server(server);
         // Kept while it is only lost, so "last pane" still leads back once it answers again.
         self.focus_history.forget_server(server);
         if self.pending_disconnect == Some(server) {
@@ -851,17 +852,21 @@ impl AppCore {
         }
         srv.configured = true;
         let remote = srv.host.is_some();
-        // If a Lua session-scoped theme override is active elsewhere, send the base config theme
-        // rather than leaking those colors globally to this server.
-        let mut cfg = self.config.clone();
-        if let Some(base) = &self.window_override.theme_base {
-            if self.window_override.theme_global_servers.is_empty() {
-                cfg.theme = base.clone();
-            } else {
-                self.window_override.theme_global_servers.insert(server);
-            }
+        self.themes.extend_global_to(server);
+        let theme = self.themes.global(&self.config.theme, server);
+        if let Some(msg) = server_config_msg(&self.config, Some(theme), remote) {
+            self.send_to(server, &msg);
         }
-        if let Some(msg) = server_config_msg(&cfg, true, remote) {
+        // A server that comes back may be a new process, which knows of none.
+        let sessions: Vec<ClientMsg> = self
+            .themes
+            .sessions_of(server)
+            .map(|(session, theme)| ClientMsg::SetTheme {
+                session: Some(session.to_string()),
+                theme: Some(theme.to_wire()),
+            })
+            .collect();
+        for msg in sessions {
             self.send_to(server, &msg);
         }
     }
@@ -1030,7 +1035,7 @@ impl AppCore {
                 if server == self.servers.shown && self.shown_notice.is_some() {
                     // The shown server came back without the session it showed.
                     if let Some(s) = self.servers.get_mut(server) {
-                        s.last_session = None;
+                        s.forget_last_session();
                     }
                     self.reset_shown_state();
                     self.shown_notice = Some(format!("{label}: {} is gone", pending.session));
@@ -1112,6 +1117,7 @@ impl AppCore {
         }
         self.shown_notice = None;
         self.reset_shown_state();
+        self.refresh_theme();
         // Attaching marks the window focused on that server, whatever it is.
         let focused = self.focused;
         self.send_to(server, &ClientMsg::WindowFocus { focused });
