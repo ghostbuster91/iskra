@@ -359,10 +359,12 @@ mod tests {
         drop(theirs);
 
         let mut reader = FrameReader::new();
-        assert!(matches!(
-            reader.read_step(&mut ours).unwrap(),
-            ReadStatus::Eof
-        ));
+        // A child process another test forks just now holds the socket until it runs its program.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !matches!(reader.read_step(&mut ours).unwrap(), ReadStatus::Eof) {
+            assert!(std::time::Instant::now() < deadline, "the socket stays");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(
             reader.next_message::<ClientMsg>().unwrap(),
             Some(ClientMsg::ListSessions)
