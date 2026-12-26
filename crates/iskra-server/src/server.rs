@@ -48,7 +48,7 @@ use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
 use crate::pane_caps::PaneCapsStore;
-use crate::pty::{Pty, PtySpawnConfig};
+use crate::pty::{Pty, PtyExitStatus, PtySpawnConfig};
 use crate::rowcopy::RowShadow;
 use crate::status::ProgramStatusStore;
 use crate::turns::{DoneTurn, PaneTurns, TurnAt};
@@ -7606,13 +7606,11 @@ impl ServerState {
         self.targets_scratch = targets;
     }
 
-    fn handle_pane_exited(&mut self, pane_id: PaneId) {
-        if self.dirty_panes.remove(&pane_id) {
-            self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
-        }
-        let Some(mut pane) = self.panes.remove(&pane_id) else {
-            return;
-        };
+    /// Take a pane out of the daemon and tell everyone who still counted on it. Every way a pane
+    /// goes away runs this; its place in the layout and the events are the caller's.
+    fn teardown_pane(&mut self, pane_id: PaneId) -> Option<(Pane, Option<PtyExitStatus>)> {
+        self.dirty_panes.remove(&pane_id);
+        let mut pane = self.panes.remove(&pane_id)?;
         self.drop_views_of_pane(pane_id);
         for client in self.clients.values_mut() {
             client.listed_outputs.remove(&pane_id);
@@ -7661,6 +7659,16 @@ impl ServerState {
         if let Some(token) = pane.stall_timer {
             self.loop_handle.remove(token);
         }
+        Some((pane, exit_status))
+    }
+
+    fn handle_pane_exited(&mut self, pane_id: PaneId) {
+        if self.dirty_panes.remove(&pane_id) {
+            self.broadcast_pane_frame(pane_id, FrameSnapshotMode::Dirty);
+        }
+        let Some((pane, exit_status)) = self.teardown_pane(pane_id) else {
+            return;
+        };
         let sid = pane.session_id;
         let Some((prev_focused, prev_active_tab_id)) = self
             .sessions
@@ -7839,55 +7847,7 @@ impl ServerState {
             remaining_panes.push((None, fl.pane_id, true));
         }
         for (tab_id, pid, floating) in remaining_panes {
-            let client_ids: Vec<ClientId> = self.clients.keys().copied().collect();
-            for cid in client_ids {
-                let dropped = self
-                    .clients
-                    .get_mut(&cid)
-                    .map(|c| c.images.forget_pane(pid))
-                    .unwrap_or_default();
-                for image_id in dropped {
-                    self.send_to_client(
-                        cid,
-                        &ServerMsg::ImageDrop {
-                            pane: pid,
-                            image_id,
-                        },
-                    );
-                }
-            }
-            self.end_watches(pid);
-            self.dirty_panes.remove(&pid);
-            self.drop_views_of_pane(pid);
-            let exit_status = if let Some(mut pane) = self.panes.remove(&pid) {
-                if !pane.notes.is_empty() {
-                    let msg = ServerMsg::PaneNotes {
-                        pane: pid,
-                        notes: Vec::new(),
-                    };
-                    let followers: Vec<ClientId> = self
-                        .clients
-                        .iter()
-                        .filter_map(|(&cid, c)| c.follows_notes.then_some(cid))
-                        .collect();
-                    for cid in followers {
-                        self.send_to_client(cid, &msg);
-                    }
-                }
-                if let Some(token) = pane.pty_token {
-                    self.loop_handle.remove(token);
-                }
-                if let Some(token) = pane.stall_timer {
-                    self.loop_handle.remove(token);
-                }
-                let st = pane.pty.try_reap();
-                if let Some(unreaped) = pane.pty.terminate_and_take_unreaped_pid() {
-                    self.reap_pids.push(unreaped);
-                }
-                st
-            } else {
-                None
-            };
+            let exit_status = self.teardown_pane(pid).and_then(|(_, status)| status);
             self.emit_event_raw(
                 Some((session_id, session_name.clone(), session_hidden)),
                 || WireEventKind::PaneExited {
@@ -15084,5 +15044,120 @@ mod tests {
             } => assert!(message.contains("exited"), "{message}"),
             other => panic!("expected Error reply on pane exit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn killing_a_session_answers_everyone_waiting_on_its_panes() {
+        use iskra_proto::WirePaneMethod;
+
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let new_session = |name: &str| ClientMsg::NewSession {
+            name: name.to_string(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            command: vec!["/bin/sh".to_string()],
+            pinned: true,
+            hidden: false,
+        };
+        let ServerMsg::PaneCreated { pane, .. } = rpc(&mut ctl, &new_session("doomed")) else {
+            panic!("expected PaneCreated");
+        };
+        // The daemon goes on after the kill.
+        assert!(matches!(
+            rpc(&mut ctl, &new_session("other")),
+            ServerMsg::PaneCreated { .. }
+        ));
+
+        // A program that serves a method of the pane, and a call it has not answered.
+        let mut provider = srv.connect();
+        let register = ClientMsg::Request {
+            id: RequestId(1),
+            request: WireRequest::RegisterPaneMethods {
+                pane,
+                methods: vec![WirePaneMethod {
+                    name: "ping".to_string(),
+                    description: None,
+                    params_schema: None,
+                }],
+            },
+        };
+        assert!(matches!(
+            rpc(&mut provider, &register),
+            ServerMsg::Reply {
+                reply: WireReply::Ok,
+                ..
+            }
+        ));
+        let mut caller = srv.connect();
+        let call = ClientMsg::Request {
+            id: RequestId(2),
+            request: WireRequest::CallPaneMethod {
+                pane,
+                method: "ping".to_string(),
+                params_json: "null".to_string(),
+            },
+        };
+        write_frame_blocking(&mut caller, &call).unwrap();
+        assert!(matches!(
+            read_frame_blocking::<_, ServerMsg>(&mut provider).unwrap(),
+            Some(ServerMsg::PaneRpcRequest { .. })
+        ));
+
+        // Someone waiting for the pane's agent to answer a mail.
+        let mut waiter = srv.connect();
+        let mail = ClientMsg::Request {
+            id: RequestId(3),
+            request: WireRequest::SendMail {
+                from_pane: None,
+                from_app: None,
+                to_pane: Some(pane),
+                kind: WireMailKind::Question,
+                subject: None,
+                body: "passed?".to_string(),
+                reply_to: None,
+                deliver_to_pty: false,
+            },
+        };
+        let ServerMsg::Reply {
+            reply: WireReply::MailSent(sent),
+            ..
+        } = rpc(&mut ctl, &mail)
+        else {
+            panic!("expected MailSent");
+        };
+        let sent = sent.id;
+        write_frame_blocking(&mut waiter, &ClientMsg::WaitMailReply { id: sent }).unwrap();
+        // Its answer shows that the server has read the wait before the kill is sent.
+        assert!(matches!(
+            rpc(&mut waiter, &ClientMsg::ListSessions),
+            ServerMsg::Sessions(_)
+        ));
+
+        let kill = ClientMsg::KillSession {
+            target: "doomed".to_string(),
+        };
+        assert_eq!(rpc(&mut ctl, &kill), ServerMsg::Ok);
+
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut provider).unwrap(),
+            Some(ServerMsg::PaneRpcEnded { pane })
+        );
+        match read_frame_blocking::<_, ServerMsg>(&mut caller).unwrap() {
+            Some(ServerMsg::Reply {
+                id: RequestId(2),
+                reply: WireReply::Error { message },
+            }) => assert!(message.contains("exited"), "{message}"),
+            other => panic!("expected an error reply, got {other:?}"),
+        }
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap(),
+            Some(ServerMsg::MailReply {
+                id: sent,
+                reply: None,
+                gone: true,
+            })
+        );
     }
 }
