@@ -42,4 +42,5 @@ When supervising several agents in parallel, users need one place to triage ever
 - **Non-interrupting human-in-the-loop:** agents can ask structured questions with `iskra ask-human` without hijacking focus; answers from the GUI Inbox are structurally marked `verified: true`.
 - **Safe inter-agent communication:** `iskra mail send` and `iskra mail ask` never clobber a permission prompt, preserve message history in the daemon, and automatically deliver once the target agent leaves `waiting`.
 - **No daemon bloat or blocking I/O:** all state is bounded in memory inside `InboxStore`, adheres to ADR-0017 (panic-free daemon), and adds only one branch on the status-change path when no mail is queued.
+- **The Inbox always fits in one message** *(amended 2026-12-26)*: message bodies together hold at most 8 MiB, the oldest going first, and a question with its options at most what one question may.
 - **Wire version bump:** `PROTOCOL_VERSION` bumped from 45 to 46 (preserving the frozen `Hello`/`Inventory`/`Error` prefix and `ServerMsg::ImageData` index).

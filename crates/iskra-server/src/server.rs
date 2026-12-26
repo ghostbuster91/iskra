@@ -14000,6 +14000,50 @@ mod tests {
     }
 
     #[test]
+    fn a_full_mailbox_can_still_be_read() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        for _ in 0..140 {
+            let sent = rpc(
+                &mut ctl,
+                &ClientMsg::Request {
+                    id: RequestId(1),
+                    request: WireRequest::SendMail {
+                        from_pane: None,
+                        from_app: None,
+                        to_pane: None,
+                        kind: WireMailKind::Message,
+                        subject: None,
+                        body: "x".repeat(crate::inbox::MAX_MAIL_BODY_BYTES),
+                        reply_to: None,
+                        deliver_to_pty: false,
+                    },
+                },
+            );
+            assert!(
+                matches!(&sent, ServerMsg::Reply { reply, .. } if !matches!(reply, WireReply::Error { .. })),
+                "{}",
+                sent.name()
+            );
+        }
+        let reply = rpc(
+            &mut ctl,
+            &ClientMsg::Request {
+                id: RequestId(2),
+                request: WireRequest::QueryInbox,
+            },
+        );
+        let ServerMsg::Reply {
+            reply: WireReply::Inbox(inbox),
+            ..
+        } = reply
+        else {
+            panic!("expected the Inbox, got {}", reply.name());
+        };
+        assert_eq!(inbox.mail.len(), 32);
+    }
+
+    #[test]
     fn an_answer_that_is_too_large_is_an_error_not_the_end() {
         let huge = WireReply::ExtractedText {
             pane: PaneId(1),

@@ -16,6 +16,9 @@ pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 pub const MAX_MAIL_MESSAGES: usize = 512;
 pub const MAX_MAIL_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_MAIL_SUBJECT_BYTES: usize = 512;
+/// All bodies together. The Inbox and `mail list` send every message in one frame, which holds at
+/// most 32 MiB, along with the questions (up to 16 MiB).
+pub const MAX_MAIL_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// A queued human question together with the requesting client waiting for its answer.
 #[derive(Debug, Clone)]
@@ -115,9 +118,15 @@ impl InboxStore {
         if question.is_empty() {
             return Err("question cannot be empty".to_string());
         }
-        if question.len() > MAX_QUESTION_BYTES {
+        let option_bytes = |o: &WirePickOption| {
+            o.value.len() + o.label.len() + o.detail.as_ref().map_or(0, String::len)
+        };
+        let bytes = question.len()
+            + req.app.as_ref().map_or(0, String::len)
+            + req.options.iter().map(option_bytes).sum::<usize>();
+        if bytes > MAX_QUESTION_BYTES {
             return Err(format!(
-                "question exceeds maximum of {MAX_QUESTION_BYTES} bytes"
+                "question and its options exceed the maximum of {MAX_QUESTION_BYTES} bytes"
             ));
         }
         let title = req
@@ -260,7 +269,10 @@ impl InboxStore {
         {
             return Err(format!("mail {} not found", reply_id.0));
         }
-        if self.mail.len() >= MAX_MAIL_MESSAGES {
+        let mut stored: usize = self.mail.iter().map(|m| m.body.len()).sum();
+        while self.mail.len() >= MAX_MAIL_MESSAGES
+            || (stored + req.body.len() > MAX_MAIL_TOTAL_BYTES && !self.mail.is_empty())
+        {
             // Evict the oldest dismissed message first, then read, then oldest non-pending, else oldest.
             let victim = self
                 .mail
@@ -278,6 +290,7 @@ impl InboxStore {
                 })
                 .unwrap_or(0);
             let evicted = self.mail.remove(victim);
+            stored -= evicted.body.len();
             if matches!(evicted.delivery, WireMailDelivery::Pending) {
                 self.pending_delivery_count = self.pending_delivery_count.saturating_sub(1);
             }
