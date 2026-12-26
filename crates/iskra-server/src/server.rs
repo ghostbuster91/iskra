@@ -21,6 +21,7 @@ use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationTok
 use iskra_config::{Config, ConfigFormat, NewTabCwd, ServerSettings};
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
+use iskra_proto::log_line;
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
     AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot, MailId,
@@ -751,11 +752,11 @@ struct ServerState {
 /// `ISKRA_DEBUG_IPC` line for a message the server sent.
 fn log_sent(client_id: ClientId, msg: &ServerMsg, len: usize) {
     match msg.debug_detail() {
-        Some(detail) => eprintln!(
+        Some(detail) => log_line!(
             "[iskra:ipc] srv client={client_id} send {} bytes={len} {detail}",
             msg.name()
         ),
-        None => eprintln!(
+        None => log_line!(
             "[iskra:ipc] srv client={client_id} send {} bytes={len}",
             msg.name()
         ),
@@ -785,7 +786,7 @@ impl ServerState {
             // The daemon never runs Lua (ADR-0022): the client that evaluates it sends its
             // settings with `ApplyServerConfig`.
             Some(path) if ConfigFormat::of(path) == ConfigFormat::Lua => {
-                eprintln!(
+                log_line!(
                     "iskra-server: {} is evaluated by iskra-gui and `iskra`, which send its \
                      settings here; defaults apply until then",
                     path.display()
@@ -795,12 +796,12 @@ impl ServerState {
             Some(path) => match Config::load_from_path(path) {
                 Ok((c, warnings)) => {
                     for w in warnings {
-                        eprintln!("iskra-server config warning ({}): {w}", path.display());
+                        log_line!("iskra-server config warning ({}): {w}", path.display());
                     }
                     c
                 }
                 Err(err) => {
-                    eprintln!("iskra-server config error ({}): {err}", path.display());
+                    log_line!("iskra-server config error ({}): {err}", path.display());
                     Config::default()
                 }
             },
@@ -927,7 +928,7 @@ impl ServerState {
             },
         );
         if self.debug_ipc.enabled() {
-            eprintln!("[iskra:ipc] srv client={client_id} connected");
+            log_line!("[iskra:ipc] srv client={client_id} connected");
         }
         Ok(())
     }
@@ -981,14 +982,14 @@ impl ServerState {
                 let debug_ipc = self.debug_ipc;
                 if debug_ipc.enabled() && debug_ipc.logs(msg.is_high_frequency()) {
                     if matches!(msg, ClientMsg::RespondUiPrompt { .. }) {
-                        eprintln!("[iskra:ipc] srv client={client_id} recv {}", msg.name());
+                        log_line!("[iskra:ipc] srv client={client_id} recv {}", msg.name());
                     } else if let Some(detail) = msg.debug_detail() {
-                        eprintln!(
+                        log_line!(
                             "[iskra:ipc] srv client={client_id} recv {} bytes={len} {detail}",
                             msg.name()
                         );
                     } else {
-                        eprintln!(
+                        log_line!(
                             "[iskra:ipc] srv client={client_id} recv {} bytes={len}",
                             msg.name()
                         );
@@ -1014,7 +1015,7 @@ impl ServerState {
 
     fn disconnect_client(&mut self, client_id: ClientId, reason: &str) {
         if self.debug_ipc.enabled() && self.clients.contains_key(&client_id) {
-            eprintln!("[iskra:ipc] srv client={client_id} disconnected reason={reason:?}");
+            log_line!("[iskra:ipc] srv client={client_id} disconnected reason={reason:?}");
         }
         self.waiters.retain(|w| w.client_id != client_id);
         self.cancel_ui_prompts_for_client(client_id, false);
@@ -1744,7 +1745,7 @@ impl ServerState {
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.frame_interval = Some(frame_interval_for_refresh(millihertz));
                     if self.debug_render {
-                        eprintln!(
+                        log_line!(
                             "[iskra:srv] client={} display refresh={:.2}Hz frame_interval={:?}",
                             client_id,
                             f64::from(millihertz) / 1000.0,
@@ -1887,7 +1888,7 @@ impl ServerState {
             ClientMsg::JumpPrompt { pane, delta } => {
                 let moved = self.scroll_client_view(client_id, pane, ScrollTo::Stop(delta));
                 if self.debug_osc {
-                    eprintln!(
+                    log_line!(
                         "[iskra:osc] pane={} jump_prompt delta={delta} moved={moved}",
                         pane.0
                     );
@@ -1902,7 +1903,7 @@ impl ServerState {
                 if let Some(p) = self.panes.get(&pane) {
                     let (range, text, turn) = resolve_block(p, at_row, yank, source);
                     if self.debug_osc {
-                        eprintln!(
+                        log_line!(
                             "[iskra:osc] pane={} query_output at_row={at_row:?} yank={yank} source={source:?} turn={} range={range:?} bytes={}",
                             pane.0,
                             turn.is_some(),
@@ -1946,7 +1947,7 @@ impl ServerState {
                     None => p.terminal.hyperlink_at_viewport(col, row),
                 });
                 if self.debug_osc {
-                    eprintln!(
+                    log_line!(
                         "[iskra:osc] pane={} osc8 query ({row},{col}) open={open} uri={uri:?}",
                         pane.0
                     );
@@ -1970,7 +1971,7 @@ impl ServerState {
                     if self.debug_render {
                         let rtt = sent_at.elapsed().as_secs_f64() * 1000.0;
                         if rtt >= 10.0 {
-                            eprintln!(
+                            log_line!(
                                 "[iskra:srv] +{}ms ack seq={seq} rtt={rtt:.2}ms",
                                 self.start_time.elapsed().as_millis()
                             );
@@ -2980,7 +2981,7 @@ impl ServerState {
                 match Config::load_from_path(&path) {
                     Ok((cfg, warnings)) => {
                         for w in warnings {
-                            eprintln!("iskra-server config warning ({}): {w}", path.display());
+                            log_line!("iskra-server config warning ({}): {w}", path.display());
                         }
                         self.apply_server_settings(cfg.server_settings());
                         self.announce_config_reloaded();
@@ -5551,7 +5552,7 @@ impl ServerState {
             match ev {
                 TerminalEvent::PwdChanged(pwd) => {
                     if self.debug_osc {
-                        eprintln!("[iskra:osc] pane={} osc7 pwd={pwd:?}", pane_id.0);
+                        log_line!("[iskra:osc] pane={} osc7 pwd={pwd:?}", pane_id.0);
                     }
                     let changed = if let Some(pane) = self.panes.get_mut(&pane_id) {
                         let diff = pane.pwd != pwd;
@@ -5574,7 +5575,7 @@ impl ServerState {
                 }
                 TerminalEvent::ClipboardWrite { location, text } => {
                     if self.debug_osc {
-                        eprintln!(
+                        log_line!(
                             "[iskra:osc] pane={} osc52 clipboard location={location:?} bytes={}",
                             pane_id.0,
                             text.len()
@@ -5596,7 +5597,7 @@ impl ServerState {
                 }
                 TerminalEvent::DesktopNotification { title, body } => {
                     if self.debug_osc {
-                        eprintln!(
+                        log_line!(
                             "[iskra:osc] pane={} notification title={title:?} body={body:?}",
                             pane_id.0
                         );
@@ -5619,9 +5620,11 @@ impl ServerState {
                 }
                 TerminalEvent::ProgressReport(report) => {
                     if self.debug_osc {
-                        eprintln!(
+                        log_line!(
                             "[iskra:osc] pane={} osc9;4 progress state={:?} pct={:?}",
-                            pane_id.0, report.state, report.progress
+                            pane_id.0,
+                            report.state,
+                            report.progress
                         );
                     }
                     let wire_state = progress_state_to_wire(report.state);
@@ -5643,7 +5646,7 @@ impl ServerState {
                 }
                 TerminalEvent::Bell => {
                     if self.debug_osc {
-                        eprintln!("[iskra:osc] pane={} bell", pane_id.0);
+                        log_line!("[iskra:osc] pane={} bell", pane_id.0);
                     }
                     self.emit_session_event(session_id, || WireEventKind::PaneBell {
                         tab: tab_id,
@@ -5669,7 +5672,7 @@ impl ServerState {
                         .and_then(|p| p.command_started.take())
                         .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
                     if self.debug_osc {
-                        eprintln!(
+                        log_line!(
                             "[iskra:osc] pane={} osc133 command_finished exit_code={exit_code:?} duration_ms={duration_ms:?}",
                             pane_id.0
                         );
@@ -5720,7 +5723,7 @@ impl ServerState {
                     let wire_kind = rep.kind.map(blocked_kind_to_wire);
                     let message = rep.message.unwrap_or_default();
                     if self.debug_osc {
-                        eprintln!(
+                        log_line!(
                             "[iskra:osc] pane={} osc7501 id={:?} state={:?} kind={:?} progress={:?} app={:?} title={:?} msg={message:?}",
                             pane_id.0,
                             rep.id,
@@ -5953,7 +5956,7 @@ impl ServerState {
             return;
         };
         if debug && !matches!(msg, TurnMessage::Data { .. }) {
-            eprintln!("[iskra:osc] pane={} osc7502 {msg:?}", pane_id.0);
+            log_line!("[iskra:osc] pane={} osc7502 {msg:?}", pane_id.0);
         }
         let mut released = Vec::new();
         let turns = p.turns.get_or_insert_with(Default::default);
@@ -5994,7 +5997,7 @@ impl ServerState {
             return;
         };
         if self.debug_osc {
-            eprintln!(
+            log_line!(
                 "[iskra:osc] pane={} set_turn {}",
                 pane_id.0,
                 match &op {
@@ -6061,7 +6064,7 @@ impl ServerState {
         };
         let (sid, tab) = (p.session_id, p.tab_id);
         if self.debug_osc {
-            eprintln!("[iskra:osc] pane={} turn finished bytes={bytes}", pane_id.0);
+            log_line!("[iskra:osc] pane={} turn finished bytes={bytes}", pane_id.0);
         }
         if let Some(meta) = meta {
             self.emit_session_event(sid, || WireEventKind::AgentTurnFinished {
@@ -7126,7 +7129,7 @@ impl ServerState {
         if stats.msgs > 0
             && let Some(t0) = t0
         {
-            eprintln!(
+            log_line!(
                 "[iskra:srv] +{}ms pane={} kitty msgs={} image_bytes={} wire_bytes={} enqueue={:.2}ms",
                 self.start_time.elapsed().as_millis(),
                 pane_id.0,
@@ -7442,7 +7445,7 @@ impl ServerState {
                     .dirty_since
                     .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                     .unwrap_or(0.0);
-                eprintln!(
+                log_line!(
                     "[iskra:srv] +{}ms seq={seq} pane={} pty={}B({}rd) vt={:.2}ms snap={sms:.2}ms wait={wait_ms:.2}ms rows={dirty_rows}/{total_rows} runs={run_count} keys={} sync_def={} pty_q={}",
                     self.start_time.elapsed().as_millis(),
                     pane_id.0,

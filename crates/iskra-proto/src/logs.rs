@@ -218,6 +218,20 @@ pub fn announce(program: &str) {
     );
 }
 
+/// `eprintln!` for the daemon: a line that cannot be written (a full disk, a terminal that has gone)
+/// is lost, where `eprintln!` would panic and end every session.
+#[macro_export]
+macro_rules! log_line {
+    ($($arg:tt)*) => {
+        $crate::logs::write_line(&mut ::std::io::stderr().lock(), ::std::format_args!($($arg)*))
+    };
+}
+
+/// What [`log_line!`](crate::log_line) does, for any writer.
+pub fn write_line(out: &mut impl Write, line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(out, "{line}");
+}
+
 /// Replace the panic hook with one that writes a dated report and a backtrace to `stderr`,
 /// and appends the same report to `also` (for a process whose `stderr` is not its log).
 ///
@@ -532,5 +546,17 @@ mod tests {
         assert!(status.success(), "the child failed an assertion");
         let content = std::fs::read_to_string(tmp.0.join("gui.log")).unwrap();
         assert_eq!(content, "after closed stderr\n");
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_written_is_lost() {
+        let mut full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        write_line(&mut full, format_args!("no {}", "room"));
+        let mut out = Vec::new();
+        write_line(&mut out, format_args!("a {}", 1));
+        assert_eq!(out, b"a 1\n");
     }
 }

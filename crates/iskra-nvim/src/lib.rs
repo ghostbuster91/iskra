@@ -14,7 +14,8 @@
     clippy::panic,
     clippy::todo,
     clippy::unimplemented,
-    clippy::unreachable
+    clippy::unreachable,
+    clippy::print_stderr
 )]
 
 use std::io::{self, Read, Write};

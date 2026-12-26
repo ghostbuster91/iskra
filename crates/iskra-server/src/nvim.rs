@@ -75,7 +75,7 @@ pub fn run_open_in_editor(req: &OpenInEditorRequest) -> Option<OpenTarget> {
                 Ok(()) => return Some(OpenTarget::Editor(cand.pane)),
                 Err(e) => {
                     if req.debug_osc {
-                        eprintln!("[iskra:nvim] {}: {e}", socket.display());
+                        iskra_proto::log_line!("[iskra:nvim] {}: {e}", socket.display());
                     }
                 }
             }

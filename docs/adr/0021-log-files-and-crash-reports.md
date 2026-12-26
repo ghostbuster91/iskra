@@ -76,10 +76,9 @@ No wire change.
 - **A fatal signal leaves no report.** A segfault or abort inside `libghostty-vt` is not a panic;
   the log ends without a panic block, and the evidence is the core dump
   (`coredumpctl list iskra-server`). A signal handler that writes a line is possible later.
-- **`eprintln!` in the daemon can still panic** if writing to the log fails (a full disk). The
-  log file removes the common case, a `stderr` that was a closed terminal, but the daemon-linked
-  crates still use `eprintln!`. Replacing it with a write that ignores failure, and denying
-  `clippy::print_stderr` there, would close this.
+- **A log line that cannot be written is lost** (a full disk). *Amended 2026-12-26:* `eprintln!`
+  panics then, which would end every session, so the daemon-linked crates use
+  `iskra_proto::log_line!` and deny `clippy::print_stderr`.
 - Daemon debug output (`ISKRA_DEBUG_OSC`, `ISKRA_DEBUG_IPC`, the server half of
   `ISKRA_DEBUG_RENDER`) now lands in the daemon's log when the GUI started it. Follow the file, run
   `iskra-server` by hand, or set `ISKRA_LOG=stderr`.

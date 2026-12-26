@@ -6,7 +6,8 @@
     clippy::panic,
     clippy::todo,
     clippy::unimplemented,
-    clippy::unreachable
+    clippy::unreachable,
+    clippy::print_stderr
 )]
 
 use std::path::PathBuf;
@@ -54,7 +55,7 @@ fn main() {
         ..ServerOptions::from_env()
     };
     if let Err(e) = run_server_with_options(&path, shutdown, options) {
-        eprintln!("iskra-server error: {e}");
+        iskra_proto::log_line!("iskra-server error: {e}");
         std::process::exit(1);
     }
 }

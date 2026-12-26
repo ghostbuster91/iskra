@@ -8,7 +8,8 @@
     clippy::panic,
     clippy::todo,
     clippy::unimplemented,
-    clippy::unreachable
+    clippy::unreachable,
+    clippy::print_stderr
 )]
 
 pub mod convert;

@@ -11,7 +11,8 @@
     clippy::panic,
     clippy::todo,
     clippy::unimplemented,
-    clippy::unreachable
+    clippy::unreachable,
+    clippy::print_stderr
 )]
 
 mod ffi;
