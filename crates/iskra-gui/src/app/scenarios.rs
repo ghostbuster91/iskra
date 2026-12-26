@@ -4066,6 +4066,63 @@ return {
 }
 
 #[test]
+fn a_held_key_does_its_work_once_and_reaches_nothing_it_opened_or_uncovered() {
+    let mut h =
+        Harness::start("a_held_key_does_its_work_once_and_reaches_nothing_it_opened_or_uncovered");
+    h.wait_prompt();
+    let query = |core: &super::AppCore| match &core.modal.as_ref()?.kind {
+        ModalKind::Pick(pick) => Some(pick.field.value.clone()),
+        ModalKind::Input(_) => None,
+    };
+
+    // The key that opens a dialog is not typed into it, and one pressed there repeats as usual.
+    h.key("ctrl+b");
+    h.hold_key(":");
+    assert_eq!(query(h.core()).as_deref(), Some(""));
+    h.hold_key(":");
+    assert_eq!(query(h.core()).as_deref(), Some(":::::"));
+    h.key("escape");
+
+    // A half-written command stays that way: neither the Enter that picks an entry of the palette
+    // nor the `q` that leaves copy mode goes on into the shell.
+    h.type_text("echo not-run");
+    h.key("ctrl+b");
+    h.key(":");
+    h.type_text("toggle sidebar");
+    h.hold_key("enter");
+    assert!(h.core().modal.is_none() && h.core().sidebar.open);
+    h.key("ctrl+b");
+    h.key("[");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.hold_key("q");
+    assert!(h.core().copy_mode.is_none());
+    h.type_text("-yet\n");
+    h.wait_line("not-run-yet");
+}
+
+#[test]
+fn a_paste_into_the_open_search_is_searched_for_and_not_run() {
+    let mut h = Harness::start("a_paste_into_the_open_search_is_searched_for_and_not_run");
+    h.wait_prompt();
+    h.type_text("echo need''le\n");
+    h.wait_line("needle");
+    h.copy_elsewhere(crate::pasted::Pasted::Text(
+        "eedle\necho was-run\n".to_string(),
+    ));
+    h.key("ctrl+shift+f");
+    h.type_text("n");
+    h.key("ctrl+shift+v");
+    h.wait_until("the match", |core, _| {
+        let search = &core.copy_mode.as_ref()?.search;
+        (search.editing && search.query == "needle" && search.matches.len() == 1).then_some(())
+    });
+    h.key("escape");
+    h.type_text("echo the-end\n");
+    h.wait_line("the-end");
+    assert!(!h.screen().contains("was-run"));
+}
+
+#[test]
 fn a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported() {
     let mut h =
         Harness::start("a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported");

@@ -21,7 +21,7 @@ Keys other than the letters `a` to `z` and digits go by these names, in `leader`
 | `Alt+1` - `Alt+9`, `Alt+0` | Go to Tab Slot 1 - 10 (creates it if empty) |
 | `Alt+Left/Right/Up/Down` | Focus Pane Left / Right / Up / Down |
 | `Ctrl+Left/Right/Up/Down` | Resize Pane |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste (files copied in a file manager are pasted as their paths) |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste (files copied in a file manager are pasted as their paths; into an open search, the first line) |
 | `Ctrl+Shift+F` | Search Scrollback |
 | `Ctrl+Shift+X` | Vi Copy Mode |
 | `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |

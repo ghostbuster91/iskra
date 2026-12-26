@@ -310,6 +310,12 @@ impl KeyDispatcher {
         self.swallow_releases.insert(key);
     }
 
+    /// Whether the press of `key`, still held, did something of the window's own. Its repeats are
+    /// not for whatever has the keyboard since.
+    pub fn is_taken(&self, key: Key) -> bool {
+        self.swallow_releases.contains(&key)
+    }
+
     /// Clear any pending swallowed key-release for `key` (used when a modal consumes
     /// the release of the key that opened it).
     pub fn clear_swallowed_release(&mut self, key: Key) {
@@ -385,6 +391,10 @@ impl KeyDispatcher {
             }
             return KeyDisposition::Forward;
         }
+        if action == WireKeyAction::Press {
+            // A release that never came, as when the window lost the focus.
+            self.swallow_releases.remove(&key);
+        }
 
         // Leader mode (prefix key already pressed).
         if self.leader_active {
@@ -453,6 +463,11 @@ impl KeyDispatcher {
         if let Some(local) = check_direct_action(key, mods) {
             self.swallow_releases.insert(key);
             return KeyDisposition::Action(local);
+        }
+
+        // The program was not told of the press, as of an Enter that closed a prompt.
+        if action == WireKeyAction::Repeat && self.swallow_releases.contains(&key) {
+            return KeyDisposition::Consumed { redraw: false };
         }
 
         KeyDisposition::Forward

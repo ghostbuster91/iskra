@@ -53,6 +53,9 @@ pub struct SearchState {
     pub truncated: bool,
 }
 
+/// The longest scrollback search, in characters.
+const MAX_QUERY_CHARS: usize = 128;
+
 /// Side effect emitted by `CopyMode::handle_key` for `App` to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyCommand {
@@ -1123,22 +1126,35 @@ impl CopyMode {
                     && !mods.logo
                     && let Some(s) = utf8
                 {
-                    let mut added = false;
-                    for ch in s.chars() {
-                        if !ch.is_control() && self.search.query.chars().count() < 128 {
-                            self.search.query.push(ch);
-                            added = true;
-                        }
-                    }
-                    if added {
-                        return CopyCommand::SearchScrollback {
-                            query: self.search.query.clone(),
-                            around: self.search.origin,
-                        };
-                    }
+                    return self.type_into_search(s);
                 }
                 CopyCommand::None
             }
+        }
+    }
+
+    /// Whether typed text goes into the search prompt.
+    pub fn takes_search_text(&self) -> bool {
+        self.search.editing && self.flash.is_none()
+    }
+
+    /// Add the first line of `text` to the query, which is one line.
+    pub fn paste_into_search(&mut self, text: &str) -> CopyCommand {
+        self.type_into_search(text.lines().next().unwrap_or_default())
+    }
+
+    fn type_into_search(&mut self, text: &str) -> CopyCommand {
+        let room = MAX_QUERY_CHARS.saturating_sub(self.search.query.chars().count());
+        let before = self.search.query.len();
+        self.search
+            .query
+            .extend(text.chars().filter(|ch| !ch.is_control()).take(room));
+        if self.search.query.len() == before {
+            return CopyCommand::None;
+        }
+        CopyCommand::SearchScrollback {
+            query: self.search.query.clone(),
+            around: self.search.origin,
         }
     }
 

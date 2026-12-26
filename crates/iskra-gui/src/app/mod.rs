@@ -193,6 +193,18 @@ pub struct WindowOverride {
     pub shader: Option<Option<String>>,
 }
 
+/// Something open in the window that takes every key ([`AppCore::keyboard_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardOwner {
+    Overlay,
+    Modal,
+    Inbox,
+    RenameTab,
+    PanePick,
+    /// The session switcher, or a prompt in the docked sidebar.
+    Sidebar,
+}
+
 /// How long a command ran, as a notification says it: `450ms`, `45s`, `2m 05s`, `1h 03m`.
 pub fn duration_label(d: Duration) -> String {
     let secs = d.as_secs();
@@ -6218,6 +6230,25 @@ impl AppCore {
         }
     }
 
+    /// What takes every key now, bindings included; `None` when they go by the bindings.
+    fn keyboard_owner(&self) -> Option<KeyboardOwner> {
+        let sidebar_prompt = self.sidebar.dock_focused()
+            && (self.sidebar.replying.is_some() || self.sidebar.filtering);
+        [
+            (self.show_overlay, KeyboardOwner::Overlay),
+            (self.modal.is_some(), KeyboardOwner::Modal),
+            (self.inbox.is_some(), KeyboardOwner::Inbox),
+            (self.rename_tab.is_some(), KeyboardOwner::RenameTab),
+            (self.pane_pick.is_some(), KeyboardOwner::PanePick),
+            (
+                self.sidebar.switcher_open() || sidebar_prompt,
+                KeyboardOwner::Sidebar,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(open, owner)| open.then_some(owner))
+    }
+
     pub fn handle_key_tagged(&mut self, event: KeyInput, action: WireKeyAction, tag: &str) {
         if action != WireKeyAction::Release && !is_modifier_key(event.key) {
             let m = &self.modifiers;
@@ -6226,34 +6257,22 @@ impl AppCore {
             let ends = matches!(event.key, Key::Enter | Key::NumpadEnter | Key::Escape);
             self.typed_at = (types && text && !ends).then(Instant::now);
         }
-        if self.show_overlay {
-            self.handle_overlay_key(&event, action);
-            return;
-        }
-        if self.modal.is_some() {
-            self.handle_modal_key(&event, action);
-            return;
-        }
-        if self.inbox.is_some() {
-            self.handle_inbox_key(&event, action);
-            return;
-        }
-        if self.rename_tab.is_some() {
-            self.handle_rename_key(&event, action);
-            return;
-        }
-        if self.pane_pick.is_some() {
-            self.handle_pane_pick_key(&event, action);
-            return;
-        }
-        if self.sidebar.switcher_open() {
-            self.handle_sidebar_key(&event, action);
-            return;
-        }
-        if self.sidebar.dock_focused()
-            && (self.sidebar.replying.is_some() || self.sidebar.filtering)
-        {
-            self.handle_sidebar_key(&event, action);
+        if let Some(owner) = self.keyboard_owner() {
+            match action {
+                // A release that never came, as when the window lost the focus.
+                WireKeyAction::Press => self.keys.clear_swallowed_release(event.key),
+                // The key that opened it is still held.
+                WireKeyAction::Repeat if self.keys.is_taken(event.key) => return,
+                WireKeyAction::Repeat | WireKeyAction::Release => {}
+            }
+            match owner {
+                KeyboardOwner::Overlay => self.handle_overlay_key(&event, action),
+                KeyboardOwner::Modal => self.handle_modal_key(&event, action),
+                KeyboardOwner::Inbox => self.handle_inbox_key(&event, action),
+                KeyboardOwner::RenameTab => self.handle_rename_key(&event, action),
+                KeyboardOwner::PanePick => self.handle_pane_pick_key(&event, action),
+                KeyboardOwner::Sidebar => self.handle_sidebar_key(&event, action),
+            }
             return;
         }
         let was_leader = self.keys.is_leader_active();
@@ -7450,6 +7469,15 @@ impl AppCore {
         if !self.has_live_session() {
             return;
         }
+        if self
+            .copy_mode
+            .as_ref()
+            .is_some_and(CopyMode::takes_search_text)
+        {
+            self.effects
+                .push(PlatformEffect::RequestPaste(PasteTarget::Search));
+            return;
+        }
         if let Some(pane) = self.focused_pane {
             if self.copy_mode.take().is_some() {
                 self.mouse_drag = None;
@@ -7469,7 +7497,7 @@ impl AppCore {
     pub fn on_paste(&mut self, target: PasteTarget, pasted: Pasted) {
         let server = match target {
             PasteTarget::Pane(server, _) => server,
-            PasteTarget::Modal => self.servers.shown,
+            PasteTarget::Modal | PasteTarget::Search => self.servers.shown,
         };
         let host = self.servers.get(server).and_then(|s| s.host.clone());
         let image = matches!(pasted, Pasted::Image(_));
@@ -7559,6 +7587,18 @@ impl AppCore {
                     self.request_redraw();
                 }
                 taken
+            }
+            PasteTarget::Search => {
+                let Some((pane, cmd)) = self
+                    .copy_mode
+                    .as_mut()
+                    .filter(|cm| cm.takes_search_text())
+                    .map(|cm| (cm.pane, cm.paste_into_search(&text)))
+                else {
+                    return false;
+                };
+                self.execute_copy_command(pane, cmd);
+                true
             }
         }
     }

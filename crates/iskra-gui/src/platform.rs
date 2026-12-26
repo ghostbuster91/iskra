@@ -111,6 +111,8 @@ pub enum PasteTarget {
     Pane(ServerId, PaneId),
     /// The text field of the open modal.
     Modal,
+    /// The query of the open scrollback search.
+    Search,
 }
 
 impl PasteTarget {
@@ -118,7 +120,7 @@ impl PasteTarget {
     pub fn max_bytes(self) -> usize {
         match self {
             PasteTarget::Pane(..) => 16 * 1024 * 1024,
-            PasteTarget::Modal => 64 * 1024,
+            PasteTarget::Modal | PasteTarget::Search => 64 * 1024,
         }
     }
 }

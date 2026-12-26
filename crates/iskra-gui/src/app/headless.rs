@@ -622,6 +622,22 @@ impl Harness {
         self.pump();
     }
 
+    /// [`Self::key`], held long enough for the keyboard to repeat it.
+    pub fn hold_key(&mut self, chord: &str) {
+        let _ = writeln!(self.transcript, "hold {chord}");
+        let (mods, key, utf8) = parse_chord(chord);
+        let repeat = WireKeyAction::Repeat;
+        self.press_as(
+            mods,
+            key,
+            utf8,
+            &[WireKeyAction::Press, repeat, repeat, repeat],
+        );
+        self.pump();
+        self.press_as(mods, key, utf8, &[repeat, WireKeyAction::Release]);
+        self.pump();
+    }
+
     /// Press `chords` one after another before the loop turns once: a user faster than any
     /// server's answer.
     pub fn keys_in_one_turn(&mut self, chords: &[&str]) {
@@ -930,6 +946,15 @@ impl Harness {
     /// modifier is a key of its own, pressed before the modifier state that includes it and
     /// released before the state that drops it.
     fn press(&mut self, mods: InputMods, key: Key, ch: Option<char>) {
+        self.press_as(
+            mods,
+            key,
+            ch,
+            &[WireKeyAction::Press, WireKeyAction::Release],
+        );
+    }
+
+    fn press_as(&mut self, mods: InputMods, key: Key, ch: Option<char>, actions: &[WireKeyAction]) {
         // Each held modifier's key, and the modifier state once it is down.
         let mut held: Vec<(Key, InputMods)> = Vec::new();
         let mut state = InputMods::default();
@@ -954,7 +979,7 @@ impl Harness {
             core.handle_key_tagged(modifier_key(modifier), WireKeyAction::Press, "(headless)");
             core.on_modifiers(down);
         }
-        for action in [WireKeyAction::Press, WireKeyAction::Release] {
+        for &action in actions {
             let input = KeyInput::new(key, ch, ch.map(String::from));
             core.handle_key_tagged(input, action, "(headless)");
         }
