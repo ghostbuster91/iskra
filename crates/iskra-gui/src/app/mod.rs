@@ -548,7 +548,7 @@ pub struct AppCore {
     pub copy_mode_focus_pending: Option<PaneId>,
     /// Requests sent as `ClientMsg::Request`, by id, until their `ServerMsg::Reply` arrives.
     pub pending_requests: HashMap<RequestId, PendingRequest>,
-    pub next_request_id: u64,
+    pub next_request_id: u32,
     /// Opens on their way, by id (ADR-0031).
     open_flows: HashMap<u64, open::OpenFlow>,
     next_open_flow: u64,
@@ -3707,7 +3707,7 @@ impl AppCore {
                 };
                 self.execute_copy_command(pane, cmd);
             }
-            ServerMsg::Reply { id, reply } => self.handle_reply(id, reply),
+            ServerMsg::Reply { id, reply } => self.handle_reply(from, id, reply),
             ServerMsg::CommandOutputRange {
                 pane, text, turn, ..
             } if self
@@ -4226,8 +4226,7 @@ impl AppCore {
     /// [`Self::request`] to `server`. Request ids are unique in the window, so the reply finds
     /// `pending` whichever server is shown by then (ADR-0029, point 11).
     pub fn request_on(&mut self, server: ServerId, request: WireRequest, pending: PendingRequest) {
-        let id = RequestId(self.next_request_id);
-        self.next_request_id += 1;
+        let id = self.new_request_id(server);
         let sent = match self.servers.client_mut(server) {
             Some(client) => client
                 .send(&ClientMsg::Request { id, request })
@@ -4263,8 +4262,18 @@ impl AppCore {
         self.pending_requests.insert(id, pending);
     }
 
-    /// The server answered request `id`.
-    pub fn handle_reply(&mut self, id: RequestId, reply: WireReply) {
+    /// An id for a request to `server`. It names the server, so that no other one can answer.
+    pub(crate) fn new_request_id(&mut self, server: ServerId) -> RequestId {
+        let n = self.next_request_id;
+        self.next_request_id = n.wrapping_add(1);
+        RequestId(u64::from(server.0) << 32 | u64::from(n))
+    }
+
+    /// The server `from` answered request `id`.
+    pub fn handle_reply(&mut self, from: ServerId, id: RequestId, reply: WireReply) {
+        if id.0 >> 32 != u64::from(from.0) {
+            return; // It was not asked: ids are easy to guess.
+        }
         let Some(pending) = self.pending_requests.remove(&id) else {
             return; // given up on (its pane exited, or the session changed)
         };
@@ -7033,13 +7042,9 @@ impl AppCore {
                 // A run asks the server that was shown when it started, also after the window
                 // moved on, and ends once that server is lost: every run gets one when it starts,
                 // and it is taken away only then (ADR-0029, point 15).
-                let id = RequestId(self.next_request_id);
-                self.next_request_id += 1;
-                let client = self
-                    .lua_task_server
-                    .get(&task)
-                    .copied()
-                    .and_then(|server| self.servers.client_mut(server));
+                let server = self.lua_task_server.get(&task).copied();
+                let id = self.new_request_id(server.unwrap_or(self.servers.shown));
+                let client = server.and_then(|server| self.servers.client_mut(server));
                 let sent = match client {
                     Some(client) => client
                         .send(&ClientMsg::Request { id, request })

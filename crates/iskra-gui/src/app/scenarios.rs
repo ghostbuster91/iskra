@@ -2978,6 +2978,24 @@ fn a_prompt_that_needs_an_answer_stays_open_when_confirmed_blank() {
 }
 
 #[test]
+fn a_reply_counts_only_from_the_server_that_was_asked() {
+    let mut h = Harness::start("a_reply_counts_only_from_the_server_that_was_asked");
+    let core = h.core_mut();
+    let id = core.new_request_id(ServerId::HOME);
+    core.pending_requests.insert(
+        id,
+        super::PendingRequest::InboxAction(ServerId::HOME, "asked"),
+    );
+    let reply = || iskra_proto::WireReply::Error {
+        message: "no".to_string(),
+    };
+    core.handle_reply(ServerId(1), id, reply());
+    assert!(core.pending_requests.contains_key(&id));
+    core.handle_reply(ServerId::HOME, id, reply());
+    assert!(!core.pending_requests.contains_key(&id));
+}
+
+#[test]
 fn a_notification_that_has_gone_is_read_back_and_copied_from_the_history() {
     let mut h =
         Harness::start("a_notification_that_has_gone_is_read_back_and_copied_from_the_history");

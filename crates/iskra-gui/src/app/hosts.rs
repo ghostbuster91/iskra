@@ -138,8 +138,7 @@ impl AppCore {
 
     /// Send a request to `server` whose answer nobody waits for.
     pub(super) fn request_unanswered(&mut self, server: ServerId, request: WireRequest) {
-        let id = RequestId(self.next_request_id);
-        self.next_request_id += 1;
+        let id = self.new_request_id(server);
         self.send_to(server, &ClientMsg::Request { id, request });
     }
 
@@ -968,8 +967,7 @@ impl AppCore {
         cwd: Option<String>,
         viewport: WireViewport,
     ) {
-        let id = RequestId(self.next_request_id);
-        self.next_request_id += 1;
+        let id = self.new_request_id(server);
         let sent = self.send_to(
             server,
             &ClientMsg::Request {
