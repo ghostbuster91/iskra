@@ -1,0 +1,162 @@
+//! Running `git`, and the questions about a repository that more than one command asks.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// `git <args>` in `cwd`: its output as text, trimmed.
+pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    git_bytes(cwd, args).map(text)
+}
+
+/// `git <args>` in `cwd`: its output as it is, for contents and `-z` lists.
+pub(crate) fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    run(command(cwd, args), args, None)
+}
+
+/// [`git_output`] with an index of its own, so the checkout's is not touched.
+pub(crate) fn git_output_with_index(
+    cwd: &Path,
+    index: &Path,
+    args: &[&str],
+) -> Result<String, String> {
+    let mut cmd = command(cwd, args);
+    cmd.env("GIT_INDEX_FILE", index);
+    run(cmd, args, None).map(text)
+}
+
+/// Whether `git <args>` exits with success; for commands that answer with their exit code.
+pub(crate) fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+    command(cwd, args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn command(cwd: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    cmd
+}
+
+fn text(out: Vec<u8>) -> String {
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn run(mut cmd: Command, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let failed = |e: std::io::Error| format!("failed to run git {}: {e}", args.join(" "));
+    let out = match input {
+        None => cmd.output().map_err(failed)?,
+        Some(input) => {
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(failed)?;
+            // When git stops reading early, its own message says more than the broken pipe.
+            let written = child.stdin.take().map(|mut stdin| stdin.write_all(input));
+            let out = child.wait_with_output().map_err(failed)?;
+            if let Some(Err(e)) = written
+                && out.status.success()
+            {
+                return Err(failed(e));
+            }
+            out
+        }
+    };
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    // A merge conflict is reported on stdout.
+    let said = [out.stderr, out.stdout].map(text);
+    let said = said.iter().find(|s| !s.is_empty());
+    Err(format!(
+        "git {} failed: {}",
+        args.join(" "),
+        said.map_or("", String::as_str)
+    ))
+}
+
+/// The branch checked out in `cwd`; `None` when `HEAD` is detached.
+pub(crate) fn current_branch(cwd: &Path) -> Option<String> {
+    // Not `--short`, which writes `heads/x` when there is a tag `x` as well.
+    git_output(cwd, &["symbolic-ref", "--quiet", "HEAD"])
+        .ok()?
+        .strip_prefix("refs/heads/")
+        .map(str::to_string)
+}
+
+pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
+    let name = format!("refs/heads/{branch}");
+    git_ok(repo, &["show-ref", "--verify", "--quiet", &name])
+}
+
+/// The local branch `rev` names in `cwd` (`dev`, `HEAD` on `dev`), if it names one and not just a
+/// commit.
+pub(crate) fn local_branch(cwd: &Path, rev: &str) -> Option<String> {
+    git_output(cwd, &["rev-parse", "--symbolic-full-name", rev])
+        .ok()?
+        .strip_prefix("refs/heads/")
+        .map(str::to_string)
+}
+
+/// The top directory of the checkout `cwd` is in.
+pub(crate) fn toplevel(cwd: &Path) -> Result<PathBuf, String> {
+    git_output(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+}
+
+/// The git directory of the checkout `cwd` is in. A linked worktree has its own, removed with it.
+pub(crate) fn git_dir(cwd: &Path) -> Result<PathBuf, String> {
+    git_output(cwd, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
+}
+
+/// Whether git ignores the untracked path `rel` in the checkout `dir`.
+pub(crate) fn is_ignored(dir: &Path, rel: &str) -> bool {
+    git_ok(dir, &["check-ignore", "-q", "--", rel])
+}
+
+fn merge_target_key(branch: &str) -> String {
+    format!("branch.{branch}.iskra-base")
+}
+
+/// Remember that `branch` was made from the branch `base`: where `iskra wt merge` and the
+/// `/iskra:merge` skill merge it. `git branch -d` removes the record with the branch.
+pub(crate) fn record_merge_target(repo: &Path, branch: &str, base: &str) -> Result<(), String> {
+    git_output(repo, &["config", "--", &merge_target_key(branch), base]).map(|_| ())
+}
+
+/// What [`record_merge_target`] recorded for `branch`.
+pub(crate) fn merge_target(repo: &Path, branch: &str) -> Option<String> {
+    git_output(repo, &["config", "--get", &merge_target_key(branch)])
+        .ok()
+        .filter(|b| !b.is_empty())
+}
+
+/// The changes to tracked files in the checkout `cwd`, staged or not, for [`apply_patch`]. The
+/// options undo what the user's git config may do to `git diff`, which is meant for people.
+pub(crate) fn uncommitted_patch(cwd: &Path) -> Result<Vec<u8>, String> {
+    git_bytes(
+        cwd,
+        &[
+            "diff",
+            "HEAD",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--submodule=short",
+            "--unified=3",
+        ],
+    )
+}
+
+/// Apply a patch from [`uncommitted_patch`] to the files in `cwd`, all of it or nothing.
+pub(crate) fn apply_patch(cwd: &Path, patch: &[u8]) -> Result<(), String> {
+    let args = ["apply", "--whitespace=nowarn", "-"];
+    run(command(cwd, &args), &args, Some(patch)).map(|_| ())
+}

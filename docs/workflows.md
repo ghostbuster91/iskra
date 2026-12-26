@@ -911,6 +911,10 @@ iskra wt remove feat-auth --force
 iskra wt path feat-auth
 ```
 
+A new branch starts at `--base`, else `[worktree] base_branch`, else the branch of the checkout the
+command runs in; `HEAD` is that checkout's too. If a file operation or `post_create` fails, the
+worktree stays, and running the same `iskra wt add` again finishes its setup.
+
 ---
 
 ## 4.5. Agent Session Interop: fork, review, hand off (Slice 8)
@@ -976,8 +980,9 @@ As in workmux, the agent does the part that needs judgement and the CLI does the
 commits everything with a real message, rebases onto the base branch (resolving conflicts, asking you
 if unsure), and runs `iskra wt merge --rebase`, which:
 
-- merges into the branch the fork came from (`git config branch.<fork>.iskra-base`, written by
-  `iskra fork --wt`), else `[worktree] base_branch`; `--into` overrides;
+- merges into the branch the worktree was made from (`git config branch.<fork>.iskra-base`, written
+  by `iskra fork --wt` and `iskra wt add`), else `[worktree] base_branch`, else the branch the main
+  checkout is on; `--into` overrides;
 - merges in whichever worktree has that branch checked out (the source checkout), not always the main one;
 - refuses before touching anything if the fork has uncommitted changes or no new commits, or if it
   adds a path where the target checkout has files that git ignores (git would replace them silently);

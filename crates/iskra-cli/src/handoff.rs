@@ -43,9 +43,10 @@ use iskra_proto::{ClientMsg, PaneId, ServerMsg, WirePickOption, WireUiPromptKind
 
 use crate::agent::{
     CliError, Placement, SourcePane, ask_text, ask_ui, branch_worktree, find_pane, get_overview,
-    git_str, load_config, no_session, on_path, open_placed, pane_id_or_null, pick_agent,
+    load_config, no_session, on_path, open_placed, pane_id_or_null, pick_agent,
     resolve_source_pane, take_value,
 };
+use crate::git::{current_branch, git_output, toplevel};
 use crate::{AgentLaunch, resolve_single_pane, rpc, wt};
 use serde_json::{Value, json};
 
@@ -321,15 +322,15 @@ pub fn handoff_usage() -> &'static str {
 
 /// Git summary for the brief: branch, diffstat and up to 12 changed files.
 fn git_summary(cwd: &Path) -> Option<String> {
-    git_str(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    toplevel(cwd).ok()?;
     let mut out = String::new();
-    if let Ok(b) = git_str(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+    if let Some(b) = current_branch(cwd) {
         out.push_str(&format!("- **Branch**: `{b}`\n"));
     }
-    if let Ok(h) = git_str(cwd, &["log", "-1", "--format=%h %s"]) {
+    if let Ok(h) = git_output(cwd, &["log", "-1", "--format=%h %s"]) {
         out.push_str(&format!("- **HEAD**: {h}\n"));
     }
-    if let Ok(stat) = git_str(cwd, &["diff", "HEAD", "--shortstat"])
+    if let Ok(stat) = git_output(cwd, &["diff", "HEAD", "--shortstat"])
         && !stat.is_empty()
     {
         out.push_str(&format!("- **Uncommitted**: {stat}\n"));
@@ -689,6 +690,8 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
             src.session_cwd.as_deref(),
             branch.as_deref(),
             carry,
+            None,
+            None,
         )?;
         let wt_cwd = b.created.path.to_string_lossy().into_owned();
         let (path, text) = write_brief(Some(&wt_cwd))?;

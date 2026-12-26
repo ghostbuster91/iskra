@@ -7,7 +7,6 @@
 use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use iskra_config::Config;
 use iskra_config::agent_adapters::{
@@ -18,6 +17,10 @@ use iskra_proto::{
     WireUiPromptKind, WireUiPromptResult,
 };
 
+use crate::git::{
+    apply_patch, current_branch, git_bytes, git_dir, git_output, git_output_with_index,
+    merge_target, toplevel, uncommitted_patch,
+};
 use crate::wt::{self, WtCreateOpts};
 use crate::{AgentLaunch, env_pane, pane_option, resolve_single_pane, rpc};
 
@@ -707,62 +710,23 @@ impl Carried {
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
-}
-
-pub(crate) fn git_str(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    Ok(String::from_utf8_lossy(&git(cwd, args)?).trim().to_string())
-}
-
 /// Copy the source checkout's uncommitted work into `dst` (a fresh worktree at the same commit).
 /// The source is only read: no stash, no reset, no index change.
 pub fn carry_changes(src_root: &Path, dst: &Path) -> Result<Carried, String> {
     let mut carried = Carried::default();
 
-    let names = git(src_root, &["diff", "HEAD", "--name-only", "-z"])?;
+    let names = git_bytes(src_root, &["diff", "HEAD", "--name-only", "-z"])?;
     carried.tracked = names.split(|b| *b == 0).filter(|s| !s.is_empty()).count();
     if carried.tracked > 0 {
-        let diff = git(src_root, &["diff", "HEAD", "--binary"])?;
-        let mut child = Command::new("git")
-            .args(["apply", "--whitespace=nowarn", "-"])
-            .current_dir(dst)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to run git apply: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin
-                .write_all(&diff)
-                .map_err(|e| format!("failed to feed git apply: {e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("git apply failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "could not carry uncommitted changes into {} (the worktree was kept): {}",
-                dst.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+        apply_patch(dst, &uncommitted_patch(src_root)?).map_err(|e| {
+            format!(
+                "could not carry uncommitted changes into {}: {e}",
+                dst.display()
+            )
+        })?;
     }
 
-    let untracked = git(
+    let untracked = git_bytes(
         src_root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )?;
@@ -874,9 +838,7 @@ fn fast_worktree_git_dir(wt_path: &Path) -> Option<PathBuf> {
             });
         }
     }
-    git_str(wt_path, &["rev-parse", "--absolute-git-dir"])
-        .ok()
-        .map(PathBuf::from)
+    git_dir(wt_path).ok()
 }
 
 /// `(branch, sha)` a worktree was forked from, if it has a lineage record.
@@ -894,7 +856,6 @@ pub fn read_lineage(wt_path: &Path) -> Option<(String, String)> {
 /// A new worktree branched from the source checkout's `HEAD`.
 pub(crate) struct BranchedWorktree {
     pub(crate) src_root: PathBuf,
-    pub(crate) src_branch: Option<String>,
     pub(crate) created: wt::CreatedWorktree,
     pub(crate) branch: String,
     pub(crate) base: String,
@@ -911,24 +872,8 @@ pub fn carried_ref(branch: &str) -> String {
 /// throwaway index, so neither the worktree's index nor any branch changes, and point
 /// [`carried_ref`] at it.
 fn snapshot_carried(wt_path: &Path, branch: &str) -> Result<(), String> {
-    let git_dir = git_str(wt_path, &["rev-parse", "--absolute-git-dir"])?;
-    let index = Path::new(&git_dir).join(format!("iskra-carried-{}.index", std::process::id()));
-    let git_idx = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(wt_path)
-            .env("GIT_INDEX_FILE", &index)
-            .output()
-            .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
+    let index = git_dir(wt_path)?.join(format!("iskra-carried-{}.index", std::process::id()));
+    let git_idx = |args: &[&str]| git_output_with_index(wt_path, &index, args);
     let result = (|| {
         git_idx(&["read-tree", "HEAD"])?;
         git_idx(&["add", "-A"])?;
@@ -959,14 +904,14 @@ fn source_root(
     session_cwd: Option<&str>,
 ) -> Result<PathBuf, CliError> {
     if let Some(cwd) = src_cwd
-        && let Ok(top) = git_str(Path::new(cwd), &["rev-parse", "--show-toplevel"])
+        && let Ok(top) = toplevel(Path::new(cwd))
     {
-        return Ok(PathBuf::from(top));
+        return Ok(top);
     }
     if let Some(scwd) = session_cwd
-        && let Ok(top) = git_str(Path::new(scwd), &["rev-parse", "--show-toplevel"])
+        && let Ok(top) = toplevel(Path::new(scwd))
     {
-        return Ok(PathBuf::from(top));
+        return Ok(top);
     }
     match src_cwd.or(session_cwd) {
         Some(dir) => Err(format!("{dir} is not inside a git repository; --wt needs one").into()),
@@ -975,32 +920,46 @@ fn source_root(
 }
 
 /// `git worktree add` a new branch at the source checkout's `HEAD`, carrying its uncommitted
-/// work when `carry` (8C steps 1–4; shared by `fork --wt` and `handoff --wt`).
+/// work when `carry` (8C steps 1–4; shared by `fork --wt` and `handoff --wt`). `lineage` is the
+/// agent whose conversation moves there; `layout` is what its tab will be opened with.
 pub(crate) fn branch_worktree(
     src_pane: PaneId,
     src_cwd: Option<&str>,
     session_cwd: Option<&str>,
     branch: Option<&str>,
     carry: bool,
+    layout: Option<&str>,
+    lineage: Option<&SourceAgent>,
 ) -> Result<BranchedWorktree, CliError> {
     let src_root = source_root(src_pane, src_cwd, session_cwd)?;
-    let base = git_str(&src_root, &["rev-parse", "HEAD"])?;
-    let src_branch = git_str(&src_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let base = git_output(&src_root, &["rev-parse", "HEAD"])?;
+    let src_branch = current_branch(&src_root);
     let branch = match branch {
         Some(b) => b.to_string(),
         None => wt::next_free_branch(&src_root, "fork")?,
     };
     let carried = RefCell::new(Carried::default());
-    let carry_hook = |dst: &Path| -> Result<(), String> {
-        let c = carry_changes(&src_root, dst)?;
-        // Snapshot carried changes BEFORE `apply_file_ops` and `post_create` hooks run so files
-        // written by hooks are not misattributed to carried worktree edits.
-        if c.any() {
-            snapshot_carried(dst, &branch)?;
-        } else {
-            let _ = git_str(&src_root, &["update-ref", "-d", &carried_ref(&branch)]);
+    let record_lineage = |dst: &Path| {
+        if let Some(src) = lineage
+            && let Ok(git_dir) = git_dir(dst)
+        {
+            let text = lineage_toml(src, src_branch.as_deref(), &base, *carried.borrow());
+            let _ = std::fs::write(git_dir.join(LINEAGE_FILE), text);
         }
-        *carried.borrow_mut() = c;
+    };
+    // Before `apply_file_ops` and the `post_create` hooks run, so that files they write are not
+    // taken for carried edits, and what is recorded is there even when one of them fails.
+    let before_hooks = |dst: &Path| -> Result<(), String> {
+        let _ = git_output(&src_root, &["update-ref", "-d", &carried_ref(&branch)]);
+        record_lineage(dst);
+        if carry {
+            let c = carry_changes(&src_root, dst)?;
+            if c.any() {
+                snapshot_carried(dst, &branch)?;
+            }
+            *carried.borrow_mut() = c;
+            record_lineage(dst);
+        }
         Ok(())
     };
     let created = wt::create_worktree(
@@ -1012,29 +971,15 @@ pub(crate) fn branch_worktree(
             no_hooks: false,
             no_file_ops: false,
             require_new: true,
+            merge_into: src_branch.as_deref(),
+            layout,
+            headless: false,
         },
-        carry.then_some(&carry_hook as wt::BeforeHooks),
+        Some(&before_hooks as wt::BeforeHooks),
     )?;
     let carried = carried.into_inner();
-    if !carry {
-        let _ = git_str(&src_root, &["update-ref", "-d", &carried_ref(&branch)]);
-    }
-    // The merge target for `iskra wt merge` and the `/iskra:merge` skill. `git branch -d`
-    // removes it together with the branch.
-    if let Some(src_branch) = &src_branch {
-        let _ = git_str(
-            &src_root,
-            &[
-                "config",
-                "--",
-                &format!("branch.{branch}.iskra-base"),
-                src_branch,
-            ],
-        );
-    }
     Ok(BranchedWorktree {
         src_root,
-        src_branch,
         created,
         branch,
         base,
@@ -1073,13 +1018,9 @@ pub fn fork_into_worktree(
         src.session_cwd.as_deref(),
         branch.as_deref(),
         opts.carry,
+        opts.layout,
+        Some(src),
     )?;
-    if let Ok(git_dir) = git_str(&b.created.path, &["rev-parse", "--absolute-git-dir"]) {
-        let _ = std::fs::write(
-            Path::new(&git_dir).join(LINEAGE_FILE),
-            lineage_toml(src, b.src_branch.as_deref(), &b.base, b.carried),
-        );
-    }
     let BranchedWorktree {
         src_root,
         created,
@@ -1177,6 +1118,8 @@ pub(crate) fn new_worktree_from_pane(
         src.session_cwd.as_deref(),
         Some(&branch),
         false,
+        opts.layout,
+        None,
     )?;
     let agent = opts
         .agent
@@ -1313,13 +1256,13 @@ pub fn review_prompt(
 /// Whether `cwd` is a linked worktree (not the main checkout).
 fn is_linked_worktree(cwd: &Path) -> bool {
     match (
-        git_str(cwd, &["rev-parse", "--absolute-git-dir"]),
-        git_str(
+        git_dir(cwd),
+        git_output(
             cwd,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         ),
     ) {
-        (Ok(a), Ok(b)) => a != b,
+        (Ok(own), Ok(common)) => own != Path::new(&common),
         _ => false,
     }
 }
@@ -1340,7 +1283,7 @@ fn diff_command(
             let mb = candidates
                 .iter()
                 .filter(|b| !b.starts_with('-') && !b.is_empty())
-                .find_map(|b| git_str(cwd, &["merge-base", "HEAD", b]).ok())
+                .find_map(|b| git_output(cwd, &["merge-base", "HEAD", b]).ok())
                 .ok_or_else(|| {
                     format!(
                         "no merge-base with {} (set `[worktree] base_branch` or use --scope worktree)",
@@ -1396,10 +1339,7 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
         .map(str::to_string)
         .ok_or_else(|| format!("pane %{}'s working directory is unknown", src.pane.0))?;
     let cwd_path = Path::new(&cwd);
-    let top = PathBuf::from(
-        git_str(cwd_path, &["rev-parse", "--show-toplevel"])
-            .map_err(|_| format!("{cwd} is not inside a git repository"))?,
-    );
+    let top = toplevel(cwd_path).map_err(|_| format!("{cwd} is not inside a git repository"))?;
     let mut cfg = load_config()?;
     // Apply trusted project `.iskra.toml` if present (ignore untrusted or absent project configs).
     let _ = cfg.apply_project_override_trusted(&top.join(".iskra.toml"));
@@ -1408,15 +1348,8 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
     } else {
         ReviewScope::Worktree
     });
-    let branch = git_str(cwd_path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-    let recorded_base = branch.as_deref().and_then(|br| {
-        git_str(
-            cwd_path,
-            &["config", "--get", &format!("branch.{br}.iskra-base")],
-        )
-        .ok()
-        .filter(|b| !b.is_empty())
-    });
+    let branch = current_branch(cwd_path);
+    let recorded_base = branch.as_deref().and_then(|br| merge_target(cwd_path, br));
     let base_branch = recorded_base
         .as_deref()
         .or(cfg.worktree.base_branch.as_deref());
@@ -1472,6 +1405,7 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn claude_hook_payloads() {
@@ -1568,7 +1502,7 @@ mod tests {
              mkdir -p new/dir && printf 'u\\n' > new/dir/u.txt && printf 'n\\n' > staged.txt && \
              git add staged.txt && ln -s mod.txt link && printf 'z\\n' > ign",
         );
-        let before = git_str(&src, &["status", "--porcelain"]).unwrap();
+        let before = git_output(&src, &["status", "--porcelain"]).unwrap();
         let dst = tmp.join("dst");
         let c = carry_changes(&src, &dst).unwrap();
         // mod.txt, del.txt, bin.dat, staged.txt
@@ -1597,7 +1531,37 @@ mod tests {
             Path::new("mod.txt")
         );
         assert!(!dst.join("ign").exists());
-        assert_eq!(git_str(&src, &["status", "--porcelain"]).unwrap(), before);
+        assert_eq!(
+            git_output(&src, &["status", "--porcelain"]).unwrap(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn carried_work_does_not_depend_on_how_the_user_likes_diffs() {
+        let tmp = std::env::temp_dir().join(format!("iskra-carry-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // Without prefixes, a patch for `d/f` read the usual way is one for `f`.
+        sh(
+            &src,
+            "git init -q && mkdir d && printf '1\\n2\\n3\\n' | tee f > d/f && \
+             printf '*.pic diff=pic\\n' > .gitattributes && printf 'a\\n' > x.pic && \
+             git add -A && git commit -qm init && git worktree add -q ../dst HEAD --detach && \
+             git config diff.noprefix true && git config color.ui always && \
+             git config diff.external true && git config diff.pic.textconv 'echo same' && \
+             git config diff.context 0 && \
+             printf '1\\n2\\n3\\n4\\n' > d/f && printf 'b\\n' > x.pic",
+        );
+        let dst = tmp.join("dst");
+        let c = carry_changes(&src, &dst).unwrap();
+        assert_eq!(c.tracked, 2);
+        let read = |rel: &str| std::fs::read_to_string(dst.join(rel)).unwrap();
+        assert_eq!(read("d/f"), "1\n2\n3\n4\n");
+        assert_eq!(read("f"), "1\n2\n3\n");
+        assert_eq!(read("x.pic"), "b\n");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1678,7 +1642,7 @@ review = ["sh", "{prompt}"]
         let wt = tmp.join("wt");
         assert!(!is_linked_worktree(&main));
         assert!(is_linked_worktree(&wt));
-        let base = git_str(&main, &["rev-parse", "main"]).unwrap();
+        let base = git_output(&main, &["rev-parse", "main"]).unwrap();
         assert_eq!(
             diff_command(&wt, ReviewScope::Branch, None).unwrap(),
             format!("git diff {}", &base[..12])
@@ -1824,7 +1788,7 @@ review = ["sh", "{prompt}"]
         }
         assert_eq!(window.join().unwrap(), ["wt/repo-1", "fork/repo-1"]);
         assert_eq!(
-            git_str(&repo, &["branch", "--format=%(refname:short)"]).unwrap(),
+            git_output(&repo, &["branch", "--format=%(refname:short)"]).unwrap(),
             "main"
         );
     }
@@ -1853,20 +1817,20 @@ review = ["sh", "{prompt}"]
             .unwrap_or_else(|e| panic!("{}", e.message));
 
         assert_eq!(r.branch, "wt/repo-1");
-        assert_eq!(r.base, git_str(&repo, &["rev-parse", "HEAD"]).unwrap());
-        assert_eq!(git_str(&r.path, &["rev-parse", "HEAD"]).unwrap(), r.base);
+        assert_eq!(r.base, git_output(&repo, &["rev-parse", "HEAD"]).unwrap());
+        assert_eq!(git_output(&r.path, &["rev-parse", "HEAD"]).unwrap(), r.base);
         assert_eq!(
-            git_str(&r.path, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            git_output(&r.path, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
             "wt/repo-1"
         );
         // `wt merge` / `wt finish` merge it back into the branch it came from.
         assert_eq!(
-            git_str(&repo, &["config", "branch.wt/repo-1.iskra-base"]).unwrap(),
+            git_output(&repo, &["config", "branch.wt/repo-1.iskra-base"]).unwrap(),
             "main"
         );
         // Nothing carried, so no carried-state ref for `wt merge` to compare against.
         assert!(
-            git_str(
+            git_output(
                 &repo,
                 &["rev-parse", "--verify", "-q", &carried_ref(&r.branch)]
             )
@@ -1920,8 +1884,8 @@ review = ["sh", "{prompt}"]
         assert!(err.message.contains("no agent session"), "{}", err.message);
         assert!(!repo.with_file_name("repo__worktrees").exists());
 
-        // `--new` asks for exactly that, so the agent here doesn't matter. The unknown layout
-        // stops it after the worktree is made, before the default agent would really start.
+        // `--new` asks for exactly that, so the agent here doesn't matter. The unknown layout stops
+        // it before the default agent would really start, and before anything is made.
         let args: Vec<String> = [&format!("%{}", pane.0), "--wt", "--new", "--layout", "nope"]
             .iter()
             .map(|s| s.to_string())
@@ -1930,9 +1894,6 @@ review = ["sh", "{prompt}"]
             panic!("the layout `nope` must be unknown");
         };
         assert!(err.message.contains("unknown layout"), "{}", err.message);
-        assert_eq!(
-            git_str(&repo, &["config", "branch.wt/repo-1.iskra-base"]).unwrap(),
-            "main"
-        );
+        assert!(!repo.with_file_name("repo__worktrees").exists());
     }
 }

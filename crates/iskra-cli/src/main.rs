@@ -6,6 +6,7 @@ mod args;
 mod daemons;
 mod direnv;
 mod editor;
+mod git;
 mod handoff;
 mod harness;
 mod inbox;

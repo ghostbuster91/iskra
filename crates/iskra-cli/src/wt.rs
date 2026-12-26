@@ -14,6 +14,10 @@ use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, S
 
 use serde_json::{Value, json};
 
+use crate::git::{
+    branch_exists, current_branch, git_bytes, git_dir, git_output, is_ignored, local_branch,
+    merge_target, record_merge_target, toplevel,
+};
 use crate::{AgentLaunch, env_session, pane_option, rpc, spawn_layout_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,21 +107,6 @@ pub fn parse_worktree_porcelain(stdout: &str) -> Vec<GitWorktree> {
     out
 }
 
-fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let msg = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!("git {} failed: {msg}", args.join(" ")));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 fn list_git_worktrees(cwd: &Path) -> Result<Vec<GitWorktree>, String> {
     let raw = git_output(cwd, &["worktree", "list", "--porcelain"])?;
     Ok(parse_worktree_porcelain(&raw))
@@ -129,25 +118,6 @@ fn main_worktree_root(cwd: &Path) -> Result<PathBuf, String> {
         .find(|w| !w.bare)
         .map(|w| w.path)
         .ok_or_else(|| "not inside a git repository".to_string())
-}
-
-fn current_branch(cwd: &Path) -> Option<String> {
-    git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
-        .filter(|b| !b.is_empty() && b != "HEAD")
-}
-
-fn git_branch_exists(repo: &Path, branch: &str) -> bool {
-    Command::new("git")
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .current_dir(repo)
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 fn load_effective_config(repo_root: &Path) -> Result<Config, String> {
@@ -525,17 +495,6 @@ fn exclude_symlink(main_root: &Path, wt_root: &Path, clean: &Path) -> Result<(),
     std::fs::write(&file, contents).map_err(failed)
 }
 
-/// Whether git ignores the untracked path `rel` in the checkout `dir`.
-fn is_ignored(dir: &Path, rel: &str) -> bool {
-    Command::new("git")
-        .args(["check-ignore", "-q", "--", rel])
-        .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|st| st.success())
-}
-
 /// Ignored files in `checkout` that merging `branch` into `target` would destroy. Git refuses to
 /// overwrite untracked files, but replaces ignored ones, whole directories included, without a word.
 fn ignored_files_lost_by_merge(
@@ -863,6 +822,9 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
             no_hooks,
             no_file_ops,
             require_new: false,
+            merge_into: None,
+            layout: layout_name.as_deref(),
+            headless,
         },
         None,
     )?;
@@ -922,6 +884,13 @@ pub(crate) struct WtCreateOpts<'a> {
     pub no_file_ops: bool,
     /// Fail instead of reusing an existing worktree directory or branch (`iskra fork --wt`).
     pub require_new: bool,
+    /// Where a new branch merges back to. `None`: the local branch `base` names, if it does.
+    pub merge_into: Option<&'a str>,
+    /// The layout [`open_worktree_tab`] will be asked for, so that a wrong name is found before
+    /// anything is made.
+    pub layout: Option<&'a str>,
+    /// No tab is opened, so the layout does not matter.
+    pub headless: bool,
 }
 
 /// A worktree created (or reused) by [`create_worktree`].
@@ -933,6 +902,10 @@ pub(crate) struct CreatedWorktree {
 
 /// Runs inside a freshly created worktree before `copy_files`/`symlink_files`/`post_create`.
 pub(crate) type BeforeHooks<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+/// In the git directory of a worktree whose setup has not finished: `iskra wt add` left it there
+/// when a file operation or a hook failed, and finishes the setup the next time.
+const SETUP_PENDING: &str = "iskra-setup-pending";
 
 /// `git worktree add` (unless the directory exists) plus file ops and `post_create`, all in this
 /// CLI process. `before_hooks` runs only for a newly created worktree.
@@ -962,6 +935,9 @@ fn create_worktree_with(
     let wt_path = wt_parent.join(&handle);
     let branch = opts.branch;
     validate_git_ref(branch, "branch")?;
+    if !opts.headless {
+        worktree_layout(&cfg, opts.layout)?;
+    }
     if let Some(base) = opts.base {
         validate_git_ref(base, "base ref")?;
     }
@@ -970,7 +946,7 @@ fn create_worktree_with(
         if wt_path.exists() {
             return Err(format!("{} already exists", wt_path.display()));
         }
-        if git_branch_exists(main_root, branch) {
+        if branch_exists(main_root, branch) {
             return Err(format!("branch `{branch}` already exists"));
         }
     }
@@ -995,11 +971,18 @@ fn create_worktree_with(
                     .unwrap_or_else(|| "a non-matching checkout".to_string()),
             ));
         }
+        if SetupPending::is_left_in(&wt_path)? {
+            eprintln!(
+                "iskra: finishing the setup of {}, which failed before",
+                wt_path.display()
+            );
+            set_up_worktree(cwd, main_root, &wt_path, &cfg, opts, None)?;
+        }
     } else {
         std::fs::create_dir_all(&wt_parent)
             .map_err(|e| format!("failed to create {}: {e}", wt_parent.display()))?;
         let wt_path_str = wt_path.to_string_lossy().into_owned();
-        if git_branch_exists(main_root, branch) {
+        if branch_exists(main_root, branch) {
             git_output(main_root, &["worktree", "add", &wt_path_str, branch])?;
         } else {
             let base_ref = opts
@@ -1009,27 +992,23 @@ fn create_worktree_with(
                 .or_else(|| current_branch(cwd))
                 .unwrap_or_else(|| "HEAD".to_string());
             validate_git_ref(&base_ref, "base ref")?;
+            let merge_into = opts
+                .merge_into
+                .map(str::to_string)
+                .or_else(|| local_branch(cwd, &base_ref));
+            // In `cwd`, not the main checkout: `HEAD` and `@{u}` differ between worktrees.
             git_output(
-                main_root,
+                cwd,
                 &["worktree", "add", "-b", branch, &wt_path_str, &base_ref],
             )?;
+            // At once: whatever fails later, the branch must not be merged somewhere else.
+            if let Some(target) = merge_into
+                && let Err(e) = record_merge_target(main_root, branch, &target)
+            {
+                eprintln!("iskra: {e}; use `iskra wt merge --into {target}` for this branch");
+            }
         }
-        if let Some(hook) = before_hooks {
-            hook(&wt_path)?;
-        }
-        if !opts.no_file_ops {
-            apply_file_ops(main_root, &wt_path, &cfg)?;
-        }
-        // After the file ops, which may be what brings `.envrc` here, and before the hooks, which
-        // may need its environment. Failing only means the user has to allow it by hand.
-        if let Ok(src_root) = git_output(cwd, &["rev-parse", "--show-toplevel"])
-            && let Err(e) = crate::direnv::carry_permission(Path::new(&src_root), &wt_path)
-        {
-            eprintln!("iskra: {e}");
-        }
-        if !opts.no_hooks {
-            run_post_create_hooks(&wt_path, &cfg)?;
-        }
+        set_up_worktree(cwd, main_root, &wt_path, &cfg, opts, before_hooks)?;
     }
 
     Ok(CreatedWorktree {
@@ -1037,6 +1016,95 @@ fn create_worktree_with(
         path: wt_path,
         cfg,
     })
+}
+
+/// Everything a new worktree needs after `git worktree add`. A failure leaves the worktree, and a
+/// note in it that this has to be done again.
+fn set_up_worktree(
+    cwd: &Path,
+    main_root: &Path,
+    wt_path: &Path,
+    cfg: &Config,
+    opts: &WtCreateOpts,
+    before_hooks: Option<BeforeHooks>,
+) -> Result<(), String> {
+    let pending = SetupPending::start(wt_path)?;
+    let steps = || -> Result<(), String> {
+        if let Some(hook) = before_hooks {
+            hook(wt_path)?;
+        }
+        if !opts.no_file_ops {
+            apply_file_ops(main_root, wt_path, cfg)?;
+        }
+        // After the file ops, which may be what brings `.envrc` here, and before the hooks, which
+        // may need its environment. Failing only means the user has to allow it by hand.
+        if let Ok(src_root) = toplevel(cwd)
+            && let Err(e) = crate::direnv::carry_permission(&src_root, wt_path)
+        {
+            eprintln!("iskra: {e}");
+        }
+        if !opts.no_hooks {
+            run_post_create_hooks(wt_path, cfg)?;
+        }
+        Ok(())
+    };
+    steps().map_err(|e| {
+        let name = opts
+            .handle
+            .map(|h| format!(" --name {h}"))
+            .unwrap_or_default();
+        format!(
+            "{e}\nthe worktree {} was kept; `iskra wt add {}{name}` finishes its setup \
+             (--no-hooks: without post_create)",
+            wt_path.display(),
+            opts.branch
+        )
+    })?;
+    pending.finish()
+}
+
+/// [`SETUP_PENDING`] while this process sets the worktree up. It is locked, so a second
+/// `iskra wt add` can tell a setup that failed from one that is still running.
+struct SetupPending {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl SetupPending {
+    fn start(wt_path: &Path) -> Result<Self, String> {
+        let path = git_dir(wt_path)?.join(SETUP_PENDING);
+        let failed = |e: std::io::Error| format!("failed to write {}: {e}", path.display());
+        let file = std::fs::File::create(&path).map_err(failed)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { path, _lock: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "another iskra is still setting up {}",
+                wt_path.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(failed(e)),
+        }
+    }
+
+    fn is_left_in(wt_path: &Path) -> Result<bool, String> {
+        Ok(git_dir(wt_path)?.join(SETUP_PENDING).exists())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        std::fs::remove_file(&self.path)
+            .map_err(|e| format!("failed to remove {}: {e}", self.path.display()))
+    }
+}
+
+/// The layout for a worktree's tab: `name`, else `[worktree] default_layout`, else built-in.
+fn worktree_layout(cfg: &Config, name: Option<&str>) -> Result<LayoutSpec, String> {
+    match name.or(cfg.worktree.default_layout.as_deref()) {
+        Some(name) => cfg
+            .layouts
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown layout `{name}` in config")),
+        None => Ok(default_worktree_layout()),
+    }
 }
 
 /// Open the worktree's layout tab (`--layout`, else `[worktree] default_layout`, else built-in).
@@ -1048,15 +1116,7 @@ pub(crate) fn open_worktree_tab(
     launch: &AgentLaunch,
     focus: bool,
 ) -> Result<(TabId, PaneId), String> {
-    let layout = match layout_name.or(wt.cfg.worktree.default_layout.as_deref()) {
-        Some(name) => wt
-            .cfg
-            .layouts
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown layout `{name}` in config"))?,
-        None => default_worktree_layout(),
-    };
+    let layout = worktree_layout(&wt.cfg, layout_name)?;
     let session_target = session.map(str::to_string).or_else(env_session);
     spawn_layout_tab(
         socket,
@@ -1067,6 +1127,13 @@ pub(crate) fn open_worktree_tab(
         launch,
         focus,
     )
+    .map_err(|e| {
+        format!(
+            "{e}\nthe worktree {} was kept; `iskra wt open {}` opens it",
+            wt.path.display(),
+            wt.handle
+        )
+    })
 }
 
 fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
@@ -1196,17 +1263,7 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
 
     let main_root = main_worktree_root(cwd)?;
     let cfg = load_effective_config(&main_root)?;
-    let layout = match layout_name
-        .as_deref()
-        .or(cfg.worktree.default_layout.as_deref())
-    {
-        Some(name) => cfg
-            .layouts
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown layout `{name}` in config"))?,
-        None => default_worktree_layout(),
-    };
+    let layout = worktree_layout(&cfg, layout_name.as_deref())?;
     let agent = agent_override.unwrap_or_else(|| cfg.worktree.default_agent.clone());
     let session_target = session_override.or_else(env_session);
     let (tab, pane) = spawn_layout_tab(
@@ -1269,7 +1326,7 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
             .ok_or_else(|| format!("worktree `{t}` not found"))?
             .clone(),
         None => {
-            let cur_top = PathBuf::from(git_output(cwd, &["rev-parse", "--show-toplevel"])?);
+            let cur_top = toplevel(cwd)?;
             if cur_top == main_root {
                 return Err("refusing to remove the main worktree; pass a <handle>".to_string());
             }
@@ -1356,7 +1413,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
             .ok_or_else(|| format!("worktree `{t}` not found"))?
             .clone(),
         None => {
-            let cur_top = PathBuf::from(git_output(cwd, &["rev-parse", "--show-toplevel"])?);
+            let cur_top = toplevel(cwd)?;
             if cur_top == main_root {
                 return Err("specify a worktree <handle> when merging from main".to_string());
             }
@@ -1370,15 +1427,9 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         .branch
         .clone()
         .ok_or_else(|| "worktree has a detached HEAD; cannot merge".to_string())?;
-    // A fork records the branch it came from; that is where it merges back.
-    let recorded_base = git_output(
-        &main_root,
-        &["config", "--get", &format!("branch.{branch}.iskra-base")],
-    )
-    .ok()
-    .filter(|b| !b.is_empty());
+    // The branch it was made from, when `wt add` or a fork recorded one.
     let target_branch = into
-        .or(recorded_base)
+        .or_else(|| merge_target(&main_root, &branch))
         .or(cfg.worktree.base_branch.clone())
         .or_else(|| current_branch(&main_root))
         .unwrap_or_else(|| "main".to_string());
@@ -1388,7 +1439,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     if branch == target_branch {
         return Err(format!("cannot merge `{branch}` into itself"));
     }
-    if !git_branch_exists(&main_root, &target_branch) {
+    if !branch_exists(&main_root, &target_branch) {
         return Err(format!("target branch `{target_branch}` does not exist"));
     }
 
@@ -1708,20 +1759,6 @@ pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
     worktree == in_commit
 }
 
-/// `git <args>` stdout as raw bytes (`git_output` trims and lossily decodes).
-fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        return Err(format!("git {} failed", args.join(" ")));
-    }
-    Ok(out.stdout)
-}
-
 /// `iskra wt finish`: ask the worktree's Claude Code agent to commit, rebase and merge its own
 /// work (`/iskra:merge`), as workmux's `/merge` does. The agent writes the commit message and
 /// resolves conflicts; `iskra wt merge` does the rest.
@@ -1775,7 +1812,7 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
             .ok_or_else(|| format!("worktree `{t}` not found"))?
             .clone(),
         None => {
-            let top = PathBuf::from(git_output(&start, &["rev-parse", "--show-toplevel"])?);
+            let top = toplevel(&start)?;
             if top == main_root {
                 return Err("not in a secondary worktree; pass a <handle>".to_string());
             }
@@ -2014,6 +2051,9 @@ branch refs/heads/feat/auth
             no_hooks: true,
             no_file_ops: true,
             require_new: false,
+            merge_into: None,
+            layout: None,
+            headless: false,
         };
 
         let (a, b) = (make_repo("a"), make_repo("b"));
@@ -2027,6 +2067,141 @@ branch refs/heads/feat/auth
             .expect("another repository's worktree must be refused");
         assert!(err.contains("not a worktree of"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repository on `main`, with a worktree on `dev` one commit ahead of it.
+    fn repo_with_dev(name: &str) -> (PathBuf, PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("iskra-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let dev = root.join("dev");
+        let dev_str = dev.to_string_lossy().into_owned();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "-q", "--allow-empty", "-m", "a"],
+            &["worktree", "add", "-q", "-b", "dev", &dev_str],
+        ] {
+            git_output(&repo, args).unwrap();
+        }
+        git_output(&dev, &["commit", "-q", "--allow-empty", "-m", "b"]).unwrap();
+        let mut cfg = Config::default();
+        cfg.worktree.dir = root.join("wts").to_string_lossy().into_owned();
+        (repo, dev, cfg)
+    }
+
+    fn new_branch(branch: &str) -> WtCreateOpts<'_> {
+        WtCreateOpts {
+            branch,
+            handle: None,
+            base: None,
+            no_hooks: false,
+            no_file_ops: false,
+            require_new: false,
+            merge_into: None,
+            layout: None,
+            headless: false,
+        }
+    }
+
+    #[test]
+    fn a_new_branch_starts_at_the_callers_head_and_remembers_its_base() {
+        let (repo, dev, cfg) = repo_with_dev("wt-base");
+        let tip = |dir: &Path| git_output(dir, &["rev-parse", "HEAD"]).unwrap();
+        let add = |cwd: &Path, opts: WtCreateOpts| {
+            create_worktree_with(cwd, &repo, cfg.clone(), &opts, None)
+                .unwrap()
+                .path
+        };
+
+        // From the `dev` checkout, by default and by a name that means something else in `repo`.
+        let by_default = add(&dev, new_branch("one"));
+        let by_head = add(
+            &dev,
+            WtCreateOpts {
+                base: Some("HEAD"),
+                ..new_branch("two")
+            },
+        );
+        for (path, branch) in [(by_default, "one"), (by_head, "two")] {
+            assert_eq!(tip(&path), tip(&dev), "{branch}");
+            assert_eq!(merge_target(&repo, branch).as_deref(), Some("dev"));
+        }
+        // Named, from the main checkout.
+        let named = add(
+            &repo,
+            WtCreateOpts {
+                base: Some("dev"),
+                ..new_branch("three")
+            },
+        );
+        assert_eq!(tip(&named), tip(&dev));
+        assert_eq!(merge_target(&repo, "three").as_deref(), Some("dev"));
+
+        // A detached checkout: its commit, and no branch to merge into.
+        git_output(&dev, &["checkout", "-q", "--detach"]).unwrap();
+        let detached = add(&dev, new_branch("four"));
+        assert_eq!(tip(&detached), tip(&dev));
+        assert_eq!(merge_target(&repo, "four"), None);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn a_setup_that_failed_is_done_again_and_one_that_worked_is_not() {
+        let (repo, dev, mut cfg) = repo_with_dev("wt-setup");
+        let online = repo.with_file_name("online");
+        cfg.worktree.post_create = vec![
+            "echo ran >> hooks.log".to_string(),
+            format!("test -e '{}'", online.display()),
+        ];
+        std::fs::write(repo.join("local.env"), "x").unwrap();
+        cfg.worktree.copy_files = vec!["local.env".to_string()];
+        let add = || create_worktree_with(&dev, &repo, cfg.clone(), &new_branch("feat"), None);
+
+        let err = add().err().expect("the hook fails");
+        assert!(err.contains("post_create"), "{err}");
+        assert!(err.contains("`iskra wt add feat`"), "{err}");
+        // What decides where it is merged is there already.
+        assert_eq!(merge_target(&repo, "feat").as_deref(), Some("dev"));
+
+        // Another iskra that is still at it is left alone.
+        let wt = repo.with_file_name("wts").join("feat");
+        let running = SetupPending::start(&wt).unwrap();
+        let err = add().err().expect("the setup is running");
+        assert!(err.contains("still setting up"), "{err}");
+        drop(running);
+
+        std::fs::write(&online, "").unwrap();
+        let hooks_ran = || {
+            let log = std::fs::read_to_string(wt.join("hooks.log")).unwrap();
+            log.lines().count()
+        };
+        assert_eq!(hooks_ran(), 1);
+        assert_eq!(add().unwrap().path, wt);
+        assert_eq!(hooks_ran(), 2);
+        assert!(wt.join("local.env").exists());
+        add().unwrap();
+        assert_eq!(hooks_ran(), 2);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unknown_layout_is_refused_before_anything_is_made() {
+        let (repo, _, cfg) = repo_with_dev("wt-layout");
+        let opts = WtCreateOpts {
+            layout: Some("nope"),
+            ..new_branch("feat")
+        };
+        let err = create_worktree_with(&repo, &repo, cfg, &opts, None)
+            .err()
+            .expect("the layout does not exist");
+        assert!(err.contains("unknown layout"), "{err}");
+        assert!(!branch_exists(&repo, "feat"));
+        assert!(!repo.with_file_name("wts").exists());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]
